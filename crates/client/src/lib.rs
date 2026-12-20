@@ -6690,7 +6690,7 @@ impl Engine {
                     ch.seen.insert(m.id);
                     return;
                 }
-                ch.missing.note(m.id, e);
+                ch.missing.note(m.id, e, false);
                 return self.ask_keyring(channel, false, None, BTreeSet::new());
             }
             // The server accepted it at the group's epoch then; a commit
@@ -6819,14 +6819,17 @@ impl Engine {
             }
             Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
                 let answered = ch.keyring.iter().enumerate().find_map(|(i, secret)| {
-                    let added = self.device.accept_keyring(group, secret, opened, &readers);
-                    Some((i + 1 == ch.keyring.len(), added.ok()?))
+                    let taken = self
+                        .device
+                        .accept_keyring_page(group, secret, opened, &readers);
+                    Some((i + 1 == ch.keyring.len(), taken.ok()?))
                 });
-                let Some((newest_request, added)) = answered else {
+                let Some((newest_request, taken)) = answered else {
                     return;
                 };
-                ch.missing.answered(opened.identity, newest_request, added);
-                if added == 0 {
+                ch.missing
+                    .answered(opened.identity, newest_request, &taken, group, channel);
+                if taken.added == 0 {
                     // Whoever answered lacks what was asked for.
                     if newest_request {
                         self.ask_keyring(channel, false, None, BTreeSet::new());
@@ -6834,12 +6837,7 @@ impl Engine {
                 } else {
                     // Older messages may open now; a later page of keys, if
                     // any is still missing or wrong, is asked for from there.
-                    let opens: Vec<u64> = ch
-                        .missing
-                        .messages()
-                        .filter(|&(_, epoch)| group.has_key_for(channel, epoch))
-                        .map(|(id, _)| id)
-                        .collect();
+                    let opens = ch.missing.may_open(group, channel);
                     for ids in opens.chunks(MAX_PINS) {
                         self.load_messages(channel, ids.to_vec());
                     }
@@ -6940,7 +6938,7 @@ impl Engine {
                         missing_older = true;
                     }
                     if !m.pins && now_epoch.is_some_and(|now| epoch < now) {
-                        ch.missing.note(m.id, epoch);
+                        ch.missing.note(m.id, epoch, false);
                     }
                     unopened = true;
                     continue;
@@ -6957,6 +6955,12 @@ impl Engine {
                     {
                         wrong_key = wrong_key.max(Some(envelope.epoch));
                         failed_from.extend(group.vouchers(channel, envelope.epoch));
+                        if !m.pins {
+                            ch.missing.note(m.id, m.epoch, true);
+                        }
+                    } else {
+                        // No key to come opens it.
+                        ch.missing.done_with(m.id);
                     }
                     unopened = true;
                     continue;
@@ -6967,7 +6971,7 @@ impl Engine {
                 }
             };
             ch.seen.insert(m.id);
-            ch.missing.opened(m.id);
+            ch.missing.done_with(m.id);
             if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, m.id) {
                 continue;
             }

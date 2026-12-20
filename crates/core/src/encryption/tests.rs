@@ -1016,6 +1016,32 @@ fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() 
 }
 
 #[test]
+fn however_many_keys_one_member_makes_up_the_right_one_is_tried_and_held() {
+    for after in [false, true] {
+        let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+        let old_epoch = n.old_epoch;
+        let (secret, ask, request) = n.bob_asks();
+        if after {
+            assert!(n.owner_answers(&secret, &request) >= 1);
+        }
+        for made_up in 1..=20 {
+            n.carol_answers(&secret, &ask, [made_up; 32]);
+        }
+        if !after {
+            assert!(n.owner_answers(&secret, &request) >= 1);
+        }
+        assert_eq!(
+            body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+            "before bob"
+        );
+        assert_eq!(
+            held_keys(&n.bob_group, old_epoch),
+            vec![confirmed(n.owner_group.epoch_keys())[&old_epoch]]
+        );
+    }
+}
+
+#[test]
 fn another_members_text_sealed_again_under_a_wrong_key_confirms_nothing_and_does_not_open() {
     let wrong = [7; 32];
     let (mut n, _) = Newcomers::new(|_, _| Vec::new());

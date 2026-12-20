@@ -3,6 +3,7 @@
 //! without it. Another member's keyring brings the keys, and the messages
 //! are fetched again then.
 
+use comvoip_core::encryption::{Group, KeyringTaken};
 use comvoip_core::permissions::Permissions;
 
 use crate::{BTreeMap, BTreeSet, Engine, Id, Outgoing, PublicKey};
@@ -25,18 +26,24 @@ const ASKS_FOR_EPOCH: u8 = 2;
 const EPOCH_AGAIN_MS: u64 = 60 * 60 * 1000;
 const MAX_DOUBLINGS: u8 = 5;
 
+/// Told once per epoch asked for that often.
+const IN_VAIN: &str = "Some messages sent while this device was away can't be read yet: nobody online has the keys to them. The app goes on asking.";
+
 /// What one channel lacks keys for.
 #[derive(Default)]
 pub(crate) struct MissingKeys {
-    /// The messages by id, each with the epoch it was sealed at.
-    messages: BTreeMap<u64, u64>,
-    /// When the request still unanswered was made.
+    /// The messages by id, each with the epoch it was sealed at, and
+    /// whether the keys offered for that epoch failed to open it.
+    messages: BTreeMap<u64, (u64, bool)>,
+    /// When the request still unanswered was made, the epochs it asked
+    /// for (those below this; all if `None`) and whom it named.
     asked_at: Option<u64>,
-    /// How often, and when last, each epoch was asked for on this
-    /// connection.
-    epochs: BTreeMap<u64, (u8, u64)>,
-    /// The members who answered a request on this connection.
-    answered_by: BTreeSet<PublicKey>,
+    asked_below: Option<u64>,
+    named: BTreeSet<PublicKey>,
+    /// What came of asking for each epoch on this connection.
+    epochs: BTreeMap<u64, Asked>,
+    /// The epochs the person was told of as asked for in vain.
+    told: BTreeSet<u64>,
     /// Requests spent of [`SAVED_UP`], and when the next one comes back.
     spent: usize,
     back_at: u64,
@@ -44,45 +51,122 @@ pub(crate) struct MissingKeys {
     ask_at: Option<u64>,
 }
 
+/// What came of asking for an epoch's key.
+#[derive(Default)]
+struct Asked {
+    /// How often it was asked for, and when last. A request whose answer
+    /// had no room for it isn't counted.
+    times: u8,
+    at: u64,
+    /// The members who answered without it, whatever else they sent.
+    without: BTreeSet<PublicKey>,
+}
+
 impl MissingKeys {
-    /// Message `id` was sealed at `epoch`, whose key isn't held.
-    pub(crate) fn note(&mut self, id: u64, epoch: u64) {
-        self.messages.insert(id, epoch);
-        if self.messages.len() > MAX_MESSAGES {
-            self.messages.pop_first();
+    /// Message `id` was sealed at `epoch`, whose key isn't held, or whose
+    /// keys `failed` to open it, none of them confirmed.
+    pub(crate) fn note(&mut self, id: u64, epoch: u64, failed: bool) {
+        self.messages.insert(id, (epoch, failed));
+        if self.messages.len() > MAX_MESSAGES
+            && let Some((_, (epoch, _))) = self.messages.pop_first()
+        {
+            self.settled(epoch);
         }
     }
 
-    /// Message `id` opened.
-    pub(crate) fn opened(&mut self, id: u64) {
-        self.messages.remove(&id);
+    /// Message `id` opened, or never will.
+    pub(crate) fn done_with(&mut self, id: u64) {
+        if let Some((epoch, _)) = self.messages.remove(&id) {
+            self.settled(epoch);
+        }
     }
 
-    /// Each message with its epoch, newest first.
-    pub(crate) fn messages(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.messages.iter().rev().map(|(&id, &epoch)| (id, epoch))
+    /// Forgets what came of asking for `epoch` if no message needs it. Not
+    /// before: a key that came may be a wrong one.
+    fn settled(&mut self, epoch: u64) {
+        if !self.messages.values().any(|&(e, _)| e == epoch) {
+            self.epochs.remove(&epoch);
+            self.told.remove(&epoch);
+        }
+    }
+
+    /// The epochs whose keys are lacking: `group` holds none, or none that
+    /// opens a message of that epoch.
+    fn lacking(&self, group: &Group, channel: Id) -> BTreeSet<u64> {
+        let lacks = |&(epoch, failed): &(u64, bool)| {
+            !group.has_key_for(channel, epoch)
+                || (failed && !group.holds_confirmed_key(channel, epoch))
+        };
+        let all = self.messages.values().copied();
+        all.filter(lacks).map(|(epoch, _)| epoch).collect()
+    }
+
+    /// The messages that may open now, newest first.
+    pub(crate) fn may_open(&self, group: &Group, channel: Id) -> Vec<u64> {
+        let all = self.messages.iter().rev();
+        all.filter(|(_, (epoch, failed))| !failed && group.has_key_for(channel, *epoch))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Whether some of the epochs `lacking` were asked for in vain, first
+    /// of one member and then of others, and the person wasn't told yet.
+    fn newly_in_vain(&mut self, lacking: &BTreeSet<u64>) -> bool {
+        let vain = |epoch: &&u64| {
+            let asked = self.epochs.get(*epoch);
+            asked.is_some_and(|a| a.times >= ASKS_FOR_EPOCH)
+        };
+        let vain: Vec<u64> = lacking.iter().filter(vain).copied().collect();
+        let told = self.told.len();
+        self.told.extend(vain);
+        self.told.len() > told
     }
 
     /// Requests and answers belong to one connection's view.
     pub(crate) fn reconnected(&mut self) {
         let messages = std::mem::take(&mut self.messages);
+        let told = std::mem::take(&mut self.told);
         *self = Self {
             messages,
+            told,
             ..Self::default()
         };
     }
 
-    /// Member `by` answered a request, the newest made or not, with `added`
-    /// keys that were lacking.
-    pub(crate) fn answered(&mut self, by: PublicKey, newest_request: bool, added: usize) {
-        self.answered_by.insert(by);
-        if added > 0 {
-            // A page of keys at a time comes: epochs below it were asked
-            // for, and not yet refused.
-            self.epochs.clear();
+    /// Member `by` answered a request, the newest made or not, with the
+    /// keys `taken`, which `group` holds by now. Only a key for what is
+    /// lacking counts for `by`: anyone can make up keys for other epochs.
+    pub(crate) fn answered(
+        &mut self,
+        by: PublicKey,
+        newest_request: bool,
+        taken: &KeyringTaken,
+        group: &Group,
+        channel: Id,
+    ) {
+        for (epoch, failed) in self.messages.values_mut() {
+            *failed &= !taken.epochs.contains(epoch);
         }
-        if newest_request || added > 0 {
+        let lacking = self.lacking(group, channel);
+        if lacking.is_empty() {
             self.asked_at = None;
+        }
+        // Whoever the request named wasn't asked: the others still may
+        // answer.
+        if !newest_request || self.named.contains(&by) {
+            return;
+        }
+        let first = self.asked_at.take().is_some();
+        let below = self.asked_below;
+        let asked = lacking.iter().rev().filter(|e| below.is_none_or(|b| **e < b));
+        for (i, epoch) in asked.enumerate() {
+            let asked = self.epochs.entry(*epoch).or_default();
+            // The newest asked for had room on any page.
+            if i == 0 || *epoch >= taken.reached {
+                asked.without.insert(by);
+            } else if first {
+                asked.times = asked.times.saturating_sub(1);
+            }
         }
     }
 
@@ -138,16 +222,11 @@ impl Engine {
         }
         missing.ask_at = None;
         missing.refill(now);
-        let lacking: BTreeSet<u64> = missing
-            .messages
-            .values()
-            .copied()
-            .filter(|&epoch| !group.has_key_for(channel, epoch))
-            .collect();
+        let lacking = missing.lacking(group, channel);
         // An epoch asked for before is asked for again only by itself, so
         // a key nobody holds doesn't hold up the older ones.
         let otherwise = missing_older || wrong_key.is_some();
-        let asked = |epoch: &u64| missing.epochs.get(epoch).copied().unwrap_or_default();
+        let asked = |epoch: &u64| missing.epochs.get(epoch).map_or((0, 0), |a| (a.times, a.at));
         let due = |epoch: &u64| match asked(epoch) {
             (0, _) => 0,
             (n, _) if n < ASKS_FOR_EPOCH && !otherwise => 0,
@@ -156,10 +235,16 @@ impl Engine {
         let newest_due = lacking.iter().rev().find(|e| due(e) <= now).copied();
         if !otherwise && newest_due.is_none() {
             missing.ask_at = lacking.iter().map(due).min();
+            if missing.newly_in_vain(&lacking) {
+                self.fail(Some(channel), IN_VAIN);
+            }
             return;
         }
         if missing.spent >= SAVED_UP {
             missing.ask_at = Some(missing.back_at);
+            if missing.newly_in_vain(&lacking) {
+                self.fail(Some(channel), IN_VAIN);
+            }
             return;
         }
         // Keys below those held without a gap, or up to the newest epoch a
@@ -174,10 +259,15 @@ impl Engine {
         };
         // Keys that failed came from the members who offered them, and who
         // answered without a key lacks it: any other reader answers.
-        let again = newest_due.is_some_and(|e| asked(&e).0 > 0);
         let mut not_from = failed_from;
-        if again {
-            not_from.extend(missing.answered_by.iter().copied());
+        let asked_for = |e: &&u64| below.is_none_or(|below| **e < below);
+        if let Some(newest) = lacking.iter().rev().find(asked_for) {
+            if let Some(asked) = missing.epochs.get(newest) {
+                not_from.extend(asked.without.iter().copied());
+            }
+            if group.has_key_for(channel, *newest) {
+                not_from.extend(group.vouchers(channel, *newest));
+            }
         }
         if silent && not_from.is_empty() {
             // Whoever took the request on never answered. A request that
@@ -185,18 +275,18 @@ impl Engine {
             // on; this device's own key is no member's, so none is left out.
             not_from.insert(self.device.device_key());
         }
-        for epoch in lacking {
-            if below.is_none_or(|below| epoch < below) {
-                let (times, at) = missing.epochs.entry(epoch).or_default();
-                *times = times.saturating_add(1);
-                *at = now;
-            }
+        for epoch in lacking.iter().filter(asked_for) {
+            let asked = missing.epochs.entry(*epoch).or_default();
+            asked.times = asked.times.saturating_add(1);
+            asked.at = now;
         }
         if missing.spent == 0 {
             missing.back_at = now + ASK_BACK_MS;
         }
         missing.spent += 1;
         missing.asked_at = Some(now);
+        missing.asked_below = below;
+        missing.named = not_from.clone();
         missing.ask_at = Some(now + SILENCE_MS);
         let not_from: Vec<_> = not_from.into_iter().collect();
         let (secret, request) = self.device.keyring_request_not_from(below, &not_from);
@@ -227,5 +317,37 @@ impl Engine {
             }
             self.ask_keyring(channel, false, None, BTreeSet::new());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::engine;
+    use comvoip_core::encryption::{Head, HeldKey};
+
+    #[test]
+    fn a_key_that_failed_to_open_a_message_leaves_it_lacking_until_one_is_confirmed() {
+        let e = engine();
+        let head = Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let mut group = e.device.create_group(7, 5, head).unwrap();
+        let offered = HeldKey {
+            epoch: 3,
+            key: [1; 32],
+            vouched_by: vec![e.identity()],
+            unchecked: false,
+        };
+        group.adopt_channel_keys(7, vec![offered]);
+        let mut missing = MissingKeys::default();
+        missing.note(1, 3, false);
+        assert_eq!(missing.lacking(&group, 7), BTreeSet::new());
+        missing.note(1, 3, true);
+        assert_eq!(missing.lacking(&group, 7), BTreeSet::from([3]));
+        assert_eq!(missing.may_open(&group, 7), Vec::<u64>::new());
+        group.adopt_channel_keys(7, vec![HeldKey::confirmed(3, [2; 32])]);
+        assert_eq!(missing.lacking(&group, 7), BTreeSet::new());
     }
 }

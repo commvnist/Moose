@@ -236,6 +236,19 @@ pub struct Readers {
     pub history: BTreeSet<PublicKey>,
 }
 
+/// What a page of another member's keys brought
+/// ([`Device::accept_keyring_page`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyringTaken {
+    /// How many keys were new.
+    pub added: usize,
+    /// The epochs they are offered for.
+    pub epochs: BTreeSet<u64>,
+    /// The lowest epoch the page reached: the sender may hold keys below
+    /// it. 0 when nothing was left out.
+    pub reached: u64,
+}
+
 impl Readers {
     /// Whether these readers differ from `earlier` in the devices entitled
     /// or the identities allowed history: whether the entries between the
@@ -1365,6 +1378,18 @@ impl Device {
         delivery: &Opened,
         readers: &Readers,
     ) -> Result<usize, EncryptionError> {
+        let taken = self.accept_keyring_page(group, secret, delivery, readers)?;
+        Ok(taken.added)
+    }
+
+    /// [`Device::accept_keyring`], answering what the page brought.
+    pub fn accept_keyring_page(
+        &self,
+        group: &mut Group,
+        secret: &KeyringSecret,
+        delivery: &Opened,
+        readers: &Readers,
+    ) -> Result<KeyringTaken, EncryptionError> {
         let Some(pb::content::Kind::KeyringDelivery(d)) = &delivery.content.kind else {
             return Err(EncryptionError::Malformed);
         };
@@ -1393,7 +1418,13 @@ impl Device {
             .channels
             .get_mut(&delivery.channel)
             .ok_or(EncryptionError::NotCarried(delivery.channel))?;
-        let mut added = 0;
+        // A page ends early only where the next epoch's keys didn't fit.
+        let full = keyring.keys.len() + MAX_HELD > MAX_KEYRING_KEYS;
+        let mut taken = KeyringTaken::default();
+        if full {
+            let lowest = keyring.keys.iter().map(|k| k.epoch).min();
+            taken.reached = lowest.unwrap_or(0);
+        }
         for k in keyring.keys {
             let key: [u8; 32] = k
                 .key
@@ -1404,10 +1435,11 @@ impl Device {
                 continue;
             }
             if carried.offer(k.epoch, delivery.identity, key) {
-                added += 1;
+                taken.added += 1;
+                taken.epochs.insert(k.epoch);
             }
         }
-        Ok(added)
+        Ok(taken)
     }
 
     /// The whole MLS store, for the caller to keep encrypted at rest.

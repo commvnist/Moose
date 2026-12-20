@@ -3889,6 +3889,61 @@ impl Meddler {
             .unwrap();
     }
 
+    /// Answers each request for keys stored in the channel (whose group is
+    /// its own) and not in `answered` with a key made up for `step`.
+    async fn mislead(
+        &mut self,
+        channel: u64,
+        step: u64,
+        answered: &mut std::collections::BTreeSet<u64>,
+    ) {
+        self.follow(channel).await;
+        let entries = self.raw.entries().await.unwrap();
+        let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
+        let ask = pb::GetHistory {
+            channel,
+            limit: 100,
+            ..Default::default()
+        };
+        let Ok(Reply::Messages(page)) = self.raw.request(Request::GetHistory(ask)).await else {
+            panic!("no history");
+        };
+        for m in page.messages.iter().filter(|m| m.control) {
+            let group = self.group.as_mut().unwrap();
+            let start = group.start();
+            group.uncarry(channel);
+            let key = comvoip_core::keys::random_bytes();
+            let made_up = comvoip_core::encryption::HeldKey::confirmed(step, key);
+            group.carry(channel, start, start, vec![made_up]);
+            let Ok(request) = group.open(&m.envelope) else {
+                continue;
+            };
+            let asks = matches!(
+                request.content.kind,
+                Some(pb::content::Kind::KeyringRequest(_))
+            );
+            if !asks || !answered.insert(m.id) {
+                continue;
+            }
+            // Named as one whose keys aren't wanted, it stays silent.
+            let Ok(answer) = self.device.answer_keyring(group, &request, &readers, 0) else {
+                continue;
+            };
+            let envelope = self
+                .device
+                .seal(group, answer, None, now_ms() / 1000)
+                .unwrap();
+            let send = pb::SendMessage {
+                channel,
+                epoch: group.epoch(),
+                envelope,
+                control: true,
+                ..Default::default()
+            };
+            self.raw.request(Request::SendMessage(send)).await.unwrap();
+        }
+    }
+
     /// Replaces the group by one that no device can join.
     async fn replace_by_nothing(&mut self, channel: u64) {
         let epoch = self.commits(channel, 0).await.epoch;
@@ -4208,6 +4263,41 @@ async fn texts_and_replies_missed_in_gaps_all_day_are_read() {
     }
 }
 
+/// A member answers each request first, with a key they made up for a step
+/// in the gap at which nothing was said; the others find every request
+/// taken.
+#[tokio::test]
+async fn made_up_keys_for_other_steps_do_not_keep_a_missed_text_from_being_read() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let device = owner_peer.engine.device_key();
+    let mut packages = vec![];
+    for _ in 0..3 {
+        packages.push(meddler.claim(device).await);
+    }
+    bob_peer.double.refuse_keyring_claims = usize::MAX;
+    meddler.renew(general, device, &packages[0], false).await;
+    let silent = meddler.group.as_ref().unwrap().epoch();
+    meddler.renew(general, device, &packages[1], false).await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    bob_peer.send(general, "while out").await;
+    meddler.renew(general, device, &packages[2], true).await;
+    let mut misled = std::collections::BTreeSet::new();
+    for _ in 0..6 {
+        pass(&mut owner_peer, &mut bob_peer, 0).await;
+        meddler.mislead(general, silent, &mut misled).await;
+    }
+    assert!(!misled.is_empty(), "nothing was asked");
+    assert!(owner_peer.heard("while out"), "{:?}", owner_peer.events);
+    assert_eq!(told_of_missing_keys(&owner_peer), 0);
+}
+
+/// How often `peer` was told that nobody has the keys to what it missed.
+fn told_of_missing_keys(peer: &Peer) -> usize {
+    let told = |e: &&Event| matches!(e, Event::Failed { message, .. } if message.contains("can't be read yet"));
+    peer.events.iter().filter(told).count()
+}
+
 /// Nobody answers for hours; then one does, but only another device's
 /// claim, which goes unused, reaches the server.
 #[tokio::test]
@@ -4232,6 +4322,7 @@ async fn an_unanswered_request_for_keys_is_made_again_now_and_then() {
     assert_eq!((made[0], made[11]), (1, 1), "{made:?}");
     assert_eq!((made[12], made[23]), (2, 2), "{made:?}");
     assert!(!owner_peer.heard("while out"));
+    assert_eq!(told_of_missing_keys(&owner_peer), 1);
 
     bob_peer.double.drop_control = false;
     bob_peer.double.refuse_keyring_claims = usize::MAX;
