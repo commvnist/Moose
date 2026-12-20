@@ -2066,19 +2066,6 @@ ul.reports {
   box-shadow: var(--shadow-overlay);
 }
 
-.toast {
-  position: fixed;
-  bottom: var(--space-16);
-  left: 50%;
-  transform: translateX(-50%);
-  padding: var(--space-8) var(--space-16);
-  border-radius: var(--corner-8);
-  background: var(--canvas);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow-overlay);
-  z-index: 50;
-}
-
 /* Verifying contacts */
 .verified {
   display: inline-flex;

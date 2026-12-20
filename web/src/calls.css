@@ -809,7 +809,7 @@ button.primary.accept {
   }
 }
 
-/* Above the composer, whose height it is told (Ringing.tsx). */
+/* Above the composer, whose height it is told (ui/clear.ts). */
 .ringing {
   position: fixed;
   right: var(--space-16);

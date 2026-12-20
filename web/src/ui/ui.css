@@ -94,10 +94,11 @@ small.warning {
   color: var(--warning);
 }
 
-/* What was done, said at the window's foot for a moment. */
+/* What was done, said at the window's foot for a moment, above the
+   composer, whose height it is told (clear.ts). */
 .sayings {
   position: fixed;
-  inset: auto 0 var(--space-24);
+  inset: auto 0 calc(var(--space-16) + var(--clear, 0px));
   width: fit-content;
   max-width: calc(100vw - var(--space-32));
   margin: 0 auto;

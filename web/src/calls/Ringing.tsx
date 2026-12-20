@@ -7,65 +7,19 @@ import type { ConversationTab } from "../protocol";
 import { client } from "../session";
 import { startRing } from "../sounds";
 import { Avatar } from "../ui/Avatar";
+import { useClear } from "../ui/clear";
 import { calls, setRings, useCall } from "./live";
 import { useView } from "./view";
 import "../calls.css";
-
-/// Keeps the card above what people press while it shows: what stands below
-/// a log (the composer, with what is attached or replied to) and a call's
-/// controls. The card alone moves.
-function useClear() {
-  const card = useRef<HTMLElement>(null);
-  // A call that fills the window brings its controls to the foot of it.
-  useView();
-  // After every render, since the app may have opened another page.
-  useLayoutEffect(() => {
-    const at = card.current;
-    if (!at) return;
-    const logs = [...document.querySelectorAll(".messages")];
-    const controls = [...document.querySelectorAll(".stage-foot")];
-    const place = () => {
-      at.removeAttribute("data-low");
-      let own = at.getBoundingClientRect();
-      let top = innerHeight;
-      const clear = (e: Element | undefined) => {
-        const r = e?.getBoundingClientRect();
-        if (r && r.height > 0 && r.left < own.right && r.right > own.left) top = Math.min(top, r.top);
-      };
-      for (const log of logs) {
-        let below = log.nextElementSibling;
-        while (below && below.getBoundingClientRect().height === 0) below = below.nextElementSibling;
-        clear(below ?? undefined);
-      }
-      controls.forEach(clear);
-      const gap = parseFloat(getComputedStyle(at).right);
-      // The picture goes first where the card is too high to stand above.
-      if (own.height + 2 * gap > top) {
-        at.setAttribute("data-low", "");
-        own = at.getBoundingClientRect();
-      }
-      // On a screen still too low for both, the whole card shows.
-      const room = innerHeight - own.height - 2 * gap;
-      at.style.setProperty("--clear", `${Math.max(0, Math.min(innerHeight - top, room))}px`);
-    };
-    place();
-    // A log gives way to whatever grows below it.
-    const size = new ResizeObserver(place);
-    for (const e of [...logs, ...controls]) size.observe(e);
-    addEventListener("resize", place);
-    return () => {
-      size.disconnect();
-      removeEventListener("resize", place);
-    };
-  });
-  return card;
-}
 
 /// A conversation's call rings for a minute after it starts, until this
 /// account joins it on any device or declines it: a direct call on any
 /// device, a group's here.
 export function Ringing({ conversations }: { conversations: ConversationTab[] }) {
-  const card = useClear();
+  const card = useRef<HTMLElement>(null);
+  useClear(card);
+  // A call that fills the window brings its controls to the foot of it.
+  useView();
   const live = useCall((v) => v.call?.where);
   const liveTitle = useCall((v) => v.call?.title);
   // Calls that no longer ring here, by conversation and start.

@@ -160,7 +160,11 @@ test("a move that fails is told to whoever asked, with its settings closed or op
   await expect(page.getByText("Moving Book club to there.example…")).toBeVisible();
   await page.keyboard.press("Escape");
   await answer("This community didn't move. Why.");
-  await expect(page.getByText("Book club: This community didn't move. Why.")).toBeVisible();
+  const said = page.getByText("Book club: This community didn't move. Why.");
+  await expect(said).toBeVisible();
+  const foot = (box: { y: number; height: number } | null) => box!.y + box!.height;
+  const clear = async () => (await page.locator(".composer").boundingBox())!.y - foot(await said.boundingBox());
+  await expect.poll(clear, "it stands clear above the composer").toBeGreaterThan(0);
   await settings();
   await expect(page.getByRole("alert")).toHaveText("This community didn't move. Why.");
   await page.getByRole("button", { name: "Try again" }).click();

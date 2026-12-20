@@ -3,6 +3,7 @@
 
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { REPORTED } from "../protocol";
+import { useClear } from "./clear";
 
 type Kind =
   /// Something didn't work. Say what, and what to do about it.
@@ -39,8 +40,9 @@ const put = (next: typeof told) => {
   for (const listener of listeners) listener();
 };
 
-/// Says `text` at the window's foot for a few seconds: for what is done and
-/// needs no answer, where the screen itself doesn't show it.
+/// Says `text` at the window's foot, clear of what people type in, for a
+/// few seconds: for what is done and needs no answer, where the screen
+/// itself doesn't show it.
 export function say(text: string) {
   clearTimeout(timer);
   put({ text });
@@ -65,6 +67,7 @@ export function Sayings() {
     if (region.matches(":popover-open")) region.hidePopover?.();
     region.showPopover?.();
   }, [now]);
+  useClear(ref);
   // The region is always there: one added with its text may not be read out.
   return (
     <div ref={ref} role="status" className="sayings" popover="manual">

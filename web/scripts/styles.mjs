@@ -86,7 +86,7 @@ const sheets = [
   "desktop/src/picker/picker.css",
 ].filter((f) => f !== SOURCE);
 const named = new Set([...tokens.matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1]));
-const code = readdirSync(at("web/src"), { recursive: true }).filter((f) => f.endsWith(".tsx")).map((f) => [`web/src/${f.replaceAll("\\", "/")}`, read(`web/src/${f}`)]);
+const code = readdirSync(at("web/src"), { recursive: true }).filter((f) => /\.tsx?$/.test(f)).map((f) => [`web/src/${f.replaceAll("\\", "/")}`, read(`web/src/${f}`)]);
 for (const [, text] of code) for (const m of text.matchAll(/setProperty\(\s*"(--[\w-]+)"/g)) named.add(m[1]);
 const blank = (css) => css.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " "));
 for (const path of sheets) for (const m of blank(read(path)).matchAll(/(--[\w-]+)\s*:/g)) named.add(m[1]);
