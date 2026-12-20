@@ -1668,11 +1668,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       <ConnectionBanner connection={screen.connection} />
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-      {screen.warning && (
-        <div className="banner" role="status">
-          {screen.warning}
-        </div>
-      )}
+      {screen.warning && <AccountWarning warning={screen.warning} />}
     </>
   );
   return (
@@ -2151,6 +2147,26 @@ function Account({ name, address }: { name: string; address: string }) {
         <SettingsIcon size={16} />
       </button>
     </footer>
+  );
+}
+
+/// A standing problem with the account. The app hears once it is on screen:
+/// on a phone the list may hide it, and some are said only once.
+function AccountWarning({ warning }: { warning: string }) {
+  const line = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const seen = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      seen.disconnect();
+      void client.request({ op: "warningSeen", warning });
+    });
+    seen.observe(line.current!);
+    return () => seen.disconnect();
+  }, [warning]);
+  return (
+    <div className="banner" role="status" ref={line}>
+      {warning}
+    </div>
   );
 }
 
@@ -3471,11 +3487,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
       {/* Without its messages yet, its page says so itself. */}
       {open?.view?.community && <ConnectionBanner connection={open.connection} />}
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-      {screen.warning && (
-        <div className="banner" role="status">
-          {screen.warning}
-        </div>
-      )}
+      {screen.warning && <AccountWarning warning={screen.warning} />}
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
       )}

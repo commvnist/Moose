@@ -610,9 +610,12 @@ const UNKEPT = ["unkept", "unkept@2"] as const;
 const ASIDE = "unopened";
 /// Beside those, the ones the person was told of.
 const ASIDE_TOLD = `${ASIDE}/told`;
-/// Set while `Store.forget` deletes the messages after the account, which
-/// the next start does if the app ends first.
+/// Set until the messages of an account no longer here are deleted, which
+/// the next start does if this one can't.
 const FORGETTING = "forgetting";
+/// How long deleting them may take before the app goes on without kept
+/// messages: another tab may never let go of them.
+const FORGET_WAIT_MS = 5000;
 /// One tab at a time changes the drafts, each only its own.
 const DRAFTS_LOCK = "comvoip-drafts";
 
@@ -873,19 +876,16 @@ export class Store {
       "encrypt",
       "decrypt",
     ]);
-    // Not between another tab's reading of the drafts and its writing.
-    await navigator.locks.request(DRAFTS_LOCK, () =>
-      this.exclusive(async () => {
-        // Only if no other tab set a lock meanwhile.
-        await this.guarded(null, (s) => {
-          // Proofs of a lock forgotten since, sealed under its key.
-          s.delete(AUTHS);
-          return s.put(lock, "lock");
-        });
-        this.lock = lock;
-        this.key = key;
-      }),
-    );
+    await this.exclusive(async () => {
+      // Only if no other tab set a lock meanwhile.
+      await this.guarded(null, (s) => {
+        // Proofs of a lock forgotten since, sealed under its key.
+        s.delete(AUTHS);
+        return s.put(lock, "lock");
+      });
+      this.lock = lock;
+      this.key = key;
+    });
     await this.rekey(key, history);
     await this.noteAuths(auths);
   }
@@ -1047,9 +1047,10 @@ export class Store {
     const old = lock.rekeying!;
     const queued = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(QUEUED.account));
     const beside = queued && (await unseal<Beside>(old, queued).catch(() => null));
-    let account: { was: string; now: string } | null = null;
-    for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS, UNKEPT]) {
-      const sealed = await call<Sealed | Unkept | undefined>(this.db, "readonly", (s) => s.get(before));
+    const unkept = await call<Unkept | undefined>(this.db, "readonly", (s) => s.get(UNKEPT[0]));
+    const rest = unkept && (await unseal<Unwritten[]>(old, unkept).catch(() => null));
+    for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS]) {
+      const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch(async (error: unknown) => {
           // Without one saved since, this is the account: it stays where it
@@ -1059,15 +1060,16 @@ export class Store {
           console.error(`comvoip: ${before} didn't open while re-keying; set aside:`, error);
           return undefined;
         });
-        const again: Sealed | Unkept | null = value === undefined ? null : await seal(key, value);
-        if (before === "account" && again) account = { was: mark(sealed), now: mark(again) };
-        if (again && "of" in sealed) {
-          (again as Unkept).of = account && sealed.of === account.was ? account.now : sealed.of;
-        }
-        // The texts beside the account move with it.
+        const again = value === undefined ? null : await seal(key, value);
+        // The texts beside the account move with it, and the messages the
+        // history hasn't written: apart from it they are out of date.
         const texts =
           again && before === "account" && beside?.after === mark(sealed)
             ? await seal(key, { ...beside, after: mark(again) } satisfies Beside)
+            : null;
+        const waiting: Unkept | null =
+          again && before === "account" && rest && unkept?.of === mark(sealed)
+            ? { ...(await seal(key, rest)), of: mark(again) }
             : null;
         await this.guarded(lock.generation, (s) => {
           const now = s.get(before);
@@ -1080,11 +1082,14 @@ export class Store {
             else if (kept.result === undefined) {
               s.put(again, after);
               if (texts) s.put(texts, QUEUED["account@2"]);
+              if (waiting) s.put(waiting, UNKEPT[1]);
             }
             s.delete(before);
             if (before !== "account") return;
             if (queued && beside === null) s.put(queued, aside(QUEUED.account, queued));
             s.delete(QUEUED.account);
+            if (unkept && rest === null) s.put(unkept, aside(UNKEPT[0], unkept));
+            s.delete(UNKEPT[0]);
           };
           return kept;
         });
@@ -1231,18 +1236,46 @@ export class Store {
     this.history?.end();
     this.history = null;
     this.carrying = null;
-    await this.finishForgetting();
+    await this.finishForgetting().catch((error: unknown) => {
+      console.error("comvoip: the messages kept aren't deleted yet; the next start goes on with it:", error);
+    });
     // The places push notifications name (worker.ts, nameToken).
     indexedDB.deleteDatabase("comvoip-push");
   }
 
-  /// Deletes the messages of an account forgotten here, where that didn't
-  /// end yet. Only that says they may go: an account that isn't found may
-  /// be one that couldn't be read.
+  /// Deletes the messages of an account no longer here, where that didn't
+  /// end yet. Only its mark says they may go: an account that isn't found
+  /// may be one that couldn't be read. Throws while they may still be there.
   async finishForgetting(): Promise<void> {
     if (!(await call(this.db, "readonly", (s) => s.get(FORGETTING)))) return;
-    await History.erase();
+    await inTime(History.erase());
     await call(this.db, "readwrite", (s) => s.delete(FORGETTING));
+  }
+
+  /// Deletes any messages here before an account made now: they are another
+  /// account's, and don't say whose. Answers the history to go on with, from
+  /// `open` where the one there can't be emptied, or null for none: then
+  /// the next start deletes them before it opens any.
+  async newHistory(open: () => Promise<History>): Promise<History | null> {
+    // Not where another tab made an account and set a lock.
+    await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(true, FORGETTING)));
+    try {
+      if (!this.history) throw new Error("The kept messages aren't open.");
+      await inTime(this.history.clear());
+      await call(this.db, "readwrite", (s) => s.delete(FORGETTING));
+      return this.history;
+    } catch (error) {
+      console.error("comvoip: couldn't empty the kept messages; deleting them whole:", error);
+    }
+    this.history?.end();
+    this.history = null;
+    try {
+      await this.finishForgetting();
+      return await inTime(open());
+    } catch (error) {
+      console.error("comvoip: couldn't delete the kept messages; going on without any:", error);
+      return null;
+    }
   }
 
   /// The names of drafts and messages not sent that were set aside and the
@@ -1499,6 +1532,14 @@ interface Beside {
 /// each time, by every version of the app.
 function mark(sealed: Sealed): string {
   return sealed.iv.join();
+}
+
+/// `promise`, or a failure when it takes longer than `FORGET_WAIT_MS`.
+function inTime<T>(promise: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("It takes too long.")), FORGET_WAIT_MS);
+    promise.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 }
 
 /// Where `sealed`, kept under `name`, goes when it doesn't open.
@@ -1876,7 +1917,7 @@ export class History {
     this.run(what, async () => {
       const all = take();
       if (this.failed.length > 0) {
-        this.failed.push(...all.filter((each) => this.unkept.has(each)));
+        this.waitBehind(all);
         return;
       }
       let rest: () => Promise<void>;
@@ -1899,9 +1940,15 @@ export class History {
     }).catch(() => undefined);
   }
 
+  /// Puts `all` among those that couldn't be written, in the order they were
+  /// handed over, less what `forget` took out meanwhile.
+  private waitBehind(all: Unwritten[]) {
+    const failed = new Set([...this.failed, ...all]);
+    this.failed = [...this.unkept.keys()].filter((each) => failed.has(each));
+  }
+
   private tryAgain(all: Unwritten[]) {
-    // Less what `forget` took out meanwhile.
-    this.failed.push(...all.filter((each) => this.unkept.has(each)));
+    this.waitBehind(all);
     if (this.ended || this.failed.length === 0) return;
     const [first, most] = KEEP_AGAIN_MS;
     this.again = setTimeout(
@@ -2014,7 +2061,14 @@ export class History {
     this.failed = [];
     return this.run("forget every message", async () => {
       await this.follow();
-      await this.remove(IDBKeyRange.lowerBound([]));
+      await transaction(this.db, "readwrite", async (tx) => {
+        const meta = tx.objectStore(META);
+        tx.objectStore(MESSAGES).clear();
+        meta.put(0, BYTES);
+        // It may name a lock that went with that account.
+        if (this.generation === null) meta.delete(GENERATION);
+        else meta.put(this.generation, GENERATION);
+      });
       await this.index.clear();
     });
   }
