@@ -146,9 +146,8 @@ async fn accept_over_stored(
             // key, except an account's here: its own document does, since
             // anyone with the identity key could join naming another.
             let _ = k.offer_document(s);
-            let held =
-                identity::verify_document(s).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-            if !k.follows_from(&held) && holds_account(pool, &held.identity_key).await? {
+            let follows = identity::verify_document(s).is_ok_and(|held| k.follows_from(&held));
+            if !follows && holds_account(pool, &document.identity_key).await? {
                 k = KnownIdentity::first_seen(s)
                     .map_err(|e| ServerError::Corrupt(e.to_string()))?;
             }
