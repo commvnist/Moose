@@ -1199,6 +1199,7 @@ async fn current(
     let stage = if landed {
         Stage::Landed
     } else {
+        app.waited.heard_of(from);
         resume(app, id).await?;
         if copied && (replica || !lacks_now(app, id, from).await?) {
             Stage::Ready

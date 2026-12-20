@@ -121,6 +121,9 @@ doesn't exist.
   the copy is interrupted or the server is short of room. Missing files are
   fetched later, and a conversation doesn't move to a copy that still lacks
   some.
+- **A conversation moved off a server that was just down is open again
+  within seconds.** It could stay closed for up to five minutes, the longer
+  the server had been away.
 
 ### Security
 

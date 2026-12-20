@@ -245,6 +245,7 @@ impl PeerHeader {
                 return Err(unknown("a peer request its sender's key didn't sign"));
             }
         }
+        app.waited.heard_of(&self.from);
         Ok(self.from.clone())
     }
 }
