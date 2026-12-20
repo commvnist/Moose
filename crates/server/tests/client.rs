@@ -9683,6 +9683,88 @@ async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelop
     );
 }
 
+/// Submits `change` by `who` and returns its sequence.
+async fn submitted(client: &mut Client, who: &Person, change: Change) -> u64 {
+    let entry = client.entry(&who.identity, change).await;
+    client.submit(entry).await.unwrap().sequence
+}
+
+/// Gives `member` a role with `permissions`; returns the entry's sequence.
+async fn given_role(admin: &mut Client, owner: &Person, member: &Person, permissions: u64) -> u64 {
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "Helpers".into(),
+        permissions,
+        ..Default::default()
+    });
+    let role = submitted(admin, owner, role).await;
+    let give = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: member.id().to_vec(),
+        roles: vec![role],
+    });
+    submitted(admin, owner, give).await
+}
+
+/// Of a message sent sealed only the apps know who wrote it. A moderator
+/// who wrote one and changed keys since gets no copy of its report, and
+/// doesn't see one an older app sealed to them all the same.
+#[tokio::test]
+async fn a_moderator_who_changed_keys_doesnt_see_the_report_of_their_own_message() {
+    use comvoip_core::permissions::Permissions;
+    use comvoip_core::report;
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let manage = Permissions::MANAGE_MESSAGES.0;
+    let given = given_role(&mut admin, &owner, &alice, manage).await;
+    alongside(&mut owner_peer, alice_peer.at_head(given)).await;
+    alice_peer.engine.set_sealed_sending(true);
+    alice_peer.send(general, "sealed spam").await;
+    let text = alongside(&mut alice_peer, owner_peer.text(general, "sealed spam")).await;
+    assert_eq!(sealed_texts(&server).await, 1);
+
+    let (keys, statement) = changed_keys(&alice);
+    let (device, seal) = report::verify_report_key(&report::report_key(&keys.device)).unwrap();
+    let new = keys.identity.public();
+    let mut alice_peer = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    // Until her new device has given the server its report key too.
+    let settled = alice_peer.run_for(Duration::from_secs(4));
+    alongside(&mut owner_peer, settled).await;
+    assert!(owner_peer.engine.community().unwrap().is_member(&new));
+
+    let now = owner_peer.clock();
+    owner_peer
+        .engine
+        .report(general, text.id, pb::ReportReason::Spam, "", now);
+    let reported = owner_peer.until(|e| matches!(e, Event::Reported { .. }));
+    alongside(&mut alice_peer, reported).await;
+    let copies: Vec<(i64, i64, Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT space, report, device, sealed FROM report_copies")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    let [(space, id, to, sealed)] = copies.as_slice() else {
+        panic!("one copy expected, got {}", copies.len())
+    };
+    assert_eq!(*to, owner.device.public().to_vec());
+
+    let body = report::open(&owner.device, sealed).unwrap();
+    sqlx::query("INSERT INTO report_copies (space, report, device, sealed) VALUES ($1, $2, $3, $4)")
+        .bind(space)
+        .bind(id)
+        .bind(device.to_vec())
+        .bind(report::seal(&seal, &body))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    alice_peer.events.clear();
+    alice_peer.engine.fetch_reports(true);
+    let listed = alice_peer.until(|e| matches!(e, Event::Reports(_)));
+    let listed = alongside(&mut owner_peer, listed).await;
+    assert_eq!(listed, Event::Reports(vec![]));
+}
+
 #[tokio::test]
 async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;

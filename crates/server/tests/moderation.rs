@@ -1040,3 +1040,41 @@ async fn who_wrote_a_message_neither_sees_nor_closes_reports_of_it_and_others_se
     assert!(closed[0].closed_at > 0);
     assert!(all(&mut alice_client).await.is_empty());
 }
+
+/// Of a message sent sealed the server doesn't know who wrote it: a
+/// moderator given no copy of its report, as its author, can't close it.
+#[tokio::test]
+async fn a_moderator_given_no_copy_of_a_report_cant_close_it() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, alice, mut alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "Moderators".into(),
+        permissions: Permissions::MANAGE_MESSAGES.0,
+        ..Default::default()
+    });
+    let role = owner_client.submit_change(&owner.identity, role).await;
+    let give = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: alice.id().to_vec(),
+        roles: vec![role],
+    });
+    owner_client.submit_change(&owner.identity, give).await;
+    let message = alice_client
+        .send_text(channel, epoch, vec![1; 32], false, vec![])
+        .await
+        .unwrap()
+        .id;
+    sqlx::query("UPDATE messages SET sender_device = '' WHERE id = $1")
+        .bind(message as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    owner_client
+        .report(channel, message, &[&owner])
+        .await
+        .unwrap();
+    let id = owner_client.reports().await[0].id;
+    let close = Request::CloseReport(pb::CloseReport { id });
+    let err = alice_client.ok(close).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+}

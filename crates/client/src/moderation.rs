@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use comvoip_core::community::{Id, VERIFICATION_WAIT_SECONDS, Verification};
+use comvoip_core::community::{Community, Id, VERIFICATION_WAIT_SECONDS, Verification};
 use comvoip_core::encryption::{VerifiedSealed, verify_sealed};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
@@ -20,6 +20,13 @@ use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, client_frame::Request};
 
 use crate::{Engine, Event, Pending};
+
+/// The member who wrote the sealed message `sealed`, by the key they hold
+/// now: they may have changed it since.
+fn author_now(c: &Community, sealed: &[u8]) -> Option<PublicKey> {
+    let written = verify_sealed(sealed).ok()?;
+    c.member_with_key(&written.identity).ok()
+}
 
 /// Moderation state of one engine.
 #[derive(Debug, Default)]
@@ -293,7 +300,7 @@ impl Engine {
     /// Who wrote the message isn't one of them.
     pub(crate) fn report_to(&mut self, filing: Filing, sealed: Vec<u8>, keys: Vec<pb::Signed>) {
         let Some(c) = &self.community else { return };
-        let author = verify_sealed(&sealed).ok().map(|m| m.identity);
+        let author = author_now(c, &sealed);
         let mut by_moderator: BTreeMap<PublicKey, Vec<(u64, PublicKey, [u8; 32])>> =
             BTreeMap::new();
         for signed in &keys {
@@ -426,11 +433,14 @@ impl Engine {
     }
 
     /// The open reports came: each is opened with this device's key and
-    /// checked against the server's record of the message it names.
+    /// checked against the server's record of the message it names. One of
+    /// this member's own message is left out: an older app may have sealed
+    /// a copy to them all the same.
     pub(crate) fn reports(&mut self, listed: Vec<pb::Report>) {
+        let me = self.identity();
         let reports = listed
             .into_iter()
-            .map(|r| {
+            .filter_map(|r| {
                 let mut report = Report {
                     id: r.id,
                     channel: r.channel,
@@ -447,9 +457,13 @@ impl Engine {
                     Ok(body) => body,
                     Err(e) => {
                         report.problem = Some(e.to_string());
-                        return report;
+                        return Some(report);
                     }
                 };
+                let c = self.community.as_ref();
+                if c.and_then(|c| author_now(c, &body.sealed_message)) == Some(me) {
+                    return None;
+                }
                 report.reason = body.reason();
                 report.comment = body.comment.clone();
                 let listed = Listed {
@@ -503,7 +517,7 @@ impl Engine {
                     }
                     Err(e) => report.problem = Some(e),
                 }
-                report
+                Some(report)
             })
             .collect();
         self.events.push(Event::Reports(reports));

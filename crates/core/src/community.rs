@@ -2307,7 +2307,7 @@ impl Community {
     /// The member whose identity has, or once had, this key. Statements
     /// name the key they act on, so finding their subject needs no
     /// signature checks; the subject's own rules then verify the statement.
-    fn member_with_key(&self, identity_key: &PublicKey) -> Result<PublicKey, EntryError> {
+    pub fn member_with_key(&self, identity_key: &PublicKey) -> Result<PublicKey, EntryError> {
         if self.members.contains_key(identity_key) {
             return Ok(*identity_key);
         }
