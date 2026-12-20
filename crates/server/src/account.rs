@@ -1194,8 +1194,9 @@ async fn create_account(
         .execute(&mut *tx)
         .await?;
     }
-    // A new account's document lists the one device making it.
-    let device = document.devices.first().map(|d| d.device_key);
+    // The device making the account was added to its document last, after
+    // those that an account moving here had at its old home.
+    let device = document.devices.last().map(|d| d.device_key);
     let token = new_session(&mut tx, name, device).await?;
     tx.commit().await?;
     Ok(SessionBody {
@@ -1825,6 +1826,48 @@ pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
         name,
         identity_key: B64.encode(key),
     }))
+}
+
+/// The device a session is of, by its public key (unpadded base64url).
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SessionDevice {
+    pub device_key: String,
+}
+
+/// `PUT /v1/account/session`: names the device the asking session is of,
+/// which the account's document must list. A server up to 0.6.2 named
+/// another for an account that moved here.
+pub async fn session_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SessionDevice>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let device = device_key(Some(&body.device_key))?.ok_or_else(Failure::malformed)?;
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let listed = identity::verify_document(&stored).is_ok_and(|d| d.device(&device).is_ok());
+    if !listed {
+        return Err(Failure::bad_request(
+            "Your account doesn't list this device. Sign in again on it.",
+        ));
+    }
+    sqlx::query("UPDATE account_sessions SET device_key = $2 WHERE token_hash = $1")
+        .bind(bearer_hash(&headers)?)
+        .bind(device.to_vec())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn sign_out(

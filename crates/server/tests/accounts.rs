@@ -3164,6 +3164,63 @@ async fn a_device_whose_sign_in_ended_or_that_was_removed_gives_no_new_address()
     assert_eq!(sign_in(away(5)).await, here);
 }
 
+/// Alice's account came here by a move: its document lists the device of
+/// her old home first, then the one that moved it. Then she moves on, and
+/// this server is told as apps up to 0.6.2 tell it: that device signs in
+/// to the gateway with the moved document.
+#[tokio::test]
+async fn an_account_that_moved_here_is_followed_when_it_moves_on() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let mover = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&alice.recovery.to_display()).unwrap(),
+    };
+    let here = format!("alice@{DOMAIN}");
+    let phone = [mover.device.public()];
+    let made = password_register_with(
+        &http,
+        "alice",
+        "pw",
+        move_proof(&alice, &alice.document(1, vec![]), "alice", now()),
+        moved_account(
+            &document_listing(&alice, &here, 2, &phone, &alice.recovery),
+            "keys/vault",
+        ),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{made:?}");
+    let token = made.body["token"].as_str().unwrap();
+    let move_on = async |address: &str, version| {
+        let away = document_listing(&alice, address, version, &phone, &alice.recovery);
+        let (_, signed_in) = Client::login_with(&server, &mover, away).await;
+        signed_in.unwrap();
+        served_document(&http, "alice").await.address.to_string()
+    };
+    let first = "alice@elsewhere.example";
+    assert_eq!(move_on(first, 3).await, first);
+
+    // A session made here by 0.6.2 names the other device, until its own
+    // says which it is; one the account doesn't list is no answer.
+    sqlx::query("UPDATE account_sessions SET device_key = $1 WHERE name = 'alice'")
+        .bind(alice.device.public().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let second = "alice@third.example";
+    assert_eq!(move_on(second, 4).await, first);
+    let name_device = async |device: PublicKey| {
+        let body = json!({ "device_key": B64.encode(device.to_vec()) });
+        http.put_as("/v1/account/session", token, body).await.status
+    };
+    assert_eq!(name_device(SigningKey::generate().public()).await, 400);
+    assert_eq!(move_on(second, 4).await, first);
+    assert_eq!(name_device(phone[0]).await, 204);
+    assert_eq!(move_on(second, 4).await, second);
+}
+
 /// The log here knows Alice, but no document of hers is stored: as after
 /// her community moved here from another server.
 #[tokio::test]
