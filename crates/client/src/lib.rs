@@ -1034,7 +1034,10 @@ pub enum Keep {
     /// kept too: the server forgets one that is deleted, and would store
     /// it again.
     Queued,
-    /// The whole state: what goes out is a commit, a log entry or a key
+    /// The whole state at once, though nothing waits for it: keys were
+    /// deleted here, and stay on disk until the next save.
+    Now,
+    /// The whole state, first: what goes out is a commit, a log entry or a key
     /// package, and a reload that had forgotten it could never read the
     /// channel again; or a message brought a key or a profile no server
     /// tells again.
@@ -4088,6 +4091,7 @@ impl Engine {
                 s.unordered = false;
                 s.busy = false;
                 self.moved_on(slot);
+                self.keep(Keep::Now);
                 self.sync_slot(slot);
             }
             (
@@ -5378,11 +5382,13 @@ impl Engine {
 
     fn forget_packages(&mut self, sets: usize) {
         let since = self.now.saturating_sub(SETS_KEPT_FOR);
-        if let Err(e) = self.device.forget_packages(sets, since, self.now) {
-            self.fail(
+        match self.device.forget_packages(sets, since, self.now) {
+            Ok(0) => {}
+            Ok(_) => self.keep(Keep::Soon),
+            Err(e) => self.fail(
                 None,
                 format!("Old encryption keys couldn't be deleted ({e})."),
-            );
+            ),
         }
     }
 
@@ -6054,6 +6060,7 @@ impl Engine {
                 if sent == commit.commit {
                     group.merge_own_commit(&self.device)?;
                     last = Some(commit.epoch);
+                    self.keep(Keep::Now);
                     continue;
                 }
                 group.discard_own_commit(&self.device)?;
@@ -6109,6 +6116,9 @@ impl Engine {
                 self.slot_readers_at(slot, h.sequence)
                     .ok_or(EncryptionError::UnknownHead)
             });
+            if result.is_ok() {
+                self.keep(Keep::Now);
+            }
             let s = self.slots.get_mut(&slot).expect("present");
             s.group = Some(group);
             let by = match result {
@@ -6375,6 +6385,7 @@ impl Engine {
         if let Some(group) = s.group.take() {
             Self::keep_keys(&mut self.channels, &group);
             group.delete(&self.device)?;
+            self.keep(Keep::Now);
         }
         self.unready(slot);
         self.try_welcomes(slot, Candidate::of(commit).into_iter().collect());
@@ -6456,6 +6467,8 @@ impl Engine {
                 this.device.join_at(welcome, tree, candidate.head, readers)
             }
         };
+        // Opening a welcome uses up the key package it was made with.
+        self.keep(Keep::Now);
         match joined {
             // The group must be the one the ordered commit names, standing
             // where the server ordered it, or its epochs would name others'

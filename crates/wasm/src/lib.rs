@@ -1915,6 +1915,7 @@ impl Session {
             Keep::Nothing => "nothing",
             Keep::Soon => "soon",
             Keep::Queued => "queued",
+            Keep::Now => "now",
             Keep::State => "state",
         };
         js_sys::Reflect::set(&out, &"keep".into(), &keep.into())

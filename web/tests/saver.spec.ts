@@ -56,7 +56,7 @@ function set(soonMs = 1_000_000) {
   const log: string[] = [];
   const saver = new Saver(io, () => log.push("soon failed"), soonMs);
   let state = "joined";
-  const took = (keep: "nothing" | "soon" | "queued" | "state", name: string, texts: string[] = []) =>
+  const took = (keep: "nothing" | "soon" | "queued" | "now" | "state", name: string, texts: string[] = []) =>
     saver.took(
       saver,
       "a",
@@ -234,4 +234,17 @@ test("a log entry doesn't overtake a text that still waits", async () => {
   await before;
   for (let i = 0; i < 3; i++) await disk.step();
   expect(log).toEqual(["commit", "text", "leave"]);
+});
+
+test("deleted keys leave the disk at once, in one write for all that came together, and nothing waits", async () => {
+  const { disk, log, took, become } = set();
+  took("soon", "question");
+  took("now", "after one commit");
+  took("now", "after another");
+  expect(log).toEqual(["question", "after one commit", "after another"]);
+  become("without the old keys");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await disk.step();
+  expect([disk.whole, disk.state]).toEqual([1, "without the old keys"]);
+  await expect(disk.step()).rejects.toThrow("Nothing is being written.");
 });

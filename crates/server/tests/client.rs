@@ -10427,6 +10427,54 @@ async fn a_package_claimed_before_the_device_published_others_still_adds_it() {
     alongside(&mut owner_peer, bob_peer.text(general, "you are in")).await;
 }
 
+#[tokio::test]
+async fn a_commit_received_is_saved_at_once_as_it_deleted_keys() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    // Only the owner may send, so every commit is the owner's.
+    let (mut owner_client, _) = Client::login(&server, &owner).await;
+    let read_only = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            comvoip_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+    });
+    let entry = owner_client.entry(&owner.identity, read_only).await;
+    owner_client.submit(entry).await.unwrap();
+    let settle = Duration::from_millis(500);
+    alongside(&mut bob_peer, owner_peer.run_for(settle)).await;
+    // How many epochs' keys Bob holds: one more with each commit.
+    let epochs = |p: &Peer| -> usize {
+        let state = pb::ClientState::decode(p.engine.snapshot().as_slice()).unwrap();
+        let channels = state.saved_groups.iter().flat_map(|g| &g.channels);
+        channels.map(|c| c.epoch_keys.len()).sum()
+    };
+    let before = epochs(&bob_peer);
+
+    // The owner's second device is added by a commit of the owner's.
+    let second = SigningKey::generate();
+    let document = document_listing(&owner, &[&owner.device, &second], 2);
+    let mut second_peer =
+        Peer::connect(&server, keys_for(&owner, &second, document), Intent::SignIn).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let kept = alongside(&mut owner_peer, async {
+        alongside(&mut second_peer, async {
+            loop {
+                assert!(tokio::time::Instant::now() < deadline, "no commit came");
+                bob_peer.flush().await;
+                bob_peer.step(deadline).await;
+                if epochs(&bob_peer) > before {
+                    return bob_peer.engine.take_keep();
+                }
+            }
+        })
+        .await
+    })
+    .await;
+    assert!(kept >= Keep::Now, "{kept:?}");
+}
+
 /// How far a text got before the app closed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Closed {

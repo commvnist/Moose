@@ -8,10 +8,11 @@
 // which also says which of them the server has taken.
 // What else changed, a reload learns again from the server: that is saved
 // soon after, once for a burst. A log entry isn't left to that: it may name
-// the servers to turn to when this one is gone.
+// the servers to turn to when this one is gone. Nor is a change that deleted
+// keys, which stay on disk until then.
 
 /// What an engine asks to have saved (the engine's `Keep`).
-export type Keep = "nothing" | "soon" | "queued" | "state";
+export type Keep = "nothing" | "soon" | "queued" | "now" | "state";
 
 /// A text queued, or done with, since its place was last saved whole: the
 /// engine's bytes, base64url.
@@ -60,6 +61,8 @@ export class Saver {
   private behind = false;
   private texts: QueuedText[] = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /// How long `timer` was set for.
+  private wait = 0;
 
   constructor(
     private readonly disk: Disk,
@@ -85,7 +88,7 @@ export class Saver {
       this.save().then(send, failed);
       return;
     }
-    if (keep !== "nothing") this.soon();
+    if (keep !== "nothing") this.soon(keep === "now" ? 0 : this.soonMs);
     // What asks for a whole save from here on goes after this, so it can't
     // join one that comes before.
     if (texts.length > 0 || this.running > 0) this.next = null;
@@ -134,11 +137,18 @@ export class Saver {
     this.timer = null;
   }
 
-  private soon() {
-    this.timer ??= setTimeout(() => {
+  /// Saves everything in `ms`, or sooner if that is due already. 0 takes
+  /// in what else has arrived by then.
+  private soon(ms: number) {
+    if (this.timer) {
+      if (ms >= this.wait) return;
+      clearTimeout(this.timer);
+    }
+    this.wait = ms;
+    this.timer = setTimeout(() => {
       this.timer = null;
       this.save().catch(this.soonFailed);
-    }, this.soonMs);
+    }, ms);
   }
 
   private async whole() {
