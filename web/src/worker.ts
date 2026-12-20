@@ -115,8 +115,13 @@ import {
   PROFILE_PICTURE_TYPES,
   PROFILE_STATUS_MAX,
   shownInline,
+  SOUND_TYPES,
+  VIDEO_TYPES,
   REPORTED,
 } from "./protocol";
+import { Sent } from "./changes";
+import { roomFor } from "./pictures";
+import { Reading } from "./reading";
 import { takesNaming } from "./threads";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
 import {
@@ -257,7 +262,6 @@ const readCopies = new Map<string, { host: string; space: string }>();
 const seeking = new Map<string, { at: string; left: string[] }>();
 /// Connections opened only to look for or read such copies, by host.
 const copyConns = new Set<string>();
-let pendingKey = 0;
 
 /// Another tab set this device's lock: this one's key is gone, so the
 /// page reloads into the unlock screen rather than writing what the new
@@ -440,6 +444,7 @@ function emptyScreen(host: string): Screen {
     uploads: [],
     ready: [],
     earlier: [],
+    spans: {},
     inviteLink: null,
     callCheck: false,
     recovery: null,
@@ -932,33 +937,43 @@ async function moveCommunity(to: string) {
   }
 }
 
+const sentToPage = new Sent();
+let pushing = false;
+
+/// Tells the page what changed, once for all that happens in one go.
 function push() {
+  if (pushing) return;
+  pushing = true;
+  queueMicrotask(pushNow);
+}
+
+function pushNow() {
+  if (!pushing) return;
+  pushing = false;
   markSeen();
   const c = conns.get(active);
   const screen = c?.screen ?? emptyScreen(active);
   wantProfiles(c?.screen.view ?? null);
   const servers = tabs();
   const home = homeScreen();
-  postMessage({
-    type: "screen",
-    screen: {
-      ...screen,
-      badges: c ? badges(c.host, c).channels : {},
-      host: active,
-      servers,
-      uploads: uploadsFor(active),
-      inviteLink: saved?.servers[active]?.inviteLink ?? null,
-      callCheck: saved?.servers[active]?.callCheck === true,
-      recovery: saved?.recovery ?? null,
-      warning: listWarning,
-      // With no community shown (none at home), Home is.
-      atHome: atHome || !saved?.servers[active],
-      home,
-      notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
-      contacts: contacts(),
-      copies: communityCopies(c),
-    },
+  const changed = sentToPage.change({
+    ...screen,
+    badges: c ? badges(c.host, c).channels : {},
+    host: active,
+    servers,
+    uploads: uploadsFor(active),
+    inviteLink: saved?.servers[active]?.inviteLink ?? null,
+    callCheck: saved?.servers[active]?.callCheck === true,
+    recovery: saved?.recovery ?? null,
+    warning: listWarning,
+    // With no community shown (none at home), Home is.
+    atHome: atHome || !saved?.servers[active],
+    home,
+    notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
+    contacts: contacts(),
+    copies: communityCopies(c),
   });
+  if (changed) postMessage({ type: "screen", change: changed } satisfies Push);
 }
 
 // -- The engine -------------------------------------------------------------
@@ -1151,7 +1166,8 @@ type EngineEvent =
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
   | { type: "uploadRefused"; handle: number; message: string }
-  | { type: "failed"; channel: number | null; message: string }
+  /// `text`: the words of a message given up, where one was.
+  | { type: "failed"; channel: number | null; message: string; text: string | null }
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
@@ -1561,7 +1577,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.channel === null && joinRefused(c, kept, event.message)) return;
         screen.notice = event.message;
         screen.failures += 1;
-        if (event.channel !== null) sendFailed(screen, event.channel);
+        if (event.channel !== null) sendFailed(screen, event.channel, event.text);
         changed = true;
         break;
       case "notice":
@@ -1643,8 +1659,7 @@ function notice(
         "This server may be tracking who sends: it gave another member different keys for sending without signing in.";
       break;
     case "invalidState": {
-      const m = screen.messages[event.channel]?.find((x) => x.id === event.id);
-      if (m) m.invalidState = true;
+      change(screen.messages[event.channel], event.id, { invalidState: true });
       break;
     }
     case "trust":
@@ -1661,6 +1676,29 @@ function notice(
       break;
     }
   }
+}
+
+/// Where a message of this id is in `list`, or would go.
+function placeIn(list: ChatMessage[], id: number): number {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (list[mid].id < id) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/// Changes a shown message. It becomes another object: the page is sent the
+/// messages that are no longer the ones it has (changes.ts).
+function change(list: ChatMessage[] | undefined, id: number, fields: Partial<ChatMessage & Pick<KeptMessage, "shown">>) {
+  if (!list) return;
+  const at = placeIn(list, id);
+  const was = list[at];
+  if (was?.id !== id) return;
+  list[at] = { ...was, ...fields };
+  if (judged.has(was)) judged.add(list[at]);
 }
 
 /// Shows `m` at `where`, unless shown already; answers whether it was new.
@@ -1687,19 +1725,17 @@ function addMessage(
     }),
   );
   const list = (screen.messages[m.channel] ??= []);
-  const shown = list.find((x) => x.id === m.id);
+  const at = placeIn(list, m.id);
+  const shown = list[at]?.id === m.id ? list[at] : undefined;
   if (shown) {
     // A page of history counts a thread's replies anew, and names a
     // message kept by an app that kept no hashes.
-    if (m.replies !== undefined) {
-      shown.replies = m.replies;
-      shown.lastReplyAt = m.lastReplyAt;
+    if (m.replies !== undefined && (m.replies !== shown.replies || m.lastReplyAt !== shown.lastReplyAt)) {
+      change(list, m.id, { replies: m.replies, lastReplyAt: m.lastReplyAt });
     }
     // Only the message it kept: a server handing out another under its
     // id names no reply or pin to it.
-    if (takesNaming(shown, m)) {
-      Object.assign(shown, placement(m));
-    }
+    if (takesNaming(shown, m)) change(list, m.id, placement(m));
     return false;
   }
   const message: ChatMessage = {
@@ -1709,7 +1745,7 @@ function addMessage(
     sentAt: m.sentAt,
     serverTime: m.serverTime,
     text: m.text,
-    attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
+    attachments: m.attachments.map(shownFile),
     ...(m.invalidState ? { invalidState: true } : {}),
     ...placement(m),
     ...rich(m),
@@ -1718,10 +1754,6 @@ function addMessage(
     ...(m.webhook != null ? { webhook: m.webhook } : {}),
     ...(m.commandFor ? { commandFor: m.commandFor } : {}),
   };
-  // Messages mostly arrive in order; insert the rare late one in place.
-  let i = list.length;
-  while (i > 0 && list[i - 1].id > m.id) i--;
-  list.splice(i, 0, message);
   if (sentHere && screen.view && m.sender === screen.view.me && !m.reaction && !m.edit) {
     const p = screen.pending.findIndex(
       (x) =>
@@ -1730,8 +1762,13 @@ function addMessage(
         x.text === m.text &&
         x.files.length === m.attachments.length,
     );
-    if (p >= 0) screen.pending.splice(p, 1);
+    if (p >= 0) {
+      const [sent] = screen.pending.splice(p, 1);
+      outgoing.delete(sent.key);
+      message.sentKey = sent.key;
+    }
   }
+  list.splice(at, 0, message);
   return true;
 }
 
@@ -1774,13 +1811,11 @@ const KEEP_HISTORY = import.meta.env.VITE_COMVOIP_LOCAL_HISTORY !== "0";
 /// engine's first page of history, so a community of many channels opens
 /// holding no more than it did.
 const KEPT_FIRST = 50;
-/// Kept messages added by each "Show earlier messages".
-const KEPT_PAGE = 200;
 
 /// A community's or conversation's session, as its kept messages need it.
 interface Keeper {
   session: Session | null;
-  screen: Pick<Screen, "messages" | "pending" | "earlier"> & { view: View | null };
+  screen: Pick<Screen, "messages" | "pending" | "earlier" | "spans"> & { view: View | null };
   /// The session whose kept messages were shown, so a new one shows them
   /// again.
   keptFor: Session | null;
@@ -1857,10 +1892,7 @@ function received(
     ...(event.webhook != null ? { webhook: event.webhook } : {}),
     ...(event.commandFor ? { commandFor: event.commandFor } : {}),
     attachments: event.attachments.map((a) => ({
-      blob: a.blob,
-      name: a.name,
-      type: a.type,
-      size: a.size,
+      ...shownFile(a),
       readSecret: a.readSecret,
       key: a.key,
       paddedSize: a.paddedSize ?? 0,
@@ -1883,7 +1915,7 @@ function received(
       );
       extra.push({
         ...m,
-        attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
+        attachments: m.attachments.map(shownFile),
       });
     }
     return null;
@@ -1899,7 +1931,8 @@ function received(
     return null;
   }
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
-  if (target && edits(m, target)) target.shown = { text: m.text, by: m.id };
+  if (target && edits(m, target)) change(list, target.id, { shown: { text: m.text, by: m.id } });
+  readings.get(k.screen.messages)?.get(m.channel)?.arrived(m);
   const place = placeOf(where, k);
   if (place) history!.keep(place, m);
   return m;
@@ -1946,6 +1979,7 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
   k.screen.messages[channel] = list.filter((m) => !gone.includes(m.id));
   const loaded = k.screen.loaded;
   if (loaded?.[channel]) loaded[channel] = loaded[channel].filter((m) => !gone.includes(m.id));
+  for (const x of gone) readings.get(k.screen.messages)?.get(channel)?.forget(x);
   const place = placeOf(where, k);
   // First, while each message is still kept to name them: its edits and
   // reactions kept but not loaded.
@@ -1965,7 +1999,8 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
     const secret = fileSecrets.get(where, channel, id, index);
     return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key, paddedSize: secret.paddedSize ?? 0 }] : [];
   });
-  history!.keep(place, { ...m, attachments });
+  const { sentKey: _, ...kept } = m;
+  history!.keep(place, { ...kept, attachments });
 }
 
 /// Shows what this device kept for `k`'s current session, once its root
@@ -1984,31 +2019,62 @@ function showKept(where: string, k: Keeper) {
     k.screen.earlier = earlier;
     judgeHeld(k);
     push();
+    countViewed();
   });
 }
 
-/// Shows the kept messages of `channel` before those shown.
-async function showEarlier(where: string, k: Keeper, channel: number) {
-  const session = k.session;
+/// Counts what is kept before the messages of the channel shown, which is
+/// how the page knows that there are any to read back to.
+function countViewed() {
+  const { place, channel } = viewing;
+  if (place === null || channel === null) return;
+  const k = place.includes("/") ? findSpace(place) : conns.get(place);
+  if (k) void readingOf(place, k, channel)?.count();
+}
+
+/// What someone has read back in each channel, by the record its messages
+/// are in: a session made anew starts a new one.
+const readings = new WeakMap<object, Map<number, Reading>>();
+
+function readingOf(where: string, k: Keeper, channel: number): Reading | null {
+  const messages = k.screen.messages;
+  let all = readings.get(messages);
+  if (!all) readings.set(messages, (all = new Map()));
+  const made = all.get(channel);
+  if (made) return made;
   const place = placeOf(where, k);
+  const list = messages[channel];
   // Kept pages go by the channel's own messages; a thread's replies are
   // newer than their root.
-  const first = k.screen.messages[channel]?.find((m) => !m.thread);
-  if (!history || !place || !first) return;
-  const { messages, more } = await history.earlier(place, channel, first.id, KEPT_PAGE);
-  if (k.session !== session) return;
-  for (const m of messages) {
-    if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
-  }
-  k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
-  judgeHeld(k);
-  push();
+  const first = list?.find((m) => !m.thread);
+  if (!history || !place || !first) return null;
+  const reading = new Reading(
+    {
+      history,
+      place,
+      channel,
+      list: () => messages[channel] ?? [],
+      setList: (list) => (messages[channel] = list),
+      add: (m) => {
+        if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
+      },
+      readTo: () => saved?.read?.[where]?.channels[channel] ?? Infinity,
+      live: () => k.screen.messages === messages,
+      changed: (span) => {
+        k.screen.spans[channel] = span;
+        k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(span.before > 0 ? [channel] : []);
+        judgeHeld(k);
+        push();
+      },
+    },
+    first.id,
+  );
+  all.set(channel, reading);
+  return reading;
 }
 
 /// The newest matches a search answers.
 const SEARCH_LIMIT = 50;
-/// The most kept messages shown at once to reach a search's match.
-const JUMP_MAX = 5_000;
 
 /// Searches what this device kept of `where`'s current session: a
 /// community's, or a conversation's.
@@ -2031,30 +2097,6 @@ async function search(where: string, conversation: boolean, k: Keeper | null | u
     SEARCH_LIMIT,
     (h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text),
   );
-}
-
-/// Shows the kept messages of `channel` from message `id` to those shown,
-/// so a search's match can be scrolled to. Answers false when there are
-/// too many between to show.
-async function showFrom(where: string, k: Keeper, channel: number, id: number): Promise<boolean> {
-  const session = k.session;
-  const place = placeOf(where, k);
-  const shown = k.screen.messages[channel] ?? [];
-  if (!history || !place) return false;
-  if (shown.some((m) => m.id === id)) return true;
-  const before = shown[0]?.id ?? Number.MAX_SAFE_INTEGER;
-  if (id > before) return false;
-  const messages = await history.between(place, channel, id, before, JUMP_MAX);
-  if (!messages) return false;
-  const { more } = await history.earlier(place, channel, id, 0);
-  if (k.session !== session) return false;
-  for (const m of messages) {
-    if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
-  }
-  k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
-  judgeHeld(k);
-  push();
-  return messages.some((m) => m.id === id);
 }
 
 function newConn(host: string, into = conns, key = host): Conn {
@@ -2146,6 +2188,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   for (const w of [...wanted]) if (w.startsWith(`${c.host}#`)) wanted.delete(w);
   c.screen.ready = [];
   c.screen.earlier = [];
+  c.screen.spans = {};
   c.screen.view = JSON.parse(session.view(Date.now())) as View;
   showKept(c.host, c);
   if (c.socket) {
@@ -2382,6 +2425,7 @@ function hostCommunity(
       uploads: [],
       ready: [],
       earlier: [],
+    spans: {},
       notice: null,
       banner: null,
       failures: 0,
@@ -2551,6 +2595,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   c.screen.messages = {};
   c.screen.ready = [];
   c.screen.earlier = [];
+  c.screen.spans = {};
   hostCommunity(c, kept.at, null, null, session);
 }
 
@@ -2657,6 +2702,7 @@ function forgetLeft(c: Conn) {
     forgetKept(c.host);
     c.screen.messages = {};
     c.screen.earlier = [];
+    c.screen.spans = {};
     void persist();
   }
 }
@@ -2724,13 +2770,20 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
   for (const [key, list] of Object.entries(k.screen.messages)) {
     const channel = Number(key);
     const last = marks.channels[channel];
+    if (known) {
+      list.forEach((m, i) => {
+        if (m.mention !== undefined) return;
+        const mention = m.sender !== me && k.session!.mentions_me(channel, m.sender, m.text, Date.now());
+        list[i] = { ...m, mention };
+        if (judged.has(m)) judged.add(list[i]);
+      });
+    }
     let badge: Badge | null = null;
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i];
       if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
       // Reactions and edits change messages already counted.
       if (m.sender === me || m.reaction || m.edit) continue;
-      if (m.mention === undefined && known) m.mention = k.session!.mentions_me(channel, m.sender, m.text, Date.now());
       badge ??= out.channels[channel] = { count: 0, mentions: 0 };
       badge.count += 1;
       if (m.mention) badge.mentions += 1;
@@ -2738,11 +2791,6 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
     if (badge) {
       out.count += badge.count;
       out.mentions += badge.mentions;
-    }
-    if (known) {
-      for (const m of list) {
-        if (m.mention === undefined) m.mention = m.sender !== me && k.session!.mentions_me(channel, m.sender, m.text, Date.now());
-      }
     }
   }
   return out;
@@ -2898,16 +2946,86 @@ function wakeAll() {
 /// A file as a message carries it, with what fetches and opens it.
 /// paddedSize: what the file was padded to before sealing, absent or 0 for one
 /// sent unpadded.
-type ArrivedFile = FileInfo & { readSecret: string; key: string; paddedSize?: number };
+type ArrivedFile = FileInfo & { readSecret: string; key: string; paddedSize?: number; width?: number; height?: number };
+
+/// What the page is told of a file. The size its sender's app gave is read
+/// here, once, as the room to keep for it.
+function shownFile(a: Pick<ArrivedFile, "blob" | "name" | "type" | "size" | "room" | "width" | "height">): FileInfo {
+  const room = a.room ?? roomFor(a.width, a.height);
+  return { blob: a.blob, name: a.name, type: a.type, size: a.size, ...(room ? { room } : {}) };
+}
 
 /// The secrets of each file messages shown carry, by blob; they stay in
 /// this worker, and the page names a file by its blob alone.
 const fileSecrets = new FileSecrets();
 
-/// Marks `channel`'s pending messages as not sent. The engine gives up the
-/// files of a text it drops.
-function sendFailed(screen: { pending: PendingMessage[] }, channel: number) {
-  for (const p of screen.pending) if (p.channel === channel) p.failed = true;
+/// Marks the message of `channel` the engine gave up as not sent: the
+/// oldest on its way that says `text`. Those behind it still go. The engine
+/// gives up its files too.
+function sendFailed(screen: { pending: PendingMessage[] }, channel: number, text: string | null) {
+  if (text === null) return;
+  const p = screen.pending.find((x) => x.channel === channel && !x.failed && x.text === text);
+  if (p) p.failed = true;
+}
+
+/// Messages on their way and what they were made of, by their key, to send
+/// them once more when they fail.
+const outgoing = new Map<string, { request: Extract<Request, { op: "send" }>; where: string; files: Upload[] }>();
+
+/// Hands a message to the engine, its files uploaded.
+function deliverMessage(request: Extract<Request, { op: "send" }>, where: string, files: Upload[]) {
+  const target = sessionOf(where);
+  if (!target) throw new Problem("Not connected yet.");
+  const attachments = files.map((u) => ({
+    blob: u.blob,
+    readSecret: u.secret,
+    key: u.key,
+    name: u.name,
+    type: u.type,
+    size: u.size,
+    ...(u.pixels ?? {}),
+  }));
+  const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
+  const title = request.title?.trim() ?? "";
+  const text = request.text.trim();
+  if (request.replyTo || request.emoji?.length || request.previews?.length) {
+    const message = {
+      kind: "text",
+      text,
+      attachments,
+      replyTo: request.replyTo?.id,
+      targetRef: request.replyTo?.ref,
+      emoji: request.emoji ?? [],
+      previews: request.previews ?? [],
+      thread,
+      title,
+    };
+    target.session.send_content(request.channel, JSON.stringify(message), Date.now());
+  } else {
+    target.session.send_placed(request.channel, thread ? JSON.stringify(thread) : "", title, text, JSON.stringify(attachments), Date.now());
+  }
+  target.flush();
+}
+
+/// Sends a message that failed once more. Its files went with it, so they
+/// are uploaded again first.
+async function retrySend(key: string) {
+  const sent = outgoing.get(key);
+  const screen = sent && sessionOf(sent.where)?.screen;
+  const pending = screen?.pending.find((p) => p.key === key);
+  if (!sent || !pending || !pending.failed) return;
+  pending.failed = false;
+  push();
+  try {
+    const files = sent.files.map((u) => newUpload(u.where, u.channel, u.file, u.pixels));
+    await Promise.all(files.map((u) => putUpload(u)));
+    sent.files = files;
+    deliverMessage(sent.request, sent.where, files);
+  } catch (e) {
+    pending.failed = true;
+    screen!.notice = e instanceof Error ? e.message : String(e);
+  }
+  push();
 }
 
 /// A file in a composer: `where` is the server's host or the
@@ -2919,6 +3037,9 @@ interface Upload {
   name: string;
   type: string;
   size: number;
+  file: File;
+  /// A picture's or video's width and height.
+  pixels?: { width: number; height: number };
   key: string;
   secret: string;
   readHash: string;
@@ -2935,13 +3056,19 @@ const uploads = new Map<string, Upload>();
 const uploadWaits = new Map<string, (answer: { blob: string; token: string } | { message: string }) => void>();
 let progressTimer: ReturnType<typeof setTimeout> | null = null;
 
+/// An upload as the page is told of it, before a message carries it.
+function unplaced(u: Upload): Omit<FileInfo, "blob"> {
+  const { blob: _, ...file } = shownFile({ ...u, blob: "", ...(u.pixels ?? {}) });
+  return file;
+}
+
 function uploadsFor(where: string): UploadChip[] {
   return [...uploads.values()]
     .filter((u) => u.where === where)
     .map((u) => ({
       id: u.id,
       channel: u.channel,
-      name: u.name,
+      ...unplaced(u),
       sent: u.sent,
       total: u.total,
       ready: u.blob !== null && u.put === null && u.sent >= u.total,
@@ -2977,65 +3104,70 @@ function uploadAnswered(
   answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message });
 }
 
-/// Starts sealing and uploading `file`; answers its id at once.
-function attach(where: string, channel: number, file: File): string {
-  if (!sessionOf(where)) throw new Problem("Not connected yet.");
+function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"]): Upload {
   const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
-  const u: Upload = {
+  return {
     id: crypto.randomUUID(),
     where,
     channel,
     name: file.name || "file",
     type: file.type,
     size: file.size,
+    file,
+    ...(pixels ? { pixels } : {}),
     ...keys,
     blob: null,
     sent: 0,
     total: attachment_sealed_len(file.size),
     put: null,
   };
+}
+
+/// Starts sealing and uploading `file`; answers its id at once.
+function attach(where: string, channel: number, file: File, pixels?: Upload["pixels"]): string {
+  if (!sessionOf(where)) throw new Problem("Not connected yet.");
+  const u = newUpload(where, channel, file, pixels);
   uploads.set(u.id, u);
   push();
-  void upload(u, file);
+  void upload(u);
   return u.id;
 }
 
-async function upload(u: Upload, file: File) {
+/// Seals and uploads `u`; `gone` tells that it is no longer wanted.
+async function putUpload(u: Upload, gone = () => false): Promise<void> {
+  const target = sessionOf(u.where);
+  if (!target) throw new Error("Not connected yet.");
+  const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
+  const answered = new Promise<{ blob: string; token: string } | { message: string }>((resolve) =>
+    uploadWaits.set(`${u.where}#${handle}`, resolve),
+  );
+  target.flush();
+  // Sealed only once the server takes it, so a file over the limit is
+  // refused before any of it is read.
+  const answer = await answered;
+  if ("message" in answer) throw new Error(answer.message);
+  u.blob = answer.blob;
+  // Removed while the server made room for it.
+  if (gone()) return removeBlob(u);
+  const sealed = await sealFile(u.file, u.key);
+  if (gone()) return removeBlob(u);
+  const url = `${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`;
+  const put = putSealed(url, answer.token, sealed, (sent) => {
+    u.sent = Math.min(sent, u.total);
+    progressTimer ??= setTimeout(() => {
+      progressTimer = null;
+      push();
+    }, 200);
+  });
+  u.put = put.abort;
+  await put.done;
+  u.put = null;
+  u.sent = u.total;
+}
+
+async function upload(u: Upload) {
   try {
-    const target = sessionOf(u.where);
-    if (!target) throw new Error("Not connected yet.");
-    const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
-    const answered = new Promise<{ blob: string; token: string } | { message: string }>((resolve) =>
-      uploadWaits.set(`${u.where}#${handle}`, resolve),
-    );
-    target.flush();
-    // Sealed only once the server takes it, so a file over the limit is
-    // refused before any of it is read.
-    const answer = await answered;
-    if ("message" in answer) throw new Error(answer.message);
-    u.blob = answer.blob;
-    if (!uploads.has(u.id)) {
-      // Removed while the server made room for it.
-      removeBlob(u);
-      return;
-    }
-    const sealed = await sealFile(file, u.key);
-    if (!uploads.has(u.id)) {
-      removeBlob(u);
-      return;
-    }
-    const url = `${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`;
-    const put = putSealed(url, answer.token, sealed, (sent) => {
-      u.sent = Math.min(sent, u.total);
-      progressTimer ??= setTimeout(() => {
-        progressTimer = null;
-        push();
-      }, 200);
-    });
-    u.put = put.abort;
-    await put.done;
-    u.put = null;
-    u.sent = u.total;
+    await putUpload(u, () => !uploads.has(u.id));
     push();
   } catch (e) {
     u.put = null;
@@ -3099,7 +3231,7 @@ async function fetchFile(where: string, channel: number, message: number, index:
     throw new Problem(e instanceof WrongLength ? UNOPENABLE : "The download was cut off. Try again.");
   }
   try {
-    const type = shownInline(f.type, f.size) ? f.type : "application/octet-stream";
+    const type = shownInline(f.type, f.size) || SOUND_TYPES.includes(f.type) || VIDEO_TYPES.includes(f.type) ? f.type : "application/octet-stream";
     return cutToSize(openFile(sealed, f.key, type), f.size, type);
   } catch {
     throw new Problem(UNOPENABLE);
@@ -3148,6 +3280,7 @@ function openSpace(key: string) {
       uploads: [],
       ready: [],
       earlier: [],
+    spans: {},
       notice: null,
       banner: null,
       failures: 0,
@@ -3216,6 +3349,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.earlier = [];
+  s.screen.spans = {};
   s.screen.view = JSON.parse(s.session.view(Date.now())) as View;
   notePeople(s);
   showKept(s.key, s);
@@ -3401,7 +3535,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         screen.notice = isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
         screen.failures += 1;
         if (event.type === "admissionRefused") s.refused = true;
-        if (event.type === "failed" && event.channel !== null) sendFailed(screen, event.channel);
+        if (event.type === "failed" && event.channel !== null) sendFailed(screen, event.channel, event.text);
         if (event.type === "failed" && event.channel === null && !acting) {
           if (RACED.test(event.message)) raced = true;
           else dropped = true;
@@ -3958,10 +4092,20 @@ function conversationCall(view: View | null): ConversationCall | null {
   };
 }
 
+/// When `e` was last written in, else when it came on the list, in Unix
+/// seconds.
+function lastWritten(e: ConversationEntry): number {
+  const lists = Object.values(findSpace(e.conversation)?.screen.messages ?? {});
+  return Math.max(e.addedAt / 1000, ...lists.map((l) => l.at(-1)?.serverTime ?? 0));
+}
+
 function homeScreen(): HomeScreen | null {
   if (!saved) return null;
   const waiting = new Set(saved.outbox.map((o) => o.recipient));
   const conversations = present(saved.conversations).filter((e) => saved!.spaces[e.conversation]);
+  // The one last written in first, as this device knows them.
+  const wrote = new Map(conversations.map((e) => [e, lastWritten(e)]));
+  conversations.sort((a, b) => wrote.get(b)! - wrote.get(a)!);
   const shown = selected ? conversations.find((e) => e.conversation === selected) : undefined;
   const s = shown ? findSpace(shown.conversation) : null;
   let conversation: ConversationScreen | null = null;
@@ -4652,6 +4796,7 @@ function giveWay(from: Conn, s: Space, domain: string, space: string) {
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.earlier = [];
+  s.screen.spans = {};
   s.moving?.(null);
   s.moving = null;
   const to = connAt(s, host);
@@ -7614,6 +7759,20 @@ function shown(): Conn {
   return c;
 }
 
+/// The newest message read of each channel as it was last opened, by
+/// `place#channel`: opening it reads the rest.
+const openedAt = new Map<string, number | null>();
+
+function keeperOf(request: { conversation?: string }): Keeper | null | undefined {
+  return request.conversation ? findSpace(request.conversation) : conns.get(active);
+}
+
+/// The reading of the channel a request names.
+function reading(request: { conversation?: string; channel: number }): Reading | null {
+  const k = keeperOf(request);
+  return k ? readingOf(request.conversation ?? active, k, request.channel) : null;
+}
+
 async function serve(request: Request): Promise<unknown> {
   await ready;
   switch (request.op) {
@@ -7892,48 +8051,45 @@ async function serve(request: Request): Promise<unknown> {
       if (files.some((u) => !u.blob || u.sent < u.total || u.put)) {
         throw new Problem("Wait for your files to finish uploading.");
       }
-      const attachments = JSON.stringify(
-        files.map((u) => ({ blob: u.blob, readSecret: u.secret, key: u.key, name: u.name, type: u.type, size: u.size })),
-      );
-      const pending: PendingMessage = {
-        key: ++pendingKey,
-        channel: request.channel,
-        ...(request.thread ? { thread: request.thread.id } : {}),
-        text,
-        files: files.map((u) => u.name),
-        failed: false,
-      };
       const held = request.conversation ? keyChangeIn(request.conversation) : null;
       if (held?.hold) throw new Problem(`${held.name}'s safety number changed. Read the notice above before you send.`);
       const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
       for (const u of files) uploads.delete(u.id);
-      target.screen.pending.push(pending);
+      target.screen.pending.push({
+        key: request.key,
+        channel: request.channel,
+        ...(request.thread ? { thread: request.thread.id } : {}),
+        text,
+        at: Math.floor(Date.now() / 1000),
+        files: files.map(unplaced),
+        ...(request.replyTo ? { replyTo: request.replyTo.id } : {}),
+        ...(request.emoji?.length ? { emoji: request.emoji } : {}),
+        ...(request.previews?.length ? { previews: request.previews } : {}),
+        failed: false,
+      });
       target.screen.notice = null;
-      if (request.replyTo || request.emoji?.length || request.previews?.length) {
-        const message = {
-          kind: "text",
-          text,
-          attachments: JSON.parse(attachments) as unknown,
-          replyTo: request.replyTo?.id,
-          targetRef: request.replyTo?.ref,
-          emoji: request.emoji ?? [],
-          previews: request.previews ?? [],
-          thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
-          title: request.title?.trim() ?? "",
-        };
-        target.session.send_content(request.channel, JSON.stringify(message), Date.now());
-      } else {
-        target.session.send_placed(
-          request.channel,
-          request.thread ? JSON.stringify({ id: request.thread.id, hash: request.thread.hash }) : "",
-          request.title?.trim() ?? "",
-          text,
-          attachments,
-          Date.now(),
-        );
+      outgoing.set(request.key, { request, where, files });
+      try {
+        deliverMessage(request, where, files);
+      } catch (e) {
+        // Not taken: the page says so of the row it drew.
+        outgoing.delete(request.key);
+        target.screen.pending = target.screen.pending.filter((p) => p.key !== request.key);
+        throw e;
       }
-      target.flush();
+      push();
+      return null;
+    }
+    case "sendAgain":
+      await retrySend(request.key);
+      return null;
+    case "discard": {
+      const sent = outgoing.get(request.key);
+      outgoing.delete(request.key);
+      const screen = sent && sessionOf(sent.where)?.screen;
+      // Only one that failed: the engine still sends the others.
+      if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key || !p.failed);
       push();
       return null;
     }
@@ -7969,6 +8125,7 @@ async function serve(request: Request): Promise<unknown> {
     case "openThread": {
       const c = conns.get(active);
       if (!c?.session) throw new Problem("Not connected yet.");
+      readingOf(active, c, request.channel)?.open(request.root);
       c.session.load_thread(request.channel, request.root);
       after(c);
       return null;
@@ -8000,7 +8157,7 @@ async function serve(request: Request): Promise<unknown> {
         throw new Problem("That isn't a bot card. Copy the whole code `comvoip-bot card` printed.");
       }
     case "attach":
-      return attach(request.conversation ?? active, request.channel, request.file);
+      return attach(request.conversation ?? active, request.channel, request.file, request.size);
     case "contactCheck": {
       const theirs = contactKey(request.identity);
       return JSON.parse(contact_check(me!.identity, theirs)) as { number: string; qr: string };
@@ -8032,17 +8189,39 @@ async function serve(request: Request): Promise<unknown> {
       return search(where, !!request.conversation, request.conversation ? findSpace(request.conversation) : conns.get(active), request.query);
     }
     case "showFrom": {
-      const k = request.conversation ? findSpace(request.conversation) : conns.get(active);
-      return k ? showFrom(request.conversation ?? active, k, request.channel, request.id) : false;
+      if (reading(request)) return (await reading(request)!.jump({ id: request.id })) !== null;
+      return !!keeperOf(request)?.screen.messages[request.channel]?.some((m) => m.id === request.id);
     }
-    case "earlier": {
-      const k = request.conversation ? findSpace(request.conversation) : conns.get(active);
-      if (k) await showEarlier(request.conversation ?? active, k, request.channel);
+    case "showAt":
+      return (await reading(request)?.jump({ rank: request.rank })) ?? null;
+    case "earlier":
+      await reading(request)?.up(request.around);
       return null;
+    case "later":
+      await reading(request)?.down(request.around);
+      return null;
+    case "lastRead": {
+      const place = request.conversation ?? active;
+      const opened = openedAt.get(`${place}#${request.channel}`);
+      const left = viewing.place !== place || viewing.channel !== request.channel;
+      return opened === undefined || left ? (saved?.read?.[place]?.channels[request.channel] ?? null) : opened;
     }
+    case "latest":
+      await reading(request)?.rest();
+      return null;
     case "viewing": {
+      const left = viewing;
+      if (request.place !== null && request.channel !== null && (left.place !== request.place || left.channel !== request.channel)) {
+        openedAt.set(`${request.place}#${request.channel}`, saved?.read?.[request.place]?.channels[request.channel] ?? null);
+      }
       viewing = { place: request.place, channel: request.channel, visible: request.visible };
+      if (left.place !== null && left.channel !== null && (left.place !== viewing.place || left.channel !== viewing.channel)) {
+        const k = left.place.includes("/") ? findSpace(left.place) : conns.get(left.place);
+        // What was read back there needn't be held while it isn't shown.
+        if (k) void readings.get(k.screen.messages)?.get(left.channel)?.rest();
+      }
       push();
+      countViewed();
       // What the person just opened is saved read at once.
       if (readTimer) {
         clearTimeout(readTimer);
@@ -8571,5 +8750,7 @@ onmessage = async (event: MessageEvent<Envelope>) => {
       reply = { ok: false, message: error instanceof Error ? error.message : String(error) };
     }
   }
+  // An answer never comes before the screen it speaks of.
+  pushNow();
   postMessage({ id, reply } satisfies ReplyEnvelope);
 };

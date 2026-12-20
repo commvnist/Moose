@@ -122,6 +122,15 @@ A person without a picture has one of nine fills, the same everywhere (`Avatar`)
 - Focus always shows: a ring, or a field's accent edge.
 - What shows under the pointer has another way for fingers and keys, and hover styles stand in `@media (hover: hover)`.
 
+## The messages
+
+- **What is being read stays where it is**, whatever comes, goes or changes size around it. The list sees to it (`log/Log.tsx`): a row may have any height and change it, but nothing else writes the scroll position or a row's place.
+- What comes late has its room from the start. A picture's comes sealed with the file and is another person's word, so it is held to a fixed box (`pictures.ts`).
+- Only rows near the screen are on the page. What must be found, counted or copied comes from the messages, not from the page.
+- A message shows as Enter is pressed, and as sent only once the server has it. One that won't go keeps its words, with "Try again" and "Remove".
+- The messages are one stop of the Tab key: up and down between them, right or Enter into one, Escape back to the field. What can be done with a message is on the one in use.
+- A row draws again only when it shows something else: what it is given stays the same object until then.
+
 ## Saying how things stand
 
 | State | What to do |
@@ -131,7 +140,7 @@ A person without a picture has one of nine fills, the same everywhere (`Avatar`)
 | Not as it should be | `Notice kind="warning"` |
 | Done, and the screen doesn't show it | `say("…")`, for a moment at the window's foot |
 | Nothing here yet | One line: what will be here, and how to start |
-| Offline | The banner. Reading and writing go on, and what can't be done is off, with the reason |
+| Offline | One line over the messages, which moves nothing. Reading and writing go on, and what is written waits with a clock; what can't be done is off, with the reason |
 
 Nothing is reported twice, and what was so already when a screen opened isn't announced as news.
 
@@ -153,7 +162,7 @@ Times are written by `dates.ts`, in the reader's own format: the hour if it is t
 
 What a permission is called, and the line that explains it, is in `permissions.ts`.
 
-What people write may run from right to left. It belongs in an element with `dir="auto"`, names included, and styles say `start` and `end` for what should turn with it. The messages don't do this yet.
+What people write may run from right to left. It belongs in an element with `dir="auto"`, names included, and styles say `start` and `end` for what should turn with it.
 
 ## Questions to ask of a screen
 

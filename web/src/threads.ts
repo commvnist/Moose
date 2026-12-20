@@ -23,6 +23,23 @@ export function replyCount(root: ChatMessage, list: ChatMessage[]): number {
   return Math.max(root.replies ?? 0, repliesOf(root, list).length);
 }
 
+/// `replyCount` of every message of `list` that has any, by id.
+export function replyCounts(list: ChatMessage[]): Map<number, number> {
+  const arrived = new Map<string, number>();
+  for (const m of list) {
+    if (!m.thread) continue;
+    const key = `${m.thread.id}:${m.thread.hash}`;
+    arrived.set(key, (arrived.get(key) ?? 0) + 1);
+  }
+  const out = new Map<number, number>();
+  for (const m of list) {
+    if (m.thread) continue;
+    const count = Math.max(m.replies ?? 0, m.hash ? (arrived.get(`${m.id}:${m.hash}`) ?? 0) : 0);
+    if (count > 0) out.set(m.id, count);
+  }
+  return out;
+}
+
 /// When `root`'s thread last moved (server time, seconds).
 export function lastActivity(root: ChatMessage, list: ChatMessage[]): number {
   const replies = repliesOf(root, list);

@@ -1,0 +1,125 @@
+// The files of messages on the page: fetching and opening them, keeping
+// those opened, and saving one to the device.
+
+import { client } from "../session";
+import { say } from "../ui/Notice";
+
+/// Where a file is: its message's place, and its place in the message.
+export interface FileRef {
+  where: string;
+  channel: number;
+  message: number;
+  index: number;
+}
+
+/// Pictures opened, newest last: their object URLs, kept so a message shown
+/// again doesn't fetch its picture again. Past `OPENED_MAX`, the oldest no
+/// picture shows and that has opened are let go.
+interface Opened {
+  url: Promise<string>;
+  /// Once it has opened, to show it with the row.
+  now: string | null;
+  users: number;
+  settled: boolean;
+}
+const opened = new Map<string, Opened>();
+const OPENED_MAX = 40;
+
+const nameOf = (at: FileRef) => `${at.where}|${at.channel}|${at.message}|${at.index}`;
+
+/// The URL of a picture already opened.
+export function openedNow(at: FileRef): string | null {
+  return opened.get(nameOf(at))?.now ?? null;
+}
+
+export function fetchFile(at: FileRef): Promise<Blob> {
+  return client.request<Blob>({ op: "openFile", where: at.where, channel: at.channel, message: at.message, index: at.index });
+}
+
+/// Takes the URL of a picture to show; `release` once it is no longer shown.
+export function takeOpened(at: FileRef): { url: Promise<string>; release(): void } {
+  const key = nameOf(at);
+  let entry = opened.get(key);
+  if (entry) {
+    opened.delete(key);
+  } else {
+    const made = fetchFile(at).then((b) => URL.createObjectURL(b));
+    const fresh: Opened = { url: made, now: null, users: 0, settled: false };
+    made.then(
+      (url) => {
+        fresh.settled = true;
+        fresh.now = url;
+      },
+      // A failure is tried again next time.
+      () => opened.get(key) === fresh && opened.delete(key),
+    );
+    entry = fresh;
+  }
+  opened.set(key, entry);
+  entry.users += 1;
+  for (const [old, e] of opened) {
+    if (opened.size <= OPENED_MAX) break;
+    if (e.users > 0 || !e.settled) continue;
+    opened.delete(old);
+    void e.url.then((u) => URL.revokeObjectURL(u));
+  }
+  const taken = entry;
+  return { url: taken.url, release: () => (taken.users -= 1) };
+}
+
+export function sizeText(bytes: number): string {
+  if (bytes < 1000) return `${bytes} B`;
+  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;
+  if (bytes < 1_000_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
+}
+
+/// The Android app's bridge for saving files into Downloads, whose WebView
+/// ignores download links: a save opened by name and type, written in
+/// pieces of at most 1 MB as base64, then finished or aborted. Each call
+/// answers what it gives, or "!" and why it failed.
+interface SaveBridge {
+  open(name: string, type: string): string;
+  write(handle: string, base64: string): string;
+  finish(handle: string): string;
+  abort(handle: string): void;
+}
+
+const SAVE_PIECE = 1_000_000;
+
+/// A bridge answer, or what it says went wrong as an error.
+function bridged(answer: string): string {
+  if (answer.startsWith("!")) throw new Error(answer.slice(1));
+  return answer;
+}
+
+export async function saveFile(blob: Blob, name: string): Promise<void> {
+  const bridge = (globalThis as { comvoipFiles?: SaveBridge }).comvoipFiles;
+  if (bridge) {
+    const handle = bridged(bridge.open(name, blob.type || "application/octet-stream"));
+    try {
+      for (let at = 0; at < blob.size; at += SAVE_PIECE) {
+        const bytes = new Uint8Array(await blob.slice(at, at + SAVE_PIECE).arrayBuffer());
+        let text = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        bridged(bridge.write(handle, btoa(text)));
+      }
+      say(`Saved to ${bridged(bridge.finish(handle))}`);
+    } catch (e) {
+      bridge.abort(handle);
+      throw e;
+    }
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // The browser has taken the file by then; long enough for a slow one.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}

@@ -1,0 +1,555 @@
+// A list of any length that draws only the rows near the screen, and never
+// moves what is being read (layout.ts says where rows lie).
+//
+// The browser scrolls it like any other element: the list is as tall as it
+// would be with every row drawn, and the rows drawn stand in normal flow in
+// one block placed within it. Nothing here writes the scroll position while
+// someone scrolls.
+
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, type ReactNode, type Ref } from "react";
+import { flushSync } from "react-dom";
+import { Layout, type Hole } from "./layout";
+
+/// How near the end, in pixels, still counts as reading the newest.
+const NEAR_END = 64;
+/// And as near as to be kept there as it grows.
+const AT_END = 4;
+/// Left free above and below a row brought into view.
+const MARGIN = 8;
+/// Below the newest row.
+const FOOT = 16;
+/// Rows drawn beyond the screen, in screens: ahead, where the list is
+/// moving, and behind.
+const AHEAD = 1.5;
+const BEHIND = 0.75;
+/// Rows added in one frame beyond those the screen needs, and the time, in
+/// milliseconds, they may take: a slow device adds fewer at once.
+const PER_FRAME = 6;
+const BUDGET = 5;
+/// Screens from what isn't held at which it is asked for.
+const ASK = 4;
+/// The tallest that what isn't held makes the list, whatever the history.
+/// Browsers place things to seven digits: past 4 million pixels rows shake
+/// by a pixel or two as they scroll, and past 17 million some show none.
+const TALLEST = 3_500_000;
+/// How long the list stands still before it counts as at rest.
+const REST = 140;
+
+export interface LogHandle {
+  /// Scrolls to the newest row, and follows it.
+  toEnd(): void;
+  /// Brings row `key` into view: in the middle, a third from the top, or by
+  /// as little as it takes. False where the row isn't held.
+  reveal(key: string, where: "middle" | "third" | "least"): boolean;
+  /// As `reveal`, "least", and gives the row focus.
+  focus(key: string): void;
+  /// The row drawn for `key`.
+  row(key: string): HTMLElement | null;
+  element(): HTMLElement | null;
+}
+
+export interface Missing {
+  /// Messages not held before the first row, and in the hole before the row
+  /// at `index`.
+  above: number;
+  hole: { index: number; count: number } | null;
+  /// Held messages per row: some, as reactions, are no row of their own.
+  perRow: number;
+}
+
+export function Log({
+  ref,
+  keys,
+  row,
+  missing,
+  onAsk,
+  onFar,
+  onAway,
+  keep,
+  label,
+  className,
+  children,
+  empty,
+  foot,
+  ...events
+}: {
+  ref?: Ref<LogHandle>;
+  /// The rows, oldest first, each by a name of its own.
+  keys: string[];
+  row: (index: number) => ReactNode;
+  missing: Missing;
+  /// Rows that aren't held are near: those above, or those in the hole, from
+  /// its older end ("below") or its newer ("over").
+  onAsk: (side: "above" | "below" | "over", drawn: { from: number; to: number }) => void;
+  /// The reader went where no row is held: `rank` messages from the oldest.
+  onFar: (rank: number) => Promise<string | null>;
+  /// Whether the reader is away from the newest row.
+  onAway: (away: boolean) => void;
+  /// Rows drawn wherever they are: the first and last selected, the focused.
+  keep: string[];
+  label: string;
+  className: string;
+  children?: ReactNode;
+  empty?: ReactNode;
+  foot?: ReactNode;
+} & Pick<React.HTMLAttributes<HTMLDivElement>, "onKeyDown" | "onPointerOver" | "onPointerLeave" | "onClick" | "onFocus" | "onBlur" | "onCopy" | "onDragOver" | "onDrop">) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const space = useRef<HTMLDivElement>(null);
+  const block = useRef<HTMLDivElement>(null);
+  const [, draw] = useReducer((n: number) => n + 1, 0);
+  const layout = useMemo(() => new Layout(), []);
+  /// What the list is doing, between renders.
+  const at = useRef({
+    top: 0,
+    height: 0,
+    width: 0,
+    /// At the newest row, and kept there.
+    following: true,
+    /// Near enough to it to follow a row that is added.
+    near: true,
+    keys,
+    away: false,
+    /// Rows drawn now, `to` < `from` for none.
+    from: 0,
+    to: -1,
+    direction: -1,
+    touching: false,
+    resting: 0,
+    frame: 0,
+    /// When rows were last drawn for the screen's sake.
+    drew: 0,
+    /// Drawing ahead until there is enough of it again.
+    filling: true,
+    /// What drawing one row takes here, in milliseconds, by the last ones.
+    cost: 1,
+    /// The list's height and scroll position as last written.
+    total: 0,
+    put: -1,
+    far: false,
+    /// A row to put at a place once it is held.
+    land: null as { key: string; top: number } | null,
+    all: false,
+    /// A row to scroll to once it is drawn.
+    goal: null as { key: string; where: "middle" | "third" | "least" } | null,
+    /// A row to give focus once it is drawn.
+    focus: null as string | null,
+    tops: new Map<string, number>(),
+  }).current;
+
+  /// The room one message that isn't held is given.
+  const roomEach = () =>
+    Math.min(layout.mean() / Math.max(missing.perRow, 1), TALLEST / Math.max(missing.above + (missing.hole?.count ?? 0), 1));
+  const perMessage = roomEach();
+  const pixels = useRef({ each: perMessage });
+  // Taken anew only at rest, so the list's height doesn't breathe as rows
+  // are measured.
+  if (at.keys !== keys) {
+    if (at.keys.at(-1) !== keys.at(-1) && at.near) at.following = true;
+  }
+  if (at.to < at.from || at.following) pixels.current.each = perMessage;
+  const hole: Hole | null = missing.hole ? { index: missing.hole.index, height: missing.hole.count * pixels.current.each } : null;
+  layout.set(keys, missing.above * pixels.current.each, hole, at.tops);
+  if (at.keys !== keys) {
+    // The rows drawn, by where they are in the list now.
+    const still = at.to < at.from ? [] : at.keys.slice(at.from, at.to + 1).filter((k) => layout.has(k));
+    at.keys = keys;
+    at.from = still.length > 0 ? layout.indexOf(still[0]) : 0;
+    at.to = still.length > 0 ? layout.indexOf(still[still.length - 1]) : -1;
+  }
+  if (at.land && layout.has(at.land.key)) {
+    layout.put(at.land.key, at.land.top);
+    at.land = null;
+    at.to = -1;
+    at.tops = new Map();
+  }
+  plan(false);
+
+  /// Chooses the rows to draw. Those the screen needs at once, the rest a
+  /// few at a time.
+  function plan(more: boolean) {
+    const n = keys.length;
+    if (n === 0) {
+      at.from = 0;
+      at.to = -1;
+      return;
+    }
+    if (at.all) {
+      at.from = 0;
+      at.to = n - 1;
+      return;
+    }
+    const view = at.height || 800;
+    if (at.following && !at.goal) {
+      const total = layout.total();
+      at.top = Math.max(0, total + FOOT - view);
+    }
+    if (at.goal) {
+      const i = layout.indexOf(at.goal.key);
+      if (i >= 0) at.top = Math.max(0, layout.top(i) - view * (at.goal.where === "third" ? 1 / 3 : 1 / 2));
+    }
+    const need = layout.span(at.top, at.top + view);
+    if (need.to < need.from) {
+      at.from = 0;
+      at.to = -1;
+      return;
+    }
+    const up = (at.direction < 0 ? AHEAD : BEHIND) * view;
+    const down = (at.direction < 0 ? BEHIND : AHEAD) * view;
+    const want = layout.span(at.top - up, at.top + view + down);
+    const touch = at.to >= at.from && at.from <= need.to && at.to >= need.from;
+    let from = touch ? Math.min(Math.max(at.from, 0), need.from) : need.from;
+    let to = touch ? Math.max(Math.min(at.to, n - 1), need.to) : need.to;
+    // What has gone far out of view goes, a little later than it came.
+    const loose = layout.span(at.top - up - view, at.top + view + down + view);
+    if (loose.from > from && loose.from <= need.from) from = loose.from;
+    if (loose.to < to && loose.to >= need.to) to = loose.to;
+    const ready = at.direction < 0 ? at.top - layout.top(from) : layout.top(to) + layout.height(to) - at.top - view;
+    if (ready < (AHEAD / 2) * view) at.filling = true;
+    if (more && at.filling) {
+      let left = Math.max(1, Math.min(PER_FRAME, Math.floor(BUDGET / at.cost)));
+      const ahead = () => (at.direction < 0 ? from > want.from && (from -= 1) >= 0 : to < want.to && (to += 1) > 0);
+      const behind = () => (at.direction < 0 ? to < want.to && (to += 1) > 0 : from > want.from && (from -= 1) >= 0);
+      while (left > 0 && (ahead() || behind())) left -= 1;
+      if (left > 0) at.filling = false;
+    }
+    // Never across the hole: what lies on the far side isn't next to it.
+    if (hole && from < hole.index && to >= hole.index) {
+      if (need.from >= hole.index) from = hole.index;
+      else to = hole.index - 1;
+    }
+    at.from = from;
+    at.to = to;
+  }
+
+  /// Measures what is drawn and puts the block where its anchor belongs,
+  /// before any of it is painted.
+  const place = useCallback((): void => {
+    const el = scroller.current;
+    const rows = block.current;
+    if (!el || !rows || !space.current) return;
+    const box = rows.getBoundingClientRect();
+    const drawn: { key: string; offset: number; height: number }[] = [];
+    for (const child of rows.children as HTMLCollectionOf<HTMLElement>) {
+      const key = child.dataset.key;
+      if (!key) continue;
+      const r = child.getBoundingClientRect();
+      drawn.push({ key, offset: r.top - box.top, height: r.height });
+    }
+    let pending = false;
+    let anchor = layout.anchored();
+    let held = anchor && drawn.find((d) => d.key === anchor!.key);
+    if (!held && drawn.length > 0) {
+      // Where the guesses put the first row drawn.
+      const first = drawn.find((d) => layout.indexOf(d.key) === at.from) ?? drawn[0];
+      const i = layout.indexOf(first.key);
+      if (i >= 0) {
+        layout.put(first.key, layout.top(i));
+        anchor = layout.anchored();
+        held = first;
+      }
+    }
+    for (const d of drawn) layout.measured(d.key, d.height);
+    if (anchor && held) {
+      // Only where no room is left above, or there is some above the very
+      // first row, is the scroll position moved, by as much as the rows.
+      const above = layout.missing().above;
+      const wrong = above < 0 || (missing.above === 0 && at.from === 0 && above > 0.5);
+      if (at.following || wrong) {
+        const by = layout.drift();
+        layout.shift(by);
+        if (!at.following && by !== 0) {
+          at.top += by;
+          pending = true;
+        }
+      }
+      const top = layout.anchored()!.top - held.offset;
+      rows.style.top = `${top}px`;
+      at.tops = new Map(drawn.map((d) => [d.key, top + d.offset]));
+      const total = layout.total() + FOOT;
+      const grew = total !== at.total;
+      at.total = total;
+      if (grew) space.current.style.height = `${total}px`;
+      const view = at.height;
+      const goal = at.goal;
+      const row = goal && at.tops.get(goal.key);
+      if (goal && row != null) {
+        const height = layout.height(layout.indexOf(goal.key));
+        const now = el.scrollTop;
+        let to = now;
+        if (goal.where === "third") to = row - view / 3;
+        else if (goal.where === "middle") to = row - Math.max((view - height) / 2, MARGIN);
+        else if (row < now + MARGIN) to = row - MARGIN;
+        else if (row + height > now + view - MARGIN) to = Math.min(row + height + MARGIN - view, row - MARGIN);
+        at.top = Math.min(Math.max(0, to), Math.max(0, total - view));
+        at.near = total - view - at.top < NEAR_END;
+        at.following = total - view - at.top < AT_END;
+        at.goal = null;
+        layout.hang(at.top, at.from, at.to);
+        pending = true;
+      } else if (at.following) {
+        at.top = Math.max(0, total - view);
+        at.near = true;
+        pending = grew || at.put !== at.top;
+      }
+      if (pending) el.scrollTop = at.put = at.top;
+      // The anchor may have gone, or something grown above it.
+      layout.hang(at.top, at.from, at.to);
+    } else {
+      at.total = keys.length > 0 ? layout.total() + FOOT : 0;
+      space.current.style.height = at.total > 0 ? `${at.total}px` : "";
+      at.tops = new Map();
+    }
+  }, [layout, at, keys, missing.above]);
+
+  /// Whether the rows drawn cover the screen.
+  const covered = useCallback(() => {
+    if (at.to < at.from) return keys.length === 0;
+    const need = layout.span(at.top, at.top + at.height);
+    return need.to < need.from || (need.from >= at.from && need.to <= at.to);
+  }, [layout, at, keys]);
+
+  const again = useRef(0);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    if (at.height !== el.clientHeight || at.width !== el.clientWidth) {
+      at.height = el.clientHeight;
+      at.width = el.clientWidth;
+    }
+    place();
+    if (!covered() && again.current < 8) {
+      again.current += 1;
+      draw();
+      return;
+    }
+    again.current = 0;
+    at.goal = null;
+    if (at.focus !== null) {
+      const key = at.focus;
+      at.focus = null;
+      block.current?.querySelector<HTMLElement>(`:scope > [data-key="${CSS.escape(key)}"] .message`)?.focus({ preventScroll: true });
+    }
+    away();
+    ask();
+    more();
+  });
+
+  function away() {
+    const is = !at.near;
+    if (is === at.away) return;
+    at.away = is;
+    onAway(is);
+  }
+
+  /// Asks for what isn't held once it is near.
+  function ask() {
+    if (at.to < at.from || at.far) return;
+    const near = ASK * at.height;
+    const lies = layout.missing();
+    const drawn = { from: at.from, to: at.to };
+    if (missing.above > 0 && at.top - Math.max(lies.above, 0) < near) onAsk("above", drawn);
+    if (lies.hole && hole) {
+      if (at.to < hole.index && lies.hole.top - (at.top + at.height) < near) onAsk("below", drawn);
+      else if (at.from >= hole.index && at.top - lies.hole.bottom < near) onAsk("over", drawn);
+    }
+  }
+
+  /// Draws the rows beyond the screen, a few each frame.
+  function more() {
+    if (at.frame || at.all) return;
+    at.frame = requestAnimationFrame((now) => {
+      at.frame = 0;
+      if (at.drew >= now) return more();
+      const { from, to } = at;
+      latest.current.plan(true);
+      // Drawing asks for the next few.
+      if (at.from !== from || at.to !== to) latest.current.drawn(from, to);
+    });
+  }
+
+  /// Draws the rows chosen where `from` to `to` were, at once, and learns
+  /// what a row takes.
+  function drawn(from: number, to: number) {
+    const fresh = Math.max(0, from - at.from) + Math.max(0, at.to - to);
+    const began = (at.drew = performance.now());
+    flushSync(draw);
+    if (fresh > 0) at.cost += (Math.min((performance.now() - began) / fresh, BUDGET) - at.cost) / 8;
+  }
+
+  const latest = useRef({ plan, more, ask, place, covered, away, far, settle, drawn });
+  latest.current = { plan, more, ask, place, covered, away, far, settle, drawn };
+
+  /// At rest: what the guesses got wrong is put right, rows and scroll
+  /// position moving as one.
+  function settle() {
+    const el = scroller.current;
+    if (!el || at.touching) return;
+    pixels.current.each = roomEach();
+    layout.set(keys, missing.above * pixels.current.each, hole && { ...hole, height: missing.hole!.count * pixels.current.each }, at.tops);
+    if (at.to < at.from) return;
+    const by = layout.drift();
+    if (at.following || Math.abs(by) < 1) return;
+    layout.shift(by);
+    at.top += by;
+    place();
+    el.scrollTop = at.top;
+  }
+
+  /// The reader went past what is held: the messages there are shown.
+  async function far() {
+    if (at.far || at.to >= at.from) return;
+    const lies = layout.missing();
+    const each = pixels.current.each;
+    let rank: number | null = null;
+    if (at.top < lies.above) rank = at.top / each;
+    else if (lies.hole && at.top >= lies.hole.top - at.height && at.top < lies.hole.bottom) {
+      rank = missing.above + (missing.hole!.index * missing.perRow) + (at.top - lies.hole.top) / each;
+    }
+    if (rank === null) return;
+    at.far = true;
+    const top = at.top;
+    const key = await onFar(Math.max(0, Math.round(rank))).catch(() => null);
+    at.far = false;
+    if (key !== null) at.land = { key, top: top + MARGIN };
+    draw();
+  }
+
+  useEffect(() => {
+    const el = scroller.current!;
+    const settles = "onscrollend" in window;
+    const rest = () => {
+      clearTimeout(at.resting);
+      at.resting = window.setTimeout(() => {
+        void latest.current.far();
+        latest.current.more();
+        if (!settles) latest.current.settle();
+      }, REST);
+    };
+    // Also as the scroll bar's handle is let go, which a pause isn't.
+    const ended = () => latest.current.settle();
+    const onScroll = () => {
+      const top = el.scrollTop;
+      const by = top - at.top;
+      at.put = -1;
+      if (Math.abs(by) < 1) return;
+      at.top = top;
+      at.direction = by < 0 ? -1 : 1;
+      const left = el.scrollHeight - top - el.clientHeight;
+      at.near = left < NEAR_END;
+      layout.hang(top, at.from, at.to);
+      const { from, to } = at;
+      at.following = false;
+      // What the screen needs now, at once. The rest is drawn in a frame
+      // that has only that to do.
+      latest.current.plan(false);
+      at.following = left < AT_END;
+      if (at.from !== from || at.to !== to) latest.current.drawn(from, to);
+      else latest.current.ask();
+      latest.current.more();
+      latest.current.away();
+      rest();
+    };
+    // A picture that came, text that grew, the window's size: measured and
+    // put right before it is painted.
+    const sized = new ResizeObserver(() => {
+      const width = el.clientWidth;
+      const height = el.clientHeight;
+      if (width !== at.width) layout.widthChanged(at.tops.keys());
+      at.width = width;
+      at.height = height;
+      latest.current.place();
+      if (!latest.current.covered()) flushSync(draw);
+    });
+    const touch = (e: TouchEvent) => {
+      at.touching = e.touches.length > 0;
+      if (!at.touching) rest();
+    };
+    const printing = (all: boolean) => () => {
+      at.all = all;
+      flushSync(draw);
+    };
+    const before = printing(true);
+    const after = printing(false);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("scrollend", ended);
+    for (const t of ["touchstart", "touchend", "touchcancel"] as const) el.addEventListener(t, touch, { passive: true });
+    addEventListener("beforeprint", before);
+    addEventListener("afterprint", after);
+    sized.observe(el);
+    sized.observe(block.current!);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("scrollend", ended);
+      for (const t of ["touchstart", "touchend", "touchcancel"] as const) el.removeEventListener(t, touch);
+      removeEventListener("beforeprint", before);
+      removeEventListener("afterprint", after);
+      sized.disconnect();
+      clearTimeout(at.resting);
+      cancelAnimationFrame(at.frame);
+      at.frame = 0;
+    };
+  }, [layout, at]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      toEnd() {
+        at.following = true;
+        at.near = true;
+        at.goal = null;
+        draw();
+      },
+      reveal(key, where) {
+        if (!layout.has(key)) return false;
+        at.goal = { key, where };
+        at.following = false;
+        draw();
+        return true;
+      },
+      focus(key) {
+        if (!layout.has(key)) return;
+        at.goal = { key, where: "least" };
+        at.focus = key;
+        at.following = false;
+        draw();
+      },
+      row: (key) => block.current?.querySelector<HTMLElement>(`:scope > [data-key="${CSS.escape(key)}"]`) ?? null,
+      element: () => scroller.current,
+    }),
+    [layout, at],
+  );
+
+  // The rows near the screen, and any other that must stay, each in its
+  // place, with the room between them.
+  const shown = new Set<number>();
+  for (let i = at.from; i <= at.to; i++) shown.add(i);
+  for (const key of keep) {
+    const i = layout.indexOf(key);
+    if (i >= 0) shown.add(i);
+  }
+  const rows: ReactNode[] = [];
+  let last = -1;
+  for (const i of [...shown].sort((a, b) => a - b)) {
+    if (last >= 0 && i > last + 1) {
+      const room = layout.top(i) - layout.top(last) - layout.height(last);
+      rows.push(<div key={`room-${keys[i]}`} className="log-room" style={{ height: room }} />);
+    } else if (last >= 0 && hole?.index === i) {
+      rows.push(<div key={`room-${keys[i]}`} className="log-room" style={{ height: hole.height }} />);
+    }
+    rows.push(row(i));
+    last = i;
+  }
+
+  return (
+    <div ref={scroller} className={className} role="log" aria-live="off" aria-label={label} {...events}>
+      {children}
+      <div ref={space} className="log-space">
+        <div ref={block} className="log-block">
+          {rows}
+        </div>
+      </div>
+      {keys.length === 0 && empty}
+      {foot}
+    </div>
+  );
+}

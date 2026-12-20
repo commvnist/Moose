@@ -7,6 +7,7 @@ import { startOffline } from "./offline";
 import { Questions } from "./ui/ask";
 import { Sayings } from "./ui/Notice";
 import "./styles.css";
+import "./log/log.css";
 import "./ui/ui.css";
 
 /// Offers a reload once a new release has taken over this tab's page.

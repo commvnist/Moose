@@ -64,7 +64,7 @@ const screen = {
       revealingInvites: 0, permissions: 1, permissionNames: [], webhooks: [],
     },
   },
-  messages: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1, 2], earlier: [], reports: [],
+  messages: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1, 2], earlier: [], spans: {}, reports: [],
   inviteLink: null, callCheck: false, recovery: null, warning: null, notice: null, halted: null, banner: null, failures: 0,
   atHome: false, contacts: { verified: [], changed: [] }, notify: null, copies: null,
   home: {
@@ -82,7 +82,7 @@ async function open(page: Page) {
       body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)} };
         onmessage = ({ data: { id, request } }) => {
           postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
-          if (request.op === "init") postMessage({ type: "screen", screen: ${JSON.stringify(screen)} });
+          if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
         };`,
     }),
   );

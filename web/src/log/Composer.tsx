@@ -1,0 +1,433 @@
+// The field a message is written in. What is typed stays in here: writing
+// draws nothing else again.
+
+import {
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type KeyboardEvent,
+  type Ref,
+} from "react";
+import { draftKey, keepDraft, keptDraft } from "../drafts";
+import { named } from "../emoji";
+import { CloseIcon, FileIcon, PaperclipIcon, SendIcon, SmileIcon } from "../icons";
+import { useMentions } from "../mentions";
+import { EmojiPicker } from "../EmojiPicker";
+import { useEmojiLibrary } from "../MessageParts";
+import { sizeOf } from "../pictures";
+import { useLinkPreviews } from "../previews";
+import { IMAGE_TYPES, MAX_FILES, MAX_TITLE, type CustomEmoji, type LinkPreview, type UploadChip } from "../protocol";
+import type { Shown } from "../rich";
+import { client } from "../session";
+import { Notice } from "../ui/Notice";
+import { MentionPicker } from "./MentionPicker";
+import { useMentionOptions } from "./writing";
+
+export interface Written {
+  /// With its mentions as the text carries them.
+  text: string;
+  title: string;
+  files: UploadChip[];
+  emoji: CustomEmoji[];
+  previews: LinkPreview[];
+  replyTo: Shown | null;
+}
+
+export interface Command {
+  name: string;
+  description: string;
+  /// The bot that takes it, by id and by name.
+  bot: string;
+  botName: string;
+}
+
+export interface ComposerHandle {
+  focus(): void;
+  reply(m: Shown): void;
+  attach(files: Iterable<File>): void;
+}
+
+/// Small pictures of the files being sent, by upload, for this page's life.
+const thumbs = new Map<string, string>();
+
+function forgetThumb(id: string) {
+  const url = thumbs.get(id);
+  thumbs.delete(id);
+  if (url) URL.revokeObjectURL(url);
+}
+
+export function Composer({
+  ref,
+  channel,
+  where,
+  conversation,
+  root,
+  forum,
+  files,
+  commands,
+  maySend,
+  mayAttach,
+  wait,
+  placeholder,
+  label,
+  nameOf,
+  onSend,
+  onCommand,
+  onEditLast,
+}: {
+  ref: Ref<ComposerHandle>;
+  channel: number;
+  where: string;
+  conversation?: string;
+  /// The thread written in, by its root.
+  root: number | null;
+  forum: boolean;
+  files: UploadChip[];
+  commands: Command[];
+  maySend: boolean;
+  mayAttach: boolean;
+  /// Seconds until slow mode lets the next message go.
+  wait: number;
+  placeholder: string;
+  label: string;
+  nameOf: (m: Shown) => string;
+  onSend: (written: Written) => void;
+  onCommand: (command: Command, args: string) => void;
+  /// Edits the newest of one's own; false where there is none.
+  onEditLast: () => boolean;
+}) {
+  const keptAt = draftKey(where, channel, root);
+  const options = useMentionOptions();
+  const custom = useEmojiLibrary();
+  const [draft, setDraft] = useState("");
+  const [title, setTitle] = useState("");
+  const [replying, setReplying] = useState<Shown | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  /// Sent once its files finish uploading.
+  const [waiting, setWaiting] = useState(false);
+  const [, setThumbs] = useState(0);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const emojiButton = useRef<HTMLButtonElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  const mentions = useMentions(draft, setDraft, options);
+  const previewsFor = useLinkPreviews(maySend ? draft : "");
+  const uploading = files.some((f) => !f.ready);
+
+  // The draft stays with its channel or thread while another is shown.
+  useLayoutEffect(() => {
+    const kept = keptDraft(keptAt);
+    if (kept) setDraft(mentions.restore(kept));
+  }, []);
+  useEffect(() => keepDraft(keptAt, draft ? mentions.sent(draft) : ""), [keptAt, draft]);
+
+  const typed = draft.startsWith("/") ? draft.slice(1).split(/\s/, 1)[0].toLowerCase() : null;
+  const hints = typed === null || draft.includes(" ") ? [] : commands.filter((c) => c.name.startsWith(typed));
+  const nothing = (!draft.trim() && files.length === 0) || (forum && !title.trim());
+
+  function send() {
+    if (wait > 0 || !maySend) return;
+    if (nothing) {
+      setWaiting(false);
+      return;
+    }
+    if (uploading) {
+      setWaiting(true);
+      return;
+    }
+    setWaiting(false);
+    const text = draft.trim();
+    setProblem(null);
+    setDraft("");
+    mentions.reset();
+    // "/name args" for a bot here goes to that bot alone, sealed.
+    const slash =
+      files.length === 0 && !forum && root === null && !replying && /^\/([a-z0-9_-]{1,32})(?:\s+([\s\S]*))?$/i.exec(text);
+    const command = slash && commands.find((c) => c.name === slash[1].toLowerCase());
+    if (slash && command) {
+      onCommand(command, (slash[2] ?? "").trim());
+      return;
+    }
+    onSend({
+      text: mentions.sent(text),
+      title: forum ? title.trim() : "",
+      files,
+      emoji: named(text, custom),
+      previews: previewsFor(text),
+      replyTo: replying,
+    });
+    for (const f of files) forgetThumb(f.id);
+    setReplying(null);
+    setTitle("");
+  }
+
+  // Sends a waiting message once its files are up; a file that failed
+  // meanwhile leaves it unsent, the draft kept, so the reason is read
+  // before anything goes.
+  const count = useRef(files.length);
+  useEffect(() => {
+    const lost = files.length < count.current;
+    count.current = files.length;
+    if (!waiting) return;
+    if (lost) setWaiting(false);
+    else if (!uploading) send();
+  }, [waiting, uploading, files.length]);
+
+  async function attach(list: Iterable<File>) {
+    const chosen = [...list];
+    if (chosen.length === 0) return;
+    if (!mayAttach) {
+      setProblem("You can't attach files here.");
+      return;
+    }
+    const taken = chosen.slice(0, Math.max(0, MAX_FILES - files.length));
+    if (taken.length === chosen.length) setProblem(null);
+    else if (taken.length === 0) setProblem(`A message carries up to ${MAX_FILES} files.`);
+    else {
+      const some = taken.length === 1 ? "file was" : `${taken.length} files were`;
+      setProblem(`Only the first ${some} added: a message carries up to ${MAX_FILES}.`);
+    }
+    box.current?.focus();
+    const sizes = await Promise.all(taken.map(sizeOf));
+    taken.forEach((file, i) => {
+      const size = sizes[i];
+      client.request<string>({ op: "attach", channel, conversation, file, ...(size ? { size } : {}) }).then(
+        (id) => {
+          if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));
+          setThumbs((n) => n + 1);
+        },
+        (e: unknown) => setProblem(e instanceof Error ? e.message : String(e)),
+      );
+    });
+  }
+
+  function insert(text: string) {
+    const at = box.current?.selectionStart ?? draft.length;
+    const end = box.current?.selectionEnd ?? draft.length;
+    setDraft(draft.slice(0, at) + text + draft.slice(end));
+    setPicking(false);
+    requestAnimationFrame(() => {
+      box.current?.focus();
+      box.current?.setSelectionRange(at + text.length, at + text.length);
+    });
+  }
+
+  useImperativeHandle(ref, () => ({
+    focus: () => box.current?.focus(),
+    reply(m) {
+      setReplying(m);
+      box.current?.focus();
+    },
+    attach: (list) => void attach(list),
+  }));
+
+  function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (event.clipboardData.files.length === 0) return;
+    event.preventDefault();
+    void attach(event.clipboardData.files);
+  }
+
+  function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (mentions.onKey(event)) return;
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      send();
+    } else if (event.key === "Escape" && replying) {
+      event.preventDefault();
+      setReplying(null);
+    } else if (event.key === "ArrowUp" && !draft && maySend) {
+      // As in most chat apps: the up arrow edits the newest of one's own.
+      if (onEditLast()) event.preventDefault();
+    }
+  }
+
+  const id = `composer-${root ?? channel}`;
+  const previews = previewsFor(draft);
+  return (
+    <>
+      {problem && <Notice kind="error">{problem}</Notice>}
+      {files.length > 0 && (
+        <ul className="uploads" aria-label="Files to send">
+          {files.map((f) => {
+            const thumb = thumbs.get(f.id);
+            return (
+              <li key={f.id} className="upload">
+                <span className="upload-picture">{thumb ? <img src={thumb} alt="" /> : <FileIcon size={20} />}</span>
+                <span className="file-name" title={f.name} dir="auto">
+                  <span className="file-start">{f.name}</span>
+                </span>
+                {f.ready ? (
+                  <small className="muted">Ready</small>
+                ) : (
+                  <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />
+                )}
+                <button
+                  type="button"
+                  className="icon-button small"
+                  aria-label={`Remove ${f.name}`}
+                  title="Remove"
+                  onClick={() => {
+                    void client.request({ op: "unattach", id: f.id });
+                    forgetThumb(f.id);
+                    box.current?.focus();
+                  }}
+                >
+                  <CloseIcon size={16} />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {previews.length > 0 && (
+        <p className="composing-previews muted" aria-label="Link previews to send">
+          {previews.map((p) => (
+            <span key={p.url}>Preview: {p.title || p.site}</span>
+          ))}
+        </p>
+      )}
+      {replying && (
+        <div className="composing" role="status">
+          <span>
+            Replying to <strong dir="auto">{nameOf(replying)}</strong>
+          </span>
+          <button
+            type="button"
+            className="icon-button small"
+            aria-label="Stop replying"
+            title="Cancel (Esc)"
+            onClick={() => {
+              setReplying(null);
+              box.current?.focus();
+            }}
+          >
+            <CloseIcon size={16} />
+          </button>
+        </div>
+      )}
+      {hints.length > 0 && (
+        <ul className="command-hints" aria-label="Bot commands">
+          {hints.map((c) => (
+            <li key={`${c.bot}/${c.name}`}>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft(`/${c.name} `);
+                  box.current?.focus();
+                }}
+              >
+                <strong>/{c.name}</strong>
+                <span className="muted">
+                  {c.description ? `${c.description} · ` : ""}
+                  {c.botName}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form
+        className={forum && maySend ? "composer forum" : "composer"}
+        onSubmit={(e) => {
+          e.preventDefault();
+          send();
+        }}
+      >
+        {/* A post's title first, on a line of its own above the rest. */}
+        {forum && maySend && (
+          <input
+            className="post-title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Post title"
+            aria-label="Post title"
+            maxLength={MAX_TITLE}
+            dir="auto"
+          />
+        )}
+        {mayAttach && (
+          <>
+            <button
+              type="button"
+              className="icon-button attach"
+              aria-label="Attach files"
+              title="Attach files"
+              onClick={() => picker.current?.click()}
+            >
+              <PaperclipIcon size={20} />
+            </button>
+            <input
+              ref={picker}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                void attach(e.target.files ?? []);
+                e.target.value = "";
+              }}
+            />
+          </>
+        )}
+        <MentionPicker mentions={mentions} id={id} input={box} />
+        {maySend && (
+          <>
+            <button
+              ref={emojiButton}
+              type="button"
+              className="icon-button"
+              aria-label="Add emoji"
+              aria-expanded={picking}
+              title="Emoji"
+              onClick={() => setPicking(!picking)}
+            >
+              <SmileIcon size={20} />
+            </button>
+            {picking && (
+              <EmojiPicker anchor={emojiButton} label="Emoji" onPick={(e) => insert(e)} onClose={() => setPicking(false)} />
+            )}
+          </>
+        )}
+        <textarea
+          ref={box}
+          value={draft}
+          dir="auto"
+          onChange={(e) => {
+            setDraft(e.target.value);
+            mentions.track(e.target);
+          }}
+          onSelect={(e) => mentions.track(e.currentTarget)}
+          aria-autocomplete="list"
+          aria-controls={mentions.open ? `${id}-mentions` : undefined}
+          aria-activedescendant={mentions.open ? `${id}-mention-${mentions.index}` : undefined}
+          onKeyDown={onKey}
+          onPaste={onPaste}
+          placeholder={placeholder}
+          disabled={!maySend}
+          rows={1}
+          aria-label={label}
+          maxLength={4000}
+        />
+        <button
+          className={waiting ? "primary send" : "primary send icon-only"}
+          type="submit"
+          disabled={!maySend || waiting || wait > 0 || nothing}
+          title={waiting ? undefined : "Send (Enter)"}
+          // The field keeps focus, and a phone its keyboard.
+          onPointerDown={(e) => e.preventDefault()}
+        >
+          {waiting ? (
+            "Sending after upload…"
+          ) : (
+            <>
+              <SendIcon size={20} />
+              <span className="visually-hidden">Send</span>
+            </>
+          )}
+        </button>
+      </form>
+    </>
+  );
+}

@@ -2,6 +2,7 @@
 // never sees a secret other than a passkey's PRF output, which only the
 // page can obtain and which it hands straight to the worker.
 
+import type { Change } from "./changes";
 import type { ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
@@ -81,6 +82,8 @@ export type Request =
   /// conversation.
   | {
       op: "send";
+      /// What the page calls it (`PendingMessage.key`).
+      key: string;
       channel: number;
       text: string;
       conversation?: string;
@@ -91,6 +94,8 @@ export type Request =
       emoji?: CustomEmoji[];
       previews?: LinkPreview[];
     }
+  /// Sends a message that failed once more, or forgets it.
+  | { op: "sendAgain" | "discard"; key: string; conversation?: string }
   /// Fetches the newest replies of the thread `root` roots in `channel`.
   | { op: "openThread"; channel: number; root: number }
   /// Replaces `channel`'s pinned messages (newest pin first); needs
@@ -128,7 +133,8 @@ export type Request =
   | { op: "botCard"; code: string }
   /// Seals and uploads `file` for the channel; answers the upload's id at
   /// once, its progress showing in `uploads`.
-  | { op: "attach"; channel: number; conversation?: string; file: File }
+  /// `size`: a picture's or video's, in pixels, where the page could tell.
+  | { op: "attach"; channel: number; conversation?: string; file: File; size?: { width: number; height: number } }
   /// Removes an upload from the composer.
   | { op: "unattach"; id: string }
   /// Fetches and opens a file a message carries: answers a Blob, typed
@@ -269,13 +275,22 @@ export type Request =
   /// anyone and reveals its code when used: none may stand while servers
   /// keep copies of it.
   | { op: "revokeRevealingInvites" }
-  /// Shows the messages this device kept of `channel` before those shown.
-  | { op: "earlier"; channel: number; conversation?: string }
+  /// Adds messages this device kept of `channel` to those shown, older or
+  /// newer than the ones drawn, which `around` names by id.
+  | { op: "earlier" | "later"; channel: number; conversation?: string; around: { from: number; to: number } }
+  /// Shows the kept messages of `channel` around the one `rank` places after
+  /// the oldest: answers its id, or null.
+  | { op: "showAt"; channel: number; rank: number; conversation?: string }
+  /// The newest message read of `channel` before it was opened, by id; null
+  /// where nothing tells.
+  | { op: "lastRead"; channel: number; conversation?: string }
+  /// Shows only the newest messages of `channel` again.
+  | { op: "latest"; channel: number; conversation?: string }
   /// Searches the messages this device kept of the community shown, or of
   /// a conversation: answers a `SearchResult`, or null where this device
   /// keeps no messages.
   | { op: "search"; query: string; conversation?: string }
-  /// Shows the kept messages of `channel` from message `id` on: answers
+  /// Shows the kept messages of `channel` around message `id`: answers
   /// whether it is now shown.
   | { op: "showFrom"; channel: number; id: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
@@ -595,6 +610,8 @@ export interface ChatMessage {
   /// server time (Unix seconds), when it came in a page of history.
   replies?: number;
   lastReplyAt?: number;
+  /// For one this page sent: the name it had while on its way.
+  sentKey?: string;
   /// The automod rule it matches: shown hidden until asked for.
   held?: string | null;
   /// The automod rule its forum post title alone matches: an edit changes
@@ -668,6 +685,10 @@ export interface LinkPreview {
 /// as a page never runs as one of the app's own.
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 export const IMAGE_MAX = 20_000_000;
+/// Sounds and videos a message plays, once asked to: likewise the only such
+/// types a file is handed out as. A browser runs no code from any of them.
+export const SOUND_TYPES = ["audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac", "audio/ogg", "audio/wav", "audio/x-wav", "audio/webm", "audio/flac"];
+export const VIDEO_TYPES = ["video/mp4", "video/webm", "video/ogg", "video/quicktime"];
 /// Files one message carries at most.
 export const MAX_FILES = 10;
 
@@ -681,16 +702,27 @@ export interface FileInfo {
   name: string;
   type: string;
   size: number;
+  /// The room to keep for a picture or video, in pixels, from the size its
+  /// sender's app gave (pictures.ts `roomFor`); absent where it gave none
+  /// that can be used.
+  room?: { width: number; height: number };
 }
 
 export interface PendingMessage {
-  key: number;
+  /// Chosen by the page as it draws the message, and kept by the message
+  /// sent (`ChatMessage.sentKey`).
+  key: string;
   channel: number;
   /// The thread root's id, for a reply.
   thread?: number;
   text: string;
-  /// The names of the files sent with it.
-  files: string[];
+  /// When it was written, in Unix seconds.
+  at: number;
+  /// The files sent with it.
+  files: Omit<FileInfo, "blob">[];
+  replyTo?: number;
+  emoji?: CustomEmoji[];
+  previews?: LinkPreview[];
   failed: boolean;
 }
 
@@ -699,6 +731,9 @@ export interface UploadChip {
   id: string;
   channel: number;
   name: string;
+  type: string;
+  size: number;
+  room?: { width: number; height: number };
   /// Sealed bytes sent, of `total`.
   sent: number;
   total: number;
@@ -733,6 +768,16 @@ export interface ServerTab {
   out: Out | null;
 }
 
+/// What a channel's list of messages leaves out of what this device keeps:
+/// how many before message `from`, and the one hole it may have
+/// (reading.ts), between message `after` and message `before`. A message
+/// of an open thread may be in either.
+export interface Span {
+  from: number;
+  before: number;
+  gap: { after: number; before: number; count: number } | null;
+}
+
 export type Out = "left" | "removed" | "banned" | "never" | "out";
 
 /// Everything the page shows, pushed by the worker after each change:
@@ -757,6 +802,8 @@ export interface Screen {
   ready: number[];
   /// Channels with messages kept on this device before those shown.
   earlier: number[];
+  /// What each channel's list leaves out, where someone has read back in it.
+  spans: Record<number, Span>;
   inviteLink: string | null;
   /// Offer the owner who just set the server up a test call.
   callCheck: boolean;
@@ -901,8 +948,9 @@ export interface ConversationScreen {
   pending: PendingMessage[];
   uploads: UploadChip[];
   ready: number[];
-  /// As `Screen.earlier`.
+  /// As `Screen.earlier` and `Screen.spans`.
   earlier: number[];
+  spans: Record<number, Span>;
   notice: string | null;
   banner: string | null;
   /// Its server has been out of reach for a week, or it was replaced:
@@ -997,7 +1045,8 @@ export type CallEvent =
   | { type: "callLeft"; channel: number; message: string };
 
 export type Push =
-  | { type: "screen"; screen: Screen }
+  /// What changed of the screen (changes.ts).
+  | { type: "screen"; change: Change }
   /// Every profile this device could open, by address, whenever one changes.
   | { type: "profiles"; profiles: Record<string, Profile> }
   /// A system notification to show, while the page isn't looked at.

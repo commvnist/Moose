@@ -54,9 +54,16 @@ export const MAX_FORMATTED = 4000;
 /// (at most 27), so they are shown large.
 export function onlyEmoji(text: string, known: Map<string, string>): boolean {
   const names = [...text.matchAll(EMOJI)];
-  if (names.length === 0 || names.length > 27) return false;
-  return text.replace(EMOJI, "").trim() === "" && names.every((n) => known.has(n[1]));
+  const count = names.length + (text.match(UNICODE)?.length ?? 0);
+  if (count === 0 || count > 27) return false;
+  return text.replace(EMOJI, "").replace(UNICODE, "").trim() === "" && names.every((n) => known.has(n[1]));
 }
+
+/// One emoji as drawn: a flag, or a picture with its skin tone and those
+/// joined to it. Signs that are text unless asked otherwise (©, 1) count
+/// only where they ask.
+const UNICODE =
+  /\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}\ufe0f?|\p{Extended_Pictographic}\ufe0f)[\u{1f3fb}-\u{1f3ff}\u{e0020}-\u{e007f}]*(?:\u200d\p{Extended_Pictographic}\ufe0f?[\u{1f3fb}-\u{1f3ff}]?)*|\p{Emoji_Modifier_Base}[\u{1f3fb}-\u{1f3ff}]/gu;
 
 export function parse(text: string): Block[] {
   if (text.length > MAX_FORMATTED) return [{ t: "p", lines: text.split("\n").map((l) => [l]) }];

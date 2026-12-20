@@ -1485,6 +1485,63 @@ export class History {
     });
   }
 
+  /// Up to `count` messages of `channel` kept at `place` after message
+  /// `after` and before message `before`, oldest first, and whether more
+  /// are kept between those and `before`.
+  later(place: Place, channel: number, after: number, before: number, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
+    return this.run("read messages", async () => {
+      if (after + 1 >= before) return { messages: [], more: false };
+      const range = IDBKeyRange.bound([place.where, place.root, channel, after], [place.where, place.root, channel, before], true, true);
+      const rows = await readAll<Row>(this.db, MESSAGES, range, count + 1);
+      return { messages: await this.open(rows.slice(0, count)), more: rows.length > count };
+    });
+  }
+
+  /// The messages `ids` of `channel` that are kept at `place`.
+  some(place: Place, channel: number, ids: number[]): Promise<KeptMessage[]> {
+    return this.run("read messages", async () => {
+      const rows: Row[] = [];
+      await transaction(this.db, "readonly", async (tx) => {
+        const store = tx.objectStore(MESSAGES);
+        const asked = ids.map((id) => request<Row | undefined>(store.get([place.where, place.root, channel, id])));
+        for (const row of await Promise.all(asked)) if (row) rows.push(row);
+      });
+      return this.open(rows);
+    });
+  }
+
+  /// How many messages of `channel` are kept at `place` before message
+  /// `before` and after message `after`.
+  count(place: Place, channel: number, before: number, after = -Infinity): Promise<number> {
+    return this.run("count messages", async () => {
+      if (after >= before) return 0;
+      const range = IDBKeyRange.bound([place.where, place.root, channel, after], [place.where, place.root, channel, before], true, true);
+      let count = 0;
+      await transaction(this.db, "readonly", async (tx) => {
+        count = await request(tx.objectStore(MESSAGES).count(range));
+      });
+      return count;
+    });
+  }
+
+  /// The id of the message `rank` places after the oldest of `channel`
+  /// kept at `place`; null past the newest.
+  idAt(place: Place, channel: number, rank: number): Promise<number | null> {
+    return this.run("find a message", async () => {
+      const range = IDBKeyRange.bound([place.where, place.root, channel], [place.where, place.root, channel, Infinity]);
+      let id: number | null = null;
+      await transaction(this.db, "readonly", async (tx) => {
+        let cursor = await request<IDBCursor | null>(tx.objectStore(MESSAGES).openKeyCursor(range));
+        if (cursor && rank > 0) {
+          cursor.advance(rank);
+          cursor = await request<IDBCursor | null>(cursor.request as IDBRequest);
+        }
+        id = cursor ? (cursor.primaryKey as Key)[3] : null;
+      });
+      return id;
+    });
+  }
+
   private run<T>(what: string, job: () => Promise<T>): Promise<T> {
     const done = this.work.then(job);
     this.work = done.catch((error: unknown) => {

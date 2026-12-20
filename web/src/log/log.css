@@ -1,0 +1,1098 @@
+/* The messages of a conversation, the field they are written in, and what
+   opens from them. */
+
+/* -- The list ---------------------------------------------------------------- */
+
+.log {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The list keeps the reader's place itself (Log.tsx), so the browser's own
+   anchoring would move it twice. */
+.messages {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  padding: 0 var(--space-16);
+}
+
+.messages.in-flow {
+  padding-block: var(--space-16);
+}
+
+/* As tall as every message would be, with those near the screen in it. */
+.log-space {
+  flex: none;
+  position: relative;
+}
+
+.log-block {
+  position: absolute;
+  inset-inline: 0;
+}
+
+/* Laid out apart from the others. The room between messages is in the row,
+   as padding, so that its height is all it takes up. */
+.log-row {
+  contain: layout style;
+}
+
+.log-row.first {
+  padding-top: var(--space-12);
+}
+
+/* A day's first message, under a line naming the day. */
+.day-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  padding-block: var(--space-8) var(--space-4);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
+}
+
+.day-divider::before,
+.day-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+/* Where the messages not yet read start. */
+.new-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding-bottom: var(--space-4);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
+}
+
+.new-divider::before {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--danger);
+}
+
+.thread-divider {
+  margin: 0 var(--space-8) var(--space-12);
+  padding-bottom: var(--space-4);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  color: var(--muted);
+}
+
+/* Over the list's foot while the reader is away from it. */
+.jump-present {
+  position: absolute;
+  bottom: var(--space-12);
+  left: 50%;
+  translate: -50% 0;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  width: max-content;
+  max-width: calc(100% - var(--space-32));
+  padding: var(--space-4) var(--space-16) var(--space-4) var(--space-12);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-full);
+  background: var(--raised);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  box-shadow: var(--shadow-overlay);
+}
+
+/* Said once, over the messages and not among them: nothing moves as the
+   connection goes and comes back. */
+.link-state {
+  flex: none;
+  position: relative;
+  z-index: 3;
+  height: 0;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  pointer-events: none;
+}
+
+.link-state p {
+  margin: var(--space-8) var(--space-16) 0;
+  padding: var(--space-4) var(--space-12);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-12);
+  background: var(--raised);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  box-shadow: var(--shadow-raised);
+  animation: log-appear var(--motion-160) both;
+}
+
+/* Most connections are made before there is reason to speak of it. */
+.link-state.connecting p {
+  animation-delay: 1s;
+}
+
+@keyframes log-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+.drop-here {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: var(--space-16);
+  border: 2px dashed var(--accent);
+  border-radius: var(--corner-12);
+  background: color-mix(in srgb, var(--canvas) 88%, transparent);
+  font-size: var(--text-lg);
+  line-height: var(--line-lg);
+  font-weight: var(--strong);
+  text-align: center;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+/* -- A message ----------------------------------------------------------------- */
+
+.message {
+  position: relative;
+  display: flex;
+  gap: var(--space-12);
+  padding: var(--space-2) var(--space-8);
+  border-radius: var(--corner-8);
+}
+
+.message.active:not(.mentioned, .focused) {
+  background: var(--surface);
+}
+
+.message.mentioned {
+  background: var(--warning-soft);
+  box-shadow: inset 3px 0 0 var(--warning);
+}
+
+/* A search's match, a pin or an answered message, once gone to. */
+.message.focused {
+  background: var(--chosen);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.message.unshown p {
+  font-style: italic;
+}
+
+.message .plain-button {
+  min-width: 0;
+  min-height: 0;
+  height: fit-content;
+  padding: 0;
+  border: 0;
+  border-radius: var(--corner-6);
+  background: none;
+  color: inherit;
+  text-align: start;
+}
+
+.message .plain-button:has(> .avatar) {
+  flex: none;
+  border-radius: 50%;
+}
+
+/* A message that goes on from the one above has its time in the picture's
+   place, shown on the row in use. */
+.gutter {
+  width: var(--space-32);
+  flex: none;
+  font-size: var(--text-xs);
+  line-height: var(--line-md);
+  text-align: end;
+  white-space: nowrap;
+}
+
+.gutter time {
+  visibility: hidden;
+}
+
+.message.active .gutter time {
+  visibility: visible;
+}
+
+.message .body {
+  flex: 1;
+  min-width: 0;
+}
+
+.message .said {
+  max-width: 45rem;
+}
+
+.message p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message .meta {
+  display: flex;
+  gap: var(--space-8);
+  align-items: baseline;
+}
+
+.message .meta .who {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message .meta > :not(.who) {
+  flex: none;
+}
+
+.message .meta small {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message button.who {
+  display: block;
+}
+
+.message .who strong,
+.message strong.who {
+  font-weight: var(--strong);
+}
+
+@media (hover: hover) {
+  .message button.who:hover {
+    background: none;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+}
+
+.message time {
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+/* Said only of a message that is taking its time. */
+.message .sending {
+  display: inline-flex;
+  align-self: center;
+  animation: log-appear var(--motion-160) both;
+  animation-delay: 1s;
+}
+
+.message .unsent {
+  color: var(--danger);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.message .unsent button.link {
+  padding-inline: 0;
+}
+
+.message .message-actions {
+  position: absolute;
+  top: calc(-1 * var(--space-16));
+  right: var(--space-8);
+  z-index: 1;
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: var(--corner-8);
+  background: var(--raised);
+  box-shadow: var(--shadow-raised);
+}
+
+.message .message-actions.under {
+  top: auto;
+  bottom: calc(-1 * var(--space-16));
+}
+
+/* Larger there, they would cover the words they are for. */
+@media (pointer: coarse) {
+  .message .message-actions:not(.under) {
+    top: auto;
+    bottom: calc(100% - var(--space-4));
+  }
+
+  .message .message-actions.under {
+    bottom: auto;
+    top: calc(100% - var(--space-4));
+  }
+}
+
+/* A text hidden by a rule until shown. */
+.message .held button.link {
+  padding: 0;
+}
+
+.message .replies {
+  display: block;
+  margin-top: var(--space-2);
+  padding-inline: 0;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
+}
+
+.message .pinned-mark {
+  display: inline-flex;
+  gap: var(--space-4);
+  align-items: center;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+/* -- Its text (markdown.ts) -- */
+
+.message .text {
+  overflow-wrap: anywhere;
+}
+
+.message .text li {
+  white-space: pre-wrap;
+}
+
+.message .text ul,
+.message .text ol {
+  margin: var(--space-4) 0;
+  padding-inline-start: var(--space-24);
+}
+
+.message .text blockquote {
+  margin: var(--space-4) 0;
+  padding-inline-start: var(--space-12);
+  border-inline-start: 3px solid var(--line);
+}
+
+.message .text > :first-child {
+  margin-top: 0;
+}
+
+.message .text > :last-child {
+  margin-bottom: 0;
+}
+
+.message .text .message-heading {
+  margin: var(--space-4) 0 var(--space-2);
+}
+
+.message .text code {
+  font-family: var(--mono);
+  font-size: 0.85em;
+  padding: 0 var(--space-4);
+  border-radius: var(--corner-6);
+  background: var(--sunken);
+}
+
+.message .text .code-block {
+  margin: var(--space-4) 0;
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--corner-8);
+  background: var(--sunken);
+  overflow-x: auto;
+}
+
+.message .text .code-block code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+}
+
+.message .text a {
+  color: var(--accent-strong);
+}
+
+.message .text.jumbo > p {
+  font-size: 2.5em;
+  line-height: 1;
+  padding-block: var(--space-4);
+}
+
+.message .text.jumbo img.emoji {
+  width: 1.2em;
+  height: 1.2em;
+}
+
+/* On the last line, after its words. */
+.message .text > p:has(+ .edited) {
+  display: inline;
+}
+
+.message .edited {
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  /* Readable on a focused or mentioned row's tint too. */
+  color: color-mix(in srgb, var(--muted) 80%, var(--text));
+}
+
+.spoiler {
+  border: 1px solid transparent;
+  border-radius: var(--corner-6);
+  background: var(--text);
+  color: transparent;
+  cursor: pointer;
+}
+
+.spoiler > span {
+  visibility: hidden;
+}
+
+.spoiler.shown {
+  background: var(--sunken);
+  color: inherit;
+  cursor: auto;
+}
+
+/* -- What goes with it -- */
+
+.replied {
+  display: block;
+  min-width: 0;
+  min-height: 0;
+  max-width: min(100%, 45rem);
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  padding-inline-start: var(--space-8);
+  border: none;
+  border-inline-start: 2px solid var(--control);
+  border-radius: 0;
+  background: none;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--regular);
+  text-align: start;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+div.replied {
+  cursor: default;
+}
+
+.reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+}
+
+.reaction {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-full);
+  background: var(--surface);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.reaction.mine {
+  border-color: var(--accent);
+  background: var(--chosen);
+}
+
+.reaction .tally {
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
+}
+
+.link-preview {
+  display: flex;
+  gap: var(--space-8);
+  max-width: 26rem;
+  margin-top: var(--space-4);
+  padding: var(--space-8);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--corner-8);
+  background: var(--surface);
+  color: inherit;
+  text-decoration: none;
+}
+
+.link-preview img {
+  width: 4rem;
+  height: 4rem;
+  flex: none;
+  object-fit: cover;
+  border-radius: var(--corner-6);
+}
+
+.link-preview > span {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.link-preview small {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+/* -- Files --------------------------------------------------------------------- */
+
+.attachment {
+  margin: var(--space-4) 0 0;
+}
+
+/* The room a picture will fill, from its first moment. */
+.attachment.picture {
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: var(--corner-8);
+  background: var(--sunken);
+  display: grid;
+}
+
+.attachment.picture > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.picture-open {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--corner-8);
+  background: none;
+  cursor: zoom-in;
+}
+
+.picture-open img,
+.attachment.picture video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.attachment.picture video {
+  background: var(--stage);
+}
+
+.picture-failed {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: var(--space-8);
+  padding: var(--space-8);
+  text-align: center;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  overflow: auto;
+}
+
+.attachment.file {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  max-width: 22rem;
+  padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12);
+  min-height: var(--height-44);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-8);
+  background: var(--surface);
+}
+
+.attachment.file .file-icon {
+  color: var(--accent);
+}
+
+.attachment.file .icon-button {
+  flex: none;
+}
+
+.file-text {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+}
+
+.attachment.file small {
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+/* Too long a name gives way in its middle. */
+.file-name {
+  display: flex;
+  min-width: 0;
+  white-space: pre;
+}
+
+.file-start {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-end {
+  flex: none;
+}
+
+.sound {
+  display: block;
+  width: min(22rem, 100%);
+  height: var(--height-44);
+  margin-top: var(--space-4);
+}
+
+.sound-play {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  width: min(22rem, 100%);
+  height: var(--height-44);
+  margin-top: var(--space-4);
+  justify-content: center;
+}
+
+.video-play {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--space-8);
+  border: 0;
+  border-radius: var(--corner-8);
+  background: none;
+}
+
+/* -- Editing ---------------------------------------------------------------------- */
+
+.edit-box {
+  position: relative;
+  margin-block: var(--space-2);
+}
+
+.edit-box textarea {
+  resize: none;
+  field-sizing: content;
+  max-height: 20rem;
+  padding: var(--space-4) var(--space-8);
+}
+
+.edit-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-12);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+.edit-end button.link {
+  font-size: inherit;
+  line-height: inherit;
+  padding-inline: 0;
+}
+
+@media (pointer: coarse) {
+  .edit-keys {
+    display: none;
+  }
+}
+
+/* -- Writing ------------------------------------------------------------------------ */
+
+.composing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 var(--space-16) calc(-1 * var(--space-4));
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--corner-8) var(--corner-8) 0 0;
+  background: var(--sunken);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+.composing > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uploads {
+  flex: none;
+  list-style: none;
+  margin: 0 var(--space-16);
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.upload {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  width: 16rem;
+  max-width: 100%;
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-8);
+  background: var(--surface);
+}
+
+.upload .file-name {
+  flex: 1;
+}
+
+.upload progress {
+  width: var(--space-48);
+  flex: none;
+}
+
+.upload small {
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+.upload-picture {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--height-36);
+  height: var(--height-36);
+  overflow: hidden;
+  border-radius: var(--corner-6);
+  background: var(--sunken);
+  color: var(--accent);
+}
+
+.upload-picture img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* A field by its ground and the line it stands on, which is at 3:1; a
+   whole outline at that strength is the loudest thing on the page. */
+.composer {
+  flex: none;
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-4);
+  margin: var(--space-8) var(--space-16) var(--space-16);
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-bottom-color: var(--control);
+  border-radius: var(--corner-12);
+  background: var(--surface);
+  transition:
+    border-color var(--motion-100),
+    box-shadow var(--motion-100);
+}
+
+.composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+.composer textarea,
+.composer textarea:focus-visible {
+  resize: none;
+  min-width: 0;
+  min-height: var(--height-36);
+  max-height: 10rem;
+  outline: none;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  padding: var(--space-8);
+  field-sizing: content;
+}
+
+/* A long name in the hint is cut short, not a second line. */
+.composer textarea:placeholder-shown {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer textarea:disabled {
+  cursor: not-allowed;
+}
+
+.composer > .icon-button {
+  flex: none;
+  width: var(--height-36);
+  height: var(--height-36);
+  border-radius: var(--corner-8);
+}
+
+.composer .send {
+  flex: none;
+  height: var(--height-36);
+  border-radius: var(--corner-8);
+}
+
+.composer .send.icon-only {
+  width: var(--height-36);
+  padding: 0;
+}
+
+/* -- A picture over the window ------------------------------------------------------- */
+
+.viewer {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  overflow: hidden;
+  background: var(--stage);
+  color: var(--on-veil);
+}
+
+.viewer[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.viewer::backdrop {
+  background: var(--stage);
+}
+
+.viewer header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: max(var(--space-8), env(safe-area-inset-top)) var(--space-12) var(--space-8) var(--space-16);
+}
+
+.viewer-of {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  margin-right: var(--space-8);
+}
+
+.viewer-of > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewer .icon-button,
+.viewer .icon-button:disabled {
+  flex: none;
+  width: var(--height-44);
+  height: var(--height-44);
+  color: var(--on-veil);
+}
+
+.viewer .icon-button:focus-visible {
+  outline: 2px solid var(--on-veil);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
+@media (hover: hover) {
+  .viewer .icon-button:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--on-veil) 18%, transparent);
+  }
+}
+
+.stage {
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+
+.stage > * {
+  grid-area: 1 / 1;
+}
+
+.stage img {
+  max-width: 100%;
+  max-height: 100%;
+  min-width: 0;
+  min-height: 0;
+  object-fit: contain;
+  cursor: zoom-in;
+}
+
+.stage.closer img {
+  cursor: grab;
+}
+
+.viewer .step {
+  position: absolute;
+  top: 50%;
+  translate: 0 -50%;
+  background: var(--veil);
+  border-radius: 50%;
+}
+
+.viewer .step.back {
+  left: var(--space-12);
+}
+
+.viewer .step.on {
+  right: var(--space-12);
+}
+
+.viewer-again {
+  position: absolute;
+  bottom: var(--space-32);
+  left: 50%;
+  translate: -50% 0;
+}
+
+/* -- Very large text on a phone --------------------------------------------------------- */
+
+/* Words get the width: a picture has the text go around it, and the field
+   stands above its buttons. */
+@media (max-width: 17em) {
+  .messages {
+    padding-inline: var(--space-4);
+  }
+
+  .message {
+    display: block;
+    padding-inline: var(--space-4);
+  }
+
+  .message > .avatar,
+  .message > .plain-button:has(> .avatar) {
+    float: inline-start;
+    margin-inline-end: var(--space-8);
+  }
+
+  .gutter {
+    display: none;
+  }
+
+  .attachment,
+  .reactions {
+    clear: both;
+  }
+
+  .composer {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin: var(--space-4);
+  }
+
+  .composer textarea {
+    order: -1;
+    flex: 1 0 100%;
+  }
+}
+
+/* -- Copied, printed, and with the system's own colours -------------------------------- */
+
+.copying {
+  position: fixed;
+  left: -100vw;
+  width: 100vw;
+  white-space: pre-wrap;
+}
+
+@media print {
+  .shell,
+  .app,
+  .conversation,
+  .log,
+  .messages {
+    display: block;
+    height: auto;
+    overflow: visible;
+  }
+
+  .sidebar,
+  .rail,
+  .members,
+  .composer,
+  .uploads,
+  .jump-present,
+  .link-state,
+  .channel-header button,
+  .message-actions {
+    display: none;
+  }
+
+  .log-space {
+    height: auto !important;
+  }
+
+  .log-block {
+    position: static;
+  }
+
+  .log-row {
+    break-inside: avoid;
+  }
+
+  .message .text .code-block code {
+    white-space: pre-wrap;
+  }
+}
+
+@media (forced-colors: active) {
+  .message.active,
+  .reaction.mine,
+  .spoiler {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .attachment.picture {
+    border: 1px solid CanvasText;
+  }
+}

@@ -1,5 +1,6 @@
 // The page's side of the worker: requests with replies, and screen updates.
 
+import { apply } from "./changes";
 import type { CallEvent, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 
 export type Notice = Extract<Push, { type: "notify" }>;
@@ -40,8 +41,8 @@ export class Client {
         } else if (data.type === "notify") {
           for (const listener of this.noticeListeners) listener(data);
         } else {
-          this.last = data.screen;
-          for (const listener of this.listeners) listener(data.screen);
+          this.last = apply(this.last, data.change);
+          for (const listener of this.listeners) listener(this.last);
         }
         return;
       }

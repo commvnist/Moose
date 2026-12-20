@@ -13,9 +13,30 @@ doesn't exist.
 - **Appearance.** Settings › Appearance chooses light, dark or what your
   device uses, and the size of text. The size your browser is set to counts
   too.
+- **Pictures open over the window,** with arrows to the ones before and
+  after, pinch or wheel to come closer, copy and save. Sound and video play
+  in place, and nothing of them is fetched before you press play.
+- **A whole emoji picker,** with search, the ones you use most and skin
+  tones.
+- **A message that couldn't be sent stays where it is,** with "Try again"
+  and "Remove".
+- **Files to send show what they are,** and can be dropped anywhere on the
+  conversation. Of more than 10 the first 10 are kept.
+- **Search, pins and quoted messages go to the message,** however far back
+  this device keeps it.
 
 ### Changed
 
+- **What you read stays where it is,** whatever arrives, loads or changes
+  size around it. A conversation of 100,000 messages scrolls as a short one
+  does, and the scroll bar stands for all of it.
+- **Your message shows as you press Enter,** with a clock if it takes more
+  than a second to reach the server.
+- **The messages are one stop of the Tab key.** The arrows go from one to
+  the next, Enter goes into one, Escape back to the field. Messages are
+  edited in place.
+- **A name typed after "@" mentions its person** where only one goes by it.
+- **Conversations stand in the order of their last message.**
 - **Settings keep still.** Your own settings, a community's and a channel's
   open in one window that stays the same size, with its sections in a list
   at the left. On a phone they fill the screen: the list first, then a

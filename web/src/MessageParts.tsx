@@ -10,17 +10,15 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
-  type RefObject,
 } from "react";
 import { parse, plain, type Inline } from "./markdown";
 import type { CustomEmoji, LinkPreview } from "./protocol";
 import type { Reacted } from "./rich";
-import { COMMON, emojiUrl, forget, keep, library, shrink, validName } from "./emoji";
+import { emojiUrl, forget, keep, library, shrink, validName } from "./emoji";
 import { CloseIcon } from "./icons";
 import { MentionsIn } from "./mentions";
 import { Add } from "./ui/Add";
 import { FormEnd } from "./ui/FormEnd";
-import { Popover } from "./ui/Popover";
 import { Notice } from "./ui/Notice";
 
 let kept = library();
@@ -66,26 +64,26 @@ export function Markdown({
       {blocks.map((b, i) => {
         switch (b.t) {
           case "p":
-            return <p key={i}>{lines(b.lines)}</p>;
+            return <p key={i} dir="auto">{lines(b.lines)}</p>;
           case "quote":
-            return <blockquote key={i}>{lines(b.lines)}</blockquote>;
+            return <blockquote key={i} dir="auto">{lines(b.lines)}</blockquote>;
           case "pre":
             return (
-              <pre key={i} className="code-block">
+              <pre key={i} className="code-block" tabIndex={-1} aria-label="Code" dir="ltr">
                 <code>{b.text}</code>
               </pre>
             );
           case "h": {
             const Tag = (["h3", "h4", "h5"] as const)[b.level - 1];
             return (
-              <Tag key={i} className="message-heading">
+              <Tag key={i} className="message-heading" dir="auto">
                 {inline(b.c, emoji, mentions)}
               </Tag>
             );
           }
           case "ul":
             return (
-              <ul key={i}>
+              <ul key={i} dir="auto">
                 {b.items.map((item, j) => (
                   <li key={j}>{inline(item, emoji, mentions)}</li>
                 ))}
@@ -93,7 +91,7 @@ export function Markdown({
             );
           case "ol":
             return (
-              <ol key={i} start={b.start}>
+              <ol key={i} start={b.start} dir="auto">
                 {b.items.map((item, j) => (
                   <li key={j}>{inline(item, emoji, mentions)}</li>
                 ))}
@@ -123,7 +121,7 @@ function inline(nodes: Inline[], emoji: Map<string, string>, mentions: Map<strin
         return <Spoiler key={i}>{inline(n.c, emoji, mentions)}</Spoiler>;
       case "link":
         return (
-          <a key={i} href={n.href} target="_blank" rel="noopener noreferrer">
+          <a key={i} tabIndex={-1} href={n.href} target="_blank" rel="noopener noreferrer">
             {n.text}
           </a>
         );
@@ -148,7 +146,7 @@ function Spoiler({ children }: { children: ReactNode }) {
     <span
       className="spoiler"
       role="button"
-      tabIndex={0}
+      tabIndex={-1}
       aria-label="Spoiler, select to show"
       onClick={show}
       onKeyDown={(e: KeyboardEvent) => {
@@ -173,46 +171,6 @@ export function emojiMap(emoji: CustomEmoji[]): Map<string, string> {
   return new Map(emoji.map((e) => [e.name, emojiUrl(e)]));
 }
 
-/// Emoji to pick from, beside `anchor`: the common ones, then this
-/// device's custom ones.
-export function EmojiPicker({
-  anchor,
-  label,
-  onPick,
-  onClose,
-}: {
-  anchor: RefObject<HTMLElement | null>;
-  label: string;
-  onPick: (emoji: string, custom?: CustomEmoji) => void;
-  onClose: () => void;
-}) {
-  const custom = useEmojiLibrary();
-  return (
-    <Popover anchor={anchor} label={label} onClose={onClose} side="above" align="end" className="emoji-picker">
-      <div className="emoji-grid">
-        {COMMON.map((e) => (
-          <button key={e} type="button" className="emoji-choice" aria-label={e} onClick={() => onPick(e)}>
-            {e}
-          </button>
-        ))}
-        {custom.map((e) => (
-          <button
-            key={e.name}
-            type="button"
-            className="emoji-choice"
-            aria-label={`:${e.name}:`}
-            title={`:${e.name}:`}
-            onClick={() => onPick(`:${e.name}:`, e)}
-          >
-            <img className="emoji" src={emojiUrl(e)} alt="" />
-          </button>
-        ))}
-      </div>
-      {custom.length === 0 && <p className="fine">Add your own emoji in Settings.</p>}
-    </Popover>
-  );
-}
-
 /// The reactions under a message; selecting one adds or takes back this
 /// member's own.
 export function Reactions({
@@ -221,18 +179,20 @@ export function Reactions({
   onToggle,
 }: {
   reactions: Reacted[];
-  names: (identity: string) => string;
+  /// Who reacted with each, as one text.
+  names: string[];
   onToggle?: (r: Reacted) => void;
 }) {
   if (reactions.length === 0) return null;
   return (
     <div className="reactions">
-      {reactions.map((r) => {
-        const who = r.who.map(names).join(", ");
+      {reactions.map((r, i) => {
+        const who = names[i] ?? "";
         return (
           <button
             key={r.key}
             type="button"
+            tabIndex={-1}
             className={r.mine ? "reaction mine" : "reaction"}
             aria-pressed={r.mine}
             aria-label={`${r.emoji}, ${r.who.length} ${r.who.length === 1 ? "reaction" : "reactions"} from ${who}`}
@@ -253,27 +213,26 @@ export function Reactions({
 /// message.
 export function RepliedTo({
   replied,
-  names,
-  as,
+  name,
+  onGo,
 }: {
-  replied: { message: { id: number; sender: string; commandFor?: string | null }; text: string } | null;
-  names: (identity: string) => string;
-  /// The name it shows under, where not its sender's (a webhook's post).
-  as?: string;
+  replied: { message: { id: number; commandFor?: string | null }; text: string } | null;
+  /// Who it shows under.
+  name: string;
+  onGo: (id: number) => void;
 }) {
   const text = replied?.text ?? "";
-  const snippet = useMemo(() => plain(text.slice(0, 1000)).slice(0, 120), [text]);
+  const snippet = useMemo(() => {
+    const words = plain(text.slice(0, 1000));
+    return words.length > 120 || text.length > 1000 ? `${words.slice(0, 120).trimEnd()}…` : words;
+  }, [text]);
   if (!replied) return <div className="replied muted">Replying to a message that isn't loaded</div>;
   return (
-    <button
-      type="button"
-      className="replied"
-      onClick={() =>
-        document.getElementById(`message-${replied.message.id}`)?.scrollIntoView({ block: "center", behavior: "smooth" })
-      }
-    >
-      <strong>{as ?? names(replied.message.sender)}</strong>{" "}
-      <span className="muted">{snippet || (replied.message.commandFor ? "a command" : "a file")}</span>
+    <button type="button" tabIndex={-1} className="replied" onClick={() => onGo(replied.message.id)}>
+      <span dir="auto">{name}</span>{" "}
+      <span className="muted" dir="auto">
+        {snippet || (replied.message.commandFor ? "a command" : "a file")}
+      </span>
     </button>
   );
 }
@@ -283,7 +242,7 @@ export function Previews({ previews }: { previews: LinkPreview[] }) {
   return (
     <>
       {previews.map((p, i) => (
-        <a key={i} className="link-preview" href={p.url} target="_blank" rel="noopener noreferrer">
+        <a key={i} tabIndex={-1} className="link-preview" href={p.url} target="_blank" rel="noopener noreferrer">
           {p.image && <img src={emojiUrl({ type: p.imageType, image: p.image })} alt="" />}
           <span>
             {p.site && <small className="muted">{p.site}</small>}

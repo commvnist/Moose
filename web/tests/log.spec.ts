@@ -1,0 +1,229 @@
+// The list of messages on a history of 100,000, in a real browser: the page
+// as it is, on a made-up worker (tests/fake/client.ts), with no server.
+
+import { test, expect, type Page } from "@playwright/test";
+import react from "@vitejs/plugin-react";
+import { fileURLToPath } from "node:url";
+import { createServer, type ViteDevServer } from "vite";
+import type { Fake } from "./fake/client";
+
+const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
+let server: ViteDevServer;
+let origin: string;
+
+/// Counts each time a row is made, under its message's id.
+const COUNTED = "export const MessageRow = memo(function MessageRow(props: RowProps) {";
+
+test.beforeAll(async () => {
+  server = await createServer({
+    root: path(".."),
+    configFile: false,
+    logLevel: "error",
+    cacheDir: path("../node_modules/.vite-log"),
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+    plugins: [
+      {
+        name: "stand-in",
+        enforce: "pre",
+        resolveId: (id) => (/^\.\.?\/client$/.test(id) ? path("./fake/client.ts") : undefined),
+        transform(code, id) {
+          if (!id.endsWith("/log/MessageRow.tsx")) return;
+          if (!code.includes(COUNTED)) throw new Error("the row to count isn't where the test looks for it");
+          return code.replace(COUNTED, `${COUNTED}\n  ((globalThis as any).drawn ??= []).push(props.k);`);
+        },
+      },
+      react(),
+    ],
+  });
+  await server.listen();
+  origin = server.resolvedUrls!.local[0];
+});
+
+test.afterAll(() => server.close());
+
+async function open(page: Page, query = "n=100000") {
+  await page.goto(`${origin}?${query}`);
+  await expect(page.getByRole("log", { name: "Messages in general" }).locator(".message").last()).toBeVisible();
+  await settled(page);
+}
+
+/// Waits until nothing has been drawn for a while.
+async function settled(page: Page) {
+  await page.evaluate(async () => {
+    const all = () => ((globalThis as unknown as { drawn?: string[] }).drawn ?? []).length;
+    for (let was = -1, still = 0; still < 15; ) {
+      await new Promise((done) => requestAnimationFrame(done));
+      still = all() === was ? still + 1 : 0;
+      was = all();
+    }
+  });
+}
+
+const tell = (page: Page, act: (fake: Fake) => unknown) =>
+  page.evaluate((source) => {
+    const fake = (window as unknown as { fake: Fake }).fake;
+    return (0, eval)(`(${source})`)(fake) as unknown;
+  }, act.toString());
+
+/// Where each row in view is.
+const places = (page: Page) =>
+  page.evaluate(() => {
+    const view = document.querySelector(".messages")!.getBoundingClientRect();
+    const out: Record<string, number> = {};
+    for (const row of document.querySelectorAll<HTMLElement>(".log-row")) {
+      const r = row.getBoundingClientRect();
+      if (r.top >= view.top && r.top < view.bottom) out[row.dataset.key!] = r.top - view.top;
+    }
+    return out;
+  });
+
+const scroll = async (page: Page, by: number) => {
+  await page.locator(".messages").evaluate((el, by) => (el.scrollTop += by), by);
+  await settled(page);
+};
+
+test("a message that arrives, or a reaction to one, draws no other message again", async ({ page }) => {
+  await open(page);
+  const drawn = async (act: (fake: Fake) => unknown) => {
+    await page.evaluate(() => ((globalThis as unknown as { drawn: string[] }).drawn = []));
+    const id = await tell(page, act);
+    await settled(page);
+    return { id: String(id), rows: await page.evaluate(() => [...new Set((globalThis as unknown as { drawn: string[] }).drawn)]) };
+  };
+  // The newest row is where the Tab key goes, so the one before gives that up.
+  const arrived = await drawn((fake) => fake.arrive({ text: "hello" }));
+  expect(arrived.rows.sort()).toEqual(["100000", arrived.id].sort());
+  const reacted = await drawn((fake) => (fake.arrive({ reaction: { target: 99998, emoji: "🎉", remove: false }, targetRef: "ref99998" }), 99998));
+  expect(reacted.rows).toEqual(["99998"]);
+});
+
+test("what is being read stays where it is", async ({ page }) => {
+  await open(page);
+  await scroll(page, -6000);
+  // Past one that fills the window, to where several begin.
+  while (Object.keys(await places(page)).length < 4) await scroll(page, -300);
+  const stays = async (what: string, change: () => Promise<unknown>, first = false) => {
+    const was = await places(page);
+    await change();
+    await settled(page);
+    const now = await places(page);
+    const rows = Object.keys(was).slice(0, first ? 1 : undefined);
+    expect(rows.length, what).toBeGreaterThan(0);
+    for (const row of rows) expect(Math.abs((now[row] ?? Infinity) - was[row]), `${what}: message ${row}`).toBeLessThan(1.5);
+  };
+  const above = () =>
+    page.evaluate(() => {
+      const top = document.querySelector(".messages")!.getBoundingClientRect().top;
+      const rows = [...document.querySelectorAll<HTMLElement>(".log-row [data-message]")].filter((r) => r.getBoundingClientRect().bottom < top);
+      return Number(rows.at(-1)!.dataset.message);
+    });
+  const id = await above();
+  await stays("messages arrive", () => tell(page, (fake) => [1, 2, 3].map((n) => fake.arrive({ text: `new ${n}` }))));
+  await stays("a reaction above", () =>
+    page.evaluate((id) => (window as unknown as { fake: Fake }).fake.arrive({ reaction: { target: id, emoji: "🎉", remove: false }, targetRef: `ref${id}` }), id));
+  await stays("a message above is deleted", () => page.evaluate((id) => (window as unknown as { fake: Fake }).fake.remove(id), id));
+  await stays("a lower window", () => page.setViewportSize({ width: 1280, height: 500 }));
+  // Every line breaks elsewhere: the first row holds its place.
+  await stays("a narrower window", () => page.setViewportSize({ width: 700, height: 500 }), true);
+  await stays("text twice as large", () => page.addStyleTag({ content: ".messages { font-size: 200%; line-height: 2 }" }), true);
+});
+
+test("reading back through 100,000 messages moves each row as far as the scroll, and keeps few of them", async ({ page }) => {
+  test.slow();
+  await open(page);
+  const seen = await page.evaluate(async () => {
+    const el = document.querySelector<HTMLElement>(".messages")!;
+    const fake = (window as unknown as { fake: Fake }).fake;
+    const look = () => new Map([...document.querySelectorAll<HTMLElement>(".log-row")].map((r) => [r.dataset.key!, r.getBoundingClientRect()]));
+    const out = { off: 0, blank: 0, rows: 0, held: 0, oldest: Infinity };
+    let was = look();
+    for (let i = 0; i < 700; i++) {
+      el.scrollTop -= 300;
+      await new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
+      const now = look();
+      const view = el.getBoundingClientRect();
+      let top = Infinity;
+      for (const [key, r] of now) {
+        if (r.bottom < view.top || r.top > view.bottom) continue;
+        top = Math.min(top, r.top);
+        const before = was.get(key);
+        if (before) out.off = Math.max(out.off, Math.abs(r.top - before.top - 300));
+        out.oldest = Math.min(out.oldest, Number(key));
+      }
+      if (top > view.top + 1) out.blank += 1;
+      out.rows = Math.max(out.rows, now.size);
+      out.held = Math.max(out.held, fake.held());
+      was = now;
+    }
+    return out;
+  });
+  expect(seen.oldest).toBeLessThan(98_500);
+  expect(seen.off).toBeLessThan(1.5);
+  expect(seen.blank).toBe(0);
+  expect(seen.rows).toBeLessThan(80);
+  expect(seen.held).toBeLessThan(1700);
+  // And the scroll bar goes anywhere at once.
+  await page.locator(".messages").evaluate((el) => (el.scrollTop = 0));
+  await expect(page.locator('[data-message="1"]')).toBeVisible();
+  await page.getByRole("button", { name: /Jump to present/ }).click();
+  await expect(page.locator('[data-message="100000"]')).toBeVisible();
+});
+
+test("a message shows as Enter is pressed, and as sent only once the server has it", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => void fake.hold());
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("first words");
+  // Read before anything else can run, and so before the next frame.
+  const now = await field.evaluate(async (el) => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await Promise.resolve();
+    const row = [...document.querySelectorAll(".message")].at(-1)!;
+    return { text: row.querySelector(".text")?.textContent, sending: row.querySelector('[aria-label="Sending"]') !== null };
+  });
+  expect(now).toEqual({ text: "first words", sending: true });
+  // The worker never answered, and the connection goes: it is still not sent.
+  await tell(page, (fake) => fake.set({ connection: "offline" }));
+  const row = page.locator(".message", { hasText: "first words" });
+  await expect(row.getByRole("img", { name: "Waiting for a connection" })).toBeVisible();
+  await tell(page, (fake) => (fake.set({ connection: "online" }), fake.release()));
+  await expect(page.locator("[data-message]", { hasText: "first words" })).toHaveCount(1);
+  await expect(row).toHaveCount(1);
+  await expect(row.locator(".sending")).toHaveCount(0);
+});
+
+test("a message that won't go keeps its words while looking elsewhere, and goes when tried again", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => fake.refuse("The app is busy."));
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("words to keep");
+  await field.press("Enter");
+  const row = page.locator(".message", { hasText: "words to keep" });
+  await expect(row).toContainText("Not sent");
+  await page.getByRole("button", { name: "design", exact: true }).click();
+  await expect(row).toHaveCount(0);
+  await page.getByRole("button", { name: "general", exact: true }).click();
+  await tell(page, (fake) => fake.refuse(""));
+  await row.getByRole("button", { name: "Try again" }).click();
+  await expect(page.locator("[data-message]", { hasText: "words to keep" })).toHaveCount(1);
+  await expect(row).toHaveCount(1);
+});
+
+test("the messages are one stop of the Tab key, and the arrows go from one to the next", async ({ page }) => {
+  await open(page);
+  const log = page.getByRole("log", { name: "Messages in general" });
+  await expect(log.locator('[tabindex="0"]')).toHaveCount(1);
+  await page.getByRole("textbox", { name: "Message #general" }).focus();
+  const on = () => page.evaluate(() => document.activeElement?.getAttribute("data-message"));
+  await log.locator('[tabindex="0"]').focus();
+  expect(await on()).toBe("100000");
+  for (let i = 0; i < 30; i++) await page.keyboard.press("ArrowUp");
+  // Reactions aren't rows, so more ids than presses were passed.
+  const reached = Number(await on());
+  expect(reached).toBeLessThanOrEqual(100_000 - 30);
+  await expect(page.locator(`[data-message="${reached}"]`)).toBeInViewport();
+  // Taking the message away leaves the keyboard on the one in its place.
+  await page.evaluate((id) => (window as unknown as { fake: Fake }).fake.remove(id), reached);
+  await expect.poll(on).not.toBe(String(reached));
+  expect(Math.abs(Number(await on()) - reached)).toBeLessThan(6);
+});

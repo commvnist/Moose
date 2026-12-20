@@ -401,10 +401,6 @@ button.surface-item.active:hover:not(:disabled) {
     margin-right: calc(-1 * var(--space-12));
   }
 
-  .message .message-actions {
-    top: calc(-1 * var(--space-32));
-  }
-
   .composer textarea,
   .composer textarea:focus-visible {
     min-height: var(--height-44);
@@ -418,13 +414,13 @@ button.surface-item.active:hover:not(:disabled) {
     height: var(--height-44);
   }
 
-  button.replied {
-    min-height: var(--space-24);
-  }
-
   /* Chips and links in the log keep their size; what can be hit is 44. */
   .reaction,
+  .replied,
   .message .replies,
+  .message .plain-button,
+  .edit-end .link,
+  .unsent .link,
   .call-details-toggle,
   .person-name {
     position: relative;
@@ -439,7 +435,28 @@ button.surface-item.active:hover:not(:disabled) {
     min-height: var(--height-44);
   }
 
-  :is(.reaction, .message .replies, .call-details-toggle)::after {
+  /* A quote clips its text, so its room is its own: it reaches over the
+     space above it and the name below, and its line keeps its height. */
+  button.replied {
+    min-height: var(--height-44);
+    margin-block: calc(-1 * var(--space-12)) calc(-1 * var(--space-8));
+    border-inline-start-color: transparent;
+  }
+
+  button.replied::before {
+    content: "";
+    position: absolute;
+    inset-block: var(--space-12);
+    inset-inline-start: 0;
+    width: 2px;
+    background: var(--control);
+  }
+
+  .message:has(button.replied) {
+    padding-top: var(--space-8);
+  }
+
+  :is(.reaction, .message .replies, .unsent .link, .edit-end .link, .call-details-toggle)::after {
     content: "";
     position: absolute;
     inset: 50% 0 auto;

@@ -1,0 +1,49 @@
+// The messages this page drew as they were written, before the worker has
+// them. They belong to the page and not to the conversation shown, so one
+// that won't go is still there, with its words, after looking elsewhere.
+
+import { useMemo, useSyncExternalStore } from "react";
+import type { Client } from "../client";
+import type { PendingMessage, Request } from "../protocol";
+
+export interface Own {
+  /// The server or conversation it goes to, as for its files.
+  where: string;
+  pending: PendingMessage;
+  request: Extract<Request, { op: "send" }>;
+}
+
+let all: Own[] = [];
+const listeners = new Set<() => void>();
+const set = (next: Own[]) => {
+  all = next;
+  for (const l of listeners) l();
+};
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => void listeners.delete(l);
+};
+
+export function useOwn(where: string): PendingMessage[] {
+  const now = useSyncExternalStore(subscribe, () => all);
+  return useMemo(() => now.filter((o) => o.where === where).map((o) => o.pending), [now, where]);
+}
+
+/// Hands `o` to the worker, again where it was refused. It is here until
+/// the worker answers that it has it; only a message from the server ever
+/// shows one as sent.
+export async function deliver(client: Client, o: Own): Promise<void> {
+  const { key } = o.pending;
+  const as = (failed: boolean): Own => ({ ...o, pending: { ...o.pending, failed } });
+  set([...all.filter((x) => x.pending.key !== key), as(false)]);
+  try {
+    await client.request(o.request);
+    forget(key);
+  } catch (e) {
+    set(all.map((x) => (x.pending.key === key ? as(true) : x)));
+    throw e;
+  }
+}
+
+export const ownOf = (key: string) => all.find((o) => o.pending.key === key);
+export const forget = (key: string) => set(all.filter((o) => o.pending.key !== key));

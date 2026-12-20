@@ -1,0 +1,546 @@
+// The messages of a channel, a conversation or a thread: what each row
+// shows, where the keyboard is among them, and which row's tools are out.
+// How they are laid out and drawn is the Log's.
+
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FocusEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type PointerEvent,
+  type ReactNode,
+  type Ref,
+} from "react";
+import { day, full } from "../dates";
+import { ErrorBoundary } from "../ErrorBoundary";
+import { ArrowDownIcon } from "../icons";
+import { plain } from "../markdown";
+import { mentionNames } from "../mentions";
+import type { Member, Role, Span, Webhook } from "../protocol";
+import type { Shown } from "../rich";
+import { Log, type LogHandle } from "./Log";
+import { joined, MAY, MessageRow, type RowActions } from "./MessageRow";
+import { dayOf, groupedWith, rowKey } from "./rows";
+
+/// A row: a message, and how it stands where it is on its way.
+export interface Entry {
+  shown: Shown;
+  state?: "sending" | "waiting" | "failed";
+}
+
+export interface MessagesHandle {
+  /// Scrolls to the newest message, and stays with it.
+  toEnd(): void;
+  /// Brings message `id` into view; false where it isn't held.
+  reveal(id: number, where: "middle" | "third" | "least"): boolean;
+  /// Gives the newest message the keyboard.
+  focus(): void;
+}
+
+/// What is the same for every message of the list.
+export interface Common {
+  members: Map<string, Member>;
+  roles: Map<number, Role>;
+  webhooks: Webhook[];
+  where: string;
+  me: string | undefined;
+  /// Whether messages can be written here, and so replied and reacted to.
+  maySend: boolean;
+  /// May delete others' messages.
+  canDelete: boolean;
+  /// This member, who may report others' messages; unset where nothing is
+  /// reported (a conversation).
+  reportAs?: string;
+  /// Whether messages open threads, can be pinned, and their senders' cards.
+  threads: boolean;
+  pins: boolean;
+  people: boolean;
+  /// The ids of the channel's pinned messages.
+  pinned?: Set<number>;
+  /// Replies under each root, by id; none in a thread.
+  counts?: Map<number, number>;
+  actions: RowActions;
+}
+
+const nameIn = (members: Map<string, Member>, id: string) => {
+  const m = members.get(id);
+  return m ? m.nickname || m.name : "Someone";
+};
+
+export function webhookName(message: { webhook?: number | null } | undefined, webhooks: Webhook[]): string | undefined {
+  return message?.webhook != null ? webhooks.find((w) => w.id === message.webhook)?.name : undefined;
+}
+
+/// What a message's row shows of it, whatever list it is in.
+export function rowOf({ shown, state }: Entry, common: Common) {
+  const message = shown.message;
+  const { members, webhooks } = common;
+  const sender = members.get(message.sender);
+  const name = nameIn(members, message.sender);
+  const hook = webhookName(message, webhooks);
+  const bot = message.commandFor ? members.get(message.commandFor) : undefined;
+  const canAct = common.maySend && !!message.ref;
+  const mine = message.sender === common.me;
+  const replied = shown.replied?.message;
+  let may = 0;
+  if (!state) {
+    if (canAct) may |= MAY.react | MAY.reply;
+    if (canAct && mine && message.webhook == null && shown.text) may |= MAY.edit;
+    if (common.threads && message.hash && !message.thread) may |= MAY.thread;
+    if (common.pins && message.hash) may |= MAY.pin;
+    if (common.reportAs !== undefined && !mine) may |= MAY.report;
+    if (common.canDelete) may |= MAY.remove;
+  }
+  if (common.people && sender && !sender.former && !hook) may |= MAY.person;
+  return {
+    k: rowKey(message),
+    shown,
+    state,
+    name: hook ?? name,
+    address: hook ? undefined : sender?.address,
+    mark: hook ? ("webhook" as const) : sender?.bot ? ("bot" as const) : undefined,
+    relayedBy: hook ? name : undefined,
+    commandFor: message.commandFor ? (bot ? nameIn(members, message.commandFor) : "a bot") : undefined,
+    repliedName: replied ? (webhookName(replied, webhooks) ?? nameIn(members, replied.sender)) : undefined,
+    who: joined(shown.reactions.map((r) => r.who.map((id) => nameIn(members, id)).join(", "))),
+    mentioned: joined(mentionNames(shown.text, members, common.roles)),
+    where: common.where,
+    may,
+    replies: common.counts?.get(message.id) ?? 0,
+    pinned: common.pinned?.has(message.id) ?? false,
+    actions: common.actions,
+  };
+}
+
+/// Shown in place of a message whose row couldn't be made.
+function rowFailed() {
+  return (
+    <div className="message unshown" role="note">
+      <p className="muted">This message can't be shown.</p>
+    </div>
+  );
+}
+
+const NOTHING: string[] = [];
+
+/// What a press was meant for, where it wasn't the row itself.
+const CONTROL = "a, button, input, textarea, audio, video, .spoiler, .popover";
+
+export function Messages({
+  ref,
+  entries,
+  common,
+  label,
+  thread,
+  span,
+  perRow,
+  newFrom,
+  focused,
+  editing,
+  empty,
+  foot,
+  onAsk,
+  onFar,
+  onLatest,
+  onWrite,
+  onDrag,
+}: {
+  ref?: Ref<MessagesHandle>;
+  /// Oldest first; with `thread`, the root and then its replies.
+  entries: Entry[];
+  common: Common;
+  label: string;
+  /// The number of replies, in a thread.
+  thread?: number;
+  /// What the list leaves out of what this device keeps.
+  span: Span | null;
+  /// Messages held for each row: a reaction or an edit is none of its own.
+  perRow: number;
+  /// The first message not yet read when the list opened, marked "New".
+  newFrom: number | null;
+  /// The message gone to from a search, a pin or a reply.
+  focused: number | null;
+  /// The row of the message being edited.
+  editing: string | null;
+  empty: ReactNode;
+  foot?: ReactNode;
+  onAsk: (op: "earlier" | "later", around: { from: number; to: number }) => void;
+  onFar: (rank: number) => Promise<number | null>;
+  /// The reader went back to the newest messages.
+  onLatest: () => void;
+  /// A key was typed among the messages that belongs in the composer.
+  onWrite: () => void;
+  onDrag?: { onDragOver: (e: React.DragEvent<HTMLElement>) => void; onDrop: (e: React.DragEvent<HTMLElement>) => void };
+}) {
+  const { actions } = common;
+  const log = useRef<LogHandle>(null);
+
+  // The rows' names, the same list while they are the same.
+  const last = useRef(NOTHING);
+  const keys = useMemo(() => {
+    const next = entries.map((e) => rowKey(e.shown.message));
+    if (next.length !== last.current.length || next.some((k, i) => k !== last.current[i])) last.current = next;
+    return last.current;
+  }, [entries]);
+  const idAt = (i: number) => {
+    // One on its way has no id yet: it is newer than any that has.
+    for (let j = Math.min(i, entries.length - 1); j >= 0; j--) if (entries[j].shown.message.id) return entries[j].shown.message.id;
+    return 0;
+  };
+  const keyOf = (id: number) => {
+    const m = entries.find((e) => e.shown.message.id === id);
+    return m ? rowKey(m.shown.message) : null;
+  };
+
+  const missing = useMemo(() => {
+    const gap = span?.gap;
+    let hole = null;
+    if (gap) {
+      const index = entries.findIndex((e) => e.shown.message.id >= gap.before || e.shown.message.id === 0);
+      if (index > 0) hole = { index, count: gap.count };
+    }
+    return { above: span?.before ?? 0, hole, perRow };
+  }, [entries, span, perRow]);
+
+  // -- Away from the newest -----------------------------------------------------
+
+  const [away, setAway] = useState(false);
+  /// The newest message when the reader left it.
+  const seen = useRef<string | undefined>(undefined);
+  if (!away) seen.current = keys.at(-1);
+  const at = seen.current === undefined ? -1 : keys.lastIndexOf(seen.current);
+  const unseen = away && at >= 0 ? keys.length - 1 - at : 0;
+  const toEnd = useCallback(() => {
+    log.current?.toEnd();
+    onLatest();
+  }, [onLatest]);
+
+  // -- The keyboard, and the row in use -------------------------------------------
+
+  /// The row the Tab key comes to: the one last used, else the newest.
+  const [cursor, setCursor] = useState<string | null>(null);
+  /// Whether focus is among the messages, and its row's place.
+  const [inside, setInside] = useState<string | null>(null);
+  const place = useRef(0);
+  const [pointed, setPointed] = useState<string | null>(null);
+  const [tapped, setTapped] = useState<{ key: string; react: boolean } | null>(null);
+  const [holding, setHolding] = useState<string | null>(null);
+  /// Reached with the keyboard, not by a press.
+  const [keyed, setKeyed] = useState(false);
+  const stop = cursor !== null && keys.includes(cursor) ? cursor : keys.at(-1);
+  if (inside !== null) {
+    const i = keys.indexOf(inside);
+    if (i >= 0) place.current = i;
+  }
+  const tools = holding ?? pointed ?? tapped?.key ?? (keyed ? inside : null);
+
+  const mine = useMemo<RowActions>(
+    () => ({
+      ...actions,
+      hold: setHolding,
+      tools: (key) => {
+        setTapped({ key, react: false });
+        requestAnimationFrame(() => log.current?.row(key)?.querySelector<HTMLElement>(".message-action")?.focus());
+      },
+    }),
+    [actions],
+  );
+
+  // A row that went with focus on it hands it to the one in its place.
+  useLayoutEffect(() => {
+    if (inside === null || keys.includes(inside) || keys.length === 0) return;
+    const next = keys[Math.min(place.current, keys.length - 1)];
+    setCursor(next);
+    if (document.activeElement === document.body) log.current?.focus(next);
+  }, [keys, inside]);
+
+  const rowAt = (target: EventTarget) => (target as Element).closest<HTMLElement>("[data-key]")?.dataset.key ?? null;
+  const go = (i: number) => {
+    const key = keys[Math.max(0, Math.min(i, keys.length - 1))];
+    if (key === undefined) return;
+    setCursor(key);
+    setKeyed(true);
+    log.current?.focus(key);
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    const target = e.target as HTMLElement;
+    const key = rowAt(target);
+    if (e.defaultPrevented || key === null || target.closest(".popover, input, textarea, audio, video")) return;
+    const row = target.closest<HTMLElement>(".message");
+    const on = target === row;
+    const i = keys.indexOf(key);
+    const controls = () =>
+      [...(row?.querySelectorAll<HTMLElement>("a[href], button:not(.visually-hidden, [aria-hidden], :disabled), .spoiler:not(.shown), pre") ?? [])];
+    const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey;
+    const take = () => e.preventDefault();
+    if (e.key === "ArrowUp" && plainKey) {
+      take();
+      return go(i - 1);
+    }
+    if (e.key === "ArrowDown" && plainKey) {
+      take();
+      return go(i + 1);
+    }
+    if (on && (e.key === "Home" || e.key === "End") && plainKey) {
+      take();
+      if (e.key === "End") toEnd();
+      return go(e.key === "Home" ? 0 : keys.length - 1);
+    }
+    if (on && plainKey && (e.key === "Enter" || e.key === "ArrowRight")) {
+      take();
+      return controls()[0]?.focus();
+    }
+    if (!on && plainKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      if (target.matches("pre") && target.scrollWidth > target.clientWidth) return;
+      take();
+      const all = controls();
+      const to = all.indexOf(target) + (e.key === "ArrowRight" ? 1 : -1);
+      return to < 0 ? go(i) : all[Math.min(to, all.length - 1)]?.focus();
+    }
+    if (!on && e.key === "Escape") {
+      take();
+      return go(i);
+    }
+    if (on && e.key === "Escape") {
+      take();
+      return onWrite();
+    }
+    if (!plainKey || e.key.length !== 1 || !on) return;
+    // Letters act on the message the keyboard is on; any other key, and one
+    // typed after a press, is the start of a message.
+    if (keyed && i >= 0) {
+      const entry = entries[i];
+      const { may } = rowOf(entry, common);
+      const letter = e.key.toLowerCase();
+      if (letter === "r" && may & MAY.reply) return take(), actions.reply(entry.shown);
+      if (letter === "t" && may & MAY.thread) return take(), actions.openThread(entry.shown.message.id);
+      if (letter === "e" && may & MAY.edit) return take(), actions.edit(key);
+      if (e.key === "+" && may & MAY.react) return take(), setTapped({ key, react: true });
+      if (e.key === " ") return;
+    }
+    onWrite();
+  };
+
+  const onFocus = (e: FocusEvent<HTMLElement>) => {
+    const key = rowAt(e.target);
+    if (key === null) return;
+    setInside(key);
+    setCursor(key);
+    if ((e.target as Element).matches(":focus-visible")) setKeyed(true);
+  };
+  const onBlur = (e: FocusEvent<HTMLElement>) => {
+    if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) return;
+    // Still among them while a menu of theirs has it.
+    if ((e.relatedTarget as Element | null)?.closest(".popover")) return;
+    if (!e.relatedTarget && document.hasFocus() === false) return;
+    const gone = !(e.target as Element).isConnected;
+    if (!gone) setInside(null);
+    setKeyed(false);
+    setTapped(null);
+  };
+  const onPointerOver = (e: PointerEvent<HTMLElement>) => {
+    if (e.pointerType !== "mouse") return;
+    const key = rowAt(e.target);
+    if (key !== pointed) setPointed(key);
+  };
+  // With a finger, a tap on a message shows what can be done with it, and
+  // another tap puts that away.
+  const touch = useRef(false);
+  const onClick = (e: MouseEvent<HTMLElement>) => {
+    touch.current = (e.nativeEvent as globalThis.PointerEvent).pointerType !== "mouse";
+    if (!touch.current || (e.target as Element).closest(CONTROL)) return;
+    if (!getSelection()?.isCollapsed) return;
+    const key = rowAt(e.target);
+    setTapped(key === null || tapped?.key === key ? null : { key, react: false });
+  };
+
+  // -- Selecting across rows --------------------------------------------------------
+
+  const [selected, setSelected] = useState<[string, string] | null>(null);
+  useEffect(() => {
+    const changed = () => {
+      const s = getSelection();
+      const el = log.current?.element();
+      const end = (node: Node | null) =>
+        node && el?.contains(node) ? ((node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>("[data-key]")?.dataset.key ?? null) : null;
+      const a = s && !s.isCollapsed ? end(s.anchorNode) : null;
+      const b = s && !s.isCollapsed ? end(s.focusNode) : null;
+      setSelected((was) => (a === null || b === null ? null : was && was[0] === a && was[1] === b ? was : [a, b]));
+    };
+    document.addEventListener("selectionchange", changed);
+    return () => document.removeEventListener("selectionchange", changed);
+  }, []);
+
+  const keep = useMemo(() => {
+    const out = new Set<string>();
+    if (stop !== undefined) out.add(stop);
+    if (inside !== null) out.add(inside);
+    if (editing !== null) out.add(editing);
+    if (selected) {
+      const [a, b] = selected.map((k) => keys.indexOf(k)).sort((x, y) => x - y);
+      if (a >= 0) for (let i = a; i <= b; i++) out.add(keys[i]);
+    }
+    return [...out];
+  }, [stop, inside, editing, selected, keys]);
+
+  /// Several messages are copied as a conversation reads: who, when, what.
+  const onCopy = (e: ClipboardEvent<HTMLElement>) => {
+    const s = getSelection();
+    if (!s || s.rangeCount === 0) return;
+    const range = s.getRangeAt(0);
+    const parts: string[] = [];
+    const rows = [...e.currentTarget.querySelectorAll<HTMLElement>("[data-key]")].filter((r) => range.intersectsNode(r));
+    if (rows.length < 2) return;
+    rows.forEach((row, n) => {
+      const entry = entries[keys.indexOf(row.dataset.key!)];
+      const said = row.querySelector<HTMLElement>(".said");
+      if (!entry || !said || !range.intersectsNode(said)) return;
+      const part = document.createRange();
+      part.selectNodeContents(said);
+      if (n === 0 && range.compareBoundaryPoints(Range.START_TO_START, part) > 0) part.setStart(range.startContainer, range.startOffset);
+      if (n === rows.length - 1 && range.compareBoundaryPoints(Range.END_TO_END, part) < 0) part.setEnd(range.endContainer, range.endOffset);
+      const held = document.createElement("div");
+      held.className = "copying";
+      held.append(part.cloneContents());
+      for (const b of held.querySelectorAll("button")) b.remove();
+      document.body.append(held);
+      const text = held.innerText.trim();
+      held.remove();
+      const files = entry.shown.message.attachments.map((f) => f.name);
+      const { name } = rowOf(entry, common);
+      parts.push(`${name}, ${full(entry.shown.message.serverTime)}\n${[text, ...files.filter((f) => !text.includes(f))].filter(Boolean).join("\n")}`);
+    });
+    if (parts.length === 0) return;
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", parts.join("\n\n"));
+  };
+
+  // -- What is said aloud ---------------------------------------------------------------
+
+  const [heard, setHeard] = useState("");
+  const newest = useRef<number | null>(null);
+  useEffect(() => {
+    const entry = entries.findLast((e) => e.shown.message.id);
+    const message = entry?.shown.message;
+    const before = newest.current;
+    newest.current = message?.id ?? before;
+    if (!entry || !message || before === null || message.id <= before || message.sender === common.me) return;
+    const { name } = rowOf(entry, common);
+    setHeard(`${name}: ${entry.shown.held ? "a hidden message" : plain(entry.shown.text).slice(0, 200) || "a file"}`);
+  }, [entries]);
+
+  useImperativeHandle(ref, () => ({
+    toEnd,
+    reveal(id, where) {
+      const key = keyOf(id);
+      return key !== null && log.current!.reveal(key, where);
+    },
+    focus: () => go(keys.length - 1),
+  }));
+
+  const common_ = useMemo(() => ({ ...common, actions: mine }), [common, mine]);
+  // What each message's row shows, kept while neither it nor what is the
+  // same for all of them changes: a scroll draws many rows many times.
+  const told = useMemo(() => new WeakMap<Shown, ReturnType<typeof rowOf>>(), [common_]);
+  const rowFor = (entry: Entry) => {
+    let props = told.get(entry.shown);
+    if (!props || props.state !== entry.state) told.set(entry.shown, (props = rowOf(entry, common_)));
+    return props;
+  };
+  const row = (i: number) => {
+    const entry = entries[i];
+    const message = entry.shown.message;
+    const above = entries[i - 1]?.shown.message;
+    const parted = missing.hole?.index === i;
+    const newDay = !above || parted || dayOf(above.serverTime) !== dayOf(message.serverTime);
+    const isNew = message.id !== 0 && message.id === newFrom;
+    const grouped = !!above && !parted && !isNew && !(thread !== undefined && i === 1) && groupedWith(above, entry.shown);
+    const key = keys[i];
+    return (
+      <div key={key} data-key={key} className={grouped ? "log-row" : "log-row first"}>
+        {thread !== undefined && i === 1 && (
+          <div className="thread-divider" role="separator">
+            {thread === 1 ? "1 reply" : `${thread} replies`}
+          </div>
+        )}
+        {newDay && (
+          <div className="day-divider" role="separator" aria-label={day(message.serverTime)}>
+            <span aria-hidden="true">{day(message.serverTime)}</span>
+          </div>
+        )}
+        {isNew && (
+          <div className="new-divider" role="separator" aria-label="New messages">
+            <span aria-hidden="true">New</span>
+          </div>
+        )}
+        <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
+          <MessageRow
+            {...rowFor(entry)}
+            grouped={grouped}
+            focused={message.id !== 0 && message.id === focused}
+            stop={key === stop}
+            tools={key === tools && (tapped?.key === key && tapped.react ? "react" : true)}
+            editing={key === editing}
+          />
+        </ErrorBoundary>
+      </div>
+    );
+  };
+
+  return (
+    <div className="log">
+      <Log
+        ref={log}
+        keys={keys}
+        row={row}
+        missing={missing}
+        keep={keep}
+        label={label}
+        className="messages"
+        empty={empty}
+        foot={foot}
+        onAway={setAway}
+        onAsk={(side, { from, to }) => onAsk(side === "below" ? "later" : "earlier", { from: idAt(from), to: idAt(to) })}
+        onFar={async (rank) => {
+          const id = await onFar(rank);
+          return id === null ? null : String(id);
+        }}
+        onKeyDown={onKeyDown}
+        onFocus={onFocus}
+        onBlur={onBlur}
+        onPointerOver={onPointerOver}
+        onPointerLeave={() => setPointed(null)}
+        onClick={onClick}
+        onCopy={onCopy}
+        {...onDrag}
+      />
+      {away && (
+        <button type="button" className="jump-present" onClick={toEnd}>
+          <ArrowDownIcon size={16} />
+          {unseen > 0 && `${unseen} new ${unseen === 1 ? "message" : "messages"} · `}
+          Jump to present
+        </button>
+      )}
+      <p className="visually-hidden" aria-live="polite">
+        {heard}
+      </p>
+    </div>
+  );
+}
+
+/// A message as it stands apart from its conversation, as a pin.
+export function LoneMessage({ shown, common }: { shown: Shown; common: Common }) {
+  const [tools, setTools] = useState(false);
+  const actions = useMemo(() => ({ ...common.actions, tools: () => setTools(true) }), [common.actions]);
+  return (
+    <MessageRow {...rowOf({ shown }, { ...common, actions })} grouped={false} dated focused={false} stop tools={tools} editing={false} />
+  );
+}

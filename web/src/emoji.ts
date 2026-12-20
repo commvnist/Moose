@@ -9,6 +9,22 @@ import type { CustomEmoji } from "./protocol";
 /// The emoji offered first when reacting or writing.
 export const COMMON = ["👍", "❤️", "😂", "😮", "😢", "🎉", "👀", "🙏", "🔥", "✅", "👏", "😅"];
 
+const USED_KEY = "comvoip.emoji.used";
+
+/// The emoji last used on this device, the newest first.
+export function recent(): string[] {
+  try {
+    const kept = JSON.parse(localStorage.getItem(USED_KEY) ?? "[]") as unknown;
+    return Array.isArray(kept) ? kept.filter((e): e is string => typeof e === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function used(emoji: string) {
+  localStorage.setItem(USED_KEY, JSON.stringify([emoji, ...recent().filter((e) => e !== emoji)].slice(0, 18)));
+}
+
 /// The largest image a custom emoji may have, in bytes
 /// (crates/client/src/rich.rs MAX_EMOJI_BYTES).
 export const MAX_EMOJI_BYTES = 8 * 1024;

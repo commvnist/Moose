@@ -38,6 +38,17 @@ export function clock(seconds: number): string {
   return CLOCK.format(seconds * 1000);
 }
 
+/// The same without its "a.m.", for a column too narrow for it beside
+/// messages that say it in full.
+export function bare(seconds: number): string {
+  const parts = CLOCK.formatToParts(seconds * 1000);
+  return parts
+    .filter((p) => p.type !== "dayPeriod")
+    .map((p) => p.value)
+    .join("")
+    .trim();
+}
+
 /// The time of day, with the date unless it is today, and the year unless
 /// it is this one.
 export function time(seconds: number): string {

@@ -1,0 +1,111 @@
+// What the worker sends the page when little changed, and that the page
+// puts it together again as the worker has it.
+
+import { test, expect } from "@playwright/test";
+import { apply, Sent, type Change } from "../src/changes";
+import type { ChatMessage, Member, Screen } from "../src/protocol";
+
+function message(id: number, fields: Partial<ChatMessage> = {}): ChatMessage {
+  return {
+    id,
+    channel: 1,
+    sender: "a".repeat(64),
+    sentAt: id,
+    serverTime: id,
+    text: `Message ${id}, about as long as most are.`,
+    attachments: [],
+    ref: `r${id}`,
+    ...fields,
+  };
+}
+
+/// A community as large as one gets on a screen: 500 members, 1,000
+/// messages of the channel read.
+function screen(): Screen {
+  const members = Array.from({ length: 500 }, (_, i) => ({ id: `${i}`, name: `Member ${i}`, roles: [], online: true }) as unknown as Member);
+  const list = Array.from({ length: 1000 }, (_, i) => message(i + 1));
+  return {
+    host: "one.example",
+    view: { me: "a".repeat(64), community: { root: "r", members, channels: [], automod: [] } },
+    messages: { 1: list, 2: [message(5, { channel: 2 })] },
+    loaded: {},
+    pending: [],
+    earlier: [1],
+    spans: {},
+    home: { conversation: { key: "c1", name: "One", view: null, messages: { 1: [message(1)] } } },
+  } as unknown as Screen;
+}
+
+/// The worker's screen and the page's, with what goes between them as
+/// `postMessage` would carry it.
+function pair() {
+  const sent = new Sent();
+  let page: Screen | null = null;
+  return (now: Screen) => {
+    const before = page;
+    const change = sent.change(now);
+    const carried = change === null ? null : (structuredClone(change) as Change);
+    if (carried) page = apply(page, carried);
+    expect(page).toEqual(JSON.parse(JSON.stringify(now)));
+    return { before, page: page!, bytes: change === null ? 0 : JSON.stringify(change).length };
+  };
+}
+
+test("a message among a thousand costs the page that message, and leaves the rest the same objects", () => {
+  const send = pair();
+  const now = screen();
+  send(now);
+  now.messages[1].push(message(1001));
+  // The engine gives its view anew each time.
+  now.view = structuredClone(now.view);
+  const { before, page, bytes } = send(now);
+  expect(bytes).toBeLessThan(20_000);
+  expect(page.messages[1]).toHaveLength(1001);
+  expect(page.messages[1][0]).toBe(before!.messages[1][0]);
+  expect(page.messages[1][999]).toBe(before!.messages[1][999]);
+  expect(page.messages[2]).toBe(before!.messages[2]);
+  expect(page.view!.community!.members).toBe(before!.view!.community!.members);
+  expect(page.home).toBe(before!.home);
+});
+
+test("nothing changed sends nothing", () => {
+  const send = pair();
+  const now = screen();
+  send(now);
+  expect(send(now).bytes).toBe(0);
+});
+
+test("messages added above, changed, deleted, and a channel gone all reach the page", () => {
+  const send = pair();
+  const now = screen();
+  send(now);
+  now.messages[1] = [message(-2), message(-1), ...now.messages[1]];
+  send(now);
+  now.messages[1][500] = { ...now.messages[1][500], invalidState: true };
+  send(now);
+  now.messages[1] = now.messages[1].filter((m) => m.id < 300 || m.id > 600);
+  send(now);
+  delete now.messages[2];
+  send(now);
+  now.messages[1] = [];
+  send(now);
+});
+
+test("another server, and another conversation, start from nothing", () => {
+  const send = pair();
+  const now = screen();
+  send(now);
+  const home = now.home as unknown as { conversation: object | null };
+  home.conversation = { key: "c2", view: null, messages: { 1: [message(9)] } };
+  send(now);
+  home.conversation = null;
+  send(now);
+  home.conversation = { key: "c2", view: null, messages: { 1: [message(9)] } };
+  send(now);
+  const other = { host: "two.example", view: null, messages: {}, loaded: {}, pending: [], earlier: [], spans: {}, home: null } as unknown as Screen;
+  send(other);
+  other.view = { me: "b", community: null } as unknown as Screen["view"];
+  send(other);
+  other.view = null;
+  send(other);
+});
