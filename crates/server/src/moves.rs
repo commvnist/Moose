@@ -1787,6 +1787,24 @@ async fn copy(
         copied.complete = true;
         pass_log(app, source, &mut copied).await?;
     }
+    // Its hub's log, read to the end, may name another hub by now: that is
+    // the one to follow, also where the old one stops for good after this.
+    if source.replica
+        && let Some(hub) = &copied.state.hub
+        && hub.domain != app.config.domain
+        && (hub.domain != source.from || hub.space != source.space)
+    {
+        sqlx::query(
+            "UPDATE spaces SET moved_from = $3, moved_space = $4
+             WHERE id = $1 AND NOT landed AND copier = $2",
+        )
+        .bind(i(source.id))
+        .bind(source.copier.as_slice())
+        .bind(hub.domain.to_string())
+        .bind(i(hub.space))
+        .execute(&app.pool)
+        .await?;
+    }
     // Marked complete, unless its answer was withdrawn (`give_up`), which
     // is never given again: a kept copy's week ([`keep`]) counts from its
     // last answer, and an old hub asking again can't extend it.
