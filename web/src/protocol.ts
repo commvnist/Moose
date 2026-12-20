@@ -95,6 +95,9 @@ export type Request =
       previews?: LinkPreview[];
       /// The key of the draft it was written as, which ends with it.
       draft?: string;
+      /// Set by the worker as it first goes: 16 random bytes (base64url)
+      /// that make every try of it one message to its server.
+      sendId?: string;
     }
   /// Sends a message that failed once more, or forgets it.
   | { op: "sendAgain" | "discard"; key: string; conversation?: string }

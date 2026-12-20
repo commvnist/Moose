@@ -1175,6 +1175,7 @@ function schedule(c: Conn) {
 /// A message the engine has not sent, as it gives it.
 type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   ref: string;
+  sendId: string;
   /// Unix seconds, 0 where that isn't known.
   queuedAt: number;
   thread: ThreadRef | null;
@@ -3131,7 +3132,12 @@ function drop(key: string) {
   if (screen) screen.pending = screen.pending.filter((p) => p.key !== key);
   unsent.delete(key);
   outgoing.delete(key);
+  elsewhere.add(key);
 }
+
+/// Messages another tab sent again or removed, which the page here may
+/// still show.
+const elsewhere = new Set<string>();
 
 /// Takes message `key`, which wasn't sent, for this tab to send again or
 /// remove; false where another tab has done either since it was shown here.
@@ -3187,7 +3193,14 @@ async function ended(tab: string) {
       continue;
     }
     unsent.set(key, kept);
-    const row = sessionOf(kept.where)?.screen.pending.find((p) => p.key === key);
+    const here = sessionOf(kept.where);
+    const row = here?.screen.pending.find((p) => p.key === key);
+    const sent = outgoing.get(key);
+    // This tab's engine has it too: it goes on from here.
+    if (here && row && sent && kept.pending.failed && queuedIn(here.session).some((u) => u.ref === row.ref)) {
+      keepUnsent(kept.where, row, sent.request);
+      continue;
+    }
     if (row) row.failed = kept.pending.failed;
     if (kept.tab) watch(kept.tab);
   }
@@ -3231,6 +3244,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     ...(u.replyTo !== null && u.targetRef ? { replyTo: { id: u.replyTo, ref: u.targetRef } } : {}),
     ...(u.emoji.length ? { emoji: u.emoji } : {}),
     ...(u.previews.length ? { previews: u.previews } : {}),
+    sendId: u.sendId,
   };
   outgoing.set(row.key, { request, where, files: u.attachments.length ? null : [] });
   return row;
@@ -3248,17 +3262,21 @@ function sendFailed(where: string, screen: Pick<Screen, "pending" | "messages">,
   if (sent) keepUnsent(where, row, sent.request);
 }
 
+const queuedIn = (session: Session) => JSON.parse(session.queued()) as Unsent[];
+
 /// Shows the messages not sent at `where`, as `session` starts: those it
 /// still sends, those another tab does, and those given up until now. One
 /// nobody sends any more won't go: the engine lost it, made anew or with the
 /// account another tab saved over this one's.
 function showUnsent(where: string, screen: { pending: PendingMessage[] }, session: Session) {
-  const queued = JSON.parse(session.queued()) as Unsent[];
   const was = screen.pending;
-  const rows = queued.map((u) => {
+  const rows = queuedIn(session).map((u) => {
     const row = was.find((p) => p.ref === u.ref) ?? rowOf(where, u);
     row.failed = false;
-    if (unsent.get(row.key)?.tab !== TAB) keepUnsent(where, row, outgoing.get(row.key)!.request);
+    // Where another tab sends it, it says so until that one ends (`ended`).
+    const tab = unsent.get(row.key)?.tab;
+    if (!tab) keepUnsent(where, row, outgoing.get(row.key)!.request);
+    else if (tab !== TAB) watch(tab);
     return row;
   });
   for (const p of was) {
@@ -3284,8 +3302,13 @@ function showUnsent(where: string, screen: { pending: PendingMessage[] }, sessio
 function deliverMessage(pending: PendingMessage, request: SendRequest, where: string, files: Upload[]) {
   const target = sessionOf(where);
   if (!target) throw new Problem("Not connected yet.");
+  // One tried before may have reached the server all the same.
+  const again = request.sendId !== undefined;
+  request.sendId ??= b64(crypto.getRandomValues(new Uint8Array(16)));
   const message = {
     kind: "text",
+    sendId: request.sendId,
+    again,
     text: request.text.trim(),
     attachments: files.map((u) => ({
       blob: u.blob,
@@ -3327,6 +3350,8 @@ async function retrySend(key: string) {
   try {
     const files = sent.files.map((u) => newUpload(u.where, u.channel, u.file, u.pixels));
     await Promise.all(files.map((u) => putUpload(u)));
+    // It arrived meanwhile, or was removed.
+    if (outgoing.get(key) !== sent) return;
     sent.files = files;
     deliverMessage(pending, sent.request, sent.where, files);
   } catch (e) {
@@ -8408,9 +8433,9 @@ async function serve(request: Request): Promise<unknown> {
       };
       // One refused before, which another tab may have had since. A new one
       // waits for nothing here: what is asked next must come after it.
-      if (unsent.has(request.key) && !(await claim(request.key))) {
-        unsent.delete(request.key);
-        throw new Problem("Another tab of the app has already sent or removed this message.");
+      if (elsewhere.has(request.key) || (unsent.has(request.key) && !(await claim(request.key)))) {
+        drop(request.key);
+        throw new Problem("Another tab of the app has already sent or removed this message.", "ELSEWHERE");
       }
       const target = sessionOf(where);
       const others = target?.screen.pending.filter((p) => p.key !== request.key) ?? [];

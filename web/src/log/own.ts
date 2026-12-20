@@ -4,7 +4,7 @@
 // worker keeps those through a restart.
 
 import { useMemo, useSyncExternalStore } from "react";
-import type { Client } from "../client";
+import { type Client, WorkerError } from "../client";
 import type { PendingMessage, Request } from "../protocol";
 
 export interface Own {
@@ -25,6 +25,12 @@ const subscribe = (l: () => void) => {
   return () => void listeners.delete(l);
 };
 
+// Another tab, or this one's worker, tells the key of one not sent that it
+// sends again or has removed (worker.ts `claim`).
+new BroadcastChannel("comvoip-unsent").onmessage = ({ data: key }: MessageEvent<string>) => {
+  if (ownOf(key)?.pending.failed) forget(key);
+};
+
 export function useOwn(where: string): PendingMessage[] {
   const now = useSyncExternalStore(subscribe, () => all);
   return useMemo(() => now.filter((o) => o.where === where).map((o) => o.pending), [now, where]);
@@ -43,7 +49,9 @@ export async function deliver(client: Client, o: Own): Promise<void> {
     await client.request(o.request);
     forget(key);
   } catch (e) {
-    set(all.map((x) => (x.pending.key === key ? { ...as(true), request: again } : x)));
+    // Another tab has it by now: its row here is no message any more.
+    if (e instanceof WorkerError && e.code === "ELSEWHERE") forget(key);
+    else set(all.map((x) => (x.pending.key === key ? { ...as(true), request: again } : x)));
     throw e;
   }
 }
