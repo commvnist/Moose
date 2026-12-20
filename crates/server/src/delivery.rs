@@ -152,9 +152,10 @@ pub(crate) async fn delete_message(
     sqlx::query(
         "WITH gone AS (
              DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
-             RETURNING id, send_id, server_time)
+             RETURNING id, send_id, delete_tag, server_time)
          INSERT INTO deleted_sends (space, mark, message, server_time)
-         SELECT $1, sha256(int8send($2) || send_id), id, server_time FROM gone WHERE send_id IS NOT NULL
+         SELECT $1, sha256(int8send($2) || send_id || coalesce(delete_tag, '')), id, server_time
+         FROM gone WHERE send_id IS NOT NULL
          ON CONFLICT DO NOTHING",
     )
     .bind(space)
@@ -238,7 +239,8 @@ pub(crate) async fn delete_own(
         .rows_affected();
         sqlx::query(
             "INSERT INTO deleted_sends (space, mark, message, server_time)
-             SELECT space, sha256(int8send(channel) || send_id), id, server_time FROM messages
+             SELECT space, sha256(int8send(channel) || send_id || coalesce(delete_tag, '')), id, server_time
+             FROM messages
              WHERE space = $1 AND id = $2 AND deleted_hash IS NOT NULL AND send_id IS NOT NULL
              ON CONFLICT DO NOTHING",
         )
@@ -254,8 +256,10 @@ pub(crate) async fn delete_own(
     Ok(gone)
 }
 
-/// The acceptance of a message stored with `m`'s send id in its channel and
-/// deleted since, naming it as deleted.
+/// The acceptance of a message stored with `m`'s send id and deletion tag in
+/// its channel and deleted since, naming it as deleted. The tag, which only
+/// the sender can make, keeps another reader, who knows the send id, from
+/// having the sender's text taken for one they stored and deleted.
 async fn deleted_before(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -266,11 +270,12 @@ async fn deleted_before(
     }
     let found: Option<(i64, i64)> = sqlx::query_as(
         "SELECT message, server_time FROM deleted_sends
-         WHERE space = $1 AND mark = sha256(int8send($2) || $3)",
+         WHERE space = $1 AND mark = sha256(int8send($2) || $3 || $4)",
     )
     .bind(space)
     .bind(i(m.channel))
     .bind(m.send_id.as_slice())
+    .bind(m.delete_tag.as_slice())
     .fetch_optional(conn)
     .await?;
     Ok(found.map(|(id, server_time)| pb::MessageAccepted {

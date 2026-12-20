@@ -929,3 +929,27 @@ async fn a_repeat_of_a_deleted_message_is_answered_beside_the_sweep_until_its_ma
     delivery.expire(&server.app.community).await.unwrap();
     assert_eq!(marks().await, 0);
 }
+
+/// After a failover the hub may lack a text its sender still has, whose
+/// send id every reader knows.
+#[tokio::test]
+async fn a_text_is_stored_though_another_member_deleted_one_under_its_send_id() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let text = |secret| pb::SendMessage {
+        send_id: vec![5; 16],
+        ..tagged(secret)
+    };
+    let theirs = alice.place(channel, epoch, text([1; 32])).await.unwrap();
+    alice
+        .delete(channel, epoch, theirs.id, [1; 32])
+        .await
+        .unwrap();
+    let own = owner_client
+        .place(channel, epoch, text([2; 32]))
+        .await
+        .unwrap();
+    assert!(own.deleted.is_empty());
+    assert!(ids(&server).await.contains(&own.id));
+}
