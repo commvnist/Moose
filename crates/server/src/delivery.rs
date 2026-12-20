@@ -846,6 +846,9 @@ impl Delivery {
                 .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
+        if kind == Kind::Channel {
+            community.committed(group, c.head_sequence);
+        }
         let event = pb::CommitOrdered {
             channel: c.channel,
             epoch,

@@ -66,6 +66,10 @@ struct Views {
     tracker: ReaderTracker,
     groups: Assignment,
     homes: HomeSpans,
+    /// For each group, the devices entries here made its readers since the
+    /// newest commit stored here, by the sequence that did: no commit has
+    /// put them in the group yet, so they can't make the next one.
+    waiting: std::collections::BTreeMap<Id, std::collections::BTreeMap<PublicKey, u64>>,
 }
 
 /// When a space's log named each host in each role, a member's home
@@ -142,6 +146,7 @@ impl Views {
             tracker: ReaderTracker::default(),
             groups: Assignment::new(mode),
             homes: HomeSpans::default(),
+            waiting: Default::default(),
         }
     }
 
@@ -775,15 +780,38 @@ impl CommunityService {
     fn track(&self, state: &Community, effect: &Effect) {
         self.rehold(state);
         let mut views = self.views.write().expect("views lock");
+        let views = &mut *views;
         let now = now_seconds();
-        for (group, before) in views.observe(state, effect, true) {
+        let behind = views.observe(state, effect, true);
+        // A group ends with its last channel, and its name may be given again.
+        views
+            .waiting
+            .retain(|&group, _| views.groups.group(group).is_some());
+        for (group, before) in behind {
             let Some(g) = views.groups.group(group) else {
                 continue;
             };
             let Some(readers) = views.groups.readers(&views.tracker, group) else {
                 continue;
             };
-            let ranked = self.rank(state, group, &g.channels, readers, before.as_ref(), now);
+            let waiting = views.waiting.entry(group).or_default();
+            waiting.retain(|device, _| readers.devices.contains_key(device));
+            if let Some(before) = &before {
+                for device in readers.devices.keys() {
+                    if !before.devices.contains_key(device) {
+                        waiting.insert(*device, state.head_sequence);
+                    }
+                }
+            }
+            let ranked = self.rank(
+                state,
+                group,
+                &g.channels,
+                readers,
+                before.as_ref(),
+                waiting,
+                now,
+            );
             // Every process derives this from the log itself, ranking the
             // devices connected to it.
             self.events.send_here(Outgoing::to_readers(
@@ -802,6 +830,10 @@ impl CommunityService {
     /// Up to [`RANKED`] devices connected to this process that can commit
     /// a change to `group`: readers before (`before`; None: none could) and
     /// after, allowed to send in one of its channels, in committer order.
+    /// Those still `waiting` to be put in the group come last: they are
+    /// readers by the log alone, and one ranked first would leave everyone
+    /// else waiting for it.
+    #[allow(clippy::too_many_arguments)]
     fn rank(
         &self,
         state: &Community,
@@ -809,12 +841,13 @@ impl CommunityService {
         channels: &std::collections::BTreeSet<Id>,
         readers: &Readers,
         before: Option<&Readers>,
+        waiting: &std::collections::BTreeMap<PublicKey, u64>,
         now: u64,
     ) -> Vec<Vec<u8>> {
         // A group whose channels no one read before (a new channel's) may
         // be started by any of its readers.
         let before = before.unwrap_or(readers);
-        let mut candidates: Vec<([u8; 32], PublicKey, PublicKey)> = readers
+        let mut candidates: Vec<((bool, [u8; 32]), PublicKey, PublicKey)> = readers
             .devices
             .iter()
             .filter(|(device, owner)| before.devices.get(device) == Some(owner))
@@ -822,7 +855,7 @@ impl CommunityService {
             .map(|(device, owner)| {
                 let order =
                     comvoip_core::encryption::committer_order(group, state.head_sequence, device);
-                (order, *device, *owner)
+                ((waiting.contains_key(device), order), *device, *owner)
             })
             .collect();
         candidates.sort_unstable();
@@ -838,6 +871,15 @@ impl CommunityService {
             .take(RANKED)
             .map(|(_, device, _)| device.to_vec())
             .collect()
+    }
+
+    /// A commit made at log sequence `head` is stored for `group`: the
+    /// readers of then are in it.
+    pub fn committed(&self, group: Id, head: u64) {
+        let mut views = self.views.write().expect("views lock");
+        if let Some(waiting) = views.waiting.get_mut(&group) {
+            waiting.retain(|_, since| *since > head);
+        }
     }
 
     /// Tells the readers of each channel `device` may read that it can be
@@ -864,7 +906,9 @@ impl CommunityService {
             if readers.devices.contains_key(device) {
                 let mut others = readers.clone();
                 others.devices.remove(device);
-                let ranked = self.rank(state, group, &g.channels, &others, None, now);
+                let none = Default::default();
+                let waiting = views.waiting.get(&group).unwrap_or(&none);
+                let ranked = self.rank(state, group, &g.channels, &others, None, waiting, now);
                 self.events.send(Outgoing::to_readers(
                     self.space,
                     readers,

@@ -413,6 +413,11 @@ doesn't exist.
   saved everything it holds before each one. It now sends at once, and
   saves the message first and the rest shortly after. If the app closes
   in between, the message still goes out, once.
+- **Many people can join at the same moment.** When several opened one
+  invite link together, some were told to try again, and the others
+  waited up to half a minute before they could write. Everyone getting in
+  costs more traffic: sixteen at once send the server about 2.4 MB in
+  all, where it was 0.9 MB with most of them refused.
 - **The app no longer gets slower each time it is opened.** Every opening
   added keys to what a device saves with each message, and none were ever
   removed. Devices that piled them up clear them when next opened.
