@@ -285,6 +285,21 @@ function staleThrows(error: unknown): never {
 const lockChannel = new BroadcastChannel("comvoip-lock");
 lockChannel.onmessage = () => stale();
 
+/// This tab, to the others. It holds the lock of its name for as long as it
+/// runs, so they can tell whether what it was sending still goes.
+const TAB = crypto.randomUUID();
+const tabLock = (tab: string) => `comvoip-tab-${tab}`;
+void navigator.locks.request(tabLock(TAB), () => new Promise(() => {}));
+
+/// Tells the other tabs the key of a message that wasn't sent, once this one
+/// sends it again or removes it.
+const unsentChannel = new BroadcastChannel("comvoip-unsent");
+unsentChannel.onmessage = ({ data: key }: MessageEvent<string>) => {
+  if (!unsent.get(key)?.pending.failed) return;
+  drop(key);
+  push();
+};
+
 /// The times without input, in minutes, after which a locked device can
 /// lock again.
 const IDLE_CHOICES = [5, 15, 60];
@@ -2702,14 +2717,23 @@ let drafting: Promise<void> = Promise.resolve();
 
 /// What changes of what is written here (store.ts `Written`) once the engine
 /// has answered what it was last asked: set by the request, or by an event.
-let along: Required<WrittenChanges> = { drafts: {}, unsent: {} };
+let along = nothing();
+/// What a write that failed was to change: the next one takes it with it,
+/// but for what that one changes itself.
+let carried = nothing();
+
+function nothing(): Required<WrittenChanges> {
+  return { drafts: {}, unsent: {} };
+}
+
+const isNothing = ({ drafts, unsent }: Required<WrittenChanges>) => Object.keys(drafts).length + Object.keys(unsent).length === 0;
 
 /// Takes those changes to go with the save of a session just begun, after
 /// those of `earlier`; where none was (`earlier` null) they are kept now.
 function takeAlong(earlier: Promise<void> | null): WrittenChanges | null {
   const changes = along;
-  if (Object.keys(changes.drafts).length + Object.keys(changes.unsent).length === 0) return null;
-  along = { drafts: {}, unsent: {} };
+  if (isNothing(changes) && (!earlier || isNothing(carried))) return null;
+  along = nothing();
   if (!earlier) {
     void keepWritten(changes);
     return null;
@@ -2718,25 +2742,35 @@ function takeAlong(earlier: Promise<void> | null): WrittenChanges | null {
   return changes;
 }
 
-/// Saves the account with `changes` in the same write, so that a message is
-/// never both still written and on its way, nor neither.
+/// Keeps what was set outside a save of a session.
+const keepSoon = () => queueMicrotask(() => void takeAlong(null));
+
+/// Saves the account with `changes` in the same write, so that whenever the
+/// app ends, the account and what is kept of a message agree.
 async function saveAlong(changes: WrittenChanges | null, earlier: Promise<void>) {
   if (!saved || !store) return;
   if (!changes || !me || !KEEP_HISTORY) return store.save(saved);
   await earlier;
+  await withCarried(changes, (all) => store!.saveWith(saved!, me!.identity, all));
+}
+
+async function withCarried(changes: WrittenChanges, write: (all: WrittenChanges) => Promise<void>) {
+  const over = (was: WrittenChanges, now: WrittenChanges) => ({
+    drafts: { ...was.drafts, ...now.drafts },
+    unsent: { ...was.unsent, ...now.unsent },
+  });
+  const all = over(carried, changes);
+  carried = nothing();
   try {
-    await store.saveWith(saved, me.identity, changes);
+    await write(all);
   } catch (error) {
-    // They go with the next save.
-    along = {
-      drafts: { ...changes.drafts, ...along.drafts },
-      unsent: { ...changes.unsent, ...along.unsent },
-    };
+    carried = over(all, carried);
     throw error;
   }
 }
 
-const keepWritten = (changes: WrittenChanges) => keepDrafts((of) => store!.changeWritten(of, changes));
+const keepWritten = (changes: WrittenChanges) =>
+  keepDrafts((of) => withCarried(changes, (all) => store!.changeWritten(of, all)));
 
 /// Keeps drafts as `change` says, given the identity they are of. An
 /// operator's choice that devices keep no messages holds for them too.
@@ -2758,10 +2792,12 @@ function forgetKept(place: string) {
   void keepDrafts(async (of) => {
     const { drafts, unsent } = await store!.written(of);
     const gone = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, null]));
-    await store!.changeWritten(of, {
-      drafts: gone(Object.keys(drafts).filter((key) => key.startsWith(`${place}\u0000`))),
-      unsent: gone(Object.keys(unsent).filter((key) => unsent[key].where === place)),
-    });
+    const here = { ...unsent, ...carried.unsent };
+    const changes = {
+      drafts: gone(Object.keys({ ...drafts, ...carried.drafts }).filter((key) => key.startsWith(`${place}\u0000`))),
+      unsent: gone(Object.keys(here).filter((key) => here[key]?.where === place)),
+    };
+    await withCarried(changes, (all) => store!.changeWritten(of, all));
   });
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
   history?.forget(place);
@@ -3065,31 +3101,109 @@ const fileSecrets = new FileSecrets();
 /// was given up before the app was last opened: only their names were kept.
 const outgoing = new Map<string, { request: SendRequest; where: string; files: Upload[] | null }>();
 
-/// Messages that weren't sent, as this device keeps them.
+/// Messages not sent, or not yet, as this device keeps them.
 const unsent = new Map<string, KeptUnsent>();
 
 type SendRequest = Extract<Request, { op: "send" }>;
 
-/// Keeps a message that wasn't sent until it is sent or removed.
+/// Keeps a message until it arrives or is removed: as one this tab sends,
+/// or as not sent where `pending` says so.
 function keepUnsent(where: string, pending: PendingMessage, { files: _, draft, ...request }: SendRequest) {
-  const kept: KeptUnsent = { where, pending: { ...pending, failed: true }, request };
+  const kept: KeptUnsent = { where, pending: { ...pending }, request, ...(pending.failed ? {} : { tab: TAB }) };
   unsent.set(pending.key, kept);
   along.unsent[pending.key] = kept;
   if (draft) along.drafts[draft] = null;
+  keepSoon();
 }
 
-/// Forgets what was kept to send message `key` again: it was sent, or
-/// removed.
+/// Forgets what was kept of message `key`: it arrived, or was removed. An
+/// arrival is kept in the same write as the engine's own record of it.
 function settled(key: string) {
   outgoing.delete(key);
-  if (unsent.delete(key)) void keepWritten({ unsent: { [key]: null } });
+  if (!unsent.delete(key)) return;
+  along.unsent[key] = null;
+  keepSoon();
+}
+
+/// Takes the row of message `key` away here: another tab has it.
+function drop(key: string) {
+  const screen = sessionOf(unsent.get(key)?.where ?? outgoing.get(key)?.where ?? "")?.screen;
+  if (screen) screen.pending = screen.pending.filter((p) => p.key !== key);
+  unsent.delete(key);
+  outgoing.delete(key);
+}
+
+/// Takes message `key`, which wasn't sent, for this tab to send again or
+/// remove; false where another tab has done either since it was shown here.
+async function claim(key: string): Promise<boolean> {
+  const of = me?.identity;
+  if (!unsent.has(key) || !store || !of || !KEEP_HISTORY) return true;
+  await drafting;
+  // Not stored, as the disk is full: no other tab knows of it.
+  if (carried.unsent[key]) return true;
+  const taken = await store
+    .changeUnsent(of, (all) => {
+      const kept = all[key];
+      if (!kept?.pending.failed) return false;
+      all[key] = { ...kept, pending: { ...kept.pending, failed: false }, tab: TAB };
+      return true;
+    })
+    .catch((error: unknown) => {
+      console.error("comvoip: a message not sent wasn't found in what is kept:", error);
+      return true;
+    });
+  if (taken) unsentChannel.postMessage(key);
+  return taken;
+}
+
+/// Tabs whose end is waited for, for what they were sending.
+const watched = new Set<string>();
+
+function watch(tab: string) {
+  if (watched.has(tab)) return;
+  watched.add(tab);
+  void navigator.locks
+    .request(tabLock(tab), () => undefined)
+    .then(() => ended(tab))
+    .catch((error: unknown) => console.error("comvoip: messages of another tab not looked at:", error));
+}
+
+/// A tab has closed: what it was still sending wasn't sent, unless this
+/// tab's engine has it too.
+async function ended(tab: string) {
+  watched.delete(tab);
+  const of = me?.identity;
+  if (!store || !of) return;
+  await drafting;
+  const now = await store.changeUnsent(of, (all) => {
+    for (const [key, kept] of Object.entries(all)) if (kept.tab === tab) all[key] = failed(kept);
+    return all;
+  });
+  for (const [key, was] of [...unsent]) {
+    if (was.tab !== tab) continue;
+    const kept = now[key];
+    if (!kept) {
+      drop(key);
+      continue;
+    }
+    unsent.set(key, kept);
+    const row = sessionOf(kept.where)?.screen.pending.find((p) => p.key === key);
+    if (row) row.failed = kept.pending.failed;
+    if (kept.tab) watch(kept.tab);
+  }
+  push();
+}
+
+function failed({ tab: _, ...kept }: KeptUnsent): KeptUnsent {
+  return { ...kept, pending: { ...kept.pending, failed: true } };
 }
 
 /// The row of a message the engine has, and what it would be sent again
 /// with, for one written before the app was last closed.
 function rowOf(where: string, u: Unsent): PendingMessage {
+  const key = [...unsent.values()].find((k) => k.pending.ref === u.ref)?.pending.key ?? u.ref;
   const row: PendingMessage = {
-    key: u.ref,
+    key,
     ref: u.ref,
     channel: u.channel,
     ...(u.thread ? { thread: u.thread.id } : {}),
@@ -3108,7 +3222,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
   };
   const request: SendRequest = {
     op: "send",
-    key: u.ref,
+    key,
     channel: u.channel,
     ...(where.includes("/") ? { conversation: where } : {}),
     text: u.text,
@@ -3135,20 +3249,22 @@ function sendFailed(where: string, screen: Pick<Screen, "pending" | "messages">,
 }
 
 /// Shows the messages not sent at `where`, as `session` starts: those it
-/// still sends, and those given up until now. One it doesn't know of any
-/// more, as a session made anew doesn't, won't go.
+/// still sends, those another tab does, and those given up until now. One
+/// nobody sends any more won't go: the engine lost it, made anew or with the
+/// account another tab saved over this one's.
 function showUnsent(where: string, screen: { pending: PendingMessage[] }, session: Session) {
   const queued = JSON.parse(session.queued()) as Unsent[];
   const was = screen.pending;
   const rows = queued.map((u) => {
     const row = was.find((p) => p.ref === u.ref) ?? rowOf(where, u);
     row.failed = false;
+    if (unsent.get(row.key)?.tab !== TAB) keepUnsent(where, row, outgoing.get(row.key)!.request);
     return row;
   });
   for (const p of was) {
     if (rows.includes(p)) continue;
     const sent = outgoing.get(p.key);
-    if (p.ref && !p.failed && sent) {
+    if (p.ref && !p.failed && sent && (unsent.get(p.key)?.tab ?? TAB) === TAB) {
       p.failed = true;
       keepUnsent(where, p, sent.request);
     }
@@ -3159,6 +3275,7 @@ function showUnsent(where: string, screen: { pending: PendingMessage[] }, sessio
     const files = kept.pending.files.length > 0;
     rows.push({ ...kept.pending, ...(files ? { filesGone: true } : {}) });
     outgoing.set(key, { request: kept.request, where, files: files ? null : [] });
+    if (kept.tab) watch(kept.tab);
   }
   screen.pending = rows.sort((a, b) => a.at - b.at);
 }
@@ -3187,10 +3304,10 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
     title: request.title?.trim() ?? "",
   };
   pending.ref = target.session.send_content(request.channel, JSON.stringify(message), Date.now());
-  // The engine has it: it is no draft any more, nor one that wasn't sent.
-  if (request.draft) along.drafts[request.draft] = null;
+  // The engine has it: it is no draft any more, and is kept as on its way
+  // in the same write.
+  keepUnsent(where, pending, request);
   delete request.draft;
-  if (unsent.delete(pending.key)) along.unsent[pending.key] = null;
   target.flush();
 }
 
@@ -3203,6 +3320,10 @@ async function retrySend(key: string) {
   if (!sent?.files || !pending || !pending.failed) return;
   pending.failed = false;
   push();
+  if (!(await claim(key))) {
+    drop(key);
+    return push();
+  }
   try {
     const files = sent.files.map((u) => newUpload(u.where, u.channel, u.file, u.pixels));
     await Promise.all(files.map((u) => putUpload(u)));
@@ -3210,6 +3331,7 @@ async function retrySend(key: string) {
     deliverMessage(pending, sent.request, sent.where, files);
   } catch (e) {
     pending.failed = true;
+    keepUnsent(sent.where, pending, sent.request);
     screen!.notice = e instanceof Error ? e.message : String(e);
   }
   push();
@@ -7942,6 +8064,8 @@ async function openAccount(): Promise<{ account: boolean }> {
   whoAmI(saved);
   postMessage({ type: "emoji", used: saved.emoji ?? [] } satisfies Push);
   unsent.clear();
+  along = nothing();
+  carried = nothing();
   if (KEEP_HISTORY) {
     const written = await store.written(me!.identity);
     for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
@@ -8282,6 +8406,12 @@ async function serve(request: Request): Promise<unknown> {
         ...(request.previews?.length ? { previews: request.previews } : {}),
         failed: false,
       };
+      // One refused before, which another tab may have had since. A new one
+      // waits for nothing here: what is asked next must come after it.
+      if (unsent.has(request.key) && !(await claim(request.key))) {
+        unsent.delete(request.key);
+        throw new Problem("Another tab of the app has already sent or removed this message.");
+      }
       const target = sessionOf(where);
       const others = target?.screen.pending.filter((p) => p.key !== request.key) ?? [];
       try {
@@ -8307,8 +8437,8 @@ async function serve(request: Request): Promise<unknown> {
         // after a restart too.
         outgoing.delete(request.key);
         if (target) target.screen.pending = others;
+        pending.failed = true;
         keepUnsent(where, pending, request);
-        takeAlong(null);
         throw e;
       }
       push();
@@ -8322,7 +8452,8 @@ async function serve(request: Request): Promise<unknown> {
       // Only one that failed: the engine still sends the others.
       if (screen?.pending.some((p) => p.key === request.key && !p.failed)) return null;
       if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key);
-      settled(request.key);
+      if (await claim(request.key)) settled(request.key);
+      else drop(request.key);
       push();
       return null;
     }

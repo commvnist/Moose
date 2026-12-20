@@ -3480,6 +3480,29 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(page).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
     await expect(going).toHaveCount(0);
 
+    // Another tab saves its own copy of the account over this one's, which
+    // holds the message on its way: the words stay, and go when asked to.
+    const other = await context.newPage();
+    await other.goto(ORIGIN_B);
+    await expect(log(other).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
+    await context.setOffline(true);
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toBeVisible({ timeout: 30_000 });
+    await send(page, "the hall is booked");
+    const booked = log(page).locator(".message", { hasText: "the hall is booked" });
+    await expect(booked).toHaveCount(1);
+    await other.getByRole("button", { name: "Add emoji" }).click();
+    await other.getByRole("button", { name: "thumbs up", exact: true }).first().click();
+    await page.reload();
+    await expect(booked).toContainText("Not sent", { timeout: 30_000 });
+    await context.setOffline(false);
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
+    await booked.getByRole("button", { name: "Try again" }).click();
+    for (const tab of [page, other]) {
+      await expect(log(tab).locator("[data-message]", { hasText: "the hall is booked" })).toHaveCount(1, { timeout: 30_000 });
+    }
+    await expect(booked).toHaveCount(1);
+    await other.close();
+
     // A server that doesn't answer the page within 0.8 seconds: the kept
     // page opens instead.
     const isPage = (url: URL) => url.host === `${DOMAIN_B}:${PORT_B}` && url.pathname === "/";

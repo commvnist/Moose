@@ -85,7 +85,7 @@ In the `comvoip` database's `kv` store:
 | `account`, `signing-in` | sealed under `key` | deleted once re-keying ends |
 | `lock` | absent | `{v: 1, generation, ways, idle, server?, stale?, rekeying?}`, in the clear |
 | `account@2`, `signing-in@2` | absent | sealed under `K` |
-| `drafts`, then `drafts@2` | what is written and not sent, messages that failed to send included, with the identity that wrote it, sealed under `key` | sealed again under `K`, and the old one deleted, as the account is |
+| `drafts`, then `drafts@2` | what is written and not sent, messages on their way and those that failed to send included, with the identity that wrote it, sealed under `key` | sealed again under `K`, and the old one deleted, as the account is |
 | `lock-auths@2` | absent | each way's `auth` with that way's salt (a proof is used only for the way whose salt it carries), and the last failure count seen, sealed under `K` |
 
 - `ways`: a list of one or two of `{kind: "pin", salt, m, t, p, digits, wrap}` (`digits` true for a PIN, so the screen shows a number pad), `{kind: "passkey", credentialId, salt, wrap}`; or the single `{kind: "device", key, auth, wrap}`.
@@ -94,7 +94,7 @@ In the `comvoip` database's `kv` store:
 - A change with remote wipe on stores the new share first (`PUT` with `keep` naming the current one, so the home holds both), then writes the lock naming it, adding the current id to `stale` in the same transaction. Each id in `stale` is deleted at the home (`DELETE`) after the change and at every opening until the home answers 204, then dropped. A crash before the lock is written leaves the device on the current lock, its share kept; the new row is deleted by the device's next `PUT`. A crash after leaves the device on the new lock, with the old id in `stale` (R5).
 - `generation`: 16 random bytes, new each time `K` changes (only at the first lock); `rekeying`: the old storage key while re-keying is under way.
 - `idle`: minutes, or null for "when the app closes".
-- `drafts`: one record, changed at most about once a second while something is written, and at once when it is emptied. As a message is sent, and as one fails, it changes in the same write as `account`, which then holds the message or no longer does: whenever the app ends, the words are in one of the two. A release from before it (0.6.0) leaves it alone: after a first lock set there it no longer opens, and after a sign-out there it stays, sealed, until a release that knows it starts.
+- `drafts`: one record, changed at most about once a second while something is written, and at once when it is emptied. As a message is sent, arrives or fails, it changes in the same write as `account`, or before it: whenever the app ends, the words are in it. It is the one record tabs change together (read, changed and written under the Web Lock `comvoip-drafts`), where each tab writes its own `account` over the others'; so a message on its way is in both, with the tab that sends it. That tab holds the lock `comvoip-tab-{id}`: once nobody does, the message wasn't sent. A release from before it (0.6.0) leaves it alone: after a first lock set there it no longer opens, and after a sign-out there it stays, sealed, until a release that knows it starts.
 - The history database's `meta` store keeps the same `generation`.
 
 Re-keying, at the first lock only (the old key is non-extractable and can't be wrapped):

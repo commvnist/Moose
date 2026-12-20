@@ -599,13 +599,17 @@ const DRAFTS = ["drafts", "drafts@2"] as const;
 /// One tab at a time changes the drafts, each only its own.
 const DRAFTS_LOCK = "comvoip-drafts";
 
-/// A message that wasn't sent, kept until it is or is removed. Its files are
-/// not: they are the person's own, and were never copied here.
+/// A message on its way (`pending.failed` false) or not sent, kept until it
+/// arrives or is removed: the account has the first as well, but each tab
+/// saves its own account over the others'. Its files are not kept: they are
+/// the person's own, and were never copied here.
 export interface KeptUnsent {
   /// The community or conversation it was for, as the app shows it.
   where: string;
   pending: PendingMessage;
   request: Extract<Request, { op: "send" }>;
+  /// The tab sending it, where one is.
+  tab?: string;
 }
 
 /// What was written here and has gone nowhere else.
@@ -1102,9 +1106,25 @@ export class Store {
     );
   }
 
+  /// Changes the messages `of` hasn't sent as `act` does, no other tab
+  /// between its reading and its writing, and answers what it answers.
+  async changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>) => T): Promise<T> {
+    let answer!: T;
+    await this.changing(
+      of,
+      (written) => (answer = act(written.unsent)),
+      (written) => (written ? this.write(() => DRAFTS[this.lock ? 1 : 0], written) : this.eraseDrafts()),
+    );
+    return answer;
+  }
+
   /// Gives `put` what `of` wrote with `changes` made to it, null for
   /// nothing, while no other tab changes it.
-  private async changing(of: string, changes: WrittenChanges, put: (written: KeptDrafts | null) => Promise<void>): Promise<void> {
+  private async changing(
+    of: string,
+    changes: WrittenChanges | ((written: Written) => void),
+    put: (written: KeptDrafts | null) => Promise<void>,
+  ): Promise<void> {
     await navigator.locks.request(DRAFTS_LOCK, async () => {
       const { drafts, unsent } = await this.written(of);
       const change = <T>(kept: Record<string, T>, by: Record<string, T | null> = {}) => {
@@ -1114,7 +1134,9 @@ export class Store {
         }
         return Object.keys(kept).length;
       };
-      const left = change(drafts, changes.drafts) + change(unsent, changes.unsent);
+      if (typeof changes === "function") changes({ drafts, unsent });
+      const by = typeof changes === "function" ? {} : changes;
+      const left = change(drafts, by.drafts) + change(unsent, by.unsent);
       await put(left > 0 ? { of, drafts, unsent } : null);
     });
   }
