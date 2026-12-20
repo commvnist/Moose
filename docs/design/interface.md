@@ -34,7 +34,7 @@ A label ends in "…" when the button opens something that asks for more. While 
 
 ## How things end
 
-**What asks for something ends in Cancel, then its main button** (`FormEnd`), named for what it does ("Create channel"). Cancel changes nothing. The two are equally wide; on a phone they share the width.
+**What asks for something ends in Cancel, then its main button** (`FormEnd`), named for what it does ("Create channel"). Cancel changes nothing. The two are equally wide, in a dialog as wide as the column above them; on a phone they share the width. While the work runs Cancel waits too, unless it can stop it, as when joining.
 
 - Once there is nothing left to ask, it ends in "Done" alone.
 - Settings show "Undo changes" and "Save" at the frame's foot once something in the section changed, without moving anything. Closing before that asks.
