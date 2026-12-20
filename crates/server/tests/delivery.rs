@@ -1278,6 +1278,67 @@ async fn only_a_devices_first_key_packages_are_announced_to_its_channels_readers
 }
 
 #[tokio::test]
+async fn a_set_with_a_last_resort_package_replaces_what_the_device_published_before() {
+    let (_server, owner, mut owner_client) = founded().await;
+    let me = owner.device.public();
+    owner_client
+        .publish_with_last_resort(vec![vec![1], vec![2]], vec![3])
+        .await
+        .unwrap();
+    // One-time packages alone join those kept.
+    owner_client.publish_packages(vec![vec![4]]).await.unwrap();
+    assert_eq!(owner_client.claim_package(&me).await.unwrap(), vec![1]);
+    // An app that lost its state publishes a whole set: no claim gets one
+    // of those before, whose secrets are gone.
+    owner_client
+        .publish_with_last_resort(vec![vec![5]], vec![6])
+        .await
+        .unwrap();
+    for expected in [vec![5], vec![6], vec![6]] {
+        assert_eq!(owner_client.claim_package(&me).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_join_listing_another_members_device_leaves_that_devices_packages() {
+    let (server, owner, mut owner_client) = founded().await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let me = owner.device.public();
+    owner_client
+        .publish_with_last_resort(vec![vec![1]], vec![2])
+        .await
+        .unwrap();
+    // Mallory's document certifies the owner's device as one of theirs.
+    let mallory = Person::new();
+    let document = sign_document(
+        &mallory.identity,
+        &DocumentContent {
+            recovery: mallory.recovery.public(),
+            address: Address::parse("mallory@home.example").unwrap(),
+            display_name: "Mallory".into(),
+            devices: [mallory.device.public(), me]
+                .map(|d| issue_device_certificate(&mallory.identity, d, "Laptop", 1))
+                .to_vec(),
+            revoked: vec![],
+            version: 1,
+        },
+    );
+    let (mut client, _) = Client::login(&server, &mallory).await;
+    let mut joining = join(&mallory, b"welcome");
+    let Change::Join(j) = &mut joining else {
+        unreachable!()
+    };
+    j.identity_document = Some(document);
+    let entry = client.entry(&mallory.identity, joining).await;
+    client.submit(entry).await.unwrap();
+    for expected in [vec![1], vec![2]] {
+        assert_eq!(owner_client.claim_package(&me).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
 async fn a_member_claims_only_its_share_of_a_devices_one_time_packages() {
     let (server, owner, mut owner_client) = founded().await;
     owner_client

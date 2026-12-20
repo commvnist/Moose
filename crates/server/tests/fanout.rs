@@ -747,3 +747,69 @@ async fn a_new_identity_document_reaches_conversations_the_publishing_process_ne
     .await
     .expect("Bob, on a, hears of the owner's new document within 3 s");
 }
+
+#[tokio::test]
+async fn a_member_joining_again_on_one_process_has_their_other_device_on_the_other_connect_again() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    let bob = Person::new();
+    let phone = Person {
+        identity: SigningKey::from_seed(&bob.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::generate(),
+    };
+    let document = sign_document(
+        &bob.identity,
+        &DocumentContent {
+            recovery: bob.recovery.public(),
+            address: Address::parse("bob@home.example").unwrap(),
+            display_name: "Bob".into(),
+            devices: [bob.device.public(), phone.device.public()]
+                .map(|d| issue_device_certificate(&bob.identity, d, "Device", 1))
+                .to_vec(),
+            revoked: vec![],
+            version: 1,
+        },
+    );
+    let joining = |code: &[u8]| {
+        Change::Join(pb::Join {
+            invite_code: code.to_vec(),
+            identity_document: Some(document.clone()),
+            ..Default::default()
+        })
+    };
+    let (mut laptop_on_a, ready) = Client::login_with(&a, &bob, document.clone()).await;
+    ready.unwrap();
+    for code in [b"first", b"again"] {
+        let entry = owner_on_a.entry(&owner.identity, invite(code)).await;
+        owner_on_a.submit(entry).await.unwrap();
+    }
+    let entry = laptop_on_a.entry(&bob.identity, joining(b"first")).await;
+    laptop_on_a.submit(entry).await.unwrap();
+    let (mut phone_on_b, ready) = Client::login_with(&b, &phone, document.clone()).await;
+    ready.unwrap();
+    phone_on_b
+        .request(Request::PublishKeyPackages(pb::PublishKeyPackages {
+            packages: vec![vec![1]],
+            last_resort: vec![2],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    let leave = laptop_on_a
+        .entry(&bob.identity, Change::Leave(pb::Leave {}))
+        .await;
+    laptop_on_a.submit(leave).await.unwrap();
+    let entry = laptop_on_a.entry(&bob.identity, joining(b"again")).await;
+    laptop_on_a.submit(entry).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !matches!(
+            phone_on_b.socket.next().await,
+            None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))
+        ) {}
+    })
+    .await
+    .expect("the phone's connection closes within 2 s");
+    // The device that joined stays connected.
+    laptop_on_a.head().await;
+}

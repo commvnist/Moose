@@ -317,6 +317,7 @@ pub async fn listen(
     // event falls between them.
     let events = app.events.subscribe();
     let resets = app.events.resets();
+    let returns = app.events.returns();
     let connected = gateway::Connected::new(&app, r.session.identity).await;
     let opened = gateway::Opened::only(app.events.clone(), r.session.device, space);
     let community = &r.service;
@@ -339,7 +340,7 @@ pub async fn listen(
         _connected: connected,
         _opened: opened,
     };
-    tokio::spawn(stream.run(first, events, resets, tx));
+    tokio::spawn(stream.run(first, events, resets, returns, tx));
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
             .await
@@ -499,8 +500,9 @@ struct Stream {
 
 impl Stream {
     /// Sends `first`, then the conversation's events for this device, until
-    /// the reader goes, falls behind, a newer stream replaces it,
-    /// `STREAM_LASTS` passes, or the server stops; the relay ends with it
+    /// the reader goes, falls behind, a newer stream replaces it, its
+    /// member joins again from another device, `STREAM_LASTS` passes, or
+    /// the server stops; the relay ends with it
     /// (`RelayEnded`), and its device catches up as after a dropped
     /// connection.
     async fn run(
@@ -508,6 +510,7 @@ impl Stream {
         first: Bytes,
         mut events: tokio::sync::broadcast::Receiver<Arc<crate::Outgoing>>,
         mut resets: tokio::sync::watch::Receiver<u64>,
+        mut returns: tokio::sync::broadcast::Receiver<Arc<crate::bus::Rejoined>>,
         tx: mpsc::Sender<Bytes>,
     ) {
         let send = |bytes: Bytes| {
@@ -542,6 +545,14 @@ impl Stream {
                     Err(_) => return,
                 },
                 _ = resets.changed() => return,
+                returned = returns.recv() => match returned {
+                    Ok(r) if !r.names(
+                        |space| *space == self.space,
+                        &self.session.identity,
+                        &self.session.device,
+                    ) => {}
+                    _ => return,
+                },
                 _ = &mut self.place.replaced => return,
                 () = &mut ends => return,
                 _ = alive.tick() => {

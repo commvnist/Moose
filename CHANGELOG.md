@@ -33,6 +33,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   are kept, who may join it, an icon or automod rules. The app never
   offered these for a conversation, but a changed one could set them.
 
+### Fixed
+
+- **Someone back in a group or community reads and writes again.** A
+  person removed from one, or who left, and joined again within about an
+  hour got no new messages and couldn't send, for good, though they were
+  listed as a member. Members' apps added them by keys their app no longer
+  had. The server needs this version. Someone already stuck has to be removed and
+  added again once they have it.
+
 ## [0.5.1] - 2026-12-19
 
 ### Fixed

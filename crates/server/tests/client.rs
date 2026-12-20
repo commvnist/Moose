@@ -610,6 +610,28 @@ impl Peer {
         }
     }
 
+    /// As [`Peer::run_for`], connecting again with the same engine when
+    /// the server closes the connection, as the app does.
+    async fn run_through_closes(&mut self, wait: Duration) {
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            self.flush().await;
+            let Ok(message) = tokio::time::timeout_at(deadline, self.socket.next()).await else {
+                return;
+            };
+            let now = self.clock();
+            match message {
+                Some(Ok(WsMessage::Binary(bytes))) => self.engine.receive(&bytes, now).unwrap(),
+                Some(Ok(WsMessage::Close(_)) | Err(_)) | None => {
+                    self.engine.disconnected();
+                    let url = format!("ws://{}/v1/gateway", self.addr);
+                    (self.socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
     /// Takes one frame, or lets the engine's next wake-up pass, whichever
     /// comes first, by `deadline` at the latest.
     async fn step(&mut self, deadline: tokio::time::Instant) {
@@ -3306,6 +3328,255 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
+}
+
+/// How a member goes before coming back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gone {
+    Kicked,
+    Banned,
+    Left,
+}
+
+/// Takes `member` out of `space`, and leaves an invite `again` to return
+/// by. Returns the sequence of the entry that took them out.
+async fn take_out(
+    server: &TestServer,
+    owner: &Person,
+    member: &Person,
+    space: u64,
+    gone: Gone,
+) -> u64 {
+    let id = member.id().to_vec();
+    let (by, change) = match gone {
+        Gone::Kicked => (owner, Change::Kick(pb::Kick { member: id.clone() })),
+        Gone::Banned => (
+            owner,
+            Change::Ban(pb::Ban {
+                member: id.clone(),
+                ..Default::default()
+            }),
+        ),
+        Gone::Left => (member, Change::Leave(pb::Leave {})),
+    };
+    let mut sequence = 0;
+    let unban = (gone == Gone::Banned).then_some((owner, Change::Unban(pb::Unban { member: id })));
+    let invited = (owner, invite_for(b"again", member));
+    for (by, change) in [(by, change)].into_iter().chain(unban).chain([invited]) {
+        let (mut client, _) = Client::login(server, by).await;
+        if space != 0 {
+            client.open_space(space).await.unwrap();
+        }
+        let entry = client.entry(&by.identity, change).await;
+        let accepted = client.submit(entry).await.unwrap();
+        if sequence == 0 {
+            sequence = accepted.sequence;
+        }
+    }
+    sequence
+}
+
+/// The log head `channel`'s group was last committed under.
+async fn committed_head(server: &TestServer, space: u64, channel: u64) -> u64 {
+    let head: i64 =
+        sqlx::query_scalar("SELECT head_sequence FROM groups WHERE space = $1 AND channel = $2")
+            .bind(space as i64)
+            .bind(channel as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    head as u64
+}
+
+impl Peer {
+    /// Sends `body` in `channel` of `space` (0: the community), and waits
+    /// until it is shown here.
+    async fn say_in(&mut self, space: u64, channel: u64, body: &str) {
+        let now = self.clock();
+        if space == 0 {
+            self.engine.send_text(channel, body, now);
+        } else {
+            self.in_space(space).send_text(channel, body, now);
+        }
+        self.hear_in(space, channel, body).await;
+    }
+
+    async fn hear_in(&mut self, space: u64, channel: u64, body: &str) {
+        if space == 0 {
+            self.text(channel, body).await;
+        } else {
+            self.text_in(space, channel, body).await;
+        }
+    }
+
+    fn heard(&self, body: &str) -> bool {
+        self.events
+            .iter()
+            .chain(self.space_events.iter().map(|(_, e)| e))
+            .any(|e| matches!(e, Event::Message(m) if m.text == body))
+    }
+}
+
+/// Bob is taken out of a community (`space` 0) or a group and joins again
+/// on the same device with new app state, as the app does, once the
+/// members' group has dropped him (`committed`) or before. He then reads
+/// and writes, and reads nothing sent while he was out.
+async fn bob_comes_back(
+    bob: Person,
+    (server, owner, mut owner_peer, mut bob_peer): (TestServer, Person, Peer, Peer),
+    (space, channel): (u64, u64),
+    gone: Gone,
+    committed: bool,
+) {
+    // New members see no history, so what he reads he reads as a member
+    // of the group, and what he missed stays unread after he is back.
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    if space != 0 {
+        admin.open_space(space).await.unwrap();
+    }
+    let no_history = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(channel)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            comvoip_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: comvoip_core::permissions::Permissions::READ_MESSAGE_HISTORY.0,
+    });
+    let entry = admin.entry(&owner.identity, no_history).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.say_in(space, channel, "before").await;
+    alongside(&mut owner_peer, bob_peer.hear_in(space, channel, "before")).await;
+
+    let out = take_out(&server, &owner, &bob, space, gone).await;
+    if committed {
+        owner_peer.say_in(space, channel, "while out").await;
+        bob_peer.run_for(Duration::from_secs(1)).await;
+        assert!(!bob_peer.heard("while out"), "{gone:?}: read while out");
+    }
+    drop(bob_peer);
+    assert_eq!(
+        committed_head(&server, space, channel).await >= out,
+        committed
+    );
+
+    let join = Intent::Join {
+        invite_code: b"again".to_vec(),
+    };
+    let mut bob_peer = if space == 0 {
+        Peer::of(&server, &bob, join).await
+    } else {
+        let mut peer = Peer::of(&server, &bob, Intent::SignIn).await;
+        peer.open(&bob, space, join);
+        peer
+    };
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let engine = if space == 0 {
+        &bob_peer.engine
+    } else {
+        bob_peer.in_space(space)
+    };
+    assert!(engine.is_member());
+
+    owner_peer.say_in(space, channel, "bob again").await;
+    alongside(
+        &mut owner_peer,
+        bob_peer.hear_in(space, channel, "bob again"),
+    )
+    .await;
+    alongside(&mut owner_peer, bob_peer.say_in(space, channel, "hello")).await;
+    owner_peer.hear_in(space, channel, "hello").await;
+    assert!(
+        !bob_peer.heard("while out"),
+        "{gone:?}: read once back what was sent while out"
+    );
+}
+
+/// Every way out of a community, in each group mode, and of a group.
+async fn bob_comes_back_every_way(committed: bool) {
+    use comvoip_core::encryption::GroupMode;
+    for mode in [GroupMode::Shared, GroupMode::PerChannel] {
+        for gone in [Gone::Kicked, Gone::Banned, Gone::Left] {
+            println!("community, {mode:?}, {gone:?}, committed: {committed}");
+            let (server, owner, mut owner_peer, general) = set_up_in(mode).await;
+            let bob = Person::new();
+            let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+            alongside(&mut owner_peer, bob_peer.ready(general)).await;
+            let set_up = (server, owner, owner_peer, bob_peer);
+            bob_comes_back(bob, set_up, (0, general), gone, committed).await;
+        }
+    }
+    for gone in [Gone::Banned, Gone::Left] {
+        println!("group, {gone:?}, committed: {committed}");
+        let bob = Person::new();
+        let (server, owner, owner_peer, _, bob_peer, space, chat) =
+            group_conversation_with(&bob).await;
+        let set_up = (server, owner, owner_peer, bob_peer);
+        bob_comes_back(bob, set_up, (space, chat), gone, committed).await;
+    }
+}
+
+#[tokio::test]
+async fn a_member_back_with_new_app_state_reads_and_writes_again() {
+    bob_comes_back_every_way(true).await;
+}
+
+/// Bob's laptop joins again for both his devices; his phone, opened after
+/// it with new app state, or running throughout, reads on too.
+async fn bobs_phone_comes_back(committed: bool, running: bool) {
+    println!("committed: {committed}, running: {running}");
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
+    let laptop_keys = || keys_for(&bob, &bob.device, document.clone());
+    let phone_keys = || keys_for(&bob, &phone_key, document.clone());
+    let mut laptop = Peer::connect(&server, laptop_keys(), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let mut phone = Peer::connect(&server, phone_keys(), Intent::SignIn).await;
+    alongside(&mut owner_peer, phone.ready(general)).await;
+    drop(laptop);
+
+    take_out(&server, &owner, &bob, 0, Gone::Kicked).await;
+    if committed {
+        owner_peer.send(general, "while out").await;
+    }
+    phone.run_for(Duration::from_millis(500)).await;
+    assert!(phone.engine.is_removed());
+    assert!(!phone.heard("while out"));
+    let phone = running.then_some(phone);
+
+    let again = Intent::Join {
+        invite_code: b"again".to_vec(),
+    };
+    let mut laptop = Peer::connect(&server, laptop_keys(), again).await;
+    laptop.run_for(Duration::from_secs(1)).await;
+    let mut phone = phone;
+    if let Some(phone) = &mut phone {
+        // Its packages gone, it is added once it publishes others, for
+        // which the server has it connect again.
+        phone.run_through_closes(Duration::from_secs(1)).await;
+    }
+    owner_peer.send(general, "bob again").await;
+    alongside(&mut owner_peer, laptop.text(general, "bob again")).await;
+    let mut phone = match phone {
+        Some(phone) => phone,
+        None => Peer::connect(&server, phone_keys(), Intent::SignIn).await,
+    };
+    alongside(&mut owner_peer, phone.run_for(Duration::from_secs(2))).await;
+    owner_peer.send(general, "both").await;
+    alongside(&mut owner_peer, laptop.text(general, "both")).await;
+    alongside(&mut owner_peer, phone.text(general, "both")).await;
+    alongside(&mut owner_peer, phone.send(general, "from the phone")).await;
+}
+
+#[tokio::test]
+async fn a_member_back_by_one_device_reads_again_on_the_other_opened_later() {
+    bobs_phone_comes_back(true, false).await;
+}
+
+#[tokio::test]
+async fn a_member_back_by_one_device_reads_again_on_the_other_running_throughout() {
+    bobs_phone_comes_back(true, true).await;
 }
 
 #[tokio::test]
@@ -6547,6 +6818,35 @@ async fn a_bot_added_to_one_channel_reads_and_answers_there_and_nowhere_else() {
             .iter()
             .any(|(id, _)| *id == general)
     );
+}
+
+#[tokio::test]
+async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let bot = Person::new();
+    let keys = keys_for(&bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
+    let mut bot_peer = Peer::connect(&server, keys, Intent::SignIn).await;
+    let add = || add_bot(&bot, general, P::VIEW_CHANNEL.union(P::SEND_MESSAGES));
+    let now = owner_peer.clock();
+    assert!(owner_peer.engine.change(add(), now));
+    alongside(&mut owner_peer, bot_peer.ready(general)).await;
+
+    let kick = Change::Kick(pb::Kick {
+        member: bot.id().to_vec(),
+    });
+    assert!(owner_peer.engine.change(kick, now));
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    owner_peer.send(general, "while out").await;
+    let now = owner_peer.clock();
+    assert!(owner_peer.engine.change(add(), now));
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    // Its packages were dropped as it was added, by an entry of the
+    // owner's: the server has it connect again and publish.
+    bot_peer.run_through_closes(Duration::from_secs(2)).await;
+    owner_peer.send(general, "back").await;
+    alongside(&mut owner_peer, bot_peer.text(general, "back")).await;
+    assert!(!bot_peer.heard("while out"));
 }
 
 #[tokio::test]
