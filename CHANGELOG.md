@@ -13,7 +13,9 @@ doesn't exist.
 - **Your recovery key opens what your server keeps for you.** The app stores
   what it needs for that at your server, sealed so that only the key opens
   it, at each start. "Check…" beside "Recovery key" in Settings tries the key
-  you saved.
+  you saved. Getting back in with the recovery key alone comes in a later
+  version. Open this version once on a device that is signed in, so that it
+  will work for you.
 - **A recovery key you haven't saved stays for 30 days,** not 7, and the
   banner says until when. Until you say you saved it, anyone using that
   device can see it.

@@ -1984,6 +1984,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             {screen.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
           </div>
         )}
+        {screen.renamed && <RenamedBanner {...screen.renamed} />}
         {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} until={screen.recoveryUntil} />}
         {screen.callCheck && screen.view?.member && <CallCheck host={screen.host} community={community} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
@@ -3327,6 +3328,24 @@ function CallCheck({ host, community }: { host: string; community: View["communi
           </div>
         </>
       )}
+    </div>
+  );
+}
+
+/// After a move to a server where the account's name was taken: the name
+/// it has there, which the person types to sign in.
+function RenamedBanner({ from, address }: { from: string; address: string }) {
+  return (
+    <div className="banner" role="region" aria-label="Your new name">
+      <p>
+        Your address is now <strong>{address}</strong>. Someone here already has the name “{from}”: perhaps you, with an
+        account from before. Sign in with the new name from now on.
+      </p>
+      <div className="row">
+        <button className="primary" onClick={() => client.request({ op: "renamedRead" })}>
+          Got it
+        </button>
+      </div>
     </div>
   );
 }
@@ -5341,6 +5360,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             {open.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
           </div>
         )}
+        {screen.renamed && <RenamedBanner {...screen.renamed} />}
         {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} until={screen.recoveryUntil} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {open && (open.gone || outOf(open)) && (

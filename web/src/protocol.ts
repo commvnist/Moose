@@ -144,6 +144,8 @@ export type Request =
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
   | { op: "recoverySaved" }
+  /// The notice that a move gave the account another name was read.
+  | { op: "renamedRead" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
   /// one this device made and still shows.
@@ -769,9 +771,13 @@ export interface Screen {
   /// (Unix milliseconds).
   recovery: string | null;
   recoveryUntil: number;
-  /// Whether the recovery key opens what the home keeps for the account,
-  /// as far as this device knows.
-  vaultLocked: boolean;
+  /// Whether the recovery key opens what the home keeps for the account:
+  /// "unknown" until this device stored it there itself, "signedOut" while
+  /// it can't, its sign-in at the home having lapsed.
+  vaultLocked: "yes" | "unknown" | "signedOut";
+  /// After a move that couldn't keep the account's name: the name it had,
+  /// and its address now.
+  renamed: { from: string; address: string } | null;
   /// The communities where a key change can't replace this account's
   /// member key, as far as this device knows.
   stuckIn: string[];

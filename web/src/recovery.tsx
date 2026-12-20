@@ -26,9 +26,11 @@ export function RecoverySetting({
       <Setting
         name="Recovery key"
         about={
-          screen?.vaultLocked
+          screen?.vaultLocked === "yes"
             ? "Locks out a lost device that someone else may be using, and opens what your server keeps for you."
-            : "Locks out a lost device that someone else may be using. It doesn't open what your server keeps for you yet: the app sees to that once it reaches your server."
+            : screen?.vaultLocked === "signedOut"
+              ? "Sign in again on this device, so your recovery key can open what your server keeps for you."
+              : "Locks out a lost device that someone else may be using. Connect to your server to see whether it also opens what is kept there."
         }
       >
         <div className="row">

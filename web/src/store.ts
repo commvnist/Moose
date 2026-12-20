@@ -230,6 +230,9 @@ export interface Saved {
   /// friend may reach this account here and each direct conversation the
   /// old home hosted is started again here.
   movedFrom?: string;
+  /// On a move's new home's device: the name the account had, where it was
+  /// taken there, until the person has read that.
+  renamedFrom?: string;
   /// On a move's new home's device: the profile handed over (its picture
   /// base64url), kept until it is stored at the new home.
   profileToMove?: { status: string; about: string; picture: string | null; pictureType: string | null };

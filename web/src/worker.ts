@@ -447,7 +447,8 @@ function emptyScreen(host: string): Screen {
     callCheck: false,
     recovery: null,
     recoveryUntil: 0,
-    vaultLocked: false,
+    vaultLocked: "unknown",
+    renamed: null,
     stuckIn: [],
     warning: null,
     notice: null,
@@ -957,7 +958,10 @@ function push() {
       callCheck: saved?.servers[active]?.callCheck === true,
       recovery: unsavedRecovery(),
       recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,
-      vaultLocked: isLocked(),
+      vaultLocked: isLocked() ? "yes" : listWarning === LIST_UNSAVED ? "signedOut" : "unknown",
+      renamed: saved?.renamedFrom
+        ? { from: saved.renamedFrom, address: info(keysOf(saved).document).address }
+        : null,
       stuckIn: stuckIn(),
       warning: listWarning,
       // With no community shown (none at home), Home is.
@@ -7394,6 +7398,10 @@ async function lockOnce(): Promise<boolean> {
     // replaces the recovery key meanwhile, and then writes the item,
     // is never written over with the old key's.
     const listed = await account("GET", "/v1/account/vault");
+    if (listed.status === 401) {
+      listWarning = LIST_UNSAVED;
+      push();
+    }
     if (!listed.ok) return false;
     const { items } = (await listed.json()) as { items: { item: string; version: number }[] };
     const newest = await homeDocument(homeName(saved));
@@ -7639,6 +7647,7 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 function movedAccount(name: string) {
   const { identitySeed, document, changedAt, list, friends, verified = [], conversations, profileKey, members } = movingHandover();
   const host = location.host;
+  const oldName = info(document).address.split("@")[0];
   const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
   const made = JSON.parse(
     moved_document(identitySeed, device.deviceSeed, document, `${name}@${location.hostname}`, deviceLabel(), Date.now()),
@@ -7680,6 +7689,7 @@ function movedAccount(name: string) {
     recoveryMadeAt: 0,
     ...socialDefaults(),
     movedFrom: new URL(moving!.from).host,
+    ...(name === oldName ? {} : { renamedFrom: oldName }),
     ...(profileKey ? { profileKey } : {}),
     // This server's community may know the account by a member key.
     ...(members ? { members } : {}),
@@ -8748,6 +8758,14 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "signupOpen":
       return await signupOpen();
+    case "renamedRead": {
+      if (saved?.renamedFrom) {
+        delete saved.renamedFrom;
+        await persist();
+      }
+      push();
+      return null;
+    }
     case "recoverySaved": {
       if (saved) {
         saved.recovery = null;
