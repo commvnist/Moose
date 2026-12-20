@@ -155,6 +155,13 @@ async function screen(page: Page, name: string) {
     const { violations } = await new AxeBuilder({ page })
       .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
       .analyze();
+    // The rule for it speaks only of a list that happens to scroll now.
+    const shut = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>("[role=log]")]
+        .filter((log) => log.checkVisibility() && ![log, ...log.querySelectorAll<HTMLElement>("*")].some((e) => e.tabIndex >= 0 && e.checkVisibility()))
+        .map((log) => log.ariaLabel),
+    );
+    expect.soft(shut, `lists in ${name} the keyboard can't reach`).toEqual([]);
     const found = violations.map((v) => `${v.id}: ${v.help} at ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
     expect.soft(found, `accessibility of ${name} (${colorScheme})`).toEqual([]);
   }

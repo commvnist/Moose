@@ -3257,7 +3257,14 @@ function Conversation({
       {banners}
       {conversation && <CallPeople where={conversation} channel={channel.id} members={members} />}
       {forum && community ? (
-        <div className="messages in-flow" role="log" aria-live="off" aria-label={`Messages in ${title ?? channel.name}`}>
+        // Each post is a stop of the Tab key; without one, the list is.
+        <div
+          className="messages in-flow"
+          role="log"
+          aria-live="off"
+          aria-label={`Messages in ${title ?? channel.name}`}
+          tabIndex={messages.length === 0 ? 0 : undefined}
+        >
           {messages.length === 0 && pending.length === 0 && (
             <div className="empty">
               {ready ? `No posts in ${channel.name} yet. Start one below.` : "Setting up encryption for this conversation…"}

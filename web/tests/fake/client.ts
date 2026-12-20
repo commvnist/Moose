@@ -449,6 +449,11 @@ const fake = {
     Object.assign(screen, part);
     push();
   },
+  /// Nobody may write here from now on but who manages it.
+  readOnly() {
+    for (const c of screen.view!.community!.channels) c.canSend = false;
+    push();
+  },
   remove(id: number) {
     gone.add(id);
     screen.messages[1] = screen.messages[1].filter((m) => m.id !== id);

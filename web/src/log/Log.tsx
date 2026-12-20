@@ -557,8 +557,12 @@ export function Log({
     last = i;
   }
 
+  // With rows, one of them is the Tab key's stop. Without, the list itself
+  // is, as what it says may be longer than the window is high.
+  const stop = keys.length === 0 ? 0 : undefined;
+
   return (
-    <div ref={scroller} className={className} role="log" aria-live="off" aria-label={label} {...events}>
+    <div ref={scroller} className={className} role="log" aria-live="off" aria-label={label} tabIndex={stop} {...events}>
       {children}
       <div ref={space} className="log-space">
         <div ref={block} className="log-block">

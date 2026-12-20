@@ -266,6 +266,36 @@ test("the messages are one stop of the Tab key, and the arrows go from one to th
   expect(Math.abs(Number(await on()) - reached)).toBeLessThan(6);
 });
 
+test("the keyboard reaches and scrolls the list in every state", async ({ page }) => {
+  const log = page.getByRole("log", { name: "Messages in general" });
+  const states: [string, string, ((fake: Fake) => void) | null][] = [
+    ["text without links", "n=300&kind=plain", null],
+    ["read only", "n=300&kind=plain", (fake) => fake.readOnly()],
+    ["empty", "n=300&kind=plain", (fake) => fake.set({ messages: { 1: [], 2: [] }, earlier: [], spans: {} })],
+    ["loading", "n=300&kind=plain", (fake) => fake.set({ messages: { 1: [], 2: [] }, earlier: [], spans: {}, ready: [] })],
+  ];
+  for (const [state, query, change] of states) {
+    await open(page, query);
+    if (change) await tell(page, change);
+    await settled(page);
+    // What a list without messages says, longer than the window is high.
+    await page.evaluate(() => {
+      const empty = document.querySelector<HTMLElement>(".messages .empty");
+      if (empty) empty.style.minHeight = "200vh";
+    });
+    expect(await log.evaluate((el) => el.scrollHeight > el.clientHeight), `${state}: it scrolls`).toBe(true);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const inside = () => log.evaluate((el) => el.contains(document.activeElement));
+    for (let i = 0; i < 40 && !(await inside()); i++) await page.keyboard.press("Tab");
+    expect(await inside(), `${state}: the Tab key reaches it`).toBe(true);
+    // Chromium also stops at a scrolling list by itself; others don't.
+    expect(await page.evaluate(() => (document.activeElement as HTMLElement).tabIndex), `${state}: in every browser`).toBe(0);
+    const was = await log.evaluate((el) => el.scrollTop);
+    await page.keyboard.press(was > 0 ? "PageUp" : "PageDown");
+    await expect.poll(() => log.evaluate((el, was) => Math.abs(el.scrollTop - was), was), state).toBeGreaterThan(100);
+  }
+});
+
 test("a message sent as a file is chosen for it goes with the file", async ({ page }) => {
   await open(page);
   const field = page.getByRole("textbox", { name: "Message #general" });
