@@ -4168,6 +4168,32 @@ async fn a_device_alone_gets_back_in_though_its_app_is_never_open_for_long() {
     bob_peer.send(general, "alone").await;
 }
 
+/// Bob's device, taken out, starts the group again; before the server has
+/// its start, the others write in the group it is to replace.
+#[tokio::test]
+async fn a_text_sent_while_another_device_starts_the_group_again_is_read_there() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    let device = bob_peer.engine.device_key();
+    let package = meddler.claim(device).await;
+    meddler.renew(general, device, &package, false).await;
+    bob_peer.double.hold_commits = true;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    bob_peer.clock_ahead_ms += 10_000;
+    alongside(&mut owner_peer, bob_peer.until_held()).await;
+    owner_peer.send(general, "meanwhile").await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    assert!(!bob_peer.heard("meanwhile"));
+    bob_peer.release_held().await;
+    for _ in 0..3 {
+        pass(&mut owner_peer, &mut bob_peer, 0).await;
+    }
+    assert!(bob_peer.heard("meanwhile"), "{:?}", bob_peer.events);
+    let unread = |e: &Event| matches!(e, Event::Failed { message, .. } if message.contains("couldn't be opened"));
+    assert!(!bob_peer.events.iter().any(unread), "{:?}", bob_peer.events);
+}
+
 #[tokio::test]
 async fn a_member_replacing_the_group_by_nothing_silences_it_a_minute_at_most_each_time() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;

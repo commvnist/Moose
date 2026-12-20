@@ -6894,7 +6894,8 @@ impl Engine {
     // -- Messages -------------------------------------------------------------
 
     /// Opens a message as it arrives. One the group can't open yet waits
-    /// for the group to catch up, once (`wait`); after that it is dropped.
+    /// for the group to catch up, once (`wait`), and on while another look
+    /// at the group's commits is due; after that it is dropped.
     fn arrived(&mut self, m: pb::StoredMessage, wait: bool) {
         let channel = m.channel;
         let slot = self.slot_of(channel);
@@ -6902,15 +6903,19 @@ impl Engine {
         let may_read_history = self.reads_history(channel);
         // A group that doesn't carry the channel yet (it moved in, and the
         // group's commit after the move hasn't come) opens nothing of it.
-        let group = slot
-            .and_then(|s| self.slots.get(&s))
+        // Nor does one of this device's own that the server hasn't ordered:
+        // at its epoch others still seal in the group it is to replace.
+        let standing = slot.and_then(|s| self.slots.get(&s));
+        let again = standing.is_some_and(|s| s.again);
+        let group = standing
+            .filter(|s| !s.unordered)
             .and_then(|s| s.group.as_ref())
-            .filter(|g| g.channel_epoch(channel).is_some());
+            .and_then(|g| Some((g, g.channel_epoch(channel)?)));
         let ch = self.channels.entry(channel).or_default();
         if ch.seen.contains(&m.id) {
             return;
         }
-        let Some(group) = group else {
+        let Some((group, now_epoch)) = group else {
             keep_early(&mut ch.early, m);
             return self.sync_channel(channel);
         };
@@ -6919,13 +6924,12 @@ impl Engine {
             // Sealed at an epoch this device's group hasn't reached, or
             // under a log head it hasn't replayed: wait for the group.
             Err(EncryptionError::BehindLog) => Err(true),
-            Err(EncryptionError::NoEpochKey(e)) if e > group.epoch() => Err(true),
+            Err(EncryptionError::NoEpochKey(e)) if e > now_epoch => Err(true),
             // Sealed while the group went on without this device: shown with
             // history once another member's keyring brings the key. A control
             // message is shown to nobody, so nothing is missed.
             Err(EncryptionError::NoEpochKey(e))
-                if (may_read_history || m.control)
-                    && group.channel_epoch(channel).is_some_and(|now| e < now) =>
+                if (may_read_history || m.control) && e < now_epoch =>
             {
                 if m.control {
                     ch.seen.insert(m.id);
@@ -6933,6 +6937,17 @@ impl Engine {
                 }
                 ch.missing.note(m.id, e, false);
                 return self.ask_keyring(channel, false, None, BTreeSet::new());
+            }
+            // The same, with a key from a keyring that may be a wrong one.
+            Err(EncryptionError::BadMessage)
+                if may_read_history
+                    && !m.control
+                    && m.epoch < now_epoch
+                    && may_lack_key(group, channel, &m) =>
+            {
+                let from = group.vouchers(channel, m.epoch);
+                ch.missing.note(m.id, m.epoch, true);
+                return self.ask_keyring(channel, false, Some(m.epoch), from);
             }
             // The server accepted it at the group's epoch then; a commit
             // ordered after it has since moved this device on.
@@ -6988,6 +7003,8 @@ impl Engine {
                 keep_early(&mut ch.early, m);
                 self.sync_channel(channel);
             }
+            // It came while the commits fetched last were on their way.
+            Err(true) if again => keep_early(&mut ch.early, m),
             Err(_) => {
                 ch.seen.insert(m.id);
                 self.fail(
@@ -7212,17 +7229,11 @@ impl Engine {
                     continue;
                 }
                 Err(EncryptionError::BadMessage) => {
-                    // Only a text stored at the epoch its envelope names
-                    // can be one a member sealed then, and only a key no
-                    // other member's text has confirmed can be wrong: any
-                    // other text that fails is no reason to ask.
-                    if let Ok(envelope) = pb::Envelope::decode(m.envelope.as_slice())
-                        && envelope.epoch == m.epoch
-                        && now_epoch.is_some_and(|now| envelope.epoch < now)
-                        && !group.holds_confirmed_key(channel, envelope.epoch)
+                    if now_epoch.is_some_and(|now| m.epoch < now)
+                        && may_lack_key(group, channel, &m)
                     {
-                        wrong_key = wrong_key.max(Some(envelope.epoch));
-                        failed_from.extend(group.vouchers(channel, envelope.epoch));
+                        wrong_key = wrong_key.max(Some(m.epoch));
+                        failed_from.extend(group.vouchers(channel, m.epoch));
                         if !m.pins {
                             ch.missing.note(m.id, m.epoch, true);
                         }
@@ -7412,6 +7423,15 @@ fn first_opening(
             true
         }
     }
+}
+
+/// Whether a right key may yet open `m`, which failed to open with those
+/// held. Only a text stored at the epoch its envelope names can be one a
+/// member sealed then, and only a key no other member's text has confirmed
+/// can be wrong: any other text that fails is no reason to ask.
+fn may_lack_key(group: &Group, channel: Id, m: &pb::StoredMessage) -> bool {
+    pb::Envelope::decode(m.envelope.as_slice()).is_ok_and(|e| e.epoch == m.epoch)
+        && !group.holds_confirmed_key(channel, m.epoch)
 }
 
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
@@ -9575,5 +9595,84 @@ mod tests {
             matches!(&sent[..], [Event::CallTicket { channel: 2, via, .. }] if via == "keep.example"),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
+        let mut e = engine();
+        let me = SigningKey::from_seed(&e.keys.identity.to_seed());
+        let found = Change::Found(pb::Found {
+            name: "Chat".into(),
+            owner_document: Some(e.keys.document.clone()),
+            kind: pb::SpaceKind::Group.into(),
+            ..Default::default()
+        });
+        let found = sign_entry(&me, 0, None, 1, found);
+        let (mut community, founded) = Community::found(&found).unwrap();
+        let create = Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text.into(),
+            name: "general".into(),
+            ..Default::default()
+        });
+        let create = sign_entry(&me, 1, Some(founded.hash), 2, create);
+        community.apply(&create).unwrap();
+        let channel = *community.channels.keys().next().unwrap();
+        e.community = Some(community);
+        let head = Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        // The channel came from another group: it is at epoch 5, and the
+        // group that carries it at 50.
+        let mut group = e.device.create_shared_group(channel, 50, head).unwrap();
+        let offered = HeldKey {
+            epoch: 3,
+            key: [1; 32],
+            vouched_by: vec![SigningKey::generate().public()],
+            unchecked: false,
+        };
+        group.carry(channel, 5, 50, vec![offered]);
+        e.slots.entry(channel).or_default().group = Some(group);
+        let text = |id: u64, epoch: u64| {
+            let envelope = pb::Envelope {
+                group_id: channel.to_be_bytes().to_vec(),
+                epoch,
+                nonce: vec![0; 24],
+                ciphertext: vec![0; 64],
+            };
+            pb::StoredMessage {
+                id,
+                channel,
+                epoch,
+                envelope: envelope.encode_to_vec(),
+                ..Default::default()
+            }
+        };
+        let early = |e: &Engine| e.channels[&channel].early.len();
+
+        // The group gets there with the commits that follow.
+        e.arrived(text(1, 6), true);
+        assert_eq!(early(&e), 1);
+        // Those fetched last were on their way when it came.
+        e.slots.get_mut(&channel).unwrap().again = true;
+        e.arrived(text(2, 6), false);
+        assert_eq!(early(&e), 2);
+        e.slots.get_mut(&channel).unwrap().again = false;
+        // The group is this device's own, which no server has ordered: the
+        // text was sealed in the one before it.
+        e.slots.get_mut(&channel).unwrap().unordered = true;
+        e.arrived(text(3, 5), true);
+        assert_eq!(early(&e), 3);
+        e.slots.get_mut(&channel).unwrap().unordered = false;
+        // The key a member offered for it is a wrong one.
+        e.arrived(text(4, 3), true);
+        assert!(e.channels[&channel].missing.remembers(4));
+        assert!(e.events.is_empty(), "{:?}", e.events);
+
+        // Nothing to come opens these: the group has been there, and no
+        // look at it is due.
+        e.arrived(text(5, 6), false);
+        e.arrived(text(6, 5), true);
+        assert_eq!(e.events.len(), 2, "{:?}", e.events);
     }
 }
