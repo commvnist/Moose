@@ -4501,7 +4501,9 @@ impl Engine {
                 s.sent_commit = None;
                 if let Some(group) = &mut s.group {
                     group.discard_own_commit(&self.device)?;
+                    self.keep(Keep::Now);
                 }
+                let s = self.slots.entry(slot).or_default();
                 if s.unordered {
                     // Another commit was ordered first.
                     self.drop_unordered(slot)?;
@@ -6064,6 +6066,7 @@ impl Engine {
                     continue;
                 }
                 group.discard_own_commit(&self.device)?;
+                self.keep(Keep::Now);
                 if unordered {
                     self.drop_unordered(slot)?;
                     self.slots.get_mut(&slot).expect("present").again = true;
@@ -6116,9 +6119,9 @@ impl Engine {
                 self.slot_readers_at(slot, h.sequence)
                     .ok_or(EncryptionError::UnknownHead)
             });
-            if result.is_ok() {
-                self.keep(Keep::Now);
-            }
+            // Reading a commit uses up the secret it was sealed with, also
+            // where it is refused.
+            self.keep(Keep::Now);
             let s = self.slots.get_mut(&slot).expect("present");
             s.group = Some(group);
             let by = match result {
@@ -6772,6 +6775,8 @@ impl Engine {
         {
             Some(commit) => {
                 s.sent_commit = Some(commit.commit.clone());
+                // Sealing it used a secret up, and it may wait its turn.
+                self.keep(Keep::Now);
                 self.request(
                     Pending::Commit { slot },
                     Request::SubmitCommit(pb::SubmitCommit {
@@ -7141,6 +7146,7 @@ impl Engine {
             for group in [s.group, s.previous].into_iter().flatten() {
                 Self::keep_keys(&mut self.channels, &group);
                 group.delete(&self.device)?;
+                self.keep(Keep::Now);
             }
         }
         for ch in self.channels.values_mut() {

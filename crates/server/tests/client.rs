@@ -42,6 +42,42 @@ struct Peer {
     space_events: Vec<(u64, Event)>,
     /// What its engine asked to have saved, since a test last took it.
     asked: Keep,
+    /// Whether what it received last deleted or replaced secrets.
+    deleted_keys: bool,
+}
+
+/// What `engine` keeps for encryption that the server's answer `bytes` may
+/// delete, if it may: the entries of its store.
+fn secrets_before(engine: &Engine, bytes: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let frame = pb::ServerFrame::decode(bytes).ok()?;
+    let Some(pb::server_frame::Frame::Response(r)) = frame.frame else {
+        return None;
+    };
+    let welcome = match r.result? {
+        Reply::Welcome(_) => true,
+        Reply::CommitAccepted(_) | Reply::Commits(_) | Reply::Ready(_) => false,
+        _ => return None,
+    };
+    let mut store = store_of(engine);
+    // Unused key packages go for other reasons too, and may wait.
+    store.retain(|(key, _)| welcome || !key.starts_with(b"KeyPackage"));
+    Some(store)
+}
+
+fn store_of(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let state = pb::ClientState::decode(engine.snapshot().as_slice()).unwrap();
+    state.store.into_iter().map(|e| (e.key, e.value)).collect()
+}
+
+/// Whether `engine` lacks any of `before`, or holds another value for it.
+fn lacks(engine: &Engine, before: Option<Vec<(Vec<u8>, Vec<u8>)>>) -> bool {
+    let Some(before) = before else {
+        return false;
+    };
+    let now: std::collections::HashMap<_, _> = store_of(engine).into_iter().collect();
+    before
+        .iter()
+        .any(|(key, value)| now.get(key) != Some(value))
 }
 
 /// A server that hides log entries from one device: it stands between
@@ -347,6 +383,7 @@ impl Peer {
             spaces: Vec::new(),
             space_events: Vec::new(),
             asked: Keep::Nothing,
+            deleted_keys: false,
             addr: server.addr,
         };
         peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
@@ -363,7 +400,13 @@ impl Peer {
     async fn flush(&mut self) {
         loop {
             let (mut frames, events) = self.engine.take();
-            self.asked = self.asked.max(saved_first(&mut self.engine, &frames));
+            let deleted = std::mem::take(&mut self.deleted_keys);
+            let keep = saved_first(&mut self.engine, &frames);
+            assert!(
+                !deleted || keep >= Keep::Now,
+                "deleted keys stay on disk: {keep:?}"
+            );
+            self.asked = self.asked.max(keep);
             self.events.extend(events);
             for engine in &mut self.spaces {
                 let (more, events) = engine.take();
@@ -705,7 +748,9 @@ impl Peer {
                     && let Some(bytes) = self.double.incoming(&bytes)
                 {
                     let now = self.clock();
+                    let secrets = secrets_before(&self.engine, &bytes);
                     self.engine.receive(&bytes, now).unwrap();
+                    self.deleted_keys |= lacks(&self.engine, secrets);
                     for engine in &mut self.spaces {
                         engine.receive(&bytes, now).unwrap();
                     }
@@ -2120,6 +2165,7 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     assert!(alice_peer.engine.is_member());
@@ -2178,6 +2224,7 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     alongside(&mut owner_peer, alice_peer.ready(second)).await;
@@ -2249,6 +2296,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     owner_peer.send(general, "in general").await;
@@ -2318,6 +2366,7 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
@@ -2847,6 +2896,7 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     owner_peer.send(general, "second").await;
@@ -2888,6 +2938,7 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     alongside(
@@ -2917,6 +2968,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     // Bob hears it before his own clock moves on.
@@ -2946,6 +2998,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -3063,6 +3116,7 @@ async fn reconnect(server: &TestServer, peer: Peer, ahead_ms: u64, double: Doubl
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     }
 }
@@ -3434,6 +3488,7 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
@@ -4793,6 +4848,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     bob_peer
@@ -5963,6 +6019,7 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
                 spaces: Vec::new(),
                 space_events: Vec::new(),
                 asked: Keep::Nothing,
+                deleted_keys: false,
                 addr,
             }
         }

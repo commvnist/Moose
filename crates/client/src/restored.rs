@@ -11,7 +11,7 @@ use comvoip_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::sealed::random_below;
 use crate::{
-    BTreeSet, Candidate, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Pending,
+    BTreeSet, Candidate, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Keep, Pending,
     decode_entry,
 };
 
@@ -386,6 +386,7 @@ impl Engine {
         for group in groups {
             Self::keep_keys(&mut self.channels, &group);
             group.delete(&self.device)?;
+            self.keep(Keep::Now);
         }
         self.unready(slot);
         self.restoring.lost.insert(slot);
