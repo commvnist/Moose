@@ -172,6 +172,10 @@ doesn't exist.
 - **Logs are easier to read:** no colour codes, times you can read in
   Caddy's lines too, and a few lines when the database goes away, where there
   were several each second for as long as it was gone.
+- **The [hosting guide](docs/self-hosting.md) goes by task now,** with what
+  you need before you start, what to do when something is wrong, and a table
+  of every setting. What concerns other servers is on
+  [its own page](docs/other-servers.md).
 
 ### Fixed
 
