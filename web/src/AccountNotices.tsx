@@ -8,9 +8,13 @@ import { client } from "./session";
 import { ChangeKeys } from "./Settings";
 import { say } from "./ui/Notice";
 
+/// A time may end in a stop of its own ("7:02 a.m.").
+const sentence = (text: string) => (text.endsWith(".") ? text : `${text}.`);
+
 /// Over the whole app, so a phone shows it whichever page is open.
 export function PasswordChanged({ change }: { change: NonNullable<HomeScreen["passwordChanged"]> }) {
   const [changing, setChanging] = useState(false);
+  const done = change.device ? "" : change.device === null ? " by a device that isn't on your list" : " by a device with no name";
   const when = sameDay(change.at, Date.now() / 1000) ? `today at ${clock(change.at)}` : `on ${time(change.at)}`;
   const often = change.ids.length > 1 ? ` ${change.ids.length} times, the last` : "";
   const answer = () =>
@@ -21,8 +25,13 @@ export function PasswordChanged({ change }: { change: NonNullable<HomeScreen["pa
     <div className="banner" role="region" aria-label="Your password was changed">
       <p role="status" title={full(change.at)}>
         <strong>
-          Your password was changed{often} {when} on {change.device ?? "a device that isn't on your list"}.
+          {sentence(`Your password was changed${often} ${when}${done}`)}
         </strong>{" "}
+        {change.device && (
+          <>
+            The device that did it calls itself "<bdi>{change.device}</bdi>".{" "}
+          </>
+        )}
         Not you? Change your keys: that signs out every other device and ends that password. You need your recovery key.
       </p>
       <div className="row">

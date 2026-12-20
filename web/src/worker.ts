@@ -133,8 +133,9 @@ import { roomFor } from "./pictures";
 import { Reading } from "./reading";
 import { deletionKey, emptied } from "./deletions";
 import { editsMessage } from "./rich";
-import { SEALED_PLACEHOLDERS, readable, unnamedGroup, withNames } from "./names";
+import { SEALED_PLACEHOLDERS, claimedName, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
+import { VaultSync, type VaultItem } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
@@ -3819,7 +3820,9 @@ async function wake(place: string, k: Keeper, conversation: boolean) {
 }
 
 /// What a push with `token`'s id shows: the place's name, kept where the
-/// service worker reads it (it has no other way to know).
+/// service worker reads it (it has no other way to know). Where the app is
+/// locked and message text is off, no name is kept, so a locked phone shows
+/// none.
 async function nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
   const entry = conversation ? saved?.conversations.find((e) => e.conversation === place) : undefined;
   const name = conversation
@@ -3827,10 +3830,11 @@ async function nameToken(token: string, place: string, k: Keeper, conversation: 
       ? title(entry, findSpace(place))
       : "a conversation"
     : (k.screen.view?.community?.name ?? serverName(place));
+  const hidden = !!store?.isLockSet() && !saved?.notify?.text;
   const id = b64(unb64(token).slice(0, 8));
   // While a mute lasts, the service worker shows its pushes without a sound.
   const until = placesNow().get(place)?.until ?? null;
-  await pushNames().then((db) => db.put({ id, name, place, conversation, until })).catch(() => {});
+  await pushNames().then((db) => db.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
 }
 
 /// The service worker's table of token ids (the first 8 bytes of a
@@ -4800,13 +4804,14 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
 /// Puts the key of group `s`'s names where those invited can read it: in a
 /// sealed message, as an invite would show it to the invited person's
 /// server. A group nobody wrote in has none, so this takes back a reaction
-/// nobody made to a message that isn't there, which no app shows.
+/// nobody made to a message that isn't there, which no app shows and no
+/// device is woken for.
 function carryName(s: Space) {
   const community = s.screen.view?.community;
   const channel = community?.channels.find((c) => c.kind === "text" && c.canView);
   if (!community?.namesKey || !channel?.canSend) return;
   if ((s.screen.messages[channel.id]?.length ?? 0) > 0) return;
-  const nothing = { kind: "reaction", target: 1, targetRef: b64(new Uint8Array(16)), emoji: "👋", remove: true };
+  const nothing = { kind: "reaction", target: 1, targetRef: b64(new Uint8Array(16)), emoji: "👋", remove: true, quiet: true };
   s.session!.send_content(channel.id, JSON.stringify(nothing), Date.now());
   // Within `handleSpace`, so what it made goes out with the next turn.
   queueMicrotask(() => {
@@ -5537,11 +5542,20 @@ function blockedIn(entry: ConversationEntry): string | null {
   return people.find((id) => blocked().has(id)) ?? null;
 }
 
-function markBlocked(identity: string, on: boolean, fields: Pick<BlockedEntry, "name" | "address" | "also"> | null) {
+type BlockedFields = Pick<BlockedEntry, "name" | "address" | "also">;
+
+function markBlocked(identity: string, on: boolean, fields: BlockedFields | null, at = Date.now()) {
   if (!saved) return;
   saved.blocked = JSON.parse(
-    mark_entry(JSON.stringify(saved.blocked), "identity", identity, on, Date.now(), JSON.stringify(fields ?? {})),
+    mark_entry(JSON.stringify(saved.blocked), "identity", identity, on, at, JSON.stringify(fields ?? {})),
   ) as BlockedEntry[];
+}
+
+/// Changes what is known of someone blocked, stamped just past their entry
+/// (`mark_entry` never stamps earlier): nobody chose anything now, so an
+/// unblock made on another device since they were blocked still stands.
+function describeBlocked(identity: string, fields: BlockedFields) {
+  markBlocked(identity, true, fields, 0);
 }
 
 /// Keeps the keys `view` shows someone blocked to have besides those known.
@@ -5549,7 +5563,7 @@ function learnBlocked(view: View) {
   if (blocked().size === 0 || !view.community) return;
   const learnt = learnKeys(present(saved!.blocked), view.community.members);
   if (learnt.length === 0) return;
-  for (const { identity, name, address, also } of learnt) markBlocked(identity, true, { name, address, also });
+  for (const { identity, name, address, also } of learnt) describeBlocked(identity, { name, address, also });
   void persist();
   void syncVault("blocked");
 }
@@ -5771,7 +5785,7 @@ function follow(old: string, next: string, name: string | null) {
   if (blocked().has(hexOf(old)) && !blocked().has(hexOf(next))) {
     const before = blocked();
     for (const e of entriesOf(present(saved.blocked), [hexOf(old)])) {
-      markBlocked(e.identity, true, { name: e.name, address: e.address, also: [...(e.also ?? []), hexOf(next)] });
+      describeBlocked(e.identity, { name: e.name, address: e.address, also: [...(e.also ?? []), hexOf(next)] });
     }
     blockedChanged(before);
     void persist();
@@ -7298,12 +7312,18 @@ function warningSeen(warning: string) {
 /// one at a time; failures leave the local list to merge next time.
 function syncList(): Promise<void> {
   syncing = syncing.then(() =>
-    syncOnce().catch((error: unknown) => console.warn("comvoip: the server list didn't sync:", error)),
+    syncOnce()
+      .catch((error: unknown) => console.warn("comvoip: the server list didn't sync:", error))
+      .then((synced) => {
+        // What changed here may be missing there: the next reading syncs it.
+        if (!synced) vault.seen.delete("servers");
+      }),
   );
   return syncing;
 }
 
-async function syncOnce() {
+/// Resolves true once this device and the vault hold the same list.
+async function syncOnce(): Promise<boolean | void> {
   if (!saved || movedTo()) return;
   if (!saved.vaultKey || !saved.token) {
     await warnSignedOut();
@@ -7330,17 +7350,17 @@ async function syncOnce() {
     const remote = current
       ? new TextDecoder().decode(vault_open(vaultKey, "servers", current.ciphertext))
       : "[]";
-    vaultSeen.set("servers", current?.version ?? 0);
+    vault.seen.set("servers", current?.version ?? 0);
     const merged = merge_servers(JSON.stringify(saved.list), remote);
     apply(JSON.parse(merged) as ListEntry[]);
-    if (merged === merge_servers(remote, "[]")) return;
+    if (merged === merge_servers(remote, "[]")) return true;
     const put = await call("PUT", "/v1/account/vault/servers", {
       ciphertext: vault_seal(vaultKey, "servers", new TextEncoder().encode(merged)),
       version: current?.version ?? 0,
     });
     if (put.ok) {
-      vaultSeen.set("servers", ((await put.json()) as { version: number }).version);
-      return;
+      vault.seen.set("servers", ((await put.json()) as { version: number }).version);
+      return true;
     }
     if (put.status !== 409) throw new Error(`saving the server list answered ${put.status}`);
     // Changed on another device meanwhile: merge with that and try again.
@@ -7348,42 +7368,57 @@ async function syncOnce() {
   }
 }
 
-let vaulting: Promise<void> = Promise.resolve();
-
-/// Merges this device's friends, conversations, verified people or
-/// member keys with the vault's and saves the merge to both, as
-/// `syncList` does for servers. Resolves whether this device's list now
-/// holds the vault's. `read` is the item, where it was just read (null: the
-/// vault has none).
-function syncVault(item: VaultList, read?: VaultItem | null): Promise<boolean> {
-  const done = vaulting.then(() =>
-    vaultOnce(item, read).catch((error: unknown) => {
-      console.warn(`comvoip: ${item} didn't sync:`, error);
-      return false;
-    }),
-  );
-  vaulting = done.then(() => undefined);
-  return done;
-}
-
 type VaultList = "friends" | "conversations" | "verified" | "blocked" | "places" | "members";
 
-const VAULT_LISTS: VaultList[] = ["members", "friends", "verified", "blocked", "places", "conversations"];
+/// In the order a reading takes them: the keys communities open with, then
+/// the conversations, as one another device took off the list is deleted
+/// here however soon this page closes again.
+const VAULT_LISTS: VaultList[] = ["members", "conversations", "friends", "verified", "blocked", "places"];
 
-interface VaultItem {
-  item: string;
-  ciphertext: string;
-  version: number;
+const ENTRY_KEY: Record<VaultList, string> = {
+  friends: "identity",
+  verified: "identity",
+  blocked: "identity",
+  conversations: "conversation",
+  members: "root",
+  places: "place",
+};
+
+const vault = new VaultSync<VaultList>({
+  async read() {
+    const listed = await account("GET", "/v1/account/vault");
+    return listed.ok ? ((await listed.json()) as { items: VaultItem[] }).items : null;
+  },
+  async save(item, list, over) {
+    const put = await account("PUT", `/v1/account/vault/${item}`, {
+      ciphertext: vault_seal(saved!.vaultKey!, item, new TextEncoder().encode(list)),
+      version: over,
+    });
+    if (put.ok) return { version: ((await put.json()) as { version: number }).version };
+    if (put.status !== 409) throw new Error(`saving ${item} answered ${put.status}`);
+    return { current: ((await put.json()) as { current: VaultItem | null }).current };
+  },
+  open: (item, ciphertext) => new TextDecoder().decode(vault_open(saved!.vaultKey!, item, ciphertext)),
+  merge: (item, one, other) => merge_entries(one, other, ENTRY_KEY[item]),
+  own: (item) => JSON.stringify(saved![item] ?? []),
+  take: takeList,
+});
+
+/// Merges this device's friends, conversations, verified people, blocked
+/// people, choices or member keys with the vault's, as `syncList` does for
+/// servers. Resolves whether this device's list now holds the vault's.
+function syncVault(item: VaultList, read?: VaultItem | null): Promise<boolean> {
+  if (!saved?.vaultKey || !saved.token || movedTo()) return Promise.resolve(false);
+  return vault.sync(item, read);
 }
 
-/// The version of each vault item as last read or saved here.
-const vaultSeen = new Map<string, number>();
 let vaultRead: Promise<void> | null = null;
 let vaultAgain = false;
 
 /// Reads the vault and takes each list another device changed since this
-/// one last did: at the start, when the home says something of the
-/// account's changed, and after a time away from it.
+/// one last did, or that this one couldn't save: at the start, when the
+/// home says something of the account's changed, and after a time away
+/// from it.
 function readVault(): Promise<void> {
   if (vaultRead) {
     vaultAgain = true;
@@ -7394,13 +7429,9 @@ function readVault(): Promise<void> {
     const listed = await account("GET", "/v1/account/vault");
     if (!listed.ok) return;
     const { items } = (await listed.json()) as { items: VaultItem[] };
-    const changed = (item: string) => {
-      const found = items.find((i) => i.item === item);
-      return found ? found.version !== vaultSeen.get(item) : !vaultSeen.has(item);
-    };
-    for (const item of VAULT_LISTS) if (changed(item)) void syncVault(item, items.find((i) => i.item === item) ?? null);
-    if (changed("servers")) void syncList();
-    await vaulting;
+    for (const item of VAULT_LISTS) if (vault.stale(item, items)) void syncVault(item, items.find((i) => i.item === item) ?? null);
+    if (vault.stale("servers", items)) void syncList();
+    await vault.idle;
   };
   vaultRead = once()
     .catch((error: unknown) => console.warn("comvoip: the vault wasn't read:", error))
@@ -7414,81 +7445,73 @@ function readVault(): Promise<void> {
   return vaultRead;
 }
 
-async function vaultOnce(item: VaultList, read?: VaultItem | null): Promise<boolean> {
-  if (!saved?.vaultKey || !saved.token || movedTo()) return false;
-  const vaultKey = saved.vaultKey;
-  const key = item === "conversations" ? "conversation" : item === "members" ? "root" : item === "places" ? "place" : "identity";
-  let current = read ?? null;
-  if (read === undefined) {
-    const listed = await account("GET", "/v1/account/vault");
-    if (!listed.ok) return false;
-    current = ((await listed.json()) as { items: VaultItem[] }).items.find((i) => i.item === item) ?? null;
-  }
-  for (let attempt = 0; attempt < 3; attempt++) {
-    vaultSeen.set(item, current?.version ?? 0);
-    const remote = current ? new TextDecoder().decode(vault_open(vaultKey, item, current.ciphertext)) : "[]";
-    const merged = merge_entries(JSON.stringify(saved[item] ?? []), remote, key);
-    if (item === "members") {
-      saved.members = JSON.parse(merged) as MemberEntry[];
-      // A community this device opened with the identity before the vault
-      // brought its member key (a new device signing in) opens again
-      // under the key, from nothing: what the identity's session kept
-      // there is no member's.
-      for (const c of [...conns.values()]) {
-        const kept = saved.servers[c.host];
-        if (!c.member && kept && memberOf(c.host)) {
-          kept.snapshot = null;
-          open(c.host);
-        }
+/// Takes `merged`, this device's list `item` with the vault's, and does
+/// what another device's changes ask for. Where nothing changed, nothing
+/// is stored or shown again: `same` says the vault holds no less, and an
+/// own change it lacks may not be stored here yet either.
+async function takeList(item: VaultList, merged: string, same: boolean) {
+  if (!saved) throw new Error("this device's account is gone");
+  const state = () =>
+    JSON.stringify([
+      saved![item],
+      saved!.asked,
+      saved!.keyNotices,
+      Object.keys(saved!.spaces),
+      saved!.read,
+      saved!.notify?.tokens,
+    ]);
+  const before = state();
+  let reopened = false;
+  if (item === "members") {
+    saved.members = JSON.parse(merged) as MemberEntry[];
+    // A community this device opened with the identity before the vault
+    // brought its member key (a new device signing in) opens again
+    // under the key, from nothing: what the identity's session kept
+    // there is no member's.
+    for (const c of [...conns.values()]) {
+      const kept = saved.servers[c.host];
+      if (!c.member && kept && memberOf(c.host)) {
+        kept.snapshot = null;
+        reopened = true;
+        open(c.host);
       }
-    } else if (item === "friends") {
-      saved.friends = JSON.parse(merged) as FriendEntry[];
-      // A removal made on another device also drops an ask kept here from
-      // before it, so the removed person's next request is shown, not
-      // accepted on its own.
-      for (const f of saved.friends) {
-        const ask = saved.asked[f.identity];
-        if (ask && f.removedAt !== undefined && f.removedAt >= f.addedAt && ask.at <= f.removedAt) {
-          delete saved.asked[f.identity];
-        }
+    }
+  } else if (item === "friends") {
+    saved.friends = JSON.parse(merged) as FriendEntry[];
+    // A removal made on another device also drops an ask kept here from
+    // before it, so the removed person's next request is shown, not
+    // accepted on its own.
+    for (const f of saved.friends) {
+      const ask = saved.asked[f.identity];
+      if (ask && f.removedAt !== undefined && f.removedAt >= f.addedAt && ask.at <= f.removedAt) {
+        delete saved.asked[f.identity];
       }
-    } else if (item === "verified") {
-      saved.verified = JSON.parse(merged) as VerifiedEntry[];
-      holdForKnownChanges();
-    } else if (item === "blocked") {
-      const before = blocked();
-      saved.blocked = JSON.parse(merged) as BlockedEntry[];
-      blockedChanged(before);
-    } else if (item === "places") {
-      const before = JSON.stringify(saved.places);
-      saved.places = JSON.parse(merged) as PlaceEntry[];
-      if (merged !== before) placesChanged();
-    } else {
-      saved.conversations = JSON.parse(merged) as ConversationEntry[];
-      // One another device took off the list goes from this one too, with
-      // what it kept of it. What is kept of each one off the list is
-      // deleted again at every merge, as a page closed before a deletion
-      // landed would otherwise keep it.
-      const listed = new Set(present(saved.conversations).map((e) => e.conversation));
-      for (const key of Object.keys(saved.spaces)) if (!listed.has(key)) stopConversation(key);
-      for (const e of saved.conversations) if (!listed.has(e.conversation)) forgetKept(e.conversation);
-      openListed();
     }
-    await persist();
-    push();
-    if (merged === merge_entries(remote, "[]", key)) return true;
-    const put = await account("PUT", `/v1/account/vault/${item}`, {
-      ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(merged)),
-      version: current?.version ?? 0,
-    });
-    if (put.ok) {
-      vaultSeen.set(item, ((await put.json()) as { version: number }).version);
-      return true;
-    }
-    if (put.status !== 409) throw new Error(`saving ${item} answered ${put.status}`);
-    current = ((await put.json()) as { current: VaultItem | null }).current;
+  } else if (item === "verified") {
+    saved.verified = JSON.parse(merged) as VerifiedEntry[];
+    holdForKnownChanges();
+  } else if (item === "blocked") {
+    const keys = blocked();
+    saved.blocked = JSON.parse(merged) as BlockedEntry[];
+    blockedChanged(keys);
+  } else if (item === "places") {
+    const places = JSON.stringify(saved.places);
+    saved.places = JSON.parse(merged) as PlaceEntry[];
+    if (merged !== places) placesChanged();
+  } else {
+    saved.conversations = JSON.parse(merged) as ConversationEntry[];
+    // One another device took off the list goes from this one too, with
+    // what it kept of it. What is kept of each one off the list is
+    // deleted again at every merge, as a page closed before a deletion
+    // landed would otherwise keep it.
+    const listed = new Set(present(saved.conversations).map((e) => e.conversation));
+    for (const key of Object.keys(saved.spaces)) if (!listed.has(key)) stopConversation(key);
+    for (const e of saved.conversations) if (!listed.has(e.conversation)) forgetKept(e.conversation);
+    openListed();
   }
-  return false;
+  if (same && !reopened && state() === before) return;
+  await persist();
+  push();
 }
 
 /// Takes `list` as this device's, opening servers it adds and closing
@@ -7807,7 +7830,14 @@ async function lookForRemoval() {
 /// This device was removed from its account, or the account's keys were
 /// changed on another device: everything it kept goes, and the page says
 /// so.
-async function removed(keysChanged = false) {
+function removed(keysChanged = false): Promise<void> {
+  return (removing ??= removeAll(keysChanged).finally(() => (removing = null)));
+}
+
+/// The removal under way: whoever asks for another waits for this one.
+let removing: Promise<void> | null = null;
+
+async function removeAll(keysChanged: boolean) {
   if (!saved) return;
   saved = null;
   for (const c of allConns()) close(c);
@@ -7946,9 +7976,7 @@ function passwordChanged(state: Saved): HomeScreen["passwordChanged"] {
   if (changes.length === 0) return null;
   const [last] = changes;
   const by = devices(state).find((d) => d.device === last.device_key);
-  // An account's first device is named "Browser", whatever browser it is.
-  const name = by && (by.label === "Browser" ? "a browser" : by.label || "an unnamed device");
-  return { ids: changes.map((n) => n.id), at: last.at, device: name ?? null };
+  return { ids: changes.map((n) => n.id), at: last.at, device: by ? claimedName(by.label) : null };
 }
 
 async function passwordChangeSeen(ids: number[]) {
@@ -8038,7 +8066,7 @@ async function finishKeyChange(
   change: NonNullable<typeof keyChange>,
   passkey: { credential: unknown; prfOutput: string; credentialId: string } | null,
 ) {
-  const run = Promise.all([syncing, vaulting]).then(async () => {
+  const run = Promise.all([syncing, vault.idle]).then(async () => {
     const s = saved;
     if (!s?.token || !s.vaultKey) throw new Problem("Sign in again on this device to change keys.");
     const { token, vaultKey: oldKey } = s;
@@ -8126,7 +8154,7 @@ async function finishKeyChange(
     () => undefined,
   );
   syncing = settled;
-  vaulting = settled;
+  vault.idle = settled;
   await run;
 }
 
@@ -8897,7 +8925,7 @@ function newAccount(
   communityName?: string,
 ) {
   const host = location.host;
-  const identityJson = new_identity(displayName, name, location.hostname, Date.now());
+  const identityJson = new_identity(displayName, name, location.hostname, deviceLabel(), Date.now());
   const identity = JSON.parse(identityJson) as NewIdentity;
   const vaultKey = vault_key();
   const addedAt = Date.now();
@@ -9754,6 +9782,7 @@ async function serve(request: Request): Promise<unknown> {
       } catch (error) {
         lockFailure(error, proof);
       }
+      wakeAll();
       // Other tabs reload, so none keeps offering what this one changed.
       lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
       return null;

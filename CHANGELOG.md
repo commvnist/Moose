@@ -137,16 +137,20 @@ doesn't exist.
   alone. Nobody else is told.
 - **Block someone,** from their card, a message, a friend request or your
   friends list. What they write, their reactions and their profile are
-  hidden, their calls don't ring and you don't hear them in shared ones, and
-  nothing of theirs notifies you. They aren't told. It holds on all your
-  devices; the list is under Settings › Blocked, which also says what
-  blocking can't do.
+  hidden, their calls don't ring and you don't hear them in shared ones.
+  They aren't told. Your other devices take it up when their app is next
+  open. While the app is closed, a notification can still come from what
+  they write or mention you in, in places you share; it doesn't name them.
+  The list is under Settings › Blocked, which also says what blocking can't
+  do.
 - **Mute a channel, conversation or community,** for 1 hour, 8 hours or
   until you unmute it, and choose what a channel or group notifies you of.
   Right-click it, press and hold it, press Shift F10 on it, or use the bell
   at the top. It holds on all your devices, as the level of each community
-  under Settings › Notifications now does. While the app is closed, a
-  channel notifies as its community does.
+  under Settings › Notifications now does; one whose app is closed takes it
+  up when it is next opened. While the app is closed, a channel notifies as
+  its community does, and until a timed mute ends what arrives is listed
+  without a sound.
 - **Answers in your threads notify you:** those you started or wrote in.
   The bell in a thread turns it on or off there.
 - **Write to a fellow member from their card:** "Message" for a friend, else
@@ -163,9 +167,10 @@ doesn't exist.
   this device has, and takes the device off your account's list.
 - **Change your password,** under Settings › Account, with the one you have
   now. Your other devices stay signed in. Each is told when it was changed
-  and on which device, by a notification and in the app, until you answer
-  there; if it wasn't you, change your keys from that notice. It needs a
-  home server of this version, and a device on an older one isn't told.
+  and what the device that did it calls itself, by a notification and in the
+  app, until you answer there; if it wasn't you, change your keys from that
+  notice. It needs a home server of this version, and a device on an older
+  one isn't told.
 
 ### Changed
 
@@ -189,6 +194,11 @@ doesn't exist.
 - **Your devices keep up with each other.** A friend added, a server joined,
   someone blocked or a device removed on one device shows on the others at
   once, not when they are next opened. It needs a server of this version.
+- **Notifications on a locked phone name no place** where this device has an
+  app lock and "Show message text" is off.
+- **An account's first device goes by its real name,** such as "Chrome on
+  Windows", in your list of devices, where it was called "Browser". Accounts
+  made before keep that name.
 - **Names show at once.** Who joins by a link made from now on sees what the
   channels are called straight away, and a new group shows its own name
   before anyone writes in it. The servers still can't read either.

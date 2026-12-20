@@ -165,7 +165,8 @@ async function showPush(event) {
     return;
   }
   const title = wake.k === "mention" ? "You were mentioned" : "New message";
-  const body = where ? `In ${where.name}` : "Open Moose to read it.";
+  // Locked, with message text off, the app keeps no name here.
+  const body = where?.name ? `In ${where.name}` : "Open Moose to read it.";
   await self.registration.showNotification(title, {
     body,
     tag: where ? where.place : "comvoip",

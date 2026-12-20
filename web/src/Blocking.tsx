@@ -156,8 +156,12 @@ export function BlockedPeople({ screen }: { screen: Screen }) {
       )}
       <h4 className="dialog-section">What blocking does</h4>
       <p className="muted">
-        Their messages and reactions are hidden, you don't hear or see them in calls, and their friend requests,
-        invites and notifications don't reach you. It holds on all your devices, and they aren't told.
+        Their messages and reactions are hidden, you don't hear or see them in calls, and their friend requests and
+        invites don't reach you. They aren't told. Your other devices take this up when their app is next open.
+      </p>
+      <p className="muted">
+        While the app is closed, a notification can still come from what they write or mention you in, in communities
+        and groups you share. It doesn't name them.
       </p>
       <p className="muted">
         In communities and groups you share, they can still read what you write and see when you're online. It

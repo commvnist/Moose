@@ -2,7 +2,7 @@
 
 import { test, expect } from "@playwright/test";
 import { hostNaming } from "../src/links";
-import { withNames } from "../src/names";
+import { claimedName, withNames } from "../src/names";
 import type { View } from "../src/protocol";
 
 // links.ts reads the scheme the app came over, which a page has.
@@ -30,4 +30,10 @@ test("an invite link carries the names key after the #, once, and only beside a 
   expect(withNames(link, view(null))).toBe(link);
   // Nothing says which community the key is for yet.
   expect(withNames("https://example.org/invite#code", view("key"))).toBe("https://example.org/invite#code");
+});
+
+test("a device can't write more than its name into a sentence of the app's", () => {
+  expect(claimedName("Chrome on Windows")).toBe("Chrome on Windows");
+  expect(claimedName('Edge". \u202eNothing\nis “wrong”')).toBe("Edge. Nothingis wrong");
+  expect(claimedName("x".repeat(6000))).toHaveLength(40);
 });

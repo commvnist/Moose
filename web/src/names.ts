@@ -27,6 +27,15 @@ export function withNames(link: string, view: View | null): string {
   return `${link}.${key}`;
 }
 
+/// The name a device gave itself, for a sentence of the app's own: one line
+/// of at most 40 characters, with no quotes or marks that turn the direction
+/// of text, so whoever chose it can't write the sentence. Empty for none.
+export function claimedName(label: string): string {
+  const plain = label.replace(/[\p{C}\p{Zl}\p{Zp}"“”„‟«»＂″〝〞]/gu, "").trim();
+  const letters = [...plain];
+  return letters.length > 40 ? `${letters.slice(0, 39).join("")}…` : plain;
+}
+
 /// What a group without a name of its own is called, from who else is in it.
 export function unnamedGroup(others: string[]): string {
   if (others.length === 0) return "New group";

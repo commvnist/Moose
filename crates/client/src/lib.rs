@@ -3258,14 +3258,17 @@ impl Engine {
 
     /// Sends `content`, which shows nothing, for what every sealed message
     /// carries (the names key): no device is woken for it.
-    pub fn send_quietly(&mut self, channel: Id, content: pb::Content, now_ms: u64) {
+    /// Returns its reference.
+    pub fn send_quietly(&mut self, channel: Id, content: pb::Content, now_ms: u64) -> [u8; 16] {
         self.set_time(now_ms);
-        if let Err(problem) = rich::check(&content) {
-            return self.fail(Some(channel), problem);
-        }
         let mut queued = Queued::new(content);
         queued.quiet = true;
-        self.queue_text(channel, queued);
+        let reference = self.reference_of(&queued);
+        match rich::check(&queued.content) {
+            Ok(()) => self.queue_text(channel, queued),
+            Err(problem) => self.fail(Some(channel), problem),
+        }
+        reference
     }
 
     /// Deletes this member's own message for everyone: `named` holds the

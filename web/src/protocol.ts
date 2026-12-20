@@ -1151,8 +1151,8 @@ export interface HomeScreen {
   /// sign in at the new home.
   moved: { address: string; host: string } | null;
   /// The password changes another device made that this one hasn't
-  /// answered: the last one's time and device, as that device is named in
-  /// the account's list (null: it isn't on it).
+  /// answered: the last one's time and device, by the name that device gave
+  /// itself (empty: none; null: it isn't on the account's list).
   passwordChanged: { ids: number[]; at: number; device: string | null } | null;
   notice: string | null;
 }

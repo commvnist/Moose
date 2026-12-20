@@ -228,6 +228,10 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
               ))}
             </fieldset>
           )}
+          <p className="fine">
+            Devices whose app is closed take this up when it is next opened. Until a timed mute ends, what arrives while
+            the app is closed is listed without a sound.
+          </p>
           {target.kind === "channel" && screen.notify?.on && screen.notify.push?.on && (
             <p className="fine">While the app is closed, you are notified as in {target.community}.</p>
           )}
