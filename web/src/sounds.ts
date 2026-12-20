@@ -114,10 +114,20 @@ export function play(sound: Sound) {
   const now = performance.now();
   if (now - (last.get(sound) ?? -Infinity) < 400) return;
   last.set(sound, now);
-  const ctx = audio();
-  if (!ctx) return;
-  const { notes, level } = SCORES[sound];
-  for (const [frequency, at, decay] of notes) note(ctx, ctx.currentTime, frequency, at, decay, level);
+  afterFrame(() => {
+    const ctx = audio();
+    if (!ctx) return;
+    const { notes, level } = SCORES[sound];
+    for (const [frequency, at, decay] of notes) note(ctx, ctx.currentTime, frequency, at, decay, level);
+  });
+}
+
+/// Runs `then` once what the sound belongs to is on the screen: opening
+/// the sound device holds the page for some 60 ms. A hidden page draws no
+/// frame to wait for.
+function afterFrame(then: () => void) {
+  if (document.hidden) then();
+  else requestAnimationFrame(() => setTimeout(then));
 }
 
 /// A gentle four-note ring, every three seconds, until the returned stop is
