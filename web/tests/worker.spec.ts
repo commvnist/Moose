@@ -517,6 +517,9 @@ test("a community whose server is back before a copy is found goes on there", as
   await says(app, HOME, signedIn);
   await expect.poll(() => connections(app, HOME)).toBe(before + 1);
   await says(app, HOME, signedIn);
+  // Nothing needs the copy's server now.
+  const left = () => app.worker.evaluate((to) => (globalThis as any).sockets.filter((s: any) => s.host === to && !s.closed).length, COPY);
+  await expect.poll(left).toBe(0);
   // The next time it is away, a copy is looked for as at first.
   await lost();
   await expect.poll(() => connections(app, COPY), { timeout: 15_000 }).toBe(2);

@@ -4,31 +4,38 @@
 // asked on: that one shows it again when opened, and where it isn't open
 // the window's foot says how it ended.
 
-import { useEffect, useSyncExternalStore } from "react";
+import { Fragment, useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { WorkerError } from "../client";
 import { FormEnd } from "./FormEnd";
 import { Notice, say } from "./Notice";
 
+interface Move {
+  to: string;
+  failed: string | null;
+  /// Whether it was made isn't known.
+  unsure: boolean;
+}
 /// The last move asked for of each place, by its key, until it is done.
-const moves = new Map<string, { to: string; failed: string | null }>();
+const moves = new Map<string, Move>();
 /// The places whose move is on screen.
 const watched = new Map<string, number>();
 const listeners = new Set<() => void>();
 
-function put(place: string, move: { to: string; failed: string | null } | null) {
+function put(place: string, move: Move | null) {
   if (move) moves.set(place, move);
   else moves.delete(place);
   for (const listener of listeners) listener();
 }
 
 async function move(place: string, name: string, to: string, run: (to: string) => Promise<unknown>) {
-  put(place, { to, failed: null });
+  put(place, { to, failed: null, unsure: false });
   try {
     await run(to);
     put(place, null);
     say(`${name} is on ${to} now.`);
   } catch (e) {
     const failed = (e as Error).message;
-    put(place, { to, failed });
+    put(place, { to, failed, unsure: e instanceof WorkerError && e.code === "UNSURE" });
     if (!watched.has(place)) say(`${name}: ${failed}`);
   }
 }
@@ -48,13 +55,15 @@ export function useMove(place: string) {
 }
 
 /// A button for each server `place`, named `name`, may move to, and how
-/// the last move of it stands.
+/// the last move of it stands. Given `row`, it makes each server's row
+/// around its button, which says only "Move".
 export function MoveTo({
   place,
   name,
   what,
   servers,
   disabled,
+  row,
   run,
 }: {
   place: string;
@@ -62,6 +71,7 @@ export function MoveTo({
   what: "community" | "conversation";
   servers: string[];
   disabled: boolean;
+  row?: (to: string, button: ReactNode) => ReactNode;
   run: (to: string) => Promise<unknown>;
 }) {
   const now = useMove(place);
@@ -76,7 +86,7 @@ export function MoveTo({
   if (now?.failed) {
     return (
       <>
-        <Notice kind="error">{now.failed}</Notice>
+        <Notice kind={now.unsure ? "warning" : "error"}>{now.failed}</Notice>
         <FormEnd
           action="Try again"
           quiet
@@ -95,9 +105,13 @@ export function MoveTo({
       </Notice>
     );
   }
-  return servers.map((to) => (
-    <button key={to} disabled={disabled} onClick={() => void move(place, name, to, run)}>
-      Move this {what} to {to}
-    </button>
-  ));
+  return servers.map((to) => {
+    const words = `Move this ${what} to ${to}`;
+    const button = (
+      <button type="button" aria-label={words} disabled={disabled} onClick={() => void move(place, name, to, run)}>
+        {row ? "Move" : words}
+      </button>
+    );
+    return <Fragment key={to}>{row ? row(to, button) : button}</Fragment>;
+  });
 }

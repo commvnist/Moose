@@ -746,52 +746,50 @@ function Copies({
     <section className="stack" aria-label="Copies on other servers">
       <h4 className="dialog-section">Copies on other servers</h4>
       {copies.named.length > 0 ? (
-        <div className="row">
-          <p>Copies of this community's history are kept on: {copies.named.join(", ")}.</p>
-          <button disabled={busy} onClick={() => run({ op: "setCommunityCopies", on: false })}>
+        <Setting name="Copies" about={`This community's history is also kept on: ${copies.named.join(", ")}.`}>
+          <button type="button" disabled={busy} onClick={() => run({ op: "setCommunityCopies", on: false })}>
             Stop keeping copies
           </button>
-        </div>
+        </Setting>
       ) : copies.network.length === 0 ? (
-        <p>Its history depends on {host} alone: no server in its network keeps copies of communities.</p>
+        <Setting name="Copies" about={`Its history depends on ${host} alone: no server in its network keeps copies of communities.`} />
       ) : copies.revealing > 0 ? (
-        <div className="row">
-          <p>
-            {host} is in a network with {copies.network.join(", ")}, which can keep copies of its history. First, revoke the{" "}
-            {copies.revealing === 1 ? "invite link" : `${copies.revealing} invite links`} for anyone made before: they would show
-            those servers a code that lets anyone join.
-          </p>
-          <button disabled={busy} onClick={() => run({ op: "revokeRevealingInvites" })}>
+        <Setting
+          name="Copies"
+          about={`${copies.network.join(", ")} can keep copies of its history. First revoke the ${
+            copies.revealing === 1 ? "invite link for anyone made before: it" : `${copies.revealing} invite links for anyone made before: they`
+          } would show those servers a code that lets anyone join.`}
+        >
+          <button type="button" disabled={busy} onClick={() => run({ op: "revokeRevealingInvites" })}>
             Revoke {copies.revealing === 1 ? "it" : "them"}
           </button>
-        </div>
+        </Setting>
       ) : (
-        <div className="row">
-          <p>
-            {host} is in a network with {copies.network.join(", ")}, which can keep copies of its history.
-          </p>
-          <button disabled={busy} onClick={() => run({ op: "setCommunityCopies", on: true })}>
-            Keep copies on {host}'s network
+        <Setting name="Copies" about={`${copies.network.join(", ")} can keep copies of its history.`}>
+          <button
+            type="button"
+            aria-label={`Keep copies on ${host}'s network`}
+            disabled={busy}
+            onClick={() => run({ op: "setCommunityCopies", on: true })}
+          >
+            Keep copies
           </button>
-        </div>
+        </Setting>
       )}
-      {(copies.moveTo.length > 0 || move) && (
-        <div className="stack">
-          <p>
-            Move this community to a server keeping its copy: it is hosted there from then on, and everyone's app follows
-            it. {host} keeps serving its history, but takes no more messages.
-          </p>
-          <MoveTo
-            place={place}
-            name={name}
-            what="community"
-            servers={copies.moveTo}
-            disabled={asked}
-            run={(to) => client.request({ op: "moveCommunity", to })}
-          />
-        </div>
-      )}
-      {error && <p role="alert">{error}</p>}
+      <MoveTo
+        place={place}
+        name={name}
+        what="community"
+        servers={copies.moveTo}
+        disabled={asked}
+        row={(to, button) => (
+          <Setting name={`Move to ${to}`} about={`Everyone's app follows it there. ${host} keeps its history, but takes no more messages.`}>
+            {button}
+          </Setting>
+        )}
+        run={(to) => client.request({ op: "moveCommunity", to })}
+      />
+      {error && <Notice kind="error">{error}</Notice>}
     </section>
   );
 }

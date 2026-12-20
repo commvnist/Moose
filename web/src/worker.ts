@@ -978,6 +978,7 @@ async function moveCommunity(to: string) {
         c.moveSigned = null;
         throw new Problem(
           `${serverName(hub.host)} hasn't said yet whether this community moved. If it did, the app follows it there by itself.`,
+          "UNSURE",
         );
       }
       if (refused === null) return;
@@ -5516,6 +5517,7 @@ async function moveConversation(key: string, to: string, placement = false) {
         at.moving = null;
         throw new Problem(
           `${serverName(hubOf(at).host)} hasn't said yet whether this conversation moved. If it did, the app follows it there by itself.`,
+          "UNSURE",
         );
       }
       if (refused === null) return;
