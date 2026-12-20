@@ -11,8 +11,9 @@ files:
   - src/**
   - "!src/**/*.test.js"
   - web/**
-  # The tray's icon (build/ is left out unless named).
+  # The tray's icons (build/ is left out unless named).
   - build/icons/32x32.png
+  - build/tray/*.png
 # Invite and setup links as hemstow://<server>/invite#…, and comvoip:// as
 # before, registered with macOS and Linux here and by the app itself on
 # Windows (src/main.js).

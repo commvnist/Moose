@@ -279,25 +279,6 @@ textarea:focus-visible {
   justify-content: center;
 }
 
-.logo-from {
-  stop-color: var(--logo-from);
-}
-
-.logo-to {
-  stop-color: var(--logo-to);
-}
-
-.logo-fg {
-  fill: var(--logo-fg);
-}
-
-.logo-bars {
-  fill: none;
-  stroke: var(--logo-to);
-  stroke-width: 2.2;
-  stroke-linecap: round;
-}
-
 /* -- The chat ------------------------------------------------------------- */
 
 .shell {

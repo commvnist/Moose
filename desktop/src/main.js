@@ -676,7 +676,10 @@ if (!app.requestSingleInstanceLock()) {
       if (process.platform === "win32" && app.isPackaged) for (const scheme of ["hemstow", "comvoip"]) app.setAsDefaultProtocolClient(scheme);
       powerMonitor.on("shutdown", () => (quitting = true));
       if (TRAY) {
-        tray = new Tray(path.join(here, "..", "build", "icons", "32x32.png"));
+        // Windows shows it at 16 pixels times the screen's scale, for which
+        // build/tray has a picture each; Linux desktops fit the one they get.
+        const icon = process.platform === "win32" ? ["tray", "tray.png"] : ["icons", "32x32.png"];
+        tray = new Tray(path.join(here, "..", "build", ...icon));
         tray.setToolTip(unread > 0 ? `${APP}: ${unread} unread` : APP);
         tray.on("click", () => reveal());
       }

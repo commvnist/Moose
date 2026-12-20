@@ -875,18 +875,8 @@ function Centered({ children }: { children: React.ReactNode }) {
 
 function Logo() {
   return (
-    <div className="logo" aria-hidden="true">
-      <svg viewBox="0 0 48 48" width="52" height="52">
-        <defs>
-          <linearGradient id="logo-gradient" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" className="logo-from" />
-            <stop offset="1" className="logo-to" />
-          </linearGradient>
-        </defs>
-        <rect x="2" y="2" width="44" height="44" rx="14" fill="url(#logo-gradient)" />
-        <path d="M15 13h18a5 5 0 0 1 5 5v9a5 5 0 0 1-5 5H23l-7 5.5V32h-1a5 5 0 0 1-5-5v-9a5 5 0 0 1 5-5z" className="logo-fg" />
-        <path d="M18 22.5v2M22 19.5v8M26 18v11M30 21v5" className="logo-bars" />
-      </svg>
+    <div className="logo">
+      <img src="/favicon.svg" width={52} height={52} alt="" />
     </div>
   );
 }

@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "sh scripts/build-wasm.sh && npm run check && vite build && sh scripts/compress.sh",
     "styles": "node scripts/styles.mjs",
-    "check": "tsc --noEmit && node scripts/styles.mjs && node scripts/kept.mjs",
+    "mark": "node scripts/mark.mjs --write",
+    "check": "tsc --noEmit && node scripts/styles.mjs && node scripts/kept.mjs && node scripts/mark.mjs",
     "test": "playwright test --trace off"
   },
   "dependencies": {

@@ -76,7 +76,7 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
     const stop = client.onNotice((n: Notice) => {
       if (!supported || Notification.permission !== "granted") return;
       if (document.visibilityState === "visible" && document.hasFocus()) return;
-      const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/favicon.svg" });
+      const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/icon-192.png" });
       shown.onclick = () => {
         shown.close();
         open(client, n.place, n.conversation);

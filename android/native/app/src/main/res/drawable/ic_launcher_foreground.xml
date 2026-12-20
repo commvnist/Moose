@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The Hemstow logo's speech bubble and voice bars (web/public/favicon.svg),
-     scaled to 0.8 and centred so the whole bubble sits inside the adaptive
-     icon's 66dp safe zone under any launcher mask. -->
+<!-- Made from web/mark.svg by web/scripts/mark.mjs: change that and run it.
+     White, so a themed icon, which keeps only the shape, uses it too. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -9,17 +8,16 @@
     android:viewportHeight="48">
     <group
         android:pivotX="24"
-        android:pivotY="25.25"
-        android:scaleX="0.8"
-        android:scaleY="0.8"
-        android:translateY="-1.25">
+        android:pivotY="24"
+        android:scaleX="0.56"
+        android:scaleY="0.56">
+        <path
+            android:pathData="M14.4 11v26M14.4 28.6a9.6 9.6 0 0 1 19.2 0V37"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="5.6"
+            android:strokeLineCap="round" />
         <path
             android:fillColor="#FFFFFF"
-            android:pathData="M15,13h18a5,5 0,0 1,5 5v9a5,5 0,0 1,-5 5H23l-7,5.5V32h-1a5,5 0,0 1,-5 -5v-9a5,5 0,0 1,5 -5z" />
-        <path
-            android:pathData="M18,22.5v2M22,19.5v8M26,18v11M30,21v5"
-            android:strokeColor="#4F4FCF"
-            android:strokeWidth="2.2"
-            android:strokeLineCap="round" />
+            android:pathData="M20.6,32.6a3.4,3.4 0,1 1 6.8,0a3.4,3.4 0,1 1 -6.8,0z" />
     </group>
 </vector>

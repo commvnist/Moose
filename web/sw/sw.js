@@ -10,6 +10,8 @@
 
 const RELEASE = __RELEASE__;
 const ASSETS = __ASSETS__;
+/// The app's mark, on its pages and on notifications.
+const PICTURES = ["/favicon.svg", "/icon-192.png", "/badge.png"];
 const CACHE = `comvoip-${RELEASE}`;
 const PAGE = "/";
 const PAGE_WAIT_MS = 3000;
@@ -25,7 +27,7 @@ self.addEventListener("install", (event) => {
       if (!response.ok) throw new Error(`the page answered ${response.status}`);
       const unkept = await notOwnPage(response.clone());
       if (unkept) throw new Error(unkept);
-      await cache.addAll(["/favicon.svg", ...ASSETS.map((a) => `/${a}`)]);
+      await cache.addAll([...PICTURES, ...ASSETS.map((a) => `/${a}`)]);
       await cache.put(PAGE, response);
       await self.skipWaiting();
     })(),
@@ -56,7 +58,7 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (request.mode === "navigate") {
     event.respondWith(page(event));
-  } else if (url.pathname.startsWith("/assets/") || url.pathname === "/favicon.svg") {
+  } else if (url.pathname.startsWith("/assets/") || PICTURES.includes(url.pathname)) {
     event.respondWith(asset(request));
   }
 });
@@ -137,7 +139,9 @@ async function showPush(event) {
   await self.registration.showNotification(title, {
     body,
     tag: where ? where.place : "comvoip",
-    icon: "/favicon.svg",
+    icon: "/icon-192.png",
+    // Android keeps only its shape, for the bar at the top of the screen.
+    badge: "/badge.png",
     data: where ? { place: where.place, conversation: where.conversation } : null,
   });
 }

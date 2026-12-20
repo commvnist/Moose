@@ -39,25 +39,6 @@ main > svg {
   align-self: center;
 }
 
-.logo-from {
-  stop-color: var(--logo-from);
-}
-
-.logo-to {
-  stop-color: var(--logo-to);
-}
-
-.logo-fg {
-  fill: var(--logo-fg);
-}
-
-.logo-bars {
-  fill: none;
-  stroke: var(--logo-to);
-  stroke-width: 2.2;
-  stroke-linecap: round;
-}
-
 h1 {
   margin: 0;
   font-size: var(--text-2xl);
