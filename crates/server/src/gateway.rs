@@ -1054,7 +1054,19 @@ async fn run(
                 drop(large);
             }
             Some(relayed) = from_relays.recv() => {
-                tx.send(relayed).await.map_err(|_| "send failed")?;
+                let crate::relay::ToDevice { frame, held } = relayed;
+                // As for a large reply: a connection that stops reading
+                // gives back what is held for it by being closed.
+                let bound = app.config.large_reply_timeout
+                    + Duration::from_secs(
+                        reply_len(&frame) as u64
+                            / app.config.slowest_link_bytes_per_second.max(1),
+                    );
+                tokio::time::timeout(bound, tx.send(frame))
+                    .await
+                    .map_err(|_| "relayed frame not taken in time")?
+                    .map_err(|_| "send failed")?;
+                drop(held);
             }
             event = events.recv() => {
                 match event {

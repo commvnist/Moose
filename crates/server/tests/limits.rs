@@ -544,6 +544,65 @@ async fn a_copy_takes_only_the_groups_its_log_knows() {
     assert!(held.is_empty(), "{} of them are held", held.len());
 }
 
+// -- Relayed conversations ----------------------------------------------------
+
+#[tokio::test]
+async fn one_person_s_relays_hold_little_memory_and_no_unfinished_frame() {
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    let all = with_bad_and(&[Bad::HalfFrame(&WRITTEN)], |c| {
+        // The frames, which never end, are given ten seconds.
+        c.slowest_link_bytes_per_second = 1 << 30;
+    })
+    .await;
+    let (m, b) = (&all[1], &all[2]);
+    let bad = conversation(m, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &bad.bob, "bob@b.example").await;
+    let copy = until_kept(&mut bob, "m0.example", bad.space, &bad.root).await;
+    let mut relays = Vec::new();
+    for _ in 0..8 {
+        let document = bad.bob.document_at("bob@b.example", 1);
+        let (mut client, _) = Client::login_with(b, &bad.bob, document).await;
+        let request = pb::HubRequest {
+            hub: "m0.example".into(),
+            space: bad.space,
+            frame: Some(pb::ClientFrame {
+                request_id: 5,
+                space: bad.space,
+                request: Some(Request::OpenSpace(pb::OpenSpace::default())),
+            }),
+            time: now(),
+            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+            device_key: bad.bob.device.public().to_vec(),
+        };
+        let signed = bad
+            .bob
+            .device
+            .sign(Purpose::HubRequest, request.encode_to_vec());
+        let frame = pb::ClientFrame {
+            request_id: 5,
+            space: copy,
+            request: Some(Request::ToHub(pb::ToHub {
+                request: Some(signed),
+                ..Default::default()
+            })),
+        };
+        let frame = WsMessage::Binary(frame.encode_to_vec().into());
+        client.socket.send(frame).await.unwrap();
+        relays.push(client);
+    }
+    until("two frames being taken in", || async {
+        WRITTEN.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(WRITTEN.load(Ordering::SeqCst), 2, "frames taken in at once");
+    // Those two end for the others' turn.
+    until("more of them having their turn", || async {
+        WRITTEN.load(Ordering::SeqCst) >= 4
+    })
+    .await;
+}
+
 // -- Servers not known yet ----------------------------------------------------
 
 #[tokio::test]

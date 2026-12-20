@@ -242,6 +242,8 @@ pub struct App {
     /// Posts to each incoming webhook.
     pub webhook_posts: Limiter<u64>,
 
+    /// The bytes held of what this server relays for its own people.
+    pub relay_room: relay::Room,
     /// Streams of conversations hosted here that members' homes hold open
     /// (relay.rs).
     pub relay_streams: std::sync::Mutex<relay::Streams>,
@@ -383,6 +385,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
         webhook_posts: webhooks::post_limits(),
 
+        relay_room: relay::Room::default(),
         relay_streams: std::sync::Mutex::new(relay::Streams::default()),
         stopping: tokio::sync::watch::channel(false).0,
         accounts,
