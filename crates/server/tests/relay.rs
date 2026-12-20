@@ -672,3 +672,57 @@ async fn one_network_holds_one_place_for_large_relayed_bodies() {
     );
     drop(held);
 }
+
+/// What a member may write to a conversation's log is theirs at its hub,
+/// whichever way their changes come: spent there, it is spent through
+/// their home too.
+#[tokio::test]
+async fn a_member_who_spent_what_they_may_write_gets_no_more_through_their_home() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    at_b_bob.space = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let found = a.app.spaces.lookup(chat.space).await.unwrap();
+    let comvoip_server::spaces::Lookup::Served(hub) = found else {
+        panic!("the conversation is hosted here")
+    };
+    let nickname = |n: usize| {
+        Change::SetNickname(pb::SetNickname {
+            member: chat.bob.id().to_vec(),
+            nickname: format!("n{n}"),
+            ..Default::default()
+        })
+    };
+    let (id, device, time) = (chat.bob.id(), chat.bob.device.public(), now());
+    for n in 0..300 {
+        let head = hub.head().await.unwrap();
+        let previous = Some(head.hash.try_into().unwrap());
+        let entry = sign_entry(
+            &chat.bob.identity,
+            head.sequence + 1,
+            previous,
+            time,
+            nickname(n),
+        );
+        let _ = hub
+            .submit(&id, &device, &entry, "", None, None, None, time)
+            .await;
+    }
+    let entry = chat
+        .at_a_alice
+        .entry(&chat.bob.identity, nickname(999))
+        .await;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let submit = Request::SubmitEntry(pb::SubmitEntry {
+        entry: Some(entry),
+        ..Default::default()
+    });
+    let refused = through_home(&mut at_b_bob, &chat.bob, chat.space, submit)
+        .await
+        .expect_err("300 entries and one more were taken");
+    assert_eq!(code(&refused), ErrorCode::RateLimited);
+}

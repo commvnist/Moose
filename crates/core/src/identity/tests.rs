@@ -719,6 +719,53 @@ fn a_rotation_after_a_recovery_change_is_followed_from_the_old_key() {
 }
 
 #[test]
+fn what_is_known_follows_only_from_a_document_whose_recovery_key_signed_it() {
+    let f = Fixture::new();
+    let first = f.document(&f.identity, 1, vec![]);
+    let second = RecoveryKey::generate();
+    let changed = change_recovery(&f.identity, &first, &f.recovery, &second, 10).unwrap();
+    let new_identity = SigningKey::generate();
+    let certificate = issue_device_certificate(&new_identity, f.device.public(), "Laptop", 11);
+    let (statement, next) =
+        rotate_identity(&second, &changed, &new_identity, &certificate, 11).unwrap();
+    let mut known = KnownIdentity::first_seen(&first).unwrap();
+    known.follow_recovery_changes(&verify_document(&next).unwrap());
+    known.offer_rotation(&statement).unwrap();
+    // Held from before the recovery key changed, and from after.
+    for held in [&first, &changed] {
+        assert!(known.follows_from(&verify_document(held).unwrap()));
+    }
+
+    // The same change, pinned by someone who had the identity key alone.
+    let theirs = RecoveryKey::generate();
+    let pinned = sign_document(
+        &f.identity,
+        &DocumentContent {
+            recovery: theirs.public(),
+            address: verify_document(&first).unwrap().address,
+            display_name: "Alice".into(),
+            devices: vec![],
+            revoked: vec![],
+            version: 1,
+        },
+    );
+    let mut known = KnownIdentity::first_seen(&pinned).unwrap();
+    assert!(!known.follows_from(&verify_document(&first).unwrap()));
+    let statement = sign_rotation(&theirs, f.identity.public(), new_identity.public(), 12);
+    known.offer_rotation(&statement).unwrap();
+    assert!(!known.follows_from(&verify_document(&first).unwrap()));
+
+    // Nor does it once that key has named the first one: what counts is
+    // the key that signed the rotation, not the one in use since.
+    let back = sign_recovery_change(&theirs, new_identity.public(), f.recovery.public(), 13);
+    assert_eq!(
+        known.offer_recovery_change(&back),
+        Ok(Change::RecoveryChanged)
+    );
+    assert!(!known.follows_from(&verify_document(&first).unwrap()));
+}
+
+#[test]
 fn a_document_keeps_only_the_newest_recovery_changes() {
     let f = Fixture::new();
     let mut document = f.document(&f.identity, 1, vec![]);

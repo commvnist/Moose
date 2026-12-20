@@ -28,11 +28,17 @@ use crate::bus::Events;
 use crate::db;
 use crate::delivery::{check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
+use crate::gateway::now_seconds;
+use crate::log_allowance::{LogAllowance, Over, Whose};
 
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
 const BAN_PREFIX_DAYS: i32 = 30;
+/// How long an entry given back that lists another member's device is
+/// refused unread, and how many of those are kept.
+const REFUSED_LISTING_SECONDS: u64 = 60;
+const REFUSED_LISTINGS: usize = 1024;
 /// Days a conversation that moved away keeps what it stored here.
 pub const MOVED_KEPT_DAYS: i32 = 7;
 const CLAIM_TOKEN: &str = "claim_token_sha256";
@@ -239,6 +245,13 @@ pub struct CommunityService {
     /// When this server stored each join entry a verification wait has
     /// asked about, by sequence, in seconds since the epoch.
     stored_at: std::sync::Mutex<std::collections::HashMap<u64, u64>>,
+    /// What each person may still write to this log. Changed only under
+    /// the state's write lock.
+    allowance: std::sync::Mutex<LogAllowance>,
+    /// Entries given back that [`Self::check_listing`] refused, by their
+    /// hash, each with the time it is next looked at: every app that holds
+    /// one offers it each second.
+    refused_listings: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
 }
 
 /// The access a hub holds members to while the losing side of a failover's
@@ -391,7 +404,7 @@ impl CommunityService {
         here: Option<Host>,
         founded_at: Option<Hub>,
     ) -> Result<Self, ServerError> {
-        let (state, views) = replay(&pool, space, events.group_mode()).await?;
+        let (state, views, allowance) = replay(&pool, space, events.group_mode()).await?;
         let (superseded, lost_side): (Option<Vec<u8>>, Option<Vec<u8>>) = match space {
             // A failover's server never takes the old hub's side as
             // space 0, so it holds no lost side.
@@ -429,6 +442,8 @@ impl CommunityService {
             superseded: std::sync::RwLock::new(superseded),
             lost_side: std::sync::RwLock::new(lost_side),
             stored_at: Default::default(),
+            allowance: std::sync::Mutex::new(allowance),
+            refused_listings: Default::default(),
             held: std::sync::RwLock::new(held),
         })
     }
@@ -728,7 +743,7 @@ impl CommunityService {
     fn track(&self, state: &Community, effect: &Effect) {
         self.rehold(state);
         let mut views = self.views.write().expect("views lock");
-        let now = crate::gateway::now_seconds();
+        let now = now_seconds();
         for (group, before) in views.observe(state, effect, true) {
             let Some(g) = views.groups.group(group) else {
                 continue;
@@ -808,7 +823,7 @@ impl CommunityService {
 
     /// [`Self::announce_device`] where the caller holds the state.
     fn announce_in(&self, state: &Community, device: &PublicKey) {
-        let now = crate::gateway::now_seconds();
+        let now = now_seconds();
         let views = self.views.read().expect("views lock");
         for (&group, g) in views.groups.groups() {
             let Some(readers) = views.groups.readers(&views.tracker, group) else {
@@ -1005,15 +1020,15 @@ impl CommunityService {
     /// As [`Self::sync`], under the state's write lock.
     async fn sync_locked(&self, guard: &mut Option<Community>) -> Result<(), ServerError> {
         let after = guard.as_ref().map_or(-1, |c| c.head_sequence as i64);
-        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT sequence, entry FROM governance_log WHERE space = $2 AND sequence > $1
-             ORDER BY sequence",
+        let rows: Vec<(i64, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT sequence, entry, extract(epoch FROM appended_at)::bigint
+             FROM governance_log WHERE space = $2 AND sequence > $1 ORDER BY sequence",
         )
         .bind(after)
         .bind(self.sql_space())
         .fetch_all(&self.pool)
         .await?;
-        for (sequence, row) in rows {
+        for (sequence, row, stored_at) in rows {
             let corrupt = |e: EntryError| {
                 ServerError::Corrupt(format!(
                     "stored entry {sequence} of space {} does not replay: {e}",
@@ -1037,6 +1052,11 @@ impl CommunityService {
                 Some(c) => {
                     let mut next = c.clone();
                     let applied = next.apply(&signed).map_err(corrupt)?;
+                    let stored_at = u64::try_from(stored_at).unwrap_or(0);
+                    let mut allowance = self.allowance.lock().expect("allowance lock");
+                    allowance.count_stored(c, &signed, stored_at, now_seconds());
+                    allowance.follow(&applied.effect, stored_at);
+                    drop(allowance);
                     let event = Outgoing::to_members(
                         self.space,
                         [&*c, &next],
@@ -1855,6 +1875,13 @@ impl CommunityService {
             }
             .into());
         }
+        // An entry its author didn't submit may be from before these limits.
+        // Two accounts can so still store a long one, dated back; it counts
+        // by its bytes as any other (log_allowance.rs).
+        if signer == *author {
+            community::check_lengths(&entry, signed.body.len())
+                .map_err(|e| Failure::from(refused(&e)))?;
+        }
         if self.held_out(&signer) {
             return Err(ApiError::not_a_member().into());
         }
@@ -1882,6 +1909,7 @@ impl CommunityService {
         {
             return Err(moved_from(c, &hub).into());
         }
+        let voucher = (!own).then_some(*author);
         let Some(c) = guard.as_mut() else {
             let packages = packages.filter(|_| own).map(|p| (device, p));
             return self
@@ -1912,11 +1940,23 @@ impl CommunityService {
                     }
                     Ok(accepted)
                 }
-                _ => Err(refused(&EntryError::WrongSequence {
-                    expected: c.head_sequence + 1,
-                })
-                .into()),
+                // Told to wait before told to catch up: an app catches up
+                // only so many times before it gives the change up.
+                _ => Err(self
+                    .over_allowance(c, &entry, signer, voucher, signed, now)
+                    .unwrap_or_else(|| {
+                        refused(&EntryError::WrongSequence {
+                            expected: c.head_sequence + 1,
+                        })
+                    })
+                    .into()),
             };
+        }
+        if let Some(refusal) = self.over_allowance(c, &entry, signer, voucher, signed, now) {
+            return Err(refusal.into());
+        }
+        if voucher.is_some() && self.refused_lately(&hash, now) {
+            return Err(listing_waits().into());
         }
         if let (true, Some(Change::Join(join)), Some(ip)) = (own, &entry.change, ip) {
             self.check_ban_prefix(c, join, ip).await?;
@@ -1943,6 +1983,14 @@ impl CommunityService {
                 .into());
             }
         }
+        self.check_listing(
+            c,
+            &next,
+            &applied.effect,
+            voucher.map(|_| (hash, now)),
+            (author, device),
+        )
+        .await?;
         let submitted = own.then(|| (device, packages.filter(|_| next.is_member(author))));
         match self
             .store_entry(signed, &applied, &next, author, submitted, ip)
@@ -1950,6 +1998,7 @@ impl CommunityService {
         {
             Err(Failure::Refused(e)) => Err(e.into()),
             Ok(dropped) => {
+                self.count(c, signed, voucher, &applied.effect, now);
                 // Sent under the lock, so members receive entries in order.
                 let event = Outgoing::to_members(
                     self.space,
@@ -1999,6 +2048,107 @@ impl CommunityService {
         }
     }
 
+    /// Whether [`Self::check_listing`] refused the entry with `hash` within
+    /// the last [`REFUSED_LISTING_SECONDS`].
+    fn refused_lately(&self, hash: &[u8; 32], now: u64) -> bool {
+        let refused = self.refused_listings.lock().expect("listings lock");
+        refused.get(hash).is_some_and(|until| *until > now)
+    }
+
+    /// Refuses an entry with `effect`, taking `c` to `next`, that lists
+    /// another member's device as its subject's own. Apps hold a device two
+    /// members list for one of them, so it would stop the other reading. A
+    /// document lists devices without their say, but a device signs its key
+    /// packages and they name the member it belongs to: so the packages it
+    /// published here decide, not who listed it first, which would keep
+    /// someone out whose devices were listed before they joined. They decide
+    /// for someone who left too, or their devices could be taken while they
+    /// are out. A device with none here is taken as listed.
+    ///
+    /// The device's own word also counts: `session`, the identity and the
+    /// device that submit the entry, may list itself.
+    ///
+    /// An entry given back (`given_back`: its hash, and the time) is held to
+    /// this too: a member's app gives back whatever entry another member's
+    /// message names, so one refused here would come in that way. Such an
+    /// app stops sending when a server refuses an entry it gives back, as
+    /// that looks like hiding changes, which would let any member silence
+    /// everyone. Told to slow down, it offers the entry again each second
+    /// and carries on.
+    ///
+    /// Entries form a chain: one lost in a restore and refused here blocks
+    /// those after it, and what members still hold of the log never comes
+    /// back. Taking back a restored log has to skip this check, which is
+    /// made in `submit` alone.
+    async fn check_listing(
+        &self,
+        c: &Community,
+        next: &Community,
+        effect: &Effect,
+        given_back: Option<([u8; 32], u64)>,
+        session: (&PublicKey, &PublicKey),
+    ) -> Result<(), Failure> {
+        let (was, is) = match effect {
+            Effect::MemberJoined(m) | Effect::MemberChanged(m) => (m, m),
+            Effect::IdentityRotated { old, new } => (old, new),
+            _ => return Ok(()),
+        };
+        let Some(member) = next.members.get(is) else {
+            return Ok(());
+        };
+        let lists = |m: &community::Member, device: &PublicKey| {
+            let mut devices = m.identity.document().devices.iter();
+            devices.any(|d| d.device_key == *device)
+        };
+        for listed in &member.identity.document().devices {
+            let device = &listed.device_key;
+            if c.members.get(was).is_some_and(|m| lists(m, device)) || session == (is, device) {
+                continue;
+            }
+            let package: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT package FROM key_packages WHERE space = $1 AND device_key = $2 AND NOT call
+                 ORDER BY last_resort DESC, id DESC LIMIT 1",
+            )
+            .bind(self.sql_space())
+            .bind(device.as_bytes().as_slice())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+            let owner = package.and_then(|p| comvoip_core::encryption::key_package_owner(&p));
+            let Some((owner, signer)) = owner else {
+                continue;
+            };
+            if signer != *device || owner == *was || owner == *is {
+                continue;
+            }
+            let hex = |k: &PublicKey| -> String {
+                k.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+            };
+            tracing::warn!(
+                space = self.space,
+                member = hex(is),
+                device = hex(device),
+                belongs_to = hex(&owner),
+                given_back = given_back.is_some(),
+                "refused a change that lists another member's device, which would stop them reading. If members give it back after an older backup was restored, no later change they hold comes back either"
+            );
+            let Some((hash, now)) = given_back else {
+                return Err(ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "One of these devices belongs to another member here.",
+                )
+                .into());
+            };
+            let mut refused = self.refused_listings.lock().expect("listings lock");
+            refused.retain(|_, until| *until > now);
+            if refused.len() < REFUSED_LISTINGS {
+                refused.insert(hash, now + REFUSED_LISTING_SECONDS);
+            }
+            return Err(listing_waits().into());
+        }
+        Ok(())
+    }
+
     /// Takes `signed`, a failover move naming this replica, by `author`
     /// (failover.rs): stored as the log's next entry in the transaction
     /// that lands the copy as the conversation's hub, with a notice for
@@ -2023,6 +2173,9 @@ impl CommunityService {
             self.sync_locked(&mut guard).await?;
         }
         let c = guard.as_mut().ok_or_else(not_founded)?;
+        community::open_entry(signed)
+            .and_then(|(entry, _)| community::check_lengths(&entry, signed.body.len()))
+            .map_err(|e| Failure::from(refused(&e)))?;
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
         if applied.author != *author {
@@ -2085,6 +2238,7 @@ impl CommunityService {
                 .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
+        self.count(c, signed, None, &applied.effect, now_seconds());
         let event = Outgoing::to_members(
             self.space,
             [&*c, &next],
@@ -2120,6 +2274,7 @@ impl CommunityService {
         };
         self.store_entry(signed, &applied, &next, &applied.author, None, None)
             .await?;
+        self.count(c, signed, None, &applied.effect, now_seconds());
         let event = Outgoing::to_members(
             self.space,
             [&*c, &next],
@@ -2130,6 +2285,101 @@ impl CommunityService {
         self.events.send_here(event);
         self.events.log_advanced(self.space);
         Ok(true)
+    }
+
+    /// The refusal of `entry` while its writer, or everyone who manages
+    /// nothing here together, has written as much as this server takes for
+    /// now (log_allowance.rs).
+    fn over_allowance(
+        &self,
+        state: &Community,
+        entry: &pb::CommunityEntry,
+        signer: PublicKey,
+        voucher: Option<PublicKey>,
+        signed: &Signed,
+        now: u64,
+    ) -> Option<ApiError> {
+        let bytes = signed.encoded_len();
+        let over = self
+            .allowance
+            .lock()
+            .expect("allowance lock")
+            .check(state, entry, signer, voucher, bytes, now);
+        let Over {
+            wait,
+            who,
+            most,
+            tell,
+        } = over.err()?;
+        if tell {
+            let space = self.space;
+            let hex = |key: &PublicKey| -> String {
+                key.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+            };
+            let most = most.iter().map(hex).collect::<Vec<_>>().join(" ");
+            match who {
+                Whose::Person(who) => {
+                    let member = hex(&who);
+                    tracing::warn!(
+                        space,
+                        member,
+                        "a member wrote as much to this log as one person may for now; their further changes wait. Remove them if they mean to fill it"
+                    );
+                }
+                Whose::Newcomers => {
+                    tracing::warn!(
+                        space,
+                        most,
+                        "people who joined within the last day wrote as much to this log as newcomers may together for now; their further changes and new joins wait, nobody else's. Close the invites they came by if they mean to fill it, and remove them; `most` names who wrote the most"
+                    );
+                }
+                Whose::Members => {
+                    tracing::warn!(
+                        space,
+                        most,
+                        "members without a role that manages wrote as much to this log as they may together for now; their further changes wait. Remove those who mean to fill it; `most` names who wrote the most"
+                    );
+                }
+            }
+        }
+        // An app offers the same entry again each second while told to slow
+        // down, saying nothing: told the rest only where the entry would be
+        // too old by then, which it shows, or signs the change anew.
+        let lasts = match voucher {
+            Some(_) => u64::MAX,
+            None => (entry.created_at + MAX_CLOCK_SKEW_SECONDS).saturating_sub(now),
+        };
+        Some(if wait <= lasts {
+            ApiError::new(
+                ErrorCode::RateLimited,
+                format!("Slow down. Try again in {wait} seconds."),
+            )
+        } else {
+            let minutes = wait.div_ceil(60);
+            let whose = match who {
+                Whose::Person(_) => "You've",
+                Whose::Newcomers | Whose::Members => "Members have",
+            };
+            ApiError::new(
+                ErrorCode::EntryRefused,
+                format!("{whose} made many changes here lately. Try again in {minutes} minutes."),
+            )
+        })
+    }
+
+    /// Counts an entry just stored on top of `state` against its writer's
+    /// allowance.
+    fn count(
+        &self,
+        state: &Community,
+        signed: &Signed,
+        voucher: Option<PublicKey>,
+        effect: &Effect,
+        now: u64,
+    ) {
+        let mut allowance = self.allowance.lock().expect("allowance lock");
+        allowance.count(state, signed, voucher, now);
+        allowance.follow(effect, now);
     }
 
     /// Takes the superseding side another process stored, if this one
@@ -2260,9 +2510,9 @@ impl CommunityService {
         // ([`store_key_packages`]). A joining device's come with the entry;
         // the others publish theirs when they connect again, so the caller
         // closes the connections of those that had any here. One whose
-        // packages the hourly sweep deleted while its member was out isn't
-        // closed, and stays out until it next connects. A relayed entry (a
-        // restored log given back) is old: it drops none published since.
+        // packages the hourly sweep deleted while its member was out was
+        // closed then. A relayed entry (a restored log given back) is old:
+        // it drops none published since.
         let mut dropped = std::collections::BTreeSet::new();
         if let (Some((device, _)), Effect::MemberJoined(member)) = (submitted, &applied.effect) {
             let rows: Vec<Vec<u8>> = sqlx::query_scalar(
@@ -2623,6 +2873,15 @@ fn own_devices(c: &Community, member: &PublicKey) -> Vec<PublicKey> {
     own
 }
 
+/// The refusal of a change given back that lists another member's device:
+/// an app told to slow down offers it again, saying nothing.
+fn listing_waits() -> ApiError {
+    ApiError::new(
+        ErrorCode::RateLimited,
+        "This change lists another member's device. Try again later.",
+    )
+}
+
 fn not_founded() -> ApiError {
     ApiError::new(ErrorCode::NotFound, "This server hasn't been set up yet.")
 }
@@ -2649,15 +2908,18 @@ async fn replay(
     pool: &PgPool,
     space: u64,
     mode: GroupMode,
-) -> Result<(Option<Community>, Views), ServerError> {
-    let rows: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT entry FROM governance_log WHERE space = $1 ORDER BY sequence")
-            .bind(space as i64)
-            .fetch_all(pool)
-            .await?;
+) -> Result<(Option<Community>, Views, LogAllowance), ServerError> {
+    let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT entry, extract(epoch FROM appended_at)::bigint FROM governance_log
+         WHERE space = $1 ORDER BY sequence",
+    )
+    .bind(space as i64)
+    .fetch_all(pool)
+    .await?;
     let mut views = Views::new(mode);
-    let Some((first, rest)) = rows.split_first() else {
-        return Ok((None, views));
+    let mut allowance = LogAllowance::default();
+    let Some(((first, _), rest)) = rows.split_first() else {
+        return Ok((None, views, allowance));
     };
     let decode =
         |b: &Vec<u8>| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()));
@@ -2666,13 +2928,17 @@ async fn replay(
     };
     let (mut community, applied) = Community::found(&decode(first)?).map_err(|e| corrupt(0, e))?;
     views.observe(&community, &applied.effect, false);
-    for (index, row) in rest.iter().enumerate() {
+    for (index, (row, stored_at)) in rest.iter().enumerate() {
+        let signed = decode(row)?;
+        let stored_at = u64::try_from(*stored_at).unwrap_or(0);
+        allowance.count_stored(&community, &signed, stored_at, now_seconds());
         let applied = community
-            .apply(&decode(row)?)
+            .apply(&signed)
             .map_err(|e| corrupt(index + 1, e))?;
+        allowance.follow(&applied.effect, stored_at);
         views.observe(&community, &applied.effect, false);
     }
-    Ok((Some(community), views))
+    Ok((Some(community), views, allowance))
 }
 
 /// Stores `servers` as those conversation `space` names to keep copies of

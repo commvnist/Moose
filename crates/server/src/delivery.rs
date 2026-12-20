@@ -1704,17 +1704,37 @@ impl Delivery {
         .execute(&self.pool)
         .await?;
         // Under the community's read lock, so a device whose member joins
-        // meanwhile keeps the packages it publishes.
-        community
+        // meanwhile keeps the packages it publishes. A device publishes once
+        // a connection: one still connected connects again, so that it does
+        // if its member comes back by another device. As no member, it
+        // publishes none here, and the next sweep leaves it alone.
+        let swept = community
             .with_member_devices(|devices| async move {
-                sqlx::query("DELETE FROM key_packages WHERE space = $2 AND device_key <> ALL($1)")
-                    .bind(devices)
-                    .bind(sp(community))
-                    .execute(&self.pool)
-                    .await
-                    .map(|_| ())
+                // One package a device comes back: a device may hold a hundred
+                // more, 16 KiB each.
+                sqlx::query_scalar::<_, Vec<u8>>(
+                    "WITH swept AS
+                       (DELETE FROM key_packages WHERE space = $2 AND device_key <> ALL($1)
+                        RETURNING package, last_resort AND NOT call AS names_owner)
+                     SELECT package FROM swept WHERE names_owner",
+                )
+                .bind(devices)
+                .bind(sp(community))
+                .fetch_all(&self.pool)
+                .await
             })
             .await?;
+        for (n, package) in swept.iter().enumerate() {
+            // A connection that falls behind on these closes too: after many
+            // left at once, they are told in turns.
+            if n > 0 && n % SWEPT_AT_ONCE == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if let Some((identity, device)) = comvoip_core::encryption::key_package_owner(package) {
+                self.events
+                    .devices_rejoined(community.space(), identity, vec![device]);
+            }
+        }
         Ok(())
     }
 }
@@ -1775,6 +1795,10 @@ async fn slow_mode(
     }
     Ok(())
 }
+
+/// Devices the sweep has connect again before it pauses: below the returns
+/// a connection may fall behind on (`REVOKED_QUEUE` in bus.rs).
+const SWEPT_AT_ONCE: usize = 100;
 
 /// Refuses more packages than a device keeps, or any empty or oversized.
 pub fn check_key_packages(packages: &[Vec<u8>], last_resort: &[u8]) -> Result<(), ApiError> {

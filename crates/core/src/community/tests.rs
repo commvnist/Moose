@@ -3444,3 +3444,106 @@ fn a_communitys_failover_by_an_admin_demoted_on_the_other_side_loses_and_its_los
         Some(Side::Theirs)
     );
 }
+
+/// Each field takes the longest value it may seal and not a byte more, and
+/// an entry a few fields of a later release but no bulk in them.
+#[test]
+fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
+    use crate::names::{Field, seal};
+    let judged = |change: PbChange, unknown: usize| {
+        let mut body = CommunityEntry {
+            change: Some(change),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // Field 2047, bytes: one no release has.
+        body.extend([0xfa, 0x7f]);
+        body.extend([
+            unknown as u8 | 0x80,
+            (unknown >> 7) as u8 | 0x80,
+            (unknown >> 14) as u8,
+        ]);
+        body.extend(vec![7; unknown]);
+        let entry = CommunityEntry::decode(body.as_slice()).unwrap();
+        check_lengths(&entry, body.len())
+    };
+    type Make = fn(Vec<u8>) -> PbChange;
+    let sealed: [(Field, usize, Make); 11] = [
+        (Field::CommunityName, 100, |v| {
+            PbChange::Found(pb::Found {
+                sealed_name: v,
+                ..Default::default()
+            })
+        }),
+        (Field::CommunityName, 100, |v| {
+            PbChange::SetCommunity(pb::SetCommunity {
+                sealed_name: Some(v),
+                ..Default::default()
+            })
+        }),
+        (Field::CategoryName, 100, |v| {
+            PbChange::CreateCategory(pb::CreateCategory {
+                sealed_name: v,
+                ..Default::default()
+            })
+        }),
+        (Field::CategoryName, 100, |v| {
+            PbChange::EditCategory(pb::EditCategory {
+                sealed_name: Some(v),
+                ..Default::default()
+            })
+        }),
+        (Field::ChannelName, 100, |v| {
+            PbChange::CreateChannel(pb::CreateChannel {
+                sealed_name: v,
+                ..Default::default()
+            })
+        }),
+        (Field::ChannelTopic, 1024, |v| {
+            PbChange::CreateChannel(pb::CreateChannel {
+                sealed_topic: v,
+                ..Default::default()
+            })
+        }),
+        (Field::ChannelTopic, 1024, |v| {
+            PbChange::EditChannel(pb::EditChannel {
+                sealed_topic: Some(v),
+                ..Default::default()
+            })
+        }),
+        (Field::RoleName, 100, |v| {
+            PbChange::CreateRole(pb::CreateRole {
+                sealed_name: v,
+                ..Default::default()
+            })
+        }),
+        (Field::RoleName, 100, |v| {
+            PbChange::EditRole(pb::EditRole {
+                sealed_name: Some(v),
+                ..Default::default()
+            })
+        }),
+        (Field::BanReason, 1024, |v| {
+            PbChange::Ban(pb::Ban {
+                sealed_reason: v,
+                ..Default::default()
+            })
+        }),
+        (Field::Nickname, 32, |v| {
+            PbChange::SetNickname(pb::SetNickname {
+                sealed_nickname: v,
+                ..Default::default()
+            })
+        }),
+    ];
+    for (field, characters, change) in sealed {
+        // Four bytes each, the most a character takes.
+        let mut value = seal(&[7; 32], field, "🦊".repeat(characters).as_bytes());
+        assert_eq!(judged(change(value.clone()), 100), Ok(()), "{field:?}");
+        value.push(0);
+        assert!(judged(change(value), 100).is_err(), "{field:?}");
+    }
+    let leave = || PbChange::Leave(pb::Leave {});
+    assert_eq!(judged(leave(), 1000), Ok(()));
+    assert!(judged(leave(), 16_000).is_err());
+}

@@ -60,6 +60,7 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn serve(config: Config) -> std::process::ExitCode {
+    comvoip_server::open_files::raise_limit();
     let listen = config.listen;
     let started = match comvoip_server::start(config).await {
         Ok(started) => started,

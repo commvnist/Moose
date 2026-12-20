@@ -87,6 +87,18 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
     assert_eq!(asked.status(), 200);
     assert_eq!(asked.text().await.unwrap(), "// the service worker");
 
+    // Nor is a page: a browser holding a dated one, as 0.6.0 sent them, gets
+    // the page served now, also when that is an older release's.
+    let dated = reqwest::Client::new()
+        .get(format!("http://{}/", server.addr))
+        .header("if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dated.status(), 200);
+    assert_eq!(header(&dated, "last-modified"), "");
+    assert!(dated.text().await.unwrap().contains("the app"));
+
     let asset = get(&server, "/assets/index-abc123.js").await;
     assert_eq!(asset.status(), 200);
     assert_eq!(header(&asset, "content-encoding"), "");

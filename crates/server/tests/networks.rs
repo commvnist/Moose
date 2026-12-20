@@ -663,6 +663,65 @@ async fn a_network_peer_keeps_a_copy_of_a_community_and_serves_it_once_its_serve
     assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
 }
 
+/// A network peer that shows this server's own community as a space of its
+/// own, its log naming this server to keep copies, has it copied here, but
+/// the copy takes none of the community's files; hosted here still, or
+/// moved twice since, to the peer in the end.
+#[tokio::test]
+async fn a_network_peers_copy_takes_no_file_of_this_servers_own_community() {
+    use common::kept::*;
+    for moved in [false, true] {
+        let all = network().await;
+        let (a, b) = (&all[0], &all[1]);
+        let (owner, mut client) = community(a).await;
+        sqlx::query("UPDATE media_usage SET bytes = bytes + 4")
+            .execute(&a.pool)
+            .await
+            .unwrap();
+        let entry = client
+            .entry(&owner.identity, community_copies(&[A, B, C]))
+            .await;
+        client.submit(entry).await.unwrap();
+        let mut log = client.entries().await.unwrap();
+        for (to, space) in [(C, 9), (B, 5)].into_iter().filter(|_| moved) {
+            let last = log.len() as u64 - 1;
+            let next = sign_entry(
+                &owner.identity,
+                last + 1,
+                Some(entry_hash(&log[last as usize])),
+                now(),
+                Change::HubMove(pb::HubMove {
+                    space,
+                    to_domain: to.into(),
+                    reason: pb::MoveReason::Manual as i32,
+                    base_sequence: last,
+                    reachability: vec![],
+                }),
+            );
+            if to == C {
+                assert!(a.app.community.take_moved_away(&next).await.unwrap());
+            }
+            log.push(next);
+        }
+        shows_as_its_own(b, 5, pb::SpaceKind::Community, &log).await;
+        sqlx::query("INSERT INTO space_replicas (space, domain) VALUES (5, $1)")
+            .bind(A)
+            .execute(&b.pool)
+            .await
+            .unwrap();
+        common::kept::until("the copy", || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM spaces WHERE moved_space = 5 AND copied_at IS NOT NULL)",
+            )
+            .fetch_one(&a.pool)
+            .await
+            .unwrap()
+        })
+        .await;
+        assert_eq!(holds_file(a).await, Some((0, Some(100))), "moved: {moved}");
+    }
+}
+
 fn keyed_invite(code: &[u8]) -> Change {
     Change::CreateInvite(pb::CreateInvite {
         code_hash: invite_code_hash(code).to_vec(),

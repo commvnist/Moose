@@ -674,8 +674,9 @@ pub struct KnownIdentity {
     document: Document,
     current_key: PublicKey,
     recovery: Recovery,
-    /// Every rotation applied, oldest first.
-    rotated: Vec<Rotation>,
+    /// Every rotation applied, oldest first, with the recovery key that
+    /// signed it.
+    rotated: Vec<(Rotation, Recovery)>,
     /// Every replaced recovery key, with the key that replaced it.
     replaced_recoveries: Vec<(Recovery, Recovery)>,
     disputed: bool,
@@ -739,9 +740,37 @@ impl KnownIdentity {
 
     /// Every key this identity has ever used, oldest first.
     pub fn key_history(&self) -> Vec<PublicKey> {
-        let mut keys: Vec<_> = self.rotated.iter().map(|r| r.old_identity_key).collect();
+        let mut keys: Vec<_> = self
+            .rotated
+            .iter()
+            .map(|(r, _)| r.old_identity_key)
+            .collect();
         keys.push(self.current_key);
         keys
+    }
+
+    /// Whether what is known here follows from `document`, a verified
+    /// document of one of this identity's keys held apart from it: the
+    /// recovery key it names, or one the changes known here lead to from
+    /// it, signed the rotation away from its key, or is the one pinned now
+    /// if its key is still in use. What was pinned on first sight may be a
+    /// recovery key that only the identity key vouched for.
+    pub fn follows_from(&self, document: &Document) -> bool {
+        let named = self
+            .rotated
+            .iter()
+            .find(|(r, _)| r.old_identity_key == document.identity_key)
+            .map_or(self.recovery, |(_, signer)| *signer);
+        let mut recovery = document.recovery;
+        for (old, new) in &self.replaced_recoveries {
+            if recovery == named {
+                break;
+            }
+            if recovery == *old {
+                recovery = *new;
+            }
+        }
+        recovery == named
     }
 
     fn dispute(&mut self) -> Result<Change, IdentityError> {
@@ -819,7 +848,7 @@ impl KnownIdentity {
                         .iter()
                         .find_map(|(old, _)| verify_rotation(old, statement).ok())
                         .expect("checked above");
-                    if self.rotated.contains(&rotation) {
+                    if self.rotated.iter().any(|(r, _)| *r == rotation) {
                         return Ok(Change::Unchanged);
                     }
                     return self.dispute();
@@ -828,10 +857,10 @@ impl KnownIdentity {
             }
             Err(other) => return Err(other),
         };
-        if let Some(earlier) = self
+        if let Some((earlier, _)) = self
             .rotated
             .iter()
-            .find(|r| r.old_identity_key == rotation.old_identity_key)
+            .find(|(r, _)| r.old_identity_key == rotation.old_identity_key)
         {
             if earlier.new_identity_key == rotation.new_identity_key {
                 return Ok(Change::Unchanged);
@@ -844,7 +873,7 @@ impl KnownIdentity {
         if rotation.old_identity_key != self.current_key {
             return Err(IdentityError::UnknownOldKey);
         }
-        self.rotated.push(rotation);
+        self.rotated.push((rotation, self.recovery));
         self.current_key = rotation.new_identity_key;
         Ok(Change::Rotated {
             old: rotation.old_identity_key,

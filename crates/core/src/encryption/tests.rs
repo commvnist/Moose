@@ -4014,12 +4014,14 @@ fn a_key_package_whose_init_key_is_not_the_suites_length_is_refused() {
     // The forged package is well formed: with a full-length key it adds.
     let good = key_package_with_init_key(&bob, &[7; HPKE_PUBLIC_KEY_BYTES]);
     assert!(key_package_ref(&good).is_some());
+    assert!(key_package_owner(&good).is_some());
     for (start, short) in [vec![7; 32], vec![7; HPKE_PUBLIC_KEY_BYTES - 1]]
         .into_iter()
         .enumerate()
     {
         let package = key_package_with_init_key(&bob, &short);
         assert_eq!(key_package_ref(&package), None);
+        assert_eq!(key_package_owner(&package), None);
         let mut group = device
             .create_group(channel, start as u64, readers.head)
             .unwrap();

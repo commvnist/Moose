@@ -231,6 +231,17 @@ pull() { # pull [--policy missing]
 start() { # start [what to tell on failure]
     compose up -d --wait --wait-timeout 180 >/dev/null \
         || fail "The server didn't start. See 'cd $DIR && docker compose logs'.${1:+ $1}"
+    use_file caddy Caddyfile /etc/caddy/Caddyfile "$@"
+    use_file livekit livekit.yaml /etc/livekit.yaml "$@"
+}
+
+# Compose starts a container again when compose.yaml changes, not when a
+# file it reads does, and that file was replaced, so the container still
+# holds the earlier one.
+use_file() { # use_file <service> <file in $DIR> <the file in the container> [what to tell on failure]
+    compose exec -T "$1" cat "$3" </dev/null 2>/dev/null | cmp -s - "$DIR/$2" && return 0
+    compose up -d --wait --wait-timeout 60 --no-deps --force-recreate "$1" >/dev/null \
+        || fail "$1 didn't start with the new $2. See 'cd $DIR && docker compose logs $1'.${4:+ $4}"
 }
 
 # The backups updates take, oldest first: $DIR/backups/<UTC time>.
@@ -372,8 +383,11 @@ rollback() { # rollback [<backup>]
     # Before starting it: the image that ran before may not start on the
     # database as the update left it, and these are then what's needed.
     say ""
-    say "If it doesn't work with the database as the update left it, restore the"
-    say "database and files from the backup too. This loses everything written since:"
+    say "If it doesn't work with the database as the update left it, you can restore"
+    say "the database and files from the backup too. This loses everything written"
+    say "since, and isn't supported yet once members changed anything after the"
+    say "backup: people may then be unable to send. See \"Updating\" in"
+    say "docs/self-hosting.md. The commands:"
     say ""
     say "    cd $DIR"
     say "    docker compose stop comvoipd"

@@ -114,6 +114,22 @@ pub async fn accept_document(
     presented: &Signed,
     known: Option<KnownIdentity>,
 ) -> Result<(Document, Option<Signed>), LoginError> {
+    loop {
+        // Decided again on the document stored meanwhile, if any was.
+        if let Some(accepted) = accept_over_stored(pool, events, presented, known.clone()).await? {
+            return Ok(accepted);
+        }
+    }
+}
+
+/// `accept_document`, once: `None` if another document was stored between
+/// reading the stored one and writing over it.
+async fn accept_over_stored(
+    pool: &PgPool,
+    events: &Events,
+    presented: &Signed,
+    known: Option<KnownIdentity>,
+) -> Result<Option<(Document, Option<Signed>)>, LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
     let stored = stored_document(pool, &document.identity_key).await?;
@@ -126,8 +142,15 @@ pub async fn accept_document(
     });
     let mut known = match (known, &stored) {
         (Some(mut k), Some(s)) => {
-            // Either may be newer; the community's view pins the recovery key.
+            // Either may be newer; the community's view pins the recovery
+            // key, except an account's here: its own document does, since
+            // anyone with the identity key could join naming another.
             let _ = k.offer_document(s);
+            let follows = identity::verify_document(s).is_ok_and(|held| k.follows_from(&held));
+            if !follows && holds_account(pool, &document.identity_key).await? {
+                k = KnownIdentity::first_seen(s)
+                    .map_err(|e| ServerError::Corrupt(e.to_string()))?;
+            }
             k
         }
         (Some(k), None) => k,
@@ -158,29 +181,37 @@ pub async fn accept_document(
         // The identity rotated away from the presented key.
         return Err(LoginError::Api(bad_signature()));
     }
-    // Store the newest document whose signed bytes are at hand. When the
-    // community's copy is newer than both, its log already holds it.
-    let newest_signed = if newest.digest == document.digest {
-        Some(presented.clone())
-    } else {
-        stored.filter(|s| identity::verify_document(s).is_ok_and(|d| d.digest == newest.digest))
-    };
-    let mut changed = None;
-    if let Some(signed) = newest_signed
-        && store(pool, &newest, &signed).await?
-    {
-        // Removals new against the stored document; the rest were closed
-        // when their removal was stored. With none stored, every removal:
-        // a device may have signed in on the community's copy, which is
-        // not stored, or alongside another first sign-in.
-        let newly_revoked = match &was_revoked {
-            Some(was) => newest.revoked.difference(was).copied().collect(),
-            None => newest.revoked.iter().copied().collect(),
-        };
-        events.devices_revoked(newest.identity_key, newly_revoked);
-        changed = Some(signed);
+    // Store the presented document if it is the newest. When the stored one
+    // is, nothing changes; when the community's copy is newer than both,
+    // its log already holds it.
+    if newest.digest != document.digest || stored.as_ref() == Some(presented) {
+        return Ok(Some((newest, None)));
     }
-    Ok((newest, changed))
+    let over = stored.as_ref().map(|s| s.encode_to_vec());
+    if !store(pool, &newest, presented, Some(&over.unwrap_or_default())).await? {
+        let now = stored_document(pool, &document.identity_key).await?;
+        return Ok((now == stored).then_some((newest, None)));
+    }
+    // Removals new against the stored document; the rest were closed
+    // when their removal was stored. With none stored, every removal:
+    // a device may have signed in on the community's copy, which is
+    // not stored, or alongside another first sign-in.
+    let newly_revoked = match &was_revoked {
+        Some(was) => newest.revoked.difference(was).copied().collect(),
+        None => newest.revoked.iter().copied().collect(),
+    };
+    events.devices_revoked(newest.identity_key, newly_revoked);
+    Ok(Some((newest, Some(presented.clone()))))
+}
+
+/// Whether an account here has this identity key.
+async fn holds_account(pool: &PgPool, identity_key: &PublicKey) -> Result<bool, ServerError> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+            .bind(identity_key.as_bytes().as_slice())
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 pub(crate) async fn stored_document(
@@ -199,11 +230,14 @@ pub(crate) async fn stored_document(
 }
 
 /// Stores a document unless a newer version is already stored. Returns
-/// whether the stored row changed.
+/// whether the stored row changed. `over` is the encoded document this one
+/// was checked against (empty if none was stored): another stored since
+/// stays. `None` where the caller holds the row, or stores a new key's.
 pub(crate) async fn store(
     db: impl sqlx::PgExecutor<'_>,
     document: &Document,
     signed: &Signed,
+    over: Option<&[u8]>,
 ) -> Result<bool, ServerError> {
     let changed = sqlx::query(
         "INSERT INTO identities (identity_key, document, version, recovery_key, address)
@@ -211,13 +245,15 @@ pub(crate) async fn store(
          ON CONFLICT (identity_key) DO UPDATE
            SET document = EXCLUDED.document, version = EXCLUDED.version,
                recovery_key = EXCLUDED.recovery_key, address = EXCLUDED.address, updated_at = now()
-         WHERE identities.version < EXCLUDED.version OR identities.recovery_key <> EXCLUDED.recovery_key",
+         WHERE (identities.version < EXCLUDED.version OR identities.recovery_key <> EXCLUDED.recovery_key)
+           AND ($6::bytea IS NULL OR identities.document = $6)",
     )
     .bind(document.identity_key.as_bytes().as_slice())
     .bind(signed.encode_to_vec())
     .bind(document.version as i64)
     .bind(document.recovery.sign_key.as_bytes().as_slice())
     .bind(document.address.to_string())
+    .bind(over)
     .execute(db)
     .await?
     .rows_affected();

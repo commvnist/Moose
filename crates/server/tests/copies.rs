@@ -1,0 +1,490 @@
+//! What a space here holds, against copies of the same conversation or of
+//! another from elsewhere: any member can show a conversation's log, and
+//! list any file's id, from a server of their own, so a copy from there
+//! takes, dooms and replaces no file of a space hosted or kept here, and
+//! keeps out neither a copy from elsewhere nor its files; a conversation
+//! that moved passes its files to a copy from where it moved; against real servers on real PostgreSQL
+//! (COMVOIP_TEST_DATABASE_URL).
+
+mod common;
+
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use common::kept::*;
+use common::*;
+use comvoip_core::address::Host;
+use comvoip_server::peer;
+
+const A: &str = "a.example";
+const B: &str = "b.example";
+const C: &str = "c.example";
+
+/// `MoveSpace` on space 0 of `client`'s server.
+async fn ask_move(
+    client: &mut Client,
+    from: &str,
+    space: u64,
+    root: &[u8],
+) -> Result<Reply, pb::Error> {
+    client.space = 0;
+    let request = Request::MoveSpace(pb::MoveSpace {
+        from: from.into(),
+        space,
+        root_hash: root.to_vec(),
+        grant: None,
+    });
+    client.request(request).await
+}
+
+async fn until_complete(server: &TestServer, copy: u64) {
+    until("the copy being complete", || async {
+        sqlx::query_scalar::<_, bool>("SELECT copied_at IS NOT NULL FROM spaces WHERE id = $1")
+            .bind(copy as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+}
+
+/// Waits until no copy from `from` is under way on `server`, each complete
+/// or given up.
+async fn until_no_copy_from(server: &TestServer, from: &str) {
+    until("the copy ending", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT 1 FROM spaces WHERE moved_from = $1 AND NOT landed
+               AND NOT (replica AND copied_at IS NOT NULL))",
+        )
+        .bind(from)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+}
+
+/// `chat`, hosted on `a` with a file, whose log now moves it to `to`'s
+/// `space`, as Alice signed; the log before the move.
+async fn moves_away(a: &TestServer, chat: &mut Conversation, to: &str, space: u64) -> Vec<Signed> {
+    let log = chat.at_a_alice.entries().await.unwrap();
+    let last = log.len() as u64 - 1;
+    let moved = sign_entry(
+        &chat.alice.identity,
+        last + 1,
+        Some(entry_hash(&log[last as usize])),
+        now(),
+        Change::HubMove(pb::HubMove {
+            space,
+            to_domain: to.into(),
+            reason: pb::MoveReason::Manual as i32,
+            base_sequence: last,
+            reachability: vec![],
+        }),
+    );
+    let service = a.app.spaces.get(chat.space).await.unwrap().unwrap();
+    assert!(service.take_moved_away(&moved).await.unwrap());
+    log
+}
+
+#[tokio::test]
+async fn a_copy_from_a_members_own_server_takes_no_file_of_a_conversation_hosted_here() {
+    let all = servers_with(&[A, B], |c| c.move_wait = Duration::from_secs(1)).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    stored_file(a, chat.space).await;
+    let log = chat.at_a_alice.entries().await.unwrap();
+    shows_as_its_own(b, chat.space, pb::SpaceKind::Group, &log).await;
+
+    let (mut at_a_bob, _) =
+        Client::login_with(a, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    ask_move(&mut at_a_bob, B, chat.space, &chat.root)
+        .await
+        .unwrap();
+    until_no_copy_from(a, B).await;
+    assert_eq!(holds_file(a).await, Some((chat.space, Some(100))));
+}
+
+#[tokio::test]
+async fn a_copy_from_a_members_own_server_takes_no_file_of_a_replica_kept_here() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    stored_file(a, chat.space).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let kept = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let log = chat.at_a_alice.entries().await.unwrap();
+    shows_as_its_own(c, chat.space, pb::SpaceKind::Group, &log).await;
+
+    until_kept(&mut at_b_bob, C, chat.space, &chat.root).await;
+    assert_eq!(holds_file(b).await, Some((kept, Some(100))));
+}
+
+/// The server a conversation moved to may still be pulling its files from
+/// the one it left: only a copy from there, which just sent the file
+/// itself, takes one over.
+#[tokio::test]
+async fn a_conversation_that_moved_passes_its_files_only_to_a_copy_from_where_it_moved() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    stored_file(a, chat.space).await;
+    let log = moves_away(a, &mut chat, B, 9).await;
+    let moved = chat.at_a_alice.entries().await.unwrap();
+    shows_as_its_own(b, 9, pb::SpaceKind::Group, &moved).await;
+    shows_as_its_own(c, 9, pb::SpaceKind::Group, &log).await;
+
+    let (mut at_a_alice, _) =
+        Client::login_with(a, &chat.alice, chat.alice.document_at("alice@a.example", 1)).await;
+    until_kept(&mut at_a_alice, C, 9, &chat.root).await;
+    assert_eq!(holds_file(a).await, Some((chat.space, Some(100))));
+
+    let back = until_ready(&mut at_a_alice, B, 9, &chat.root).await;
+    assert_eq!(holds_file(a).await, Some((back, Some(100))));
+    // Given up, the copy from there takes it along: b holds it.
+    b.app.spaces.forget(9).await;
+    until_no_copy_from(a, B).await;
+    assert_eq!(holds_file(a).await, None);
+}
+
+/// An old hub that gave way to a failover holds it beside its log, which
+/// names no move.
+#[tokio::test]
+async fn a_hub_that_gave_way_to_a_failover_passes_its_files_to_a_copy_from_the_new_hub() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    stored_file(a, chat.space).await;
+    let log = chat.at_a_alice.entries().await.unwrap();
+    shows_as_its_own(b, 9, pb::SpaceKind::Group, &log).await;
+    let side = pb::Superseded {
+        domain: B.into(),
+        space: 9,
+        ..Default::default()
+    };
+    sqlx::query("UPDATE spaces SET superseded = $2, superseded_at = now() WHERE id = $1")
+        .bind(chat.space as i64)
+        .bind(side.encode_to_vec())
+        .execute(&a.pool)
+        .await
+        .unwrap();
+
+    let (mut at_a_alice, _) =
+        Client::login_with(a, &chat.alice, chat.alice.document_at("alice@a.example", 1)).await;
+    let back = until_kept(&mut at_a_alice, B, 9, &chat.root).await;
+    assert_eq!(holds_file(a).await, Some((back, Some(100))));
+}
+
+/// A file an earlier version of this server let a copy take from another
+/// space of the same conversation goes back to that space once the copy is
+/// given up, whether it is hosted here or moved to another server than the
+/// copy's hub; one the copy brought itself goes with it, though its message
+/// has the id of one that space holds.
+#[tokio::test]
+async fn a_copy_given_up_leaves_another_space_only_the_files_it_took_from_there() {
+    for (moved, took) in [(false, true), (true, true), (false, false)] {
+        let all = servers(&[A, B]).await;
+        let (a, b) = (&all[0], &all[1]);
+        let mut chat = conversation(a, pb::SpaceKind::Group).await;
+        stored_file(a, chat.space).await;
+        let log = if moved {
+            moves_away(a, &mut chat, C, 9).await
+        } else {
+            chat.at_a_alice.entries().await.unwrap()
+        };
+        shows_as_its_own(b, 9, pb::SpaceKind::Group, &log).await;
+        sqlx::query(
+            "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+             VALUES (9, $1, 1, false, $2, 9, $3)",
+        )
+        .bind(chat.alice.id().as_bytes().as_slice())
+        .bind(B)
+        .bind(&chat.root)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+        store_log(a, 9, &log).await;
+        if took {
+            sqlx::query(
+                "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+                 SELECT id, 9, channel, sender_device, epoch, envelope, server_time, control
+                 FROM messages WHERE space = $1",
+            )
+            .bind(chat.space as i64)
+            .execute(&a.pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE blobs SET space = 9")
+                .execute(&a.pool)
+                .await
+                .unwrap();
+        } else {
+            // The conversation here never had the file.
+            sqlx::query("DELETE FROM blobs")
+                .execute(&a.pool)
+                .await
+                .unwrap();
+            std::fs::remove_file(file_of(a)).unwrap();
+        }
+        comvoip_server::moves::sweep(&a.app).await.unwrap();
+        until_complete(a, 9).await;
+        assert_eq!(holds_file(a).await, Some((9, Some(100))));
+
+        // Its hub answers no more for it, so it is given up.
+        b.app.spaces.forget(9).await;
+        until_no_copy_from(a, B).await;
+        assert_eq!(
+            holds_file(a).await,
+            took.then_some((chat.space, Some(100))),
+            "moved: {moved}, took: {took}"
+        );
+    }
+}
+
+/// `MoveSpace` until the copy is complete; its id.
+async fn until_ready(client: &mut Client, from: &str, space: u64, root: &[u8]) -> u64 {
+    let started = std::time::Instant::now();
+    loop {
+        match ask_move(client, from, space, root).await.unwrap() {
+            Reply::MoveState(s) if s.state == pb::move_state::State::Ready as i32 => {
+                return s.space;
+            }
+            other => assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the copy wasn't complete within 30 seconds: {other:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Two conversations' hubs, or two that each claim to be one
+/// conversation's, can list one file id: whichever this server copied
+/// first, each keeps its own file. The one moved here serves its own to
+/// its members and to other servers, and still does once the other is gone.
+#[tokio::test]
+async fn a_conversation_moves_with_its_file_where_another_copy_holds_the_id() {
+    for same in [true, false] {
+        let all = servers(&[A, B, C]).await;
+        let (a, b, c) = (&all[0], &all[1], &all[2]);
+        let mut chat = conversation(a, pb::SpaceKind::Group).await;
+        stored_file(a, chat.space).await;
+        let (space, root) = if same {
+            let log = chat.at_a_alice.entries().await.unwrap();
+            shows_as_its_own(c, 9, pb::SpaceKind::Group, &log).await;
+            (9, chat.root.clone())
+        } else {
+            let mut other = conversation(c, pb::SpaceKind::Group).await;
+            let client = &mut other.at_a_alice;
+            join_by_invite(c, client, &other.alice, &chat.bob, "bob@b.example").await;
+            stored_file(c, other.space).await;
+            (other.space, other.root)
+        };
+        let secret = b"secret";
+        for (server, bytes) in [(a, b"true"), (c, b"fake")] {
+            std::fs::write(file_of(server), bytes).unwrap();
+            sqlx::query("UPDATE blobs SET read_hash = $1")
+                .bind(comvoip_core::attachment::read_hash(secret).as_slice())
+                .execute(&server.pool)
+                .await
+                .unwrap();
+        }
+        let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+        let first = until_kept(&mut at_b_bob, C, space, &root).await;
+
+        let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+        let head = chat.at_a_alice.head().await;
+        let moved = sign_entry(
+            &chat.alice.identity,
+            head.sequence + 1,
+            Some(head.hash.try_into().unwrap()),
+            now(),
+            Change::HubMove(pb::HubMove {
+                space: id,
+                to_domain: B.into(),
+                reason: pb::MoveReason::Manual as i32,
+                base_sequence: head.sequence,
+                reachability: vec![],
+            }),
+        );
+        chat.at_a_alice.submit(moved).await.unwrap();
+        until("the move landing", || async {
+            sqlx::query_scalar::<_, bool>("SELECT landed FROM spaces WHERE id = $1")
+                .bind(id as i64)
+                .fetch_one(&b.pool)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(holds_file(b).await, Some((first, Some(100))));
+        for gone in [false, true] {
+            if gone {
+                sqlx::query("DELETE FROM messages WHERE space = $1")
+                    .bind(first as i64)
+                    .execute(&b.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(holds_file(b).await, None);
+            }
+            let read = reqwest::Client::new()
+                .get(format!("http://{}/v1/media/{}", b.addr, "07".repeat(16)))
+                .bearer_auth(URL_SAFE_NO_PAD.encode(secret))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(read.bytes().await.unwrap(), b"true"[..], "gone: {gone}");
+            let host = Host::parse(B).unwrap();
+            let wait = Duration::from_secs(10);
+            let path = format!("/v1/peer/spaces/{id}/messages?after=0");
+            let page: pb::PeerMessages = peer::pull(&a.app, &host, &path, wait, 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(page.blobs.len(), 1);
+            assert_eq!(page.blobs[0].id, [7; 16]);
+            let path = format!("/v1/peer/spaces/{id}/blobs/{}", "07".repeat(16));
+            let copied = peer::pull_bytes(&a.app, &host, &path, None, wait, 4).await;
+            assert_eq!(copied.unwrap(), b"true", "gone: {gone}");
+        }
+    }
+}
+
+/// A space founded here with a conversation's own founding entry, as its
+/// founder can submit it again, keeps out no copy from its hub.
+#[tokio::test]
+async fn the_same_founding_entry_submitted_here_keeps_out_no_copy() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let mut at_b_alice = at_home(b, &chat.alice, "alice@a.example").await;
+    let founding = chat.at_a_alice.entries().await.unwrap().remove(0);
+    let again = at_b_alice.create_space(pb::SpaceKind::Group).await.unwrap();
+    at_b_alice.open_space(again).await.unwrap();
+    at_b_alice.submit(founding).await.unwrap();
+
+    until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+}
+
+/// The id a file is kept under beside another's is this server's alone: a
+/// hub that learnt the one a server of its own gives the same space and
+/// file, and lists that too, leaves the file its place.
+#[tokio::test]
+async fn no_hub_can_tell_the_id_a_file_is_kept_under_beside_anothers() {
+    let all = servers(&[A, C]).await;
+    let mut listed = pb::PeerBlob {
+        id: vec![7; 16],
+        channel: 5,
+        uploader: vec![7; 32],
+        size: 4,
+        read_hash: vec![7; 32],
+        message: 100,
+        attached_at: 1_700_000_001,
+        created_at: 1_700_000_000,
+    };
+    let mut learnt = Vec::new();
+    for server in [&all[1], &all[0]] {
+        for space in [21i64, 22] {
+            sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES ($1, $2, 1)")
+                .bind(space)
+                .bind([1u8; 32].as_slice())
+                .execute(&server.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+                 VALUES (100, $1, 5, '\\x01', 2, '\\x01', 1700000000, false)",
+            )
+            .bind(space)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        }
+        let media = &server.app.media;
+        for id in [vec![7; 16]].into_iter().chain(learnt.clone()) {
+            listed.id = id;
+            assert!(media.store_copy(21, &listed, &[21; 4], None).await.unwrap());
+        }
+        listed.id = vec![7; 16];
+        assert!(media.store_copy(22, &listed, &[22; 4], None).await.unwrap());
+        learnt = sqlx::query_scalar("SELECT id FROM blobs WHERE space = 22")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+        assert_eq!(learnt.len(), 1, "the file has no place of its own");
+    }
+}
+
+/// Two conversations' copies given the same file id at once: each file
+/// holds the bytes its own copy was sent.
+#[tokio::test]
+async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    for space in [21i64, 22] {
+        sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES ($1, $2, 1)")
+            .bind(space)
+            .bind([1u8; 32].as_slice())
+            .execute(&a.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+             VALUES (100, $1, 5, '\\x01', 2, '\\x01', 1700000000, false)",
+        )
+        .bind(space)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    }
+    let listed = pb::PeerBlob {
+        id: vec![7; 16],
+        channel: 5,
+        uploader: vec![7; 32],
+        size: 4,
+        read_hash: vec![7; 32],
+        message: 100,
+        attached_at: 1_700_000_001,
+        created_at: 1_700_000_000,
+    };
+    // Each in turn has written the bytes it was sent, and waits for the
+    // total, the first ahead of the second.
+    let mut held = a.pool.begin().await.unwrap();
+    sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let mut copies = Vec::new();
+    for (waiting, space) in [(1i64, 21u8), (2, 22)] {
+        let (app, listed) = (a.app.clone(), listed.clone());
+        copies.push(tokio::spawn(async move {
+            app.media
+                .store_copy(space.into(), &listed, &[space; 4], None)
+                .await
+                .unwrap()
+        }));
+        until("the copy waiting", || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                   AND query LIKE 'SELECT bytes FROM media_usage%'",
+            )
+            .fetch_one(&a.pool)
+            .await
+            .unwrap()
+                >= waiting
+        })
+        .await;
+    }
+    held.commit().await.unwrap();
+    for copy in copies {
+        assert!(copy.await.unwrap());
+    }
+    let (space, _) = holds_file(a).await.unwrap();
+    assert_eq!(std::fs::read(file_of(a)).unwrap(), [space as u8; 4]);
+    for space in [21, 22] {
+        let served = a.app.media.serve_copy(space, [7; 16]).await.into_body();
+        let bytes = axum::body::to_bytes(served, 4).await.unwrap();
+        assert_eq!(bytes, [space as u8; 4][..]);
+    }
+}

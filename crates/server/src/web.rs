@@ -3,12 +3,11 @@
 //! The app is a single page: `/claim`, `/invite` and `/` all load
 //! `index.html`, and the page reads the rest from the URL fragment, which
 //! never reaches the server. Files under `/assets/` carry a hash in their
-//! names, so they are cached for good; everything else is checked again on
-//! every load, so an update reaches users at their next visit. The service
-//! worker (`/sw.js`) is never kept and carries no date, so a browser always
-//! compares the worker it runs with the one served, a release rolled back
-//! included. An asset with a `.gz` copy beside it goes compressed to
-//! browsers that accept it.
+//! names, so they are cached for good; everything else is sent whole on
+//! every load and carries no date, so a browser always gets the release
+//! served now, one rolled back included. The service worker (`/sw.js`) is
+//! never kept at all. An asset with a `.gz` copy beside it goes compressed
+//! to browsers that accept it.
 
 use axum::Router;
 use axum::http::{HeaderName, HeaderValue, header};
@@ -37,15 +36,21 @@ pub fn routes<S: Clone + Send + Sync + 'static>(config: &Config) -> Option<Route
         .layer(axum::middleware::map_response(cache_found_assets));
     let worker = Router::new()
         .route_service("/sw.js", ServeFile::new(dir.join("sw.js")))
-        .layer(axum::middleware::map_response(never_kept))
-        .layer(axum::middleware::map_request(whole));
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ));
     let pages = Router::new()
         .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-cache"),
         ));
-    let mut app = assets.merge(worker).merge(pages);
+    let current = worker
+        .merge(pages)
+        .layer(axum::middleware::map_response(undated))
+        .layer(axum::middleware::map_request(whole));
+    let mut app = assets.merge(current);
     for (name, value) in security_headers(config) {
         app = app.layer(SetResponseHeaderLayer::overriding(name, value));
     }
@@ -67,14 +72,11 @@ async fn whole(mut request: axum::extract::Request) -> axum::extract::Request {
     request
 }
 
-/// The service worker's script is fetched whole every time: a browser
-/// holding a dated copy would ask "changed since?", and a server whose file
-/// is dated the same second, or earlier (a rollback), would answer no.
-async fn never_kept(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.remove(header::LAST_MODIFIED);
-    headers.remove(header::ETAG);
+/// Takes a file's date off its answer: a browser holding a dated copy asks
+/// "changed since?", and a server whose file is dated the same second, or
+/// earlier (a rollback), would answer no.
+async fn undated(mut response: Response) -> Response {
+    response.headers_mut().remove(header::LAST_MODIFIED);
     response
 }
 
