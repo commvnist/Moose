@@ -317,6 +317,12 @@ async fn a_community_ban_leaves_the_banned_persons_conversations_going() {
 #[tokio::test]
 async fn opening_spaces_counts_against_the_connections_allowance() {
     let (_server, _alice, mut a) = founded().await;
+    // On a held clock the allowance, 60 frames at once, isn't refilled,
+    // however slow the machine. Held, it would still run ahead whenever
+    // all wait for the database, but for a blocking task under way.
+    let (_held, released) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || released.recv_timeout(std::time::Duration::from_secs(60)));
+    tokio::time::pause();
     let mut limited = 0;
     for _ in 0..100 {
         match a.open_space(12345).await {
@@ -325,7 +331,7 @@ async fn opening_spaces_counts_against_the_connections_allowance() {
             Ok(_) => panic!("no such space"),
         }
     }
-    assert!(limited > 0, "100 frames at once, none limited");
+    assert!(limited >= 40, "100 frames at once, {limited} limited");
 }
 
 #[tokio::test]
