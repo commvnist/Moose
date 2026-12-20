@@ -161,7 +161,7 @@ import {
   type WrittenChanges,
 } from "./store";
 import { legible } from "./legible";
-import { Saver, type Keep } from "./saver";
+import { end, Saver, type Keep } from "./saver";
 import { passwordProblem } from "./password";
 import { noAnswer, refusalOf } from "./refusal";
 
@@ -2262,8 +2262,7 @@ function open(host: string): Conn {
   }
   c ??= newConn(host);
   c.member = keys.profile !== null;
-  c.session?.free();
-  c.session = null;
+  end(c);
   if (kept.at) {
     hostCommunity(c, kept.at, kept.snapshot ? restore(host, kept.snapshot, kept.at.host, memberDocument) : null, kept.intent);
     return c;
@@ -2338,7 +2337,7 @@ function rejoin(c: Conn, kept: SavedServer, intent: string): Promise<void> {
 
 function restart(c: Conn, intent: string) {
   if (!saved) return;
-  c.session?.free();
+  end(c);
   const session = new Session(c.member ? communityKeys(c.via ?? c.host).identity : saved.identity, serverName(c.host), intent);
   const inherit = saved.servers[c.host]?.inherit;
   if (inherit) session.inherit_keys(inherit);
@@ -2374,7 +2373,7 @@ function close(c: Conn) {
   stopCommunity(c);
   for (const s of c.spaces.values()) {
     if (s.wakeTimer) clearTimeout(s.wakeTimer);
-    s.session?.free();
+    end(s);
   }
   c.spaces.clear();
   if (c.wakeTimer) clearTimeout(c.wakeTimer);
@@ -2382,8 +2381,7 @@ function close(c: Conn) {
   const ws = c.socket;
   c.socket = null;
   ws?.close();
-  c.session?.free();
-  c.session = null;
+  end(c);
   if (c.via !== null) {
     memberConns.delete(memberConnKey(c.via, c.host));
     return;
@@ -2455,8 +2453,7 @@ function dropCommunity(c: Conn) {
     close(c);
     return;
   }
-  c.session?.free();
-  c.session = null;
+  end(c);
   c.halted = false;
   c.leaving = false;
   c.screen = emptyScreen(c.host);
@@ -2569,13 +2566,13 @@ function hostCommunity(
   if (c.member && at.host === c.host) {
     // Read from a copy while its own server can't be reached: `c` stays
     // its connection there, signed in with the member key only.
-    if (c.session !== moving) c.session?.free();
+    if (c.session !== moving) end(c);
     start(c, signingInOnlyAs(communityKeys(c.host).identity, c.host));
   } else if (!c.member && parseHost(c.host) && (c.spaces.size > 0 || c.host === saved?.home || at.host === c.host)) {
-    if (c.session !== moving) c.session?.free();
+    if (c.session !== moving) end(c);
     start(c, signingInOnly(c.host));
   } else {
-    if (c.session !== moving) c.session?.free();
+    if (c.session !== moving) end(c);
     c.session = null;
     c.signedIn = false;
     const ws = c.socket;
@@ -2607,8 +2604,7 @@ function stopCommunity(c: Conn) {
   if (s.wakeTimer) clearTimeout(s.wakeTimer);
   const at = connOf(s);
   at?.spaces.delete(s.key);
-  s.session?.free();
-  s.session = null;
+  end(s);
   if (at && at !== c) closeIfIdle(at);
 }
 
@@ -2668,8 +2664,7 @@ function leftBehind(c: Conn, s: Space) {
     closeIfIdle(c);
   } else if (c.host === keyed && conns.get(keyed) === c) {
     // Its founding connection, signed in again for a stay there.
-    c.session?.free();
-    c.session = null;
+    end(c);
     c.signedIn = false;
     const ws = c.socket;
     c.socket = null;
@@ -2699,7 +2694,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
     delete kept.at;
     void persist();
     stopCommunity(c);
-    if (c.session !== session) c.session?.free();
+    if (c.session !== session) end(c);
     start(c, session);
     return;
   }
@@ -3796,7 +3791,7 @@ function restore(place: string, snapshot: string, host: string, document = keysO
 }
 
 function startSpace(c: Conn, s: Space, restored: Session | null, intent: string | null) {
-  s.session?.free();
+  end(s);
   const keyed = keyedOf(s);
   if (restored) {
     s.session = restored;
@@ -5671,7 +5666,7 @@ function returnCommunity(c: Conn, s: Space) {
   c.community = null;
   const engine = s.session;
   s.session = null;
-  c.session?.free();
+  end(c);
   start(c, engine);
 }
 
@@ -6043,8 +6038,7 @@ function stopConversation(key: string) {
   const s = findSpace(key);
   if (s) {
     if (s.wakeTimer) clearTimeout(s.wakeTimer);
-    s.session?.free();
-    s.session = null;
+    end(s);
     connOf(s)?.spaces.delete(key);
   }
   if (selected === key) selected = null;

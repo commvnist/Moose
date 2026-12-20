@@ -32,6 +32,14 @@ export interface Disk {
 /// How long a change that nothing waits for may stay unsaved.
 const SOON_MS = 1500;
 
+/// Ends the session `holder` runs. It goes from `holder` first: a save it
+/// asked for then finds it gone, where a freed one fails every save.
+export function end(holder: { session: { free(): void } | null }) {
+  const session = holder.session;
+  holder.session = null;
+  session?.free();
+}
+
 interface Changed {
   place: string;
   /// Puts the session's present state where `Disk.save` finds it, and says
@@ -78,6 +86,9 @@ export class Saver {
       return;
     }
     if (keep !== "nothing") this.soon();
+    // What asks for a whole save from here on goes after this, so it can't
+    // join one that comes before.
+    if (texts.length > 0 || this.running > 0) this.next = null;
     if (texts.length > 0) {
       this.run(async () => {
         if (!(await this.disk.saveTexts([...this.texts]))) await this.whole();
@@ -137,10 +148,10 @@ export class Saver {
     const changed = this.changed;
     this.changed = new Map();
     const held = new Set<QueuedText>();
-    for (const { place, refresh } of changed.values()) {
-      if (refresh()) for (const t of this.texts) if (t.place === place) held.add(t);
-    }
     try {
+      for (const { place, refresh } of changed.values()) {
+        if (refresh()) for (const t of this.texts) if (t.place === place) held.add(t);
+      }
       await this.disk.save(this.texts.filter((t) => !held.has(t)));
     } catch (error) {
       for (const [session, c] of changed) if (!this.changed.has(session)) this.changed.set(session, c);

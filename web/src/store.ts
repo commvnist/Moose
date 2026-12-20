@@ -1071,8 +1071,14 @@ export class Store {
       [name, QUEUED[name]].map((n) => call<Sealed | undefined>(this.db, "readonly", (s) => s.get(n))),
     );
     if (!saved || !queued) return [];
-    const beside = await unseal<Beside>(this.key!, queued);
-    return beside.after === mark(saved) ? beside.texts : [];
+    try {
+      const beside = await unseal<Beside>(this.key!, queued);
+      return beside.after === mark(saved) ? beside.texts : [];
+    } catch (error) {
+      // Better without these texts than without the account.
+      console.error("comvoip: the texts kept beside the account can't be read:", error);
+      return [];
+    }
   }
 
   /// Saves the account, and `texts` and what `by` changes beside it in the

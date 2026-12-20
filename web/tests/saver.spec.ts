@@ -1,7 +1,7 @@
 // What is on disk when a frame leaves, whatever the order things happen in.
 
 import { test, expect } from "@playwright/test";
-import { Saver, type Disk, type QueuedText } from "../src/saver";
+import { end, Saver, type Disk, type QueuedText } from "../src/saver";
 
 /// A disk that writes when told to, so a test can stop between any two
 /// steps, and refuses while `full`.
@@ -176,4 +176,62 @@ test("twenty messages in a burst take twenty small writes and one whole", async 
   await disk.step();
   expect([disk.small, disk.whole]).toEqual([20, 1]);
   expect(disk.texts).toEqual([]);
+});
+
+test("a session that ended after asking for a save fails none", async () => {
+  const { disk, io, refresh } = slowDisk();
+  const saver = new Saver(io, () => undefined, 1_000_000);
+  const engine = {
+    freed: false,
+    snapshot() {
+      if (this.freed) throw new Error("null pointer passed to rust");
+      return "with a freed session";
+    },
+    free() {
+      this.freed = true;
+    },
+  };
+  // As a conversation's session, which the app replaces on a key change.
+  const conversation: { session: typeof engine | null } = { session: engine };
+  const keep = () => conversation.session === engine && refresh(() => engine.snapshot())();
+  saver.took(engine, "a", keep, "soon", [], () => undefined, () => undefined);
+  end(conversation);
+  expect(engine.freed).toBe(true);
+  const whole = saver.save();
+  await disk.step();
+  await whole;
+  expect([disk.whole, disk.state]).toEqual([1, ""]);
+});
+
+test("a state that can't be read keeps no other change from the next save", async () => {
+  const { disk, io, refresh } = slowDisk();
+  const saver = new Saver(io, () => undefined, 1_000_000);
+  const ignore = () => undefined;
+  let broken = true;
+  const fails = () => {
+    if (broken) throw new Error("unreadable");
+    return false;
+  };
+  saver.took({}, "b", fails, "soon", [], ignore, ignore);
+  saver.took({}, "a", refresh(() => "changed"), "soon", [], ignore, ignore);
+  await expect(saver.save()).rejects.toThrow("unreadable");
+  broken = false;
+  const whole = saver.save();
+  await disk.step();
+  await whole;
+  expect(disk.state).toBe("changed");
+});
+
+test("a log entry doesn't overtake a text that still waits", async () => {
+  const { disk, log, saver, took, become } = set();
+  const before = saver.save();
+  await Promise.resolve();
+  took("state", "commit");
+  took("queued", "text", ["bye"]);
+  become("leaving");
+  took("state", "leave");
+  await disk.step();
+  await before;
+  for (let i = 0; i < 3; i++) await disk.step();
+  expect(log).toEqual(["commit", "text", "leave"]);
 });
