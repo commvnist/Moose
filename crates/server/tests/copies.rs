@@ -719,8 +719,13 @@ async fn a_file_is_read_from_the_conversation_the_app_names() {
         }
     }
 
-    let many = futures_util::future::join_all((0..200).map(|_| read(all[0].addr, "08".repeat(16))));
-    assert!(many.await.iter().any(|r| r.status() == 429));
+    // One after another: many at once would use the allowance up for as
+    // long as they take, even if none were charged for.
+    let mut asked = 1;
+    while read(all[0].addr, "08".repeat(16)).await.status() != 429 {
+        asked += 1;
+        assert!(asked <= 200, "200 files that aren't here were looked for");
+    }
     let named = read(all[0].addr, format!("{file}?space=22")).await;
     assert_eq!(named.status(), 200);
 }
