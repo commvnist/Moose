@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+use comvoip_server::media::{CopiedFile, Noted};
+
 use super::*;
 
 /// A conversation on `a` that Alice (homed at a.example) started with
@@ -207,4 +209,20 @@ pub async fn holds_file(server: &TestServer) -> Option<(u64, Option<i64>)> {
             .unwrap();
     assert_eq!(row.is_some(), file_of(server).exists());
     row.map(|(space, message)| (space as u64, message))
+}
+
+/// Notes in `space` of `server`, a copy holding the message `listed` names,
+/// that it lacks that file.
+pub async fn note(server: &TestServer, space: u64, listed: &pb::PeerBlob) {
+    let mut tx = server.pool.begin().await.unwrap();
+    let noted = server.app.media.note_missing(&mut tx, space, listed).await;
+    assert_eq!(noted.unwrap(), Noted::Missing);
+    tx.commit().await.unwrap();
+}
+
+/// [`note`], then `bytes` as what its hub sent for it.
+pub async fn bring(server: &TestServer, space: u64, listed: &pb::PeerBlob, bytes: &[u8]) {
+    note(server, space, listed).await;
+    let stored = server.app.media.store_copy(space, listed, bytes, None);
+    assert_eq!(stored.await.unwrap(), CopiedFile::Stored);
 }

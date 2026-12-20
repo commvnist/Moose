@@ -7,8 +7,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use common::kept::{bring, stored_file};
 use common::*;
 use comvoip_core::address::Host;
+use comvoip_server::media::{CopiedFile, Noted};
 use comvoip_server::peer::{self, PullError};
 
 const A: &str = "a.example";
@@ -344,7 +346,7 @@ async fn a_conversation_moves_back_to_the_server_it_left() {
     let log = at_b_bob.entries().await.unwrap();
     assert_eq!(at_a_alice.entries().await.unwrap(), log);
     assert_eq!(messages(a, back).await, messages(b, id).await);
-    let files: Vec<i64> = sqlx::query_scalar("SELECT space FROM blobs")
+    let files: Vec<i64> = sqlx::query_scalar("SELECT space FROM blobs WHERE NOT doomed")
         .fetch_all(&a.pool)
         .await
         .unwrap();
@@ -399,13 +401,7 @@ async fn a_copy_takes_no_file_of_another_conversation() {
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
     };
-    assert!(
-        a.app
-            .media
-            .store_copy(other, &listed, &[1; 4], None)
-            .await
-            .unwrap()
-    );
+    bring(a, other, &listed, &[1; 4]).await;
     let holder: i64 =
         sqlx::query_scalar("SELECT space FROM blobs WHERE id = decode(repeat('07', 16), 'hex')")
             .fetch_one(&a.pool)
@@ -1071,13 +1067,7 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
     };
-    assert!(
-        a.app
-            .media
-            .store_copy(other, &listed, &[1; 4], None)
-            .await
-            .unwrap()
-    );
+    bring(a, other, &listed, &[1; 4]).await;
     let file: (i64, Option<i64>) = sqlx::query_as(
         "SELECT space, message FROM blobs WHERE id = decode(repeat('07', 16), 'hex')",
     )
@@ -1095,13 +1085,7 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
         .execute(&a.pool)
         .await
         .unwrap();
-    let media = &a.app.media;
-    assert!(
-        media
-            .store_copy(other, &listed, &[1; 4], None)
-            .await
-            .unwrap()
-    );
+    bring(a, other, &listed, &[1; 4]).await;
     let file: (i64, Option<i64>) = sqlx::query_as(
         "SELECT space, message FROM blobs WHERE id = decode(repeat('07', 16), 'hex')",
     )
@@ -1118,11 +1102,13 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     let all = servers(&[A]).await;
     let a = &all[0];
     let chat = conversation(a).await;
-    stored_traffic(a, chat.space, 100, 7).await;
-    // The earlier copy is deleted as drop_copy deletes it: row, then messages.
+    stored_file(a, chat.space).await;
+    // The earlier copy is deleted as drop_copy deletes it: row, then messages;
+    // all in one, so the sweep at the server's start can't come between.
+    let mut tx = a.pool.begin().await.unwrap();
     sqlx::query("DELETE FROM spaces WHERE id = $1")
         .bind(chat.space as i64)
-        .execute(&a.pool)
+        .execute(&mut *tx)
         .await
         .unwrap();
     for t in [
@@ -1134,7 +1120,7 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     ] {
         sqlx::query(t)
             .bind(chat.space as i64)
-            .execute(&a.pool)
+            .execute(&mut *tx)
             .await
             .unwrap();
     }
@@ -1146,7 +1132,7 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     .bind(other as i64)
     .bind(chat.bob.id().as_bytes().as_slice())
     .bind([1u8; 32].as_slice())
-    .execute(&a.pool)
+    .execute(&mut *tx)
     .await
     .unwrap();
     sqlx::query(
@@ -1155,7 +1141,7 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     )
     .bind(other as i64)
     .bind([1u8; 32].as_slice())
-    .execute(&a.pool).await.unwrap();
+    .execute(&mut *tx).await.unwrap();
     let listed = pb::PeerBlob {
         id: vec![7; 16],
         channel: 5,
@@ -1166,13 +1152,12 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
     };
-    assert!(
-        a.app
-            .media
-            .store_copy(other, &listed, &[1; 4], None)
-            .await
-            .unwrap()
-    );
+    let media = &a.app.media;
+    let noted = media.note_missing(&mut tx, other, &listed).await;
+    assert_eq!(noted.unwrap(), Noted::Missing);
+    tx.commit().await.unwrap();
+    let stored = media.store_copy(other, &listed, &[1; 4], None).await;
+    assert_eq!(stored.unwrap(), CopiedFile::Stored);
     let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
         .fetch_all(&a.pool)
         .await

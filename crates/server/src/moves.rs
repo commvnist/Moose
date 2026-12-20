@@ -59,6 +59,7 @@ use crate::App;
 use crate::community::Failure;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
+use crate::media::{CopiedFile, Noted, lacked};
 use crate::peer::{self, PullError};
 
 /// Copies one process runs at once.
@@ -99,6 +100,9 @@ const REFUSAL_KEPT_SECONDS: i32 = 3600;
 pub(crate) const NETWORK_REFUSAL_KEPT_SECONDS: i32 = 7 * 24 * 3600;
 pub(crate) const TOO_LARGE: &str =
     "This conversation is larger than this server takes from another server.";
+const OUT_OF_SPACE: &str =
+    "This server has no room for this conversation's files. Its operator can make some.";
+const FILE_TOO_LARGE: &str = "This conversation has a file larger than this server takes.";
 const COULD_NOT_COPY: &str = "This server couldn't copy the conversation from its server.";
 const TOO_SLOW: &str = "Copying this conversation from its server took too long. Try again later.";
 /// How long one request to the old hub may take, and one file's: each
@@ -230,7 +234,7 @@ pub(crate) async fn start(
     let grant = grant
         .cloned()
         .filter(|g| own_grant(g, &session.identity, &from, space, &app.config.domain));
-    if let Some(state) = current(app, &from, space, &root).await? {
+    if let Some(state) = current(app, &from, space, &root, replica).await? {
         return Ok(state);
     }
     // Space 0 is `from`'s community, which only the servers its log names
@@ -324,7 +328,7 @@ pub(crate) async fn keep_for_network(
     if i64::try_from(space).is_err() {
         return Err(ApiError::malformed().into());
     }
-    if let Some(state) = current(app, peer, space, &root).await? {
+    if let Some(state) = current(app, peer, space, &root, true).await? {
         return Ok(state);
     }
     refused_lately(app, peer, space, NETWORK_REFUSAL_KEPT_SECONDS).await?;
@@ -472,7 +476,7 @@ async fn begin(
     }
     let Some(id) = insert(app, account, &source, root, state, entries).await? else {
         // Another request started it first.
-        return Ok(current(app, &source.from, source.space, root)
+        return Ok(current(app, &source.from, source.space, root, replica)
             .await?
             .unwrap_or(Asked {
                 id: 0,
@@ -520,12 +524,15 @@ async fn hosts_for_members(app: &App, granted: bool, state: &Community) -> bool 
 }
 
 /// How far a copy already asked for has got, taking over its copying if
-/// its copier stopped; `None` if none was asked for.
+/// its copier stopped; `None` if none was asked for. A replica is ready for
+/// a move only once it lacks no file, which its follower sees to; refused
+/// where this server has no room for them.
 async fn current(
     app: &Arc<App>,
     from: &Host,
     space: u64,
     root: &[u8; 32],
+    replica: bool,
 ) -> Result<Option<Asked>, Failure> {
     let row: Option<(i64, bool, bool, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT id, landed, copied_at IS NOT NULL, moved_root FROM spaces
@@ -550,9 +557,30 @@ async fn current(
         Stage::Landed
     } else {
         resume(app, id).await?;
-        if copied { Stage::Ready } else { Stage::Copying }
+        if copied && (replica || !lacks_now(app, id).await?) {
+            Stage::Ready
+        } else {
+            Stage::Copying
+        }
     };
     Ok(Some(Asked { id, stage }))
+}
+
+/// Whether copy `id` lacks files, refused where this server can't take
+/// them as it is.
+async fn lacks_now(app: &App, id: u64) -> Result<bool, Failure> {
+    let lacking = app.media.lacking(id).await;
+    let (files, bytes, largest) = lacking.map_err(ServerError::from)?;
+    if files == 0 {
+        return Ok(false);
+    }
+    if largest > app.media.max_sealed() {
+        return Err(refused(ErrorCode::NotPermitted, FILE_TOO_LARGE));
+    }
+    if !app.media.has_room(bytes).await.map_err(ServerError::from)? {
+        return Err(refused(ErrorCode::Unavailable, OUT_OF_SPACE));
+    }
+    Ok(true)
 }
 
 /// Takes over copying space `id` if its copier stopped and a copy may
@@ -998,9 +1026,16 @@ pub(crate) struct Copied {
     /// Where it lands: once the log names it, the old hub takes no more
     /// writes, and what it stored before is copied whole.
     pub here: Hub,
+    /// Whether it may lack files of messages it holds ([`fetch_missing`]).
+    pub lacks: bool,
 }
 
 impl Copied {
+    /// Whether the conversation's move names this copy.
+    fn named(&self) -> bool {
+        self.state.hub.as_ref() == Some(&self.here)
+    }
+
     /// Counts what was just stored, refusing past the bounds: those of a
     /// copy, or twice them once its move names this server, so writes
     /// made while the copy waited for its move still land and a hub
@@ -1008,7 +1043,7 @@ impl Copied {
     fn charge(&mut self, max_bytes: u64, bytes: u64, messages: u64) -> Result<(), Copying> {
         self.bytes = self.bytes.saturating_add(bytes);
         self.messages = self.messages.saturating_add(messages);
-        let named = self.state.hub.as_ref() == Some(&self.here);
+        let named = self.named();
         let factor = if named { 2 } else { 1 };
         if self.bytes > max_bytes.saturating_mul(factor)
             || self.messages > MAX_MESSAGES * factor
@@ -1027,7 +1062,7 @@ impl Copied {
     /// for, unless its move already names this server.
     fn in_time(&self) -> Result<(), Copying> {
         let late = self.started.elapsed().unwrap_or_default() > COPY_WITHIN;
-        if late && !self.complete && self.state.hub.as_ref() != Some(&self.here) {
+        if late && !self.complete && !self.named() {
             return Err(Copying::TooLarge(TOO_SLOW));
         }
         Ok(())
@@ -1038,6 +1073,7 @@ impl Copied {
 async fn copy(app: &Arc<App>, source: &Source) -> Result<(), Copying> {
     let mut copied = load(app, source.id).await?;
     pass(app, source, &mut copied).await?;
+    fetch_lacked(app, source, &mut copied).await?;
     // Marked complete, unless its answer was withdrawn (`give_up`), which
     // is never given again: a kept copy's week ([`keep`]) counts from its
     // last answer, and an old hub asking again can't extend it.
@@ -1103,9 +1139,33 @@ pub(crate) async fn finish(
     tokio::time::sleep(GRACE).await;
     pass(app, source, copied).await?;
     fill_gaps(app, source, copied, checked).await?;
+    fetch_lacked(app, source, copied).await?;
     land(app, source, &copied.state).await?;
+    if copied.lacks {
+        tracing::error!(from = %source.from, space = source.id, "a conversation moved here without some of its files; they are fetched hourly for as long as its old server keeps them, a week: make room for files now");
+    }
     tracing::info!(from = %source.from, space = source.id, "a conversation moved here");
     Ok(())
+}
+
+/// Fetches what the copy lacks since an earlier pass. One whose move names
+/// it goes on without what can't be had now, as `copied.lacks` then says:
+/// the conversation has no other hub, so holding it back would keep
+/// everyone out of it, and it was whole when its old hub took the move.
+pub(crate) async fn fetch_lacked(
+    app: &App,
+    source: &Source,
+    copied: &mut Copied,
+) -> Result<(), Copying> {
+    if !copied.lacks {
+        return Ok(());
+    }
+    let lack = fetch_missing(app, source, Some(copied), 0, u64::MAX).await?;
+    copied.lacks = lack.is_some();
+    match lack {
+        Some(lack) if !source.replica && !copied.named() => Err(lack.unfinished()),
+        _ => Ok(()),
+    }
 }
 
 /// Replays the governance log a copy `id` stored, through entry
@@ -1150,19 +1210,23 @@ pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
     .bind(i(id))
     .fetch_all(&app.pool)
     .await?;
-    let (bytes, messages, started, complete): (i64, i64, i64, bool) = sqlx::query_as(
+    let (bytes, messages, started, complete, lacks): (i64, i64, i64, bool, bool) =
+        sqlx::query_as(concat!(
         "SELECT ((SELECT coalesce(sum(length(entry)), 0) FROM governance_log WHERE space = s.id)
               + (SELECT coalesce(sum(length(commit) + coalesce(length(welcome), 0)
                    + coalesce(length(tree), 0)), 0) FROM group_commits WHERE space = s.id)
               + (SELECT coalesce(sum(length(envelope)), 0) FROM messages WHERE space = s.id)
               + (SELECT coalesce(sum(size), 0) FROM blobs WHERE space = s.id))::bigint,
                 (SELECT count(*) FROM messages WHERE space = s.id),
-                extract(epoch FROM created_at)::bigint, copied_at IS NOT NULL
+                extract(epoch FROM created_at)::bigint, copied_at IS NOT NULL,
+                EXISTS (SELECT 1 FROM blobs WHERE space = s.id AND ",
+        lacked!(),
+        ")
          FROM spaces s WHERE id = $1",
-    )
-    .bind(i(id))
-    .fetch_one(&app.pool)
-    .await?;
+    ))
+        .bind(i(id))
+        .fetch_one(&app.pool)
+        .await?;
     Ok(Copied {
         state,
         messages_after: messages_after.map_or(0, u),
@@ -1175,6 +1239,7 @@ pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
             domain: app.config.domain.clone(),
             space: id,
         },
+        lacks,
     })
 }
 
@@ -1412,8 +1477,10 @@ pub(crate) async fn pass_messages(
     Ok(())
 }
 
-/// Stores a page of messages read after id `after` as they came, then
-/// the files they carry. Refused unless its ids are in order, in
+/// Stores a page of messages read after id `after` as they came, with a
+/// note of each file they carry, in one transaction, then fetches the
+/// files: a copy stopped anywhere knows which it lacks
+/// ([`fetch_missing`]). Refused unless its ids are in order, in
 /// (`after`, `through`], and within what this server gives out
 /// ([`id_ceiling`]): they keep their ids here, and the server's message
 /// id sequence is moved past them when the copy lands.
@@ -1434,6 +1501,22 @@ async fn store_messages(
             "a page of messages after id {after} isn't in order or doesn't end at its id {}",
             page.through
         )));
+    }
+    let carried = |b: &pb::PeerBlob| {
+        b.id.len() == 16
+            && b.read_hash.len() == 32
+            && b.size > 0
+            && i64::try_from(b.size).is_ok()
+            && page
+                .messages
+                .binary_search_by_key(&b.message, |m| m.id)
+                .is_ok()
+    };
+    let most = page.messages.len() * crate::media::MAX_ATTACHMENTS;
+    if page.blobs.len() > most || !page.blobs.iter().all(carried) {
+        return Err(Copying::Refused(
+            "a file listed with a page of messages is malformed or none of them carries it".into(),
+        ));
     }
     let ceiling = id_ceiling(&mut tx).await?;
     if page.through > ceiling {
@@ -1464,13 +1547,31 @@ async fn store_messages(
         .rows_affected();
         copied.charge(max_bytes, m.envelope.len() as u64 * stored, stored)?;
     }
-    tx.commit().await?;
     for blob in &page.blobs {
-        copied.charge(max_bytes, blob.size, 0)?;
-        progress(app, source, copied).await?;
-        copy_blob(app, source, blob).await?;
+        match app.media.note_missing(&mut tx, source.id, blob).await? {
+            Noted::Missing => copied.charge(max_bytes, blob.size, 0)?,
+            Noted::Known => {}
+            Noted::Busy => {
+                return Err(Copying::Unreachable(
+                    "a file of an earlier copy is being deleted here".into(),
+                ));
+            }
+        }
     }
-    Ok(())
+    tx.commit().await?;
+    if page.blobs.is_empty() {
+        return Ok(());
+    }
+    match fetch_missing(app, source, Some(copied), after, page.through).await? {
+        // A replica's later messages are worth keeping without a file, and a
+        // copy its move names is the conversation now.
+        Some(_) if source.replica || copied.named() => {
+            copied.lacks = true;
+            Ok(())
+        }
+        Some(lack) => Err(lack.unfinished()),
+        None => Ok(()),
+    }
 }
 
 /// Fetches each message the old hub lists after `after` that the copy
@@ -1550,17 +1651,87 @@ async fn fetch_run(
     Ok(())
 }
 
-/// Copies one file a copied message carries.
-async fn copy_blob(app: &App, source: &Source, blob: &pb::PeerBlob) -> Result<(), Copying> {
-    if blob.id.len() != 16 || blob.size == 0 || blob.size > app.media.max_sealed() {
-        return Err(Copying::Refused(
-            "a file is larger than this server takes".into(),
-        ));
+/// Why a copy still lacks a file.
+#[derive(Debug)]
+pub(crate) enum Lack {
+    /// This server doesn't take it, for now or ever: the reason, a sentence
+    /// for people.
+    Here(&'static str),
+    /// Its hub didn't give it, though it answers otherwise.
+    There(String),
+}
+
+impl Lack {
+    /// What a copy comes to that its move doesn't name yet: its hub still
+    /// holds everything, so it waits or is given up, and is never called
+    /// complete.
+    fn unfinished(self) -> Copying {
+        match self {
+            Lack::Here(reason) => Copying::TooLarge(reason),
+            Lack::There(why) => Copying::Unreachable(why),
+        }
+    }
+}
+
+/// Fetches the files `source`'s copy lacks of its messages after `after`
+/// through `through`; why it still lacks any, if it does. A file its hub no
+/// longer has is lacked no more. `copied` is the copy while its copier
+/// holds it, none once it landed.
+pub(crate) async fn fetch_missing(
+    app: &App,
+    source: &Source,
+    copied: Option<&Copied>,
+    after: u64,
+    through: u64,
+) -> Result<Option<Lack>, Copying> {
+    let (mut lack, mut after) = (None, after);
+    loop {
+        let missing = app.media.missing(source.id, after, through).await?;
+        let Some(last) = missing.last() else {
+            return Ok(lack);
+        };
+        after = last.message;
+        for blob in &missing {
+            match copied {
+                Some(copied) => progress(app, source, copied).await?,
+                None => {
+                    sqlx::query("UPDATE spaces SET progress_at = now() WHERE id = $1")
+                        .bind(i(source.id))
+                        .execute(&app.pool)
+                        .await?;
+                }
+            }
+            if let Some(why) = fetch_file(app, source, blob).await? {
+                let file: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
+                tracing::warn!(?why, from = %source.from, space = source.id, message = blob.message, file, "a copied message still lacks one of its files");
+                if let Lack::There(_) = why {
+                    // Unless it is the hub that doesn't answer, not the file.
+                    let _: pb::PeerGroups = pull(app, source, &source.path("groups")).await?;
+                }
+                lack = Some(why);
+            }
+        }
+    }
+}
+
+/// Fetches one file a copy lacks; why it still does, if so.
+async fn fetch_file(
+    app: &App,
+    source: &Source,
+    blob: &pb::PeerBlob,
+) -> Result<Option<Lack>, Copying> {
+    if blob.size > app.media.max_sealed() {
+        return Ok(Some(Lack::Here(FILE_TOO_LARGE)));
+    }
+    let given_way = given_way(app, source, blob).await?;
+    // One passing from a space here takes no room.
+    if given_way.is_none() && !app.media.has_room(blob.size).await? {
+        return Ok(Some(Lack::Here(OUT_OF_SPACE)));
     }
     let hex: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
     let path = source.path(&format!("blobs/{hex}"));
     let max = usize::try_from(blob.size).unwrap_or(usize::MAX);
-    let bytes = peer::pull_bytes(
+    let bytes = match peer::pull_bytes(
         app,
         &source.from,
         &path,
@@ -1568,27 +1739,82 @@ async fn copy_blob(app: &App, source: &Source, blob: &pb::PeerBlob) -> Result<()
         FILE_TIMEOUT,
         max,
     )
-    .await?;
-    if bytes.len() as u64 != blob.size {
-        return Err(Copying::Refused("a file isn't the size listed".into()));
-    }
-    // The file passes from the space here that gave way to this very hub,
-    // which just sent it, so no copy given up later takes the last of it.
+    .await
+    {
+        Ok(bytes) if bytes.len() as u64 == blob.size => bytes,
+        Ok(_) => return Ok(Some(Lack::There("a file isn't the size listed".into()))),
+        Err(PullError::Refused { code, .. }) if code == "NOT_FOUND" => {
+            tracing::info!(from = %source.from, space = source.id, message = blob.message, file = hex, "a copied message's file is gone at its hub");
+            app.media.not_missing(source.id, &blob.id).await?;
+            return Ok(None);
+        }
+        Err(e) => return Ok(Some(Lack::There(e.to_string()))),
+    };
+    let stored = app.media.store_copy(source.id, blob, &bytes, given_way);
+    Ok(match stored.await? {
+        CopiedFile::Stored | CopiedFile::NotMissing => None,
+        CopiedFile::NoRoom => Some(Lack::Here(OUT_OF_SPACE)),
+    })
+}
+
+/// The space here file `blob` may pass from once its bytes came: the one
+/// that gave way to this very hub, so no copy given up later takes the last
+/// of it.
+async fn given_way(
+    app: &App,
+    source: &Source,
+    blob: &pb::PeerBlob,
+) -> Result<Option<u64>, ServerError> {
     let holder: Option<i64> =
-        sqlx::query_scalar("SELECT space FROM blobs WHERE id = $1 AND space <> $2")
+        sqlx::query_scalar("SELECT space FROM blobs WHERE id = $1 AND space <> $2 AND complete")
             .bind(&blob.id)
             .bind(i(source.id))
             .fetch_optional(&app.pool)
             .await?;
-    let given_way = match holder.map(u) {
+    Ok(match holder.map(u) {
         Some(holder) if given_way_to(app, holder).await? == Some(source.hub()) => Some(holder),
         _ => None,
-    };
-    let stored = app.media.store_copy(source.id, blob, &bytes, given_way);
-    if !stored.await? {
-        return Err(Copying::Refused(
-            "this server is out of space for files".into(),
-        ));
+    })
+}
+
+/// Fetches, for conversations hosted here, the files they still lack from
+/// the server they came from: one that failed over holds what its replica
+/// lacked, and one that moved what was sent just before it and found no
+/// room. Their old hub keeps them for a week after it learns of the move.
+/// Each space once an hour, by one process.
+pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
+    for id in app.media.hosted_lacking().await? {
+        let claimed: Option<(String, i64)> = sqlx::query_as(
+            "UPDATE spaces SET progress_at = now() WHERE id = $1 AND landed AND moved_from IS NOT NULL
+               AND (progress_at IS NULL OR progress_at < now() - interval '50 minutes')
+             RETURNING moved_from, moved_space",
+        )
+        .bind(id)
+        .fetch_optional(&app.pool)
+        .await?;
+        let Some((from, space)) = claimed else {
+            continue;
+        };
+        let from = Host::parse(&from)
+            .map_err(|_| ServerError::Corrupt(format!("space {id} came from a bad domain")))?;
+        let source = Source {
+            id: u(id),
+            from,
+            space: u(space),
+            copier: [0; 16],
+            replica: false,
+            grant: None,
+        };
+        match fetch_missing(app, &source, None, 0, u64::MAX).await {
+            Ok(None) => {
+                tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
+            }
+            Ok(Some(_)) => {}
+            Err(Copying::Server(e)) => return Err(e),
+            Err(e) => {
+                tracing::warn!(error = %e, from = %source.from, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");
+            }
+        }
     }
     Ok(())
 }
@@ -1901,8 +2127,8 @@ pub struct MovedFrom {
 }
 
 /// `GET /v1/peer/moves/{space}?from={id}`: whether the copy of the
-/// asking server's space `from`, held here as `space`, is complete and its
-/// copier alive (a replica's follower, any process's, always is); answered
+/// asking server's space `from`, held here as `space`, is complete, lacks no
+/// file, and its copier alive (a replica's follower, any process's, always is); answered
 /// only to that server, and noted (`ready_at`).
 pub async fn ready(
     State(app): State<Arc<App>>,
@@ -1917,12 +2143,16 @@ pub async fn ready(
     let peer = peer::authenticate(&app, ip, "GET", path, &headers, &[]).await?;
     // Noted, so the copy is never dropped while a move this answer lets
     // through may yet be stored (`give_up`).
-    let head: Option<(Option<i64>, Option<Vec<u8>>)> = sqlx::query_as(
+    let head: Option<(Option<i64>, Option<Vec<u8>>)> = sqlx::query_as(concat!(
         "UPDATE spaces s SET ready_at = now()
          WHERE id = $1 AND moved_from = $2 AND moved_space = $3 AND copied_at IS NOT NULL
            AND (landed OR replica OR progress_at > now() - make_interval(secs => $4))
+           AND (landed OR NOT EXISTS (SELECT 1 FROM blobs
+                WHERE space = s.id AND ",
+        lacked!(),
+        "))
          RETURNING (SELECT max(sequence) FROM governance_log g WHERE g.space = s.id), moved_grant",
-    )
+    ))
     .bind(i(space))
     .bind(peer.to_string())
     .bind(i(q.from))

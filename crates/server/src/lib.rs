@@ -722,6 +722,17 @@ pub async fn serve(
             }
         }
     });
+    // Apart from the hourly upkeep, which no slow old hub may hold up.
+    let fetching = app.clone();
+    let lacking = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            if let Err(e) = moves::fetch_lacking(&fetching).await {
+                tracing::warn!(error = %e, "fetching files conversations hosted here lack failed; retrying in an hour");
+            }
+        }
+    });
     // Replicas kept here, followed by every process.
     let replicas = tokio::spawn(replicas::follow(app.clone()));
     // The servers each failover that landed here names, told until each
@@ -764,6 +775,7 @@ pub async fn serve(
     bus::leave(&app_for_leave).await;
     expiry.abort();
     copies.abort();
+    lacking.abort();
     replicas.abort();
     telling.abort();
     networking.abort();

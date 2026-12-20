@@ -54,6 +54,9 @@ const HEADS_PAGE: usize = 100;
 /// The longest wait before a hub that failed is asked again.
 const MOST_BACKOFF: Duration = Duration::from_secs(300);
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the files a replica lacks are tried again, at most: without
+/// room for one, its hub isn't asked.
+const FETCH_EVERY: Duration = Duration::from_secs(60);
 
 /// Answers `KeepReplica`: starts the copy on first asking, and says how
 /// far it got.
@@ -94,6 +97,8 @@ struct Followed {
     /// Every message the hub listed up to this id is held here.
     checked: u64,
     counted_at: Instant,
+    /// When the files it lacks were last tried.
+    fetched_at: Instant,
     failures: u32,
     retry_at: Option<Instant>,
     /// How far the hub said it got this round, if it said.
@@ -135,6 +140,11 @@ impl Followed {
         }
         let (at, id) = *self.marks.front()?;
         (now.duration_since(at) >= SETTLE && id > self.checked).then_some(id)
+    }
+
+    /// Whether it lacks files that are due another try.
+    fn lacks_due(&self, app: &App) -> bool {
+        self.copied.lacks && self.fetched_at.elapsed() >= FETCH_EVERY.min(app.config.recount_every)
     }
 
     fn failed(&mut self, now: Instant) {
@@ -238,6 +248,7 @@ async fn round(
                 copied,
                 checked: checked as u64,
                 counted_at: now,
+                fetched_at: now,
                 failures: 0,
                 retry_at: None,
                 head: None,
@@ -298,6 +309,7 @@ async fn round(
                 if behind
                     || f.settled(now).is_some()
                     || f.counted_at.elapsed() >= app.config.recount_every
+                    || f.lacks_due(app)
                 {
                     due.push(*id);
                 }
@@ -367,6 +379,10 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             .execute(&app.pool)
             .await?;
             f.checked = settled;
+        }
+        if f.lacks_due(app) {
+            moves::fetch_lacked(app, &f.source, &mut f.copied).await?;
+            f.fetched_at = Instant::now();
         }
         Ok::<_, Copying>(())
     };
