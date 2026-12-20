@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::*;
 use comvoip_client::{
-    Engine, Event, Intent, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, ThreadRef, Trust,
-    rich,
+    Engine, Event, Intent, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place, ThreadRef,
+    Trust, rich,
 };
 use tokio::sync::mpsc;
 
@@ -3753,6 +3753,7 @@ async fn a_device_whose_packages_the_sweep_deleted_reads_again_once_its_member_i
 /// A member whose app does with the groups as it likes: raw requests, and
 /// the core's MLS.
 struct Meddler {
+    id: PublicKey,
     raw: Client,
     device: comvoip_core::encryption::Device,
     group: Option<comvoip_core::encryption::Group>,
@@ -3780,6 +3781,7 @@ impl Meddler {
         beside.at_head(raw.head().await.sequence).await;
         beside.send(channel, "hello").await;
         let mut this = Self {
+            id: who.id(),
             raw,
             device,
             group: None,
@@ -3900,6 +3902,20 @@ impl Meddler {
     }
 }
 
+/// What `peer` was told keeps it out of `channel`, in order, and who was
+/// named for taking it out, and for how many times.
+fn told_of_place(peer: &Peer, channel: u64) -> (Vec<Place>, Vec<(PublicKey, usize)>) {
+    let places = peer.events.iter().filter_map(|e| match e {
+        Event::Place { channel: c, place } if *c == channel => Some(place.clone()),
+        _ => None,
+    });
+    let named = peer.events.iter().filter_map(|e| match e {
+        Event::TakenOut { by, times, .. } => Some((*by, *times)),
+        _ => None,
+    });
+    (places.collect(), named.collect())
+}
+
 /// Lets `secs` pass on each peer's clock, as both run on.
 async fn pass(a: &mut Peer, b: &mut Peer, secs: u64) {
     a.clock_ahead_ms += secs * 1000;
@@ -3928,6 +3944,7 @@ async fn a_device_a_member_took_out_is_back_within_seconds_and_is_heard() {
             owner_peer.double.commits, before,
             "a renewal it can read by"
         );
+        assert_eq!(told_of_place(&owner_peer, general), (vec![], vec![]));
         meddler.renew(general, device, &package, welcome).await;
         pass(&mut owner_peer, &mut bob_peer, 1).await;
         bob_peer.send(general, "while out").await;
@@ -3939,6 +3956,14 @@ async fn a_device_a_member_took_out_is_back_within_seconds_and_is_heard() {
         assert!(missed.history);
         alongside(&mut bob_peer, owner_peer.send(general, "back")).await;
         alongside(&mut owner_peer, bob_peer.text(general, "back")).await;
+        // Out too shortly to say so; the second time, by whom.
+        assert_eq!(
+            told_of_place(&owner_peer, general),
+            (vec![], vec![(meddler.id, 2)])
+        );
+        for peer in [&owner_peer, &bob_peer] {
+            assert!(!told_unopened(peer), "{:?}", peer.events);
+        }
     }
 }
 
@@ -3964,9 +3989,14 @@ async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() 
         bob_peer.clock_ahead_ms = 40_000;
         bob_peer.run_for(Duration::from_secs(1)).await;
         assert_eq!(bob_peer.double.commits, 0, "a member has its turn first");
+        assert_eq!(told_of_place(&bob_peer, general).0, [Place::Out]);
         bob_peer.clock_ahead_ms = 60_000;
         bob_peer.ready(general).await;
         bob_peer.send(general, "alone").await;
+        assert_eq!(
+            told_of_place(&bob_peer, general),
+            (vec![Place::Out, Place::In], vec![])
+        );
 
         let engine = owner_peer.engine;
         let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
@@ -4041,8 +4071,12 @@ async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection(
             true => set_up().await,
             false => set_up_per_channel().await,
         };
-        // Someone lists Bob's device before he joins.
-        let (lister, bob) = (Person::new(), Person::new());
+        // Someone lists Bob's device before he joins. Whose it is to an app
+        // that starts with both in the log goes by their keys' order.
+        let mut people = [Person::new(), Person::new()];
+        people.sort_by_key(|p| p.id().to_vec());
+        let [lister, bob] = people;
+        let (lister, bob) = if shared { (lister, bob) } else { (bob, lister) };
         let (mut raw, _) = Client::login(&server, &lister).await;
         let entry = raw.entry(&lister.identity, join(&lister, b"welcome")).await;
         raw.submit(entry).await.unwrap();
@@ -4057,12 +4091,23 @@ async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection(
             pass(&mut owner_peer, &mut bob_peer, secs).await;
         }
         assert_eq!(bob_peer.double.commits, 0);
+        let contested = |by| Place::Contested { by };
+        let by_lister = contested(vec![lister.id()]);
+        assert_eq!(
+            told_of_place(&bob_peer, general).0,
+            std::slice::from_ref(&by_lister)
+        );
 
         // Its listing gone, he is in by coming back.
         let entry = raw
             .entry(&lister.identity, Change::Leave(pb::Leave {}))
             .await;
         raw.submit(entry).await.unwrap();
+        pass(&mut owner_peer, &mut bob_peer, 1).await;
+        assert_eq!(
+            told_of_place(&bob_peer, general).0,
+            [by_lister, contested(vec![])]
+        );
         take_out(&server, &owner, &bob, 0, Gone::Left).await;
         let again = Intent::Join {
             invite_code: b"again".to_vec(),
@@ -4111,6 +4156,8 @@ async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
     }
     assert_eq!(owner_peer.double.commits, before);
     assert!(!owner_peer.heard("going on"));
+    let places = told_of_place(&owner_peer, general).0;
+    assert_eq!(places, [Place::Out, Place::Waiting]);
 
     // What it held still opens what was said before, once it is in again.
     let package = meddler.claim(device).await;
@@ -4118,6 +4165,46 @@ async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
     pass(&mut owner_peer, &mut bob_peer, 1).await;
     bob_peer.send(general, "in again").await;
     alongside(&mut bob_peer, owner_peer.text(general, "in again")).await;
+}
+
+/// The owner's app takes Bob's running phone out and adds it again each
+/// time he comes back by his laptop, as it must.
+#[tokio::test]
+async fn nobody_is_named_for_adding_a_returned_members_device_anew() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
+    let laptop_keys = || keys_for(&bob, &bob.device, document.clone());
+    let mut laptop = Peer::connect(&server, laptop_keys(), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_keys = keys_for(&bob, &phone_key, document.clone());
+    let mut phone = Peer::connect(&server, phone_keys, Intent::SignIn).await;
+    alongside(&mut owner_peer, phone.ready(general)).await;
+    for round in 0..3 {
+        drop(laptop);
+        if round == 0 {
+            take_out(&server, &owner, &bob, 0, Gone::Kicked).await;
+        } else {
+            let mut raw = Client::login(&server, &owner).await.0;
+            let member = bob.id().to_vec();
+            let kick = raw.entry(&owner.identity, Change::Kick(pb::Kick { member }));
+            let kick = kick.await;
+            raw.submit(kick).await.unwrap();
+        }
+        phone.run_through_closes(Duration::from_secs(1)).await;
+        let again = Intent::Join {
+            invite_code: b"again".to_vec(),
+        };
+        laptop = Peer::connect(&server, laptop_keys(), again).await;
+        alongside(&mut owner_peer, laptop.ready(general)).await;
+        let closed = phone.run_through_closes(Duration::from_secs(1));
+        alongside(&mut owner_peer, closed).await;
+        let text = format!("round {round}");
+        owner_peer.send(general, &text).await;
+        alongside(&mut owner_peer, phone.text(general, &text)).await;
+    }
+    assert_eq!(told_of_place(&phone, general).1, []);
 }
 
 #[tokio::test]

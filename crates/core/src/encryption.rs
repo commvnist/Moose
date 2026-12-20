@@ -1021,13 +1021,14 @@ impl Device {
     /// Applies another member's commit, if the head it names is no older
     /// than the group's, replays in this device's log, and entitles every
     /// device of the resulting group. `readers` must answer only for the
-    /// head it is given, never for an older one.
+    /// head it is given, never for an older one. Returns the identity whose
+    /// device made the commit.
     pub fn process_commit(
         &self,
         group: &mut Group,
         commit: &[u8],
         readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
-    ) -> Result<(), EncryptionError> {
+    ) -> Result<PublicKey, EncryptionError> {
         let message =
             MlsMessageIn::tls_deserialize_exact(commit).map_err(|_| EncryptionError::Malformed)?;
         let protocol = message
@@ -1039,6 +1040,16 @@ impl Device {
             .map_err(mls)?;
         // Verified: inside the committer's signature, which OpenMLS checked.
         let aad = processed.aad().to_vec();
+        let Sender::Member(leaf) = *processed.sender() else {
+            return Err(EncryptionError::Malformed);
+        };
+        let committer = group
+            .mls
+            .member_at(leaf)
+            .ok_or(EncryptionError::Malformed)?;
+        let (by, _) = self
+            .verified
+            .leaf_owner(&committer.credential, &committer.signature_key)?;
         let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
             return Err(EncryptionError::Malformed);
         };
@@ -1092,7 +1103,7 @@ impl Device {
         if group.mls.is_active() {
             group.keep_epoch_key(&self.provider)?;
         }
-        Ok(())
+        Ok(by)
     }
 
     /// Seals `content` in the channel the group is named by, at its

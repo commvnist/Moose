@@ -1150,6 +1150,15 @@ type EngineEvent =
   | { type: "changed" }
   | { type: "ready"; channel: number }
   | { type: "historyRead"; channel: number; newest: number | null }
+  /// What keeps this device out of a channel it may read: "in" for nothing,
+  /// "out" while it is being let back in, "waiting" once that takes someone
+  /// else online, "contested" while the members `by` list the device as
+  /// theirs (none: they did, and this member has to join again).
+  | { type: "place"; channel: number; place: "in" | "out" | "waiting" }
+  | { type: "place"; channel: number; place: "contested"; by: string[] }
+  /// This device is back in `channels`, which the app of `by` took it out
+  /// of `times` times within a day without a reason.
+  | { type: "takenOut"; channels: number[]; by: string; times: number }
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
   | { type: "uploadRefused"; handle: number; message: string }

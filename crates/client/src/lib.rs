@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use catch_up::Gossip;
 pub use comvoip_core::gossip::Trust;
 pub use moderation::{Report, Reported};
+pub use place::Place;
 use place::{Outside, Restarts};
 use trust::Attestations;
 
@@ -328,6 +329,17 @@ pub enum Event {
     CommunityChanged,
     /// A channel's group holds this device: messages can be sent and read.
     ChannelReady { channel: Id },
+    /// What keeps this device out of a channel it may read, for the person
+    /// to see while it lasts; [`Place::In`] once nothing does.
+    Place { channel: Id, place: Place },
+    /// This device is back in `channels`, which the app of member `by` took
+    /// it out of `times` times within a day, none of them called for by the
+    /// log: either that app is broken or they mean to.
+    TakenOut {
+        channels: Vec<Id>,
+        by: PublicKey,
+        times: usize,
+    },
     /// A page of a channel's history was read, its messages (those that
     /// opened) shown before this. `newest` is the newest message id the
     /// page held, opened or not; `None` for an empty page.
@@ -1011,6 +1023,8 @@ struct Channel {
     /// The group carrying the channel follows the log; its history was
     /// asked for.
     ready: bool,
+    /// What the person was last told keeps this device out of it.
+    place: Place,
     /// How long this device was out of it, up to the end of the last
     /// connection ([`Outside`]).
     out_ms: u64,
@@ -5141,6 +5155,7 @@ impl Engine {
         for channel in changed {
             self.sync_channel(channel);
         }
+        self.tell_contested();
         // Who may be in a call may have changed.
         self.sync_calls();
         self.submit_next();
@@ -5381,6 +5396,7 @@ impl Engine {
             // Its group is kept: a later entry may give the view back
             // before any member's commit removes this device.
             self.outside_ended(slot);
+            self.tell_unlisted(&channels);
             return;
         }
         let s = self.slots.entry(slot).or_default();
@@ -5566,32 +5582,36 @@ impl Engine {
                 .get_mut(&slot)
                 .and_then(|s| s.group.take())
                 .expect("checked above");
+            let before = group.head().map_or(0, |h| h.sequence);
             let result = self.device.process_commit(&mut group, &commit.commit, |h| {
                 self.slot_readers_at(slot, h.sequence)
                     .ok_or(EncryptionError::UnknownHead)
             });
             let s = self.slots.get_mut(&slot).expect("present");
             s.group = Some(group);
-            if let Err(e) = result {
-                // A group that replaced this one later on is joined; else
-                // this device replaces it, if it may send.
-                if let Some(later) = page
-                    .commits
-                    .iter()
-                    .rfind(|c| c.epoch > commit.epoch && replaces(slot, c))
-                {
-                    return self.group_replaced(slot, later);
+            let by = match result {
+                Ok(by) => by,
+                Err(e) => {
+                    // A group that replaced this one later on is joined; else
+                    // this device replaces it, if it may send.
+                    if let Some(later) = page
+                        .commits
+                        .iter()
+                        .rfind(|c| c.epoch > commit.epoch && replaces(slot, c))
+                    {
+                        return self.group_replaced(slot, later);
+                    }
+                    if self.may_commit(slot) {
+                        return self.replace_group(slot, page.epoch);
+                    }
+                    self.idle(slot);
+                    self.fail(
+                        Some(self.lead(slot)),
+                        format!("A change to this channel's encryption was refused ({e})."),
+                    );
+                    return Ok(());
                 }
-                if self.may_commit(slot) {
-                    return self.replace_group(slot, page.epoch);
-                }
-                self.idle(slot);
-                self.fail(
-                    Some(self.lead(slot)),
-                    format!("A change to this channel's encryption was refused ({e})."),
-                );
-                return Ok(());
-            }
+            };
             last = Some(commit.epoch);
             s.beyond = None;
             s.refusals = 0;
@@ -5605,6 +5625,7 @@ impl Engine {
                     .filter(|r| self.holds_me(r));
                 if let Some(readers) = readers {
                     self.taken_out(&group, &readers);
+                    self.note_taken_out(slot, by, before);
                 }
                 group.delete(&self.device)?;
                 self.unready(slot);
@@ -6091,7 +6112,7 @@ impl Engine {
         if !self.carries_all(slot) {
             return Ok(());
         }
-        self.outside_ended(slot);
+        self.inside(slot);
         let open: Vec<Id> = {
             let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
             self.slot_channels(slot)

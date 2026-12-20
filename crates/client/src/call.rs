@@ -637,7 +637,7 @@ impl Engine {
                 self.call_readers_at(channel, head)
             });
             match result {
-                Ok(()) => moved = true,
+                Ok(_) => moved = true,
                 Err(EncryptionError::UnknownHead) => {
                     behind = true;
                     break;

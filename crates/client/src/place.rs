@@ -26,6 +26,34 @@ const RESTART_WAITS_MS: [u64; 5] = [0, 5_000, 15_000, 30_000, 60_000];
 /// The waits begin anew once this long passed without a start.
 const RESTARTS_FORGOTTEN_MS: u64 = 60 * 60 * 1000;
 
+/// How long a device is out before the person is told: most are back
+/// sooner.
+const TOLD_AFTER_MS: u64 = 10_000;
+/// How long before they are told that it waits for someone else.
+const WAITING_AFTER_MS: u64 = 5 * 60 * 1000;
+/// How often within a day one member's app may take this device out before
+/// the person is told by whom: once can be a fault that is gone.
+const TAKEN_OUT_TOLD: usize = 2;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// What keeps this device out of a channel it may read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    /// Nothing, as far as the person need know.
+    #[default]
+    In,
+    /// It has no place in the channel's group for now, and is getting one.
+    Out,
+    /// Nor has it got one in minutes: somebody in the channel has to be
+    /// online to let it in.
+    Waiting,
+    /// Members' apps can't tell whose device it is, so none lets it in: the
+    /// members `by` list it as theirs. Once one is removed, or with `by`
+    /// empty, where they are gone, this member reads here again by leaving
+    /// and joining again.
+    Contested { by: Vec<PublicKey> },
+}
+
 /// How often the wait is saved while it lasts, so that an app opened for
 /// half a minute at a time gets to its end.
 const SAVED_EACH_MS: u64 = 5_000;
@@ -45,8 +73,12 @@ pub(crate) struct Outside {
     started: u64,
     /// It starts the group again once it has been out this long.
     start_at: Option<u64>,
-    /// When the wait is saved next.
+    /// When the wait is saved next, or there is more to tell.
     pub(crate) look_at: Option<u64>,
+    /// Who took this device out without a reason in the log, and when.
+    taken: Vec<(PublicKey, u64)>,
+    /// Told once this device is back: by whom, and how often.
+    untold: Option<(PublicKey, usize)>,
 }
 
 /// The starts of a slot's group by this device, lately.
@@ -82,13 +114,35 @@ impl Engine {
     /// then disagree on whose it is, for good, so one that starts a group
     /// only has it replaced: this device starts none.
     pub(crate) fn contested(&self) -> bool {
+        self.community
+            .as_ref()
+            .is_some_and(|c| self.contenders(c).next().is_some())
+    }
+
+    /// The other members of `c` who list this device as theirs.
+    fn contenders<'a>(&self, c: &'a Community) -> impl Iterator<Item = PublicKey> + use<'a> {
         let (me, device) = (self.identity(), self.device.device_key());
-        self.community.as_ref().is_some_and(|c| {
-            c.members.iter().any(|(who, member)| {
-                let listed = &member.identity.document().devices;
-                *who != me && listed.iter().any(|d| d.device_key == device)
-            })
+        c.members.iter().filter_map(move |(who, member)| {
+            let listed = &member.identity.document().devices;
+            (*who != me && listed.iter().any(|d| d.device_key == device)).then_some(*who)
         })
+    }
+
+    /// Whether another member listed this device as theirs at the log entry
+    /// `sequence` or has since.
+    fn contested_since(&self, sequence: u64) -> bool {
+        let (me, device) = (self.identity(), self.device.device_key());
+        // The only way into the log for its key is an entry that lists it,
+        // or ceases to.
+        let names = |entry: &Signed| {
+            entry.body.windows(32).any(|w| w == device.as_bytes())
+                && decode_entry(entry).is_some_and(|e| e.author != me.to_vec())
+        };
+        let after = usize::try_from(sequence).map_or(usize::MAX, |s| s.saturating_add(1));
+        let (until, since) = self.log.split_at(after.min(self.log.len()));
+        since.iter().any(names)
+            || (until.iter().any(names)
+                && Community::replay(until).is_ok_and(|c| self.contenders(&c).next().is_some()))
     }
 
     /// The connection to the hub ended: the time until the next doesn't
@@ -168,20 +222,84 @@ impl Engine {
         }
     }
 
-    /// This device is out of the slot's group: counts for how long,
-    /// and sets when to save that next.
+    /// `by`'s commit took this device out of the slot's group, which stood at
+    /// the log entry `before`, though the log entitles it: kept to tell the
+    /// person, unless there was a reason. A member who came back since has
+    /// their devices added anew, and an app may take a device that another
+    /// member lists for that member's.
+    pub(crate) fn note_taken_out(&mut self, slot: Id, by: PublicKey, before: u64) {
+        let me = self.identity();
+        let returned = self
+            .community
+            .as_ref()
+            .and_then(|c| c.members.get(&me))
+            .is_none_or(|m| m.joined_sequence > before);
+        if by == me || returned || self.contested_since(before) {
+            return;
+        }
+        let now = self.now_ms;
+        let out = &mut self.slots.entry(slot).or_default().outside;
+        out.taken.retain(|(_, at)| now < at + DAY_MS);
+        out.taken.push((by, now));
+        let times = out.taken.iter().filter(|(who, _)| *who == by).count();
+        if times >= TAKEN_OUT_TOLD {
+            out.untold = Some((by, times));
+        }
+    }
+
+    /// This device is out of the slot's group: counts for how long, tells
+    /// what keeps it out of the channels, if that changed, and sets when to
+    /// look again.
     fn still_outside(&mut self, slot: Id) {
+        let by: Vec<PublicKey> = self
+            .community
+            .iter()
+            .flat_map(|c| self.contenders(c))
+            .collect();
+        // Once that member is gone, the device stays nobody's to the server
+        // and the others' apps until its own joins again, whatever this app
+        // makes of it.
+        let me = self.identity();
+        let community = self.community.as_ref();
+        let joined = community
+            .and_then(|c| c.members.get(&me))
+            .map(|m| m.joined_sequence);
+        let contested = self.contested() || joined.is_some_and(|at| self.contested_since(at));
         let now = self.now_ms;
         let s = self.slots.entry(slot).or_default();
         s.outside.since.get_or_insert(now);
+        let out_ms = self.out_ms(slot);
         let waited = self.waited_ms(self.lead(slot));
         self.unsaved |= (SAVED_EACH_MS..=SAVED_UP_TO_MS).contains(&waited);
-        let next = (waited < SAVED_UP_TO_MS).then(|| SAVED_EACH_MS - waited % SAVED_EACH_MS);
+        let next = [
+            (out_ms < TOLD_AFTER_MS).then(|| TOLD_AFTER_MS - out_ms),
+            (out_ms < WAITING_AFTER_MS).then(|| WAITING_AFTER_MS - out_ms),
+            (waited < SAVED_UP_TO_MS).then(|| SAVED_EACH_MS - waited % SAVED_EACH_MS),
+        ];
         let s = self.slots.entry(slot).or_default();
-        s.outside.look_at = next.map(|after| now + after);
+        s.outside.look_at = next.into_iter().flatten().min().map(|after| now + after);
+        let place = if contested {
+            Place::Contested { by }
+        } else if out_ms < TOLD_AFTER_MS {
+            Place::In
+        } else if out_ms < WAITING_AFTER_MS {
+            Place::Out
+        } else {
+            Place::Waiting
+        };
         for channel in self.slot_channels(slot) {
-            // Where the wait is kept.
-            self.channels.entry(channel).or_default();
+            self.set_place(channel, &place);
+        }
+    }
+
+    fn set_place(&mut self, channel: Id, place: &Place) {
+        let ch = self.channels.entry(channel).or_default();
+        if ch.place != *place {
+            ch.place = place.clone();
+            self.events.push(Event::Place {
+                channel,
+                place: place.clone(),
+            });
         }
     }
 
@@ -197,6 +315,79 @@ impl Engine {
             .collect();
         for slot in slots {
             self.still_outside(slot);
+        }
+    }
+
+    /// The log moved: who lists this device may have changed.
+    pub(crate) fn tell_contested(&mut self) {
+        let told = |c: &Id| {
+            self.channels
+                .get(c)
+                .is_some_and(|ch| matches!(ch.place, Place::Contested { .. }))
+        };
+        let community = self.community.as_ref();
+        let listed = community.is_some_and(|c| self.contenders(c).next().is_some());
+        let slots: Vec<Id> = self
+            .slots
+            .iter()
+            .filter(|(slot, s)| {
+                (listed && s.group.is_none()) || self.slot_channels(**slot).iter().any(told)
+            })
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in slots {
+            let channels = self.slot_channels(slot);
+            if channels.iter().any(|&c| self.can_read(c)) {
+                self.still_outside(slot);
+            } else {
+                self.tell_unlisted(&channels);
+            }
+        }
+    }
+
+    /// The log gives this device no place in `channels`. Where this member
+    /// may view one and lists the device, that is because another member
+    /// listed it: once they are gone, apps give it to nobody until this
+    /// member comes back.
+    pub(crate) fn tell_unlisted(&mut self, channels: &[Id]) {
+        if !self.log_lists_this_device() {
+            return;
+        }
+        let me = self.identity();
+        let by: Vec<PublicKey> = self
+            .community
+            .iter()
+            .flat_map(|c| self.contenders(c))
+            .collect();
+        for &channel in channels {
+            let known = self.current_readers(channel).is_some();
+            let views = self.community.as_ref().is_some_and(|c| {
+                c.channel_permissions(&me, channel, self.now)
+                    .contains(Permissions::VIEW_CHANNEL)
+            });
+            if known && views {
+                self.set_place(channel, &Place::Contested { by: by.clone() });
+            }
+        }
+    }
+
+    /// The slot's group holds this device and follows the log.
+    pub(crate) fn inside(&mut self, slot: Id) {
+        let channels = self.slot_channels(slot);
+        for &channel in &channels {
+            self.set_place(channel, &Place::In);
+        }
+        self.outside_ended(slot);
+        let untold = self
+            .slots
+            .get_mut(&slot)
+            .and_then(|s| s.outside.untold.take());
+        if let Some((by, times)) = untold {
+            self.events.push(Event::TakenOut {
+                channels,
+                by,
+                times,
+            });
         }
     }
 
