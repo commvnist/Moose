@@ -731,25 +731,29 @@ impl HeldAnswers {
     }
 }
 
-/// The `Ready` answering `identity`'s opening of the conversation
+/// The `Ready` answering `session`'s opening of the conversation
 /// `community`, on a connection or through a relay. A failover's split
 /// (the side that superseded this copy, or the losing side to carry)
 /// holds member keys, names and roles, so only a member is told of it.
 pub(crate) async fn opened_ready(
     app: &App,
     community: &CommunityService,
-    identity: &PublicKey,
-    session: Vec<u8>,
+    session: &Session,
+    id: Vec<u8>,
 ) -> pb::Ready {
-    let member = community.is_member(identity).await;
+    let member = community.is_member(&session.identity).await;
+    let (last_resort_held, key_packages_held) =
+        crate::delivery::key_packages_held(&app.pool, community.space(), &session.device).await;
     pb::Ready {
-        session,
+        session: id,
         member,
         head: community.head().await,
         needs_founding: !community.is_founded().await,
         shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
         superseded: community.superseded().filter(|_| member),
         lost_branch: community.lost_side_to_carry().filter(|_| member),
+        last_resort_held,
+        key_packages_held,
     }
 }
 
@@ -930,6 +934,8 @@ async fn run(
     let mut returns = app.events.returns();
     let _connected = Connected::new(&app, session.identity).await;
     let member = app.community.is_member(&session.identity).await;
+    let (last_resort_held, key_packages_held) =
+        crate::delivery::key_packages_held(&app.pool, 0, &session.device).await;
     let ready = pb::Ready {
         session: session_id.to_vec(),
         member,
@@ -940,6 +946,8 @@ async fn run(
         // told only to members, as for a conversation (`opened_ready`).
         superseded: app.community.superseded().filter(|_| member),
         lost_branch: None,
+        last_resort_held,
+        key_packages_held,
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
@@ -1057,7 +1065,7 @@ async fn run(
                     } else {
                         opened.open(request.space);
                         let ready =
-                            opened_ready(&app, community, &session.identity, session_id.to_vec())
+                            opened_ready(&app, community, &session, session_id.to_vec())
                                 .await;
                         to.reply(request.request_id, Reply::Ready(ready))
                     };

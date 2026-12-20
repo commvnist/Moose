@@ -4463,3 +4463,24 @@ fn a_key_kept_before_vouchers_were_recorded_needs_texts_of_two_members_to_be_con
     carried.opened_with(5, KeyUsed::Held(0), &dave, true, true);
     assert!(confirmed(&carried));
 }
+
+#[test]
+fn key_packages_go_by_when_they_were_replaced_and_never_the_set_in_use() {
+    const DAY: u64 = 24 * 60 * 60;
+    let (now, month) = (1_000 * DAY, 970 * DAY);
+    let kept = |started: &[u64], sets| oldest_kept(started.to_vec(), sets, month, now);
+    // Away for 60 days, then a new set: what was sealed to the old one
+    // meanwhile can still be opened.
+    assert_eq!(kept(&[940 * DAY, now], 3), None);
+    // Both replaced over a month ago, the older of them goes.
+    assert_eq!(
+        kept(&[900 * DAY, 940 * DAY, 960 * DAY, now], 3),
+        Some(940 * DAY)
+    );
+    // The newest three and the one before them.
+    let daily: Vec<u64> = (990..=1_000).map(|d| d * DAY).collect();
+    assert_eq!(kept(&daily, 3), Some(997 * DAY));
+    // Made while the clock ran a year ahead: they push out none made since.
+    let ahead = [1_365 * DAY, 1_366 * DAY, 1_367 * DAY, 1_368 * DAY, now];
+    assert_eq!(kept(&ahead, 3), None);
+}

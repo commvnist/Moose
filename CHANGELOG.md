@@ -169,6 +169,9 @@ doesn't exist.
 - A message the app refused (a rule, slow mode, a pause) said "Sending"
   for ever. It says "Not sent" and keeps its words.
 - Two messages with the same words are told apart while they are sent.
+- **The app no longer gets slower each time it is opened.** Every opening
+  added keys to what a device saves with each message, and none were ever
+  removed. Devices that piled them up clear them when next opened.
 - With the app open in two tabs, a message waiting for a connection could be
   lost when the other tab saved. It stays, and trying it again from either
   tab never sends it twice, also where it had arrived after all.

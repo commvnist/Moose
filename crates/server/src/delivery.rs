@@ -1886,9 +1886,8 @@ pub fn check_key_packages(packages: &[Vec<u8>], last_resort: &[u8]) -> Result<()
 /// Stores `device`'s key packages, checked by [`check_key_packages`], in
 /// `tx`, keeping its newest 100. A last-resort package starts a new set: it
 /// replaces the one before, and the packages kept beside that one go. An
-/// app sends one with the set it publishes on each connection, and may be
-/// running without the state that holds the earlier sets' secrets. A
-/// device added by one of those can't open its welcome, and since the
+/// app sends one with each set it publishes, and may be running without
+/// the state that holds the earlier sets' secrets. A device added by one of those can't open its welcome, and since the
 /// group then holds it, no member adds it again.
 pub async fn store_key_packages(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1946,6 +1945,36 @@ pub async fn store_key_packages(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// What `space` holds of `device`'s packages for channel groups, as `Ready`
+/// tells it: the last-resort one's reference and how many others. Nothing
+/// when that can't be read, so the device publishes.
+pub async fn key_packages_held(
+    pool: &sqlx::PgPool,
+    space: u64,
+    device: &PublicKey,
+) -> (Vec<u8>, u32) {
+    let held: Result<(Option<Vec<u8>>, i64), _> = sqlx::query_as(
+        "SELECT (array_agg(package) FILTER (WHERE last_resort))[1], count(*) FILTER (WHERE NOT last_resort)
+         FROM key_packages WHERE space = $1 AND device_key = $2 AND NOT call",
+    )
+    .bind(i(space))
+    .bind(device.as_bytes().as_slice())
+    .fetch_one(pool)
+    .await;
+    match held {
+        Ok((last_resort, others)) => (
+            last_resort
+                .and_then(|p| comvoip_core::encryption::key_package_ref(&p))
+                .unwrap_or_default(),
+            u32::try_from(others).unwrap_or(u32::MAX),
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, space, "could not count a device's key packages");
+            (Vec::new(), 0)
+        }
+    }
 }
 
 /// Whether the asker's device may be in `channel`'s call now: a reader of a

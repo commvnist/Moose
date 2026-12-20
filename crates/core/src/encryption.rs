@@ -49,6 +49,7 @@ use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::signatures::{Signer, SignerError};
+use openmls_traits::storage::StorageProvider as _;
 use openmls_traits::types::SignatureScheme;
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
@@ -741,6 +742,82 @@ impl Device {
         MlsMessageOut::from(bundle.key_package().clone())
             .to_bytes()
             .map_err(mls)
+    }
+
+    /// The key packages whose secrets this device holds.
+    fn packages(&self) -> Result<Vec<KeyPackage>, EncryptionError> {
+        let values = self.provider.storage().values.read().expect("store lock");
+        values
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"KeyPackage"))
+            .map(|(_, value)| {
+                serde_json::from_slice::<KeyPackageBundle>(value)
+                    .map(KeyPackageBundle::into_key_package)
+                    .map_err(mls)
+            })
+            .collect()
+    }
+
+    /// Whether `reference` names the last-resort package of the newest set
+    /// this device made, with its present certificate and after `since`
+    /// (seconds): the set a server holds is then one this device can be
+    /// added by. One dated after `now` isn't the newest, but from while
+    /// this device's clock ran ahead.
+    pub fn newest_set_is(
+        &self,
+        reference: &[u8],
+        since: u64,
+        now: u64,
+    ) -> Result<bool, EncryptionError> {
+        let newest = self
+            .packages()?
+            .into_iter()
+            .filter(|p| p.last_resort() && p.life_time().not_before() <= now)
+            .max_by_key(|p| p.life_time().not_before());
+        let Some(package) = newest else {
+            return Ok(false);
+        };
+        Ok(package.life_time().not_before() >= since
+            && package.leaf_node().credential() == &self.credential().credential
+            && package
+                .hash_ref(self.provider.crypto())
+                .map_err(mls)?
+                .as_slice()
+                == reference)
+    }
+
+    /// Deletes the key packages older than the newest `sets` sets and the
+    /// one before them (a set is what was made with one last-resort
+    /// package), and those replaced by a newer set before `since`
+    /// (seconds). Returns how many went. The newest set and the one before
+    /// it always stay.
+    pub fn forget_packages(
+        &self,
+        sets: usize,
+        since: u64,
+        now: u64,
+    ) -> Result<usize, EncryptionError> {
+        let packages = self.packages()?;
+        let made = |p: &KeyPackage| p.life_time().not_before();
+        let started = packages
+            .iter()
+            .filter(|p| p.last_resort())
+            .map(made)
+            .collect();
+        let Some(oldest) = oldest_kept(started, sets, since, now) else {
+            return Ok(0);
+        };
+        let gone_by = |p: &&KeyPackage| made(p) < oldest || made(p) > now;
+        let mut gone = 0;
+        for package in packages.iter().filter(gone_by) {
+            let reference = package.hash_ref(self.provider.crypto()).map_err(mls)?;
+            self.provider
+                .storage()
+                .delete_key_package(&reference)
+                .map_err(mls)?;
+            gone += 1;
+        }
+        Ok(gone)
     }
 
     /// Starts `channel`'s own group (one channel per group) with this
@@ -3093,6 +3170,21 @@ pub use assignment::{
 
 #[cfg(test)]
 mod tests;
+
+/// Of sets of key packages made at `started`, the oldest to keep: the one
+/// before the newest `sets`, or the first replaced before `since` if that
+/// is newer; None to keep all. A set counts from when it was replaced, not
+/// made: until then the server handed it out, and what was sealed to it
+/// while this device was away for longer is still to be opened. One dated
+/// after `now` was made while this device's clock ran ahead: older than
+/// all others, or it would push out the set the server holds.
+fn oldest_kept(mut started: Vec<u64>, sets: usize, since: u64, now: u64) -> Option<u64> {
+    started.retain(|made| *made <= now);
+    started.sort_unstable_by(|a, b| b.cmp(a));
+    let replaced = started.iter().position(|made| *made < since);
+    let kept = replaced.map_or(sets, |newest_too_old| sets.min(newest_too_old + 1));
+    started.get(kept).copied()
+}
 
 /// Measures the operations whose cost grows with group size, in a group
 /// of `size` devices: committing a removal, applying it as another member,

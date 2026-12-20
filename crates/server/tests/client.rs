@@ -135,6 +135,9 @@ struct Double {
     /// Commits to channel groups are held back rather than sent, until
     /// the test sends them.
     hold_commits: bool,
+    /// The server says nothing of the key packages it holds, as one before
+    /// that field.
+    hide_packages: bool,
     /// Key package claims are held back rather than sent, until the test
     /// sends them.
     hold_claims: bool,
@@ -209,6 +212,9 @@ impl Double {
                     if let (Some(from), Some(head)) = (self.hide_from, &mut e.head) {
                         head.sequence = head.sequence.min(from - 1);
                     }
+                }
+                Reply::Ready(r) if self.hide_packages => {
+                    (r.last_resort_held, r.key_packages_held) = (vec![], 0);
                 }
                 Reply::Ready(r) if self.claim_member => r.member = true,
                 Reply::Head(h) if self.head_root.is_some() => {
@@ -10276,4 +10282,106 @@ async fn texts_are_read_from_a_replica_that_lags_behind_the_group() {
     engine.open_space(bob_b.clock());
     bob_b.spaces.push(engine);
     bob_b.text_in(replica, chat, "two").await;
+}
+
+/// `peer`'s app closed and opened again `times` times, with what it saves;
+/// each time it runs until it reads `channel`, if `reads`.
+async fn reopened(
+    server: &TestServer,
+    mut peer: Peer,
+    (channel, reads): (u64, bool),
+    times: usize,
+    older_server: bool,
+) -> Peer {
+    for _ in 0..times {
+        // Two sets made within a second count as one when old ones go.
+        peer.run_for(Duration::from_millis(1100)).await;
+        let engine = Engine::restore(&peer.engine.snapshot(), DOMAIN).unwrap();
+        let double = Double {
+            hide_packages: older_server,
+            ..Default::default()
+        };
+        peer = Peer::connect_engine(server, engine, double).await;
+        if reads {
+            peer.ready(channel).await;
+        }
+    }
+    peer.run_for(Duration::from_millis(500)).await;
+    peer
+}
+
+/// How many key packages' secrets the app saves.
+fn packages_saved(peer: &Peer) -> usize {
+    pb::ClientState::decode(peer.engine.snapshot().as_slice())
+        .unwrap()
+        .store
+        .iter()
+        .filter(|e| e.key.starts_with(b"KeyPackage"))
+        .count()
+}
+
+#[tokio::test]
+async fn an_app_opened_many_times_saves_few_key_packages() {
+    let (server, _owner, owner_peer, general) = set_up().await;
+    // Each opening makes 11 where the server tells nothing of what it holds.
+    let peer = reopened(&server, owner_peer, (general, true), 8, true).await;
+    let saved = packages_saved(&peer);
+    assert!(saved <= 44, "{saved} key packages saved after 8 openings");
+    let peer = reopened(&server, peer, (general, true), 3, false).await;
+    let after = packages_saved(&peer);
+    assert!(after <= saved, "{after} key packages saved, {saved} before");
+}
+
+#[tokio::test]
+async fn a_device_without_the_secrets_of_the_packages_held_publishes_others() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    // Bob joins while nobody is there to add him, and loses his app's state.
+    owner_peer.run_for(Duration::from_millis(300)).await;
+    owner_peer.socket.close(None).await.unwrap();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    bob_peer.run_for(Duration::from_millis(500)).await;
+    drop(bob_peer);
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    bob_peer.run_for(Duration::from_millis(500)).await;
+
+    let engine = Engine::restore(&owner_peer.engine.snapshot(), DOMAIN).unwrap();
+    let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    owner_peer.send(general, "welcome back").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome back")).await;
+
+    // A restored server holds a last-resort package and no others.
+    let device = bob.device.public();
+    sqlx::query("DELETE FROM key_packages WHERE device_key = $1 AND NOT last_resort")
+        .bind(device.as_bytes().as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let _bob_peer = reopened(&server, bob_peer, (general, true), 1, false).await;
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM key_packages WHERE device_key = $1 AND NOT last_resort",
+    )
+    .bind(device.as_bytes().as_slice())
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(held, 10);
+}
+
+#[tokio::test]
+async fn a_package_claimed_before_the_device_published_others_still_adds_it() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    owner_peer.double.hold_commits = true;
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut bob_peer, owner_peer.until_held()).await;
+    // Bob's app opens four times, publishing each time, before the commit
+    // that adds him by a package from before reaches the server.
+    let opening = reopened(&server, bob_peer, (general, false), 4, true);
+    let mut bob_peer = alongside(&mut owner_peer, opening).await;
+    owner_peer.release_held().await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    owner_peer.send(general, "you are in").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "you are in")).await;
 }

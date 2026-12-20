@@ -64,6 +64,18 @@ const NAMES_TOLD_AFTER: u32 = 3;
 /// Key packages published at a time; a device keeps up to 100 on the
 /// server, and each add to a channel group takes one.
 const KEY_PACKAGES: usize = 10;
+/// With fewer than this many one-time packages left on the server, or none
+/// newer than this many seconds (they expire after 84 days), a connecting
+/// device publishes a new set.
+const KEY_PACKAGES_LOW: u32 = 5;
+const KEY_PACKAGES_RENEW: u64 = 14 * 24 * 60 * 60;
+/// The newest sets of key packages a device keeps the secrets of once it is
+/// in every group it may be in, and the most it keeps while it waits for a
+/// place in one; none is kept longer than this many seconds after another
+/// replaced it.
+const SETS_KEPT: usize = 3;
+const SETS_KEPT_WAITING: usize = 8;
+const SETS_KEPT_FOR: u64 = 30 * 24 * 60 * 60;
 /// Entries asked for at once (the server's most).
 const ENTRIES_PAGE: u32 = 500;
 /// Messages of history loaded when a channel opens.
@@ -1231,8 +1243,15 @@ pub struct Engine {
     /// Identity updates told STALE_HEAD in a row (see `failed`).
     identity_races: u32,
     fetching_entries: bool,
-    /// Whether this connection has published key packages.
+    /// Whether this connection has published key packages, or found the
+    /// server holding enough of them.
     published: bool,
+    /// The key packages the server said it holds for this device: the
+    /// last-resort one's reference, and how many others.
+    packages_held: (Vec<u8>, u32),
+    /// The server holds the newest set of key packages, and older ones
+    /// weren't deleted since ([`Engine::forget_old_packages`]).
+    old_packages: bool,
     /// The highest version of this identity's document read from the log
     /// and raised as [`Event::OwnDocument`].
     offered_version: u64,
@@ -1343,6 +1362,8 @@ impl Engine {
             identity_races: 0,
             fetching_entries: false,
             published: false,
+            packages_held: (Vec::new(), 0),
+            old_packages: false,
             offered_version: 0,
             offered_fork: None,
             gossip: Gossip::default(),
@@ -3866,7 +3887,8 @@ impl Engine {
                 self.events.push(Event::CommunityChanged);
             }
             (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
-            (Pending::Publish | Pending::PublishIdentity, Reply::Ok(_)) => {}
+            (Pending::Publish, Reply::Ok(_)) => self.newest_set_held(),
+            (Pending::PublishIdentity, Reply::Ok(_)) => {}
             (Pending::Commits { slot, searching }, Reply::Commits(c)) => {
                 self.commits(slot, searching, c)?;
             }
@@ -4444,6 +4466,7 @@ impl Engine {
         }
         self.signed_in = true;
         self.compare_heads(ready.head.as_ref());
+        self.packages_held = (ready.last_resort_held, ready.key_packages_held);
         if ready.shared_groups != self.shared() {
             if self.log.is_empty() {
                 // Nothing replayed yet: the tracker's skip before this
@@ -5127,13 +5150,63 @@ impl Engine {
         missing
     }
 
-    /// Publishes this device's key packages, once, when the log lists it.
+    /// Publishes this device's key packages, once, when the log lists it,
+    /// unless the server still holds enough of the newest set. A device
+    /// whose state was lost, or one whose server was restored from a
+    /// backup, finds packages there it has no secrets for, so the count
+    /// alone doesn't settle it.
     fn publish_once_listed(&mut self) {
         if self.log_lists_this_device() && !self.published {
             self.published = true;
+            let (reference, left) = &self.packages_held;
+            let since = self.now.saturating_sub(KEY_PACKAGES_RENEW);
+            if *left >= KEY_PACKAGES_LOW
+                && self
+                    .device
+                    .newest_set_is(reference, since, self.now)
+                    .unwrap_or(false)
+            {
+                return self.newest_set_held();
+            }
             if let Some(p) = self.key_packages() {
                 self.request(Pending::Publish, Request::PublishKeyPackages(p));
             }
+        }
+    }
+
+    /// The server holds this device's newest set of key packages. A device
+    /// can wait for a place in a group without end, while others claim its
+    /// packages and so make it publish more: [`SETS_KEPT_WAITING`] and
+    /// [`SETS_KEPT_FOR`] bound what it keeps even then.
+    fn newest_set_held(&mut self) {
+        self.old_packages = true;
+        self.forget_packages(SETS_KEPT_WAITING);
+        self.forget_old_packages();
+    }
+
+    /// Deletes the secrets of key packages no welcome should need any more,
+    /// as every save writes them all.
+    ///
+    /// Earlier sets are kept a while because a member may have claimed a
+    /// package just before the server replaced it, and welcomes made while
+    /// this device was away are opened after it publishes. So the newest
+    /// [`SETS_KEPT`] stay, and older ones go only once the server holds the
+    /// newest set and this device is in step in every channel it reads.
+    fn forget_old_packages(&mut self) {
+        let in_step = |id| self.channels.get(id).is_some_and(|ch| ch.ready);
+        if self.old_packages && self.text_channels().iter().all(|(id, _)| in_step(id)) {
+            self.old_packages = false;
+            self.forget_packages(SETS_KEPT);
+        }
+    }
+
+    fn forget_packages(&mut self, sets: usize) {
+        let since = self.now.saturating_sub(SETS_KEPT_FOR);
+        if let Err(e) = self.device.forget_packages(sets, since, self.now) {
+            self.fail(
+                None,
+                format!("Old encryption keys couldn't be deleted ({e})."),
+            );
         }
     }
 
@@ -6413,6 +6486,7 @@ impl Engine {
                     }),
                 );
                 self.ask_pins(channel, 0, 1);
+                self.forget_old_packages();
             }
             let early = std::mem::take(&mut self.channels.entry(channel).or_default().early);
             for m in early {

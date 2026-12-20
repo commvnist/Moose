@@ -158,6 +158,11 @@ message Ready {
   // or permission taken there holds for what members send and for calls.
   // Who may read a channel otherwise changes only once carried.
   LostBranch lost_branch = 7;
+  // The key packages held here for this device, so it publishes only when
+  // it must: the reference of its last-resort one (empty: none, or a
+  // server before this field) and how many others are left.
+  bytes last_resort_held = 8;
+  uint32 key_packages_held = 9;
 }
 
 // The side of a split of a conversation's log that won against this
@@ -282,7 +287,9 @@ message InvitePreview {
 // extension), which a claim returns once the others are gone, so claiming
 // every package never stops the device from being added. It also replaces
 // every package of the same kind (`call`) published before it: an app that
-// lost its state can't open a welcome to those. A member who joins again
+// lost its state can't open a welcome to those. `Ready` says what is held,
+// so an app publishes only when that isn't its newest set or little of it
+// is left. A member who joins again
 // starts with none from before; their other connected devices that had
 // some are disconnected, and publish as they connect again. One whose
 // packages the hourly sweep deleted while its member was out isn't, and
