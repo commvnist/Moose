@@ -472,6 +472,12 @@ To spread the load over several server processes, set `COMVOIP_PROCESSES=2`
 (or more) in `/opt/comvoip/.env` and run the update command. They share
 events through Valkey, and updates keep the count.
 
+Each open app or browser tab keeps a connection, and each connection holds
+an open file in the server process. As it starts, the server raises its
+limit to the most Docker allows and logs it ("open files"). The log warns
+"nearly out of open files" at four fifths of the limit; beyond it nobody
+else can connect. More processes make room.
+
 Channels whose readers are the same people share one encryption group, so
 someone joining is added once rather than once per channel. Should that
 ever need turning off, set `COMVOIP_GROUP_MODE=per-channel` in `.env` and

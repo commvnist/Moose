@@ -27,6 +27,7 @@ pub mod media;
 pub mod metered;
 pub mod moves;
 pub mod network;
+pub mod open_files;
 pub mod peer;
 pub mod profile;
 pub mod push;
@@ -740,6 +741,7 @@ pub async fn serve(
             measuring.server.measure_load();
         }
     });
+    let files = tokio::spawn(open_files::watch());
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -767,6 +769,7 @@ pub async fn serve(
     load.abort();
     pushing.abort();
     waking.abort();
+    files.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();
     }

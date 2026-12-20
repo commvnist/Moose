@@ -39,6 +39,9 @@ hkdf.workspace = true
 aes-gcm = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 comvoip-client.workspace = true
 comvoip-bot.workspace = true
