@@ -416,3 +416,33 @@ test("a conversation is reached at a server whose own community moved away", asy
   await expect.poll(() => connections(app, HUB)).toBe(1);
   expect(await connections(app, OLD)).toBe(1);
 });
+
+test("a community whose server is back before a copy is found goes on there", async ({ context }) => {
+  const COPY = "copy.example";
+  await device(context, false, { servers: { [HOME]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } });
+  const app = await tab(context);
+  await app.worker.evaluate(
+    ([home, copy]) => {
+      const { session } = (globalThis as any).inside.sessionOf(home);
+      const view = JSON.parse(session.view());
+      view.community.replicaServers = [copy];
+      session.view = () => JSON.stringify(view);
+    },
+    [HOME, COPY] as const,
+  );
+  const signedIn = { space: "", events: [{ type: "signedIn", member: true }] };
+  const lost = () =>
+    app.worker.evaluate((from) => (globalThis as any).sockets.findLast((s: any) => s.host === from).onclose({ code: 1006, reason: "" }), HOME);
+  await says(app, HOME, signedIn);
+  await lost();
+  await expect.poll(() => connections(app, COPY), { timeout: 15_000 }).toBe(1);
+  // Back while the copy's server is still being reached: the connection,
+  // which only signed in, is made anew for the community.
+  const before = await connections(app, HOME);
+  await says(app, HOME, signedIn);
+  await expect.poll(() => connections(app, HOME)).toBe(before + 1);
+  await says(app, HOME, signedIn);
+  // The next time it is away, a copy is looked for as at first.
+  await lost();
+  await expect.poll(() => connections(app, COPY), { timeout: 15_000 }).toBe(2);
+});

@@ -183,10 +183,11 @@ doesn't exist.
   "Moving", then that it is done or what stopped it, with "Try again",
   also when you have closed the settings meanwhile.
 - **The app returns to a server that was away.** A community read from a
-  copy meanwhile could stay with the copy, where nothing can be sent,
-  until the app was opened anew. And a direct or group conversation on a
-  server that used to hold one of your communities could stay on
-  "Connecting" once that community had moved away.
+  copy meanwhile could stay with the copy, where nothing can be sent, and
+  one whose server was back within seconds could stay on "Connecting", until
+  the app was opened anew. And a direct or group conversation on a server
+  that used to hold one of your communities could stay on "Connecting" once
+  that community had moved away.
 - A message the app refused (a rule, slow mode, a pause) said "Sending"
   for ever. It says "Not sent" and keeps its words.
 - Messages that arrived just before the app was closed, or while the device

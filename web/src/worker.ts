@@ -1657,7 +1657,9 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           delete saved.unreachable[c.host];
           void persist();
         }
-        for (const s of c.spaces.values()) if (s.session) apart(keptAs(s), s.session, (session) => session.open_space(Date.now()));
+        for (const s of c.spaces.values()) {
+          if (s.session && !onItsOwn(c, s)) apart(keptAs(s), s.session, (session) => session.open_space(Date.now()));
+        }
         if (event.member) void wake(c.host, c, false);
         askForCopies(c);
         backToHub(c);
@@ -5840,8 +5842,16 @@ function readCommunityFromCopy(c: Conn) {
   seekCopy(c.community!);
 }
 
-/// `c` is reached again while its community was read from a copy: its
-/// session goes back to `c`, signing in there as before.
+/// Whether `s` is `c`'s own community, handed over to be read from a copy
+/// (`readCommunityFromCopy`) with none read yet. Its session signs in by
+/// itself, so it can do nothing on `c`, which is signed in already.
+function onItsOwn(c: Conn, s: Space): boolean {
+  return c.community === s && s.host === c.host && s.space === "0";
+}
+
+/// `c` is reached again while its community was read from a copy, or one
+/// was looked for: its session goes back to `c`, signing in there as
+/// before.
 function returnCommunity(c: Conn, s: Space) {
   if (c.community !== s || !s.session || c.closed) return;
   c.spaces.delete(s.key);
@@ -6017,8 +6027,13 @@ function copyAnswered(c: Conn, event: Extract<EngineEvent, { type: "replicaProgr
 }
 
 /// `hub` signed in again: the conversations read from replicas meanwhile
-/// return to it.
+/// return to it, as does its own community if no copy was found yet.
 function backToHub(hub: Conn) {
+  const own = hub.community;
+  if (own && onItsOwn(hub, own)) {
+    seeking.delete(own.key);
+    queueMicrotask(() => returnCommunity(hub, own));
+  }
   for (const c of allConns()) {
     for (const s of [...c.spaces.values()]) {
       if (s.reading?.host !== hub.host || s.relayed || !serves(hub, s) || !s.session?.back_to_hub()) continue;
