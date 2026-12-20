@@ -85,10 +85,9 @@ function sql(statement: string): string {
   return execFileSync("psql", [databaseUrl(DB), "-tAc", statement]).toString();
 }
 
-/// Uses up this machine's sign-in allowance on the server at `port` (the
-/// second server's unless named), as a flood of bare sign-in requests
-/// would.
-async function exhaustSignIns(port = PORT_B) {
+/// Uses up this machine's sign-in allowance on the server at `port`, as a
+/// flood of bare sign-in requests would.
+async function exhaustSignIns(port: number) {
   const url = `ws://127.0.0.1:${port}/v1/gateway`;
   // Until the server refuses one for its rate (close code 1013), in
   // batches: a network may have only 16 sockets signing in at once, and
@@ -112,6 +111,23 @@ async function exhaustSignIns(port = PORT_B) {
     if (closes.includes(1013)) return;
   }
   throw new Error("the server never refused a sign-in for its rate");
+}
+
+/// Runs `during` while the server at `port` refuses this machine's sign-ins
+/// for their rate. It allows another each second, so they are used up until
+/// `during` is over, however long a page takes.
+async function whileSignInsAreRefused(port: number, during: () => Promise<void>) {
+  await exhaustSignIns(port);
+  let over = false;
+  const usedUp = (async () => {
+    while (!over) await exhaustSignIns(port);
+  })();
+  try {
+    await during();
+  } finally {
+    over = true;
+    await usedUp;
+  }
 }
 
 /// The version of an account's sealed server list on the first server:
@@ -1583,9 +1599,10 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
     await expect(join).toContainText("has 1 member");
-    await exhaustSignIns();
-    await join.getByRole("button", { name: "Join Go club" }).click();
-    await expect(join.getByRole("alert")).toContainText("Slow down", { timeout: 30_000 });
+    await whileSignInsAreRefused(PORT_B, async () => {
+      await join.getByRole("button", { name: "Join Go club" }).click();
+      await expect(join.getByRole("alert")).toContainText("Slow down", { timeout: 30_000 });
+    });
     await join.getByRole("button", { name: "Cancel" }).click();
     await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
   });
@@ -2776,7 +2793,7 @@ test.describe.serial("a community from its setup link", () => {
     await dialog.getByLabel("Recovery key").fill(recovery);
     await dialog.getByLabel("New password").fill("battery staple horse");
     await dialog.getByRole("button", { name: "Change keys" }).click();
-    await expect(dialog.getByRole("alert")).toContainText("502");
+    await expect(dialog.getByRole("alert")).toContainText("can't be reached right now");
     await dialog.getByRole("button", { name: "Change keys" }).click();
     await expect(dialog).toHaveCount(0, { timeout: 60_000 });
     await bea.context().unroute(finish);
@@ -4766,23 +4783,13 @@ test("a member reads a community from its network's copy while its server is sto
 
     // Alice's app still signs in at x, her home, for what it hosts there
     // besides the community; refused that sign-in, it says so.
-    // The server allows another each second, so they are used up until then,
-    // however long her page takes to load.
-    await exhaustSignIns(x.port);
-    let told = false;
-    const usedUp = (async () => {
-      while (!told) await exhaustSignIns(x.port);
-    })();
-    try {
+    await whileSignInsAreRefused(x.port, async () => {
       await alice.reload();
       await expect(alice.getByRole("alert").filter({ hasText: `${x.domain} refused this device's sign-in` })).toContainText(
         "Slow down",
         { timeout: 30_000 },
       );
-    } finally {
-      told = true;
-      await usedUp;
-    }
+    });
   } finally {
     for (const context of contexts) await context.close();
     for (const server of servers) await stop(server);
