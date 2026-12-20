@@ -168,6 +168,9 @@ impl Outgoing {
 
 /// Events a connection may fall behind by before it is closed to catch up.
 const EVENTS: usize = 1024;
+/// The server setting holding the secret that files kept beside another
+/// conversation's get their ids from ([`media::Media`]).
+const FILES_BESIDE: &str = "files_beside";
 
 /// Large replies at once: 16 of up to 16 MiB each.
 const LARGE_REPLIES: usize = 16;
@@ -356,12 +359,18 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let network = network::Network::load(&pool, &config, &server).await?;
     let push = push::Push::load(&pool, &config).await?;
     let tokens = sealed::Tokens::load(&pool).await?;
+    // Kept from its first use on, so files stay found after the server's
+    // key changes; 0.6.1 made their ids from this same value.
+    let beside = db::settled(&pool, FILES_BESIDE, &server.secret(b"files beside")).await?;
+    let beside = beside
+        .try_into()
+        .map_err(|_| ServerError::Corrupt(format!("the setting {FILES_BESIDE} isn't 32 bytes")))?;
     let media = media::Media::open(
         pool.clone(),
         config.media_dir.clone(),
         config.max_file_mb,
         config.media_max_gb,
-        server.secret(b"files beside"),
+        beside,
     )
     .await?;
     let app = Arc::new(App {

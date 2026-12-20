@@ -648,11 +648,12 @@ async fn copies_asked_for_without_an_account_are_bounded_together_and_charged_to
 }
 
 /// Two conversations here hold a file of one id: each is read by the
-/// conversation the app names, and looking for files that aren't here is limited per network,
-/// reading those that are isn't.
+/// conversation the app names, also after the server's own key changed, and
+/// looking for files that aren't here is limited per network, reading those
+/// that are isn't.
 #[tokio::test]
 async fn a_file_is_read_from_the_conversation_the_app_names() {
-    let all = servers(&[A]).await;
+    let mut all = servers(&[A]).await;
     let a = &all[0];
     let listed = pb::PeerBlob {
         id: vec![7; 16],
@@ -694,13 +695,32 @@ async fn a_file_is_read_from_the_conversation_the_app_names() {
             .unwrap()
     };
     let file = "07".repeat(16);
-    for space in [21u8, 22] {
-        let named = read(a.addr, format!("{file}?space={space}")).await;
-        assert_eq!(named.bytes().await.unwrap(), [space; 4][..]);
+    for rekeyed in [false, true] {
+        if rekeyed {
+            let server = all.remove(0);
+            sqlx::query("DELETE FROM server_key")
+                .execute(&server.pool)
+                .await
+                .unwrap();
+            let files = server.app.config.media_dir.clone();
+            let server = server
+                .restart_with(|c| {
+                    for file in std::fs::read_dir(&files).unwrap() {
+                        let file = file.unwrap();
+                        std::fs::copy(file.path(), c.media_dir.join(file.file_name())).unwrap();
+                    }
+                })
+                .await;
+            all.push(server);
+        }
+        for space in [21u8, 22] {
+            let named = read(all[0].addr, format!("{file}?space={space}")).await;
+            assert_eq!(named.bytes().await.unwrap(), [space; 4][..], "{rekeyed}");
+        }
     }
 
-    let many = futures_util::future::join_all((0..200).map(|_| read(a.addr, "08".repeat(16))));
+    let many = futures_util::future::join_all((0..200).map(|_| read(all[0].addr, "08".repeat(16))));
     assert!(many.await.iter().any(|r| r.status() == 429));
-    let named = read(a.addr, format!("{file}?space=22")).await;
+    let named = read(all[0].addr, format!("{file}?space=22")).await;
     assert_eq!(named.status(), 200);
 }

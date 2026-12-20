@@ -52,6 +52,20 @@ pub async fn set_setting(pool: &PgPool, name: &str, value: &[u8]) -> Result<(), 
     Ok(())
 }
 
+/// Setting `name`, stored as `first` where it isn't set yet: the same for
+/// every process, and from then on.
+pub async fn settled(pool: &PgPool, name: &str, first: &[u8]) -> Result<Vec<u8>, sqlx::Error> {
+    sqlx::query("INSERT INTO server_settings (name, value) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(name)
+        .bind(first)
+        .execute(pool)
+        .await?;
+    sqlx::query_scalar("SELECT value FROM server_settings WHERE name = $1")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn delete_setting(pool: &PgPool, name: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM server_settings WHERE name = $1")
         .bind(name)
