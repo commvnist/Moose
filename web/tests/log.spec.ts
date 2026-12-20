@@ -166,6 +166,35 @@ test("under a finger a message's tools open below it, cover no words and move no
   await context.close();
 });
 
+test("on a phone a warning about the account counts as seen once Home's list no longer hides it", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await page.goto(`${origin}?n=10`);
+  await page.waitForFunction(() => "fake" in window);
+  await tell(page, (fake) =>
+    fake.set({
+      warning: "Some drafts couldn't be opened.",
+      atHome: true,
+      home: {
+        ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
+        ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null },
+      },
+    }),
+  );
+  const friends = page.getByRole("button", { name: "Friends" });
+  const line = page.getByText("Some drafts couldn't be opened.");
+  const warned = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.warned);
+  await expect(friends).toBeInViewport();
+  await expect(line).toBeAttached();
+  // Were it seen, the page would say so with one of the next frames.
+  await settled(page);
+  expect(await warned()).toEqual([]);
+  await friends.tap();
+  await expect(line).toBeInViewport();
+  await expect.poll(warned).toEqual(["Some drafts couldn't be opened."]);
+  await context.close();
+});
+
 test("reading back through 100,000 messages moves each row as far as the scroll, and keeps few of them", async ({ page }) => {
   test.slow();
   await open(page);
