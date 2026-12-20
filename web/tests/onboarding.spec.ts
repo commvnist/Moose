@@ -4809,10 +4809,9 @@ test("a community moves to a server keeping its copy, its members follow it, and
     await alice.getByRole("button", { name: "Create community" }).click();
     await expect(alice.getByRole("heading", { name: "Lantern club" })).toBeVisible({ timeout: 30_000 });
 
-    // Copies on the network, once the invite for anyone that would show
-    // them its code is revoked; then a new one, which a join proves.
+    // Copies on the network: the invite made at founding shows them no
+    // code, so none is in the way. Then a new one, which a join proves.
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
@@ -4963,7 +4962,6 @@ test("a member reads a community from its network's copy while its server is sto
     const alice = await browserFor();
     await found(alice, x, "Lantern club", "Alice");
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
@@ -5171,7 +5169,6 @@ test("an admin's app fails a community over to its network's copy while its serv
     await found(alice, x, "Lantern club", "Alice");
     await alice.getByRole("button", { name: "Community settings" }).click();
     await expect(copies(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
