@@ -154,7 +154,8 @@ impl Reports {
             return Err(ApiError::not_permitted().into());
         }
         let stored: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM messages WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins",
+            "SELECT id FROM messages WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins
+               AND deleted_hash IS NULL",
         )
         .bind(i(community.space()))
         .bind(i(r.channel))
@@ -314,6 +315,11 @@ impl Reports {
         if removed.rows_affected() == 0 {
             return Err(closed().into());
         }
+        // What was kept for it of a message its sender deleted goes now.
+        let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
+        crate::delivery::clear_deleted(&mut conn, i(community.space()), 0)
+            .await
+            .map_err(ServerError::from)?;
         self.changed(community, moderators.into_keys().collect());
         Ok(())
     }

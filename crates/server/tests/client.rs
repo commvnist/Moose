@@ -2409,6 +2409,7 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
             channel: general,
             before: 0,
             limit: 1,
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -9723,6 +9724,7 @@ async fn stored_texts(
             channel,
             before: 0,
             limit: 100,
+            ..Default::default()
         }))
         .await
         .unwrap()
@@ -10950,4 +10952,122 @@ async fn a_text_deleted_after_the_app_closed_is_not_sent_again() {
         .await
         .unwrap();
     assert_eq!(stored, 2, "before and after");
+}
+
+async fn rows(server: &TestServer) -> Vec<i64> {
+    sqlx::query_scalar("SELECT id FROM messages WHERE NOT control ORDER BY id")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap()
+}
+
+fn deletes(event: &Event, target: &Text) -> bool {
+    matches!(event, Event::Message(m)
+        if m.kind == comvoip_client::rich::Kind::Deletion { target: target.id }
+            && m.sender == target.sender
+            && m.target_ref == Some(target.reference))
+}
+
+#[tokio::test]
+async fn a_sealed_message_is_deleted_by_its_sender_for_everyone_and_by_nobody_else() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.engine.set_sealed_sending(true);
+    bob_peer.engine.set_sealed_sending(true);
+    owner_peer.send(general, "regretted").await;
+    let text = alongside(&mut owner_peer, bob_peer.text(general, "regretted")).await;
+    assert_eq!(sealed_texts(&server).await, 1);
+
+    // Bob's app is made to delete it: refused, and nothing is stored.
+    let named = [(text.id, text.reference)];
+    bob_peer
+        .engine
+        .delete_message(general, &named, None, bob_peer.clock());
+    bob_peer
+        .until(|e| matches!(e, Event::DeletionRefused { id, .. } if *id == text.id))
+        .await;
+    assert_eq!(rows(&server).await, [text.id as i64]);
+
+    // Hers goes, deleted over the connection that names nobody too.
+    owner_peer
+        .engine
+        .delete_message(general, &named, None, owner_peer.clock());
+    owner_peer.until(|e| deletes(e, &text)).await;
+    alongside(&mut owner_peer, bob_peer.until(|e| deletes(e, &text))).await;
+    assert!(!rows(&server).await.contains(&(text.id as i64)));
+    assert_eq!(sealed_texts(&server).await, 1, "the deletion alone");
+    assert!(
+        !owner_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::DeletionKept { .. }))
+    );
+
+    // Someone who joins later never sees it.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.until(|e| deletes(e, &text))).await;
+    assert!(
+        !carol_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "regretted"))
+    );
+}
+
+#[tokio::test]
+async fn someone_who_may_no_longer_send_still_deletes_their_own_and_says_nothing_else_by_it() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.engine.set_sealed_sending(true);
+    bob_peer.engine.set_sealed_sending(true);
+    bob_peer.send(general, "hasty").await;
+    let text = alongside(&mut bob_peer, owner_peer.text(general, "hasty")).await;
+    let (mut owner_client, _) = Client::login(&server, &owner).await;
+    let read_only = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            comvoip_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+    });
+    let entry = owner_client.entry(&owner.identity, read_only).await;
+    let sequence = owner_client.submit(entry).await.unwrap().sequence;
+    alongside(&mut owner_peer, bob_peer.at_head(sequence)).await;
+
+    // Asked for while offline, and kept over a restart of the app.
+    bob_peer.engine.disconnected();
+    bob_peer.engine.delete_message(
+        general,
+        &[(text.id, text.reference)],
+        None,
+        bob_peer.clock(),
+    );
+    assert_eq!(bob_peer.engine.deletions_queued(), [(general, text.id)]);
+    let mut bob_peer = reconnect(&server, bob_peer, 0, Double::default()).await;
+    assert_eq!(bob_peer.engine.deletions_queued(), [(general, text.id)]);
+    alongside(&mut bob_peer, owner_peer.until(|e| deletes(e, &text))).await;
+    let left = rows(&server).await;
+    assert!(!left.contains(&(text.id as i64)));
+
+    // A text marked as a deletion gets past the server, which can't read
+    // it: no app shows it.
+    let deletion = left[0];
+    owner_peer.send(general, "smuggled").await;
+    let smuggled = alongside(&mut owner_peer, bob_peer.text(general, "smuggled")).await;
+    sqlx::query("UPDATE messages SET deletes = '' WHERE id = $1")
+        .bind(smuggled.id as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.until(|e| deletes(e, &text))).await;
+    carol_peer.run_for(Duration::from_secs(1)).await;
+    assert!(
+        !carol_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "smuggled")),
+        "{deletion}"
+    );
 }

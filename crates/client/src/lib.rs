@@ -38,6 +38,7 @@ use restored::Restoring;
 use trust::Attestations;
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
+use comvoip_core::deletion::{self, MAX_DELETIONS};
 use comvoip_core::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
     KeyringSecret, Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
@@ -371,6 +372,30 @@ pub enum Event {
     Message(Box<Message>),
     /// A moderator deleted a message: it is no longer shown or kept.
     MessageDeleted { channel: Id, id: u64 },
+    /// The message that roots a thread was deleted by its sender, and its
+    /// replies remain: what the server keeps of it, in history. Its word
+    /// alone, so a device holding the message goes on showing it until
+    /// its sender's deletion ([`rich::Kind::Deletion`]) comes.
+    DeletedRoot {
+        channel: Id,
+        id: u64,
+        /// The hash its replies name it by.
+        hash: [u8; 32],
+        server_time: u64,
+        replies: u32,
+        last_reply_at: u64,
+    },
+    /// This member's deletion of message `id` ([`Engine::delete_message`])
+    /// won't happen, `message` saying why: the message stands.
+    DeletionRefused {
+        channel: Id,
+        id: u64,
+        message: String,
+    },
+    /// The deletion of message `id` went out and every app drops it, but
+    /// the server still stores it, sealed: it can't tell it is this
+    /// member's, or knows no deletions.
+    DeletionKept { channel: Id, id: u64 },
     /// This identity's join or founding won't happen while it is not a
     /// member: the server refused the entry (a join beaten by another
     /// entry is first signed once more on the new head), or a founding
@@ -616,6 +641,13 @@ impl Message {
     }
 }
 
+impl Message {
+    /// Whether it deletes a message rather than saying anything.
+    fn deletes(&self) -> bool {
+        matches!(self.kind, rich::Kind::Deletion { .. })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("the server sent a frame that doesn't decode")]
@@ -843,6 +875,9 @@ struct Queued {
     /// An earlier try went on the signed connection. The server finds that
     /// one only for this device, so it goes sealed no more.
     signed: bool,
+    /// The messages a deletion deletes, by id and ref, the one its content
+    /// names first; none for anything else.
+    deletes: Vec<(u64, [u8; 16])>,
 }
 
 impl Queued {
@@ -859,6 +894,7 @@ impl Queued {
             queued_at: 0,
             tried: false,
             signed: false,
+            deletes: Vec::new(),
         }
     }
 
@@ -885,6 +921,7 @@ impl Queued {
             queued_at: 0,
             tried: false,
             signed: false,
+            deletes: Vec::new(),
         }
     }
 
@@ -946,6 +983,14 @@ impl Queued {
             queued_at: self.queued_at,
             tried: self.tried,
             signed: self.signed,
+            deletes: self
+                .deletes
+                .iter()
+                .map(|(id, reference)| pb::QueuedDeletion {
+                    id: *id,
+                    message_ref: reference.to_vec(),
+                })
+                .collect(),
         }
     }
 
@@ -974,6 +1019,11 @@ impl Queued {
             queued_at: q.queued_at,
             tried: q.tried,
             signed: q.signed,
+            deletes: q
+                .deletes
+                .iter()
+                .filter_map(|d| Some((d.id, d.message_ref.as_slice().try_into().ok()?)))
+                .collect(),
         }
     }
 }
@@ -3116,6 +3166,58 @@ impl Engine {
         })
     }
 
+    /// Deletes this member's own message for everyone: `named` holds the
+    /// message's id and [`Message::reference`], then those of its edits,
+    /// which the server can't tell belong to it. A sealed message tells
+    /// every device, and the server deletes what is named as it stores that
+    /// one. `thread` is the message's thread. Waits its turn in the
+    /// channel's queue as a text does; answered by the deletion as an
+    /// [`Event::Message`], or [`Event::DeletionRefused`].
+    pub fn delete_message(
+        &mut self,
+        channel: Id,
+        named: &[(u64, [u8; 16])],
+        thread: Option<ThreadRef>,
+        now_ms: u64,
+    ) {
+        self.set_time(now_ms);
+        let Some((target, reference)) = named.first() else {
+            return;
+        };
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::Edit(pb::Edit {
+                target: *target,
+                body: rich::DELETED.into(),
+                target_ref: reference.to_vec(),
+                deleted: true,
+                ..Default::default()
+            })),
+        };
+        let mut queued = Queued::placed(content, thread);
+        // The message itself, then the newest edits: an older one left over
+        // names a message no app shows.
+        let edits = &named[1..];
+        let newest = edits.len().saturating_sub(MAX_DELETIONS - 1);
+        queued.deletes = std::iter::once(named[0])
+            .chain(edits[newest..].iter().copied())
+            .collect();
+        self.queue_text(channel, queued);
+    }
+
+    /// The messages whose deletion ([`Engine::delete_message`]) still waits
+    /// to be sent, by channel and id.
+    pub fn deletions_queued(&self) -> Vec<(Id, u64)> {
+        self.channels
+            .iter()
+            .flat_map(|(&channel, ch)| {
+                ch.outbox.iter().filter_map(move |o| match o {
+                    Outgoing::Text(t) => t.deletes.first().map(|(id, _)| (channel, *id)),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
     /// Sends the command `name` with `args` in `channel`, sealed so that
     /// only `bot` reads which command it is and its arguments; other
     /// members see that a command was used for the bot. Fails at once
@@ -3168,6 +3270,10 @@ impl Engine {
             Some(READING.into())
         } else if self.paused_for_moderator(channel) {
             Some(PAUSED.into())
+        } else if !text.deletes.is_empty() {
+            // A deletion takes words away: what holds back a text (automod,
+            // slow mode) doesn't hold it.
+            None
         } else {
             self.automod_refusal(channel, text.title())
                 .or_else(|| self.refuse_text(channel, text.said()))
@@ -3298,6 +3404,7 @@ impl Engine {
                 channel,
                 thread: root,
                 limit: HISTORY_PAGE,
+                deleted_roots: true,
                 ..Default::default()
             }),
         );
@@ -3316,6 +3423,7 @@ impl Engine {
             Request::GetHistory(pb::GetHistory {
                 channel,
                 ids,
+                deleted_roots: true,
                 ..Default::default()
             }),
         );
@@ -3448,8 +3556,15 @@ impl Engine {
     }
 
     /// Says that a text won't be sent, with the text where it is a message
-    /// of its own.
+    /// of its own; for a deletion, which message stands.
     fn unsent(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
+        if let Some(&(id, _)) = text.deletes.first() {
+            return self.events.push(Event::DeletionRefused {
+                channel,
+                id,
+                message: why.into(),
+            });
+        }
         let unsent = self.as_unsent(channel, text).map(Box::new);
         self.events.push(Event::Failed {
             channel: Some(channel),
@@ -4113,11 +4228,9 @@ impl Engine {
                     let send_id = text.send_id;
                     self.sealed_accepted(&send_id);
                 }
-                if self
-                    .channels
-                    .get(&channel)
-                    .is_some_and(|ch| matches!(ch.outbox.front(), Some(Outgoing::Text(_))))
-                {
+                if self.channels.get(&channel).is_some_and(
+                    |ch| matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.deletes.is_empty()),
+                ) {
                     self.sent_at(channel, a.server_time);
                 }
                 let ch = self.channels.entry(channel).or_default();
@@ -4132,6 +4245,16 @@ impl Engine {
                 {
                     let me = self.keys.identity.public();
                     self.pins_seen(channel, a.id, me, list);
+                }
+                if let Some(Outgoing::Text(queued)) = &sent
+                    && let Some(&(id, _)) = queued.deletes.first()
+                {
+                    let left = queued.deletes.iter().any(|(id, _)| !a.deleted.contains(id));
+                    if left {
+                        self.events.push(Event::DeletionKept { channel, id });
+                    }
+                    let reference = queued.deletes[0].1;
+                    self.forget_sent(channel, &reference);
                 }
                 let ch = self.channels.entry(channel).or_default();
                 if let Some(Outgoing::Text(queued)) = sent
@@ -6675,6 +6798,7 @@ impl Engine {
                         channel,
                         before: 0,
                         limit: HISTORY_PAGE,
+                        deleted_roots: true,
                     }),
                 );
                 self.ask_pins(channel, 0, 1);
@@ -6852,7 +6976,7 @@ impl Engine {
             return Ok(());
         }
         let refused = match self.channels[&channel].outbox.front() {
-            Some(Outgoing::Text(text)) => {
+            Some(Outgoing::Text(text)) if text.deletes.is_empty() => {
                 // A forum post's title is judged on its own, so no term
                 // matches across it and the body.
                 self.automod_refusal(channel, text.title())
@@ -6941,6 +7065,24 @@ impl Engine {
         let attachments = match next {
             Outgoing::Text(text) => text.files().iter().map(|a| a.blob.clone()).collect(),
             Outgoing::Control(_) | Outgoing::Pins(_) => vec![],
+        };
+        let (delete_tag, deletes) = match next {
+            // Nothing deletes a deletion; a relayed post isn't the relaying
+            // member's own.
+            Outgoing::Text(text) if text.deletes.is_empty() && text.relay.is_none() => {
+                let me = &self.keys.identity;
+                let own = comvoip_core::encryption::message_ref(&me.public(), &text.send_id);
+                let secret = deletion::secret(me, &own);
+                (deletion::tag(&secret).to_vec(), vec![])
+            }
+            Outgoing::Text(text) => {
+                let deletion = |(id, reference): &(u64, [u8; 16])| pb::Deletion {
+                    id: *id,
+                    secret: deletion::secret(&self.keys.identity, reference).to_vec(),
+                };
+                (vec![], text.deletes.iter().map(deletion).collect())
+            }
+            Outgoing::Control(_) | Outgoing::Pins(_) => (vec![], vec![]),
         };
         let wake_hints = match next {
             Outgoing::Text(text) => mentions::wake_hints(text.body()),
@@ -7032,6 +7174,8 @@ impl Engine {
                 webhook_post,
                 payment,
                 attach_secrets: Vec::new(),
+                delete_tag,
+                deletes,
             }),
         );
         Ok(())
@@ -7262,7 +7406,7 @@ impl Engine {
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
                 } else if let Some(mut message) = self.opened_content(&m, &opened, false) {
-                    if message.sender == self.identity() {
+                    if message.sender == self.identity() && !message.deletes() {
                         self.sent_at(channel, m.server_time);
                     }
                     message.held = self.automod_hold_post(
@@ -7399,6 +7543,7 @@ impl Engine {
                             channel,
                             before: 0,
                             limit: HISTORY_PAGE,
+                            deleted_roots: true,
                         }),
                     );
                     // Pin lists sealed before this device's keys open now too.
@@ -7448,6 +7593,17 @@ impl Engine {
         let mut profiles = Vec::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
+                continue;
+            }
+            if let Ok(hash) = <[u8; 32]>::try_from(m.deleted_hash.as_slice()) {
+                self.events.push(Event::DeletedRoot {
+                    channel,
+                    id: m.id,
+                    hash,
+                    server_time: m.server_time,
+                    replies: m.replies,
+                    last_reply_at: m.last_reply_at,
+                });
                 continue;
             }
             if m.control {
@@ -7547,7 +7703,7 @@ impl Engine {
             if let Some(pb::content::Kind::Pins(list)) = &o.content.kind {
                 pins_counted |= self.pins_seen(channel, m.id, o.identity, list);
             } else if let Some(mut message) = self.opened_content(&m, &o, true) {
-                if message.sender == me {
+                if message.sender == me && !message.deletes() {
                     self.sent_at(channel, m.server_time);
                 }
                 message.held =
@@ -7594,6 +7750,16 @@ impl Engine {
             return None;
         }
         let shown = rich::shown(&o.content)?;
+        match (&shown.kind, shown.target_ref) {
+            (rich::Kind::Deletion { .. }, Some(reference)) if o.identity == self.identity() => {
+                self.forget_sent(m.channel, &reference);
+            }
+            (rich::Kind::Deletion { .. }, _) => {}
+            // The server takes a message that deletes from those who may
+            // not send now, so it says nothing else.
+            _ if m.deletion => return None,
+            _ => {}
+        }
         let at = Sent {
             channel: m.channel,
             id: m.id,
@@ -7624,6 +7790,27 @@ impl Engine {
             message.command.clone_from(&t.command);
         }
         Some(message)
+    }
+
+    /// This member deleted the message with ref `reference`, here or on
+    /// another device: no try of it still queued here goes out, nor again
+    /// after a split that dropped it. One already on its way goes; every
+    /// app that saw the deletion knows it by its ref.
+    fn forget_sent(&mut self, channel: Id, reference: &[u8; 16]) {
+        let me = self.identity();
+        let named =
+            |send_id: &[u8; 16]| comvoip_core::encryption::message_ref(&me, send_id) == *reference;
+        self.sent.retain(|t| !named(&t.text.send_id));
+        let sending = self
+            .slot_of(channel)
+            .and_then(|s| self.slots.get(&s))
+            .is_some_and(|s| s.busy);
+        if let Some(ch) = self.channels.get_mut(&channel) {
+            let mut first = sending;
+            ch.outbox.retain(|o| {
+                std::mem::take(&mut first) || !matches!(o, Outgoing::Text(t) if named(&t.send_id))
+            });
+        }
     }
 
     /// Takes in pin list `id` from `sender`: shown when its sender may

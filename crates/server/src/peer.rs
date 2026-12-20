@@ -616,9 +616,13 @@ pub async fn messages(
         Option<Vec<u8>>,
         i64,
         bool,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins
+        "SELECT id, channel, sender_device, epoch, CASE WHEN deleted_hash IS NULL THEN envelope ELSE '' END,
+                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(space)
@@ -639,6 +643,9 @@ pub async fn messages(
         send_id,
         thread,
         pins,
+        delete_tag,
+        deletes,
+        deleted_hash,
     ) in rows
     {
         if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
@@ -656,6 +663,12 @@ pub async fn messages(
             send_id: send_id.unwrap_or_default(),
             thread: u(thread),
             pins,
+            delete_tag: delete_tag.unwrap_or_default(),
+            deletes: deletes
+                .and_then(|d| <pb::Deletions as comvoip_proto::Message>::decode(d.as_slice()).ok())
+                .map(|d| d.deletions)
+                .unwrap_or_default(),
+            deleted_hash: deleted_hash.unwrap_or_default(),
         });
     }
     // Rows are read in id order, so every message in (after, through] is
@@ -666,7 +679,10 @@ pub async fn messages(
     let blobs: Vec<BlobRow> = sqlx::query_as(
         "SELECT CASE WHEN substr(token_hash, 17) = $3 THEN substr(token_hash, 1, 16) ELSE id END,
            channel, uploader, size, read_hash, message, attached_at, created_at FROM blobs
-         WHERE space = $1 AND message = ANY($2) AND complete AND NOT doomed ORDER BY message, id",
+         WHERE space = $1 AND message = ANY($2) AND complete AND NOT doomed
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.space = blobs.space AND m.id = blobs.message
+                           AND m.deleted_hash IS NOT NULL)
+         ORDER BY message, id",
     )
     .bind(space)
     .bind(&ids)

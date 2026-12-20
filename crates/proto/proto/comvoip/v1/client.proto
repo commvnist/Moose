@@ -223,4 +223,11 @@ message QueuedText {
   // A webhook post it relays (its webhook, and the post's id), or 0.
   uint64 webhook = 40;
   uint64 webhook_post = 41;
+  // The messages a deletion deletes, the one it names first.
+  repeated QueuedDeletion deletes = 60;
+}
+
+message QueuedDeletion {
+  uint64 id = 1;
+  bytes message_ref = 2; // comvoip-core `message_ref`, 16 bytes
 }

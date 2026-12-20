@@ -2414,8 +2414,9 @@ async fn store_messages(
     }
     for m in &page.messages {
         let stored = sqlx::query(
-            "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
+                                   delete_tag, deletes, deleted_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (space, id) DO NOTHING",
         )
         .bind(i(source.id))
@@ -2429,9 +2430,23 @@ async fn store_messages(
         .bind((!m.send_id.is_empty()).then_some(&m.send_id))
         .bind(i(m.thread))
         .bind(m.pins)
+        .bind((m.delete_tag.len() == 32).then_some(&m.delete_tag))
+        .bind(crate::delivery::stored_deletes(&m.deletes))
+        .bind((m.deleted_hash.len() == 32).then_some(&m.deleted_hash))
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if !m.deletes.is_empty() && m.deletes.len() <= comvoip_core::deletion::MAX_DELETIONS {
+            crate::delivery::delete_own(
+                &mut tx,
+                i(source.id),
+                i(m.channel),
+                &m.deletes,
+                crate::delivery::Own::Copy,
+            )
+            .await
+            .map_err(|e| Copying::Refused(format!("a deletion couldn't be copied: {e:?}")))?;
+        }
         copied.charge(max_bytes, m.envelope.len() as u64 * stored, stored)?;
     }
     for blob in &page.blobs {

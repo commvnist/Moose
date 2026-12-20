@@ -32,6 +32,7 @@ impl Client {
             thread: 0,
             pins: false,
             webhook_post: 0,
+            ..Default::default()
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m,
@@ -419,4 +420,250 @@ async fn a_member_files_at_most_ten_reports_an_hour_and_reports_go_after_thirty_
         .await
         .unwrap();
     assert!(owner_client.reports().await.is_empty());
+}
+
+// -- A sender's own deletion -------------------------------------------------
+
+impl Client {
+    /// Sends a message with `m`'s fields in `channel`.
+    async fn place(
+        &mut self,
+        channel: u64,
+        epoch: u64,
+        m: pb::SendMessage,
+    ) -> Result<pb::MessageAccepted, pb::Error> {
+        let request = Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![7; 32],
+            ..m
+        });
+        self.request(request).await.map(|r| match r {
+            Reply::MessageAccepted(m) => m,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+
+    /// Asks to delete message `id`, giving `secret`.
+    async fn delete(
+        &mut self,
+        channel: u64,
+        epoch: u64,
+        id: u64,
+        secret: [u8; 32],
+    ) -> Result<pb::MessageAccepted, pb::Error> {
+        let deletes = vec![pb::Deletion {
+            id,
+            secret: secret.to_vec(),
+        }];
+        let m = pb::SendMessage {
+            deletes,
+            ..Default::default()
+        };
+        self.place(channel, epoch, m).await
+    }
+
+    async fn page(&mut self, channel: u64, deleted_roots: bool) -> Vec<pb::StoredMessage> {
+        let request = Request::GetHistory(pb::GetHistory {
+            channel,
+            deleted_roots,
+            ..Default::default()
+        });
+        match self.request(request).await.unwrap() {
+            Reply::Messages(mut m) => {
+                m.messages.sort_by_key(|m| m.id);
+                m.messages
+            }
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+}
+
+fn tagged(secret: [u8; 32]) -> pb::SendMessage {
+    pb::SendMessage {
+        delete_tag: comvoip_core::deletion::tag(&secret).to_vec(),
+        ..Default::default()
+    }
+}
+
+async fn ids(server: &TestServer) -> Vec<u64> {
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages ORDER BY id")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    ids.into_iter().map(|id| id as u64).collect()
+}
+
+#[tokio::test]
+async fn a_message_is_deleted_only_by_its_secret_or_untagged_by_a_device_of_its_senders() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let mine = owner_client
+        .place(channel, epoch, tagged([1; 32]))
+        .await
+        .unwrap()
+        .id;
+    let other = owner_client
+        .place(channel, epoch, tagged([2; 32]))
+        .await
+        .unwrap()
+        .id;
+    let old = owner_client
+        .place(channel, epoch, Default::default())
+        .await
+        .unwrap()
+        .id;
+    let sealed_old = owner_client
+        .place(channel, epoch, Default::default())
+        .await
+        .unwrap()
+        .id;
+    sqlx::query("UPDATE messages SET sender_device = '' WHERE id = $1")
+        .bind(sealed_old as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let before = ids(&server).await;
+
+    // Alice knows no secret, and one shown for a message opens no other.
+    // Refused whole: nothing is deleted, and no deletion is stored.
+    for (id, secret) in [(mine, [9; 32]), (mine, [2; 32]), (old, [9; 32])] {
+        let err = alice.delete(channel, epoch, id, secret).await.unwrap_err();
+        assert_eq!(code(&err), ErrorCode::NotPermitted);
+    }
+    let both = pb::SendMessage {
+        deletes: [(mine, [1; 32]), (other, [1; 32])]
+            .map(|(id, secret): (u64, [u8; 32])| pb::Deletion {
+                id,
+                secret: secret.to_vec(),
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let err = owner_client.place(channel, epoch, both).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(ids(&server).await, before);
+
+    let gone = owner_client
+        .delete(channel, epoch, mine, [1; 32])
+        .await
+        .unwrap();
+    assert_eq!(gone.deleted, [mine]);
+    // Alice, who read the secret off the wire, sends it again: there is
+    // nothing more it deletes.
+    let again = alice.delete(channel, epoch, mine, [1; 32]).await.unwrap();
+    assert_eq!(again.deleted, [mine]);
+    let gone = owner_client
+        .delete(channel, epoch, old, [9; 32])
+        .await
+        .unwrap();
+    assert_eq!(gone.deleted, [old]);
+    // Nobody can show a sealed one without a tag to be theirs, and its
+    // sender is told that it stays.
+    let kept = owner_client
+        .delete(channel, epoch, sealed_old, [9; 32])
+        .await
+        .unwrap();
+    assert!(kept.deleted.is_empty());
+    let left = ids(&server).await;
+    assert!(left.contains(&other) && left.contains(&sealed_old));
+    assert!(!left.contains(&mine) && !left.contains(&old));
+}
+
+#[tokio::test]
+async fn a_deleted_root_keeps_its_place_while_others_replies_remain_and_nothing_it_said() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let root = owner_client
+        .place(channel, epoch, tagged([1; 32]))
+        .await
+        .unwrap()
+        .id;
+    let reply = pb::SendMessage {
+        thread: root,
+        ..tagged([2; 32])
+    };
+    let reply = alice.place(channel, epoch, reply).await.unwrap().id;
+    let deletion = owner_client
+        .delete(channel, epoch, root, [1; 32])
+        .await
+        .unwrap()
+        .id;
+
+    // An app that doesn't know of it isn't given a message it can't open.
+    let page: Vec<u64> = alice
+        .page(channel, false)
+        .await
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(page, [deletion]);
+    let page = alice.page(channel, true).await;
+    assert_eq!((page[0].id, page[0].replies), (root, 1));
+    assert!(page[0].envelope.is_empty());
+    assert_eq!(
+        page[0].deleted_hash,
+        comvoip_core::encryption::envelope_hash(&[7; 32])
+    );
+    assert!(page[1].deletion);
+    let kept: Vec<u8> = sqlx::query_scalar("SELECT envelope FROM messages WHERE id = $1")
+        .bind(root as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(kept.is_empty());
+
+    // The last reply gone, so is the root's place.
+    alice.delete(channel, epoch, reply, [2; 32]).await.unwrap();
+    server
+        .app
+        .delivery
+        .expire(&server.app.community)
+        .await
+        .unwrap();
+    assert!(!ids(&server).await.contains(&root));
+}
+
+#[tokio::test]
+async fn a_reported_message_its_sender_deletes_is_hidden_and_kept_until_the_report_closes() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, alice, mut alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    for (person, client) in [(&owner, &mut owner_client), (&alice, &mut alice_client)] {
+        client.ok(set_key(person, &person.device)).await.unwrap();
+    }
+    let message = alice_client
+        .place(channel, epoch, tagged([1; 32]))
+        .await
+        .unwrap()
+        .id;
+    sqlx::query("UPDATE messages SET sender_device = '' WHERE id = $1")
+        .bind(message as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    owner_client
+        .report(channel, message, &[&owner])
+        .await
+        .unwrap();
+    alice_client
+        .delete(channel, epoch, message, [1; 32])
+        .await
+        .unwrap();
+
+    let page = alice_client.page(channel, true).await;
+    assert!(page.iter().all(|m| m.id != message), "still served");
+    let err = owner_client
+        .report(channel, message, &[&owner])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+    // The moderator checks the reported copy against the stored envelope.
+    let reports = owner_client.reports().await;
+    assert_eq!(reports[0].envelope, vec![7; 32]);
+    let close = Request::CloseReport(pb::CloseReport { id: reports[0].id });
+    owner_client.ok(close).await.unwrap();
+    assert!(!ids(&server).await.contains(&message));
 }

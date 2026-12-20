@@ -103,6 +103,11 @@ message PeerMessage {
   bytes send_id = 8;        // empty when the sender chose none
   uint64 thread = 50;       // the thread's root id, 0 for none (SendMessage.thread)
   bool pins = 51;           // a pin list (SendMessage.pins)
+  bytes delete_tag = 60;    // as SendMessage.delete_tag
+  // As SendMessage.deletes: the copy deletes those whose secret fits the
+  // tag it holds, and takes the hub's word for none.
+  repeated Deletion deletes = 61;
+  bytes deleted_hash = 62;  // as StoredMessage.deleted_hash, `envelope` empty
 }
 
 // GET /v1/peer/spaces/{space}/message-ids?after={id}: the ids of the

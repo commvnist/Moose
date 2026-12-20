@@ -811,6 +811,17 @@ pub async fn serve(
             expiring.swept.send_replace(true);
         }
     });
+    // The files of messages people delete go at once, not within the hour.
+    // Where another process took the deletion, its own loop does this.
+    let emptying = app.clone();
+    let emptied = tokio::spawn(async move {
+        loop {
+            emptying.delivery.deleted.notified().await;
+            if let Err(e) = emptying.media.sweep(gateway::now_seconds()).await {
+                tracing::warn!(error = %e, "deleting deleted messages' files failed; retrying within the hour");
+            }
+        }
+    });
     // Copies of moving conversations whose copier stopped, resumed here
     // at start and then as soon as their lease lapses.
     let copying = app.clone();
@@ -876,6 +887,7 @@ pub async fn serve(
     .await;
     bus::leave(&app_for_leave).await;
     expiry.abort();
+    emptied.abort();
     copies.abort();
     lacking.abort();
     replicas.abort();

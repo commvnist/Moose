@@ -170,6 +170,7 @@ impl Client {
             channel,
             before: 0,
             limit: 0,
+            ..Default::default()
         });
         self.request(request).await.map(|r| match r {
             Reply::Messages(m) => m.messages,
@@ -3440,6 +3441,7 @@ impl Client {
             pins,
             wake: None,
             webhook_post: 0,
+            ..Default::default()
         }))
         .await
         .map(|r| match r {

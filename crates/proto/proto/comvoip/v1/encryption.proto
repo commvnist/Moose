@@ -231,6 +231,10 @@ message Edit {
   repeated CustomEmoji emoji = 3;
   repeated LinkPreview previews = 4;
   bytes target_ref = 5; // as Text.reply_ref
+  // The sender deletes the message for everyone: readers drop what it
+  // said and show nothing of this. `body` then says so in words, which
+  // apps before 0.7 show in the message's place, as of any edit.
+  bool deleted = 60;
 }
 
 // A file sent with a text: where it is, how to fetch it and how to open

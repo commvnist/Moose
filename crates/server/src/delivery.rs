@@ -101,6 +101,9 @@ pub struct Delivery {
     /// Bytes of control messages members stored while timed out.
     timed_out_bytes: Limiter<PublicKey>,
     timed_out_refused: Episodes<PublicKey>,
+    /// Told when a message its sender deleted may have left files to
+    /// delete.
+    pub deleted: tokio::sync::Notify,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -150,6 +153,123 @@ pub(crate) async fn delete_message(
     .bind(id)
     .execute(conn)
     .await?;
+    Ok(())
+}
+
+/// Deletes what the deletion message `deletions` names of `channel` in
+/// `space`, as a sender does: each message its secret shows to be the
+/// sender's, or, stored without a tag, one sent by a device of `own` (the
+/// asker's, signed in). Only that message goes: the replies in a thread it
+/// roots are others'. Answers the ids no longer stored, gone before or
+/// now; None when one isn't shown to be the sender's, in words for them.
+pub(crate) async fn delete_own(
+    conn: &mut sqlx::PgConnection,
+    space: i64,
+    channel: i64,
+    deletions: &[pb::Deletion],
+    own: Own<'_>,
+) -> Result<Vec<u64>, Failure> {
+    let mut gone = Vec::new();
+    // In one order, so two at once wait for each other rather than lock up.
+    let mut deletions: Vec<&pb::Deletion> = deletions.iter().collect();
+    deletions.sort_by_key(|d| d.id);
+    for d in deletions {
+        // Locked first, as in `delete_message`: a reply being stored under
+        // it is then seen below.
+        type Found = (Vec<u8>, Option<Vec<u8>>, bool);
+        let found: Option<Found> = sqlx::query_as(
+            "SELECT sender_device, delete_tag, deleted_hash IS NOT NULL FROM messages
+             WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins AND deletes IS NULL
+             FOR UPDATE",
+        )
+        .bind(space)
+        .bind(channel)
+        .bind(i(d.id))
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(ServerError::from)?;
+        match found {
+            None | Some((_, _, true)) => {}
+            Some((_, Some(tag), _)) => {
+                if tag != comvoip_core::deletion::tag(&d.secret) {
+                    match own {
+                        Own::Copy => continue,
+                        _ => return Err(not_yours().into()),
+                    }
+                }
+            }
+            Some((device, None, _)) => match own {
+                Own::Devices(devices) if devices.contains(&device) => {}
+                // Sent sealed by an app that gave no tag: nobody can show
+                // it to be theirs.
+                _ if device.is_empty() => continue,
+                Own::Copy => continue,
+                Own::Sealed => return Err(crate::sealed::signed_in_only().into()),
+                Own::Devices(_) => return Err(not_yours().into()),
+            },
+        }
+        gone.push(d.id);
+        sqlx::query(
+            "UPDATE messages SET deleted_hash = sha256(envelope)
+             WHERE space = $1 AND channel = $2 AND id = $3 AND deleted_hash IS NULL AND deletes IS NULL",
+        )
+        .bind(space)
+        .bind(channel)
+        .bind(i(d.id))
+        .execute(&mut *conn)
+        .await
+        .map_err(ServerError::from)?;
+        clear_deleted(&mut *conn, space, i(d.id))
+            .await
+            .map_err(ServerError::from)?;
+    }
+    Ok(gone)
+}
+
+/// Whose messages a deletion may name beside those its secrets show.
+#[derive(Clone, Copy)]
+pub(crate) enum Own<'a> {
+    /// Signed in: messages these devices sent.
+    Devices(&'a [Vec<u8>]),
+    /// Sent sealed, by nobody the server knows.
+    Sealed,
+    /// Read from the hub a copy is made of, whose word deletes nothing:
+    /// what its secrets don't show stays.
+    Copy,
+}
+
+fn not_yours() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotPermitted,
+        "The server couldn't tell that it is yours.",
+    )
+}
+
+/// Removes what is left of the messages their senders deleted in `space`:
+/// message `id`, or every one for 0. The envelope and files go, except
+/// while a report of the message is open, whose evidence they are; the row
+/// goes too, unless it roots a thread with replies.
+pub(crate) async fn clear_deleted(
+    conn: &mut sqlx::PgConnection,
+    space: i64,
+    id: i64,
+) -> Result<(), sqlx::Error> {
+    for sql in [
+        "DELETE FROM messages m
+         WHERE m.space = $1 AND ($2 = 0 OR m.id = $2) AND m.deleted_hash IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.space = m.space AND r.message = m.id)
+           AND NOT EXISTS (SELECT 1 FROM messages t WHERE t.space = m.space AND t.channel = m.channel
+                           AND t.thread = m.id AND t.thread <> 0
+                           AND t.deletes IS NULL AND t.deleted_hash IS NULL)",
+        "WITH cleared AS (
+             UPDATE messages m SET envelope = ''
+             WHERE m.space = $1 AND ($2 = 0 OR m.id = $2) AND m.deleted_hash IS NOT NULL AND m.envelope <> ''
+               AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.space = m.space AND r.message = m.id)
+             RETURNING m.id)
+         UPDATE blobs SET message = NULL WHERE space = $1 AND message IN (SELECT id FROM cleared)",
+    ] {
+        sqlx::query(sql).bind(space).bind(id).execute(&mut *conn).await?;
+    }
     Ok(())
 }
 
@@ -261,6 +381,7 @@ impl Delivery {
             bot_sends: crate::webhooks::bot_send_limits(),
             timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
             timed_out_refused: Episodes::default(),
+            deleted: tokio::sync::Notify::new(),
         }
     }
 
@@ -1209,6 +1330,11 @@ impl Delivery {
             || ((m.thread != 0 || m.pins)
                 && (community.space() != 0 || m.control || (m.pins && m.thread != 0)))
             || (m.pins && !files.is_empty())
+            || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
+            || m.deletes.len() > comvoip_core::deletion::MAX_DELETIONS
+            || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
+            || (!m.deletes.is_empty()
+                && (m.control || m.pins || m.webhook_post != 0 || !files.is_empty()))
         {
             return Err(ApiError::malformed().into());
         }
@@ -1291,8 +1417,9 @@ impl Delivery {
         files: &[Vec<u8>],
         now: u64,
     ) -> bool {
-        // Control messages carry keys, never text, so reading is enough.
-        if m.control {
+        // Control messages carry keys, never text, so reading is enough; so
+        // it is to take back what one said before losing the right to send.
+        if m.control || !m.deletes.is_empty() {
             community.is_reader(m.channel, &session.device)
         } else {
             let needs = Permissions::NONE
@@ -1373,6 +1500,7 @@ impl Delivery {
             && !m.control
             && !m.pins
             && m.webhook_post == 0
+            && m.deletes.is_empty()
         {
             slow_mode(&mut tx, community, session, m.channel, now).await?;
         }
@@ -1422,9 +1550,27 @@ impl Delivery {
                 Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
+        let deleted = if m.deletes.is_empty() {
+            Vec::new()
+        } else {
+            let devices: Vec<Vec<u8>> = match sender {
+                Sender::Signed(session) => community
+                    .member_devices(&session.identity)
+                    .await
+                    .iter()
+                    .map(|d| d.as_bytes().to_vec())
+                    .collect(),
+                Sender::Sealed(_) => Vec::new(),
+            };
+            let own = match sender {
+                Sender::Signed(_) => Own::Devices(&devices),
+                Sender::Sealed(_) => Own::Sealed,
+            };
+            delete_own(&mut tx, sp(community), i(m.channel), &m.deletes, own).await?
+        };
         let id: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins)
-             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10)
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes)
+             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12)
              ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
              RETURNING id",
         )
@@ -1438,6 +1584,8 @@ impl Delivery {
         .bind((!m.send_id.is_empty()).then_some(m.send_id.as_slice()))
         .bind(i(m.thread))
         .bind(m.pins)
+        .bind((!m.delete_tag.is_empty()).then_some(m.delete_tag.as_slice()))
+        .bind(stored_deletes(&m.deletes))
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -1476,6 +1624,9 @@ impl Delivery {
             }
         }
         tx.commit().await.map_err(ServerError::from)?;
+        if !deleted.is_empty() {
+            self.deleted.notify_one();
+        }
         let stored = pb::StoredMessage {
             id: u(id),
             channel: m.channel,
@@ -1488,6 +1639,8 @@ impl Delivery {
             pins: m.pins,
             replies: 0,
             last_reply_at: 0,
+            deletion: !m.deletes.is_empty(),
+            deleted_hash: Vec::new(),
         };
         // A removal stored through another process meanwhile leaves the
         // removed device out of the audience. The message is stored, so a
@@ -1506,6 +1659,7 @@ impl Delivery {
         Ok(pb::MessageAccepted {
             id: u(id),
             server_time: now,
+            deleted,
         })
     }
 
@@ -1530,9 +1684,31 @@ impl Delivery {
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        Ok(row.map(|r| pb::MessageAccepted {
-            id: u(r.get(0)),
-            server_time: u(r.get(1)),
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        // A deletion answered again tells what is gone now.
+        let mut deleted = Vec::new();
+        if !m.deletes.is_empty() {
+            let ids: Vec<i64> = m.deletes.iter().map(|d| i(d.id)).collect();
+            let left: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM messages WHERE space = $1 AND id = ANY($2) AND deleted_hash IS NULL",
+            )
+            .bind(sp(community))
+            .bind(&ids)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+            deleted = ids
+                .into_iter()
+                .filter(|id| !left.contains(id))
+                .map(u)
+                .collect();
+        }
+        Ok(Some(pb::MessageAccepted {
+            id: u(row.get(0)),
+            server_time: u(row.get(1)),
+            deleted,
         }))
     }
 
@@ -1563,16 +1739,20 @@ impl Delivery {
         macro_rules! history_sql {
             ($filter:literal) => {
                 concat!(
-                    "SELECT m.id, m.sender_device, m.epoch, m.envelope, m.server_time, m.control,
-                            m.thread, m.pins, r.replies, r.last_reply_at
+                    "SELECT m.id, m.sender_device, m.epoch,
+                            CASE WHEN m.deleted_hash IS NULL THEN m.envelope ELSE '' END,
+                            m.server_time, m.control, m.thread, m.pins, r.replies, r.last_reply_at,
+                            m.deletes IS NOT NULL, m.deleted_hash
                      FROM messages m
                      LEFT JOIN LATERAL (
                          SELECT count(*) AS replies, max(t.server_time) AS last_reply_at
                          FROM messages t
                          WHERE t.space = m.space AND t.channel = m.channel
                            AND t.thread = m.id AND t.thread <> 0
+                           AND t.deletes IS NULL AND t.deleted_hash IS NULL
                      ) r ON m.thread = 0
-                     WHERE m.space = $4 AND m.channel = $1 AND ",
+                     WHERE m.space = $4 AND m.channel = $1
+                       AND (m.deleted_hash IS NULL OR ($7 AND r.replies > 0)) AND ",
                     $filter,
                     " ORDER BY m.id DESC LIMIT $3"
                 )
@@ -1594,6 +1774,7 @@ impl Delivery {
             .bind(sp(community))
             .bind(&ids)
             .bind(i(h.thread))
+            .bind(h.deleted_roots)
             .fetch_all(&self.pool)
             .await
             .map_err(ServerError::from)?;
@@ -1614,6 +1795,8 @@ impl Delivery {
                         .get::<Option<i64>, _>(8)
                         .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
                     last_reply_at: r.get::<Option<i64>, _>(9).map_or(0, u),
+                    deletion: r.get(10),
+                    deleted_hash: r.get::<Option<Vec<u8>>, _>(11).unwrap_or_default(),
                 })
                 .collect(),
         })
@@ -1709,6 +1892,9 @@ impl Delivery {
             .execute(&self.pool)
             .await?;
         }
+        let mut conn = self.pool.acquire().await?;
+        clear_deleted(&mut conn, sp(community), 0).await?;
+        drop(conn);
         // Channels are numbered by the entry that created them, so one
         // created while this runs has an id above `head` and is never taken
         // for deleted.
@@ -1804,6 +1990,18 @@ impl Delivery {
     }
 }
 
+/// `deletes` as a deletion message keeps it, for the copies made of it;
+/// None for any other message.
+pub(crate) fn stored_deletes(deletes: &[pb::Deletion]) -> Option<Vec<u8>> {
+    use comvoip_proto::Message as _;
+    (!deletes.is_empty()).then(|| {
+        pb::Deletions {
+            deletions: deletes.to_vec(),
+        }
+        .encode_to_vec()
+    })
+}
+
 /// Refuses a text message while the channel's slow mode holds its member
 /// back: until the channel's interval has passed since the last text any
 /// of their devices stored there. Serialised per member and channel until
@@ -1839,7 +2037,8 @@ async fn slow_mode(
         .collect();
     let last: Option<i64> = sqlx::query_scalar(
         "SELECT max(server_time) FROM messages
-         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3) AND NOT control AND NOT pins",
+         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3) AND NOT control AND NOT pins
+           AND deletes IS NULL",
     )
     .bind(sp(community))
     .bind(i(channel))

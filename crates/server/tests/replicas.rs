@@ -249,6 +249,7 @@ async fn a_replica_serves_history_after_its_hub_stops() {
             channel: chat.channel,
             before: 0,
             limit: 0,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -772,4 +773,53 @@ async fn a_hub_that_stays_down_is_asked_no_more_often_for_all_that_is_said() {
     }
     let asked = way.missed.load(Ordering::SeqCst) - before;
     assert!((1..=5).contains(&asked), "asked {asked} times in 8 seconds");
+}
+
+/// A copy takes no hub's word that a message was deleted: it checks the
+/// sender's secret against the tag it took the message with.
+#[tokio::test]
+async fn a_copy_deletes_what_the_senders_secret_shows_and_nothing_on_its_hubs_word() {
+    use comvoip_core::deletion::tag;
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Direct).await;
+    let wanted = store_message(a, chat.space, chat.channel, b"deleted").await;
+    let kept = store_message(a, chat.space, chat.channel, b"kept").await;
+    for (id, secret) in [(wanted, [1u8; 32]), (kept, [2; 32])] {
+        sqlx::query("UPDATE messages SET delete_tag = $1 WHERE id = $2")
+            .bind(tag(&secret).as_slice())
+            .bind(id)
+            .execute(&a.pool)
+            .await
+            .unwrap();
+    }
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    // The hub claims both deleted, knowing the secret of one.
+    let deletions = [wanted, kept].map(|id| pb::Deletion {
+        id: id as u64,
+        secret: vec![1; 32],
+    });
+    let deletion: i64 = sqlx::query_scalar(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, deletes)
+         VALUES ($1, $2, '\\x01', 1, 'deletion', 1700000000, false, $3) RETURNING id",
+    )
+    .bind(chat.space as i64)
+    .bind(chat.channel as i64)
+    .bind(
+        pb::Deletions {
+            deletions: deletions.to_vec(),
+        }
+        .encode_to_vec(),
+    )
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    until("the copy taking the deletion", || async {
+        stored(b, id).await.iter().any(|(m, ..)| *m == deletion)
+    })
+    .await;
+    let left: Vec<i64> = stored(b, id).await.iter().map(|(m, ..)| *m).collect();
+    assert_eq!(left, [kept, deletion]);
 }

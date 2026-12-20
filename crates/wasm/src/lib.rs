@@ -1666,6 +1666,7 @@ impl Session {
                 emoji: emoji_of(&m["emoji"])?,
                 previews: previews_of(&m["previews"])?,
                 target_ref: target_ref()?,
+                ..Default::default()
             }),
             _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
         };
@@ -1701,6 +1702,43 @@ impl Session {
                 .collect::<Vec<_>>(),
         )
         .to_string()
+    }
+
+    /// Deletes this member's own message for everyone
+    /// ([`Engine::delete_message`]). `named` is JSON: `[{id, ref}]`, the
+    /// message and then its edits; `thread` as `{id, hash}`, or empty.
+    pub fn delete_message(
+        &mut self,
+        channel: f64,
+        named: &str,
+        thread: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let named: Vec<Value> =
+            serde_json::from_str(named).map_err(|_| JsError::new("messages are a JSON list"))?;
+        let named = named
+            .iter()
+            .map(|m| {
+                let id = m["id"].as_u64()?;
+                let reference = unb64(m["ref"].as_str()?).ok()?.try_into().ok()?;
+                Some((id, reference))
+            })
+            .collect::<Option<Vec<(u64, [u8; 16])>>>()
+            .ok_or_else(|| JsError::new("a message to delete has an id and a ref"))?;
+        let thread = match thread {
+            "" => None,
+            t => Some(thread_ref(
+                &serde_json::from_str(t).map_err(|_| JsError::new("a thread is a JSON object"))?,
+            )?),
+        };
+        self.engine
+            .delete_message(channel as Id, &named, thread, now_ms as u64);
+        Ok(())
+    }
+
+    /// The deletions still to be sent: JSON `[[channel, id]]`.
+    pub fn deletions_queued(&self) -> String {
+        json!(self.engine.deletions_queued()).to_string()
     }
 
     /// Asks for an upload of `size` sealed bytes to `channel`; answered
@@ -2403,6 +2441,10 @@ fn event_json(event: &Event) -> Value {
                 rich::Kind::Edit { target } => json!({"target": target}),
                 _ => Value::Null,
             },
+            "deletion": match &m.kind {
+                rich::Kind::Deletion { target } => json!({"target": target}),
+                _ => Value::Null,
+            },
             "history": m.history,
             "held": m.held,
             "thread": m.thread.map(|t| thread_json(&t)),
@@ -2480,6 +2522,32 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
         }
         Event::WakeRefused { message } => json!({"type": "wakeRefused", "message": message}),
+        Event::DeletedRoot {
+            channel,
+            id,
+            hash,
+            server_time,
+            replies,
+            last_reply_at,
+        } => json!({
+            "type": "deletedRoot",
+            "channel": channel,
+            "id": id,
+            "hash": b64(hash),
+            "serverTime": server_time,
+            "replies": replies,
+            "lastReplyAt": last_reply_at,
+        }),
+        Event::DeletionRefused {
+            channel,
+            id,
+            message,
+        } => {
+            json!({"type": "deletionRefused", "channel": channel, "id": id, "message": message})
+        }
+        Event::DeletionKept { channel, id } => {
+            json!({"type": "deletionKept", "channel": channel, "id": id})
+        }
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }
