@@ -3950,7 +3950,7 @@ test("a device keeps showing what it received after the server that hosted it is
     await expect(gone.getByRole("button")).toHaveCount(0);
     const box = bob.getByRole("textbox", { name: "Message Alice" });
     await expect(box).toBeDisabled();
-    await expect(box).toHaveAttribute("placeholder", "Read-only: its server is gone");
+    await expect(box).toHaveAttribute("placeholder", "Its server is gone");
     await screen(bob, "13-conversation-gone");
     // Her community shows what he saw there: what was taken back while he
     // was online is gone, and what was taken back after is as he saw it.

@@ -1092,6 +1092,13 @@ textarea:focus-visible {
   field-sizing: content;
 }
 
+/* A long name in the hint is cut short, not a second line. */
+.composer textarea:placeholder-shown {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .composer textarea:disabled {
   cursor: not-allowed;
 }
@@ -3384,6 +3391,47 @@ label.button-like:focus-within {
 .setting > .row {
   flex-wrap: nowrap;
   margin-left: auto;
+}
+
+.group-people {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.group-people li {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.group-people li > span:not(.avatar) {
+  flex: 1;
+  min-width: 0;
+}
+
+.group-people :is(strong, small) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-people strong {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.group-people .invited strong {
+  color: var(--muted);
+}
+
+.group-people button {
+  flex: none;
+  width: var(--action);
 }
 
 /* Beside two buttons there is room for a name only. */

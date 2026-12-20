@@ -6,6 +6,22 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Added
+
+- **Groups can be changed after they start.** "Group details", in a
+  group's header, lists who is in it and who was invited and hasn't joined
+  yet. Anyone in a group can rename it, add friends, up to 10 people in
+  all with those invited, and leave it. Someone added can read the
+  messages already there. Its owner, who started it, can
+  remove people and take invites back; when the owner leaves, whoever has
+  been in it longest becomes the owner. A group started before this
+  release can be renamed by everyone once its owner has opened this
+  version.
+- **A group you aren't in can be taken off the list**: one you were
+  removed from, or were added to and couldn't join. Until then the messages
+  this device received stay readable and searchable, and show who wrote
+  them, also for people who left.
+
 ### Changed
 
 - **One design throughout, on phones and desktops.** What a thing is
@@ -28,6 +44,7 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   one step at a time.
 - **On a phone, tapping a message shows its actions** instead of every
   message showing all of them, and a conversation's header fits the screen.
+  Where you can't send messages, the reason fits the message field.
 - **A conversation's settings hold its name and nothing else.** Servers
   and apps refuse a change that sets how long a conversation's messages
   are kept, who may join it, an icon or automod rules. The app never
@@ -49,6 +66,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   whoever may read that. A reply in a thread or under a forum post is
   still missed, and the app still says so. Only the waiting device's app
   needs this version.
+- **Everyone a group is started with gets in.** Several people invited or
+  joining at the same moment could leave someone out, with nothing shown
+  to whoever added them. The app now sends their invite or join again.
 
 ## [0.5.1] - 2026-12-19
 

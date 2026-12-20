@@ -111,7 +111,7 @@ import type { SearchHit, SearchResult } from "./store";
 import { MentionText, mentionNames,
   mentionsShown, mentionOptions, useMentions } from "./mentions";
 import { NotificationSettings, useNotifications, useOpenedFor } from "./notify";
-import { MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
+import { conversationChannel, GROUP_SIZE, MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, topLevel } from "./threads";
 import type {
   Admission,
@@ -2144,6 +2144,26 @@ function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
 }
 
+/// Someone who was in a conversation, by what this device last knew.
+function former(id: string, p: { name: string; address?: string }): Member {
+  return {
+    id,
+    identity: id,
+    memberKey: false,
+    name: p.name,
+    address: p.address ?? "",
+    nickname: "",
+    owner: false,
+    roles: [],
+    timeoutUntil: 0,
+    online: false,
+    joinedAt: 0,
+    unverified: false,
+    former: true,
+    bot: null,
+  };
+}
+
 /// A person's picture where their profile has one, else their initial on
 /// a colour taken from their name.
 function Avatar({ name, address, large }: { name: string; address?: string; large?: boolean }) {
@@ -2910,11 +2930,17 @@ function DeviceLock() {
 function GoneBanner({
   conversation,
   kind,
+  gone,
   replaced,
+  out,
 }: {
   conversation: string;
   kind: "direct" | "group";
+  gone: boolean;
   replaced: boolean;
+  /// A group this account isn't in: taken out of it, or its join is yet to
+  /// be taken or was refused.
+  out: "removed" | "waiting" | "refused" | null;
 }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -2926,25 +2952,36 @@ function GoneBanner({
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   };
+  const [label, about] = replaced
+    ? [
+        "This conversation was replaced",
+        "A new conversation took this one's place. You can still read the messages this device received.",
+      ]
+    : out === "removed"
+      ? [
+          "You're no longer in this group",
+          "You're no longer in this group. You can still read the messages this device received.",
+        ]
+      : out === "refused"
+        ? [
+            "You couldn't join this group",
+            "You couldn't join this group. It may be full, its owner may have taken you out, or others were changing it at the same moment. Someone in it can add you again.",
+          ]
+        : out === "waiting"
+          ? ["You haven't joined this group yet", "You haven't joined this group yet. It opens here by itself once you have."]
+          : [
+              "This conversation's server is gone",
+              "This conversation's server is gone: it hasn't been reachable for a week. You can still read the messages this device received.",
+            ];
   return (
-    <div
-      className="banner"
-      role="region"
-      aria-label={replaced ? "This conversation was replaced" : "This conversation's server is gone"}
-    >
-      <p>
-        {replaced
-          ? "A new conversation took this one's place. You can still read the messages this device received."
-          : "This conversation's server is gone: it hasn't been reachable for a week. You can still read the messages this device received."}
-      </p>
-      {(replaced || kind === "group") && (
+    <div className="banner" role="region" aria-label={label}>
+      <p>{about}</p>
+      {/* Until its server answers, this account may be in it already, through
+          another device. */}
+      {(replaced || (kind === "group" && (gone || out !== "waiting"))) && (
         <div className="row">
-          {!replaced && (
-            <button className="primary" disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
-              Start a new group
-            </button>
-          )}
           <button
+            className="danger"
             disabled={busy}
             onClick={() => {
               if (confirm("Remove this conversation from your list? The messages your devices kept of it are deleted.")) {
@@ -2954,6 +2991,11 @@ function GoneBanner({
           >
             Remove from list
           </button>
+          {!replaced && !out && (
+            <button className="primary" disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
+              Start a new group
+            </button>
+          )}
         </div>
       )}
       {error && (
@@ -3327,6 +3369,7 @@ function Conversation({
   onBack,
   backLabel,
   onSearch,
+  onDetails,
   focus = null,
   peer = null,
   community,
@@ -3354,13 +3397,16 @@ function Conversation({
   /// A conversation's call under way.
   call?: ConversationCall | null;
   /// Its server is gone, or can't be reached (its history is read from a
-  /// copy), or another conversation replaced it: nothing can be sent.
-  readOnly?: "gone" | "reading" | "replaced" | null;
+  /// copy), another conversation replaced it, or this account is no longer
+  /// or not yet in it: nothing can be sent.
+  readOnly?: "gone" | "reading" | "replaced" | "removed" | "waiting" | "refused" | null;
   /// Goes back to the list of channels or conversations, named `backLabel`.
   onBack: () => void;
   backLabel: string;
   /// Opens the search of its messages.
   onSearch?: () => void;
+  /// Opens a group's name and members.
+  onDetails?: () => void;
   /// A message of this channel to show and scroll to: a search's match.
   focus?: Focus | null;
   /// In a direct conversation: the other person (hex identity key), whom
@@ -3476,7 +3522,7 @@ function Conversation({
   const hints = typed === null || draft.includes(" ") ? [] : commands.filter((c) => c.name.startsWith(typed));
   const mayAttach = maySend && channel.canAttach;
   const options = useMemo(
-    () => mentionOptions([...members.values()], roles, me, conversation !== undefined || channel.canMentionEveryone),
+    () => mentionOptions([...members.values()].filter((m) => !m.former), roles, me, conversation !== undefined || channel.canMentionEveryone),
     [members, roles, me, conversation, channel.canMentionEveryone],
   );
   const mentions = useMentions(draft, setDraft, options);
@@ -3849,7 +3895,12 @@ function Conversation({
             <ShieldCheckIcon size={18} />
           </button>
         )}
-        {conversation && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
+        {onDetails && (
+          <button className="icon-button" onClick={onDetails} aria-label="Group details" title="Group details">
+            <UsersIcon size={18} />
+          </button>
+        )}
+        {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
         {onMembers && (
           <button className="icon-button narrow-only" onClick={onMembers} aria-label="Members" title="Members">
             <UsersIcon size={18} />
@@ -4156,17 +4207,21 @@ function Conversation({
               : forum && maySend
                 ? "Write a new post"
                 : readOnly === "replaced"
-              ? "Read-only: a new conversation replaced it"
+              ? "A new conversation replaced it"
+              : readOnly === "removed"
+                ? "You're no longer in this group"
+              : readOnly === "waiting" || readOnly === "refused"
+                ? "You haven't joined this group"
               : readOnly === "gone"
-                ? "Read-only: its server is gone"
+                ? "Its server is gone"
                 : readOnly === "reading"
-                  ? "Read-only: its server can't be reached"
+                  ? "Its server can't be reached"
                   : held
                     ? "Paused: read the notice above"
                     : channel.canSend
                       ? `Message ${title ?? `#${channel.name}`}`
                       : heldBack === "approval"
-                        ? "A moderator must approve you before you can send here."
+                        ? "A moderator must approve you"
                         : heldBack === "wait" && verifyWait > 0
                           ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
                           : "You can't send messages here"
@@ -5159,18 +5214,16 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           </ul>
           <h3 className="category">
             <span>Conversations</span>
-            {home.friends.length > 0 && (
-              <span className="row-actions">
-                <button
-                  className="icon-button small"
-                  onClick={() => setGrouping(true)}
-                  aria-label="Start a group"
-                  title="Start a group"
-                >
-                  <PlusIcon size={16} />
-                </button>
-              </span>
-            )}
+            <span className="row-actions">
+              <button
+                className="icon-button small"
+                onClick={() => setGrouping(true)}
+                aria-label="Start a group"
+                title="Start a group"
+              >
+                <PlusIcon size={16} />
+              </button>
+            </span>
           </h3>
           <ul>
             {home.conversations.map((c) => (
@@ -5222,7 +5275,9 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         )}
         {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-        {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
+        {open && (open.gone || outOf(open)) && (
+          <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
+        )}
         {open?.reading && !open.gone && (
           <div className="banner" role="status">
             {open.reading} can't be reached, so this is the history{" "}
@@ -5232,6 +5287,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         )}
         {open &&
           !open.gone &&
+          !open.view?.removed &&
+          !open.joining &&
           (open.moveTo.length > 0 ||
             open.homes.length > 0 ||
             open.network.length > 0 ||
@@ -5254,6 +5311,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
             onBack={() => setPane("list")}
             contacts={screen.contacts}
+            friends={home.friends}
           />
         ) : (
           <Friends home={home} servers={screen.servers} onBack={() => setPane("list")} contacts={screen.contacts} />
@@ -5264,31 +5322,51 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   );
 }
 
+/// Why this account isn't in group `c`, or null: it is, or `c` is no group.
+function outOf(c: NonNullable<HomeScreen["conversation"]>): "removed" | "waiting" | "refused" | null {
+  return c.kind === "group" && c.view?.removed ? "removed" : c.joining;
+}
+
 function ConversationPane({
   conversation,
   call,
   unread,
   onBack,
   contacts,
+  friends,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
   call: ConversationCall | null;
   unread: number;
   onBack: () => void;
   contacts: Contacts;
+  friends: HomeScreen["friends"];
 }) {
   const community = conversation.view?.community ?? null;
-  const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
-  const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  const channel = conversationChannel(conversation.view);
+  // With those no longer in it, whose messages keep their names.
+  const members = useMemo(
+    () =>
+      new Map([
+        ...Object.entries(conversation.people).map(([id, p]) => [id, former(id, p)] as const),
+        ...(community?.members ?? []).map((m) => [m.id, m] as const),
+      ]),
+    [community, conversation.people],
+  );
   useIncomingSound(conversation.messages, conversation.view?.me, channel?.id ?? null);
   const [searching, setSearching] = useState(false);
+  const [details, setDetails] = useState(false);
   const [focus, setFocus] = useState<Focus | null>(null);
   useViewing(conversation.key, channel?.id ?? null);
   if (!community || !channel) {
     return (
       <Centered>
         <BackButton label="Conversations" onClick={onBack} />
-        <p className="muted">{conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}</p>
+        {conversation.joining !== "refused" && (
+          <p className="muted">
+            {conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}
+          </p>
+        )}
         {conversation.notice && <p className="error">{conversation.notice}</p>}
       </Centered>
     );
@@ -5297,13 +5375,22 @@ function ConversationPane({
   const plain = { ...channel, canManageMessages: false };
   const other =
     conversation.kind === "direct" ? community.members.find((m) => m.id !== conversation.view?.me) : undefined;
+  const out = outOf(conversation);
   return (
     <>
     <Conversation
       key={conversation.key}
       channel={plain}
       readOnly={
-        conversation.replaced ? "replaced" : conversation.gone ? "gone" : conversation.reading ? "reading" : null
+        conversation.replaced
+          ? "replaced"
+          : out
+            ? out
+            : conversation.gone
+              ? "gone"
+              : conversation.reading
+                ? "reading"
+                : null
       }
       screen={conversation}
       where={conversation.key}
@@ -5315,6 +5402,7 @@ function ConversationPane({
       onBack={onBack}
       backLabel="Conversations"
       onSearch={() => setSearching(true)}
+      onDetails={conversation.kind === "group" ? () => setDetails(true) : undefined}
       focus={focus}
       unread={unread}
       peer={
@@ -5335,7 +5423,293 @@ function ConversationPane({
         onClose={() => setSearching(false)}
       />
     )}
+    {details && (
+      <GroupDetails
+        key={conversation.key}
+        group={conversation}
+        community={community}
+        friends={friends}
+        onClose={() => setDetails(false)}
+      />
+    )}
     </>
+  );
+}
+
+/// A group's name and the people in it: anyone in it may rename it, add
+/// friends and leave; its owner may take people out.
+function GroupDetails({
+  group,
+  community,
+  friends,
+  onClose,
+}: {
+  group: NonNullable<HomeScreen["conversation"]>;
+  community: Community;
+  friends: HomeScreen["friends"];
+  onClose: () => void;
+}) {
+  // What was typed and not yet saved; the field follows the name otherwise.
+  const [draft, setDraft] = useState<string | null>(null);
+  const name = draft ?? group.name;
+  const [adding, setAdding] = useState(false);
+  const [added, setAdded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { call } = useCall();
+  const me = community.members.find((m) => m.id === group.view?.me);
+  const fixed = group.gone || group.replaced || group.reading !== null || !group.view?.member;
+  const run = (request: Parameters<typeof client.request>[0], then?: () => void) => {
+    setBusy(true);
+    setError(null);
+    setAdded(false);
+    client
+      .request(request)
+      .then(then, (e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  };
+  const invited = friends.filter((f) => group.invited.includes(f.hex));
+  // By members who are their friends: their names come once they join.
+  const strangers = group.invited.filter((id) => !friends.some((f) => f.hex === id));
+  const others = friends.filter((f) => !community.members.some((m) => m.id === f.hex) && !invited.includes(f));
+  const room = GROUP_SIZE - community.members.length - group.invited.length;
+  const remove = (id: string, name: string, about = `Remove ${name} from ${group.name}? You can add them again later.`) => (
+    <button
+      type="button"
+      className="danger"
+      disabled={busy}
+      aria-label={`Remove ${name}`}
+      onClick={() => {
+        if (confirm(about)) {
+          run({ op: "removeFromGroup", key: group.key, member: id });
+        }
+      }}
+    >
+      Remove
+    </button>
+  );
+  if (adding) {
+    return (
+      <AddToGroup
+        group={group}
+        friends={others}
+        room={room}
+        onClose={() => setAdding(false)}
+        onAdded={() => {
+          setAdding(false);
+          setAdded(true);
+        }}
+      />
+    );
+  }
+  const full = room <= 0;
+  return (
+    <Dialog title="Group details" onClose={onClose}>
+      <div className="stack">
+        {can(community.permissions, P.manageServer) && !fixed ? (
+          <form
+            className="field-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              run({ op: "renameGroup", key: group.key, name }, () => setDraft(null));
+            }}
+          >
+            <label>
+              Group name
+              <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
+            </label>
+            <button type="submit" disabled={busy || !name.trim() || name.trim() === group.name}>
+              Save
+            </button>
+          </form>
+        ) : (
+          <h3>{group.name}</h3>
+        )}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <section className="stack" aria-labelledby="group-people">
+          <h3 className="dialog-section" id="group-people">{plural(community.members.length, "member")}</h3>
+          <ul className="group-people">
+            {community.members.map((m) => (
+              <li key={m.id}>
+                <Avatar name={label(m)} />
+                <span>
+                  <strong>{label(m)}</strong>
+                  <small className="muted">
+                    {m.address}
+                    {m.id === me?.id ? " · You" : ""}
+                    {m.owner ? " · Owner" : ""}
+                  </small>
+                </span>
+                {me?.owner && m !== me && !fixed && remove(m.id, label(m))}
+              </li>
+            ))}
+            {invited.map((f) => (
+              <li key={f.hex} className="invited">
+                <Avatar name={f.name} />
+                <span>
+                  <strong>{f.name}</strong>
+                  <small className="muted">Invited · {f.address}</small>
+                </span>
+                {me?.owner && !fixed && remove(f.hex, f.name)}
+              </li>
+            ))}
+            {me?.owner &&
+              !fixed &&
+              strangers.map((id, i) => {
+                const name = strangers.length > 1 ? `Someone invited (${i + 1})` : "Someone invited";
+                return (
+                  <li key={id} className="invited">
+                    <Avatar name="?" />
+                    <span>
+                      <strong>{name}</strong>
+                      <small className="muted">Not your friend</small>
+                    </span>
+                    {remove(
+                      id,
+                      name.toLowerCase(),
+                      `Take back this invite to ${group.name}? They can't join then. To add them later, be their friend first.`,
+                    )}
+                  </li>
+                );
+              })}
+          </ul>
+          {strangers.length > 0 && (!me?.owner || fixed) && (
+            <p className="fine">
+              {plural(strangers.length, "person", "people")} who {strangers.length === 1 ? "isn't" : "aren't"} among your friends{" "}
+              {strangers.length === 1 ? "is" : "are"} invited too.
+            </p>
+          )}
+          {!fixed && (
+            <Setting
+              name="Add friends"
+              about={
+                full
+                  ? `A group holds up to ${GROUP_SIZE} people, those invited included.`
+                  : others.length === 0
+                    ? "All your friends are in this group or invited."
+                    : "They can read the messages already here."
+              }
+            >
+              <button type="button" disabled={busy || full || others.length === 0} onClick={() => setAdding(true)}>
+                Add…
+              </button>
+            </Setting>
+          )}
+          <p className="fine" role="status">
+            {added ? "Invited. They join once their app opens." : ""}
+          </p>
+        </section>
+        {!fixed && (
+          <div className="stack apart">
+            <Setting name="Leave group" about="It comes off your list, and the messages your devices kept are deleted.">
+              <button
+                type="button"
+                className="danger"
+                disabled={busy}
+                aria-label="Leave group"
+                onClick={() => {
+                  if (!confirm(`Leave ${group.name}? The messages your devices kept of it are deleted.`)) return;
+                  // A call goes on if leaving is refused.
+                  run({ op: "leaveGroup", key: group.key }, () => {
+                    if (call?.where === group.key) void calls.leave();
+                  });
+                }}
+              >
+                Leave
+              </button>
+            </Setting>
+          </div>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+/// Chooses friends to add to `group`, which has room for `room` more.
+function AddToGroup({
+  group,
+  friends,
+  room,
+  onClose,
+  onAdded,
+}: {
+  group: NonNullable<HomeScreen["conversation"]>;
+  friends: HomeScreen["friends"];
+  room: number;
+  onClose: () => void;
+  onAdded: () => void;
+}) {
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title={`Add to ${group.name}`} onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setBusy(true);
+          setError(null);
+          client
+            .request({ op: "addToGroup", key: group.key, identities: chosen })
+            .then(onAdded, (e: Error) => {
+              setError(e.message);
+              setBusy(false);
+            });
+        }}
+      >
+        <PickFriends friends={friends} room={room} chosen={chosen} onChange={setChosen} />
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={busy || chosen.length === 0}>
+            Add to group
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+/// Tick boxes for the friends to add to a group with room for `room` more.
+function PickFriends({
+  friends,
+  room,
+  chosen,
+  onChange,
+}: {
+  friends: HomeScreen["friends"];
+  room: number;
+  chosen: string[];
+  onChange: (chosen: string[]) => void;
+}) {
+  return (
+    <fieldset className="stack">
+      <legend>Friends to add (up to {room})</legend>
+      {friends.map((f) => (
+        <label key={f.identity}>
+          <input
+            type="checkbox"
+            checked={chosen.includes(f.identity)}
+            disabled={!chosen.includes(f.identity) && chosen.length >= room}
+            onChange={(e) =>
+              onChange(e.target.checked ? [...chosen, f.identity] : chosen.filter((x) => x !== f.identity))
+            }
+          />
+          <span>{f.name}</span>
+        </label>
+      ))}
+    </fieldset>
   );
 }
 
@@ -6015,22 +6389,11 @@ function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }
           Group name
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="Weekend plans" />
         </label>
-        <fieldset className="stack">
-          <legend>Friends to add (up to 9)</legend>
-          {home.friends.map((f) => (
-            <label key={f.identity}>
-              <input
-                type="checkbox"
-                checked={chosen.includes(f.identity)}
-                disabled={!chosen.includes(f.identity) && chosen.length >= 9}
-                onChange={(e) =>
-                  setChosen(e.target.checked ? [...chosen, f.identity] : chosen.filter((x) => x !== f.identity))
-                }
-              />
-              <span>{f.name}</span>
-            </label>
-          ))}
-        </fieldset>
+        {home.friends.length > 0 ? (
+          <PickFriends friends={home.friends} room={GROUP_SIZE - 1} chosen={chosen} onChange={setChosen} />
+        ) : (
+          <p className="muted">A group is made of friends. Add one by their address under Friends first.</p>
+        )}
         {error && (
           <p className="error" role="alert">
             {error}

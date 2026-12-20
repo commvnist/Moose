@@ -152,6 +152,14 @@ export interface SavedSpace {
   intent: string | null;
   /// Invites still to send once the conversation is founded.
   invites: { identity: string; address: string; code: string }[];
+  /// People this device added to the group after it began, by hex
+  /// identity: how far its log went then, so an earlier join of theirs
+  /// isn't taken for the one this invite waits for.
+  added?: Record<string, number>;
+  /// Who was ever seen in it, by hex identity, by their last name and
+  /// address (none where only its log named them): the messages of those
+  /// no longer in it go on showing who wrote them.
+  people?: Record<string, { name: string; address?: string }>;
   /// As `SavedServer.inherit`.
   inherit?: string;
   /// Where the conversation is hosted now, once its log moved it from the
