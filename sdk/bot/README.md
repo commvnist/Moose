@@ -1,6 +1,6 @@
 # @comvoip/bot
 
-Write a Hemstow bot in JavaScript or TypeScript. The package runs the
+Write a Moose bot in JavaScript or TypeScript. The package runs the
 `comvoip-bot` program, which holds the bot's keys and does all the
 encryption, and passes messages to and from it as events. It has no
 dependencies.

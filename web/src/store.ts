@@ -623,7 +623,7 @@ export class Store {
     return new Store(db, key, null);
   }
 
-  /// Deletes everything this browser keeps for Hemstow, whether or not it
+  /// Deletes everything this browser keeps for Moose, whether or not it
   /// can be opened: the person lost their way to unlock it.
   static async erase(): Promise<void> {
     await History.erase();

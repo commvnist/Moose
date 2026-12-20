@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Hemstow core and client engine to WebAssembly for the app's
+# Builds the Moose core and client engine to WebAssembly for the app's
 # worker, into src/wasm (not committed), with the repository's own build.
 set -eu
 cd "$(dirname "$0")/../.."

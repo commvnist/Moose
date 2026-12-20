@@ -46,8 +46,8 @@ export function linkToOpen(text) {
 }
 
 /**
- * The invite or setup link a `hemstow://` link stands for, the scheme the
- * app is registered for: `hemstow://chat.example/invite#…` is
+ * The invite or setup link a `moose://` link stands for, the scheme the
+ * app is registered for: `moose://chat.example/invite#…` is
  * `https://chat.example/invite#…`. Links written with `comvoip://`, the
  * scheme before it, stay good. Null for anything else.
  * @param {string} text
@@ -60,7 +60,7 @@ export function linkFromAppLink(text) {
   } catch {
     return null;
   }
-  if (!["hemstow:", "comvoip:"].includes(url.protocol) || url.username || url.password || url.search || !url.host) return null;
+  if (!["moose:", "comvoip:"].includes(url.protocol) || url.username || url.password || url.search || !url.host) return null;
   // Parsed again as HTTPS, which checks the host as a web address does.
   return linkToOpen(`https://${url.host}${url.pathname}${url.hash}`);
 }

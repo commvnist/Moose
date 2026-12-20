@@ -153,7 +153,7 @@ async function showPush(event) {
   if (windows.some((w) => w.visibilityState === "visible" && w.focused)) return;
   const where = typeof wake.t === "string" ? await placeOf(wake.t) : null;
   const title = wake.k === "mention" ? "You were mentioned" : "New message";
-  const body = where ? `In ${where.name}` : "Open Hemstow to read it.";
+  const body = where ? `In ${where.name}` : "Open Moose to read it.";
   await self.registration.showNotification(title, {
     body,
     tag: where ? where.place : "comvoip",

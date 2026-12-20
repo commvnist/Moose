@@ -1,4 +1,4 @@
-# Hosting a Hemstow server
+# Hosting a Moose server
 
 You need a Linux server with Docker (with Compose) and a domain name whose
 DNS record points at it, with ports 80 and 443 open, and TCP 7881 and UDP

@@ -101,7 +101,7 @@ test.describe.serial("the desktop app", () => {
   test("first start asks for a link and founds the community from the setup link, with a password", async () => {
     owner = await launch(ownerHome);
     const { page } = owner;
-    await expect(page.getByRole("heading", { name: "Welcome to Hemstow" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Welcome to Moose" })).toBeVisible();
     // Closing keeps the app in the tray on Windows from the start; on Linux
     // only once the person turns it on, as some desktops show no tray.
     const keptInTray = await owner.app.evaluate(

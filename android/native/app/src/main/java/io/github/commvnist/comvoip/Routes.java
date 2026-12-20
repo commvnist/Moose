@@ -69,15 +69,15 @@ final class Routes {
     }
 
     /**
-     * The invite or setup link a `hemstow://` link stands for, the scheme the
-     * app is registered for: `hemstow://chat.example/invite#…` is
+     * The invite or setup link a `moose://` link stands for, the scheme the
+     * app is registered for: `moose://chat.example/invite#…` is
      * `https://chat.example/invite#…`. Links written with `comvoip://`, the
      * scheme before it, stay good. Null for anything else.
      */
     static String linkFromAppLink(String text) {
         URI uri = parse(text);
         if (uri == null) return null;
-        if (!"hemstow".equalsIgnoreCase(uri.getScheme()) && !"comvoip".equalsIgnoreCase(uri.getScheme())) return null;
+        if (!"moose".equalsIgnoreCase(uri.getScheme()) && !"comvoip".equalsIgnoreCase(uri.getScheme())) return null;
         String authority = uri.getRawAuthority();
         if (authority == null || uri.getRawQuery() != null) return null;
         String path = uri.getRawPath() == null ? "" : uri.getRawPath();

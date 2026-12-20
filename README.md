@@ -1,8 +1,8 @@
-# Hemstow
+# Moose
 
 A home for your people, kept private.
 
-Hemstow (formerly ComVOIP) is a self-hostable voice and text chat
+Moose (formerly ComVOIP) is a self-hostable voice and text chat
 platform in which every message, file and call is end-to-end encrypted:
 the people who run a server can't read or hear what its members say.
 Anyone with a Linux machine and a domain name can run a server with one
@@ -129,7 +129,7 @@ up, file limits, and running several server processes.
   link. **File › Open Invite Link…** adds another, and the **File** menu
   switches between servers. See [desktop/README.md](desktop/README.md).
 - **Android.** On first start, paste an invite link or your server's setup
-  link, or share an invite link to Hemstow from another app. Long-press the
+  link, or share an invite link to Moose from another app. Long-press the
   app icon for **Servers and invites**. See
   [android/README.md](android/README.md).
 
@@ -273,7 +273,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-Hemstow is free software, licensed under the GNU Affero General Public
+Moose is free software, licensed under the GNU Affero General Public
 License, version 3 or (at your option) any later version
 (`AGPL-3.0-or-later`). If you run a modified version for others over a
 network, you must offer them its source. See [LICENSE](LICENSE).

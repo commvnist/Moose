@@ -1,6 +1,6 @@
-# Hemstow desktop app
+# Moose desktop app
 
-Hemstow for Windows, macOS and Linux, built with Electron from the web app
+Moose for Windows, macOS and Linux, built with Electron from the web app
 in `web/`.
 
 ## How it works
@@ -22,7 +22,7 @@ the next start. File › Open Invite Link… (Ctrl+O, ⌘O) opens another link,
 and File lists every server the app holds an account on, to switch between
 them. Web links open in the browser.
 
-Links of the form `hemstow://chat.example/invite#…` (or `…/claim#…`)
+Links of the form `moose://chat.example/invite#…` (or `…/claim#…`)
 open the app at that invite or setup link, as do those with the older
 `comvoip://`: the app registers both schemes with the system when
 installed, and takes only invite and setup links that way

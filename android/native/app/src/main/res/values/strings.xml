@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Hemstow</string>
-    <string name="title_activity_main">Hemstow</string>
+    <string name="app_name">Moose</string>
+    <string name="title_activity_main">Moose</string>
     <string name="package_name">io.github.commvnist.comvoip</string>
     <string name="custom_url_scheme">io.github.commvnist.comvoip</string>
     <string name="shortcut_servers">Servers and invites</string>

@@ -1,5 +1,5 @@
 // @ts-check
-// The Hemstow desktop app. It shows the web app from its own files under
+// The Moose desktop app. It shows the web app from its own files under
 // the address of the server it talks to, so the page works exactly as on
 // the website while its code comes from this package, never from a server
 // (docs/adr/0001-technology-stack.md, "the end-to-end guarantee").
@@ -501,7 +501,7 @@ function settingItems() {
   ];
 }
 
-/// The invite or setup link among a launch's arguments (a hemstow:// link
+/// The invite or setup link among a launch's arguments (a moose:// link
 /// the system passes on Windows and Linux), or null.
 function linkIn(/** @type {readonly string[]} */ argv) {
   for (const arg of argv) {
@@ -633,7 +633,7 @@ if (!app.requestSingleInstanceLock()) {
     if (link) take(link);
     else if (ready) reveal();
   });
-  // macOS hands hemstow:// links over here, before or after start.
+  // macOS hands moose:// links over here, before or after start.
   app.on("open-url", (event, url) => {
     event.preventDefault();
     take(linkFromAppLink(url));
@@ -673,7 +673,7 @@ if (!app.requestSingleInstanceLock()) {
       if (app.isPackaged) await refreshLogin();
       // Windows takes the scheme at run time; macOS and Linux from the
       // installed app's description (electron-builder.yml `protocols`).
-      if (process.platform === "win32" && app.isPackaged) for (const scheme of ["hemstow", "comvoip"]) app.setAsDefaultProtocolClient(scheme);
+      if (process.platform === "win32" && app.isPackaged) for (const scheme of ["moose", "comvoip"]) app.setAsDefaultProtocolClient(scheme);
       powerMonitor.on("shutdown", () => (quitting = true));
       if (TRAY) {
         // Windows shows it at 16 pixels times the screen's scale, for which

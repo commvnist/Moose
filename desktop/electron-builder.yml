@@ -1,7 +1,7 @@
 # Installers for Windows (NSIS), macOS (DMG) and Linux (AppImage, deb).
 # `npm run dist` builds the app's files into web/ first.
 appId: io.github.commvnist.comvoip
-productName: Hemstow
+productName: Moose
 # Releases are uploaded by hand for now; nothing is published from a build.
 publish: null
 directories:
@@ -14,12 +14,12 @@ files:
   # The tray's icons (build/ is left out unless named).
   - build/icons/32x32.png
   - build/tray/*.png
-# Invite and setup links as hemstow://<server>/invite#…, and comvoip:// as
+# Invite and setup links as moose://<server>/invite#…, and comvoip:// as
 # before, registered with macOS and Linux here and by the app itself on
 # Windows (src/main.js).
 protocols:
-  - name: Hemstow link
-    schemes: [hemstow, comvoip]
+  - name: Moose link
+    schemes: [moose, comvoip]
 # Only this package's own code runs: no Node options or inspector from the
 # environment, no running as plain Node, and the app loaded only from its
 # archive, checked against a hash built into the program on Windows and
@@ -49,10 +49,10 @@ mac:
   entitlementsInherit: build/entitlements.mac.plist
   # What macOS shows when a call first asks for the microphone or camera.
   extendInfo:
-    NSMicrophoneUsageDescription: Hemstow uses the microphone in calls.
-    NSCameraUsageDescription: Hemstow uses the camera in calls when you turn it on.
+    NSMicrophoneUsageDescription: Moose uses the microphone in calls.
+    NSCameraUsageDescription: Moose uses the camera in calls when you turn it on.
 linux:
   target: [AppImage, deb]
   category: Network;Chat
-  maintainer: Hemstow
+  maintainer: Moose
   syncDesktopName: true

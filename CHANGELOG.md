@@ -1,6 +1,6 @@
 # Changelog
 
-Notable changes to Hemstow, formerly ComVOIP, newest first. Versions follow
+Notable changes to Moose, formerly ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/). A published release has the tag
 `v<version>` and the server image `ghcr.io/commvnist/comvoip:v<version>`.
 Not every version below was published, so a heading may link to a page that
@@ -10,12 +10,12 @@ doesn't exist.
 
 ### Added
 
-- **A new name and mark: Hemstow.** *Hem* is home, and *stow* a place to
-  meet and to put something safely away. The app, its icon, its windows and
-  its notifications carry it. You don't have to do anything: your account,
-  messages, settings, address and links are as they were, and links that
-  begin with `comvoip://` still open the apps, beside new ones with
-  `hemstow://`. Someone who runs a server has nothing to change either.
+- **A new name and mark: Moose,** with the animal's head and antlers as
+  its icon. The app, its windows and its notifications carry them. You
+  don't have to do anything: your account, messages, settings, address and
+  links are as they were, and links that begin with `comvoip://` still open
+  the apps, beside new ones with `moose://`. Someone who runs a server has
+  nothing to change either.
 - **Sharper icons when small.** The smallest sizes, in browser tabs and
   Windows' tray, have drawings of their own.
 - **Appearance.** Settings › Appearance chooses light, dark or what your

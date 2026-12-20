@@ -1,6 +1,6 @@
-# Hemstow for Android
+# Moose for Android
 
-Hemstow for Android, built with Capacitor from the web app in `web/`.
+Moose for Android, built with Capacitor from the web app in `web/`.
 
 ## How it works
 
@@ -17,7 +17,7 @@ the network unchanged. Web links open in the browser.
 
 On first start the app shows a setup page (shared with the desktop app):
 paste an invite link or your server's setup link, or share an invite
-link to Hemstow from another app. A `hemstow://chat.example/invite#…`
+link to Moose from another app. A `moose://chat.example/invite#…`
 (or `…/claim#…`) link, or one with the older `comvoip://`, from a
 browser or another app, opens the app at that link too
 (`Routes.linkFromAppLink`); over a page of the app, such as a call, it

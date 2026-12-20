@@ -145,7 +145,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
         try {
             context.startActivity(new Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         } catch (ActivityNotFoundException e) {
-            Log.w("Hemstow", "no app opens " + scheme + " links", e);
+            Log.w("Moose", "no app opens " + scheme + " links", e);
         }
     }
 }

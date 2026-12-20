@@ -1,6 +1,6 @@
 {
   "appId": "io.github.commvnist.comvoip",
-  "appName": "Hemstow",
+  "appName": "Moose",
   "webDir": "www",
   "android": {
     "path": "native"
