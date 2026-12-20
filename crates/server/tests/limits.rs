@@ -687,7 +687,10 @@ async fn held(server: &TestServer, person: &Person) -> bool {
 
 #[tokio::test]
 async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
+    // Another process on the same database sweeps, which hasn't served the
+    // conversation below.
     let (server, owner, _community) = founded().await;
+    let sweeps = TestServer::start_on(server.pool.clone()).await;
     let (homed, alice, bob) = (Person::new(), Person::new(), Person::new());
     let (stranger, returning, recent) = (Person::new(), Person::new(), Person::new());
     let people = [&homed, &alice, &bob, &stranger, &returning, &recent];
@@ -725,17 +728,7 @@ async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
     age(&recent, 80).await;
     Client::login(&server, &returning).await;
 
-    let app = &server.app;
-    let spaces = app.spaces.all().await;
-    let mut listing: Vec<&comvoip_server::community::CommunityService> =
-        spaces.iter().map(|s| &**s).collect();
-    listing.push(&app.community);
-    comvoip_server::identity::expire(&server.pool, &listing)
-        .await
-        .unwrap();
-    comvoip_server::reports::expire_keys(&server.pool, &listing)
-        .await
-        .unwrap();
+    comvoip_server::forget_unlisted(&sweeps.app).await.unwrap();
     for person in [&owner, &homed, &alice, &bob, &returning, &recent] {
         assert!(held(&server, person).await);
     }

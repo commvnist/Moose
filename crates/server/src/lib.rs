@@ -667,6 +667,26 @@ async fn health(State(app): State<Arc<App>>) -> StatusCode {
     }
 }
 
+/// Deletes the identity documents and report keys kept for people and
+/// devices no space here lists: none while a space stored here can't be
+/// read, since those it lists would go too.
+pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
+    let spaces = app.spaces.all_stored().await?;
+    // With the members other processes took in since.
+    app.community.sync().await?;
+    for space in &spaces {
+        space.sync().await?;
+    }
+    let listing: Vec<&community::CommunityService> = spaces
+        .iter()
+        .map(|space| &**space)
+        .chain([&app.community])
+        .collect();
+    identity::expire(&app.pool, &listing).await?;
+    reports::expire_keys(&app.pool, &listing).await?;
+    Ok(())
+}
+
 /// Serves until the listener fails or `shutdown` completes, and runs the
 /// hourly expiry of old network prefixes, sessions and ceremonies meanwhile.
 pub async fn serve(
@@ -721,26 +741,17 @@ pub async fn serve(
             if let Err(e) = expiring.spaces.sweep().await {
                 tracing::warn!(error = %e, "deleting emptied conversations failed; retrying in an hour");
             }
-            let spaces = expiring.spaces.all().await;
-            let listing: Vec<&CommunityService> = spaces
-                .iter()
-                .map(|space| &**space)
-                .chain([&expiring.community])
-                .collect();
-            if let Err(e) = identity::expire(&expiring.pool, &listing).await {
-                tracing::warn!(error = %e, "deleting identity documents nobody here lists failed; retrying in an hour");
-            }
-            if let Err(e) = reports::expire_keys(&expiring.pool, &listing).await {
-                tracing::warn!(error = %e, "deleting report keys nobody here lists failed; retrying in an hour");
-            }
             for space in expiring.spaces.all().await {
                 if let Err(e) = expiring.delivery.expire(&space).await {
                     tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
                 }
             }
-            // Last, so files of messages expired above go this hour.
+            // After those, so files of messages expired above go this hour.
             if let Err(e) = expiring.media.sweep(gateway::now_seconds()).await {
                 tracing::warn!(error = %e, "deleting unused files failed; retrying in an hour");
+            }
+            if let Err(e) = forget_unlisted(&expiring).await {
+                tracing::warn!(error = %e, "identity documents and report keys nobody here lists are kept, since a conversation here couldn't be read or they couldn't be deleted; retrying in an hour");
             }
         }
     });

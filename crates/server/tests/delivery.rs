@@ -1960,9 +1960,9 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
             }),
         )
         .await;
-    // Gone at once, though its file waits for the sweep.
+    // Gone at once, though its file waits for a sweep, the process's at its
+    // start or the one below.
     assert_eq!(fetch(&server, &blob, &file.secret(), None).await.0, 404);
-    assert_eq!(media_bytes(&server).await, file.sealed.len() as i64);
     // Never attached again, even before the sweep.
     let err = client
         .send_files(channel, group.epoch(), vec![blob.clone()])
@@ -1970,14 +1970,23 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotFound);
 
-    assert_eq!(server.app.media.sweep(now()).await.unwrap(), 1);
-    assert!(!stored.exists());
-    assert_eq!(media_bytes(&server).await, 0);
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
+    server.app.media.sweep(now()).await.unwrap();
+    let started = std::time::Instant::now();
+    let left = async || {
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        (stored.exists(), rows, media_bytes(&server).await)
+    };
+    while left().await != (false, 0, 0) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "still there: {:?}",
+            left().await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -2013,6 +2022,9 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
     let (server, owner, mut client) = founded().await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let file = File::of(&[5; 1000]);
+    let dir = &server.app.config.media_dir;
+    let files = || std::fs::read_dir(dir).unwrap().count();
+    let before = files();
     let ready = client.create_upload(file.create(channel)).await.unwrap();
     let mut longer = file.sealed.clone();
     longer.push(0);
@@ -2025,8 +2037,7 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
     };
     assert_eq!(put(&server, &wrong, file.sealed.clone()).await, 401);
     // A cut-off or refused body leaves nothing behind.
-    let dir = &server.app.config.media_dir;
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    assert_eq!(files(), before);
     assert_eq!(put(&server, &ready, file.sealed.clone()).await, 204);
     assert_eq!(put(&server, &ready, file.sealed.clone()).await, 401);
     assert_eq!(

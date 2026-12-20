@@ -287,6 +287,21 @@ impl Spaces {
         self.map.read().await.values().cloned().collect()
     }
 
+    /// Every space stored, those only other processes have served so far
+    /// among them, for what must miss none: an error if one can't be read.
+    pub async fn all_stored(&self) -> Result<Vec<Arc<CommunityService>>, ServerError> {
+        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM spaces WHERE {SERVED} ORDER BY id"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut all = Vec::with_capacity(ids.len());
+        for id in ids {
+            all.extend(self.find(id as u64, true).await?);
+        }
+        Ok(all)
+    }
+
     /// Whether `host` is a member's home, the old hub or a keeper of
     /// copies of a space here.
     pub async fn deal_with(&self, host: &Host) -> Result<bool, ServerError> {
