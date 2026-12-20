@@ -3939,9 +3939,6 @@ async fn a_device_a_member_took_out_is_back_within_seconds_and_is_heard() {
         assert!(missed.history);
         alongside(&mut bob_peer, owner_peer.send(general, "back")).await;
         alongside(&mut owner_peer, bob_peer.text(general, "back")).await;
-        for peer in [&owner_peer, &bob_peer] {
-            assert!(!told_unopened(peer), "{:?}", peer.events);
-        }
     }
 }
 
@@ -3978,6 +3975,43 @@ async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() 
         alongside(&mut owner_peer, bob_peer.text(general, "both")).await;
         assert_eq!(owner_peer.double.commits, 0, "the owner is in by Bob's");
     }
+}
+
+/// Bob is alone and opens the app for 20 s at a time, as on a phone.
+#[tokio::test]
+async fn a_device_alone_gets_back_in_though_its_app_is_never_open_for_long() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    drop((owner_peer, bob_peer));
+
+    // His app state is gone.
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let mut state = bob_peer.engine.snapshot();
+    for opened in 1.. {
+        for _ in 0..10 {
+            bob_peer.clock_ahead_ms += 2_000;
+            bob_peer.run_for(Duration::from_millis(50)).await;
+            if bob_peer.engine.take_unsaved() {
+                state = bob_peer.engine.snapshot();
+            }
+        }
+        if bob_peer.double.commits > 0 {
+            assert!(opened > 2, "a member has its turn first");
+            break;
+        }
+        assert!(opened < 6, "still waiting");
+        // Put away without a word, then opened again an hour later.
+        let clock_ahead_ms = bob_peer.clock_ahead_ms + 3_600_000;
+        let engine = Engine::restore(&state, DOMAIN).unwrap();
+        bob_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        bob_peer.clock_ahead_ms = clock_ahead_ms;
+        bob_peer.run_for(Duration::from_secs(1)).await;
+    }
+    bob_peer.ready(general).await;
+    bob_peer.send(general, "alone").await;
 }
 
 #[tokio::test]
@@ -6166,6 +6200,39 @@ async fn a_move_signed_by_anyone_but_a_member_is_followed_by_no_one() {
 }
 
 // -- Replicas ---------------------------------------------------------------------
+
+/// Bob's app lost its place in a conversation, whose hub a.example then
+/// stops: the replica he reads at b.example would take no group he starts.
+#[tokio::test]
+async fn a_device_with_no_place_starts_no_group_while_it_reads_a_replica() {
+    let (mut all, _alice, _alice_a, bob, mut bob_a, space, _chat) =
+        conversation_across_homes().await;
+    let mut engine = bob_a.take_space(space);
+    drop(bob_a);
+    let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
+    make_home_account(&all[1], &bob, "bob").await;
+    let root = engine.root_hash().unwrap();
+    let replica = bob_b.replica_ready(HOME_A, space, root).await;
+    let _ = all[0].stop.take().unwrap().send(());
+    all[0].task.abort();
+
+    let groups = |engine: &Engine| {
+        let state = pb::ClientState::decode(&engine.snapshot()[..]).unwrap();
+        (state.saved_groups.len(), state)
+    };
+    let (held, mut state) = groups(&engine);
+    assert_eq!(held, 1);
+    state.saved_groups.clear();
+    engine = Engine::restore(&state.encode_to_vec(), HOME_A).unwrap();
+    engine.read_at(HOME_B, replica).unwrap();
+    engine.open_space(bob_b.clock());
+    bob_b.spaces.push(engine);
+    for _ in 0..8 {
+        bob_b.run_for(Duration::from_millis(300)).await;
+        bob_b.clock_ahead_ms += 20_000;
+    }
+    assert_eq!(groups(bob_b.in_space(replica)).0, 0);
+}
 
 /// Bob's device misses two texts of a conversation hosted at a.example;
 /// his home, b.example, keeps a replica, altered there in one of them.

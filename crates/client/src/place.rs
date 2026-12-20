@@ -26,6 +26,29 @@ const RESTART_WAITS_MS: [u64; 5] = [0, 5_000, 15_000, 30_000, 60_000];
 /// The waits begin anew once this long passed without a start.
 const RESTARTS_FORGOTTEN_MS: u64 = 60 * 60 * 1000;
 
+/// How often the wait is saved while it lasts, so that an app opened for
+/// half a minute at a time gets to its end.
+const SAVED_EACH_MS: u64 = 5_000;
+/// Past this the wait is over, and no longer saved.
+const SAVED_UP_TO_MS: u64 = NOT_ADDED_WAIT_MS + NOT_ADDED_SPREAD_MS;
+
+/// How long this device has been out of a slot's group. Only time on a
+/// connection to the hub counts, where a member could have added it, over
+/// all of them: the sum of the earlier ones is each channel's
+/// [`Channel::out_ms`].
+#[derive(Default)]
+pub(crate) struct Outside {
+    /// Since when, on this connection.
+    since: Option<u64>,
+    /// How long it was out when it last started the group again: the next
+    /// wait counts from there.
+    started: u64,
+    /// It starts the group again once it has been out this long.
+    start_at: Option<u64>,
+    /// When the wait is saved next.
+    pub(crate) look_at: Option<u64>,
+}
+
 /// The starts of a slot's group by this device, lately.
 #[derive(Default)]
 pub(crate) struct Restarts {
@@ -68,12 +91,69 @@ impl Engine {
         })
     }
 
-    /// This device may not read here for now, or isn't connected, so nobody
-    /// could add it: a wait for that begins anew.
-    pub(crate) fn wait_anew(&mut self) {
-        for slot in self.slots.values_mut() {
-            slot.restart_at = None;
+    /// The connection to the hub ended: the time until the next doesn't
+    /// count as waited.
+    pub(crate) fn outside_paused(&mut self) {
+        let slots: Vec<Id> = self.slots.keys().copied().collect();
+        for slot in slots {
+            let waited = self.out_ms(slot);
+            for channel in self.slot_channels(slot) {
+                if let Some(ch) = self.channels.get_mut(&channel) {
+                    ch.out_ms = waited;
+                }
+            }
+            let out = &mut self.slots.get_mut(&slot).expect("present").outside;
+            out.since = None;
+            out.look_at = None;
         }
+    }
+
+    /// A group holds this device, or the log gives it no place in one: the
+    /// next time it is out counts from nothing.
+    pub(crate) fn outside_ended(&mut self, slot: Id) {
+        for channel in self.slot_channels(slot) {
+            if let Some(ch) = self.channels.get_mut(&channel) {
+                self.unsaved |= ch.out_ms > 0;
+                ch.out_ms = 0;
+            }
+        }
+        if let Some(s) = self.slots.get_mut(&slot) {
+            let out = &mut s.outside;
+            out.since = None;
+            out.started = 0;
+            out.start_at = None;
+            out.look_at = None;
+        }
+    }
+
+    /// This member is out of the community: so for every slot.
+    pub(crate) fn all_outside_ended(&mut self) {
+        let slots: Vec<Id> = self.slots.keys().copied().collect();
+        for slot in slots {
+            self.outside_ended(slot);
+        }
+    }
+
+    /// How long this device has been out of the slot's group.
+    fn out_ms(&self, slot: Id) -> u64 {
+        let channels = self.slot_channels(slot);
+        let before = channels
+            .iter()
+            .filter_map(|c| self.channels.get(c))
+            .map(|ch| ch.out_ms)
+            .max();
+        let since = self.slots.get(&slot).and_then(|s| s.outside.since);
+        before.unwrap_or(0) + since.map_or(0, |at| self.now_ms.saturating_sub(at))
+    }
+
+    /// How long this device has waited to be added to `channel`'s group, as
+    /// the state keeps it.
+    pub(crate) fn waited_ms(&self, channel: Id) -> u64 {
+        let Some(slot) = self.slot_of(channel) else {
+            return 0;
+        };
+        let started = self.slots.get(&slot).map_or(0, |s| s.outside.started);
+        self.out_ms(slot).saturating_sub(started)
     }
 
     /// A change took this device out of `group`, though `readers`, those at
@@ -88,10 +168,48 @@ impl Engine {
         }
     }
 
+    /// This device is out of the slot's group: counts for how long,
+    /// and sets when to save that next.
+    fn still_outside(&mut self, slot: Id) {
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        s.outside.since.get_or_insert(now);
+        let waited = self.waited_ms(self.lead(slot));
+        self.unsaved |= (SAVED_EACH_MS..=SAVED_UP_TO_MS).contains(&waited);
+        let next = (waited < SAVED_UP_TO_MS).then(|| SAVED_EACH_MS - waited % SAVED_EACH_MS);
+        let s = self.slots.entry(slot).or_default();
+        s.outside.look_at = next.map(|after| now + after);
+        for channel in self.slot_channels(slot) {
+            // Where the wait is kept.
+            self.channels.entry(channel).or_default();
+        }
+    }
+
+    /// Looks at each slot whose time to has come.
+    pub(crate) fn look_outside(&mut self) {
+        let now = self.now_ms;
+        let due = |s: &Slot| s.outside.look_at.is_some_and(|at| now >= at);
+        let slots: Vec<Id> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| due(s))
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in slots {
+            self.still_outside(slot);
+        }
+    }
+
     /// No welcome the server holds opens for this device, and no group holds
     /// it. It starts the slot's group again once it waited to be added, if
     /// it may: the fetch this comes after was the last look for a welcome.
     pub(crate) fn outside(&mut self, slot: Id) {
+        if self.is_reading() {
+            // A replica adds nobody and takes no group: the wait goes on
+            // once the hub is back.
+            return self.idle(slot);
+        }
+        self.still_outside(slot);
         let may = self.may_commit(slot) && !self.contested();
         let readers = self
             .readers_with_me(self.lead(slot))
@@ -113,17 +231,19 @@ impl Engine {
         if !taken_out && devices > RESTART_DEVICES {
             return self.idle(slot);
         }
-        let now = self.now_ms;
+        let (now, out_ms) = (self.now_ms, self.out_ms(slot));
         let s = self.slots.entry(slot).or_default();
-        let at = *s.restart_at.get_or_insert_with(|| {
-            now + if taken_out {
-                TAKEN_OUT_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS)
-            } else {
-                NOT_ADDED_WAIT_MS + random_below(NOT_ADDED_SPREAD_MS)
-            }
+        let started = s.outside.started;
+        let at = *s.outside.start_at.get_or_insert_with(|| {
+            started
+                + if taken_out {
+                    TAKEN_OUT_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS)
+                } else {
+                    NOT_ADDED_WAIT_MS + random_below(NOT_ADDED_SPREAD_MS)
+                }
         });
-        if now < at && !alone {
-            s.turn_at = Some(at);
+        if out_ms < at && !alone {
+            s.turn_at = Some(now + (at - out_ms));
             return self.idle(slot);
         }
         // Started at the epoch the next page gives.
@@ -137,11 +257,12 @@ impl Engine {
         if self.contested() {
             return false;
         }
-        let now = self.now_ms;
+        let (now, out_ms) = (self.now_ms, self.out_ms(slot));
         let s = self.slots.entry(slot).or_default();
         match s.restarts.start(now) {
             Ok(()) => {
-                s.restart_at = None;
+                s.outside.started = out_ms;
+                s.outside.start_at = None;
                 true
             }
             Err(at) => {
