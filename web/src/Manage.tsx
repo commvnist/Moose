@@ -10,6 +10,7 @@ import { Client } from "./client";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
 import { P, permissionWords } from "./permissions";
+import { Add } from "./ui/Add";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -530,30 +531,6 @@ function Overwrites({ client, screen, community, channel }: { client: Client; sc
 
   return (
     <section className="overwrites" aria-label="Permissions by role and member">
-      <div className="row">
-        <select value={adding} onChange={(e) => setAdding(e.target.value)} aria-label="Role to add">
-          <option value="">Add a role…</option>
-          {missing.map((r) => (
-            <option key={r.id} value={r.id}>
-              {roleName(r)}
-            </option>
-          ))}
-        </select>
-        <button
-          disabled={!adding}
-          onClick={() => {
-            const role = Number(adding);
-            setAdding("");
-            setOpen(`r${role}`);
-            // An overwrite that changes nothing isn't kept, so the role is
-            // listed here until one of its settings is chosen.
-            setSubjects([...subjects, { role, allow: 0, deny: 0 }]);
-          }}
-        >
-          Add
-        </button>
-      </div>
-      {subjects.length === 0 && <p className="muted">Everyone has their roles' permissions here.</p>}
       <ul className="subjects">
         {subjects.map((o) => (
           <li key={key(o)}>
@@ -597,6 +574,37 @@ function Overwrites({ client, screen, community, channel }: { client: Client; sc
           </li>
         ))}
       </ul>
+      {missing.length > 0 && (
+        <Add what="Add role…" empty={subjects.length === 0 && "Everyone has their roles' permissions here."}>
+          {(close) => (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const role = Number(adding) || missing[0].id;
+                setAdding("");
+                setOpen(`r${role}`);
+                // An overwrite that changes nothing isn't kept, so the role
+                // is listed here until one of its settings is chosen.
+                setSubjects([...subjects, { role, allow: 0, deny: 0 }]);
+                close();
+              }}
+            >
+              <label>
+                <span>Role to add</span>
+                <select value={adding || missing[0].id} onChange={(e) => setAdding(e.target.value)}>
+                  {missing.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {roleName(r)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <FormEnd action="Add role" onCancel={close} />
+            </form>
+          )}
+        </Add>
+      )}
     </section>
   );
 }
@@ -862,12 +870,9 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
       <h4 id="automod-title" className="dialog-section">Automod</h4>
       <p className="muted">
         Every member's app refuses to send a message a rule matches, and hides one that arrives anyway. Members who can manage
-        messages are exempt. Terms match whole words; put * at a term's start or end to match more letters there. In languages
-        written without spaces, such as Chinese or Japanese, write terms as *term* to match them inside longer text.
+        messages are exempt.
       </p>
-      {rules.length === 0 ? (
-        <p className="muted">No rules yet.</p>
-      ) : (
+      {rules.length > 0 && (
         <ul className="plain">
           {rules.map((r, i) => (
             <li key={i} className="setting">
@@ -908,27 +913,39 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
         </ul>
       )}
       {rules.length < 10 && (
-        <form className="stack" onSubmit={add}>
-          <h4 className="dialog-section">Add a rule</h4>
-          <label>
-            <span>Rule name</span>
-            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="No spam links" />
-          </label>
-          <Choice
-            label="Matches"
-            name="automod-kind"
-            value={kind}
-            options={[
-              { value: "keywords", name: "Words" },
-              { value: "links", name: "Links" },
-            ]}
-            onChange={setKind}
-          />
-          {kind === "keywords" && (
-            <label>
-              <span>Words and phrases, one per line</span>
-              <textarea value={terms} onChange={(e) => setTerms(e.target.value)} rows={3} />
-            </label>
+        <Add what="New rule…" empty={rules.length === 0 && "No rules yet."}>
+          {(close) => (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                add(e);
+                close();
+              }}
+            >
+              <h4 className="dialog-section">New rule</h4>
+              <label>
+                <span>Rule name</span>
+                <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="No spam links" />
+              </label>
+              <Choice
+                label="Matches"
+                name="automod-kind"
+                value={kind}
+                options={[
+                  { value: "keywords", name: "Words" },
+                  { value: "links", name: "Links" },
+                ]}
+                onChange={setKind}
+              />
+              {kind === "keywords" && (
+                <label>
+                  <span>Words and phrases, one per line</span>
+                  <textarea value={terms} onChange={(e) => setTerms(e.target.value)} rows={3} />
+                  <small className="muted">
+                    Each matches whole words. Put * at its start or end to match more letters there. In languages written without
+                    spaces, such as Chinese or Japanese, write *term*.
+                  </small>
+                </label>
           )}
           <label>
             <span>{kind === "links" ? "Allowed domains, one per line" : "Words never matched, one per line"}</span>
@@ -964,10 +981,12 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
               ))}
             </fieldset>
           )}
-          <Told fresh notice={screen.notice} />
-          <FormEnd action="Add rule" disabled={!ready} />
+          <FormEnd action="Create rule" disabled={!ready} onCancel={close} />
         </form>
+          )}
+        </Add>
       )}
+      <Told fresh notice={screen.notice} />
     </section>
   );
 }
@@ -975,25 +994,18 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
 function Roles({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [selected, setSelected] = useState<number | null>(community.roles[0]?.id ?? null);
   const [newName, setNewName] = useState("");
+  // The roles there were when one was asked for: the one that isn't among
+  // them is the new one, and is opened.
+  const [before, setBefore] = useState<number[] | null>(null);
+  const made = before && community.roles.find((r) => !before.includes(r.id));
+  if (made) {
+    setBefore(null);
+    setSelected(made.id);
+  }
   const role = community.roles.find((r) => r.id === selected) ?? null;
   return (
     <div className="roles">
       <div className="role-list">
-        <form
-          className="row"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const name = newName.trim();
-            if (!name) return;
-            setNewName("");
-            void act(client, { kind: "createRole", name });
-          }}
-        >
-          <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="New role" maxLength={100} aria-label="New role name" />
-          <button type="submit" disabled={!newName.trim()}>
-            Create
-          </button>
-        </form>
         <ul className="plain">
           {community.roles.map((r) => (
             <li key={r.id}>
@@ -1003,6 +1015,28 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
             </li>
           ))}
         </ul>
+        <Add what="New role…">
+          {(close) => (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const name = newName.trim();
+                if (!name) return;
+                setNewName("");
+                setBefore(community.roles.map((r) => r.id));
+                void act(client, { kind: "createRole", name });
+                close();
+              }}
+            >
+              <label>
+                <span>New role name</span>
+                <input value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={100} />
+              </label>
+              <FormEnd action="Create" disabled={!newName.trim()} onCancel={close} />
+            </form>
+          )}
+        </Add>
       </div>
       <div className="role-editor">
         {role ? <RoleEditor key={role.id} client={client} screen={screen} community={community} role={role} /> : <p className="muted">Pick a role.</p>}
@@ -1220,9 +1254,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
         sends only in the channels picked here, and members see it marked as a bot.
       </p>
       <Told fresh notice={screen.notice} />
-      {bots.length === 0 ? (
-        <p className="muted">No bots yet.</p>
-      ) : (
+      {bots.length > 0 && (
         <ul className="plain" aria-label="Bots">
           {bots.map((b) => (
             <li key={b.id} className="stack">
@@ -1270,40 +1302,44 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
           ))}
         </ul>
       )}
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!card) {
-            client
-              .request<BotCard>({ op: "botCard", code: code.trim() })
-              .then((c) => {
-                setCard(c);
-                setProblem(null);
-              })
-              .catch((err: Error) => setProblem(err.message));
-            return;
-          }
-          void act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) });
-          setCode("");
-          setCard(null);
-          setChannels([]);
-        }}
-      >
-        <label>
-          <span>Add a bot: paste its card</span>
-          <textarea
-            value={code}
-            onChange={(e) => {
-              setCode(e.target.value);
+      <Add what="Add bot…" empty={bots.length === 0 && "No bots yet."}>
+        {(close) => (
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!card) {
+                client
+                  .request<BotCard>({ op: "botCard", code: code.trim() })
+                  .then((c) => {
+                    setCard(c);
+                    setProblem(null);
+                  })
+                  .catch((err: Error) => setProblem(err.message));
+                return;
+              }
+              void act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) });
+              setCode("");
               setCard(null);
+              setChannels([]);
+              close();
             }}
-            rows={3}
-            placeholder="The code `comvoip-bot card` printed"
-          />
-        </label>
-        {problem && (
-          <Notice kind="error">{problem}</Notice>
+          >
+            <h4 className="dialog-section">Add bot</h4>
+            <label>
+              <span>Its card</span>
+              <textarea
+                value={code}
+                onChange={(e) => {
+                  setCode(e.target.value);
+                  setCard(null);
+                }}
+                rows={3}
+                placeholder="The code `comvoip-bot card` printed"
+              />
+            </label>
+            {problem && (
+              <Notice kind="error">{problem}</Notice>
         )}
         {card && (
           <>
@@ -1317,8 +1353,11 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
         <FormEnd
           action={card ? `Add ${card.name}` : "Read card"}
           disabled={!code.trim() || (card !== null && channels.length === 0)}
+          onCancel={close}
         />
       </form>
+        )}
+      </Add>
     </div>
   );
 }
@@ -1367,9 +1406,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
         up to a day, until a member's app or the webhook's bot encrypts them into the channel.
       </p>
       <Told fresh notice={screen.notice} />
-      {community.webhooks.length === 0 ? (
-        <p className="muted">No webhooks yet.</p>
-      ) : (
+      {community.webhooks.length > 0 && (
         <ul className="plain" aria-label="Webhooks">
           {community.webhooks.map((w) => {
             const url = urlOf(w);
@@ -1415,52 +1452,57 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
           })}
         </ul>
       )}
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const trimmed = name.trim();
-          if (!trimmed || !channel) return;
-          void issue((token) => ({
-            kind: "createWebhook",
-            channel,
-            name: trimmed,
-            token,
-            ...(relay ? { relayBot: relay } : {}),
-          }));
-          setName("");
-        }}
-      >
-        <h4 className="dialog-section">Create a webhook</h4>
-        <label>
-          <span>Webhook name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
-        </label>
-        <label>
-          <span>Channel</span>
-          <select value={channel} onChange={(e) => setChannel(Number(e.target.value))}>
-            {channels.map((c) => (
-              <option key={c.id} value={c.id}>
-                #{c.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        {bots.length > 0 && (
-          <label>
-            <span>Encrypted by</span>
-            <select value={relay} onChange={(e) => setRelayBot(e.target.value)}>
-              <option value="">Members' apps</option>
-              {bots.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.name}
-                </option>
-              ))}
-            </select>
-          </label>
+      <Add what="New webhook…" empty={community.webhooks.length === 0 && "No webhooks yet."}>
+        {(close) => (
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const trimmed = name.trim();
+              if (!trimmed || !channel) return;
+              void issue((token) => ({
+                kind: "createWebhook",
+                channel,
+                name: trimmed,
+                token,
+                ...(relay ? { relayBot: relay } : {}),
+              }));
+              setName("");
+              close();
+            }}
+          >
+            <h4 className="dialog-section">New webhook</h4>
+            <label>
+              <span>Webhook name</span>
+              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
+            </label>
+            <label>
+              <span>Channel</span>
+              <select value={channel} onChange={(e) => setChannel(Number(e.target.value))}>
+                {channels.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    #{c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {bots.length > 0 && (
+              <label>
+                <span>Encrypted by</span>
+                <select value={relay} onChange={(e) => setRelayBot(e.target.value)}>
+                  <option value="">Members' apps</option>
+                  {bots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
         )}
-        <FormEnd action="Create webhook" disabled={!name.trim() || !channel} />
+        <FormEnd action="Create webhook" disabled={!name.trim() || !channel} onCancel={close} />
       </form>
+        )}
+      </Add>
     </div>
   );
 }

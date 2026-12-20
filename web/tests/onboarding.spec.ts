@@ -930,6 +930,7 @@ test.describe.serial("a community from its setup link", () => {
     // Erin's own emoji: redrawn small on her device, carried in each message.
     await settingsOf(erin, "Emoji");
     const settings = erin.getByRole("dialog", { name: "Settings" });
+    await settings.getByRole("button", { name: "Add emoji…" }).click();
     await settings.getByLabel("Emoji name").fill("wave");
     await settings.getByLabel("Emoji image").setInputFiles({
       name: "wave.png",
@@ -939,7 +940,7 @@ test.describe.serial("a community from its setup link", () => {
         "base64",
       ),
     });
-    await settings.getByRole("button", { name: "Add emoji" }).click();
+    await settings.getByRole("button", { name: "Add emoji", exact: true }).click();
     await expect(settings.getByRole("list", { name: "Your custom emoji" }).getByText(":wave:")).toBeVisible();
     await settings.getByRole("button", { name: "Close" }).click();
 
@@ -1161,10 +1162,11 @@ test.describe.serial("a community from its setup link", () => {
     // A role that may kick, given to Erin.
     await owner.getByRole("button", { name: "Community settings" }).click();
     await owner.getByRole("button", { name: "Roles", exact: true }).click();
+    await owner.getByRole("button", { name: "New role…" }).click();
     await owner.getByLabel("New role name").fill("Moderator");
     await owner.getByRole("button", { name: "Create", exact: true }).click();
     await owner.getByRole("button", { name: "Moderator" }).click();
-    await owner.getByRole("checkbox", { name: "Kick Members" }).check();
+    await owner.getByRole("checkbox", { name: "Remove members" }).check();
     await screen(owner, "5-roles");
     await owner.getByRole("button", { name: "Close" }).click();
     const members = owner.getByRole("complementary", { name: "Members" });
@@ -1180,9 +1182,10 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Permissions", exact: true }).click();
     await owner.getByRole("checkbox", { name: /Private channel/ }).check();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toHaveCount(0, { timeout: 30_000 });
+    await owner.getByRole("button", { name: "Add role…" }).click();
     await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
-    await owner.getByRole("button", { name: "Add", exact: true }).click();
-    await owner.getByRole("radiogroup", { name: "View Channel for Moderator" }).getByText("Allow").click();
+    await owner.getByRole("button", { name: "Add role", exact: true }).click();
+    await owner.getByRole("radiogroup", { name: "View channels for Moderator" }).getByText("Allow").click();
     await screen(owner, "6-channel-permissions");
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toBeVisible({ timeout: 30_000 });
@@ -1195,9 +1198,10 @@ test.describe.serial("a community from its setup link", () => {
     // leaves them out.
     await owner.getByRole("button", { name: "Edit #chess" }).click();
     await owner.getByRole("button", { name: "Permissions", exact: true }).click();
+    await owner.getByRole("button", { name: "Add role…" }).click();
     await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
-    await owner.getByRole("button", { name: "Add", exact: true }).click();
-    await owner.getByRole("radiogroup", { name: "View Channel for Moderator" }).getByText("Deny").click();
+    await owner.getByRole("button", { name: "Add role", exact: true }).click();
+    await owner.getByRole("radiogroup", { name: "View channels for Moderator" }).getByText("Deny").click();
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "chess", exact: true })).toHaveCount(0, { timeout: 30_000 });
     await nav.getByRole("button", { name: "chess", exact: true }).click();
@@ -6099,9 +6103,10 @@ test("moderators set automod and slow mode, members report a message, and modera
     // Ada adds a rule and turns slow mode on in #general.
     await ada.getByRole("button", { name: "Community settings" }).click();
     await ada.getByRole("button", { name: "Moderation", exact: true }).click();
+    await ada.getByRole("button", { name: "New rule…" }).click();
     await ada.getByLabel("Rule name").fill("No swearing");
     await ada.getByLabel("Words and phrases, one per line").fill("darn");
-    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByRole("button", { name: "Create rule" }).click();
     await expect(ada.getByText("No swearing")).toBeVisible();
     await screen(ada, "moderation-settings");
     await ada.getByRole("button", { name: "Close" }).click();
@@ -6171,9 +6176,10 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(posts(ben).getByRole("button", { name: /Seed swap/ })).toBeVisible({ timeout: 30_000 });
     await ada.getByRole("button", { name: "Community settings" }).click();
     await ada.getByRole("button", { name: "Moderation", exact: true }).click();
+    await ada.getByRole("button", { name: "New rule…" }).click();
     await ada.getByLabel("Rule name").fill("No swaps");
     await ada.getByLabel("Words and phrases, one per line").fill("swap");
-    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByRole("button", { name: "Create rule" }).click();
     await ada.getByRole("button", { name: "Close" }).click();
     await expect(posts(ben).getByText("Hidden post")).toBeVisible({ timeout: 30_000 });
     await posts(ben).getByRole("button", { name: /Hidden post/ }).click();
@@ -6195,9 +6201,10 @@ test("moderators set automod and slow mode, members report a message, and modera
     // joined minutes ago, and says until when.
     await ada.getByRole("button", { name: "Community settings" }).click();
     await ada.getByRole("button", { name: "Moderation", exact: true }).click();
+    await ada.getByRole("button", { name: "New rule…" }).click();
     await ada.getByLabel("Rule name").fill("No tomatoes");
     await ada.getByLabel("Words and phrases, one per line").fill("tomatoes");
-    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByRole("button", { name: "Create rule" }).click();
     await ada.getByLabel("Wait 10 minutes").check();
     await ada.getByRole("button", { name: "Close" }).click();
     await expect(ben.getByPlaceholder(/^You can send here in \d+ minutes?\.$/)).toBeVisible({ timeout: 30_000 });
@@ -6502,7 +6509,8 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     // The admin adds it by its card to #general.
     await page.getByRole("button", { name: "Community settings" }).click();
     await page.getByRole("button", { name: "Bots", exact: true }).click();
-    await page.getByLabel("Add a bot: paste its card").fill(card);
+    await page.getByRole("button", { name: "Add bot…" }).click();
+    await page.getByLabel("Its card").fill(card);
     await page.getByRole("button", { name: "Read card" }).click();
     await page.getByRole("checkbox", { name: "#general" }).check();
     await screen(page, "bots-add");
@@ -6511,6 +6519,7 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
 
     // And a webhook for #general, whose URL is shown once.
     await page.getByRole("button", { name: "Webhooks", exact: true }).click();
+    await page.getByRole("button", { name: "New webhook…" }).click();
     await page.getByLabel("Webhook name").fill("Deploys");
     await page.getByRole("button", { name: "Create webhook" }).click();
     const url = page.getByLabel("URL of Deploys");

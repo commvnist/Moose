@@ -5,7 +5,6 @@
 import {
   Fragment,
   useMemo,
-  useRef,
   useState,
   useSyncExternalStore,
   type FormEvent,
@@ -19,6 +18,7 @@ import type { Reacted } from "./rich";
 import { COMMON, emojiUrl, forget, keep, library, shrink, validName } from "./emoji";
 import { CloseIcon } from "./icons";
 import { MentionsIn } from "./mentions";
+import { Add } from "./ui/Add";
 import { FormEnd } from "./ui/FormEnd";
 import { Popover } from "./ui/Popover";
 import { Notice } from "./ui/Notice";
@@ -303,9 +303,8 @@ export function CustomEmojiSettings() {
   const [file, setFile] = useState<File | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const picker = useRef<HTMLInputElement>(null);
 
-  async function add(event: FormEvent) {
+  async function add(event: FormEvent, close: () => void) {
     event.preventDefault();
     if (!validName(name)) {
       setProblem("A name is 2 to 32 letters, digits or underscores.");
@@ -321,7 +320,7 @@ export function CustomEmojiSettings() {
       keep({ name, ...(await shrink(file)) });
       setName("");
       setFile(null);
-      if (picker.current) picker.current.value = "";
+      close();
     } catch (e) {
       setProblem(e instanceof Error ? e.message : String(e));
     } finally {
@@ -353,34 +352,42 @@ export function CustomEmojiSettings() {
           ))}
         </ul>
       )}
-      <form className="stack emoji-add" onSubmit={(e) => void add(e)}>
-        <div className="field-row">
-          <label>
-            <span>Emoji name</span>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ""))}
-              placeholder="party_parrot"
-              maxLength={32}
+      <Add what="Add emoji…" empty={custom.length === 0 && "None yet."}>
+        {(close) => (
+          <form className="stack emoji-add" onSubmit={(e) => void add(e, close)}>
+            <div className="field-row">
+              <label>
+                <span>Emoji name</span>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ""))}
+                  placeholder="party_parrot"
+                  maxLength={32}
+                />
+              </label>
+              <label className="button-like">
+                <span>{file ? file.name : "Image…"}</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif,image/webp"
+                  className="visually-hidden"
+                  aria-label="Emoji image"
+                  onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                />
+              </label>
+            </div>
+            {problem && <Notice kind="error">{problem}</Notice>}
+            <FormEnd
+              action="Add emoji"
+              busy={busy && "Adding…"}
+              onCancel={() => {
+                setProblem(null);
+                close();
+              }}
             />
-          </label>
-          <label className="button-like">
-            <span>{file ? file.name : "Image…"}</span>
-            <input
-              ref={picker}
-              type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
-              className="visually-hidden"
-              aria-label="Emoji image"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-            />
-          </label>
-        </div>
-        <FormEnd action="Add emoji" disabled={busy} />
-      </form>
-      {problem && (
-        <Notice kind="error">{problem}</Notice>
-      )}
+          </form>
+        )}
+      </Add>
     </>
   );
 }

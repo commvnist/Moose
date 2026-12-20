@@ -1848,8 +1848,31 @@ label.toggle > span:not(.role-tag) {
   padding-right: var(--space-16);
 }
 
-.role-list .row > * {
-  flex: 1 1 100%;
+/* The roles' column is too narrow for a button beside anything. */
+.dialog .role-list .add :is(.row, .actions) > button {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.role-list .add .row > span {
+  display: none;
+}
+
+/* On a phone the button that adds to a list is as wide as the form it
+   opens. */
+@media (max-width: 37.5em) {
+  .dialog .add > .row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .dialog .add > .row > button {
+    margin-left: 0;
+  }
+
+  .add > .row > span:empty {
+    display: none;
+  }
 }
 
 .subjects {
