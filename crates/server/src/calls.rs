@@ -155,6 +155,8 @@ pub struct Calls {
     livekit: Option<LiveKit>,
     /// Calls may be held on other servers (`COMVOIP_FEDERATED_CALLS`).
     federated: bool,
+    /// Who a crashed LiveKit still lists.
+    pub crashed: crate::crashed_calls::Crashed,
     rechecks: tokio::sync::mpsc::Sender<Recheck>,
     waiting: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Recheck>>>,
 }
@@ -190,6 +192,7 @@ impl Calls {
                     .build()
                     .expect("an HTTP client"),
             }),
+            crashed: Default::default(),
             rechecks,
             waiting: std::sync::Mutex::new(Some(waiting)),
         }
@@ -754,6 +757,9 @@ impl Calls {
         let now = crate::gateway::now_seconds();
         let mut kept = Vec::new();
         for value in listed["participants"].as_array().into_iter().flatten() {
+            if self.crashed.gone(&room, value) {
+                continue;
+            }
             let participant = read_participant(value);
             let permissions = match &participant {
                 Some(p) if community.is_member_device_of(&p.identity, &p.device).await => {
@@ -962,6 +968,7 @@ impl Calls {
                 }
             }
         });
+        let crashed = crate::crashed_calls::spawn(app.clone());
         let sweep = tokio::spawn(async move {
             let mut tick = tokio::time::interval(SWEEP_INTERVAL);
             loop {
@@ -971,7 +978,7 @@ impl Calls {
                 }
             }
         });
-        vec![recheck, settle, sweep]
+        vec![recheck, settle, crashed, sweep]
     }
 }
 

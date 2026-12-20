@@ -10,6 +10,7 @@ pub mod bus;
 pub mod calls;
 pub mod community;
 pub mod config;
+pub mod crashed_calls;
 pub mod db;
 pub mod delivery;
 pub mod device_lock;

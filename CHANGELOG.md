@@ -87,6 +87,8 @@ doesn't exist.
 - "Mute" and "Deafen" work at any moment of a call, also while it connects
   or reconnects, and stay on once it is connected.
 - A call says "Connected" only once people can hear each other.
+- People no longer stay shown in a call after the call server crashed. They
+  go once their app has been closed for a few minutes.
 
 ## [0.6.0] - 2026-12-20
 
