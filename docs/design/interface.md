@@ -1,38 +1,51 @@
 # The interface's design language
 
-The rules every screen of the web, desktop and Android apps follows. They share the web app's screens, and the styles that carry the rules there are in `web/src/styles.css`. Two windows are outside it and repeat those values in their own files, so a change to the rules is made there too: the page that asks for an invite or setup link (`desktop/src/setup`, which the Android app shows as well) and the desktop app's screen picker (`desktop/src/picker`).
+**Nothing moves unless you moved it. Colour always means something.** The rest of this page follows from those two lines, and holds on every screen of the web, desktop and Android apps.
+
+Every size, space, corner, shadow, colour and time is in `web/src/tokens.css`, and nowhere else. The setup page (`desktop/src/setup`, which the Android app shows too) and the desktop app's screen picker (`desktop/src/picker`) load copies of it. `npm run check` in `web` fails on a style with a value of its own, and on a copy that differs; `node scripts/styles.mjs --write` makes the copies again. The shared parts are in `web/src/ui`: use them before writing another.
 
 ## What goes where
 
-**What a thing is goes at the left; what can be done about it goes at the right.** The buttons, lists and switches at the right of a dialog form one column: they end at the same edge, and its buttons are equally wide whatever their words (`--action`). Deleting is done in that column too. Its colour says it is different, not its place.
+**What a thing is goes at the left; what can be done about it goes at the right.** The buttons, lists and switches at the right of a dialog form one column: they end at the same edge, and its buttons are equally wide whatever their words (`--action`). Deleting is done in that column too.
 
 On a phone the same column holds. The buttons that end a form share the full width instead.
 
 In the sidebar, every leading icon is centred on one line and every count or button at a row's end on another (`--edge`, `--slot`).
 
+| To show | Use | Where |
+|---|---|---|
+| Something to fill in, or details of one thing | `Dialog` | The middle, drawn at the page's root whoever opens it |
+| Settings, yours or a community's or channel's | `SettingsSurface` | The same frame each time: sections at the left, one at the right. It keeps its size. On a phone it fills the screen, the list first, then a section with a back arrow |
+| A few things to pick from, or more about what was pressed | `Popover` | Beside what opened it, on the side with room |
+| What is wrong now: offline, a server gone | A banner (`.banner`) | Under the page's header. Plain, with no filled button |
+| What is left to set up | The card at the foot of the lists (`Setup.tsx`) | Never over a conversation |
+
 ## What a button's look means
 
 | Look | Meaning |
 |---|---|
-| Filled, accent colour (`primary`) | Finishes what the screen was opened for. A dialog, a form or a banner has at most one at a time, and it comes last. |
+| Filled, accent colour (`primary`) | Finishes what the screen was opened for. A dialog or form has at most one at a time, and it comes last. |
 | Outlined | Anything else that can be done here: optional, or one step of several. The button beside a field, and the buttons of each row in a list, are outlined. |
-| Outlined, red (`danger`) | Takes something away, from you or from others. It asks first. |
+| Outlined, red (`danger`) | Takes something away for good. It stands alone, at the foot of what it ends. In rows the same button is plain, since a column of red says nothing. |
 | Icon alone | A tool used often, in a place too tight for words. It has a tooltip and an accessible name. |
 | Text alone (`link`) | Another way to do the same thing. |
 
-A label ends in "…" when the button opens something that asks for more.
+A label ends in "…" when the button opens something that asks for more. While a button works, its words say so ("Saving…") and its width stays.
 
-The accent colour as a tint, rather than a fill, marks what is chosen or on: the open channel, the chosen option, a switch that is on.
+## How things end
 
-## How a dialog ends
-
-**A dialog that asks for something ends in Cancel, then its main button**, named for what it does ("Create channel"). Cancel changes nothing and closes the dialog. So does each step of a dialog with several, and a form opened in place inside a larger dialog, where Cancel closes the form only. The two are equally wide; on a phone they share the width.
+**What asks for something ends in Cancel, then its main button** (`FormEnd`), named for what it does ("Create channel"). Cancel changes nothing. The two are equally wide; on a phone they share the width.
 
 - Once there is nothing left to ask, it ends in "Done" alone.
-- A dialog that stays open while things are changed in it, such as settings, a member's details or a list, has nothing to cancel: it is closed with its cross. A form within it ends in its own button.
+- Settings show "Undo changes" and "Save" at the frame's foot once something in the section changed, without moving anything. Closing before that asks.
+- What stays open while things are changed in it, such as a member's details or a list, is closed with its cross. A form within it ends in its own button.
 - Picking from a list, where the pick is the answer, needs neither.
 
 A card that takes the whole screen follows the same order, its buttons sharing its width.
+
+## Asking first
+
+What takes something away from someone asks first (`ask`). The title names the act and the thing ("Remove Sam from Book club?"), the line under it says what follows, and the button repeats the verb. "Cancel" is chosen when it opens. The browser's own boxes are never used. What is easily put back doesn't ask.
 
 ## Which control to use
 
@@ -52,12 +65,97 @@ Every field and group of choices is named above it, in the same style. A name is
 
 A row whose effect isn't plain from its name says what will happen in the line under it ("Its messages go with it.").
 
+Names people chose can be long. In a list, a header or a button they are cut with "…", and the whole name is in a tooltip or one press away; in a title or a question they wrap. A count, a mark or a button beside a name never gives way to it. No layout rests on the length of a word, the app's name included, which the code takes from `name.ts` (`name.js` in the desktop app).
+
+## Type
+
+| Token | For |
+|---|---|
+| `--text-xs` | Times, counts, headings over lists |
+| `--text-sm` | Explanations, quotes, notices |
+| `--text-md` | Messages, controls, names: the base |
+| `--text-lg` | Titles of dialogs, and fields under a finger |
+| `--text-xl` | A settings section, an empty page |
+| `--text-2xl` | A card that fills the screen |
+
+Each has a line of its name. 400 is for text, 500 for controls, 600 for names and titles. Sizes are in rem, so they follow the browser's text size and the one chosen under Settings › Appearance. At twice the size nothing is cut off: things wrap, then stack.
+
+## Space, corners, heights
+
+- 2, 4 and 8 within a thing; 12 and 16 between things; 24 and up between sections.
+- Corners: 6 for chips, 8 for buttons and fields, 12 for cards, dialogs and panels, round for people and counts.
+- What is pressed is 28 high in rows, 36 elsewhere, and 44 under a finger, whatever it looks like. `@media (pointer: coarse)` in `ui.css` sees to it.
+- Icons are 16 in rows and 20 in bars.
+- A list is dense, a form is open: rows follow each other closely, fields have 12 to 16 between them.
+
+## Colour
+
+| Colour | Means |
+|---|---|
+| `accent` | The one main action, and where the keyboard is. `accent-strong`: a link |
+| `chosen` | Open, on or picked. Never a notice |
+| `danger` | It takes away, or it failed |
+| `warning` | Something isn't as it should be, or you were mentioned |
+| `success` | It went well: connected, allowed |
+| `alert` | Something waits for you: unread counts. One mark to a thing, a count where it can be counted, else a dot |
+| `muted` | Second in importance: times, hints, counts of what doesn't wait |
+| `control` | The edge of what can be filled in. `line` only divides |
+
+What is always so has no colour. A colour never says something alone: a word, an icon or a shape says it too. Text has 4.5:1 on its ground, edges of controls 3:1, in both themes; high contrast modes keep what is chosen apart.
+
+Grounds say how near a thing is: `sunken` (the rail, code), `surface` (lists, banners), `canvas` (the page), `raised` (dialogs, panels). Only what floats has a shadow (`--shadow-overlay`), and in dark a line as well.
+
+A person without a picture has one of nine fills, the same everywhere (`Avatar`).
+
+## Motion
+
+100 ms for hover and press, 160 for panels, 240 for dialogs. Nothing in a conversation moves by itself. With reduced motion asked for, nothing moves at all.
+
+## Focus, keyboard, pointer
+
+- A dialog starts in its first field, and one to be read first on itself; a question starts on "Cancel". With a finger, no keyboard opens unasked.
+- Closing gives focus back to what opened it. Escape and the system's back close the top layer only (`useBack`).
+- Focus always shows: a ring, or a field's accent edge.
+- What shows under the pointer has another way for fingers and keys, and hover styles stand in `@media (hover: hover)`.
+
+## Saying how things stand
+
+| State | What to do |
+|---|---|
+| Working | The button says so and holds. A page that waits says for what |
+| Failed | `Notice kind="error"` beside what failed: what happened, then what to do. What was typed stays |
+| Not as it should be | `Notice kind="warning"` |
+| Done, and the screen doesn't show it | `say("…")`, for a moment at the window's foot |
+| Nothing here yet | One line: what will be here, and how to start |
+| Offline | The banner. Reading and writing go on, and what can't be done is off, with the reason |
+
+Nothing is reported twice, and what was so already when a screen opened isn't announced as news.
+
+## Words
+
+Plain, short, in sentence case, with "you" for the person. Say what happens, not how.
+
+| Say | For | Not |
+|---|---|---|
+| Community | The place with people and channels | Server, guild |
+| Server | The machine, and its address | Instance |
+| Remove, Ban | Take someone out; keep them out | Kick |
+| Delete | It is gone for everyone | Remove |
+| Leave | Go yourself | Quit |
+| Save | Keep what was changed | Save changes, Apply, OK |
+| Direct message, group | Conversations outside a community | DM, chat |
+
+Times are written by `dates.ts`: the hour if it is today, the date with it otherwise, the whole of it in the tooltip, in the reader's own format.
+
+What people write may run from right to left. It belongs in an element with `dir="auto"`, names included, and styles say `start` and `end` for what should turn with it. The messages don't do this yet.
+
 ## Questions to ask of a screen
 
 1. What did someone open this for, and does exactly one filled button finish it?
 2. When does each change take effect, and can that be told by looking?
 3. Do two things that work the same way look the same, and two that don't look different?
-4. Does anything move or change size because a word is long?
+4. Does anything move or change size because a word is long, or a section is chosen?
 5. Can what exists be told from what is being added?
-6. Does it hold with a long name, with nothing in it, with an error showing, and at 360 pixels wide?
-7. What could be taken away?
+6. Does it hold with a long name, with nothing in it, with an error, offline, in dark, at 360 pixels wide, and with text twice as large?
+7. Can it be used with the keyboard alone, and with a thumb?
+8. What could be taken away?
