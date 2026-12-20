@@ -6877,9 +6877,9 @@ impl Engine {
                     );
                 }
             }
-            Some(pb::content::Kind::KeyringDelivery(d)) => {
-                // Others take whoever sent it to have answered: one that
-                // can't be used, or names another device, brought no key. An
+            Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
+                // One addressed to this device that can't be used brought no
+                // key: others take whoever sent it to have answered. An
                 // answer to a request forgotten says nothing of anybody.
                 let Some(i) = ch.keyring.iter().position(|s| s.asked_for(d)) else {
                     return;
@@ -6972,7 +6972,17 @@ impl Engine {
                 {
                     match &o.content.kind {
                         Some(pb::content::Kind::KeyringRequest(_)) => {
-                            if self.now.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH {
+                            // Copies others store count against whoever
+                            // made it.
+                            if self.now.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH
+                                && first_opening(
+                                    ch,
+                                    &mut self.opened_recent,
+                                    channel,
+                                    o.body_id,
+                                    m.id,
+                                )
+                            {
                                 requests.push((m.id, o));
                             }
                         }

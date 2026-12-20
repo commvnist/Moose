@@ -3957,6 +3957,42 @@ impl Meddler {
         }
     }
 
+    /// The requests and answers for keys stored in the channel, whose
+    /// group is its own.
+    async fn about_keys(
+        &mut self,
+        channel: u64,
+    ) -> Vec<(pb::StoredMessage, comvoip_core::encryption::Opened)> {
+        self.follow(channel).await;
+        let ask = pb::GetHistory {
+            channel,
+            limit: 100,
+            ..Default::default()
+        };
+        let Ok(Reply::Messages(page)) = self.raw.request(Request::GetHistory(ask)).await else {
+            panic!("no history");
+        };
+        let group = self.group.as_mut().unwrap();
+        let start = group.start();
+        group.uncarry(channel);
+        group.carry(channel, start, start, vec![]);
+        let controls = page.messages.into_iter().filter(|m| m.control);
+        controls
+            .filter_map(|m| group.open(&m.envelope).ok().map(|o| (m, o)))
+            .collect()
+    }
+
+    async fn store(&mut self, channel: u64, envelope: Vec<u8>) {
+        let send = pb::SendMessage {
+            channel,
+            epoch: self.group.as_ref().unwrap().epoch(),
+            envelope,
+            control: true,
+            ..Default::default()
+        };
+        self.raw.request(Request::SendMessage(send)).await.unwrap();
+    }
+
     /// Claims the group as if to start it again.
     async fn claim_restart(&mut self, group: u64) {
         let claim = pb::ClaimCommit {
@@ -4335,6 +4371,86 @@ async fn misled_about_a_missed_text(absent: usize, opens: bool) {
     assert!(!misled.is_empty(), "nothing was asked");
     assert!(owner_peer.heard("while out"), "{:?}", owner_peer.events);
     assert_eq!(told_of_missing_keys(&owner_peer), 0);
+}
+
+/// A member takes each request, and stores one of their own with the key
+/// of it: the others answer that one, as they should.
+#[tokio::test]
+async fn a_request_with_anothers_key_does_not_get_those_who_answer_it_named() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let device = owner_peer.engine.device_key();
+    let bob = bob_peer.engine.identity().to_vec();
+    let mut packages = vec![];
+    for _ in 0..3 {
+        packages.push(meddler.claim(device).await);
+    }
+    bob_peer.double.refuse_keyring_claims = usize::MAX;
+    meddler.renew(general, device, &packages[0], false).await;
+    meddler.renew(general, device, &packages[1], false).await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    bob_peer.send(general, "while out").await;
+    meddler.renew(general, device, &packages[2], true).await;
+    let mut copied = std::collections::BTreeSet::new();
+    for _ in 0..15 {
+        pass(&mut owner_peer, &mut bob_peer, 60).await;
+        for (m, o) in meddler.about_keys(general).await {
+            let Some(pb::content::Kind::KeyringRequest(mut asked)) = o.content.kind else {
+                continue;
+            };
+            if o.identity == meddler.id || !copied.insert(m.id) {
+                continue;
+            }
+            assert!(!asked.not_from.contains(&bob), "Bob named");
+            asked.not_from = vec![meddler.id.to_vec()];
+            let copy = pb::Content {
+                kind: Some(pb::content::Kind::KeyringRequest(asked)),
+            };
+            let group = meddler.group.as_mut().unwrap();
+            let sealed = meddler.device.seal(group, copy, None, now_ms() / 1000);
+            meddler.store(general, sealed.unwrap()).await;
+        }
+        if owner_peer.heard("while out") {
+            break;
+        }
+    }
+    assert!(!copied.is_empty(), "nothing was asked");
+    assert!(owner_peer.heard("while out"), "{:?}", owner_peer.events);
+}
+
+#[tokio::test]
+async fn copies_of_a_request_are_answered_once_by_an_app_that_connects_later() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let device = owner_peer.engine.device_key();
+    let bob = bob_peer.engine.identity();
+    let mut packages = vec![];
+    for _ in 0..3 {
+        packages.push(meddler.claim(device).await);
+    }
+    meddler.renew(general, device, &packages[0], false).await;
+    meddler.renew(general, device, &packages[1], false).await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    bob_peer.send(general, "while out").await;
+    meddler.renew(general, device, &packages[2], true).await;
+    owner_peer.run_for(Duration::from_millis(1500)).await;
+    let asked = meddler.about_keys(general).await;
+    let of_owner = |(_, o): &&(pb::StoredMessage, comvoip_core::encryption::Opened)| {
+        o.device == device && matches!(o.content.kind, Some(pb::content::Kind::KeyringRequest(_)))
+    };
+    let (request, _) = asked.iter().find(of_owner).expect("asked");
+    for _ in 0..3 {
+        meddler.store(general, request.envelope.clone()).await;
+    }
+    let mut bob_peer = reconnect(&server, bob_peer, 0, Double::default()).await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    let stored = meddler.about_keys(general).await;
+    let answers = stored.iter().filter(|(_, o)| {
+        o.identity == bob && matches!(o.content.kind, Some(pb::content::Kind::KeyringDelivery(_)))
+    });
+    assert_eq!(answers.count(), 1);
+    assert!(owner_peer.heard("while out"), "{:?}", owner_peer.events);
 }
 
 /// How often `peer` was told that nobody has the keys to what it missed.
