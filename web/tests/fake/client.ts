@@ -172,6 +172,7 @@ const screen: Screen = {
     community: {
       name: "Perf",
       root: "root",
+      namesKey: null,
       channels: [channel(1, "general"), channel(2, "design")],
       categories: [],
       members,

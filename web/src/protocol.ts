@@ -590,6 +590,9 @@ export interface View {
     name: string;
     /// The founding entry's hash, base64url: invite links carry it.
     root: string;
+    /// The key its names are sealed with, base64url, which invite links
+    /// carry after the `#`; null while this device lacks it.
+    namesKey: string | null;
     channels: Channel[];
     categories: Category[];
     members: Member[];

@@ -127,6 +127,7 @@ import { roomFor } from "./pictures";
 import { Reading } from "./reading";
 import { deletionKey, emptied } from "./deletions";
 import { editsMessage } from "./rich";
+import { SEALED_PLACEHOLDERS, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
 import {
@@ -1046,13 +1047,14 @@ function pushNow() {
   wantProfiles(c?.screen.view ?? null);
   const servers = tabs();
   const home = homeScreen();
+  const standing = saved?.servers[active]?.inviteLink;
   const changed = sentToPage.change({
     ...screen,
     badges: c ? badges(c.host, c).channels : {},
     host: active,
     servers,
     uploads: uploadsFor(active),
-    inviteLink: saved?.servers[active]?.inviteLink ?? null,
+    inviteLink: standing ? withNames(standing, screen.view) : null,
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: saved?.recovery ?? null,
     warning: accountWarning(),
@@ -4571,6 +4573,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     // Founded, and the log holds their invites: invite each person it was
     // started with, through their home inboxes. Told sooner, they could
     // try to join before their invite is there, which the server refuses.
+    if (entry?.kind === "group") carryName(s);
     for (const invite of ready) {
       // Taken out again before this landed: it wouldn't let them in.
       if (screen.view.community?.bans.some((b) => b.id === hexOf(invite.identity))) continue;
@@ -4596,6 +4599,24 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   sendInvites(s);
   if (entry?.kind === "group" && screen.view) letMembersRename(s, screen.view);
   push();
+}
+
+/// Puts the key of group `s`'s names where those invited can read it: in a
+/// sealed message, as an invite would show it to the invited person's
+/// server. A group nobody wrote in has none, so this takes back a reaction
+/// nobody made to a message that isn't there, which no app shows.
+function carryName(s: Space) {
+  const community = s.screen.view?.community;
+  const channel = community?.channels.find((c) => c.kind === "text" && c.canView);
+  if (!community?.namesKey || !channel?.canSend) return;
+  if ((s.screen.messages[channel.id]?.length ?? 0) > 0) return;
+  const nothing = { kind: "reaction", target: 1, targetRef: b64(new Uint8Array(16)), emoji: "👋", remove: true };
+  s.session!.send_content(channel.id, JSON.stringify(nothing), Date.now());
+  // Within `handleSpace`, so what it made goes out with the next turn.
+  queueMicrotask(() => {
+    const c = connOf(s);
+    if (c) afterSpace(c, s);
+  });
 }
 
 function isGroup(s: Space): boolean {
@@ -5001,10 +5022,6 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>) {
   openSpace(key);
 }
 
-/// What a log shows for a name sealed under a key this device lacks
-/// (comvoip-core `names`).
-const SEALED_PLACEHOLDERS = ["…", "⋯"];
-
 /// The name an invite gives a conversation: none for a sealed placeholder,
 /// so its title comes from its members until the log's name opens.
 function listedName(name: unknown): string {
@@ -5021,8 +5038,8 @@ function title(entry: ConversationEntry, s: Space | null): string {
   }
   if (entry.name) return entry.name;
   const others = (s?.screen.view?.community?.members ?? []).filter((m) => m.id !== me?.hex).map((m) => m.name);
-  if (others.length > 0) return others.join(", ");
-  return entry.kind === "group" ? "New group" : "Conversation";
+  if (entry.kind === "group") return unnamedGroup(others);
+  return others.length > 0 ? others.join(", ") : "Conversation";
 }
 
 /// A conversation's call, from its view: the server's word on who is in
@@ -7176,7 +7193,7 @@ function info(document: string): DocumentInfo {
 
 /// What `session` shows, its names as they may be shown.
 function viewOf(session: Session): View {
-  const view = JSON.parse(session.view(Date.now())) as View;
+  const view = readable(JSON.parse(session.view(Date.now())) as View);
   const c = view.community;
   if (!c) return view;
   c.name = legible(c.name);
@@ -8210,7 +8227,7 @@ const KEY32 = /^[\w-]{42}[AEIMQUYcgkosw048]$/;
 /// pinned don't carry, then after another the community's space at the
 /// server the link names, for a community hosted there that it didn't
 /// found (none for space 0), then after another dot the key its names are
-/// sealed with, which links carry from the next release on.
+/// sealed with (`withNames`), where the app that made it held one.
 function splitInvite(secret: string): {
   code: string;
   root: string | null;
@@ -8247,9 +8264,9 @@ function hostedJoin(host: string, secret: string): [string, SavedServer] | null 
 /// invite `secret` is for moved, with the same code.
 function movedInvite(secret: string, moved: { domain: string; space: number }): string | null {
   const host = hostFor(moved.domain);
-  const { code, root } = splitInvite(secret);
+  const { code, root, names } = splitInvite(secret);
   if (!host || !root) return null;
-  return `${originOf(host)}/invite#${code}.${root}${moved.space === 0 ? "" : `.${moved.space}`}`;
+  return `${originOf(host)}/invite#${code}.${root}${moved.space === 0 ? "" : `.${moved.space}`}${names ? `.${names}` : ""}`;
 }
 
 /// The intent that joins with `secret`, pinned to its root when it names
@@ -9884,8 +9901,10 @@ async function serve(request: Request): Promise<unknown> {
       const root = c.screen.view?.community?.root;
       // At a hub the community moved to, the link names its space there.
       const at = c.community;
-      if (at) return `${originOf(at.host)}/invite#${code}.${root ?? ""}.${at.space}`;
-      return `${originOf(c.host)}/invite#${code}${root ? `.${root}` : ""}`;
+      const link = at
+        ? `${originOf(at.host)}/invite#${code}.${root ?? ""}.${at.space}`
+        : `${originOf(c.host)}/invite#${code}${root ? `.${root}` : ""}`;
+      return withNames(link, c.screen.view);
     }
     case "audit":
       return JSON.parse(engineOf(shown())!.audit()) as unknown;

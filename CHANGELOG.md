@@ -155,6 +155,9 @@ doesn't exist.
 - **Conversations stand in the order of their last message.**
 - **On a phone, what you can do with a message opens below it,** and no
   longer over the words above. "Jump to present" covers no words either.
+- **Names show at once.** Who joins by a link made from now on sees what the
+  channels are called straight away, and a new group shows its own name
+  before anyone writes in it. The servers still can't read either.
 - **Settings keep still.** Your own settings, a community's and a channel's
   open in one window that stays the same size, with its sections in a list
   at the left. On a phone they fill the screen: the list first, then a
