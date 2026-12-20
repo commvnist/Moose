@@ -13,6 +13,14 @@ BEGIN;
 DO $$
 DECLARE
     once TEXT;
+    -- Whether the database is known to lack what was written after the
+    -- backup: `moose restore` and `moose restored yes` say so. A server
+    -- that only finds its database in a new place can't know: moving it to
+    -- another machine looks the same. A mark not yet acted on still holds.
+    went_back CONSTANT BOOLEAN := coalesce(current_setting('comvoip.went_back', true), '') = 'yes'
+        OR coalesce((SELECT convert_from(value, 'UTF8')::json->>'went_back' = 'true'
+                        AND convert_from(value, 'UTF8')::json->>'steps_moved' = 'false'
+                     FROM server_settings WHERE name = 'restored'), false);
 BEGIN
     -- Past every message written since the backup, and no further: a
     -- conversation can move to another server only while its ids are at
@@ -33,10 +41,11 @@ BEGIN
         DELETE FROM key_packages WHERE NOT last_resort;
     END IF;
 
-    -- What was under way: changes someone had claimed, webhook posts that
-    -- were delivered since, and sign-ins and device links.
+    -- What was under way: changes someone had claimed, sign-ins and device
+    -- links, and webhook posts that were delivered since. Where nothing is
+    -- known to be missing, those posts are still to be delivered.
     FOREACH once IN ARRAY ARRAY['commit_leases', 'webhook_posts', 'ceremonies', 'link_relays'] LOOP
-        IF to_regclass(once) IS NOT NULL THEN
+        IF to_regclass(once) IS NOT NULL AND (went_back OR once <> 'webhook_posts') THEN
             EXECUTE format('DELETE FROM %I', once);
         END IF;
     END LOOP;
@@ -44,13 +53,16 @@ BEGIN
     -- That the database was restored: when, from a backup of when (where
     -- `moose restore` says so), and that the steps of the encryption
     -- groups (groups.epoch, call_groups.epoch) haven't been moved on yet.
-    -- This must not move them: apps that can't tell that the server lost
-    -- their group would stop sending. A server whose apps can moves them
-    -- when it finds this, and says so here. Older ones don't read it.
+    -- This must not move them: the apps of a server older than 0.7.0 can't
+    -- tell that it lost their group, and would stop sending. 0.7.0 and later
+    -- move them at their next start (db.rs, `MOVE_STEPS`) and say so here,
+    -- but only where the database went back: each device then has to get into
+    -- each group again. Otherwise `moose doctor` asks.
     INSERT INTO server_settings (name, value)
         SELECT 'restored', convert_to(json_build_object(
             'at', floor(extract(epoch FROM now())),
             'backup', nullif(current_setting('comvoip.backup_made', true), '')::bigint,
+            'went_back', went_back,
             'steps_moved', false)::text, 'UTF8')
         ON CONFLICT (name) DO UPDATE SET value = excluded.value;
 

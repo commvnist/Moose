@@ -283,7 +283,18 @@ check "a damaged backup is refused" "grep -q 'is damaged' '$WORK/outb2' && [ \"\
 sleep 1
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$(basename "$backup")" --yes > "$WORK/outb3" 2>&1 || { cat "$WORK/outb3"; exit 1; }
 check "a restore brings the database and files back" "[ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ] && (cd '$WORK/stack' && docker compose exec -T comvoipd cat /var/lib/comvoip/media/kept) | grep -qx sealed"
+check "a restore moves the encryption groups' steps on" "[ \"\$(query \"SELECT convert_from(value, 'UTF8')::json->>'steps_moved' FROM server_settings WHERE name = 'restored'\")\" = true ]"
 check "a restore moves message numbers on" "[ \"\$(query 'SELECT last_value FROM messages_id_seq')\" -gt $((ids + 16000000)) ]"
+# Put in place by hand, as when it moves to another machine: only asked about.
+query "ALTER TABLE server_settings RENAME TO old; CREATE TABLE server_settings (LIKE old INCLUDING ALL); INSERT INTO server_settings SELECT * FROM old; DROP TABLE old" > /dev/null
+moved() { query "SELECT convert_from(value, 'UTF8')::json->>'steps_moved' FROM server_settings WHERE name = 'restored'"; }
+moose_here() { COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$@"; }
+(cd "$WORK/stack" && docker compose restart comvoipd >/dev/null 2>&1) && moose_here start > /dev/null
+check "a database put in place by hand is asked about" "[ \"\$(moved)\" = false ] && moose_here doctor | grep -q 'moose restored yes'"
+moose_here restored no > /dev/null
+check "one that was only moved is left alone" "[ -z \"\$(moved)\" ] && ! moose_here doctor | grep -q 'moose restored yes'"
+moose_here restored yes > "$WORK/outr" 2>&1 || { cat "$WORK/outr"; exit 1; }
+check "one that went back has its groups' steps moved on" "[ \"\$(moved)\" = true ]"
 first="$(query 'SELECT last_value FROM messages_id_seq')"
 kept="$(newest)"
 sleep 1

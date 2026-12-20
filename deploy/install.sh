@@ -289,7 +289,7 @@ check_settings() {
     printf '%s\n' "$said" >> "$LOG"
     # A server from before 0.7.0 reads its settings first and then doesn't
     # know the command, which answers the question too.
-    case "$said" in *'unknown command'*) return 0 ;; esac
+    case "$said" in *'unknown command'*) BEFORE_070=1; return 0 ;; esac
     why="$(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)"
     [ -z "$why" ] || fail "The settings can't work: $why. $SAFE"
     fail "The server's program couldn't be run to check the settings. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
@@ -842,7 +842,7 @@ load_database() { # load_database <postgres.dump>
     : > "$DIR/.loading"
     drop_database comvoip_restore && query "CREATE DATABASE comvoip_restore" postgres \
         && postgres pg_restore -U comvoip -d comvoip_restore --no-owner --exit-on-error < "$1" 2>> "$LOG" \
-        && postgres psql -U comvoip -d comvoip_restore -v ON_ERROR_STOP=1 -q -c "SET comvoip.backup_made = '$(made_at "$(dirname "$1")")'" -c "SET comvoip.numbered = '$numbered'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
+        && postgres psql -U comvoip -d comvoip_restore -v ON_ERROR_STOP=1 -q -c "SET comvoip.backup_made = '$(made_at "$(dirname "$1")")'" -c "SET comvoip.numbered = '$numbered'" -c "SET comvoip.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
     said="$(grep -i 'error:' "$LOG" | last_line)"
     fail "The backup's database couldn't be loaded: ${said:-$(last_line < "$LOG")}. $SAFE"
 }
@@ -1421,21 +1421,54 @@ say_what_goes() { # say_what_goes <folder>
     say "  accounts: $accounts"
     say "  changes to communities and groups (who is in them, channels, roles): $log"
     say ""
-    say "IMPORTANT: if someone joined or left since then, nobody may be able to send in"
-    say "that community or group afterwards, until a later version of the apps cures it."
+    if [ -n "${BEFORE_070:-}" ]; then
+        say "IMPORTANT: if someone joined or left since then, nobody may be able to send in"
+        say "that community or group afterwards. Version 0.7.0 and later cure that."
+    else
+        say "People's apps give the changes to communities and groups back by themselves"
+        say "once they connect. The messages and accounts don't come back."
+    fi
     say "You can take the restore back the same way."
     say ""
+}
+
+# What after-restore.sql and the server noted: whether the encryption
+# groups' steps were moved on, whether the database is known to have gone
+# back in time, and when that was noted.
+restore_mark() {
+    query "SELECT concat_ws(' ', convert_from(value, 'UTF8')::json->>'steps_moved', convert_from(value, 'UTF8')::json->>'went_back', convert_from(value, 'UTF8')::json->>'at')
+        FROM server_settings WHERE name = 'restored'"
+}
+steps_moved() { case "$(restore_mark)" in 'true '*) ;; *) return 1 ;; esac; }
+
+# What to do once the server has lost what the apps still know.
+say_apps_give_back() {
+    say "Their apps now give back who joined, left and was removed since, and the"
+    say "channels and roles. So, in this order:"
+    say "  1. Before you change members, channels or roles: open the app yourself and"
+    say "     wait a minute. A change made too early can keep the others from coming back."
+    say "  2. People and devices you removed after the backup may be back until an app"
+    say "     that saw it connects. Look, and remove again whoever is still there."
+    say "Someone who joined after the backup is in again once another member's app that"
+    say "saw them join has connected. If they also made their account here since, tell"
+    say "them: don't sign out or clear the app's data. The account is gone from the"
+    say "server, so their keys are only on their device."
 }
 
 say_restored() { # say_restored <folder>
     say ""
     say "Your server is back to $(backup_time "$1")."
     say "Messages, accounts and groups made after that are gone from the server. Messages"
-    say "people had received by then stay on their devices. Check two things:"
-    say "  - anyone you removed after that is still removed;"
-    say "  - a device that was lost or removed after that: remove it again."
-    say "If people can't send in a community, someone joined or left it after the backup."
-    say "There is no cure for that yet other than a newer backup."
+    say "people had received by then stay on their devices."
+    if steps_moved; then
+        say_apps_give_back
+    else
+        say "Check two things:"
+        say "  - anyone you removed after that is still removed;"
+        say "  - a device that was lost or removed after that: remove it again."
+        say "If people can't send in a community, someone joined or left it after the backup."
+        say "Version 0.7.0 and later cure that: sudo moose update --newest"
+    fi
     [ -z "${BACKUP:-}" ] || say "To take this restore back: sudo moose restore $BACKUP"
 }
 
@@ -1561,6 +1594,48 @@ change_settings() {
     add_command
 }
 
+# After a database was put in place by hand: the owner says whether it went
+# back in time, which the server can't tell (after-restore.sql).
+restored() { # restored yes|no
+    local said
+    case "${1:-}" in
+        yes | no) ;;
+        *) fail "Say whether the database of this server went back in time.
+  sudo moose restored yes    it is from a backup, or the machine's disk was put back
+                               to an earlier state: what was written after that is missing
+  sudo moose restored no     nothing is missing: it was only moved
+Nothing was changed." ;;
+    esac
+    begin
+    untouched
+    need_server
+    need_database
+    query "SELECT 1" > /dev/null || fail "The database doesn't answer. Try: sudo moose start. $SAFE"
+    if [ "$1" = no ]; then
+        case "$(restore_mark)" in
+            'false false '*) query "DELETE FROM server_settings WHERE name = 'restored'" > /dev/null || fail "That couldn't be noted: $(last_line < "$LOG") $SAFE" ;;
+            *) ok "The server had nothing to ask, so nothing was changed"; return ;;
+        esac
+        ok "Noted. Nothing else has to be done"
+        return
+    fi
+    get_after_restore
+    no_interrupt
+    doing "Telling the server that its database went back"
+    stop_server
+    postgres psql -U comvoip -d comvoip -v ON_ERROR_STOP=1 -q -c "SET comvoip.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 \
+        || said="$(last_line < "$LOG")"
+    SAFE="Messages and files are untouched. Run the same command again to finish."
+    start_stack || fail "The server didn't start. $(why_not) $SAFE"
+    [ -z "${said:-}" ] || fail "That didn't work: $said. Your server runs as before."
+    if steps_moved; then
+        ok "The server runs, and people's apps set the channels' encryption up again"
+        say_apps_give_back
+    else
+        ok "Noted. Version 0.7.0 and later do the rest: sudo moose update --newest"
+    fi
+}
+
 # start: runs the server as it is, after it or a part of it stopped.
 start() {
     local domain
@@ -1597,6 +1672,7 @@ doctor() {
     look_at_change
     look_at_parts
     look_at_server
+    look_at_restored
     look_at_https "$(setting COMVOIP_DOMAIN)"
     look_at_disk
     look_at_memory
@@ -1681,6 +1757,14 @@ look_at_server() {
     done
     errors="$(docker logs --since 24h "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -c ' ERROR ' || :)"
     [ "${errors:-0}" = 0 ] || attention "The server logged $errors error$(s_if "$errors") in the last 24 hours" "To read them: sudo moose logs | grep ERROR"
+}
+
+look_at_restored() {
+    local mark
+    mark="$(restore_mark 2>/dev/null)" || return 0
+    case "$mark" in 'false false '*) ;; *) return 0 ;; esac
+    attention "The database was put in place by hand, noticed on $(date -u -d "@${mark##* }" '+%-d %b %Y'). Only you know whether it went back in time" \
+        "If what was written after a backup is missing: sudo moose restored yes. If it was only moved and nothing is missing: sudo moose restored no"
 }
 
 look_at_https() { # look_at_https <domain>
@@ -1874,6 +1958,8 @@ usage() {
     say "  sudo moose restore [latest | <backup> | <folder>]"
     say "                                   put a backup's messages and accounts back, here or on"
     say "                                   a new machine"
+    say "  sudo moose restored yes|no     after putting a database in place by hand: whether what"
+    say "                                   was written later is missing from it"
     say "  sudo moose set [NAME=value]    list or change settings"
     say "  sudo moose start               start it, after it or a part of it stopped"
     say "  sudo moose logs [-f] [server | calls | database | https]"
@@ -1898,6 +1984,7 @@ main() {
         backup) back_up "$@" ;;
         restore) restore "$@" ;;
         set) change_settings "$@" ;;
+        restored) restored "$@" ;;
         start) start ;;
         doctor) doctor ;;
         logs) logs "$@" ;;

@@ -9877,10 +9877,11 @@ async fn back_up(server: &TestServer) {
     }
 }
 
-/// Puts those back, as a restore does: message ids go on past all given
-/// out, one-time key packages are gone, and the steps of groups move on by
-/// `steps`. Then the server starts again.
-async fn put_back(server: TestServer, steps: i64) -> TestServer {
+/// Puts those back as `moose restore` does, which tells the server that it
+/// `went_back`, so that it moves the steps of groups on. A server older than
+/// that doesn't, nor does one whose owner hasn't said so yet. Then the
+/// server starts again.
+async fn put_back(server: TestServer, went_back: bool) -> TestServer {
     let mut db = server.pool.acquire().await.unwrap();
     for sql in [
         "SET session_replication_role = replica",
@@ -9889,24 +9890,15 @@ async fn put_back(server: TestServer, steps: i64) -> TestServer {
              EXECUTE format('DELETE FROM public.%I', t);
              EXECUTE format('INSERT INTO public.%I SELECT * FROM bak.%I', t, t);
            END LOOP; END $$",
-        "SELECT setval('messages_id_seq', nextval('messages_id_seq') + (1 << 24))",
-        "DELETE FROM key_packages WHERE NOT last_resort",
-        "DELETE FROM commit_leases",
         "SET session_replication_role = DEFAULT",
+        match went_back {
+            true => "SET comvoip.went_back = 'yes'",
+            false => "SET comvoip.went_back = ''",
+        },
+        include_str!("../../../deploy/after-restore.sql"),
+        "RESET comvoip.went_back",
     ] {
-        sqlx::query(sql).execute(&mut *db).await.unwrap();
-    }
-    sqlx::query("UPDATE groups SET epoch = epoch + $1")
-        .bind(steps)
-        .execute(&mut *db)
-        .await
-        .unwrap();
-    if steps > 0 {
-        let moved = "UPDATE call_groups SET epoch = epoch + $1, start_epoch = epoch + $1";
-        let done = sqlx::query(moved).bind(steps).execute(&mut *db);
-        done.await.unwrap();
-        let done = sqlx::query("DELETE FROM call_commits").execute(&mut *db);
-        done.await.unwrap();
+        sqlx::raw_sql(sql).execute(&mut *db).await.unwrap();
     }
     drop(db);
     server.restart_with(|_| {}).await
@@ -9944,8 +9936,8 @@ async fn group_step(server: &TestServer) -> i64 {
 /// the steps of its groups on puts back, and one that doesn't.
 #[tokio::test]
 async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
-    for (shared, steps) in [(true, 1 << 20), (false, 1 << 20), (true, 0), (false, 0)] {
-        println!("shared: {shared}, steps: {steps}");
+    for (shared, went_back) in [(true, true), (false, true), (true, false), (false, false)] {
+        println!("shared: {shared}, steps moved on: {went_back}");
         let (server, _owner, mut a, mut b, general) = match shared {
             true => with_bob().await,
             false => with_bob_per_channel().await,
@@ -9966,7 +9958,7 @@ async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
         };
         c.socket.close(None).await.unwrap();
 
-        let server = put_back(server, steps).await;
+        let server = put_back(server, went_back).await;
         let before = group_step(&server).await;
         let mut c = back(&server, c).await;
         assert!(!c.engine.is_removed());
@@ -10033,7 +10025,7 @@ async fn a_change_one_member_cannot_give_back_is_left_to_the_others() {
     let mut c = Peer::of(&server, &Person::new(), joining()).await;
     together(&mut [&mut a, &mut b, &mut c], 2).await;
     drop(c);
-    let server = put_back(server, 1 << 20).await;
+    let server = put_back(server, true).await;
     a.engine.disconnected();
     let refused = Double {
         refuse_relays: true,
@@ -10070,7 +10062,7 @@ async fn a_call_is_set_up_again_once_the_server_went_back() {
         if during {
             back_up(&server).await;
         }
-        let server = put_back(server, if during { 1 << 20 } else { 0 }).await;
+        let server = put_back(server, during).await;
         let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
         let room = [a.device_key(), b.device_key()];
         let (epoch, keys) = alongside(&mut a, b.keys_for(voice, &room)).await;
@@ -10087,7 +10079,7 @@ async fn members_talk_again_once_the_server_lost_texts_alone() {
     back_up(&server).await;
     a.send(general, "lost").await;
     together(&mut [&mut a, &mut b], 1).await;
-    let server = put_back(server, 1 << 20).await;
+    let server = put_back(server, true).await;
     let before = group_step(&server).await;
     let mut a = back(&server, a).await;
     together(&mut [&mut a], 8).await;
@@ -10116,7 +10108,7 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
         .await;
     raw.submit(kick).await.unwrap();
     together(&mut [&mut a], 2).await;
-    let server = put_back(server, 1 << 20).await;
+    let server = put_back(server, true).await;
     let mut n = Peer::of(&server, &Person::new(), joining()).await;
     together(&mut [&mut n], 1).await;
 

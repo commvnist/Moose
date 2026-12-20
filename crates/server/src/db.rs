@@ -42,6 +42,34 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
 /// installer runs the same file when it restores one.
 const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
 
+/// Moves the steps of the encryption groups past every one given out since
+/// the backup: given out again, a step would have two keys, and whoever
+/// holds one can't read what is sealed with the other. Apps take a group
+/// whose step jumped this far for lost, keep its keys and start it again
+/// (comvoip-client's `restored`).
+///
+/// How far goes by the clock, 2^20 steps for each minute since 2026, so
+/// that the same backup put back twice repeats none either. The groups of
+/// replicas, and of copies still under way, go by their hub's steps and
+/// stay. A call's group ends, as when everyone has left.
+const MOVE_STEPS: &str = r"
+DO $$
+DECLARE
+    further CONSTANT BIGINT := greatest(1,
+        floor(extract(epoch FROM now() - TIMESTAMPTZ '2026-01-01 00:00:00+00') / 60)::bigint) << 20;
+BEGIN
+    UPDATE groups SET epoch = epoch + further
+        WHERE epoch > 0 AND (space = 0 OR space IN (SELECT id FROM spaces WHERE landed));
+    DELETE FROM call_commits
+        WHERE space = 0 OR space IN (SELECT id FROM spaces WHERE landed);
+    UPDATE call_groups SET epoch = epoch + further, start_epoch = epoch + further
+        WHERE epoch > 0 AND (space = 0 OR space IN (SELECT id FROM spaces WHERE landed));
+    UPDATE server_settings
+        SET value = convert_to(jsonb_set(convert_from(value, 'UTF8')::jsonb, '{steps_moved}', 'true')::text, 'UTF8')
+        WHERE name = 'restored';
+END
+$$";
+
 /// Runs [`AFTER_RESTORE`] when this database isn't the one the server last
 /// ran on, as when someone restored a backup by hand. PostgreSQL numbers
 /// each database and table as it makes them, and a backup doesn't carry the
@@ -50,6 +78,12 @@ const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
 /// the system's on another machine. A server that has no numbers saved yet
 /// saves them and changes nothing. A copy of the whole disk put back has
 /// the same numbers, so it isn't noticed.
+///
+/// Then runs [`MOVE_STEPS`], which puts every device out of every group
+/// until it is started again, so only where the owner said that the database
+/// went back in time (`moose restore`, `moose restored yes`). A database
+/// noticed here may as well have been moved to another machine with nothing
+/// lost; `moose doctor` asks about it.
 pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
     // Held until the connection goes back, so that of several processes
     // starting together only the first does it.
@@ -69,8 +103,8 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
             Some(seen) if seen == now => {}
             Some(_) => {
                 tracing::warn!(
-                    "this database was put back from a backup; moving its message numbers on and \
-                     deleting what may have been used since"
+                    "this database was put in place by hand; moving its message numbers on and \
+                     deleting one-time keys, in case it is from a backup"
                 );
                 sqlx::raw_sql(AFTER_RESTORE)
                     .execute(&mut *connection)
@@ -81,6 +115,28 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
                     .bind(now)
                     .execute(&mut *connection)
                     .await?;
+            }
+        }
+        let restored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT value FROM server_settings WHERE name = 'restored'")
+                .fetch_optional(&mut *connection)
+                .await?;
+        let restored: Option<serde_json::Value> =
+            restored.and_then(|r| serde_json::from_slice(&r).ok());
+        if let Some(restored) = restored
+            && restored["steps_moved"] == false
+        {
+            if restored["went_back"] == true {
+                tracing::info!(
+                    "moving the encryption groups' steps on after a restore; apps start the \
+                     groups again by themselves"
+                );
+                sqlx::raw_sql(MOVE_STEPS).execute(&mut *connection).await?;
+            } else {
+                tracing::warn!(
+                    "whoever put this database in place has to say whether anything written \
+                     since is missing from it: run `sudo moose doctor`"
+                );
             }
         }
         Ok(())

@@ -77,6 +77,7 @@ machine has another public address, or its address changes, set it:
 | `sudo moose rollback` | go back to the version before |
 | `sudo moose backup` | back up now; it also happens each night |
 | `sudo moose restore` | put a backup back, here or on a new machine |
+| `sudo moose restored yes` (or `no`) | after you put a database in place by hand: say whether it went back in time |
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
 | `sudo moose start` | start the server, after it or a part of it stopped |
 | `sudo moose logs` | read what the server wrote in the last 2 days |
@@ -195,28 +196,55 @@ misbehaves, `sudo moose rollback` keeps everything.
 since the backup is gone from the server. Messages that people's apps had
 received stay on their devices.
 
-**What can stop working:** if someone joined or left a community or group
-after the backup was made, people there may not be able to send any more.
-Their apps are ahead of the server and, for now, can't go back with it. A
-later version of the apps is meant to cure this; until then, the newer the
-backup, the better. `restore` counts such changes and says so before it
-asks. If it happens, taking the restore back lets everyone send again.
+**What comes back by itself:** who joined, left or was removed since the
+backup, and changes to channels and roles. People's apps hold a record of
+these and give the server what it lost when they connect. Then they set up
+the channels' encryption again, which takes some seconds, and go on.
 
-**What else can be refused:** the apps give the server the changes it lost,
-in order. It refuses one that lists a device belonging to another member, and
-no later change comes back past it. Its log then says "refused a change that
+**What to do, in this order:**
+
+1. Before you change members, channels or roles, open the app yourself and
+   wait a minute. If someone changes a community before its lost changes are
+   back, they can't come back: the record on the server and the one in the
+   apps differ from there on. Taking the restore back cures that. Otherwise
+   each member whose app holds the old record has to remove the community
+   from it and join again, and you repeat the changes made since the backup.
+2. Look at who is a member. People and devices you removed after the backup
+   may be back until an app that saw it connects. Remove again whoever is
+   still there.
+
+Someone who joined after the backup can't get in until the app of another
+member who saw them join has connected. If none has it, invite them again.
+
+**Tell people who made their account here after the backup not to sign out or
+clear the app's data.** Their account is gone from the server, with its
+password and passkeys, and their keys are only on the device now. There they
+stay signed in, but can't sign in on another one.
+
+A bot built from the Rust crate of a version before 0.7.0 can stay silent
+after a restore until you build it again.
+
+**What can be refused:** the server takes the changes back in order. It
+refuses one that lists a device belonging to another member, and no later
+change comes back past it. Its log then says "refused a change that
 lists another member's device" with `given_back=true`, the member who made
 the change and the member the device belongs to. Outside a restore, that line
 is someone trying to stop another member reading: remove the member it names.
 
-**What to check:** anyone you removed or banned after the backup may be back,
-and so may a device that was lost and removed. Remove them again.
-
 Use the command rather than `pg_restore` or a copy of the disk. A restored
 server has to skip the message numbers given out since the backup, or
-nobody sees new messages. The server notices most restores done by hand and
-does that at its next start, but not a copy of the whole disk put back, nor
-a backup made before 0.7.0.
+nobody sees new messages, and have the channels' encryption start again.
+
+**If you did it by hand all the same,** tell the server:
+
+- `sudo moose restored yes` if what was written after the backup is missing.
+- `sudo moose restored no` if nothing is, as when you moved the database to
+  another machine or a new PostgreSQL after stopping the server.
+
+The server notices a database loaded into another PostgreSQL, skips message
+numbers at once, and `moose doctor` asks which of the two it was. It doesn't
+notice when a copy or snapshot of the whole disk is put back, nor a backup
+made before 0.7.0: say `restored yes` then.
 
 ## Moving to a new machine
 
@@ -247,7 +275,7 @@ can show it to someone who helps.
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `COMVOIP_PUBLIC_IP` with `sudo moose set`. |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/comvoip/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
-| Nobody can send after a restore | Their apps are ahead of the server | [Putting a backup back](#putting-a-backup-back) |
+| Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
 | You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. |
 
 **Logs.** `sudo moose logs` shows the server's; add `calls`, `database` or

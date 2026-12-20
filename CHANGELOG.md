@@ -227,17 +227,8 @@ doesn't exist.
   open. A member who takes such requests on without giving the keys can
   delay a message, by an hour or so while the app stays open, but can't
   keep it from someone for good.
-- **Apps get over a server that was put back to an older backup.** They
-  give it the changes it lost and set the encryption of channels and calls
-  up again; before, channels stayed silent. Restoring a server isn't supported until
-  it has its own part of this, which is still to come.
 - The installer no longer swallows the rest of a script that runs it.
 - An `.env` in use no longer loses to settings left in the shell.
-- **New messages no longer stay unseen after a backup is put back.** The
-  server gave them numbers that people's apps had already seen. It also
-  handed out one-time keys that were used since the backup. Both are set
-  right by `moose restore`, and by the server itself when you put the
-  database back by hand.
 - **A bot no longer skips messages sent while it was stopped.** If it was
   stopped again, or lost its connection, just after it started, it could
   hand on a new message and then never the ones it had missed. With
@@ -246,14 +237,18 @@ doesn't exist.
   hadn't taken yet. Such messages now come again at the next start. (For
   callers of the Rust crate, `run` now gives each `Incoming` in a `Handing`:
   say `done()` once you've dealt with it.)
+- **New messages no longer stay unseen after a backup is put back.** The
+  server gave them numbers that people's apps had already seen. It also
+  handed out one-time keys that were used since the backup. Both are set
+  right by `moose restore`, and by the server itself when you put the
+  database back by hand. It can't tell then whether anything is missing, so
+  `moose doctor` asks, and `moose restored yes` or `no` answers.
+- **Apps get over a server that was put back to an older backup.** They
+  give it the changes it lost and set the encryption of channels and calls
+  up again; before, channels stayed silent.
 
 ### Upgrade and operation notes
 
-- **Files are shared out by parts now.** Of `COMVOIP_MEDIA_MAX_GB`, a
-  quarter is kept for your community's channels, and a quarter of the rest
-  for your members' conversations. If your people mostly write each other
-  directly, raise the number in `/opt/comvoip/.env` and run the update
-  command.
 - **Look at the server's log after updating.** If direct and group
   conversations already hold more than their part, their files are still
   taken for 30 days, and the log says each day how many are left. Raise
@@ -276,15 +271,20 @@ doesn't exist.
   to LiveKit. If a program of yours used LiveKit's API through your
   domain, it now gets 405: let it reach LiveKit inside the deployment.
 - These limits need no migration and no new setting.
-- "Files" and "Limits per network" in `docs/self-hosting.md` say more.
 - **Update twice this time.** The first update is made by the script of the
   version you have, which can't go back by itself yet. The second, with
   nothing new to fetch, adds the `moose` command.
-- **Putting back a backup can stop people from sending, for now.** In a
-  community or group that someone joined or left after the backup, the apps
-  are ahead of the server and can't go back with it. `moose restore` says
-  so before it asks. Going back a version with `moose rollback` keeps the
-  database, so it isn't affected.
+- **After putting a backup back, wait a minute before you change members,
+  channels or roles.** People's apps first give the server the changes it
+  lost; one made too early can keep them from coming back. `moose restore`
+  and the [hosting guide](docs/self-hosting.md#putting-a-backup-back) say
+  what to look at.
+- **Files are shared out by parts now.** Of `COMVOIP_MEDIA_MAX_GB`, a
+  quarter is kept for your community's channels, and a quarter of the rest
+  for your members' conversations. If your people mostly write each other
+  directly, raise the number: `sudo moose set COMVOIP_MEDIA_MAX_GB=50`, say.
+- "Day to day" and "Limits per network" in the
+  [hosting guide](docs/self-hosting.md#day-to-day) say more.
 
 ## [0.6.2] - 2026-12-20
 
