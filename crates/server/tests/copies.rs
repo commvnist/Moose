@@ -591,3 +591,46 @@ async fn a_replica_that_lacks_a_file_takes_no_move_before_it_has_it() {
     chat.at_a_alice.submit(moved).await.unwrap();
     assert_eq!(holds_file(b).await, Some((at_b, Some(100))));
 }
+
+/// A copy is its asker's, never charged to another member who has an
+/// account here; and since anyone can sign in with a new identity, all
+/// those without an account share one bound, which holds no one else back.
+#[tokio::test]
+async fn copies_asked_for_without_an_account_are_bounded_together_and_charged_to_no_one_else() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    at_home(b, &chat.bob, "bob@b.example").await;
+    let document = chat.alice.document_at("alice@a.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(b, &chat.alice, document).await;
+    ask_move(&mut at_b_alice, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    let charged: Vec<Vec<u8>> = sqlx::query_scalar("SELECT creator FROM spaces")
+        .fetch_all(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(charged, [chat.alice.id().as_bytes().to_vec()]);
+
+    // 500 others' copies from one server, each of another identity.
+    for visits in [
+        "INSERT INTO identities (identity_key, document, version, recovery_key, address)
+         SELECT sha256(int8send(n)), '\\x00', 1, '\\x00', 'a@a.example' FROM generate_series(1, 500) n",
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         SELECT n, sha256(int8send(n)), 1, true, 'c.example', n, sha256(int8send(n))
+         FROM generate_series(1, 500) n",
+    ] {
+        sqlx::query(visits).execute(&b.pool).await.unwrap();
+    }
+    let other = conversation(c, pb::SpaceKind::Group).await;
+    let document = other.bob.document_at("bob@b.example", 1);
+    let (mut at_b_bob, _) = Client::login_with(b, &other.bob, document).await;
+    make_home_account(b, &other.bob, "other").await;
+    let document = other.alice.document_at("alice@a.example", 1);
+    let (mut at_b_other, _) = Client::login_with(b, &other.alice, document).await;
+    let refused = ask_move(&mut at_b_other, C, other.space, &other.root).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::RateLimited);
+    ask_move(&mut at_b_bob, C, other.space, &other.root)
+        .await
+        .unwrap();
+}

@@ -36,7 +36,7 @@
 //! here holds of it, nor keeps out a copy from elsewhere: any member can
 //! show a conversation's log, or list another's file, from a server of
 //! their own, so copies from several servers stand side by side, each with
-//! files of its own (`Media::store_copy`). A file already here passes only
+//! files of its own (`Media::note_missing`). A file already here passes only
 //! from a space that gave way to the very hub copied from
 //! ([`given_way_to`]).
 
@@ -80,6 +80,10 @@ const LOG_WITHIN: Duration = Duration::from_secs(300);
 const LOG_WITHIN_FOR_STRANGERS: Duration = Duration::from_secs(60);
 /// A copier silent this long has stopped; the next to ask takes over.
 pub const LEASE_SECONDS: i32 = 90;
+/// The most conversations copied here for people with neither an account
+/// here nor a place in its community, all together; of those, as many from
+/// one server as one account may have (`MAX_SPACES_PER_CREATOR`).
+const MAX_FOR_VISITORS: i64 = 2_000;
 /// How often a complete copy reads the old hub's log for the move.
 const POLL: Duration = Duration::from_secs(2);
 /// How long after the move the copier waits before its last pass, for a
@@ -575,44 +579,85 @@ pub(crate) async fn start(
             "This conversation keeps no copies on its members' servers.",
         ));
     }
-    // The copy is a home account's: the asker's if they have one here,
-    // else another member's. An identity document naming this server is
-    // only its holder's claim.
+    // Kept where a member has a home account, or for members of this
+    // server's community; an identity document naming this server is only
+    // its holder's claim. It is the asker's to account for, with or
+    // without an account, never another member's.
     let members: Vec<&[u8]> = state
         .members
         .keys()
         .map(|k| k.as_bytes().as_slice())
         .collect();
-    let homes: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT identity_key FROM home_accounts WHERE identity_key = ANY($1) ORDER BY identity_key",
+    let at_home: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = ANY($1))",
     )
     .bind(&members)
+    .fetch_one(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    if !at_home && !hosts_for_members(app, source.grant.is_some(), &state).await {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            if app.config.host_for_members {
+                "This server hosts a conversation only when one of its members has an account here, or all of them belong to its community."
+            } else {
+                "No one in this conversation has an account on this server."
+            },
+        ));
+    }
+    room_for_visitor(app, &session.identity, &source.from).await?;
+    let account = session.identity.as_bytes().as_slice();
+    begin(app, place, account, source, &root, &state, &entries).await
+}
+
+/// Refuses `asker` another copy from `from` if they are a visitor, someone
+/// with neither an account here nor a place in this server's community, and
+/// visitors' copies are as many as this server keeps. Anyone can sign in
+/// with a new identity, so what one account may hold bounds no visitor;
+/// nobody else's copies count here, nor are they refused.
+async fn room_for_visitor(app: &App, asker: &PublicKey, from: &Host) -> Result<(), Failure> {
+    let has_account: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+            .bind(asker.as_bytes().as_slice())
+            .fetch_one(&app.pool)
+            .await
+            .map_err(ServerError::from)?;
+    if has_account || app.community.is_member(asker).await {
+        return Ok(());
+    }
+    // A network peer's key, which its copies are charged to, has no
+    // identity.
+    let copies: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
+        "SELECT creator, count(*), count(*) FILTER (WHERE moved_from = $1) FROM spaces
+         WHERE moved_from IS NOT NULL
+           AND EXISTS (SELECT 1 FROM identities WHERE identity_key = creator)
+           AND NOT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = creator)
+         GROUP BY creator",
+    )
+    .bind(from.to_string())
     .fetch_all(&app.pool)
     .await
     .map_err(ServerError::from)?;
-    let home = homes
+    let askers: Vec<PublicKey> = copies
         .iter()
-        .find(|k| k.as_slice() == asker)
-        .or(homes.first());
-    let account = match home {
-        Some(account) => account.as_slice(),
-        // Hosted for members of this server's community, it is the
-        // asker's to account for.
-        None if hosts_for_members(app, source.grant.is_some(), &state).await => asker,
-        None if app.config.host_for_members => {
-            return Err(refused(
-                ErrorCode::NotPermitted,
-                "This server hosts a conversation only when one of its members has an account here, or all of them belong to its community.",
-            ));
+        .filter_map(|(key, ..)| PublicKey::from_bytes(key).ok())
+        .collect();
+    let members = app.community.members_of(&askers).await;
+    let (mut all, mut from_one) = (0, 0);
+    for (key, copies, from_there) in copies {
+        if !members.iter().any(|m| m.as_bytes().as_slice() == key) {
+            all += copies;
+            from_one += from_there;
         }
-        None => {
-            return Err(refused(
-                ErrorCode::NotPermitted,
-                "No one in this conversation has an account on this server.",
-            ));
-        }
-    };
-    begin(app, place, account, source, &root, &state, &entries).await
+    }
+    if all < MAX_FOR_VISITORS && from_one < crate::spaces::MAX_SPACES_PER_CREATOR {
+        return Ok(());
+    }
+    tracing::info!(all, from_one, from = %from, "a copy was refused: people with no account here have as many as this server keeps for them");
+    Err(refused(
+        ErrorCode::RateLimited,
+        "This server keeps no more conversations for people without an account here. A member who has one can ask instead.",
+    ))
 }
 
 /// Starts keeping a replica of the conversation network peer `peer`
@@ -792,7 +837,7 @@ async fn has_account(app: &App, identity: &[u8]) -> Result<bool, ServerError> {
     )
 }
 
-/// Starts the copy `source` names for home account `account` (or the
+/// Starts the copy `source` names for `account`, who asked for it (or the
 /// network peer whose key that is), in the copy place `place`, within
 /// the account's 500.
 async fn begin(
