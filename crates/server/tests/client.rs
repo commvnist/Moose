@@ -3520,6 +3520,11 @@ async fn a_member_back_with_new_app_state_reads_and_writes_again() {
     bob_comes_back_every_way(true).await;
 }
 
+#[tokio::test]
+async fn a_member_back_with_new_app_state_before_the_group_dropped_them_reads_and_writes_again() {
+    bob_comes_back_every_way(false).await;
+}
+
 /// Bob's laptop joins again for both his devices; his phone, opened after
 /// it with new app state, or running throughout, reads on too.
 async fn bobs_phone_comes_back(committed: bool, running: bool) {
@@ -3571,12 +3576,16 @@ async fn bobs_phone_comes_back(committed: bool, running: bool) {
 
 #[tokio::test]
 async fn a_member_back_by_one_device_reads_again_on_the_other_opened_later() {
-    bobs_phone_comes_back(true, false).await;
+    for committed in [true, false] {
+        bobs_phone_comes_back(committed, false).await;
+    }
 }
 
 #[tokio::test]
 async fn a_member_back_by_one_device_reads_again_on_the_other_running_throughout() {
-    bobs_phone_comes_back(true, true).await;
+    for committed in [true, false] {
+        bobs_phone_comes_back(committed, true).await;
+    }
 }
 
 #[tokio::test]

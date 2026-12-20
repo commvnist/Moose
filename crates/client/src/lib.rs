@@ -5878,18 +5878,19 @@ impl Engine {
         // A group that ended while an answer was out follows nothing.
         let Some((s, group)) = self
             .slots
-            .get_mut(&slot)
-            .and_then(|s| s.group.as_ref().map(|g| (&*s, g)))
+            .get(&slot)
+            .and_then(|s| s.group.as_ref().map(|g| (s, g)))
         else {
             return Ok(());
         };
         let members: BTreeSet<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
+        let returned = self.returned(group, &readers);
         let now_ms = self.now_ms;
         let unclaimable = &self.unclaimable;
         let missing: Vec<PublicKey> = readers
             .devices
             .keys()
-            .filter(|d| !members.contains(d))
+            .filter(|d| !members.contains(d) || returned.contains(d))
             .filter(|d| {
                 unclaimable
                     .get(d)
@@ -6080,6 +6081,31 @@ impl Engine {
         }
     }
 
+    /// The devices `group` holds whose member left the community and
+    /// joined again since the group's head, before any commit took them
+    /// out. Such a device may have joined with new app state, which can't
+    /// read by the place the group holds for it, and once a commit names a
+    /// head past the join nothing tells it from a device that reads: the
+    /// commit that moves the head takes it out and adds it anew.
+    fn returned(&self, group: &Group, readers: &Readers) -> BTreeSet<PublicKey> {
+        let (Some(head), Some(c)) = (group.head(), &self.community) else {
+            return BTreeSet::new();
+        };
+        let me = self.device.device_key();
+        group
+            .members()
+            .into_iter()
+            .filter(|(identity, device)| {
+                *device != me
+                    && readers.devices.get(device) == Some(identity)
+                    && c.members
+                        .get(identity)
+                        .is_some_and(|m| m.joined_sequence > head.sequence)
+            })
+            .map(|(_, device)| device)
+            .collect()
+    }
+
     fn commit(&mut self, slot: Id, readers: &Readers) -> Result<(), ClientError> {
         // Named by a channel this device may send in, where the server
         // checks the sender's right to commit.
@@ -6089,6 +6115,12 @@ impl Engine {
             .find(|&c| self.may_send(c))
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
+        let returned = self
+            .slots
+            .get(&slot)
+            .and_then(|s| s.group.as_ref())
+            .map(|g| self.returned(g, readers))
+            .unwrap_or_default();
         // A group that ended while an answer was out commits nothing.
         let Some(s) = self.slots.get_mut(&slot).filter(|s| s.group.is_some()) else {
             return Ok(());
@@ -6101,7 +6133,7 @@ impl Engine {
         // orders it.
         match self
             .device
-            .reconcile(group, readers, &packages, s.unordered)?
+            .reconcile_renewing(group, readers, &returned, &packages, s.unordered)?
         {
             Some(commit) => {
                 s.sent_commit = Some(commit.commit.clone());

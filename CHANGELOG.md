@@ -39,7 +39,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   person removed from one, or who left, and joined again within about an
   hour got no new messages and couldn't send, for good, though they were
   listed as a member. Members' apps added them by keys their app no longer
-  had. The server needs this version. Someone already stuck has to be removed and
+  had, or took them for never having gone. Both the server and the members'
+  apps need this version. Someone already stuck has to be removed and
   added again once they have it.
 
 ## [0.5.1] - 2026-12-19
