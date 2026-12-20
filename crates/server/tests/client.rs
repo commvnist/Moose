@@ -9781,14 +9781,16 @@ async fn a_moderator_who_changed_keys_doesnt_see_the_report_of_their_own_message
     assert_eq!(*to, owner.device.public().to_vec());
 
     let body = report::open(&owner.device, sealed).unwrap();
-    sqlx::query("INSERT INTO report_copies (space, report, device, sealed) VALUES ($1, $2, $3, $4)")
-        .bind(space)
-        .bind(id)
-        .bind(device.to_vec())
-        .bind(report::seal(&seal, &body))
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO report_copies (space, report, device, sealed) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(space)
+    .bind(id)
+    .bind(device.to_vec())
+    .bind(report::seal(&seal, &body))
+    .execute(&server.pool)
+    .await
+    .unwrap();
     alice_peer.events.clear();
     alice_peer.engine.fetch_reports(true);
     let listed = alice_peer.until(|e| matches!(e, Event::Reports(_)));
