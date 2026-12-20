@@ -184,7 +184,7 @@ async fn copies_from_one_server_leave_room_for_another_s() {
          INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
                             read_hash, complete, created_at)
          VALUES (decode(repeat('07', 16), 'hex'), 7, 1, '\\x02', 340000000, '\\x00', 0,
-                 decode(repeat('00', 32), 'hex'), true, 0);
+                 decode(repeat('00', 32), 'hex'), true, extract(epoch FROM now())::bigint);
          UPDATE media_usage SET bytes = 340000000",
     )
     .execute(&server.pool)

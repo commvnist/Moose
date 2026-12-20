@@ -1567,13 +1567,6 @@ async fn the_devices_of_someone_who_left_cannot_be_listed_by_another() {
     let (alice, mallory) = (Person::new(), Person::new());
     let mut alice_client = member_with_packages(&server, &alice).await;
     let mut client = member_with_packages(&server, &mallory).await;
-    // The hourly sweep deletes them, and the one at start may be to come.
-    for statement in [
-        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
-        "CREATE TRIGGER keep BEFORE DELETE ON key_packages FOR EACH ROW EXECUTE FUNCTION keep()",
-    ] {
-        sqlx::query(statement).execute(&server.pool).await.unwrap();
-    }
     let entry = alice_client
         .entry(&alice.identity, Change::Leave(pb::Leave {}))
         .await;
