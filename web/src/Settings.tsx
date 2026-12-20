@@ -23,6 +23,7 @@ import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
+import { SaveRecoveryKey } from "./Setup";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 
@@ -121,7 +122,7 @@ function useRun() {
 // -- Account --------------------------------------------------------------------
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
-  const [open, setOpen] = useState<"recovery" | "keys" | "move" | null>(null);
+  const [open, setOpen] = useState<"save" | "recovery" | "keys" | "move" | null>(null);
   const [copied, setCopied] = useState(false);
   const close = () => setOpen(null);
   return (
@@ -141,7 +142,19 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
       </Setting>
       <p className="muted">Friends add you with it. Its server keeps your sign-in and your saved lists.</p>
       <h4 className="dialog-section">Keys</h4>
-      <Setting name="Recovery key" about="Locks out a lost device that someone else may be using.">
+      <Setting
+        name="Recovery key"
+        about={
+          screen.recovery
+            ? "Not saved yet. You need it to lock out a lost device that someone else may be using."
+            : "Locks out a lost device that someone else may be using."
+        }
+      >
+        {screen.recovery && (
+          <button type="button" aria-label="Save recovery key…" onClick={() => setOpen("save")}>
+            Save…
+          </button>
+        )}
         <button type="button" aria-label="Replace recovery key…" onClick={() => setOpen("recovery")}>
           Replace…
         </button>
@@ -157,7 +170,8 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
           Move…
         </button>
       </Setting>
-      {open === "recovery" && <NewRecoveryKey client={client} holdsCurrent={screen.recovery != null} onClose={close} />}
+      {open === "recovery" && <NewRecoveryKey client={client} holdsCurrent={screen.recovery != null} onMade={() => setOpen("save")} onClose={close} />}
+      {open === "save" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
     </>

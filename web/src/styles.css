@@ -627,6 +627,44 @@ textarea:focus-visible {
   vertical-align: -3px;
 }
 
+/* What is left to do after signing up, at the foot of the lists. */
+.setup {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  border-top: 1px solid var(--line);
+  padding: var(--space-12) var(--space-16);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.setup p {
+  margin: 0;
+}
+
+.setup .actions {
+  width: 100%;
+}
+
+.setup .actions > button {
+  min-width: 0;
+  padding: var(--space-4) var(--space-8);
+}
+
+@media (pointer: fine) {
+  .setup .actions > button {
+    min-height: var(--height-28);
+  }
+}
+
+.setup-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
 .me {
   border-top: 1px solid var(--line);
   padding: var(--space-8) calc(var(--edge) - var(--slot) / 2) var(--space-8) var(--space-16);
@@ -656,8 +694,11 @@ textarea:focus-visible {
   overflow: hidden;
 }
 
+/* Under a page's header, while something is wrong: a plain strip, never
+   filled, since a fill is for what was chosen. */
 .banner {
-  background: var(--chosen);
+  flex: none;
+  background: var(--surface);
   padding: var(--space-8) var(--space-16);
   font-size: var(--text-sm);
   line-height: var(--line-sm);
@@ -686,12 +727,12 @@ textarea:focus-visible {
 }
 
 .recovery-key {
+  display: block;
   font-family: var(--mono);
-  background: var(--canvas);
-  padding: var(--space-8) var(--space-12);
+  background: var(--sunken);
+  padding: var(--space-12);
   border-radius: var(--corner-8);
-  word-break: break-all;
-  flex: 1 1 100%;
+  overflow-wrap: anywhere;
   user-select: all;
 }
 
@@ -1260,18 +1301,6 @@ textarea:focus-visible {
     background: none;
     box-shadow: none;
   }
-}
-
-/* A standing warning about the server, under a conversation's messages;
-   the banners above them keep the accent. */
-p.banner {
-  margin: 0 var(--space-16) var(--space-8);
-  padding: var(--space-8) var(--space-12);
-  border: 0;
-  border-radius: var(--corner-8);
-  background: var(--warning-soft);
-  font-size: var(--text-sm);
-  line-height: var(--line-sm);
 }
 
 /* -- Managing the community ------------------------------------------------ */
@@ -2991,17 +3020,6 @@ ul.reports {
   z-index: 50;
 }
 
-/* An empty status stays in place to announce what comes, but takes no
-   room: as a flex item it would add a gap before the text. */
-.banner p[role="status"]:empty {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: 0;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-}
-
 /* Verifying contacts */
 .verified {
   display: inline-flex;
@@ -3030,18 +3048,20 @@ ul.reports {
   background: var(--stage);
 }
 
-/* Under a direct conversation's messages, like the server's warnings. */
-.banner.key-change {
-  margin: 0 var(--space-16) var(--space-8);
-  border: 0;
-  border-radius: var(--corner-8);
-  background: var(--warning-soft);
-  font-size: var(--text-sm);
-  line-height: var(--line-sm);
+/* A word of warning with its answer, over the composer. */
+.notice.key-change {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
 }
 
-.banner.key-change span {
+.key-change span {
   flex: 1 1 16rem;
+}
+
+.key-change button {
+  color: var(--text);
 }
 
 /* Threads, pins and forum channels. */
@@ -3545,9 +3565,8 @@ kbd {
   color: var(--success);
 }
 
-/* On a phone the offers above a channel stay small, and only one shows at
-   a time (the server check once the recovery key's offer is put off), so
-   the conversation keeps most of the screen. */
+/* On a phone a banner stays small, so the conversation keeps most of the
+   screen. */
 @media (max-width: 37.5em) {
   .banner {
     padding: var(--space-8) var(--space-12);
@@ -3570,9 +3589,5 @@ kbd {
     padding: var(--space-8) var(--space-12);
     font-size: var(--text-sm);
     line-height: var(--line-sm);
-  }
-
-  .banner.recovery ~ .banner.call-check {
-    display: none;
   }
 }

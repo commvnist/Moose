@@ -632,20 +632,32 @@ test.describe.serial("a community from its setup link", () => {
     expect(new URL(owner.url()).pathname).toBe("/");
     await expect(owner.getByText("Save your recovery key")).toBeVisible();
 
-    // "Later" puts the offer off until the next visit.
-    const check = owner.getByRole("region", { name: "Server check" });
-    await check.getByRole("button", { name: "Later" }).click();
-    await expect(check).toHaveCount(0);
+    // "Later" puts what is left to do off for a week, across visits.
+    const setup = owner.getByRole("region", { name: "Finish setting up" });
+    await expect(setup).toContainText("1 of 2");
+    await setup.getByRole("button", { name: "Later" }).click();
+    await expect(setup).toHaveCount(0);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(check).toBeVisible();
+    await expect(setup).toHaveCount(0);
+    await owner.evaluate(() => {
+      const kept = JSON.parse(localStorage.getItem("comvoip.setup")!);
+      localStorage.setItem("comvoip.setup", JSON.stringify({ ...kept, until: Date.now() - 1 }));
+    });
+    await owner.reload();
+    await setup.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "I've saved it" }).click();
+    await expect(setup).toContainText("2 of 2");
 
     // The owner checks that calls reach the server, with no microphone.
-    // Leaving the test call part way tests nothing.
+    // Closing it part way tests nothing and leaves no call behind.
+    const check = owner.getByRole("dialog", { name: "Test a call" });
     await mediaBlocked(true);
+    await setup.getByRole("button", { name: "Test a call" }).click();
     await check.getByRole("button", { name: "Test a call" }).click();
-    await owner.getByRole("button", { name: "Leave call" }).click();
-    await expect(check.getByRole("button", { name: "Test a call" })).toBeEnabled();
+    await check.getByRole("button", { name: "Close" }).click();
+    await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
+    await setup.getByRole("button", { name: "Test a call" }).click();
     await expect(check.getByRole("alert")).toHaveCount(0);
     // The call server is down: the owner is told it doesn't answer.
     signalBlocked = true;
@@ -654,16 +666,16 @@ test.describe.serial("a community from its setup link", () => {
     signalBlocked = false;
     // Its media ports are blocked: the owner is told which to open.
     await check.getByRole("button", { name: "Try again" }).click();
-    await expect(check.getByRole("alert")).toContainText("allow TCP port 7881 and UDP port 7882", { timeout: 30_000 });
+    await expect(check.getByRole("alert")).toContainText("Allow TCP port 7881 and UDP port 7882", { timeout: 30_000 });
     await mediaBlocked(false);
     await check.getByRole("button", { name: "Try again" }).click();
     await expect(check.getByRole("status")).toHaveText("Calls work on this server.", { timeout: 30_000 });
     await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
     await check.getByRole("button", { name: "Done" }).click();
-    await expect(check).toHaveCount(0);
+    await expect(setup).toHaveCount(0);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(check).toHaveCount(0);
+    await expect(setup).toHaveCount(0);
 
     await owner.getByRole("button", { name: "Invite people" }).click();
     invite = await owner.getByLabel("Community invite link").inputValue();
@@ -713,7 +725,7 @@ test.describe.serial("a community from its setup link", () => {
     // What was said before she joined reaches her too.
     await expect(log(erin).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
     // Only the person who set the server up is offered the test call.
-    await expect(erin.getByRole("region", { name: "Server check" })).toHaveCount(0);
+    await expect(erin.getByText("Check that people can call each other here.")).toHaveCount(0);
     await send(erin, "hello from Erin");
     await expect(log(erin).getByText("hello from Erin")).toBeVisible({ timeout: 60_000 });
     await expect(erin.locator(".message.pending")).toHaveCount(0);
@@ -2539,12 +2551,11 @@ test.describe.serial("a community from its setup link", () => {
     // Home shows the banner too: wait for the community's own, or the click
     // can land on Home's just before it goes.
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
-    const banner = bea.getByRole("region", { name: "Recovery key" });
-    await expect(banner).toContainText("Save your recovery key, so you can lock out a lost device that someone else may be using.");
-    await banner.getByRole("button", { name: "Show key" }).click();
-    await expect(banner).toContainText("You need it to lock out a lost device that someone else may be using.");
+    await bea.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    const banner = bea.getByRole("dialog", { name: "Save your recovery key" });
     const recovery = (await banner.locator("code.recovery-key").textContent())!.trim();
     expect(recovery.length).toBeGreaterThan(20);
+    await banner.getByRole("button", { name: "Close" }).click();
 
     await home(bea);
     const account = await settingsOf(bea, "Account");
@@ -5219,9 +5230,8 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     const toHome = (page: Page) =>
       page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
     const recoveryShown = async (page: Page) => {
-      const banner = page.getByRole("region", { name: "Recovery key" });
-      await banner.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
-      return (await banner.locator("code.recovery-key").textContent())!;
+      const dialog = page.getByRole("dialog", { name: "Save your recovery key" });
+      return (await dialog.locator("code.recovery-key").textContent({ timeout: 30_000 }))!;
     };
 
     // Before its owner claims it, the server offers no sign-up.
@@ -5252,7 +5262,9 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await screen(bob, "20-open-signup-home");
     expect(sql("SELECT count(*) FROM home_accounts")).toBe("2");
     await expect(bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Lighthouse/ })).toHaveCount(0);
+    await bob.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
     const firstRecovery = await recoveryShown(bob);
+    await bob.getByRole("dialog").getByRole("button", { name: "Later" }).click();
 
     // Friends, then a direct conversation.
     await bob.getByLabel("Add a friend by their address").fill(`alice@${s.domain}`);
@@ -5310,27 +5322,28 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await bobSettings.getByRole("button", { name: "Replace recovery key…" }).click();
     let replace = bob.getByRole("dialog", { name: "New recovery key" });
     await expect(replace.getByText("This device still has your current recovery key")).toBeVisible();
-    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await replace.getByRole("button", { name: "Make a new key" }).click();
     await expect(replace).toHaveCount(0, { timeout: 30_000 });
-    await closeSettings(bob);
     const secondRecovery = await recoveryShown(bob);
     expect(secondRecovery).not.toBe(firstRecovery);
     expect(recoveryOf()).not.toBe(pinned);
     await bob.getByRole("button", { name: "I've saved it" }).click();
-    await expect(bob.getByRole("region", { name: "Recovery key" })).toHaveCount(0);
+    await closeSettings(bob);
+    await expect(bob.getByRole("region", { name: "Finish setting up" })).toHaveCount(0);
 
     // Now it asks for the current key, and the replaced one opens nothing.
     bobSettings = await settingsOf(bob, "Account");
     await bobSettings.getByRole("button", { name: "Replace recovery key…" }).click();
     replace = bob.getByRole("dialog", { name: "New recovery key" });
     await replace.getByLabel("Your current recovery key").fill(firstRecovery);
-    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await replace.getByRole("button", { name: "Make a new key" }).click();
     await expect(replace.getByRole("alert")).toHaveText("That isn't your recovery key.");
     await replace.getByLabel("Your current recovery key").fill(secondRecovery);
-    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await replace.getByRole("button", { name: "Make a new key" }).click();
     await expect(replace).toHaveCount(0, { timeout: 30_000 });
-    await closeSettings(bob);
     expect(await recoveryShown(bob)).not.toBe(secondRecovery);
+    await bob.getByRole("button", { name: "I've saved it" }).click();
+    await closeSettings(bob);
 
     // The conversation goes on: its log follows Bob's new recovery key.
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click();

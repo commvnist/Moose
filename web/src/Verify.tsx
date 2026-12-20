@@ -39,7 +39,7 @@ export function VerifiedBadge({ identity, contacts }: { identity: string; contac
 /// acknowledges it.
 export function KeyChangeNotice({ client, change }: { client: Client; change: KeyChange }) {
   return (
-    <div className="banner key-change" role="status">
+    <div className="notice warning key-change" role="status">
       <span>
         {change.name}'s safety number changed. This happens when they change their keys, or when someone else is
         trying to pose as them.{" "}

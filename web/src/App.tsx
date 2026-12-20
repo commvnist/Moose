@@ -13,7 +13,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { Calls, type CallState } from "./call";
+import type { CallState } from "./call";
 import { callSounds } from "./callSounds";
 import { ActiveCall, CallPerson } from "./CallControls";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
@@ -27,7 +27,7 @@ import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
-import { client, profiles } from "./session";
+import { calls, client, profiles } from "./session";
 import { Avatar } from "./ui/Avatar";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
@@ -61,7 +61,6 @@ import {
   ChevronLeftIcon,
   CloseIcon,
   FlagIcon,
-  CopyIcon,
   DownloadIcon,
   FileIcon,
   FolderPlusIcon,
@@ -92,6 +91,7 @@ import {
 import { play, startRing } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
 import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings } from "./Settings";
+import { SetupCard } from "./Setup";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { onlyEmoji, plain } from "./markdown";
 import { fold, type Reacted, type Shown } from "./rich";
@@ -135,12 +135,10 @@ import type {
   ServerTab,
   ThreadRef,
   Verification,
-  View,
   Webhook,
 } from "./protocol";
 
 showUnreadOnIcon(client);
-const calls = new Calls(client);
 
 function useCall() {
   return useSyncExternalStore(calls.subscribe, calls.snapshot);
@@ -1408,6 +1406,9 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+/// Something is new; where it can be counted, a count stands instead.
+const NewsDot = () => <span className="dot" aria-hidden="true" />;
+
 function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
   const waiting = screen.home?.conversations.reduce((n, c) => n + (c.unread ? c.count : 0), 0) ?? 0;
   return (
@@ -1420,8 +1421,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
         onClick={() => void client.request({ op: "home" })}
       >
         <HomeIcon size={20} />
-        {!screen.atHome && (waiting > 0 || !!screen.home?.requests.length) && <span className="dot" aria-hidden="true" />}
-        <Count n={waiting} />
+        {waiting > 0 ? <Count n={waiting} /> : !screen.atHome && !!screen.home?.requests.length && <NewsDot />}
       </button>
       <ul>
         {screen.servers.map((s: ServerTab) => {
@@ -1440,8 +1440,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
                 <span role="img" aria-label={label}>
                   {initials(name)}
                 </span>
-                {s.unread && <span className="dot" aria-hidden="true" />}
-                <Count n={s.mentions} />
+                {s.mentions > 0 ? <Count n={s.mentions} /> : s.unread && <NewsDot />}
               </button>
             </li>
           );
@@ -1709,6 +1708,17 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
   const close = () => setOpen(null);
   openReport = (message, name) => setOpen({ dialog: "report", message, name });
+  const banners = (
+    <>
+      <ConnectionBanner connection={screen.connection} />
+      {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+      {screen.warning && (
+        <div className="banner" role="status">
+          {screen.warning}
+        </div>
+      )}
+    </>
+  );
   return (
     <div className="app" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
@@ -1841,25 +1851,13 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             </section>
           ))}
         </nav>
+        <SetupCard screen={screen} />
         <CallBar />
         <Me screen={screen} members={members} />
       </aside>
       <main className="conversation">
         <OnePaneCallBar />
         <CallVideos where={screen.host} members={members} />
-        {screen.connection !== "online" && (
-          <div className="banner" role="status">
-            {screen.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
-          </div>
-        )}
-        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
-        {screen.callCheck && screen.view?.member && <CallCheck host={screen.host} community={community} />}
-        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-        {screen.warning && (
-          <div className="banner" role="status">
-            {screen.warning}
-          </div>
-        )}
         {channel ? (
           <Conversation
             key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
@@ -1876,6 +1874,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             onMembers={() => setOpen({ dialog: "members" })}
             onBack={() => setPane("list")}
             backLabel="Channels"
+            banners={banners}
             onSearch={() => setOpen({ dialog: "search" })}
             focus={focus?.channel === channel.id ? focus : null}
             // The count is the channel's; a thread shows only some of it.
@@ -1893,6 +1892,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         ) : (
           <div className="empty">
             <BackButton label="Channels" onClick={() => setPane("list")} />
+            {banners}
             No text channels you can see yet.
             <Told notice={screen.notice} />
           </div>
@@ -2526,7 +2526,6 @@ function GoneBanner({
       {(replaced || (kind === "group" && (gone || out !== "waiting"))) && (
         <div className="row">
           <button
-            className="danger"
             disabled={busy}
             onClick={async () => {
               const yes = await ask({
@@ -2540,7 +2539,7 @@ function GoneBanner({
             Remove from list
           </button>
           {!replaced && !out && (
-            <button className="primary" disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
+            <button disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
               Start a new group
             </button>
           )}
@@ -2676,172 +2675,24 @@ function MoveConversation({
 
 /// On a device whose account moved to another server: it keeps nothing
 /// new here, and signing in at the new home goes on with the account.
+function ConnectionBanner({ connection }: { connection: Screen["connection"] }) {
+  if (connection === "online") return null;
+  return (
+    <div className="banner" role="status">
+      <p>{connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}</p>
+    </div>
+  );
+}
+
 function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
   return (
     <div className="banner" role="region" aria-label="Your account moved">
       <p>Your account moved to {moved.address}. Sign in there to keep using it on this device.</p>
       <div className="row">
-        <button className="primary" onClick={() => location.assign(originOf(moved.host))}>
+        <button onClick={() => location.assign(originOf(moved.host))}>
           Sign in at {moved.address.slice(moved.address.lastIndexOf("@") + 1)}
         </button>
       </div>
-    </div>
-  );
-}
-
-/// How long a test call may take to connect before it counts as failed:
-/// LiveKit gives up on a peer connection after 15 s.
-const CALL_CHECK_MS = 25_000;
-
-/// Offers the owner who just set the server up a short call with no one,
-/// which shows whether a browser reaches the call server; a firewall that
-/// blocks its ports is the usual reason it doesn't. "Later" hides the offer
-/// until the next visit; "Done" and "Skip" end it.
-function CallCheck({ host, community }: { host: string; community: View["community"] }) {
-  const { call, error } = useCall();
-  const [state, setState] = useState<"idle" | "testing" | "works" | "failed">("idle");
-  const [hidden, setHidden] = useState(false);
-  const [why, setWhy] = useState<string | null>(null);
-  /// The failed attempt reached the call server's signalling, so only its
-  /// media ports were out of reach.
-  const [signalled, setSignalled] = useState(false);
-  const voice = community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null;
-  const channel = voice?.id ?? null;
-  const testing = state === "testing";
-  /// This attempt's call has begun, so an error after it is this attempt's.
-  const began = useRef(false);
-  const reached = useRef(false);
-  useEffect(() => {
-    if (!testing) return;
-    const ours = call?.where === host && call.channel === channel;
-    if (ours) began.current = true;
-    if (ours && call.signalled) reached.current = true;
-    if (ours && call.status === "connected") {
-      setState("works");
-      void calls.leave();
-      return;
-    }
-    if (began.current && !call) {
-      if (!error) {
-        // The owner left the test call: nothing was tested.
-        setState("idle");
-        return;
-      }
-      setState("failed");
-      setSignalled(reached.current);
-      setWhy(error);
-      return;
-    }
-    const timer = setTimeout(() => {
-      setState("failed");
-      setSignalled(reached.current);
-      setWhy("The call server didn't answer in time.");
-      void calls.leave();
-    }, CALL_CHECK_MS);
-    return () => clearTimeout(timer);
-  }, [testing, call, error, host, channel]);
-  if (!voice || hidden) return null;
-  const test = voice;
-  /// Another call is on: a test would end it.
-  const busy = !testing && call !== null;
-  function start() {
-    began.current = false;
-    reached.current = false;
-    setState("testing");
-    setWhy(null);
-    // Joined muted: no microphone is asked for.
-    void calls.join(host, test.id, test.name, { canSpeak: false, canVideo: false, canShareScreen: false });
-  }
-  const done = () => void client.request({ op: "callChecked" });
-  return (
-    <div className="banner call-check" role="region" aria-label="Server check">
-      {/* Mounted in every state, so the result is announced when it arrives. */}
-      <p role="status">{state === "works" ? "Calls work on this server." : ""}</p>
-      {state === "works" ? (
-        <>
-          <div className="row">
-            <button className="primary" onClick={done}>
-              Done
-            </button>
-          </div>
-        </>
-      ) : state === "failed" ? (
-        <>
-          <div role="alert">
-            {signalled ? (
-              <p>
-                Calls can't connect to this server yet. The call server answers, but the call itself can't get through:
-                allow TCP port 7881 and UDP port 7882 to this machine in its firewall, and check that COMVOIP_PUBLIC_IP in
-                the server's .env file is this machine's public address. Then try again.
-              </p>
-            ) : (
-              <>
-                <p>
-                  Calls can't connect to this server yet. The call server doesn't answer: check that its call service is
-                  running (docker compose ps on the server) and that nothing in front of the server blocks its /livekit
-                  address. Then try again.
-                </p>
-                {why && <p className="muted">{why}</p>}
-              </>
-            )}
-          </div>
-          {busy && <p className="muted">Leave your call first to test.</p>}
-          <div className="row">
-            <button onClick={done}>Skip</button>
-            <button className="primary" onClick={start} disabled={busy}>
-              Try again
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <p>Check that people can call each other here: a short test call, with no one else and no microphone.</p>
-          {busy && <p className="muted">Leave your call first to test.</p>}
-          <div className="row">
-            <button onClick={() => setHidden(true)} disabled={testing}>
-              Later
-            </button>
-            <button className="primary" onClick={start} disabled={testing || busy}>
-              {testing ? "Testing…" : "Test a call"}
-            </button>
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
-
-function RecoveryBanner({ recovery }: { recovery: string }) {
-  const [open, setOpen] = useState(false);
-  const [hidden, setHidden] = useState(false);
-  if (hidden) return null;
-  return (
-    <div className="banner recovery" role="region" aria-label="Recovery key">
-      {open ? (
-        <>
-          <p>Keep this somewhere safe, like a password manager. You need it to lock out a lost device that someone else may be using.</p>
-          <code className="recovery-key">{recovery}</code>
-          <div className="row">
-            <button onClick={() => navigator.clipboard?.writeText(recovery).catch(() => undefined)}>
-              <CopyIcon size={16} />
-              Copy
-            </button>
-            <button className="primary" onClick={() => client.request({ op: "recoverySaved" })}>
-              I've saved it
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <p>Save your recovery key, so you can lock out a lost device that someone else may be using.</p>
-          <div className="row">
-            <button onClick={() => setHidden(true)}>Later</button>
-            <button className="primary" onClick={() => setOpen(true)}>
-              Show key
-            </button>
-          </div>
-        </>
-      )}
     </div>
   );
 }
@@ -2912,6 +2763,7 @@ function Conversation({
   readOnly = null,
   onBack,
   backLabel,
+  banners,
   onSearch,
   onDetails,
   focus = null,
@@ -2947,6 +2799,8 @@ function Conversation({
   /// Goes back to the list of channels or conversations, named `backLabel`.
   onBack: () => void;
   backLabel: string;
+  /// What is wrong now, under the header, which so keeps its place.
+  banners?: React.ReactNode;
   /// Opens the search of its messages.
   onSearch?: () => void;
   /// Opens a group's name and members.
@@ -3452,6 +3306,7 @@ function Conversation({
           </button>
         )}
       </header>
+      {banners}
       {conversation && <CallPeople where={conversation} channel={channel.id} members={members} />}
       <div
         ref={log}
@@ -3582,9 +3437,7 @@ function Conversation({
         />
       )}
       {screen.banner && (
-        <p className="banner" role="status">
-          {screen.banner}
-        </p>
+        <Notice kind="warning">{screen.banner}</Notice>
       )}
       {focusProblem && (
         <Notice kind="error">{focusProblem}</Notice>
@@ -4710,6 +4563,41 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
     setPane("main");
     void client.request({ op: "home", conversation });
   };
+  const banners = (
+    <>
+      {open && <ConnectionBanner connection={open.connection} />}
+      {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+      {open && (open.gone || outOf(open)) && (
+        <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
+      )}
+      {open?.reading && !open.gone && (
+        <div className="banner" role="status">
+          {open.reading} can't be reached, so this is the history{" "}
+          {open.readFrom ? `${open.readFrom} keeps` : "your home server keeps"}. Nothing can be sent until{" "}
+          {open.reading} is back.
+        </div>
+      )}
+      {open &&
+        !open.gone &&
+        !open.view?.removed &&
+        !open.joining &&
+        (open.moveTo.length > 0 ||
+          open.homes.length > 0 ||
+          open.network.length > 0 ||
+          (open.view?.community?.replicaServers.length ?? 0) > 0) && (
+          <MoveConversation
+            key={open.key}
+            conversation={open.key}
+            host={open.host}
+            moveTo={open.moveTo}
+            copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
+            keptAtHome={open.keptAtHome}
+            network={open.network}
+            named={open.view?.community?.replicaServers ?? []}
+          />
+        )}
+    </>
+  );
   return (
     <div className="app home-view" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
@@ -4784,6 +4672,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             ))}
           </ul>
         </nav>
+        <SetupCard screen={screen} />
         <CallBar />
         <Account name={home.displayName} address={home.address} />
       </aside>
@@ -4793,42 +4682,6 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           where={open?.key ?? null}
           members={new Map((open?.view?.community?.members ?? []).map((m) => [m.id, m]))}
         />
-        {open && open.connection !== "online" && (
-          <div className="banner" role="status">
-            {open.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
-          </div>
-        )}
-        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
-        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-        {open && (open.gone || outOf(open)) && (
-          <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
-        )}
-        {open?.reading && !open.gone && (
-          <div className="banner" role="status">
-            {open.reading} can't be reached, so this is the history{" "}
-            {open.readFrom ? `${open.readFrom} keeps` : "your home server keeps"}. Nothing can be sent until{" "}
-            {open.reading} is back.
-          </div>
-        )}
-        {open &&
-          !open.gone &&
-          !open.view?.removed &&
-          !open.joining &&
-          (open.moveTo.length > 0 ||
-            open.homes.length > 0 ||
-            open.network.length > 0 ||
-            (open.view?.community?.replicaServers.length ?? 0) > 0) && (
-            <MoveConversation
-              key={open.key}
-              conversation={open.key}
-              host={open.host}
-              moveTo={open.moveTo}
-              copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
-              keptAtHome={open.keptAtHome}
-              network={open.network}
-              named={open.view?.community?.replicaServers ?? []}
-            />
-          )}
         {open ? (
           <ConversationPane
             conversation={open}
@@ -4837,9 +4690,10 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             onBack={() => setPane("list")}
             contacts={screen.contacts}
             friends={home.friends}
+            banners={banners}
           />
         ) : (
-          <Friends home={home} onBack={() => setPane("list")} contacts={screen.contacts} />
+          <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />
         )}
       </main>
       {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
@@ -4859,8 +4713,10 @@ function ConversationPane({
   onBack,
   contacts,
   friends,
+  banners,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
+  banners: React.ReactNode;
   call: ConversationCall | null;
   unread: number;
   onBack: () => void;
@@ -4885,15 +4741,18 @@ function ConversationPane({
   useViewing(conversation.key, channel?.id ?? null);
   if (!community || !channel) {
     return (
-      <Centered>
-        <BackButton label="Conversations" onClick={onBack} />
-        {conversation.joining !== "refused" && (
-          <p className="muted">
-            {conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}
-          </p>
-        )}
-        <Told notice={conversation.notice} />
-      </Centered>
+      <>
+        {banners}
+        <Centered>
+          <BackButton label="Conversations" onClick={onBack} />
+          {conversation.joining !== "refused" && (
+            <p className="muted">
+              {conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}
+            </p>
+          )}
+          <Told notice={conversation.notice} />
+        </Centered>
+      </>
     );
   }
   // Deleting others' messages is a community moderator's tool.
@@ -4926,6 +4785,7 @@ function ConversationPane({
       call={call}
       onBack={onBack}
       backLabel="Conversations"
+      banners={banners}
       onSearch={() => setSearching(true)}
       onDetails={conversation.kind === "group" ? () => setDetails(true) : undefined}
       focus={focus}
@@ -5388,10 +5248,12 @@ function Marked({ text, terms }: { text: string; terms: string[] }) {
 
 function Friends({
   home,
+  banners,
   onBack,
   contacts,
 }: {
   home: HomeScreen;
+  banners: React.ReactNode;
   onBack: () => void;
   contacts: Contacts;
 }) {
@@ -5418,6 +5280,7 @@ function Friends({
         <BackButton label="Conversations" onClick={onBack} />
         <h2>Friends</h2>
       </header>
+      {banners}
       <div className="friends-body">
         <form
           className="add-friend"

@@ -1,0 +1,246 @@
+// What is left to do after someone signs up or sets a server up: one small
+// card at the foot of the lists, whose steps open a dialog each.
+
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { CopyIcon } from "./icons";
+import type { Screen } from "./protocol";
+import { calls, client } from "./session";
+import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice } from "./ui/Notice";
+
+type Step = "recovery" | "call";
+
+const WORDS: Record<Step, { about: string; open: string }> = {
+  recovery: {
+    about: "Save your recovery key, so you can lock out a lost device.",
+    open: "Show key",
+  },
+  call: { about: "Check that people can call each other here.", open: "Test a call" },
+};
+
+/// What this device remembers of the card: until when it is put off, and
+/// the steps it has shown, so it can say how many there are.
+const KEPT = "comvoip.setup";
+const LATER_MS = 7 * 24 * 60 * 60 * 1000;
+
+function kept(): { until: number; steps: Step[] } {
+  try {
+    const { until, steps } = JSON.parse(localStorage.getItem(KEPT) ?? "{}");
+    return { until: Number(until) || 0, steps: Array.isArray(steps) ? steps : [] };
+  } catch {
+    return { until: 0, steps: [] };
+  }
+}
+
+function keep(next: { until: number; steps: Step[] }) {
+  try {
+    localStorage.setItem(KEPT, JSON.stringify(next));
+  } catch {
+    // Storage may be off: the card then comes back at the next visit.
+  }
+}
+
+/// "Later" puts the card off for a week on this device. The recovery key
+/// stays at hand under Settings › Account meanwhile.
+export function SetupCard({ screen }: { screen: Screen }) {
+  const [open, setOpen] = useState<Step | null>(null);
+  const [{ until, steps }, setKept] = useState(kept);
+  const voice =
+    screen.callCheck && screen.view?.member
+      ? (screen.view.community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null)
+      : null;
+  const left: Step[] = [];
+  if (screen.recovery) left.push("recovery");
+  if (voice) left.push("call");
+  const step = left[0];
+  const all = new Set([...(left.length > 0 ? steps : []), ...left]).size;
+  const known = steps.join();
+  const now = left.join();
+  useEffect(() => {
+    if (!now) return;
+    const before = kept();
+    const next = { ...before, steps: [...new Set([...before.steps, ...(now.split(",") as Step[])])] };
+    if (next.steps.join() === known) return;
+    keep(next);
+    setKept(next);
+  }, [now, known]);
+  if (!step || (until > Date.now() && !open)) return null;
+  const later = () => {
+    const next = { until: Date.now() + LATER_MS, steps };
+    keep(next);
+    setKept(next);
+  };
+  return (
+    <section className="setup" aria-label="Finish setting up">
+      <p className="setup-head">
+        <strong>Finish setting up</strong>
+        {all > 1 && (
+          <span className="fine">
+            {all - left.length + 1} of {all}
+          </span>
+        )}
+      </p>
+      <p className="muted">{WORDS[step].about}</p>
+      <FormEnd quiet action={WORDS[step].open} onAction={() => setOpen(step)} cancel="Later" onCancel={later} />
+      {open === "recovery" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} onClose={() => setOpen(null)} />}
+      {open === "call" && voice && <CallCheck host={screen.host} voice={voice} onClose={() => setOpen(null)} />}
+    </section>
+  );
+}
+
+/// The recovery key, to be kept elsewhere; this device forgets it then.
+export function SaveRecoveryKey({ recovery, onClose }: { recovery: string; onClose: () => void }) {
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const saved = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await client.request({ op: "recoverySaved" });
+      onClose();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog title="Save your recovery key" onClose={onClose}>
+      <div className="stack">
+        <p>
+          Keep it somewhere safe, like a password manager. With it you can lock out a lost device that someone else may be
+          using. Once you've saved it, this device stops showing it.
+        </p>
+        <code className="recovery-key">{recovery}</code>
+        <button
+          type="button"
+          onClick={() =>
+            void navigator.clipboard?.writeText(recovery).then(
+              () => setCopied(true),
+              () => setError("The browser didn't allow copying. Select the key above and copy it."),
+            )
+          }
+        >
+          <CopyIcon size={16} />
+          {copied ? "Copied" : "Copy key"}
+        </button>
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action="I've saved it" busy={busy && "Saving…"} onAction={() => void saved()} cancel="Later" onCancel={onClose} />
+      </div>
+    </Dialog>
+  );
+}
+
+/// How long a test call may take to connect before it counts as failed:
+/// LiveKit gives up on a peer connection after 15 s.
+const CALL_CHECK_MS = 25_000;
+
+/// Offers the owner who just set the server up a short call with no one,
+/// which shows whether a browser reaches the call server; a firewall that
+/// blocks its ports is the usual reason it doesn't. "Done" and "Skip" end
+/// the offer.
+function CallCheck({ host, voice, onClose }: { host: string; voice: { id: number; name: string }; onClose: () => void }) {
+  const { call, error } = useSyncExternalStore(calls.subscribe, calls.snapshot);
+  const [state, setState] = useState<"idle" | "testing" | "works" | "failed">("idle");
+  const [why, setWhy] = useState<string | null>(null);
+  /// The failed attempt reached the call server's signalling, so only its
+  /// media ports were out of reach.
+  const [signalled, setSignalled] = useState(false);
+  const testing = state === "testing";
+  /// This attempt's call has begun, so an error after it is this attempt's.
+  const began = useRef(false);
+  const reached = useRef(false);
+  useEffect(() => {
+    if (!testing) return;
+    const ours = call?.where === host && call.channel === voice.id;
+    if (ours) began.current = true;
+    if (ours && call.signalled) reached.current = true;
+    if (ours && call.status === "connected") {
+      setState("works");
+      void calls.leave();
+      return;
+    }
+    if (began.current && !call) {
+      if (!error) {
+        // The owner left the test call: nothing was tested.
+        setState("idle");
+        return;
+      }
+      setState("failed");
+      setSignalled(reached.current);
+      setWhy(error);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setState("failed");
+      setSignalled(reached.current);
+      setWhy("The call server didn't answer in time.");
+      void calls.leave();
+    }, CALL_CHECK_MS);
+    return () => clearTimeout(timer);
+  }, [testing, call, error, host, voice.id]);
+  // A test left half way leaves no call behind.
+  const running = useRef(false);
+  useEffect(() => {
+    running.current = testing;
+  }, [testing]);
+  useEffect(
+    () => () => {
+      if (running.current) void calls.leave();
+    },
+    [],
+  );
+  /// Another call is on: a test would end it.
+  const busy = !testing && call !== null && state !== "works";
+  function start() {
+    began.current = false;
+    reached.current = false;
+    setState("testing");
+    setWhy(null);
+    // Joined muted: no microphone is asked for.
+    void calls.join(host, voice.id, voice.name, { canSpeak: false, canVideo: false, canShareScreen: false });
+  }
+  const done = () => void client.request({ op: "callChecked" }).then(onClose, onClose);
+  return (
+    <Dialog title="Test a call" onClose={onClose}>
+      <div className="stack">
+        {state !== "works" && state !== "failed" && (
+          <p>
+            A short test call shows whether people can call each other on this server. No one else is in it, and your
+            microphone stays off.
+          </p>
+        )}
+        {state === "works" && <Notice kind="info">Calls work on this server.</Notice>}
+        {state === "failed" && (
+          <div className="stack" role="alert">
+            <Notice kind="error" still>
+              Calls can't connect to this server yet.
+            </Notice>
+            {signalled ? (
+              <p>
+                The call server answers, but the call itself can't get through. Allow TCP port 7881 and UDP port 7882 to
+                this machine in its firewall, and check that COMVOIP_PUBLIC_IP in the server's .env file is this
+                machine's public address. Then try again.
+              </p>
+            ) : (
+              <p>
+                The call server doesn't answer. Check that its call service is running (docker compose ps on the server)
+                and that nothing in front of the server blocks its /livekit address. Then try again.
+              </p>
+            )}
+            {why && <p className="muted">{why}</p>}
+          </div>
+        )}
+        {busy && <p className="muted">Leave the call you're in first.</p>}
+        {state === "works" ? (
+          <FormEnd action="Done" onAction={done} />
+        ) : state === "failed" ? (
+          <FormEnd action="Try again" onAction={start} disabled={busy} cancel="Skip" onCancel={done} />
+        ) : (
+          <FormEnd action="Test a call" busy={testing && "Testing…"} disabled={busy} onAction={start} onCancel={onClose} />
+        )}
+      </div>
+    </Dialog>
+  );
+}

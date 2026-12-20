@@ -286,10 +286,12 @@ export function ProfileSettings({
 export function NewRecoveryKey({
   client,
   holdsCurrent,
+  onMade,
   onClose,
 }: {
   client: Client;
   holdsCurrent: boolean;
+  onMade: () => void;
   onClose: () => void;
 }) {
   const [current, setCurrent] = useState("");
@@ -303,7 +305,7 @@ export function NewRecoveryKey({
     setError(null);
     try {
       await client.request({ op: "changeRecovery", recovery: holdsCurrent ? "" : current });
-      onClose();
+      onMade();
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -315,7 +317,7 @@ export function NewRecoveryKey({
       <form className="stack" onSubmit={submit}>
         <p>
           Make a new recovery key if yours may have been seen by someone else. The old one stops working, and the new
-          one shows at the top of the app for you to save.
+          one shows next for you to save.
         </p>
         <p className="muted">
           Servers that haven't updated to this version yet won't let this account sign in after the change, until they
@@ -343,7 +345,7 @@ export function NewRecoveryKey({
           <Notice kind="error">{error}</Notice>
         )}
         <FormEnd
-          action="Make a new recovery key"
+          action="Make a new key"
           busy={busy && "Making a new key…"}
           disabled={!holdsCurrent && !current.trim()}
           onCancel={onClose}

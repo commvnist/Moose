@@ -27,6 +27,14 @@ doesn't exist.
   your picture at the top opens Settings from everywhere.
 - **Community settings open for every member.** Leaving the community is
   there, and no longer beside its name.
+- **What is left to set up waits in one small card** at the foot of the
+  list, instead of strips over the conversation: saving the recovery key
+  and, for who set the server up, a test call. "Later" puts it off for a
+  week. The key is under Settings › Account until you've saved it.
+- **The bar over a conversation keeps its place** when the connection is
+  lost: that is said under it.
+- **Home and each server show one mark:** a count, or a dot where there is
+  nothing to count.
 - **Questions before something is lost say what follows,** in the app's own
   window, with "Cancel" chosen. "Kick" is now "Remove".
 - **Forms end alike:** "Cancel", then the main button, as wide as each
