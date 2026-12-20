@@ -2356,12 +2356,13 @@ test.describe.serial("a community from its setup link", () => {
       await owner.getByRole("button", { name: "Permissions", exact: true }).click();
       const subjects = owner.getByRole("region", { name: "Permissions by role and member" });
       if (setting === "Deny") {
+        await subjects.getByRole("button", { name: "Add role…" }).click();
         await subjects.getByLabel("Role to add").selectOption({ label: "Moderator" });
-        await subjects.getByRole("button", { name: "Add", exact: true }).click();
+        await subjects.getByRole("button", { name: "Add role", exact: true }).click();
       } else {
         await subjects.getByRole("button", { name: "Moderator" }).click();
       }
-      await subjects.getByRole("radiogroup", { name: "Connect for Moderator" }).getByText(setting).click();
+      await subjects.getByRole("radiogroup", { name: "Join calls for Moderator" }).getByText(setting).click();
       await owner.getByRole("button", { name: "Close" }).click();
     };
     await connect("Deny");
@@ -2882,6 +2883,7 @@ test.describe.serial("a community from its setup link", () => {
       // The page that handed the account over takes the moved document.
       await expect(dialog.getByRole("status")).toContainText("It's ana@localhost now.", { timeout: 30_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
+      await closeSettings(ana);
 
       // The new home's device reads what was said before and talks; Book
       // club's log names Ana's new address.
@@ -3229,6 +3231,7 @@ test.describe.serial("a community from its setup link", () => {
       await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
       await expect(dialog.getByRole("status")).toContainText("It's uma@localhost now.", { timeout: 30_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
+      await closeSettings(uma);
       // The page left at her old home starts nothing there any more.
       await expect(uma.getByRole("region", { name: "Your account moved" })).toBeVisible({ timeout: 30_000 });
       await uma.getByRole("button", { name: "Start a group" }).click();
