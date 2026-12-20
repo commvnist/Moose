@@ -55,6 +55,10 @@ pub const MAX_HISTORY_IDS: usize = 50;
 pub const MAX_COMMITS_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Commits are kept this long; a device offline longer is added again.
 const COMMIT_DAYS: i32 = 30;
+/// How long a deleted message's mark stands (`deleted_sends`). An app keeps
+/// a text it got no answer for, and sends it again whenever it next opens;
+/// no session outlives 90 days without signing in anew.
+const DELETED_SENDS_DAYS: i32 = 90;
 /// How long a device holds the change a group needs (`ClaimCommit`).
 pub const COMMIT_LEASE_SECONDS: u64 = 60;
 /// Bytes a member may submit for storing (commits and messages) at once,
@@ -146,7 +150,12 @@ pub(crate) async fn delete_message(
         .execute(&mut *conn)
         .await?;
     sqlx::query(
-        "DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)",
+        "WITH gone AS (
+             DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
+             RETURNING id, send_id, server_time)
+         INSERT INTO deleted_sends (space, mark, message, server_time)
+         SELECT $1, sha256(int8send($2) || send_id), id, server_time FROM gone WHERE send_id IS NOT NULL
+         ON CONFLICT DO NOTHING",
     )
     .bind(space)
     .bind(channel)
@@ -227,11 +236,48 @@ pub(crate) async fn delete_own(
         .await
         .map_err(ServerError::from)?
         .rows_affected();
+        sqlx::query(
+            "INSERT INTO deleted_sends (space, mark, message, server_time)
+             SELECT space, sha256(int8send(channel) || send_id), id, server_time FROM messages
+             WHERE space = $1 AND id = $2 AND deleted_hash IS NOT NULL AND send_id IS NOT NULL
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(space)
+        .bind(i(d.id))
+        .execute(&mut *conn)
+        .await
+        .map_err(ServerError::from)?;
         clear_deleted(&mut *conn, space, i(d.id))
             .await
             .map_err(ServerError::from)?;
     }
     Ok(gone)
+}
+
+/// The acceptance of a message stored with `m`'s send id in its channel and
+/// deleted since, naming it as deleted.
+async fn deleted_before(
+    conn: &mut sqlx::PgConnection,
+    space: i64,
+    m: &pb::SendMessage,
+) -> Result<Option<pb::MessageAccepted>, ServerError> {
+    if m.send_id.is_empty() {
+        return Ok(None);
+    }
+    let found: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT message, server_time FROM deleted_sends
+         WHERE space = $1 AND mark = sha256(int8send($2) || $3)",
+    )
+    .bind(space)
+    .bind(i(m.channel))
+    .bind(m.send_id.as_slice())
+    .fetch_optional(conn)
+    .await?;
+    Ok(found.map(|(id, server_time)| pb::MessageAccepted {
+        id: u(id),
+        server_time: u(server_time),
+        deleted: vec![u(id)],
+    }))
 }
 
 /// What [`delete_own`] left.
@@ -1567,6 +1613,12 @@ impl Delivery {
         if let Some(accepted) = self.sent_before(community, sender_device, m).await? {
             return Ok(accepted);
         }
+        // Looked for after the row, which a deletion takes away as it leaves
+        // the mark; and after a sealed sender's tokens, so only a reader is
+        // told.
+        if let Some(accepted) = deleted_before(&mut tx, sp(community), m).await? {
+            return Ok(accepted);
+        }
         // A relayed webhook post isn't the relaying member's own words.
         if let Sender::Signed(session) = sender
             && !m.control
@@ -1766,7 +1818,8 @@ impl Delivery {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id, server_time FROM messages WHERE space = $1 AND sender_device IN ($2, '') AND send_id = $3",
+            "SELECT id, server_time, deleted_hash IS NOT NULL FROM messages
+             WHERE space = $1 AND sender_device IN ($2, '') AND send_id = $3",
         )
         .bind(sp(community))
         .bind(sender_device)
@@ -1779,6 +1832,9 @@ impl Delivery {
         };
         // A deletion answered again tells what is gone now.
         let mut deleted = Vec::new();
+        if row.get::<bool, _>(2) {
+            deleted.push(u(row.get(0)));
+        }
         if !m.deletes.is_empty() {
             let ids: Vec<i64> = m.deletes.iter().map(|d| i(d.id)).collect();
             let left: Vec<i64> = sqlx::query_scalar(
@@ -1960,6 +2016,12 @@ impl Delivery {
             "DELETE FROM claimed_key_packages WHERE claimed_at < now() - make_interval(days => $1)",
         )
         .bind(COMMIT_DAYS)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM deleted_sends WHERE deleted_at < now() - make_interval(days => $1)",
+        )
+        .bind(DELETED_SENDS_DAYS)
         .execute(&self.pool)
         .await?;
         // A call's commits go when it ends; these are of calls never read

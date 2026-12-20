@@ -3088,6 +3088,7 @@ async fn delete_stored(
     }
     for delete in [
         "DELETE FROM messages WHERE space = $1",
+        "DELETE FROM deleted_sends WHERE space = $1",
         "DELETE FROM groups WHERE space = $1",
         "DELETE FROM group_segments WHERE space = $1",
         "DELETE FROM attestations WHERE space = $1",

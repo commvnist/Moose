@@ -422,8 +422,9 @@ doesn't exist.
   directly, raise the number: `sudo moose set COMVOIP_MEDIA_MAX_GB=50`, say.
 - "Day to day" and "Limits per network" in the
   [hosting guide](docs/self-hosting.md#day-to-day) say more.
-- **This release adds migrations 0190 to 0192.** They add columns and two
-  indexes to `messages`, so 0.6.0 runs on the updated database. After going
+- **This release adds migrations 0190 to 0193.** They add columns and two
+  indexes to `messages` and a table of messages deleted in the last 90 days
+  (a hash, number and time each, not who sent them), so 0.6.0 runs on the updated database. After going
   back to it, a message deleted while reported is served again until its
   report closes.
 

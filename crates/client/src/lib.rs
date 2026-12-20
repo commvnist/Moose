@@ -4443,6 +4443,9 @@ impl Engine {
                     let reference = queued.deletes[0].1;
                     self.forget_sent(channel, &reference);
                 }
+                // Stored by an earlier try, whose answer didn't arrive, and
+                // deleted since: never sent again, and shown no more.
+                let deleted = a.deleted.contains(&a.id);
                 let ch = self.channels.entry(channel).or_default();
                 if let Some(Outgoing::Text(queued)) = sent
                     && !ch.seen.contains(&a.id)
@@ -4450,21 +4453,23 @@ impl Engine {
                     // Shown from here only where this try is what's
                     // stored: an earlier one has another envelope, and
                     // perhaps other uploads of the same files.
-                    if !repeat {
+                    if !repeat || deleted {
                         ch.seen.insert(a.id);
                     }
-                    let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
-                    if self.sent.len() >= SENT_KEPT {
-                        self.sent.pop_front();
+                    if !deleted {
+                        let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
+                        if self.sent.len() >= SENT_KEPT {
+                            self.sent.pop_front();
+                        }
+                        self.sent.push_back(SentText {
+                            hub,
+                            space,
+                            id: a.id,
+                            channel,
+                            text: queued.clone(),
+                        });
                     }
-                    self.sent.push_back(SentText {
-                        hub,
-                        space,
-                        id: a.id,
-                        channel,
-                        text: queued.clone(),
-                    });
-                    if repeat {
+                    if repeat && !deleted {
                         self.load_messages(channel, vec![a.id]);
                     } else if let Some(shown) = rich::shown(&queued.content) {
                         let at = Sent {
@@ -4489,6 +4494,12 @@ impl Engine {
                             }
                         }
                         self.events.push(Event::Message(Box::new(message)));
+                    }
+                    if deleted {
+                        // Shown first, so the app's copy waiting to be sent
+                        // goes with it.
+                        self.events
+                            .push(Event::MessageDeleted { channel, id: a.id });
                     }
                     if queued.relay.is_some() {
                         self.relayed_one();

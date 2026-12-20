@@ -550,7 +550,8 @@ message MessageAccepted {
   uint64 id = 1;
   uint64 server_time = 2;
   // Those of SendMessage.deletes this server no longer holds, also when
-  // they were gone before. One left out stays stored, sealed.
+  // they were gone before. One left out stays stored, sealed. `id` itself,
+  // where the message was stored by an earlier try and deleted since.
   repeated uint64 deleted = 60;
 }
 

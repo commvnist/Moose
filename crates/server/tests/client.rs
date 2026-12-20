@@ -11316,6 +11316,70 @@ async fn a_new_device_hears_of_the_deletion_of_an_older_message_it_fetches() {
 }
 
 #[tokio::test]
+async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let keys = keys_for(&alice, &phone_key, document);
+    let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
+    let others = alongside(&mut laptop, phone.ready(general));
+    alongside(&mut owner_peer, others).await;
+    let texts = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control AND deletes IS NULL")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    alongside(&mut phone, laptop.send(general, "before")).await;
+    for by_moderator in [false, true] {
+        let before = texts().await;
+        let now = laptop.clock();
+        laptop.engine.send_text(general, "spam", now);
+        // It closes before it hears that the server has it.
+        let state = laptop.engine.snapshot();
+        laptop.flush().await;
+        laptop.socket.close(None).await.unwrap();
+        let spam = alongside(&mut owner_peer, phone.text(general, "spam")).await;
+        assert_eq!(texts().await, before + 1);
+        let now = phone.clock();
+        if by_moderator {
+            let deletion = Change::DeleteMessage(pb::DeleteMessage {
+                channel: general,
+                message_id: spam.id.to_be_bytes().to_vec(),
+            });
+            assert!(owner_peer.engine.change(deletion, now));
+            let gone = Event::MessageDeleted {
+                channel: general,
+                id: spam.id,
+            };
+            alongside(&mut phone, owner_peer.until(|e| *e == gone)).await;
+        } else {
+            let named = [(spam.id, spam.reference)];
+            phone
+                .engine
+                .delete_message(general, &named, None, Signing::IfNeeded, now);
+            alongside(&mut owner_peer, phone.until(|e| deletes(e, &spam))).await;
+        }
+        assert_eq!(texts().await, before);
+
+        laptop = opened_from(&server, &state, 0, Double::default()).await;
+        let after = async {
+            laptop.ready(general).await;
+            laptop.send(general, "after").await;
+        };
+        alongside(&mut owner_peer, alongside(&mut phone, after)).await;
+        assert_eq!(texts().await, before + 1, "by a moderator: {by_moderator}");
+        // Nor is it kept to send after a failover.
+        let state = pb::ClientState::decode(laptop.engine.snapshot().as_slice()).unwrap();
+        let mut kept = state.sent.into_iter().filter_map(|s| s.text);
+        assert!(!kept.any(|s| s.body == "spam"));
+    }
+}
+
+#[tokio::test]
 async fn a_text_deleted_on_one_device_is_not_kept_to_send_again_on_another() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();

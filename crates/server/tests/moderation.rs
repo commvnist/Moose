@@ -865,3 +865,67 @@ async fn a_deleted_messages_files_leave_the_disk_unless_it_is_reported_and_no_ot
     let there = [1, 2, 3, 4].map(|n| file(n).exists());
     assert_eq!(there, [false, false, true, true]);
 }
+
+#[tokio::test]
+async fn a_repeat_of_a_deleted_message_is_answered_beside_the_sweep_until_its_mark_lapses() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, _alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let text = pb::SendMessage {
+        send_id: vec![7; 16],
+        ..tagged([1; 32])
+    };
+    let first = owner_client
+        .place(channel, epoch, text.clone())
+        .await
+        .unwrap();
+    // Reported, so the sweep takes the row after the deletion does its part.
+    sqlx::query("INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)")
+        .bind(channel as i64)
+        .bind(first.id as i64)
+        .bind(comvoip_server::gateway::now_seconds() as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    owner_client
+        .delete(channel, epoch, first.id, [1; 32])
+        .await
+        .unwrap();
+    assert!(ids(&server).await.contains(&first.id));
+    let again = owner_client
+        .place(channel, epoch, text.clone())
+        .await
+        .unwrap();
+    assert_eq!((again.id, again.deleted), (first.id, vec![first.id]));
+    sqlx::query("DELETE FROM reports")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let delivery = &server.app.delivery;
+    let (swept, again) = tokio::join!(
+        delivery.expire(&server.app.community),
+        owner_client.place(channel, epoch, text.clone())
+    );
+    swept.unwrap();
+    let again = again.unwrap();
+    assert_eq!((again.id, again.deleted), (first.id, vec![first.id]));
+    let left = ids(&server).await;
+    assert!(!left.contains(&first.id));
+    let again = owner_client.place(channel, epoch, text).await.unwrap();
+    assert_eq!((again.id, again.deleted), (first.id, vec![first.id]));
+    assert_eq!(ids(&server).await, left);
+
+    let marks = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM deleted_sends")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(marks().await, 1);
+    sqlx::query("UPDATE deleted_sends SET deleted_at = now() - interval '91 days'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    delivery.expire(&server.app.community).await.unwrap();
+    assert_eq!(marks().await, 0);
+}
