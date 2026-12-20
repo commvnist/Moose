@@ -171,6 +171,21 @@ doesn't exist.
   app, until you answer there; if it wasn't you, change your keys from that
   notice. It needs a home server of this version, and a device on an older
   one isn't told.
+- **Remove or ban someone with what they leave behind.** One dialog cancels
+  their invite links, deletes their webhooks and their messages of the last
+  hour, day or week, and says what each does. When the connection is lost
+  halfway it says what isn't done yet, and trying again does the rest.
+  Community settings › Bans has "Clean up…" for what is left later on.
+- **Invite links have a list** under Community settings › Invites: who made
+  each, who came by it, and "Cancel link". One made by an older version is
+  marked: its code can be read by members once someone joined by it, so a
+  banned person could come back with it under a new account. Cancel it and
+  make a new one.
+- **The audit log says who did what to whom, and why,** and can be narrowed
+  to a person or a kind of change. People show under the name they have now.
+- **A private channel is a switch,** with the roles and members let in below
+  it. Roles can be put in order, and "View as this role" shows what one
+  sees.
 
 ### Changed
 
@@ -286,6 +301,14 @@ doesn't exist.
 - **People who left or were removed keep their names** on the messages they
   wrote, marked "no longer here", also for those who join later. They were
   shown as "Someone".
+- **Permissions say what they let someone do.** Those that do nothing yet
+  aren't offered.
+- **A ban stops what the person made.** While they are banned, nobody joins
+  by their invite links and their webhooks take no posts.
+- **A moderator doesn't get the report of their own message,** and reports
+  stay listed once closed, with who closed them.
+- **Names that look like another member's show their address,** also when
+  they imitate it with letters of another alphabet.
 
 ### Fixed
 
@@ -612,6 +635,18 @@ as they are.
   unable to write in a community that someone joined or left after the
   backup was made. To go back a version, change the image and keep the
   database: this release changes nothing in it.
+
+### Upgrade and operation notes
+
+- **Update the server before relying on a ban.** Whether a banned person's
+  invite links and webhooks work is decided by the server: one of an older
+  version goes on accepting them, whatever the app says.
+- **Who reports a message needs this version too.** An older app may still
+  send its author a copy of the report when they moderate. This version's
+  app doesn't show it to them, but an older or changed one can.
+- **Going back to 0.6.0 shows closed reports as open again,** as does a
+  server process of 0.6.0 running beside one of this version. Nothing is
+  lost: they are closed again once this version is back.
 
 ## [0.6.0] - 2026-12-20
 
