@@ -3145,7 +3145,7 @@ function Conversation({
   }, [mayAttach]);
 
   const here = title ?? `#${channel.name}`;
-  const pinCommon = { ...common, maySend: false, canDelete: false, threads: threaded && !readOnly, people: false };
+  const pinCommon = { ...common, maySend: false, canDelete: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined };
 
   return (
     <>
@@ -3370,41 +3370,37 @@ function Conversation({
             <ul className="pins" aria-label="Pinned messages">
               {pins.map((p) => {
                 const found = pinned(p, all);
-                const show = (id: number) => (
-                  <button
-                    type="button"
-                    className="link pin-show"
-                    onClick={() => {
-                      setShowPins(false);
-                      goTo(id);
-                    }}
-                  >
-                    Show in channel
-                  </button>
-                );
                 const m = found === null || found === "changed" ? found : (shownAll.find((x) => x.message === found) ?? null);
                 return (
                   <li key={p.id}>
-                    {m === null || m === "changed" ? (
-                      <div className="pin-gone">
-                        {m === null ? (
-                          <p className="muted">This message is further back, or was deleted.</p>
-                        ) : (
-                          <Notice kind="warning" still>This pinned message doesn't match the message the server now has under its id.</Notice>
-                        )}
-                        {m === null && show(p.id)}
-                        {mayPin && (
-                          <button type="button" onClick={() => unpin(p.id)}>
-                            Unpin
-                          </button>
-                        )}
-                      </div>
+                    {m === null ? (
+                      <p className="muted">
+                        {online && ready
+                          ? "This message isn't here any more."
+                          : "This message isn't on this device. It shows once you're connected."}
+                      </p>
+                    ) : m === "changed" ? (
+                      <Notice kind="warning" still>This pinned message doesn't match the message the server now has under its id.</Notice>
                     ) : (
-                      <>
-                        <LoneMessage shown={m} common={pinCommon} />
-                        {show(m.message.id)}
-                      </>
+                      <LoneMessage shown={m} common={pinCommon} />
                     )}
+                    <div className="actions">
+                      {mayPin && (
+                        <button type="button" onClick={() => unpin(p.id)}>
+                          Unpin
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={m === null}
+                        onClick={() => {
+                          setShowPins(false);
+                          goTo(p.id);
+                        }}
+                      >
+                        Show in channel
+                      </button>
+                    </div>
                   </li>
                 );
               })}

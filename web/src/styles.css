@@ -2740,21 +2740,24 @@ ul.reports {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
   max-height: 60vh;
   overflow-y: auto;
 }
 
-.pins .pin-gone {
+.pins > li {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-4) var(--space-12);
-  align-items: center;
-  padding: var(--space-4) var(--space-8);
+  flex-direction: column;
+  gap: var(--space-8);
+  padding-block: var(--space-12);
 }
 
-.pins .pin-gone > :first-child {
-  flex: 1 1 100%;
+.pins > li + li {
+  border-top: 1px solid var(--line);
+}
+
+/* As the dialog's title and buttons, not set in from them. */
+.pins .message {
+  padding-inline: 0;
 }
 
 .composer.forum textarea {

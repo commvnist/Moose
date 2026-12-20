@@ -1506,7 +1506,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
-        fetchPinned(c, event.channel);
+        void fetchPinned(c, event.channel);
         changed = true;
         break;
       case "uploadReady":
@@ -1526,7 +1526,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       case "pins":
         screen.pins[event.channel] = event.pins;
-        fetchPinned(c, event.channel);
+        void fetchPinned(c, event.channel);
         changed = true;
         break;
       case "reports":
@@ -1789,15 +1789,52 @@ function placement(
 /// `host#channel:id`: they arrive beside the channel's pages, not in them.
 const wanted = new Set<string>();
 
-/// Fetches the pinned messages of `channel` that aren't shown, once its
-/// first page is, so none of that page is taken for one asked for.
-function fetchPinned(c: Conn, channel: number) {
-  if (!c.screen.ready.includes(channel)) return;
-  const have = new Set([...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].map((m) => m.id));
-  const missing = (c.screen.pins[channel] ?? []).map((p) => p.id).filter((id) => !have.has(id));
-  if (missing.length === 0 || !c.session) return;
-  for (const id of missing) wanted.add(`${c.host}#${channel}:${id}`);
-  c.session.load_messages(channel, JSON.stringify(missing));
+/// Fetches the pinned messages of `channel` that aren't shown: those this
+/// device kept from there, so they show with no connection too, the rest
+/// from the server, once the channel's first page is here, so none of that
+/// page is taken for one asked for.
+async function fetchPinned(c: Conn, channel: number) {
+  const session = c.session;
+  if (!session) return;
+  const missing = () => {
+    const have = new Set([...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].map((m) => m.id));
+    return (c.screen.pins[channel] ?? []).map((p) => p.id).filter((id) => !have.has(id));
+  };
+  const place = placeOf(c.host, c);
+  if (place && missing().length > 0) {
+    const kept = await history!.some(place, channel, missing()).catch(() => []);
+    if (c.session !== session) return;
+    let added = false;
+    for (const m of kept) {
+      if (c.dropped.has(`${channel}:${m.id}`)) continue;
+      const held = session.held(m.sender, channel, m.title ?? "", m.text) ?? null;
+      added = showBeside(c.host, c.screen, { ...m, held }) || added;
+    }
+    if (added) push();
+  }
+  const rest = missing();
+  if (rest.length === 0 || !c.screen.ready.includes(channel)) return;
+  for (const id of rest) wanted.add(`${c.host}#${channel}:${id}`);
+  session.load_messages(channel, JSON.stringify(rest));
+}
+
+/// Shows `m` beside its channel's pages, unless it is there; answers
+/// whether it was new.
+function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessage): boolean {
+  const extra = (screen.loaded[m.channel] ??= []);
+  if (extra.some((x) => x.id === m.id)) return false;
+  m.attachments.forEach((a, index) =>
+    fileSecrets.set(where, m.channel, m.id, index, {
+      blob: a.blob,
+      readSecret: a.readSecret,
+      key: a.key,
+      type: a.type,
+      size: a.size,
+      paddedSize: a.paddedSize ?? 0,
+    }),
+  );
+  extra.push({ ...m, attachments: m.attachments.map(shownFile) });
+  return true;
 }
 
 // -- Messages kept on this device ----------------------------------------------
@@ -1902,22 +1939,7 @@ function received(
   };
   const loaded = k.screen.loaded;
   if (wanted.delete(`${where}#${m.channel}:${m.id}`) && loaded && !k.screen.messages[m.channel]?.some((x) => x.id === m.id)) {
-    const extra = (loaded[m.channel] ??= []);
-    if (!extra.some((x) => x.id === m.id)) {
-      m.attachments.forEach((a, index) =>
-        fileSecrets.set(where, m.channel, m.id, index, {
-          blob: a.blob,
-          readSecret: a.readSecret,
-          key: a.key,
-          type: a.type,
-          size: a.size,
-        }),
-      );
-      extra.push({
-        ...m,
-        attachments: m.attachments.map(shownFile),
-      });
-    }
+    showBeside(where, { loaded }, m);
     return null;
   }
   // The text an edit gives its message goes with that message too, here
