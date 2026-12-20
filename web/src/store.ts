@@ -608,6 +608,11 @@ const UNKEPT = ["unkept", "unkept@2"] as const;
 /// it was. Nothing takes its place, and only forgetting the account or
 /// erasing the device deletes it.
 const ASIDE = "unopened";
+/// Beside those, the ones the person was told of.
+const ASIDE_TOLD = `${ASIDE}/told`;
+/// Set while `Store.forget` deletes the messages after the account, which
+/// the next start does if the app ends first.
+const FORGETTING = "forgetting";
 /// One tab at a time changes the drafts, each only its own.
 const DRAFTS_LOCK = "comvoip-drafts";
 
@@ -676,6 +681,8 @@ export class Store {
   private history: History | null = null;
   /// The mark of the account saved last while `UNKEPT` goes with it.
   private carrying: string | null = null;
+  /// Hears that something that didn't open was set aside.
+  onAside: () => void = () => {};
 
   /// Opens this browser's store, locked when a lock was set.
   static async open(): Promise<Store> {
@@ -870,7 +877,11 @@ export class Store {
     await navigator.locks.request(DRAFTS_LOCK, () =>
       this.exclusive(async () => {
         // Only if no other tab set a lock meanwhile.
-        await this.guarded(null, (s) => s.put(lock, "lock"));
+        await this.guarded(null, (s) => {
+          // Proofs of a lock forgotten since, sealed under its key.
+          s.delete(AUTHS);
+          return s.put(lock, "lock");
+        });
         this.lock = lock;
         this.key = key;
       }),
@@ -1040,7 +1051,11 @@ export class Store {
     for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS, UNKEPT]) {
       const sealed = await call<Sealed | Unkept | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
-        const value = await unseal<unknown>(old, sealed).catch((error: unknown) => {
+        const value = await unseal<unknown>(old, sealed).catch(async (error: unknown) => {
+          // Without one saved since, this is the account: it stays where it
+          // is. Moved away, the next start would find none.
+          const newer = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(after));
+          if (before === "account" && !newer) throw error;
           console.error(`comvoip: ${before} didn't open while re-keying; set aside:`, error);
           return undefined;
         });
@@ -1208,16 +1223,48 @@ export class Store {
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, ...UNKEPT, "lock"]) s.delete(name);
-      return s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, ...UNKEPT, "lock", AUTHS]) s.delete(name);
+      s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
+      return s.put(true, FORGETTING);
     });
     this.lock = null;
     this.history?.end();
     this.history = null;
     this.carrying = null;
-    await History.erase();
+    await this.finishForgetting();
     // The places push notifications name (worker.ts, nameToken).
     indexedDB.deleteDatabase("comvoip-push");
+  }
+
+  /// Deletes the messages of an account forgotten here, where that didn't
+  /// end yet. Only that says they may go: an account that isn't found may
+  /// be one that couldn't be read.
+  async finishForgetting(): Promise<void> {
+    if (!(await call(this.db, "readonly", (s) => s.get(FORGETTING)))) return;
+    await History.erase();
+    await call(this.db, "readwrite", (s) => s.delete(FORGETTING));
+  }
+
+  /// The names of drafts and messages not sent that were set aside and the
+  /// person wasn't told of.
+  async untold(): Promise<string[]> {
+    const kept = (names: readonly string[]) =>
+      Promise.all(
+        names.map((name) =>
+          call<IDBValidKey[]>(this.db, "readonly", (s) => s.getAllKeys(IDBKeyRange.bound(`${ASIDE}/${name}/`, `${ASIDE}/${name}/\uffff`))),
+        ),
+      );
+    const told = (await call<string[] | undefined>(this.db, "readonly", (s) => s.get(ASIDE_TOLD))) ?? [];
+    return (await kept([...DRAFTS, ...Object.values(QUEUED)])).flat().map(String).filter((name) => !told.includes(name));
+  }
+
+  /// The person was told of `names`.
+  async tell(names: string[]): Promise<void> {
+    await call(this.db, "readwrite", (s) => {
+      const told = s.get(ASIDE_TOLD) as IDBRequest<string[] | undefined>;
+      told.onsuccess = () => s.put([...(told.result ?? []), ...names], ASIDE_TOLD);
+      return told;
+    });
   }
 
   /// The device a sign-in in progress made, kept until one succeeds so a
@@ -1345,6 +1392,7 @@ export class Store {
           }
           return s.count();
         });
+        this.onAside();
       }
       return value;
     });
@@ -1960,6 +2008,17 @@ export class History {
     });
   }
 
+  /// Drops every message: another account's, before one made here.
+  clear(): Promise<void> {
+    this.unkept.clear();
+    this.failed = [];
+    return this.run("forget every message", async () => {
+      await this.follow();
+      await this.remove(IDBKeyRange.lowerBound([]));
+      await this.index.clear();
+    });
+  }
+
   /// The newest `count` messages of each channel kept at `place`, and the
   /// channels that keep more before them.
   newest(place: Place, count: number): Promise<{ messages: KeptMessage[]; earlier: number[] }> {
@@ -2351,6 +2410,11 @@ class SearchIndex {
     return this.change("forget indexed messages", (_) =>
       this.apply({ put: [], drop: [IDBKeyRange.bound([where], [where, []])] }, null),
     );
+  }
+
+  /// Drops the index of every message.
+  clear(): Promise<void> {
+    return this.change("forget indexed messages", (_) => this.apply({ put: [], drop: [IDBKeyRange.lowerBound([])] }, null));
   }
 
   /// Drops the whole index, to be made again under `key` from the kept

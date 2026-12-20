@@ -201,8 +201,13 @@ doesn't exist.
 - Setting a PIN or passkey lock for the first time could lose drafts and
   messages not sent yet, when something was written in the same moment. With
   the app open in another tab that was just starting, it could also delete
-  the messages kept on the device. Neither happens now, and something that
-  can't be read is kept rather than written over.
+  the messages kept on the device. Neither happens now. Drafts or unsent
+  messages that can't be opened are kept rather than written over, and the
+  app says so once.
+- Setting a PIN or passkey lock no longer ends in an error on a device that
+  was removed from an account with a lock and then signed in again.
+- Home now shows warnings about your account too. Until now only a
+  community did.
 - A friend's answer or an invitation to a conversation could be lost when the
   app was closed the moment it came.
 - Two messages with the same words are told apart while they are sent.

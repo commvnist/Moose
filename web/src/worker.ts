@@ -1004,6 +1004,7 @@ function pushNow() {
   if (!pushing) return;
   pushing = false;
   markSeen();
+  asideSeen();
   const c = conns.get(active);
   const screen = c?.screen ?? emptyScreen(active);
   wantProfiles(c?.screen.view ?? null);
@@ -1018,7 +1019,7 @@ function pushNow() {
     inviteLink: saved?.servers[active]?.inviteLink ?? null,
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: saved?.recovery ?? null,
-    warning: keepWarning ?? listWarning,
+    warning: accountWarning(),
     // With no community shown (none at home), Home is.
     atHome: atHome || !saved?.servers[active],
     home,
@@ -6576,8 +6577,38 @@ let listWarning: string | null = null;
 /// Why messages received aren't in the kept history.
 let keepWarning: string | null = null;
 const KEEP_FAILS = "New messages can't be stored on this device right now. Free some space on it, then open the app again.";
+/// The drafts and messages not sent that were set aside and the person
+/// hasn't read of.
+let asideNames: string[] = [];
+let asideTold = false;
+const ASIDE_SAID = "Some drafts and unsent messages from before couldn't be opened on this device.";
 const LIST_UNSAVED =
   "You're signed out on this device. Sign in again, so your other devices see changes to your server list.";
+
+/// The account's standing problem, the most pressing first.
+function accountWarning(): string | null {
+  return keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning;
+}
+
+async function lookForAside() {
+  try {
+    const names = await store!.untold();
+    if (names.length === 0) return;
+    asideNames = names;
+    asideTold = false;
+    push();
+  } catch (error) {
+    console.error("comvoip: couldn't look for what was set aside:", error);
+  }
+}
+
+/// Notes that the person has that on screen: it stays until the app closes,
+/// and isn't said again at the next start.
+function asideSeen() {
+  if (asideTold || !viewing.visible || accountWarning() !== ASIDE_SAID) return;
+  asideTold = true;
+  void store?.tell(asideNames).catch((error: unknown) => console.error("comvoip: couldn't note what was said:", error));
+}
 
 /// Merges this device's server list with the vault's, saves the merge to
 /// both, and starts or stops servers another device added or left. Runs
@@ -8376,6 +8407,8 @@ function whoAmI(state: Saved) {
 }
 
 async function finishAccount(state: Saved, session: { token: string }) {
+  // Any messages here are another account's, and don't say whose.
+  if (!saved) await history?.clear();
   state.token = session.token;
   saved = state;
   whoAmI(state);
@@ -8404,16 +8437,16 @@ function openHome() {
 async function openAccount(): Promise<{ account: boolean }> {
   const store = globalStore();
   const raw = await store.load();
-  // Messages kept without an account here, or while the app flag is
-  // off, go.
-  if (!raw || !KEEP_HISTORY) await History.erase();
+  if (!raw) await store.finishForgetting();
+  // Messages kept while the app flag is off go.
+  if (!KEEP_HISTORY) await History.erase();
   if (KEEP_HISTORY) {
     history = await store.openHistory(stale, (failing) => {
       keepWarning = failing ? KEEP_FAILS : null;
       push();
     });
   }
-  if (!raw || !KEEP_HISTORY) await store.eraseDrafts();
+  if (!KEEP_HISTORY) await store.eraseDrafts();
   if (!raw) {
     push();
     return { account: false };
@@ -8445,6 +8478,8 @@ async function openAccount(): Promise<{ account: boolean }> {
     for (const [id, how] of Object.entries(written.gone)) gone.set(id, how);
     postMessage({ type: "drafts", drafts: written.drafts } satisfies Push);
   }
+  store.onAside = () => void lookForAside();
+  await lookForAside();
   // The keys were changed, on another device or by this one's own
   // change whose answer was lost: settle that before connecting.
   const moved = await lookForKeyChange();
@@ -8989,6 +9024,7 @@ async function serve(request: Request): Promise<unknown> {
         openedAt.set(`${request.place}#${request.channel}`, saved?.read?.[request.place]?.channels[request.channel] ?? null);
       }
       viewing = { place: request.place, channel: request.channel, visible: request.visible };
+      asideSeen();
       if (left.place !== null && left.channel !== null && (left.place !== viewing.place || left.channel !== viewing.channel)) {
         const k = left.place.includes("/") ? findSpace(left.place) : conns.get(left.place);
         // What was read back there needn't be held while it isn't shown.
