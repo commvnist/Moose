@@ -486,19 +486,30 @@ pub fn with_address(identity_seed: &str, document: &str, address: &str) -> Resul
     Ok(b64(&next.encode_to_vec()))
 }
 
-/// The version after `newest` with what `kept` says of the account again
-/// and `address`: the person takes back what `newest` changed.
+/// The version after `newest` with the name the first of `documents` has,
+/// `address`, and the devices in `stay` that any of them lists: the person
+/// takes back what `newest` changed.
 #[wasm_bindgen]
 pub fn take_back(
     identity_seed: &str,
     newest: &str,
-    kept: &str,
+    documents: Vec<String>,
+    stay: Vec<String>,
     address: &str,
 ) -> Result<String, JsError> {
+    let documents = documents
+        .iter()
+        .map(|d| signed(d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stay = stay
+        .iter()
+        .map(|k| public_key(k))
+        .collect::<Result<Vec<_>, _>>()?;
     let next = comvoip_core::identity::take_back(
         &signing_key(identity_seed)?,
         &signed(newest)?,
-        &signed(kept)?,
+        &documents,
+        &stay,
         Address::parse(address).map_err(err)?,
     )
     .map_err(err)?;

@@ -30,13 +30,24 @@ doesn't exist.
   until you answer. If it wasn't you, it keeps your account and its devices
   as they were and offers to change your keys. After a move made with version
   0.6, your other devices ask too.
-- **Removing a device takes one that is signed in, too.** A device deletes
-  what it kept once your server says that you removed it. If it hears of a
-  removal your server has no word of, it keeps everything and asks "Did you
-  remove this device from your account?". Update your server for this: with
-  version 0.6 there, a removed device asks instead of deleting.
+- **A device deletes what it kept only when you remove it with "Remove".**
+  Removed that way on another device, it deletes everything once it
+  reaches your server. Anything else that takes it off your account only
+  signs it out: it keeps its messages and asks "Did you remove this device
+  from your account?". That includes a removal with version 0.6 of the app,
+  and one made before your server was updated. Settings lists such a
+  device as "Signed out. It may still hold messages." with "Erase it".
+  Update your server for this: with version 0.6 there, a removed device
+  asks instead of deleting. A device that still runs version 0.6 deletes
+  what it kept as before.
+- **New keys delete what your other devices kept only when you changed them
+  while signed in.** If a device hears of new keys that your server has no
+  word of, it keeps everything and asks "Did you change your account's
+  keys?".
 - **If your account was moved without you,** "Your account moved" now has
-  "I didn't move it", which brings it back, with the name and devices it had.
+  "I didn't move it", which brings it back, with its name and every device
+  signed in to it. A device whose sign-in had ended is signed out, keeps its
+  messages, and asks: answering "I didn't remove it" there brings it back.
 - **Accounts are better protected when someone signs up with an invite.**
 
 ### Fixed

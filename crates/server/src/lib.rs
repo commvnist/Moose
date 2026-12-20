@@ -440,6 +440,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/identity", put(account::identity_put))
         .route("/v1/account/session", put(account::session_put))
         .route("/v1/account/move", put(account::move_put))
+        .route("/v1/account/devices", get(account::devices))
+        .route("/v1/account/remove-device", post(account::remove_device))
         .route("/v1/account/rotate/start", post(account::rotate_start))
         .route(
             "/v1/account/rotate/finish",
@@ -671,9 +673,6 @@ pub async fn serve(
             }
             if let Err(e) = account::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
-            }
-            if let Err(e) = account::note_earlier_removals(&expiring.pool).await {
-                tracing::warn!(error = %e, "noting devices removed before the update failed; retrying in an hour");
             }
             if let Err(e) = link::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring link relays failed; retrying in an hour");

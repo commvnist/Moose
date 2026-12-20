@@ -70,8 +70,12 @@ pub async fn login(
     }
 }
 
+/// How far back in the community's log `signed_form` looks: a refused
+/// device comes back again and again.
+const LOOK_BACK: i64 = 10_000;
+
 /// `document` as its identity signed it, from what is stored or else from
-/// the community's log, which may hold a newer one.
+/// the end of the community's log, which may hold a newer one.
 async fn signed_form(pool: &PgPool, document: &Document) -> Result<Option<Signed>, ServerError> {
     let is_it =
         |s: &Signed| identity::verify_document(s).is_ok_and(|d| d.digest == document.digest);
@@ -82,10 +86,14 @@ async fn signed_form(pool: &PgPool, document: &Document) -> Result<Option<Signed
         return Ok(Some(stored));
     }
     let mut entries = sqlx::query_scalar::<_, Vec<u8>>(
-        "SELECT entry FROM governance_log WHERE space = 0 AND position($1 IN entry) > 0
-         ORDER BY sequence DESC",
+        "SELECT entry FROM (
+             SELECT entry, sequence FROM governance_log WHERE space = 0
+             ORDER BY sequence DESC LIMIT $2
+         ) newest
+         WHERE position($1 IN entry) > 0 ORDER BY sequence DESC",
     )
     .bind(document.identity_key.as_bytes().as_slice())
+    .bind(LOOK_BACK)
     .fetch(pool);
     while let Some(entry) = entries.try_next().await? {
         let carried = Signed::decode(entry.as_slice())

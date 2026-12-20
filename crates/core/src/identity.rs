@@ -341,36 +341,51 @@ pub fn next_document(
     next_carrying(identity, current, change, None)
 }
 
-/// The version after `newest`, another document of `identity`, with the
-/// name, devices and removals of `kept` again, the address `address`, and
-/// the devices only `newest` lists removed. The recovery key stays as
-/// `newest` has it, since only its holder changes it.
+/// The version after `newest` that takes back what it changed: the name of
+/// the first of `documents`, the address `address`, and of the devices that
+/// they or `newest` list, those in `stay`. The others are revoked, as is
+/// every device that any of them revoked and `stay` doesn't name. The
+/// recovery key stays as `newest` has it: only its holder changes it.
 pub fn take_back(
     identity: &SigningKey,
     newest: &Signed,
-    kept: &Signed,
+    documents: &[Signed],
+    stay: &[PublicKey],
     address: Address,
 ) -> Result<Signed, IdentityError> {
-    let (later, held) = (verify_document(newest)?, verify_document(kept)?);
-    if held.identity_key != identity.public() {
-        return Err(IdentityError::NotCurrentIdentity);
+    let mut devices: Vec<(PublicKey, Signed)> = Vec::new();
+    let mut revoked = Vec::new();
+    let mut name = None;
+    for signed in documents.iter().chain([newest]) {
+        let document = verify_document(signed)?;
+        if document.identity_key != identity.public() {
+            return Err(IdentityError::NotCurrentIdentity);
+        }
+        name.get_or_insert(document.display_name);
+        let body: IdentityDocument = decode(&signed.body)?;
+        for (device, certificate) in document.devices.iter().zip(body.devices) {
+            if !devices.iter().any(|(key, _)| *key == device.device_key) {
+                devices.push((device.device_key, certificate));
+            }
+        }
+        // The first document's last: past the most a document keeps, the
+        // first of these are dropped.
+        revoked.splice(0..0, document.revoked);
     }
-    let body: IdentityDocument = decode(&kept.body)?;
     next_document(identity, newest, |content| {
         content.address = address;
-        content.display_name = held.display_name;
-        content.devices = body.devices;
-        content.revoked = body
-            .revoked_devices
-            .iter()
-            .filter_map(|k| PublicKey::from_bytes(k).ok())
-            .collect();
-        for device in &later.devices {
-            let key = device.device_key;
-            let known = held.devices.iter().any(|d| d.device_key == key);
-            if !known && !content.revoked.contains(&key) {
-                content.revoked.push(key);
+        content.display_name = name.unwrap_or_default();
+        content.devices.clear();
+        content.revoked.clear();
+        for (key, certificate) in devices {
+            if stay.contains(&key) {
+                content.devices.push(certificate);
+            } else {
+                revoked.push(key);
             }
+        }
+        for key in revoked.iter().filter(|k| !stay.contains(k)) {
+            revoke_device(content, key);
         }
     })
 }

@@ -542,18 +542,31 @@ fn a_version_that_changes_the_address_says_where_it_moved_from_and_the_next_one_
     assert_eq!(verify_document(&forged), Err(IdentityError::BadAddress));
 }
 
-/// A copy of the identity key signed a version that moves the account,
-/// leaves the phone out and lists a device of its own.
+/// A copy of the identity key signed versions that move the account, leave
+/// the phone and the tablet out, the one without revoking it, and list a
+/// device of its own.
 #[test]
-fn taking_a_version_back_says_again_what_the_one_before_it_said() {
+fn taking_a_version_back_lists_the_devices_that_stay_from_any_version() {
     let f = Fixture::new();
     let (base, _, _, phone, _) = fork(&f);
-    let old = SigningKey::generate().public();
+    let (old, gone) = (
+        SigningKey::generate().public(),
+        SigningKey::generate().public(),
+    );
     let base = next_document(&f.identity, &base, |c| c.revoked.push(old)).unwrap();
-    let theirs = SigningKey::generate();
-    let forged = next_document(&f.identity, &base, |c| {
+    let (tablet, theirs) = (SigningKey::generate(), SigningKey::generate());
+    let with_tablet = next_document(&f.identity, &base, |c| {
+        c.revoked.push(gone);
+        add_device(
+            c,
+            &issue_device_certificate(&f.identity, tablet.public(), "Tablet", 1),
+        );
+    })
+    .unwrap();
+    let forged = next_document(&f.identity, &with_tablet, |c| {
         c.address = Address::parse("alice@c.example").unwrap();
         c.display_name = "Mallory".into();
+        c.devices.pop();
         revoke_device(c, &phone.public());
         add_device(
             c,
@@ -561,17 +574,24 @@ fn taking_a_version_back_says_again_what_the_one_before_it_said() {
         );
     })
     .unwrap();
-    let later = next_document(&f.identity, &forged, |_| {}).unwrap();
-    let back = take_back(&f.identity, &later, &base, f.address.clone()).unwrap();
-    let (back, before) = (
-        verify_document(&back).unwrap(),
-        verify_document(&base).unwrap(),
-    );
-    assert_eq!(back.version, verify_document(&later).unwrap().version + 1);
+    let before = verify_document(&base).unwrap();
+    let listed = |d: &Document| d.devices.iter().map(|d| d.device_key).collect::<Vec<_>>();
+    let mut stay = listed(&before);
+    stay.push(tablet.public());
+    let back = take_back(
+        &f.identity,
+        &forged,
+        &[base, with_tablet],
+        &stay,
+        f.address.clone(),
+    )
+    .unwrap();
+    let back = verify_document(&back).unwrap();
+    assert_eq!(back.version, verify_document(&forged).unwrap().version + 1);
     assert_eq!(back.address, f.address);
     assert_eq!(back.display_name, before.display_name);
-    assert_eq!(back.devices, before.devices);
-    assert_eq!(back.revoked, BTreeSet::from([old, theirs.public()]));
+    assert_eq!(listed(&back), stay);
+    assert_eq!(back.revoked, BTreeSet::from([old, gone, theirs.public()]));
 }
 
 #[test]

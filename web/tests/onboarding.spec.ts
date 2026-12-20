@@ -3002,9 +3002,16 @@ test.describe.serial("a community from its setup link", () => {
       const here = await context.newPage();
       await here.goto(ORIGIN);
       await friends(here);
-      await expect(here.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, {
-        timeout: 60_000,
-      });
+      const mine = here.getByRole("region", { name: "Your devices" }).getByRole("listitem");
+      await expect(mine.filter({ hasNotText: "Signed out." })).toHaveCount(2, { timeout: 60_000 });
+      // The laptop said the removal to the old home, where the browser
+      // was signed in, and which tells it to delete. The new home has no
+      // word of it, so this page can't say the browser deleted anything,
+      // until the person erases it from here.
+      const out = mine.filter({ hasText: "Signed out. It may still hold messages." });
+      await expect(out).toHaveCount(1, { timeout: 30_000 });
+      await out.getByRole("button", { name: /^Erase / }).click();
+      await expect(out).toHaveCount(0, { timeout: 30_000 });
       await here.reload();
       await expect.poll(() => served(ORIGIN), { timeout: 30_000 }).toBe(await served(atE));
       await context.close();
@@ -5560,8 +5567,9 @@ test("a move no signed-in device made changes nothing at home, is asked about, a
 
 test("a move from a device whose sign-in ended says that the old home doesn't know", async ({ browser }) => {
   test.setTimeout(240_000);
-  const { page, moving, serves, here, there, end } = await startedMove(browser, 76, ["qe", "qf"], true);
+  const { page, laptop, moving, serves, here, there, end } = await startedMove(browser, 76, ["qe", "qf"], true);
   try {
+    const served = execFileSync("psql", [databaseUrl(`${DB}_qe`), "-tAc", "SELECT version FROM identities"]).toString().trim();
     await moving.getByRole("button", { name: "Move here" }).click();
     await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
     await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click({ timeout: 30_000 });
@@ -5570,6 +5578,18 @@ test("a move from a device whose sign-in ended says that the old home doesn't kn
     await expect(moved).toContainText("qe.localhost doesn't know", { timeout: 30_000 });
     await screen(page, "49-moved-untold");
     expect(await serves()).toBe(here);
+
+    // The laptop, whose sign-in there ended too, holds the keys and stays:
+    // it refuses, which brings the old home a later version with the old
+    // address, as anyone with the keys can. The page stays where it moved.
+    const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+    await asked.getByRole("button", { name: "I didn't move it" }).click({ timeout: 60_000 });
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect.poll(() => execFileSync("psql", [databaseUrl(`${DB}_qe`), "-tAc", "SELECT version FROM identities"]).toString().trim(), { timeout: 30_000 }).not.toBe(served);
+    await page.reload();
+    await expect(page.getByRole("region", { name: "Did you move your account?" })).toContainText(`Did you move your account to ${here}?`, { timeout: 60_000 });
+    await expect(page.getByRole("region", { name: "Your account moved" })).toContainText(`Your account moved to ${there}.`);
   } finally {
     await end();
   }
@@ -5641,10 +5661,12 @@ test("a removal no signed-in device made deletes nothing, and refusing it brings
   }
 });
 
-/// Makes what `page`'s device keeps of its account what an app up to 0.6.2
-/// keeps after it followed a move.
-function keptByEarlierApp(page: Page): Promise<void> {
-  return page.evaluate(async () => {
+/// What `page`'s device keeps of its account, before `patch` changes it:
+/// its fields `set` to new values, and those in `drop` deleted. With a
+/// patch, the app must not be running, since every start of it writes
+/// what it keeps.
+function keptAccount(page: Page, patch?: { set?: Record<string, unknown>; drop?: string[] }): Promise<Record<string, unknown>> {
+  return page.evaluate(async (patch) => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const opening = indexedDB.open("comvoip");
       opening.onsuccess = () => resolve(opening.result);
@@ -5660,13 +5682,268 @@ function keptByEarlierApp(page: Page): Promise<void> {
     const sealed = (await done(store().get("account"))) as { iv: Uint8Array<ArrayBuffer>; data: ArrayBuffer };
     const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv }, key, sealed.data);
     const account = JSON.parse(new TextDecoder().decode(plain)) as Record<string, unknown>;
-    for (const field of ["nameHere", "documentHere", "moveMine"]) delete account[field];
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(account)));
-    await done(store().put({ iv, data }, "account"));
+    if (patch) {
+      const changed: Record<string, unknown> = { ...account, ...patch.set };
+      for (const field of patch.drop ?? []) delete changed[field];
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(changed)));
+      await done(store().put({ iv, data }, "account"));
+    }
     db.close();
-  });
+    return account;
+  }, patch);
 }
+
+/// Changes what `page`'s device keeps, while its app isn't running.
+async function changeKept(page: Page, patch: { set?: Record<string, unknown>; drop?: string[] }) {
+  const address = page.url();
+  await page.route("**/*.js", (route) => route.abort());
+  await page.goto(address);
+  await keptAccount(page, patch);
+  await page.unroute("**/*.js");
+  await page.reload();
+}
+
+/// The account's keys as the app makes them, run here, for documents
+/// signed with the identity key alone.
+interface Core {
+  initSync(input: { module: Buffer }): unknown;
+  document_info(document: string): string;
+  public_key_of(seed: string): string;
+  merge_fork(seed: string, winner: string, loser: string): string;
+  with_address(seed: string, document: string, address: string): string;
+  without_device(seed: string, document: string, device: string): string;
+}
+let loaded: Core | null = null;
+async function core(): Promise<Core> {
+  if (!loaded) {
+    const wasm = (await import(pathToFileURL(`${process.cwd()}/src/wasm/comvoip_wasm.js`).href)) as Core;
+    wasm.initSync({ module: readFileSync(`${process.cwd()}/src/wasm/comvoip_wasm_bg.wasm`) });
+    loaded = wasm;
+  }
+  return loaded;
+}
+
+/// Quinn's home alone, with the community Quilting, and Quinn's first
+/// browser there: `signIn` adds another, `sql` asks the home's database,
+/// and `document` and `store` read and write the document the home serves,
+/// as one brought at its gateway is.
+async function oneHome(browser: Browser, port: number, name: string) {
+  const s = { port: PORT + port, domain: `${name}.localhost`, db: `${DB}_${name}` };
+  const origin = `http://${s.domain}:${s.port}`;
+  const contexts: BrowserContext[] = [];
+  freshDatabase(s.db);
+  const server = await startServer(s.db, s.domain, s.port);
+  const end = async () => {
+    for (const context of contexts) await context.close();
+    await stop(server);
+  };
+  try {
+    const { context, page } = await person(browser);
+    contexts.push(context);
+    await page.goto(setupLink(s.db, s.domain, origin));
+    await page.getByLabel("Community name").fill("Quilting");
+    await page.getByLabel("What should people call you?").fill("Quinn");
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    const signIn = async () => {
+      const { context, page } = await person(browser);
+      contexts.push(context);
+      await page.goto(origin);
+      await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+      await page.getByLabel("Your name here").fill("quinn");
+      await page.getByLabel("Password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+      return page;
+    };
+    const sql = (query: string) => execFileSync("psql", [databaseUrl(s.db), "-tAc", query]).toString().trim();
+    const here = `quinn@${s.domain}`;
+    const document = () => Buffer.from(sql(`SELECT encode(document, 'hex') FROM identities WHERE address = '${here}'`), "hex").toString("base64url");
+    const store = (document: string, version: number) =>
+      sql(
+        `UPDATE identities SET document = decode('${Buffer.from(document, "base64url").toString("hex")}', 'hex'), version = ${version} WHERE address = '${here}'`,
+      );
+    const devices = async (p: Page) => {
+      await p.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+      await p.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+      return p.getByRole("region", { name: "Your devices" }).getByRole("listitem");
+    };
+    const keys = async (p: Page) => JSON.parse((await keptAccount(p)).identity as string) as { identitySeed: string; deviceSeed: string };
+    return { page, origin, here, signIn, sql, document, store, devices, keys, end };
+  } catch (error) {
+    await end();
+    throw error;
+  }
+}
+
+/// Someone with a copy of the account's keys leaves the phone out of the
+/// home's document, without revoking it, and puts a move that lists the
+/// phone again where the laptop hears of it; the person refuses the move on
+/// the laptop, while the phone is away. With `lapsed`, the phone's sign-in
+/// has ended by then.
+async function refusedWhileAway(browser: Browser, port: number, name: string, lapsed: boolean) {
+  const home = await oneHome(browser, port, name);
+  const { page: laptop, signIn, document, store, keys } = home;
+  const wasm = await core();
+  const version = (d: string) => (JSON.parse(wasm.document_info(d)) as { version: number }).version;
+  const next = (seed: string, d: string) => wasm.merge_fork(seed, d, d);
+  try {
+    const alone = document();
+    const phone = await signIn();
+    await send(phone, "from the phone");
+    await expect(log(phone).locator(".message:not(.pending)", { hasText: "from the phone" })).toBeVisible({ timeout: 60_000 });
+    const { identitySeed: seed, deviceSeed } = await keys(phone);
+    await phone.goto("about:blank");
+    if (lapsed) home.sql(`UPDATE account_sessions SET expires_at = now() - interval '1 minute' WHERE device_key = decode('${Buffer.from(wasm.public_key_of(deviceSeed), "base64url").toString("hex")}', 'hex')`);
+    const both = document();
+    let left = alone;
+    while (version(left) <= version(both)) left = next(seed, left);
+    const away = wasm.with_address(seed, next(seed, both), "quinn@elsewhere.localhost");
+    store(left, version(left));
+    await changeKept(laptop, { set: { heardMove: away } });
+    const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+    await asked.getByRole("button", { name: "I didn't move it" }).click({ timeout: 60_000 });
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await phone.goto(home.origin);
+    return { ...home, phone };
+  } catch (error) {
+    await home.end();
+    throw error;
+  }
+}
+
+test("refusing a move keeps every device signed in to the account, though the home's document left one out", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, phone, devices, end } = await refusedWhileAway(browser, 84, "ql", false);
+  try {
+    await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 60_000 });
+    await expect(await devices(laptop)).toHaveCount(2, { timeout: 30_000 });
+    await phone.waitForTimeout(15_000);
+    await expect(phone.getByRole("heading", { name: "This device was removed from your account." })).toHaveCount(0);
+    await expect(phone.getByRole("region", { name: "Did you remove this device?" })).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
+test("a device of the person's that a refusal signed out keeps its messages, asks, and comes back", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, phone, devices, end } = await refusedWhileAway(browser, 85, "qm", true);
+  try {
+    const asked = phone.getByRole("region", { name: "Did you remove this device?" });
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 30_000 });
+    await expect(await devices(laptop)).toHaveCount(1, { timeout: 30_000 });
+    await asked.getByRole("button", { name: "I didn't remove it" }).click();
+    await phone.getByRole("button", { name: "Keep it here" }).click();
+    await phone.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect(asked).toHaveCount(0);
+    await laptop.reload();
+    await expect(await devices(laptop)).toHaveCount(2, { timeout: 30_000 });
+    await phone.reload();
+    await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 60_000 });
+  } finally {
+    await end();
+  }
+});
+
+test("a device left out while away keeps the one added meanwhile, and only Remove, or Erase it, deletes one", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const { page: laptop, origin, signIn, document, store, devices, keys, end } = await oneHome(browser, 86, "qn");
+  const wasm = await core();
+  try {
+    const phone = await signIn();
+    await send(phone, "from the phone");
+    await expect(log(phone).locator(".message:not(.pending)", { hasText: "from the phone" })).toBeVisible({ timeout: 60_000 });
+    const { identitySeed: seed, deviceSeed } = await keys(phone);
+    await phone.goto("about:blank");
+    const tablet = await signIn();
+    await expect(await devices(laptop)).toHaveCount(3, { timeout: 30_000 });
+    const dropped = wasm.without_device(seed, document(), wasm.public_key_of(deviceSeed));
+    store(dropped, (JSON.parse(wasm.document_info(dropped)) as { version: number }).version);
+
+    await phone.goto(origin);
+    const asked = phone.getByRole("region", { name: "Did you remove this device?" });
+    await asked.getByRole("button", { name: "I didn't remove it" }).click({ timeout: 60_000 });
+    await phone.getByRole("button", { name: "Keep it here" }).click();
+    await phone.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 30_000 });
+    await laptop.reload();
+    const listed = await devices(laptop);
+    await expect(listed).toHaveCount(3, { timeout: 30_000 });
+    await tablet.reload();
+    await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect(tablet.getByRole("heading", { name: "This device was removed from your account." })).toHaveCount(0);
+
+    // Removed as an app up to 0.6.2 removes a device, which gives the home
+    // no word: the tablet is signed out, and the laptop says it may still
+    // hold messages until it is erased.
+    const word = (url: URL) => url.pathname === "/v1/account/remove-device";
+    await laptop.route(word, (route) => route.fulfill({ status: 404, body: "" }));
+    await laptop.reload();
+    const { deviceSeed: tabletSeed } = await keys(tablet);
+    const tabletKey = wasm.public_key_of(tabletSeed);
+    laptop.once("dialog", (d) => void d.accept());
+    const theTablet = (await devices(laptop)).filter({ has: laptop.getByRole("button", { name: /^Remove/ }) }).last();
+    await theTablet.getByRole("button", { name: /^Remove/ }).click();
+    const out = (await devices(laptop)).filter({ hasText: "Signed out. It may still hold messages." });
+    await expect(out).toHaveCount(1, { timeout: 30_000 });
+    expect(JSON.parse(wasm.document_info(document())).revoked).toContain(tabletKey);
+    await tablet.reload();
+    await expect(tablet.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
+    await laptop.unroute(word);
+    await out.getByRole("button", { name: /^Erase/ }).click();
+    await expect(out).toHaveCount(0, { timeout: 30_000 });
+    await expect(tablet.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({ timeout: 60_000 });
+    await expect(log(phone).getByText("from the phone")).toBeVisible();
+  } finally {
+    await end();
+  }
+});
+
+test("new keys in a log delete nothing until a home has them from a signed-in device", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, signIn, end } = await oneHome(browser, 87, "qo");
+  try {
+    const phone = await signIn();
+    await send(phone, "from the phone");
+    await expect(log(phone).locator(".message:not(.pending)", { hasText: "from the phone" })).toBeVisible({ timeout: 60_000 });
+    // As where someone with the recovery key alone put new keys in the
+    // community's log: no home of the account has them.
+    const said = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/rotation/");
+    await phone.context().route(said, (route) => route.fulfill({ status: 404, body: "" }));
+    const banner = laptop.getByRole("region", { name: "Recovery key" });
+    await banner.getByRole("button", { name: "Show key" }).click();
+    const recovery = (await banner.locator("code.recovery-key").textContent())!.trim();
+    await laptop.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await laptop.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await laptop.getByRole("region", { name: "Your devices" }).getByRole("button", { name: "Change keys…" }).click();
+    const dialog = laptop.getByRole("dialog", { name: "Change keys" });
+    await dialog.getByLabel("Recovery key").fill(recovery);
+    await dialog.getByLabel("New password").fill("battery staple horse");
+    await dialog.getByRole("button", { name: "Change keys" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 });
+
+    const asked = phone.getByRole("region", { name: "Did you change your keys?" });
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    // It keeps the account, and what it held of it.
+    expect((await keptAccount(phone)).identity).toBeTruthy();
+    await phone.reload();
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+
+    // The home has them, from the laptop's change while signed in.
+    await phone.context().unroute(said);
+    await phone.reload();
+    await expect(phone.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
+      timeout: 60_000,
+    });
+  } finally {
+    await end();
+  }
+});
 
 test("a device that followed a move with an earlier app asks, and takes the account back under its own name", async ({ browser }) => {
   test.setTimeout(240_000);
@@ -5682,13 +5959,9 @@ test("a device that followed a move with an earlier app asks, and takes the acco
     await expect.poll(stored, { timeout: 30_000 }).toMatch(/^quinn\d{4}@qj\.localhost$/);
 
     // Every start of the app writes what it keeps: the page is left first.
-    const address = laptop.url();
-    await laptop.route("**/*.js", (route) => route.abort());
-    await laptop.goto(address);
-    await keptByEarlierApp(laptop);
+    // As an app up to 0.6.2 keeps it.
     execFileSync("psql", [db, "-qc", "DELETE FROM announced_moves"]);
-    await laptop.unroute("**/*.js");
-    await laptop.reload();
+    await changeKept(laptop, { drop: ["nameHere", "documentHere", "moveMine"] });
     await expect(asked).toContainText("Until you answer, this device sends nothing there.", { timeout: 60_000 });
     await asked.getByRole("button", { name: "I didn't move it" }).click();
     await laptop.getByRole("button", { name: "Keep it here" }).click();

@@ -240,6 +240,12 @@ export interface Saved {
   nameHere?: string;
   documentHere?: string;
   moveMine?: boolean;
+  /// A log says the account's keys were changed, and no home does: the
+  /// person is asked.
+  heardKeys?: boolean;
+  /// Devices this one saw leave the account, by their names, until the home
+  /// says that the person removed them.
+  signedOut?: { device: string; label: string }[];
   /// On a move's new home's device: the name the account had, where it was
   /// taken there, until the person has read that.
   renamedFrom?: string;

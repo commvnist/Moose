@@ -305,6 +305,11 @@ export type Request =
   | { op: "setVerified"; identity: string; verified: boolean }
   | { op: "keyChangeSeen"; identity: string }
   | { op: "removeDevice"; device: string }
+  /// A device already off the account is to delete what it kept.
+  | { op: "eraseOther"; device: string }
+  /// The person changed the keys this device heard were changed: it deletes
+  /// what it kept.
+  | { op: "followKeys" }
   /// What a key change must make: a new password when the account has one.
   | { op: "keyChangeNeeds" }
   /// Starts a key change: checks the recovery key and asks the home for
@@ -1012,6 +1017,11 @@ export interface HomeScreen {
   /// is asked. `address`, where it moves the account; `removed`, that it
   /// takes this device off the account.
   heardMove: { address: string | null; removed: boolean } | null;
+  /// This device heard that the account's keys were changed, and no home of
+  /// the account has word of it: the person is asked.
+  heardKeys: boolean;
+  /// Devices off the account that nobody told to delete what they kept.
+  signedOut: { device: string; label: string }[];
   notice: string | null;
 }
 

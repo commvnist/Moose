@@ -1735,6 +1735,8 @@ function OutOfCommunity({
   return (
     <Centered>
       <Logo />
+      {/* Keys or a move this device heard of may be why. */}
+      <MoveNotices home={screen.home} />
       <h1>{title}</h1>
       <p className="muted">{about[tab.out!]}</p>
       {screen.notice && (
@@ -3265,20 +3267,43 @@ function HeardRemovalBanner({ address, onRefuse }: { address: string | null; onR
         <button onClick={() => setDeleting(true)}>I removed it</button>
         <button onClick={onRefuse}>I didn't remove it</button>
       </div>
-      {deleting && (
-        <Dialog title="Delete your account from this device?" onClose={() => setDeleting(false)}>
-          <div className="stack">
-            <p>This device is signed out, and everything it kept is deleted.</p>
-            <div className="actions">
-              <button onClick={() => setDeleting(false)}>Cancel</button>
-              <button className="primary danger" onClick={() => client.request({ op: "followMove" })}>
-                Delete
-              </button>
-            </div>
-          </div>
-        </Dialog>
-      )}
+      {deleting && <DeleteHere onDelete={() => client.request({ op: "followMove" })} onClose={() => setDeleting(false)} />}
     </div>
+  );
+}
+
+/// New keys that a log holds, signed with the recovery key, and that no
+/// home has from a signed-in device.
+function HeardKeysBanner() {
+  const [deleting, setDeleting] = useState(false);
+  return (
+    <div className="banner" role="region" aria-label="Did you change your keys?">
+      <p>
+        <strong>Did you change your account's keys?</strong> Something signed with your recovery key says so, but your
+        server, {serverName(location.host)}, has no word of it from you. Nothing was deleted here. If it wasn't you,
+        someone else has your recovery key: make a new one, then change your keys.
+      </p>
+      <div className="row">
+        <button onClick={() => setDeleting(true)}>I changed them</button>
+      </div>
+      {deleting && <DeleteHere onDelete={() => client.request({ op: "followKeys" })} onClose={() => setDeleting(false)} />}
+    </div>
+  );
+}
+
+function DeleteHere({ onDelete, onClose }: { onDelete: () => void; onClose: () => void }) {
+  return (
+    <Dialog title="Delete your account from this device?" onClose={onClose}>
+      <div className="stack">
+        <p>This device is signed out, and everything it kept is deleted.</p>
+        <div className="actions">
+          <button onClick={onClose}>Cancel</button>
+          <button className="primary danger" onClick={onDelete}>
+            Delete
+          </button>
+        </div>
+      </div>
+    </Dialog>
   );
 }
 
@@ -3295,6 +3320,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
       {moved?.unsure && <HeardMoveBanner address={moved.address} followed onRefuse={refuse} />}
       {heard?.removed && <HeardRemovalBanner address={heard.address} onRefuse={refuse} />}
       {heard && !heard.removed && heard.address && <HeardMoveBanner address={heard.address} onRefuse={refuse} />}
+      {home?.heardKeys && <HeardKeysBanner />}
       {refusing && <RefuseMove onClose={() => setRefusing(false)} />}
     </>
   );
@@ -3322,8 +3348,9 @@ function RefuseMove({ onClose }: { onClose: () => void }) {
       <Dialog title="Your account stays" onClose={onClose}>
         <div className="stack">
           <p role="status">
-            People find you at the address you had. Now change your keys: until you do, whoever has a copy of them can do
-            this again and act as you.
+            People find you at the address you had, and every device signed in to your account is on it. One that isn't
+            keeps its messages, and asks. Now change your keys: until you do, whoever has a copy of them can do this again
+            and act as you.
           </p>
           <div className="actions">
             <button onClick={onClose}>Later</button>
@@ -6308,6 +6335,21 @@ function Friends({
                     <TrashIcon size={15} />
                   </button>
                 )}
+              </li>
+            ))}
+            {home.signedOut.map((d) => (
+              <li key={d.device}>
+                <span className="who">
+                  <strong>{d.label || "Unnamed device"}</strong>
+                  <small className="muted">Signed out. It may still hold messages.</small>
+                </span>
+                <button
+                  className="small"
+                  aria-label={`Erase ${d.label || "Unnamed device"}`}
+                  onClick={() => void run(() => client.request({ op: "eraseOther", device: d.device }))}
+                >
+                  Erase it
+                </button>
               </li>
             ))}
           </ul>
