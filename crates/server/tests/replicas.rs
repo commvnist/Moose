@@ -847,3 +847,34 @@ async fn a_copy_deletes_what_the_senders_secret_shows_and_nothing_on_its_hubs_wo
     let left: Vec<i64> = stored(b, id).await.iter().map(|(m, ..)| *m).collect();
     assert_eq!(left, [kept, deletion]);
 }
+
+/// A hub that answers again after a long outage and then fails once is
+/// asked again after the short wait, not the one built up while it was
+/// away.
+#[tokio::test]
+async fn a_hub_back_from_long_away_that_fails_once_is_asked_again_soon() {
+    let (all, chat, _, id, way) = down_for_long().await;
+    let (a, b) = (&all[0], &all[1]);
+    way.down.store(false, Ordering::SeqCst);
+    // b noted that the hub answered.
+    until("the hub answering", || async {
+        sqlx::query_scalar("SELECT hub_unreachable_since IS NULL FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let missed = way.missed.load(Ordering::SeqCst);
+    way.down.store(true, Ordering::SeqCst);
+    until("a question failing", || async {
+        way.missed.load(Ordering::SeqCst) > missed
+    })
+    .await;
+    way.down.store(false, Ordering::SeqCst);
+    store_message(a, chat.space, chat.channel, b"since").await;
+    soon("the next question", || async {
+        stored(b, id).await.len() == 1
+    })
+    .await;
+}
