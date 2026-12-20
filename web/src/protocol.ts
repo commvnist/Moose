@@ -348,6 +348,11 @@ export type Request =
   | { op: "block"; identity: string; name: string; address?: string }
   | { op: "unblock"; identity: string }
   | { op: "removeDevice"; device: string }
+  /// Takes this device off the account and deletes all it kept; `anyway`:
+  /// even where the home can't be told, which then still lists it.
+  | { op: "signOutHere"; anyway: boolean }
+  /// Puts password `next` in place of `current`.
+  | { op: "changePassword"; current: string; next: string; signOutOthers: boolean }
   /// What a key change must make: a new password when the account has one.
   | { op: "keyChangeNeeds" }
   /// Starts a key change: checks the recovery key and asks the home for

@@ -1782,6 +1782,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "inboxChanged":
         void syncInbox();
         void readVault();
+        void lookForRemoval();
         break;
       case "changed":
         changed = true;
@@ -7750,8 +7751,9 @@ async function mergeFork(keys: Keys, other: string) {
   await adopt(merged);
 }
 
-/// A server refused this device as revoked: only the home's signed
-/// document can show it, so read that.
+/// Reads the account's document from its home: a server refused this device
+/// as revoked, which only that signed document can show, or the home says
+/// something of the account changed.
 async function lookForRemoval() {
   if (!saved) return;
   const document = await homeDocument(homeName(saved));
@@ -7774,7 +7776,106 @@ async function removed(keysChanged = false) {
   history = null;
   held = null;
   await store?.forget();
-  postMessage({ type: "removed", keysChanged } satisfies Push);
+  // Signed out from here, the page knows.
+  if (!signingOut) postMessage({ type: "removed", keysChanged } satisfies Push);
+}
+
+// -- Signing out, and the password --------------------------------------------
+
+/// This device is being signed out from its own page (`signOutHere`).
+let signingOut = false;
+
+/// Takes the devices `gone` picks off the account's document, at the home,
+/// one after another, as it takes one version at a time.
+/// Their sessions end with it, and they delete what they kept once they
+/// read it. Returns the document the home then holds.
+async function withoutDevices(token: string, gone: (device: string) => boolean): Promise<string> {
+  const keys = keysOf(saved!);
+  const without = (current: string) => {
+    const out = info(current).devices.find((d) => gone(d.device));
+    return out ? without_device(keys.identitySeed, current, out.device) : null;
+  };
+  let current = (await homeDocument(homeName(saved!))) ?? keys.document;
+  for (let next = without(current); next !== null; next = without(current)) {
+    current = await storeDocument(token, next, without);
+  }
+  return current;
+}
+
+async function signOutHere(anyway: boolean) {
+  if (!saved) return;
+  const { token } = saved;
+  const own = public_key_of(keysOf(saved).deviceSeed);
+  signingOut = true;
+  try {
+    if (!token) throw new Problem("This device's sign-in has lapsed.");
+    await withoutDevices(token, (d) => d === own);
+  } catch (error) {
+    if (!anyway) {
+      signingOut = false;
+      const why = error instanceof Problem ? error.message : "Your home server can't be reached.";
+      throw new Problem(
+        `${why} Signed out now, this device stays on your account's list until you remove it under Devices on another one.`,
+        "STILL_LISTED",
+      );
+    }
+    console.warn("comvoip: signed out without telling the home:", error);
+  }
+  if (token) {
+    await authed(token, "DELETE", "/v1/push/subscription").catch(() => null);
+    await signOut(token);
+  }
+  await removed();
+}
+
+/// Changes the account's password: proves the current one to the home and
+/// wraps the vault key, which stays, under the new one.
+async function changePassword(current: string, next: string, signOutOthers: boolean) {
+  if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change your password.");
+  const { token, vaultKey } = saved;
+  const problem = await passwordProblem(next, ownNames(saved));
+  if (problem) throw new Problem(problem);
+  const login = new PasswordLogin(current);
+  const registration = new PasswordRegistration(next);
+  try {
+    const proof = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
+      name: homeName(saved),
+      request: login.request,
+    });
+    let proved: { finalization: string };
+    try {
+      proved = JSON.parse(login.finish(current, proof.response)) as typeof proved;
+    } catch {
+      throw new Problem("That isn't your current password.");
+    }
+    const response = await authed(token, "POST", "/v1/account/password/change/start", { request: registration.request });
+    if (response.status === 404 || response.status === 405) {
+      throw new Problem("Your home server can't change passwords yet. Whoever runs it needs to update it.");
+    }
+    await refusal(response);
+    const started = (await response.json()) as { ceremony: string; response: string };
+    const made = JSON.parse(registration.finish(next, started.response)) as { upload: string; exportKey: string };
+    await refusal(
+      await authed(token, "POST", "/v1/account/password/change/finish", {
+        login_ceremony: proof.ceremony,
+        finalization: proved.finalization,
+        ceremony: started.ceremony,
+        upload: made.upload,
+        wrapped: wrap_for_password(vaultKey, made.exportKey),
+      }),
+    );
+  } finally {
+    login.free();
+    registration.free();
+  }
+  if (!signOutOthers || !saved) return;
+  const own = public_key_of(keysOf(saved).deviceSeed);
+  try {
+    await adopt(await withoutDevices(token, (d) => d !== own));
+  } catch (error) {
+    console.warn("comvoip: the other devices weren't signed out:", error);
+    throw new Problem("Your password was changed, but your other devices couldn't be signed out. Remove them under Devices.");
+  }
 }
 
 // -- Changing keys ------------------------------------------------------------
@@ -8155,10 +8256,11 @@ async function storeDocument(token: string, document: string, again: (current: s
 
 /// Ends a session that unlocked nothing, so the home keeps no session for
 /// a device it never lists.
-function signOut(token: string) {
-  void authed(token, "POST", "/v1/account/sign-out").then(
+function signOut(token: string): Promise<void> {
+  return authed(token, "POST", "/v1/account/sign-out").then(
     (r) => {
-      if (!r.ok) console.warn(`signing out an unused session answered ${r.status}; it lapses after 30 days unused`);
+      // Refused: it had ended already, as a removed device's does.
+      if (!r.ok && r.status !== 401) console.warn(`signing out an unused session answered ${r.status}; it lapses after 30 days unused`);
     },
     (e: unknown) => console.warn("signing out an unused session failed; it lapses after 30 days unused", e),
   );
@@ -8284,7 +8386,7 @@ async function linkFinish(): Promise<{ address: string }> {
   if (!me.ok) throw new Problem(noAnswer("Your server", me.status, "Start again on the new device."));
   account.name = ((await me.json()) as { name: string }).name;
   const device = await pendingDevice();
-  if (device.linked) signOut(device.linked.token);
+  if (device.linked) void signOut(device.linked.token);
   device.linked = account;
   await keepPending();
   return linkedAddress(account);
@@ -8325,7 +8427,7 @@ async function linkUse(inviteCode?: string) {
 async function linkDecline() {
   const device = await pendingDevice();
   if (!device.linked) return;
-  signOut(device.linked.token);
+  void signOut(device.linked.token);
   device.linked = null;
   await keepPending();
 }
@@ -8395,7 +8497,7 @@ async function linkConfirm(code: string) {
     // The relay surely kept nothing: end the session no one received. On
     // any other failure it may have, so the session stays for the new
     // device.
-    if (e instanceof Problem && e.code === LINK_GONE_CODE) signOut(session.token);
+    if (e instanceof Problem && e.code === LINK_GONE_CODE) void signOut(session.token);
     throw e;
   }
   linking = null;
@@ -8463,8 +8565,8 @@ async function signInWith(
   if (pending.certified !== null && pending.certified !== session.name) {
     // A passkey named another account than the device was certified for:
     // this session names that device, so start over with a new one.
-    signOut(session.token);
-    if (pending.linked && pending.linked.token !== session.token) signOut(pending.linked.token);
+    void signOut(session.token);
+    if (pending.linked && pending.linked.token !== session.token) void signOut(pending.linked.token);
     signInDevice = null;
     await store?.saveSigningIn(null);
     throw new Problem("Sign in again: an earlier sign-in on this browser was for another account.");
@@ -8538,7 +8640,7 @@ async function signInWith(
   };
   await finishAccount(state, session);
   // A linked account kept but not used has a session nothing will hold.
-  if (signInDevice?.linked && signInDevice.linked.token !== session.token) signOut(signInDevice.linked.token);
+  if (signInDevice?.linked && signInDevice.linked.token !== session.token) void signOut(signInDevice.linked.token);
   signInDevice = null;
   await store?.saveSigningIn(null);
   void syncList();
@@ -10199,19 +10301,18 @@ async function serve(request: Request): Promise<unknown> {
       dropConversation(request.key);
       return null;
     }
+    case "signOutHere":
+      await signOutHere(request.anyway);
+      return null;
+    case "changePassword":
+      await changePassword(request.current, request.next, request.signOutOthers);
+      return null;
     case "removeDevice": {
       if (!saved) return null;
       const keys = keysOf(saved);
       if (request.device === public_key_of(keys.deviceSeed)) throw new Problem("This is the device you're using.");
       if (!saved.token) throw new Problem("Sign in again on this device to change your devices.");
-      const remove = (current: string) =>
-        info(current).devices.some((x) => x.device === request.device)
-          ? without_device(keys.identitySeed, current, request.device)
-          : null;
-      const current = (await homeDocument(homeName(saved))) ?? keys.document;
-      const first = remove(current);
-      // Another device may change the account meanwhile: remove it from that.
-      await adopt(first === null ? current : await storeDocument(saved.token, first, remove));
+      await adopt(await withoutDevices(saved.token, (d) => d === request.device));
       return null;
     }
     case "settings": {
@@ -10308,7 +10409,7 @@ async function serve(request: Request): Promise<unknown> {
         }
       }
       if (!vaultKey) {
-        signOut(session.token);
+        void signOut(session.token);
         const hasPassword = items.some((i) => i.item === "wrap/password");
         throw new Problem(
           hasPassword
@@ -10351,7 +10452,7 @@ async function serve(request: Request): Promise<unknown> {
         const items = await vaultItems(session.token);
         const wrapped = items.find((i) => i.item === "wrap/password");
         if (!wrapped) {
-          signOut(session.token);
+          void signOut(session.token);
           throw new Problem("This account has no password set. Sign in with its passkey.");
         }
         const vaultKey = unwrap_for_password(wrapped.ciphertext, finished.exportKey);

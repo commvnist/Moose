@@ -151,6 +151,12 @@ doesn't exist.
   The bell in a thread turns it on or off there.
 - **Write to a fellow member from their card:** "Message" for a friend, else
   "Add friend". Their picture and name beside a message open the card.
+- **Sign out of this device,** under Settings › Account or Devices. It says
+  what is deleted here and what stays, offers to save a recovery key only
+  this device has, and takes the device off your account's list.
+- **Change your password,** under Settings › Account, with the one you have
+  now. Your other devices stay signed in unless you choose to sign them
+  out. It needs a home server of this version.
 
 ### Changed
 
@@ -171,9 +177,9 @@ doesn't exist.
 - **Conversations stand in the order of their last message.**
 - **On a phone, what you can do with a message opens below it,** and no
   longer over the words above. "Jump to present" covers no words either.
-- **Your devices keep up with each other.** A friend added, a server joined
-  or someone blocked on one device shows on the others at once, not when
-  they are next opened. It needs a server of this version.
+- **Your devices keep up with each other.** A friend added, a server joined,
+  someone blocked or a device removed on one device shows on the others at
+  once, not when they are next opened. It needs a server of this version.
 - **Names show at once.** Who joins by a link made from now on sees what the
   channels are called straight away, and a new group shows its own name
   before anyone writes in it. The servers still can't read either.

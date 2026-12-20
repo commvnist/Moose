@@ -137,7 +137,8 @@ async function subscribe(client: Client) {
   }
 }
 
-async function unsubscribe() {
+/// Ends this browser's push subscription.
+export async function unsubscribe() {
   const registration = await navigator.serviceWorker?.getRegistration("/");
   await (await registration?.pushManager.getSubscription())?.unsubscribe();
 }

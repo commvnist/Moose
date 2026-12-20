@@ -26,6 +26,7 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
 import { SaveRecoveryKey } from "./Setup";
+import { ChangePassword, SignOut } from "./SignIn";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 
@@ -77,7 +78,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
       body: (
         <>
           {ofHome((h) => (
-            <Devices home={h} />
+            <Devices home={h} screen={screen} />
           ))}
           <DeviceLock />
         </>
@@ -125,7 +126,7 @@ export function useRun() {
 // -- Account --------------------------------------------------------------------
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
-  const [open, setOpen] = useState<"save" | "recovery" | "keys" | "move" | null>(null);
+  const [open, setOpen] = useState<"save" | "recovery" | "keys" | "move" | "password" | "out" | null>(null);
   const [copied, setCopied] = useState(false);
   const close = () => setOpen(null);
   return (
@@ -144,6 +145,11 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         </button>
       </Setting>
       <p className="muted">Friends add you with it. Its server keeps your sign-in and your saved lists.</p>
+      <Setting name="Password" about="What you sign in with on a new device.">
+        <button type="button" aria-label="Change password…" onClick={() => setOpen("password")}>
+          Change…
+        </button>
+      </Setting>
       <h4 className="dialog-section">Keys</h4>
       <Setting
         name="Recovery key"
@@ -173,9 +179,17 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
           Move…
         </button>
       </Setting>
+      <h4 className="dialog-section">This device</h4>
+      <Setting name="Sign out" about="Deletes what is kept here. Your account stays.">
+        <button type="button" aria-label="Sign out of this device…" onClick={() => setOpen("out")}>
+          Sign out…
+        </button>
+      </Setting>
       {open === "recovery" && <NewRecoveryKey client={client} holdsCurrent={screen.recovery != null} onMade={() => setOpen("save")} onClose={close} />}
       {open === "save" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
+      {open === "password" && <ChangePassword home={home} onClose={close} />}
+      {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
       {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
     </>
   );
@@ -378,7 +392,8 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
 
 // -- Devices --------------------------------------------------------------------
 
-function Devices({ home }: { home: HomeScreen }) {
+function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
+  const [leaving, setLeaving] = useState(false);
   const [linking, setLinking] = useState(false);
   const { busy, error, run } = useRun();
   return (
@@ -393,6 +408,11 @@ function Devices({ home }: { home: HomeScreen }) {
                 {d.current ? " · This device" : ""}
               </small>
             </span>
+            {d.current && (
+              <button type="button" aria-label="Sign out of this device…" onClick={() => setLeaving(true)}>
+                Sign out…
+              </button>
+            )}
             {!d.current && (
               <button
                 className="icon-button small"
@@ -421,6 +441,7 @@ function Devices({ home }: { home: HomeScreen }) {
         </button>
       </Setting>
       {linking && <LinkDevice onClose={() => setLinking(false)} />}
+      {leaving && <SignOut home={home} screen={screen} onClose={() => setLeaving(false)} />}
     </>
   );
 }
