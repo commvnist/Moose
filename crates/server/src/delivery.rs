@@ -1157,14 +1157,15 @@ impl Delivery {
         }
         let _gate = community.write_gate().await?;
         community.catch_up().await?;
+        // A retry of a message stored before is answered before its tokens
+        // and its sender's rights are looked at, which may have changed
+        // since: it is stored once, and not called refused.
+        if let Some(accepted) = self.sent_before(community, &sender_device, m).await? {
+            return Ok(accepted);
+        }
         let paid = match sender {
             Sender::Signed(_) => None,
             Sender::Sealed(tokens) => {
-                // A retry of a message stored before is answered before
-                // its tokens are looked at, so it is stored once.
-                if let Some(accepted) = self.sent_before(community, &sender_device, m).await? {
-                    return Ok(accepted);
-                }
                 if m.pins
                     || m.webhook_post != 0
                     || (!m.control && community.slowmode_on(m.channel).await)
@@ -1443,9 +1444,9 @@ impl Delivery {
         })
     }
 
-    /// The acceptance of the message this device (or, for an empty
-    /// `sender_device`, a sealed sender) already stored here with `m`'s
-    /// send id, if any.
+    /// The acceptance of the message already stored here with `m`'s send id
+    /// by a sealed sender or by this device (empty where `m` is sealed), if
+    /// any: a message sent sealed, its answer lost, may come again signed.
     async fn sent_before(
         &self,
         community: &CommunityService,
@@ -1456,7 +1457,7 @@ impl Delivery {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id, server_time FROM messages WHERE space = $1 AND sender_device = $2 AND send_id = $3",
+            "SELECT id, server_time FROM messages WHERE space = $1 AND sender_device IN ($2, '') AND send_id = $3",
         )
         .bind(sp(community))
         .bind(sender_device)

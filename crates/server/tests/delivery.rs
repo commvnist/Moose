@@ -3991,6 +3991,12 @@ async fn a_sealed_message_is_paid_once_with_tokens_and_stored_with_no_sender() {
     .await
     .unwrap();
     assert!(matches!(again, Reply::MessageAccepted(a) if a == first));
+    // So does one that comes signed in.
+    let signed = client
+        .send_with_id(channel, epoch, vec![2; 100], vec![7; 16])
+        .await
+        .unwrap();
+    assert_eq!(signed, first);
     let err = sealed(
         &server,
         sealed_text(channel, epoch, vec![2; 100], vec![8; 16], pay),

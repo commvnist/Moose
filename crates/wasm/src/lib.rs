@@ -1535,7 +1535,9 @@ impl Session {
     /// edit, the thread of the message it names); an emoji is
     /// `{name, type, image}` and a preview `{url, title, description, site,
     /// imageType, image}`, bytes base64url. A message the engine refuses
-    /// gets a failed event. Answers the `ref` its message event has once it
+    /// gets a failed event. `sendId` (16 random bytes, base64url) makes
+    /// later tries of it one message: those have the same one, and `again`.
+    /// Answers the `ref` its message event has once it
     /// is sent, and its failed event in `unsent` if it isn't.
     pub fn send_content(
         &mut self,
@@ -1591,18 +1593,27 @@ impl Session {
             }),
             _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
         };
-        let reference = self.engine.send_content(
-            channel as Id,
-            pb::Content { kind: Some(kind) },
-            thread,
-            now_ms as u64,
-        );
+        let (channel, now_ms) = (channel as Id, now_ms as u64);
+        let content = pb::Content { kind: Some(kind) };
+        let reference = match m["sendId"].as_str() {
+            None => self.engine.send_content(channel, content, thread, now_ms),
+            Some(id) => {
+                let id = unb64(id)?
+                    .try_into()
+                    .map_err(|_| JsError::new("a send id is 16 bytes"))?;
+                if m["again"].as_bool().unwrap_or_default() {
+                    self.engine.send_again(channel, content, thread, id, now_ms)
+                } else {
+                    self.engine.send_as(channel, content, thread, id, now_ms)
+                }
+            }
+        };
         Ok(b64(&reference))
     }
 
     /// The messages written here that their servers haven't taken, an
     /// earlier run's too, as a JSON array in the order they go: `{ref,
-    /// channel, queuedAt, thread, title, text, attachments, replyTo,
+    /// sendId, channel, queuedAt, thread, title, text, attachments, replyTo,
     /// targetRef, emoji, previews}`, each as its message event gives it;
     /// `queuedAt` is in Unix seconds, 0 where that isn't known.
     pub fn queued(&self) -> String {
@@ -2218,6 +2229,7 @@ fn unsent_json(u: &Unsent) -> Value {
     let t = &u.text;
     json!({
         "ref": b64(&u.reference),
+        "sendId": b64(&u.send_id),
         "channel": u.channel,
         "queuedAt": u.queued_at,
         "thread": u.thread.as_ref().map(thread_json),

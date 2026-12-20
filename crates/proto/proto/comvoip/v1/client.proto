@@ -199,6 +199,10 @@ message QueuedText {
   Content content = 4;
   // When it was queued, Unix seconds; 0 where an older app queued it.
   uint64 queued_at = 5;
+  // It went to the server before and no answer came: it may be stored.
+  bool tried = 6;
+  // It went on the signed connection, so it goes sealed no more.
+  bool signed = 7;
   // As Text.thread, .thread_hash and .title.
   uint64 thread = 10;
   bytes thread_hash = 11;

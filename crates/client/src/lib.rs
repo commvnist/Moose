@@ -502,6 +502,9 @@ pub struct Unsent {
     pub channel: Id,
     /// The [`Message::reference`] it has once sent, the same on every try.
     pub reference: [u8; 16],
+    /// What makes every try of it one message: [`Engine::send_again`]
+    /// takes it.
+    pub send_id: [u8; 16],
     /// When it was queued, Unix seconds; 0 where an older app queued it.
     pub queued_at: u64,
     pub thread: Option<ThreadRef>,
@@ -647,6 +650,8 @@ enum Pending {
         hash: [u8; 32],
         /// Sent sealed, paid with tokens.
         sealed: bool,
+        /// An earlier try of it may be what the server has stored.
+        repeat: bool,
     },
     Segments {
         slot: Id,
@@ -777,6 +782,11 @@ struct Queued {
     relay: Option<(Id, u64)>,
     /// When it was queued, Unix seconds; 0 where that isn't known.
     queued_at: u64,
+    /// An earlier try may be stored: it went out and no answer came.
+    tried: bool,
+    /// An earlier try went on the signed connection. The server finds that
+    /// one only for this device, so it goes sealed no more.
+    signed: bool,
 }
 
 impl Queued {
@@ -791,6 +801,8 @@ impl Queued {
             thread,
             relay: None,
             queued_at: 0,
+            tried: false,
+            signed: false,
         }
     }
 
@@ -815,6 +827,8 @@ impl Queued {
             thread: None,
             relay: Some((post.webhook, post.id)),
             queued_at: 0,
+            tried: false,
+            signed: false,
         }
     }
 
@@ -874,6 +888,8 @@ impl Queued {
             webhook: self.relay.map_or(0, |(w, _)| w),
             webhook_post: self.relay.map_or(0, |(_, p)| p),
             queued_at: self.queued_at,
+            tried: self.tried,
+            signed: self.signed,
         }
     }
 
@@ -900,6 +916,8 @@ impl Queued {
             thread,
             relay: (q.webhook_post != 0).then_some((q.webhook, q.webhook_post)),
             queued_at: q.queued_at,
+            tried: q.tried,
+            signed: q.signed,
         }
     }
 }
@@ -2751,19 +2769,67 @@ impl Engine {
     pub fn send_content(
         &mut self,
         channel: Id,
-        mut content: pb::Content,
+        content: pb::Content,
         thread: Option<ThreadRef>,
         now_ms: u64,
     ) -> [u8; 16] {
+        let queued = Queued::placed(content, thread);
+        self.send_queued(channel, queued, now_ms)
+    }
+
+    /// As [`Engine::send_content`], for the first try of a message whose
+    /// later ones [`Engine::send_again`] makes: `send_id` is 16 random
+    /// bytes of its own.
+    pub fn send_as(
+        &mut self,
+        channel: Id,
+        content: pb::Content,
+        thread: Option<ThreadRef>,
+        send_id: [u8; 16],
+        now_ms: u64,
+    ) -> [u8; 16] {
+        let queued = Queued {
+            send_id,
+            ..Queued::placed(content, thread)
+        };
+        self.send_queued(channel, queued, now_ms)
+    }
+
+    /// Sends the same message once more, by the `send_id` it had
+    /// ([`Unsent::send_id`]): the server stores it once, also where an
+    /// earlier try reached it and the answer didn't come back. It goes
+    /// signed in, since this engine may not know how that try went.
+    pub fn send_again(
+        &mut self,
+        channel: Id,
+        content: pb::Content,
+        thread: Option<ThreadRef>,
+        send_id: [u8; 16],
+        now_ms: u64,
+    ) -> [u8; 16] {
+        let queued = Queued {
+            send_id,
+            tried: true,
+            signed: true,
+            ..Queued::placed(content, thread)
+        };
+        self.send_queued(channel, queued, now_ms)
+    }
+
+    fn send_queued(&mut self, channel: Id, mut queued: Queued, now_ms: u64) -> [u8; 16] {
         self.set_time(now_ms);
-        if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
+        let thread = queued.thread;
+        if let Some(pb::content::Kind::Text(t)) = &mut queued.content.kind {
             t.thread = thread.map_or(0, |t| t.id);
             t.thread_hash = thread.map_or_else(Vec::new, |t| t.hash.to_vec());
             t.title = t.title.trim().to_owned();
         }
-        let problem = self.content_problem(channel, &content, thread.is_some());
-        let queued = Queued::placed(content, thread);
         let reference = self.reference_of(&queued);
+        // Still on its way: that try goes on.
+        if self.queued().iter().any(|u| u.send_id == queued.send_id) {
+            return reference;
+        }
+        let problem = self.content_problem(channel, &queued.content, thread.is_some());
         match problem {
             Some(why) => self.give_up_text(channel, &queued, why),
             None => self.queue_text(channel, queued),
@@ -2823,6 +2889,7 @@ impl Engine {
         (t.command.is_none() && text.relay.is_none()).then(|| Unsent {
             channel,
             reference: self.reference_of(text),
+            send_id: text.send_id,
             queued_at: text.queued_at,
             thread: text.thread(),
             text: t.clone(),
@@ -3740,6 +3807,7 @@ impl Engine {
                     slot,
                     hash,
                     sealed,
+                    repeat,
                 },
                 Reply::MessageAccepted(a),
             ) => {
@@ -3769,8 +3837,14 @@ impl Engine {
                 }
                 let ch = self.channels.entry(channel).or_default();
                 if let Some(Outgoing::Text(queued)) = sent
-                    && ch.seen.insert(a.id)
+                    && !ch.seen.contains(&a.id)
                 {
+                    // Shown from here only where this try is what's
+                    // stored: an earlier one has another envelope, and
+                    // perhaps other uploads of the same files.
+                    if !repeat {
+                        ch.seen.insert(a.id);
+                    }
                     let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
                     if self.sent.len() >= SENT_KEPT {
                         self.sent.pop_front();
@@ -3782,7 +3856,9 @@ impl Engine {
                         channel,
                         text: queued.clone(),
                     });
-                    if let Some(shown) = rich::shown(&queued.content) {
+                    if repeat {
+                        self.load_messages(channel, vec![a.id]);
+                    } else if let Some(shown) = rich::shown(&queued.content) {
                         let at = Sent {
                             channel,
                             id: a.id,
@@ -4130,8 +4206,17 @@ impl Engine {
                 channel,
                 slot,
                 sealed,
+                repeat,
                 ..
             } => {
+                // This try isn't stored; one before it may be.
+                if let Some(Outgoing::Text(text)) = self
+                    .channels
+                    .get_mut(&channel)
+                    .and_then(|ch| ch.outbox.front_mut())
+                {
+                    text.tried = repeat;
+                }
                 // Tokens that went stale, or a message the server takes
                 // only signed in: the text stays queued and goes again.
                 let again = sealed && self.sealed_refused(channel, code);
@@ -4699,6 +4784,7 @@ impl Engine {
                 content: pb::Content {
                     kind: Some(pb::content::Kind::Text(body)),
                 },
+                tried: false,
                 ..t.text
             };
             next.channels
@@ -6326,6 +6412,7 @@ impl Engine {
         let plain = matches!(self.channels[&channel].outbox.front(),
             Some(Outgoing::Text(t)) if t.files().is_empty()
                 && t.relay.is_none()
+                && !t.signed
                 && !self.mentions_need_sender(t));
         let seal = if plain && !self.gossip.hiding {
             match self.sealed_plan(channel) {
@@ -6442,12 +6529,23 @@ impl Engine {
         } else {
             None
         };
+        let sealed = payment.is_some();
+        let mut repeat = false;
+        if let Some(Outgoing::Text(text)) = self
+            .channels
+            .get_mut(&channel)
+            .and_then(|ch| ch.outbox.front_mut())
+        {
+            repeat = std::mem::replace(&mut text.tried, true);
+            text.signed |= !sealed;
+        }
         self.request(
             Pending::Send {
                 channel,
                 slot,
                 hash,
-                sealed: payment.is_some(),
+                sealed,
+                repeat,
             },
             Request::SendMessage(pb::SendMessage {
                 pins,
@@ -8258,6 +8356,24 @@ mod tests {
     }
 
     #[test]
+    fn a_message_sent_again_while_its_first_try_is_still_queued_goes_once() {
+        let mut e = engine();
+        e.channels
+            .entry(1)
+            .or_default()
+            .outbox
+            .push_back(Outgoing::Text(Queued::text("once")));
+        let first = e.queued().remove(0);
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::Text(first.text.clone())),
+        };
+        let again = e.send_again(1, content, None, first.send_id, T0);
+        assert_eq!(again, first.reference);
+        assert_eq!(e.queued().len(), 1);
+        assert!(e.take().1.is_empty());
+    }
+
+    #[test]
     fn a_queued_reaction_stays_one_across_a_restore_and_an_older_saved_text_keeps_its_files() {
         let reaction = pb::Content {
             kind: Some(pb::content::Kind::Reaction(pb::Reaction {
@@ -8972,6 +9088,7 @@ mod tests {
                 slot: 1,
                 hash: [0; 32],
                 sealed: false,
+                repeat: false,
             },
             Request::GetHead(pb::GetHead::default()),
         );
@@ -9006,6 +9123,7 @@ mod tests {
                 slot: 1,
                 hash: [0; 32],
                 sealed: false,
+                repeat: false,
             },
             Request::GetHead(pb::GetHead::default()),
         );
