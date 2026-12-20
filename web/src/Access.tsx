@@ -160,7 +160,8 @@ export function Access({ client, screen, community, channel }: { client: Client;
 
   return (
     <div className="stack">
-      {channel.synced && (
+      {/* A category has permissions only where another app set them. */}
+      {channel.synced && channel.overwrites.length > 0 && (
         <p className="muted">
           This channel follows its category's permissions. Changing them here gives it its own, starting from the category's.
         </p>
