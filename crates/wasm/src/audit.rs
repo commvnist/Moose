@@ -6,7 +6,7 @@
 //! called and allowed at the time. It was verified as it was applied, so
 //! entries are only decoded here.
 
-use crate::manage::bot_of_card;
+use crate::manage::{bot_of_card, key_change};
 use comvoip_core::community::{EVERYONE, invite_named};
 use comvoip_core::names::{Field, NamesKey, show};
 use comvoip_core::permissions::Permissions;
@@ -14,7 +14,7 @@ use comvoip_proto::Message as _;
 use comvoip_proto::v1::community_entry::Change;
 use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, set_overwrite};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// What is asked for: the newest `limit` entries that match.
 pub struct Query {
@@ -140,13 +140,14 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The log's entries that match `query`, newest first, and whether more
 /// do: `{entries: [{sequence, author, time, kind, parts, removed?,
-/// reason?}], more}`. `removed` is whom it took out, without a ban (hex).
+/// reason?}], more}`. `removed` is whom it took out, without a ban, by
+/// the key they have now (hex).
 /// `kind` is "people", "channels", "roles", "messages",
 /// "community" or "devices"; a part is a string, or `{name}`, `{member}`
 /// (hex), `{permissions}`, `{until}` or `{seconds}`.
 pub fn read(log: &[Signed], key: Option<&NamesKey>, query: &Query) -> Value {
     let mut then = Then::default();
-    let mut found = std::collections::VecDeque::new();
+    let mut found: VecDeque<Value> = VecDeque::new();
     let mut more = false;
     for signed in log {
         let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
@@ -155,6 +156,18 @@ pub fn read(log: &[Signed], key: Option<&NamesKey>, query: &Query) -> Value {
         let Some(change) = entry.change else { continue };
         let removed = match &change {
             Change::Kick(c) => Some(hex(&c.member)),
+            // Someone removed may have come back and changed keys.
+            Change::RotateIdentity(c) => {
+                if let Some((old, new)) = key_change(c) {
+                    let (old, new) = (hex(old.as_bytes()), hex(new.as_bytes()));
+                    for entry in &mut found {
+                        if entry["removed"] == old {
+                            entry["removed"] = json!(new);
+                        }
+                    }
+                }
+                None
+            }
             _ => None,
         };
         let line = describe(

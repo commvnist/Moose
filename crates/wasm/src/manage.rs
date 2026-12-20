@@ -542,7 +542,7 @@ pub(crate) fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
 }
 
 /// The old key and the new one of an accepted change of identity key.
-fn key_change(change: &pb::RotateIdentity) -> Option<(PublicKey, PublicKey)> {
+pub(crate) fn key_change(change: &pb::RotateIdentity) -> Option<(PublicKey, PublicKey)> {
     let statement = change.statement.as_ref()?;
     let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
     let key = |bytes| PublicKey::from_bytes(bytes).ok();
@@ -710,6 +710,36 @@ pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
 mod tests {
     use super::*;
 
+    fn key() -> PublicKey {
+        comvoip_core::keys::SigningKey::generate().public()
+    }
+
+    fn entry(change: Change) -> Signed {
+        let body = CommunityEntry {
+            change: Some(change),
+            ..Default::default()
+        };
+        Signed {
+            body: body.encode_to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn change(old: PublicKey, new: PublicKey) -> Signed {
+        let statement = pb::RotationStatement {
+            old_identity_key: old.to_vec(),
+            new_identity_key: new.to_vec(),
+            ..Default::default()
+        };
+        entry(Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(Signed {
+                body: statement.encode_to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
     #[test]
     fn someone_banned_keeps_the_name_and_nickname_the_log_last_gave_them() {
         let document = |name: &str| {
@@ -764,28 +794,26 @@ mod tests {
     }
 
     #[test]
-    fn someones_keys_are_found_from_any_of_them() {
-        let key = || comvoip_core::keys::SigningKey::generate().public();
-        let [first, second, third, other, others] = [key(), key(), key(), key(), key()];
-        let change = |old: PublicKey, new: PublicKey| Signed {
-            body: CommunityEntry {
-                change: Some(Change::RotateIdentity(pb::RotateIdentity {
-                    statement: Some(Signed {
-                        body: pb::RotationStatement {
-                            old_identity_key: old.to_vec(),
-                            new_identity_key: new.to_vec(),
-                            ..Default::default()
-                        }
-                        .encode_to_vec(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }
-            .encode_to_vec(),
+    fn a_removal_names_whom_it_took_out_by_the_key_they_have_now() {
+        let [first, second, third] = [key(), key(), key()];
+        let kick = entry(Change::Kick(pb::Kick {
+            member: first.to_vec(),
             ..Default::default()
+        }));
+        let log = [kick, change(first, second), change(second, third)];
+        let query = crate::audit::Query {
+            person: Vec::new(),
+            kind: None,
+            limit: 10,
         };
+        let page = crate::audit::read(&log, None, &query);
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.last().unwrap()["removed"], json!(hex(&third)));
+    }
+
+    #[test]
+    fn someones_keys_are_found_from_any_of_them() {
+        let [first, second, third, other, others] = [key(), key(), key(), key(), key()];
         let log = [
             change(first, second),
             change(other, others),

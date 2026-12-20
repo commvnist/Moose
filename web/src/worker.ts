@@ -10786,7 +10786,7 @@ async function serve(request: Request): Promise<unknown> {
       const name = (id: string) => nameOf(engine, id);
       page.entries = page.entries.map((e) => ({
         ...e,
-        removed: e.removed && { id: engine.keys_of(e.removed as unknown as string)[0], name: name(e.removed as unknown as string) },
+        removed: e.removed && { id: e.removed as unknown as string, name: name(e.removed as unknown as string) },
         authorName: name(e.author),
         reason: e.reason && visible(e.reason),
         parts: e.parts.map((p) => {
