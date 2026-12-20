@@ -7129,16 +7129,30 @@ test.describe.serial("reading and writing in a busy channel", () => {
 
   test("a message that arrived just before the app ends is there when it opens with its server gone", async () => {
     await owner.getByRole("button", { name: "general", exact: true }).click();
+    const at = owner.url();
     // The store of messages is busy until the page ends, so none is written.
     await holdShut(owner, "comvoip-history", "messages");
+    // And what is written beside the account takes a second and a half.
+    await gatewayOf(owner).evaluate(() => {
+      const { put, get } = IDBObjectStore.prototype;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (typeof key === "string" && key.startsWith("unkept+")) {
+          const until = performance.now() + 1500;
+          const hold = () => {
+            if (performance.now() < until) get.call(this, "lock").onsuccess = hold;
+          };
+          hold();
+        }
+        return put.call(this, value, key);
+      };
+    });
     await send(reader, "just before the end");
     await expect(general(owner).getByText("just before the end", { exact: true })).toBeVisible({ timeout: 30_000 });
-    // Sending saves the account, which counts the message as received.
-    await send(owner, "the last word");
-    await expect(owner.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    // The app ends the moment it shows it.
+    await owner.goto("about:blank");
     await stop(server);
     await serveAppAlone(owner, origin);
-    await owner.reload();
+    await owner.goto(at);
     await expect(general(owner).getByText("just before the end", { exact: true })).toBeVisible({ timeout: 30_000 });
     await owner.context().unrouteAll();
     server = await startServer(db, domain, port);
