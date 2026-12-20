@@ -12,7 +12,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::kept::*;
 use common::*;
+use comvoip_core::account::Suite;
 use comvoip_core::address::Host;
+use opaque_ke::ClientRegistration;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -758,4 +760,50 @@ async fn invented_people_sign_in_but_few_of_their_documents_are_kept() {
         .await
         .unwrap();
     assert!((100..=102).contains(&kept), "{kept} are kept");
+}
+
+// -- Open sign-up -------------------------------------------------------------
+
+#[tokio::test]
+async fn one_site_makes_three_accounts_an_hour_however_many_networks_it_has() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.open_signup = true;
+        c.behind_proxy = true;
+    })
+    .await;
+    let owner = Person::new();
+    Client::login(&server, &owner).await;
+    make_home_account(&server, &owner, "owner").await;
+    let http = reqwest::Client::new();
+    let sign_up = async |from: String, name: String| {
+        let start = ClientRegistration::<Suite>::start(&mut rand_core::OsRng, b"password").unwrap();
+        http.post(url(&server, "/v1/account/password/register/start"))
+            .header("x-forwarded-for", from)
+            .json(&json!({
+                "name": name,
+                "request": B64.encode(start.message.serialize()),
+                "open": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let mut made = 0;
+    for network in 0..4 {
+        for n in 0..2 {
+            let from = format!("2a00:1450:4001:ab0{network}::1");
+            made += usize::from(sign_up(from, format!("u{network}x{n}")).await == 200);
+        }
+    }
+    assert_eq!(made, 3);
+    // Nor does one hoster's whole network use up what the server takes.
+    let mut made = 0;
+    for site in 0..120 {
+        let from = format!("2a01:4f8:{site:x}::1");
+        made += usize::from(sign_up(from, format!("h{site}")).await == 200);
+    }
+    assert!((100..=101).contains(&made), "{made} from one hoster");
+    assert_eq!(sign_up("2a02::1".into(), "someone".into()).await, 200);
 }

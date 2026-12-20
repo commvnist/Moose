@@ -8,7 +8,7 @@
 //!
 //! JSON over HTTPS. Binary fields are unpadded base64url.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -43,7 +43,7 @@ use crate::error::{ApiError, ServerError};
 use crate::gateway::{client_ip, now_seconds};
 use crate::identity::{LoginError, accept_document};
 use crate::json::Json;
-use crate::limits::Limiter;
+use crate::limits::{Episodes, Limiter};
 use crate::spaces::Lookup;
 use crate::{App, community, db, random_bytes};
 
@@ -80,8 +80,7 @@ pub struct Accounts {
     /// `WRONG_PASSWORDS_PER_NAME` an hour, far past an owner's own
     /// mistakes, so guesses spread over many sites stay bounded.
     failed_by_name: Limiter<String>,
-    /// Accounts made by open sign-up per client network: 3 an hour.
-    open_by_network: Limiter<String>,
+    open: OpenSignUps,
 }
 
 impl Accounts {
@@ -120,7 +119,7 @@ impl Accounts {
                 WRONG_PASSWORDS_PER_NAME / 3600.0,
                 WRONG_PASSWORDS_PER_NAME,
             ),
-            open_by_network: Limiter::new(3.0 / 3600.0, 3.0),
+            open: OpenSignUps::default(),
         })
     }
 }
@@ -591,8 +590,51 @@ fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure
         .map_err(Failure::limited)
 }
 
-/// Open sign-ups per client network, counted once a name is found free,
-/// so trying taken names costs nothing.
+/// Open sign-ups, counted once a name is found free, so trying taken names
+/// costs nothing. Invites, the setup link and moves never count.
+struct OpenSignUps {
+    /// Per site, an IPv6 /56 or an IPv4 address: what one home or office
+    /// is given, so more /64s make no more accounts.
+    by_site: Limiter<String>,
+    /// Per hoster's or provider's network, so nobody renting many sites
+    /// there uses up what the server takes from everyone.
+    by_wide_network: Limiter<String>,
+    all: Limiter<()>,
+    refused: Episodes<()>,
+}
+
+impl Default for OpenSignUps {
+    fn default() -> Self {
+        Self {
+            by_site: Limiter::new(3.0 / 3600.0, 3.0),
+            by_wide_network: Limiter::new(50.0 / 3600.0, 100.0),
+            // A server just made public may be found by hundreds at once;
+            // 6,000 a day after that.
+            all: Limiter::new(250.0 / 3600.0, 500.0),
+            refused: Episodes::default(),
+        }
+    }
+}
+
+impl OpenSignUps {
+    fn take(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        self.by_site.take(&community::site(ip), now)?;
+        let wide = community::wide(ip);
+        let taken = self
+            .by_wide_network
+            .take(&wide, now)
+            .and_then(|()| self.all.take(&(), now));
+        if taken.is_err() && self.refused.first((), now) {
+            tracing::warn!(
+                from = wide,
+                "open sign-ups come faster than this server takes them; more are asked to wait. Invites still work; if nobody expects this many, turn off COMVOIP_OPEN_SIGNUP"
+            );
+        }
+        taken
+    }
+}
+
+/// Refuses an open sign-up past [`OpenSignUps`]' bounds.
 fn limit_open(
     app: &App,
     peer: SocketAddr,
@@ -604,8 +646,8 @@ fn limit_open(
     }
     let ip = client_ip(app.config.behind_proxy, peer, headers);
     app.accounts
-        .open_by_network
-        .take(&community::prefix(ip), Instant::now())
+        .open
+        .take(ip, Instant::now())
         .map_err(Failure::limited)
 }
 
