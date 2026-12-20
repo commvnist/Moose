@@ -110,6 +110,18 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    /// Whether the server no longer orders this device's group: `page`, its
+    /// commits from the group's step on, names an earlier step, or a later
+    /// one that no commit leads to. So does a server put back to an older
+    /// backup.
+    fn server_lost(&self, page: &pb::Commits) -> bool {
+        let Some(at) = self.group.as_ref().map(Group::epoch) else {
+            return false;
+        };
+        let follows = page.commits.iter().any(|c| c.epoch == at);
+        page.epoch < at || (page.epoch > at && !follows)
+    }
+
     /// When this call's group next has something to do (Unix ms): no
     /// sooner than a refused commit's retry time. Without a group only the
     /// wait to be added counts: the other deadlines belong to a group and
@@ -608,15 +620,16 @@ impl Engine {
             return Ok(());
         };
         let call = self.calls.get_mut(&channel).expect("syncing a call");
+        let mut lost = call.server_lost(&page);
         let mut group = call.group.take();
         let sent = call.sent_commit.clone();
         let unordered = call.unordered;
         let mut moved = false;
         let mut refused = false;
-        let mut lost = false;
         let mut behind = false;
         let mut merged_own = false;
-        for commit in &page.commits {
+        let commits: &[_] = if lost { &[] } else { &page.commits };
+        for commit in commits {
             let Some(g) = group.as_mut() else { break };
             if commit.epoch < g.epoch() {
                 continue;

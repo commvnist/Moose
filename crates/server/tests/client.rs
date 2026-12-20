@@ -9409,6 +9409,13 @@ async fn put_back(server: TestServer, steps: i64) -> TestServer {
         .execute(&mut *db)
         .await
         .unwrap();
+    if steps > 0 {
+        let moved = "UPDATE call_groups SET epoch = epoch + $1, start_epoch = epoch + $1";
+        let done = sqlx::query(moved).bind(steps).execute(&mut *db);
+        done.await.unwrap();
+        let done = sqlx::query("DELETE FROM call_commits").execute(&mut *db);
+        done.await.unwrap();
+    }
     drop(db);
     server.restart_with(|_| {}).await
 }
@@ -9523,6 +9530,30 @@ async fn a_change_one_member_cannot_give_back_is_left_to_the_others() {
     assert!(b.heard("from a"), "{:?}", b.events);
     assert_eq!(a.double.relays, 1, "asked for again in vain");
     assert_eq!(told_of_restore(&a).last(), Some(&Restored::Over));
+}
+
+/// Two people stay in a call while the server goes back: to before it, or
+/// to a moment of it, with the steps of its group moved on.
+#[tokio::test]
+async fn a_call_is_set_up_again_once_the_server_went_back() {
+    for during in [false, true] {
+        println!("a backup made during the call: {during}");
+        let (server, _owner, mut a, _bob, mut b, voice) = call_with_bob().await;
+        if !during {
+            back_up(&server).await;
+        }
+        let before = both_in_call(&mut a, &mut b, voice).await;
+        if during {
+            back_up(&server).await;
+        }
+        let server = put_back(server, if during { 1 << 20 } else { 0 }).await;
+        let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
+        let room = [a.device_key(), b.device_key()];
+        let (epoch, keys) = alongside(&mut a, b.keys_for(voice, &room)).await;
+        assert!(!during || epoch >= before + (1 << 20), "{before}, {epoch}");
+        let same = alongside(&mut b, a.keys_for(voice, &room)).await;
+        assert_eq!(same, (epoch, keys));
+    }
 }
 
 /// Only texts are lost: nobody has anything to give back.
