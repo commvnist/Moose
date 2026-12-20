@@ -1697,7 +1697,7 @@ look_at_backups() {
     fi
     age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
     if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo moose backup. It says why if it can't."
-    else ok "The last backup is from $(backup_time "$DIR/backups/$last"). $(backups | wc -l) are kept, on this machine"; fi
+    else ok "The last backup is from $(backup_time "$DIR/backups/$last"). Kept on this machine: $(backups | wc -l)"; fi
 }
 
 look_at_settings() {

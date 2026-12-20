@@ -167,6 +167,11 @@ doesn't exist.
   version. It used to be the last three.
 - **A server whose database is gone doesn't start empty any more.** It says
   so, and which backup to put back.
+- **While a server starts, a browser shows "Back in a moment"** and opens the
+  app by itself, instead of an empty page.
+- **Logs are easier to read:** no colour codes, times you can read in
+  Caddy's lines too, and a few lines when the database goes away, where there
+  were several each second for as long as it was gone.
 
 ### Fixed
 
