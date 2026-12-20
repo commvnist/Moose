@@ -162,6 +162,18 @@ message Text {
   WebhookMark webhook = 40;
   // A command for a bot, which only the bot can open; `body` is empty.
   Command command = 41;
+  // What became of a conversation's call, for which this text stands: its
+  // body says the same in words, for apps that don't know the value. Sealed
+  // and sent as any text: the server isn't told what it is, though it can
+  // guess from its timing, since it sees who joins and leaves a call. An
+  // app shows a note only for a text of a conversation that is nothing more.
+  CallNote call = 110;
+}
+
+enum CallNote {
+  CALL_NOTE_NONE = 0;     // an ordinary text
+  CALL_NOTE_MISSED = 1;   // the sender called, and no one answered
+  CALL_NOTE_DECLINED = 2; // the sender declined the call they were rung for
 }
 
 message WebhookMark {

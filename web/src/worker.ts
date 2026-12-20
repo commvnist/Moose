@@ -78,6 +78,7 @@ import type {
   ConversationCall,
   Admission,
   CallEvent,
+  CallNote,
   Push,
   Badge,
   ChatMessage,
@@ -1717,6 +1718,7 @@ function addMessage(
     ...(m.shown ? { shown: m.shown } : {}),
     ...(m.webhook != null ? { webhook: m.webhook } : {}),
     ...(m.commandFor ? { commandFor: m.commandFor } : {}),
+    ...(m.call ? { call: m.call } : {}),
   };
   // Messages mostly arrive in order; insert the rare late one in place.
   let i = list.length;
@@ -1834,6 +1836,27 @@ type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" 
   edit: NonNullable<ChatMessage["edit"]> | null;
 };
 
+/// What a note of a call says to apps that don't know it: the first is
+/// sent, and any is recognised. Keep old ones when the words change.
+const NOTE_WORDS: Record<CallNote, string[]> = { missed: ["Missed call"], declined: ["Declined your call"] };
+
+/// Whether `m`, marked as `note`, is nothing more than that. A mark is only
+/// its sender's word, and a note is shown in place of the message: one that
+/// says or carries anything else shows as the message it is.
+function isNote(where: string, m: ArrivedMessage, note: CallNote): boolean {
+  return (
+    // A conversation's key; a community is kept by its host alone.
+    where.includes("/") &&
+    NOTE_WORDS[note].includes(m.text) &&
+    m.attachments.length === 0 &&
+    !m.thread &&
+    !m.title &&
+    m.replyTo === null &&
+    m.webhook == null &&
+    !m.commandFor
+  );
+}
+
 /// A message the engine opened: shown, and kept if it is new here. Answers
 /// it as kept, or null when it was already here. One asked for by id goes
 /// beside the channel's pages, and isn't kept.
@@ -1856,6 +1879,7 @@ function received(
     held: event.held ?? null,
     ...(event.webhook != null ? { webhook: event.webhook } : {}),
     ...(event.commandFor ? { commandFor: event.commandFor } : {}),
+    ...(event.call && isNote(where, event, event.call) ? { call: event.call } : {}),
     attachments: event.attachments.map((a) => ({
       blob: a.blob,
       name: a.name,
@@ -2728,8 +2752,9 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i];
       if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
-      // Reactions and edits change messages already counted.
-      if (m.sender === me || m.reaction || m.edit) continue;
+      // Reactions and edits change messages already counted; a call
+      // declined was told to its caller as it happened.
+      if (m.sender === me || m.reaction || m.edit || m.call === "declined") continue;
       if (m.mention === undefined && known) m.mention = k.session!.mentions_me(channel, m.sender, m.text, Date.now());
       badge ??= out.channels[channel] = { count: 0, mentions: 0 };
       badge.count += 1;
@@ -3375,6 +3400,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         {
           const kept = received(s.key, s, event);
           if (kept && !kept.reaction && !kept.edit) notifyOf(s.key, s, kept, true);
+          if (kept?.call === "declined" && !event.history) {
+            const mine = kept.sender === screen.view?.me;
+            postMessage({ type: "call", where: s.key, event: { type: "callDeclined", channel: kept.channel, mine, at: kept.serverTime * 1000 } } satisfies Push);
+          }
         }
         changed = true;
         break;
@@ -3949,6 +3978,7 @@ function conversationCall(view: View | null): ConversationCall | null {
   return {
     channel: channel.id,
     names: others.map((id) => names.get(id) ?? "Someone"),
+    address: community.members.find((m) => m.id === others[0])?.address,
     mine: channel.voice.some((p) => p.identity === view.me),
     startedAt: channel.callStarted,
     canConnect: channel.canConnect,
@@ -7633,6 +7663,27 @@ async function serve(request: Request): Promise<unknown> {
       if (c) flush(c);
       else if (s) afterSpace(spaceConn(hostOf(request.where))!, s);
       return null;
+    }
+    case "callNote": {
+      const s = findSpace(request.where);
+      if (!s?.session) throw new Problem("Not connected yet. Try again in a moment.");
+      // As for any message: nothing goes to someone whose keys changed
+      // until that is acknowledged.
+      if (keyChangeIn(request.where)?.hold) return null;
+      // A decline is for the call that rings now: one sent once the
+      // connection is back could end another.
+      if (request.note === "declined" && connOf(s)?.screen.connection !== "online") return null;
+      const text = NOTE_WORDS[request.note][0];
+      s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note }), Date.now());
+      afterSpace(spaceConn(hostOf(request.where))!, s);
+      push();
+      return null;
+    }
+    case "callNames": {
+      const c = conns.get(request.where);
+      const s = c ? null : findSpace(request.where);
+      const members = (c ?? s)?.screen.view?.community?.members ?? [];
+      return Object.fromEntries(members.map((m) => [m.id, { name: m.nickname || m.name, address: m.address }]));
     }
     case "init": {
       store = await Store.open();

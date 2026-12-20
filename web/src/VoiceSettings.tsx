@@ -4,6 +4,7 @@
 // quality of the sound and shared screens it sends.
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { canShareScreens } from "./call";
 import { APP } from "./name";
 import { desktop } from "./desktop";
 import { LevelMeter, levelShare } from "./micLevel";
@@ -349,6 +350,59 @@ function DeviceSelect({
         <small className="muted">Test your microphone to see names.</small>
       )}
     </div>
+  );
+}
+
+/// The devices and the shared screen's quality, short enough to open from
+/// a call's controls. Settings > Voice has the rest.
+export function CallDevices() {
+  const voice = useVoiceSettings();
+  const devices = useDevices(0);
+  const of = (kind: MediaDeviceKind) => devices.filter((d) => d.kind === kind && d.deviceId !== "");
+  const id = useId();
+  return (
+    <>
+      <DeviceSelect
+        label="Microphone"
+        kind="audioinput"
+        devices={of("audioinput")}
+        value={voice.microphone}
+        onChange={(microphone) => setVoiceSettings({ microphone })}
+      />
+      {canChooseSpeaker && (
+        <DeviceSelect
+          label="Speaker"
+          kind="audiooutput"
+          devices={of("audiooutput")}
+          value={voice.speaker}
+          onChange={(speaker) => setVoiceSettings({ speaker })}
+        />
+      )}
+      <DeviceSelect
+        label="Camera"
+        kind="videoinput"
+        devices={of("videoinput")}
+        value={voice.camera}
+        onChange={(camera) => setVoiceSettings({ camera })}
+      />
+      {canShareScreens && (
+        <div className="setting device-setting">
+          <label htmlFor={id}>
+            <strong>Screen sharing</strong>
+          </label>
+          <select id={id} aria-describedby={`${id}-about`} value={voice.screen} onChange={(e) => setVoiceSettings({ screen: e.target.value as ScreenQuality })}>
+            {SCREENS.map((s) => (
+              <option key={s.value} value={s.value}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+          <small id={`${id}-about`} className="muted">
+            {SCREENS.find((s) => s.value === voice.screen)?.about}
+          </small>
+        </div>
+      )}
+    </>
   );
 }
 

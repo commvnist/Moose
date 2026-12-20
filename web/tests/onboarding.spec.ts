@@ -2208,12 +2208,12 @@ test.describe.serial("a community from its setup link", () => {
 
     await owner.getByRole("button", { name: "Join Lounge" }).click();
     const ownerBar = owner.getByRole("region", { name: "Call" });
-    await expect(ownerBar).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(ownerBar).toContainText("Connected", { timeout: 30_000 });
     // Erin, not in the call, sees who is, by the server's word.
     await expect(inLounge(erin)).toContainText("Ada", { timeout: 30_000 });
 
     await erin.getByRole("button", { name: "Join Lounge" }).click();
-    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
     // Each hears the other: audio shows as speaking only where this
     // browser decrypted it with the key the call's group gave.
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
@@ -2385,7 +2385,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("button", { name: "Join Lounge" })).toBeDisabled({ timeout: 30_000 });
     await connect("Default");
     await erin.getByRole("button", { name: "Join Lounge" }).click();
-    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
 
     // Deafened, Erin plays nothing and is muted too; undeafened, her
@@ -2463,14 +2463,14 @@ test.describe.serial("a community from its setup link", () => {
     });
     await erin.getByRole("button", { name: "Call", exact: true }).click();
     const erinBar = erin.getByRole("region", { name: "Call" });
-    await expect(erinBar).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(erinBar).toContainText("Calling…", { timeout: 30_000 });
 
     const ring = (page: Page) => page.getByRole("region", { name: "Incoming call" });
-    await expect(ring(bea)).toContainText("Erin is calling Weekend plans", { timeout: 30_000 });
+    await expect(ring(bea)).toContainText("Erin is calling", { timeout: 30_000 });
     await screen(bea, "16-ringing");
-    await ring(bea).getByRole("button", { name: "Join" }).click();
+    await ring(bea).getByRole("button", { name: "Answer" }).click();
     await expect(ring(bea)).toHaveCount(0);
-    await expect(bea.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(bea.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
 
     // Each hears the other through Erin's server, which hosts the group.
     const people = (page: Page) => page.getByRole("list", { name: "In this call" });
@@ -2488,7 +2488,7 @@ test.describe.serial("a community from its setup link", () => {
       timeout: 30_000,
     });
     await erin.getByRole("button", { name: "Call", exact: true }).click();
-    await expect(erinBar).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(erinBar).toContainText("Calling…", { timeout: 30_000 });
     await expect(ring(bea)).toBeVisible({ timeout: 30_000 });
     await ring(bea).getByRole("button", { name: "Decline" }).click();
     await expect(ring(bea)).toHaveCount(0);
@@ -2497,6 +2497,10 @@ test.describe.serial("a community from its setup link", () => {
     await expect(bea.getByRole("button", { name: "Join the call" })).toBeVisible();
     await erin.getByRole("button", { name: "Leave call" }).click();
     await expect(bea.getByRole("button", { name: "Call", exact: true })).toBeVisible({ timeout: 30_000 });
+    // Nobody came, so the call leaves a line for those it rang for, and
+    // none did for the first, which Bea answered.
+    await expect(bea.getByText("Missed call from Erin")).toHaveCount(1, { timeout: 30_000 });
+    await expect(erin.getByText("You called. No one answered.")).toHaveCount(1);
 
     // Their direct conversation lives on Bea's server, which has no call
     // service here: calling there says so, and the connection carries on.
@@ -3869,10 +3873,10 @@ test("a conversation's call runs on the server nearest its callers, which admits
       },
     );
     await vera.page.getByRole("button", { name: "Call", exact: true }).click();
-    await expect(vera.page.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(vera.page.getByRole("region", { name: "Call" })).toContainText("Calling…", { timeout: 30_000 });
     const ring = hana.page.getByRole("region", { name: "Incoming call" });
-    await ring.getByRole("button", { name: "Join" }).click({ timeout: 30_000 });
-    await expect(hana.page.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await ring.getByRole("button", { name: "Answer" }).click({ timeout: 30_000 });
+    await expect(hana.page.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
 
     // Each hears the other, still only through the call's own keys.
     const people = (page: Page) => page.getByRole("list", { name: "In this call" });

@@ -1,14 +1,92 @@
-/* The call bar's additions, each person in a call, and Settings › Voice's
-   devices and level meter. Uses the theme's variables (styles.css). */
+/* No :has() here: with one that can match above the people, the browser works
+   out the whole page's styles again at each change of who speaks.
+
+   Calls: the bar, the pictures, who is in it, a call coming in, the line a
+   missed call leaves, and Settings › Voice's devices and level meter. */
+
+/* -- The call, or how it ended ---------------------------------------------- */
+
+.call-bar {
+  border-top: 1px solid var(--line);
+  padding: var(--space-12);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  background: var(--surface);
+}
+
+.call-words {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.call-words > small.muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .call-status-line {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  min-height: var(--height-28);
+}
+
+.call-words strong.connected {
+  color: var(--success);
+}
+
+.call-words strong.reconnecting {
+  color: var(--warning);
+}
+
+.call-live {
+  display: flex;
+  flex-direction: column;
+}
+
+.call-notice {
+  color: var(--success);
+}
+
+.call-hint {
+  color: var(--danger);
+  font-weight: var(--strong);
+}
+
+.call-stopped {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+}
+
+.call-stopped-words {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: var(--space-8);
 }
 
-.call-bar strong.reconnecting {
-  color: var(--danger);
+/* As wide as their words need, so that both fit beside each other. */
+.call-stopped .call-ways {
+  grid-auto-columns: auto;
+}
+
+.call-stopped .call-ways > button {
+  padding-inline: var(--space-4);
+  white-space: nowrap;
+}
+
+.call-sound {
+  margin-top: var(--space-8);
+  align-self: flex-start;
 }
 
 .call-details-toggle,
@@ -22,6 +100,13 @@
   min-width: 0;
 }
 
+.call-details-toggle {
+  flex: none;
+  gap: var(--space-8);
+  min-height: var(--height-28);
+  color: var(--muted);
+}
+
 @media (hover: hover) {
   .call-details-toggle:hover:not(:disabled),
   .person-name:hover:not(:disabled) {
@@ -29,31 +114,104 @@
   }
 }
 
-.person-name {
-  justify-content: flex-start;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+/* Every control as wide as the next, however narrow the list. */
+.call-controls {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: var(--space-4);
 }
 
-.call-notice {
-  color: var(--success);
+.call-control {
+  height: var(--height-36);
+  padding: 0;
+  border-radius: var(--corner-8);
+  border-color: transparent;
+  background: var(--sunken);
+  color: var(--text);
 }
 
-.call-hint {
+/* Muted or deafened: what others won't hear, or what this device won't. */
+.call-control[aria-pressed="true"] {
+  background: var(--danger-soft);
   color: var(--danger);
-  font-weight: var(--strong);
 }
 
-.call-sound {
-  margin-top: var(--space-8);
-  align-self: flex-start;
+/* The camera pressed is on, not silenced. */
+.call-control.camera[aria-pressed="true"] {
+  background: var(--chosen);
+  color: var(--accent-strong);
 }
 
 /* Sending with push to talk: the microphone lights up. */
 .call-control.talking {
   background: var(--success-soft);
   color: var(--success);
+}
+
+.call-control.leave {
+  background: var(--danger);
+  color: var(--on-danger);
+}
+
+@media (hover: hover) {
+  .call-control:hover:not(:disabled) {
+    background: var(--hover);
+  }
+
+  .call-control[aria-pressed="true"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 22%, var(--canvas));
+  }
+
+  .call-control.camera[aria-pressed="true"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 22%, var(--canvas));
+  }
+
+  .call-control.leave:hover:not(:disabled) {
+    background: var(--danger-strong);
+  }
+}
+
+/* Two ways on, as wide as each other. */
+.call-ways {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: var(--space-8);
+}
+
+.call-ways > button {
+  padding-inline: var(--space-8);
+}
+
+/* Beside each other, or under each other where large text needs it. */
+:is(.ringing, .ended) .call-ways {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr));
+}
+
+.popover.call-devices {
+  width: min(18rem, calc(100vw - var(--space-32)));
+  padding: var(--space-16);
+}
+
+.call-devices:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.call-devices .setting {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-4);
+  padding: 0;
+  border: none;
+}
+
+.call-devices .fine {
+  margin: 0;
 }
 
 /* Three rising bars; those past the quality are faint. */
@@ -95,7 +253,79 @@
   background: var(--danger);
 }
 
-.voice-people .person-marks {
+/* -- People ------------------------------------------------------------------- */
+
+.voice-channel {
+  flex: 1;
+  min-width: 0;
+}
+
+.voice-channel > .channel {
+  width: 100%;
+}
+
+/* Under the channel's name; two classes, to win over the sidebar's own
+   lists. */
+.voice-people,
+.sidebar .voice-people {
+  list-style: none;
+  margin: 0 0 var(--space-4) var(--space-24);
+  padding: 0;
+}
+
+.voice-people li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-height: var(--height-28);
+  padding: 0 var(--space-8);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  color: var(--muted);
+}
+
+.voice-people .avatar {
+  outline: 2px solid transparent;
+  outline-offset: 1px;
+}
+
+.voice-people li.speaking {
+  color: var(--text);
+}
+
+.voice-people li.speaking .avatar {
+  outline-color: var(--success);
+}
+
+.voice-people li.joining .avatar,
+.tile.joining > .avatar {
+  opacity: 0.6;
+}
+
+.person-plain {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.person-menu {
+  min-width: 0;
+  display: inline-flex;
+}
+
+.person-name {
+  justify-content: flex-start;
+  margin-inline: calc(-1 * var(--space-4));
+}
+
+.person-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.person-marks {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
@@ -104,12 +334,20 @@
 
 .person-muted {
   display: inline-flex;
+  flex: none;
   color: var(--danger);
 }
 
-.person-menu {
-  min-width: 0;
-  display: inline-flex;
+.pictured-count,
+.sidebar .pictured-count {
+  margin: 0 0 var(--space-4) var(--space-32);
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.sidebar .voice-people.pictured {
+  display: none;
 }
 
 .popover.person-panel {
@@ -125,6 +363,9 @@
 
 .person-panel .fine {
   margin: 0;
+}
+
+.fine.connection {
   display: flex;
   align-items: center;
   gap: var(--space-8);
@@ -152,10 +393,564 @@
   width: 100%;
 }
 
+/* -- The pictures --------------------------------------------------------------- */
+
+.call-side {
+  display: contents;
+}
+
+/* In a row above the conversation, while no one shows anything. */
+.call-people {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+  margin: 0;
+  padding: var(--space-8);
+  max-height: 25dvh;
+  overflow: auto;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.call-people li {
+  max-width: 100%;
+}
+
+.call-people.community {
+  display: none;
+}
+
+/* It gives way before the last messages and the composer do. */
+.call-stage {
+  flex: 0 1 auto;
+  min-height: 11rem;
+  display: flex;
+  flex-direction: column;
+  height: 55dvh;
+  background: var(--sunken);
+  border-bottom: 1px solid var(--line);
+}
+
+.conversation[data-pictures] .messages {
+  min-height: 7rem;
+}
+
+.call-stage.hidden-pictures {
+  flex: none;
+  min-height: 0;
+  height: auto;
+}
+
+.stage-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-8) var(--space-4) var(--space-16);
+}
+
+.stage-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-8);
+  white-space: nowrap;
+}
+
+.stage-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage-title small {
+  flex: none;
+}
+
+.stage-button {
+  flex: none;
+  min-height: var(--height-28);
+  padding: 0 var(--space-8);
+  border-color: transparent;
+  background: none;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+@media (hover: hover) {
+  .stage-button:hover:not(:disabled) {
+    background: var(--hover);
+  }
+}
+
+/* The measured box: its size sets the tiles' own and how many stand in a
+   row (tiles.ts); a last row that isn't full stands in the middle. */
+.pictures {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: 0 var(--space-8) var(--space-8);
+  overflow: auto;
+}
+
+.tiles {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-content: safe center;
+  gap: var(--space-8);
+  min-height: 100%;
+  margin-inline: auto;
+}
+
+.pictures.with-large {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: var(--space-8);
+  overflow: hidden;
+}
+
+.with-large > .tiles {
+  flex-wrap: nowrap;
+  width: 100%;
+  justify-content: safe center;
+  min-height: 0;
+  overflow: auto;
+}
+
+.with-large > .tiles > .tile {
+  flex: none;
+  width: 9rem;
+}
+
+/* Wide enough: the others stand beside the large one. */
+.pictures.beside {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr) auto;
+}
+
+.beside > .tiles {
+  flex-direction: column;
+  width: 12rem;
+}
+
+.beside > .tiles > .tile {
+  width: 100%;
+}
+
+.tile {
+  position: relative;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  min-width: 0;
+  border-radius: var(--corner-8);
+  overflow: hidden;
+  background: color-mix(in srgb, var(--muted) 22%, var(--sunken));
+  container-type: inline-size;
+}
+
+/* The face leaves room for the name under it. */
+@container (max-width: 10rem) {
+  .tile > .avatar.large {
+    width: var(--height-36);
+    height: var(--height-36);
+    margin-bottom: var(--space-16);
+    font-size: var(--text-md);
+    line-height: var(--line-md);
+  }
+}
+
+.tile.large {
+  aspect-ratio: auto;
+  min-height: 0;
+}
+
+.tile.video {
+  background: var(--stage);
+}
+
+/* Over the picture, so it shows and nothing moves. */
+.tile.speaking::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 3px solid var(--success);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.tile > video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tile.large > video,
+.tile.screen > video,
+.tile > video.upright {
+  object-fit: contain;
+}
+
+.tile > video.mirrored {
+  transform: scaleX(-1);
+}
+
+.tile-cover,
+.tile-cover:hover:not(:disabled) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: none;
+  border-radius: inherit;
+  background: none;
+}
+
+.tile-cover:active:not(:disabled) {
+  scale: 1;
+}
+
+.tile-cover:focus-visible {
+  outline-offset: -3px;
+}
+
+.tile > figcaption,
+.speaker-name {
+  position: absolute;
+  left: var(--space-4);
+  bottom: var(--space-4);
+  max-width: calc(100% - var(--space-8));
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: var(--space-24);
+  padding: 0 var(--space-8);
+  border-radius: var(--corner-6);
+  background: var(--veil);
+  color: var(--on-veil);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+.tile .person-name {
+  min-height: var(--space-24);
+  min-width: var(--space-24);
+}
+
+.tile .person-muted {
+  color: inherit;
+}
+
+@media (hover: hover) {
+  .tile .person-name:hover:not(:disabled) {
+    background: none;
+    text-decoration: underline;
+  }
+}
+
+.speaker-name {
+  left: var(--space-8);
+  top: var(--space-8);
+  bottom: auto;
+  outline: 2px solid var(--success);
+}
+
+/* Over everything the app shows but dialogs, panels and a call coming in. */
+.call-stage.whole {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  height: auto;
+  border: none;
+  visibility: visible;
+}
+
+:root[data-call="whole"] #root {
+  visibility: hidden;
+}
+
+.stage-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-16);
+  padding: var(--space-8) var(--space-16) var(--space-12);
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.stage-foot .call-controls {
+  flex: none;
+  grid-auto-columns: 3rem;
+}
+
+/* One pane: the call above what is open, and only its bar while writing. */
+@media (max-width: 37.5em), (max-height: 31.25em) and (max-width: 62.5em) {
+  .pane-call.one-pane-only {
+    display: block;
+    flex: none;
+  }
+
+  .pane-call .call-bar {
+    border-top: none;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .call-stage {
+    height: 42dvh;
+  }
+
+  .call-people.community {
+    display: flex;
+  }
+
+  .sidebar .voice-people.pictured {
+    display: block;
+  }
+
+  .pictured-count,
+  .sidebar .pictured-count {
+    display: none;
+  }
+
+  .conversation[data-writing] :is(.call-stage, .call-people) {
+    display: none;
+  }
+
+  .with-large > .tiles > .tile {
+    width: 6.5rem;
+  }
+}
+
+@media (max-width: 37.5em) {
+  .stage-foot {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-8);
+  }
+
+  .stage-foot .call-controls {
+    grid-auto-columns: minmax(0, 1fr);
+  }
+}
+
+/* A phone on its side: the pictures beside the conversation, in the half
+   it leaves them. */
+@media (max-height: 31.25em) and (min-width: 37.5em) and (max-width: 62.5em) {
+  .conversation[data-pictures]:not([data-writing]) {
+    position: relative;
+    width: 50%;
+    justify-self: end;
+    overflow: visible;
+  }
+
+  .conversation[data-pictures]:not([data-writing]) > .call-side {
+    position: absolute;
+    inset: 0 100% 0 auto;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--line);
+  }
+
+  .conversation[data-pictures] .messages {
+    min-height: 0;
+  }
+
+  .call-side > .call-stage:not(.hidden-pictures) {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+  }
+}
+
+/* -- Starting and answering ------------------------------------------------------ */
+
+.call-start {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.call-start button:not(.icon-button) {
+  padding: var(--space-4) var(--space-12);
+}
+
+.call-status {
+  color: var(--success);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
+}
+
+.in-call {
+  margin-left: auto;
+  color: var(--success);
+  display: inline-flex;
+}
+
+button.primary.accept {
+  background: var(--success);
+  border-color: var(--success);
+  color: var(--on-success);
+}
+
+@media (hover: hover) {
+  button.primary.accept:hover:not(:disabled) {
+    background: var(--success-strong);
+    border-color: var(--success-strong);
+  }
+}
+
+/* Above the composer, whose height it is told (Ringing.tsx). */
+.ringing {
+  position: fixed;
+  right: var(--space-16);
+  bottom: calc(var(--space-16) + var(--clear, 0px));
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  width: min(20rem, calc(100vw - var(--space-32)));
+  max-height: calc(100dvh - var(--space-32));
+  overflow: auto;
+  padding: var(--space-16);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-12);
+  box-shadow: var(--shadow-overlay);
+  visibility: visible;
+}
+
+/* Whom a message names is picked over the card. */
+.composer .mention-picker {
+  z-index: 51;
+}
+
+.ringing-who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-12);
+}
+
+/* Under the picture where large text leaves no room beside it. */
+.ringing-who > div {
+  flex: 1 1 7rem;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A long name leaves room for the answer. */
+.ringing-who :is(strong, .muted) {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.ringing[data-low] .avatar {
+  display: none;
+}
+
+.ringing .fine {
+  margin: 0;
+}
+
+.ringing .call-ways > button {
+  min-height: var(--height-44);
+}
+
+@media (max-width: 37.5em) {
+  .ringing {
+    width: auto;
+    left: var(--space-16);
+  }
+
+  /* The button says it. */
+  .call-start .call-status {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ringing .avatar {
+    animation: ring-pulse 1500ms ease-in-out infinite;
+  }
+}
+
+@keyframes ring-pulse {
+  50% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--success) 25%, transparent);
+  }
+}
+
+/* -- The line a call leaves ------------------------------------------------------- */
+
+.call-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-8);
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.call-line > span {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: calc(100% - var(--space-24));
+  overflow-wrap: anywhere;
+}
+
+/* Nothing to do with a message shows nothing. */
+.message .message-actions:empty {
+  display: none;
+}
+
+/* As high as the words, so a line is as high with it as without, and the
+   log keeps still as calls come and go; pressed over more than it shows. */
+.call-line > .link {
+  position: relative;
+  min-height: 0;
+  padding: 0;
+  font: inherit;
+  font-weight: var(--strong);
+}
+
+.call-line > .link::after {
+  content: "";
+  position: absolute;
+  inset: calc((var(--line-sm) - var(--height-44)) / 2) calc(0px - var(--space-8));
+}
+
+.call-line.missed > :is(.icon, span) {
+  color: var(--danger);
+}
+
+.call-line.missed > span {
+  font-weight: var(--strong);
+}
+
 /* Settings › Voice: device pickers and the microphone test. */
 .device-setting select {
   max-width: 100%;
   min-width: 11.25rem;
+}
+
+.call-devices .device-setting select {
+  width: 100%;
+  min-width: 0;
 }
 
 .level-meter {

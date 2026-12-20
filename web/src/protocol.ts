@@ -68,6 +68,11 @@ export type Request =
   | { op: "joinCall"; where: string; channel: number }
   | { op: "callRoom"; where: string; channel: number; devices: string[] }
   | { op: "leaveCall"; where: string; channel: number }
+  /// Leaves a line in a conversation for its call: that this account
+  /// called and no one answered, or declined the call it was rung for.
+  | { op: "callNote"; where: string; channel: number; note: CallNote }
+  /// The names of the people at `where` (as in CallEvent), by hex identity.
+  | { op: "callNames"; where: string }
   /// An invite's community; `host` names another server than this one.
   | { op: "preview"; inviteCode: string; host?: string }
   | { op: "passkeyStart"; displayName: string; admission: Admission; communityName?: string }
@@ -623,7 +628,14 @@ export interface ChatMessage {
   webhook?: number | null;
   /// A command for this bot (hex), which only the bot can read.
   commandFor?: string | null;
+  /// A conversation's call it stands for, from its sender: shown as a
+  /// line of its own in place of `text`, which says the same in words.
+  call?: CallNote | null;
 }
+
+/// What became of a call: no one answered its sender, or its sender
+/// declined it.
+export type CallNote = "missed" | "declined";
 
 /// Unread messages in a channel, and how many of them mention this member.
 export interface Badge {
@@ -877,8 +889,10 @@ export interface ConversationTab {
 export interface ConversationCall {
   /// The text channel the call belongs to.
   channel: number;
-  /// Who is in it, other than this account, by name.
+  /// Who is in it, other than this account, by name, and the first one's
+  /// address.
   names: string[];
+  address?: string;
   /// This account is in it, on any device.
   mine: boolean;
   /// As Channel.callStarted.
@@ -994,7 +1008,10 @@ export type CallEvent =
       removed: string[];
     }
   | { type: "callUnentitled"; channel: number; devices: string[] }
-  | { type: "callLeft"; channel: number; message: string };
+  | { type: "callLeft"; channel: number; message: string }
+  /// Someone declined the conversation's call; `mine`: this account, on any
+  /// of its devices. `at`: when, by the server's clock (Unix ms).
+  | { type: "callDeclined"; channel: number; mine: boolean; at: number };
 
 export type Push =
   | { type: "screen"; screen: Screen }
