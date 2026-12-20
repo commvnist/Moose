@@ -56,16 +56,17 @@
 	}
 	handle {
 		# Every server process (COMVOIP_PROCESSES in .env) answers under
-		# one name. A process cut off from the others
-		# answers 503, and is passed over for 10 seconds while its
-		# clients reconnect to another.
+		# one name. A request that can't reach the one chosen, as while it
+		# restarts, is tried again for 5 seconds. A process cut off from
+		# the others answers apps' connections with 503, and the app
+		# connects again. No process is passed over after a failure
+		# (fail_duration): not every failure Caddy counts is the server's,
+		# and with a single process that would turn everyone away.
 		reverse_proxy {
 			dynamic a comvoipd 8080 {
 				refresh 5s
 			}
 			lb_try_duration 5s
-			fail_duration 10s
-			unhealthy_status 503
 		}
 	}
 }
