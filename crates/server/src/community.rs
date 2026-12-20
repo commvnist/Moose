@@ -2668,6 +2668,11 @@ impl CommunityService {
                 .execute(&mut *tx)
                 .await
                 .map_err(ServerError::from)?;
+            if let Some(here) = &self.here {
+                db::set_setting(&mut *tx, db::DOMAIN, here.to_string().as_bytes())
+                    .await
+                    .map_err(ServerError::from)?;
+            }
         }
         if let Some((device, p)) = packages {
             store_key_packages(

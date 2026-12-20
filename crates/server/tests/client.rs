@@ -771,6 +771,13 @@ fn joining() -> Intent {
 #[tokio::test]
 async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     let (server, owner, mut owner_peer, general) = set_up().await;
+    // From here on the server's name can't change, without waiting for its
+    // next start.
+    let name = comvoip_server::db::setting(&server.pool, comvoip_server::db::DOMAIN).await;
+    assert_eq!(
+        name.unwrap(),
+        Some(server.app.config.domain.to_string().into_bytes())
+    );
     // The log holds placeholders for channel names, which members see
     // sealed beside them; the community's own name stays plain for its
     // invite page.

@@ -99,11 +99,15 @@ pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx:
         .await
 }
 
-pub async fn set_setting(pool: &PgPool, name: &str, value: &[u8]) -> Result<(), sqlx::Error> {
+pub async fn set_setting(
+    to: impl sqlx::PgExecutor<'_>,
+    name: &str,
+    value: &[u8],
+) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO server_settings (name, value) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET value = $2")
         .bind(name)
         .bind(value)
-        .execute(pool)
+        .execute(to)
         .await?;
     Ok(())
 }
@@ -122,6 +126,10 @@ pub async fn settled(pool: &PgPool, name: &str, first: &[u8]) -> Result<Vec<u8>,
         .await
 }
 
+/// The setting that holds the server's name, from the moment its community
+/// is founded.
+pub const DOMAIN: &str = "domain";
+
 /// Refuses a name other than the one this database's community was set up
 /// under: its members' accounts, links and passkeys carry that name, so
 /// under another they'd all be stranded. A server set up before the name
@@ -130,8 +138,7 @@ pub async fn keep_domain(
     pool: &PgPool,
     domain: &comvoip_core::address::Host,
 ) -> Result<(), ServerError> {
-    const NAME: &str = "domain";
-    if let Some(stored) = setting(pool, NAME).await? {
+    if let Some(stored) = setting(pool, DOMAIN).await? {
         let stored = String::from_utf8_lossy(&stored);
         if *stored != domain.to_string() {
             return Err(ServerError::Config(format!(
@@ -146,7 +153,7 @@ pub async fn keep_domain(
             .fetch_one(pool)
             .await?;
     if set_up {
-        set_setting(pool, NAME, domain.to_string().as_bytes()).await?;
+        set_setting(pool, DOMAIN, domain.to_string().as_bytes()).await?;
     }
     Ok(())
 }
