@@ -188,7 +188,9 @@ export type Request =
   /// Answers how many messages it deleted; what couldn't be done after the
   /// removal itself is said on the screen.
   | { op: "remove"; removal: Removal }
-  | { op: "audit" }
+  /// Answers an `AuditPage`: the newest `limit` entries, of one kind and
+  /// done by or to one person where those are given.
+  | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
   | { op: "recoverySaved" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
@@ -615,6 +617,34 @@ export interface Role {
   mentionable: boolean;
 }
 
+/// What an entry of the audit log did, in the order it reads.
+export type AuditPart =
+  | string
+  | { name: string }
+  | { member: string; name: string | null }
+  | { permissions: number }
+  | { until: number }
+  | { seconds: number };
+
+export type AuditKind = "people" | "channels" | "roles" | "messages" | "community" | "devices";
+
+export interface AuditLine {
+  sequence: number;
+  author: string;
+  authorName: string | null;
+  /// Unix seconds.
+  time: number;
+  kind: AuditKind;
+  parts: AuditPart[];
+  reason: string | null;
+}
+
+export interface AuditPage {
+  entries: AuditLine[];
+  more: boolean;
+}
+
+/// What the app itself looks up in the log.
 export interface AuditEntry {
   sequence: number;
   author: string;

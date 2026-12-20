@@ -519,7 +519,7 @@ pub fn overwrites(c: &Community, channel: u64) -> Vec<Value> {
 }
 
 /// The identity key a bot card's document names.
-fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
+pub(crate) fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
     let card = pb::BotCard::decode(card?.body.as_slice()).ok()?;
     let document = pb::IdentityDocument::decode(card.identity_document?.body.as_slice()).ok()?;
     Some(document.identity_key)

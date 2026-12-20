@@ -367,9 +367,8 @@ pub fn invite_code_hash(code: &[u8]) -> Hash {
 }
 
 /// The first byte of an invite code made for an invite with a code key:
-/// this byte and 16 random ones. Apps from 0.3.0 make such codes only
-/// where servers keep copies of the community, whose log apps before 0.3.0
-/// can't follow anyway (design 0002, "Older apps"). A joiner proves a code
+/// this byte and 16 random ones. Every app makes such codes now; apps
+/// before 0.3.0 can't follow a log that holds one. A joiner proves a code
 /// only where the server's head says its invite has a key, and shows any
 /// other, whatever its form, since apps before 0.3.0 replay no proof.
 pub const PROVEN_CODE_TAG: u8 = 1;

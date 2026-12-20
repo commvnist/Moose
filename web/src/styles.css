@@ -1176,7 +1176,7 @@ button.primary.danger {
 /* Two short fields side by side, equally wide. */
 .field-pair {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-12);
 }
 
@@ -1593,11 +1593,7 @@ label.toggle > span:not(.role-tag) {
 }
 
 .audit li {
-  display: flex;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-  align-items: baseline;
-  padding: var(--space-4) 0;
+  padding: var(--space-8) 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -1605,8 +1601,12 @@ label.toggle > span:not(.role-tag) {
   border-bottom: none;
 }
 
+.audit p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .audit time {
-  margin-left: auto;
   font-size: var(--text-xs);
   line-height: var(--line-xs);
 }

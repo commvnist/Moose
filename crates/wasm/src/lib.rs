@@ -37,6 +37,7 @@ use opaque_ke::{
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
+mod audit;
 mod inbox;
 mod manage;
 mod servers;
@@ -2007,8 +2008,20 @@ impl Session {
         Value::from(list.unwrap_or_default()).to_string()
     }
 
-    /// The audit log, newest first, as JSON (see [`manage::audit`]); built
-    /// only when asked for, since it reads up to 200 entries.
+    /// The audit log in sentences, newest first, as JSON (see
+    /// [`audit::read`]): the newest `limit` entries, of one
+    /// `kind`, and done by or to `person` (hex) where those are given.
+    pub fn audit_log(&self, person: Option<String>, kind: Option<String>, limit: u32) -> String {
+        let query = audit::Query {
+            person,
+            kind,
+            limit: limit as usize,
+        };
+        audit::read(self.engine.log(), self.engine.names_key().as_ref(), &query).to_string()
+    }
+
+    /// The newest 200 entries by kind, as JSON (see [`manage::audit`]), for
+    /// what the app itself looks up in the log.
     pub fn audit(&self) -> String {
         let names = self.names();
         Value::Array(manage::audit(self.engine.log(), &names)).to_string()

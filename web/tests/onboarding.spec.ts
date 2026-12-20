@@ -1334,11 +1334,11 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Community settings" }).click();
     await owner.getByRole("button", { name: "Audit log", exact: true }).click();
     const audit = owner.getByRole("list", { name: "Audit log" });
-    await expect(audit).toContainText("Ada created a category");
-    await expect(audit).toContainText("Ada created a role");
-    await expect(audit).toContainText("Ada changed the roles of Erin");
-    await expect(audit).toContainText("Ada changed a channel's permissions");
-    await expect(audit).toContainText("Ada kicked Erin");
+    await expect(audit).toContainText("Ada made the category ");
+    await expect(audit).toContainText("Ada made the role ");
+    await expect(audit).toContainText("Ada gave Erin the role ");
+    await expect(audit).toContainText(/Ada in #.+, for .+: (allowed|denied)/);
+    await expect(audit).toContainText("Ada removed Erin");
     await expect(audit).toContainText("Ada deleted a message");
     await screen(owner, "7-audit");
     await owner.getByRole("button", { name: "Close" }).click();
@@ -6979,7 +6979,7 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await page.getByRole("button", { name: "Community settings" }).click();
     await page.getByRole("button", { name: "Audit log", exact: true }).click();
     await expect(page.getByRole("list", { name: "Audit log" })).toContainText("added the bot");
-    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("created a webhook");
+    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("made the webhook");
     await context.close();
   } finally {
     bot?.stdin?.end();

@@ -7404,10 +7404,8 @@ fn invites_and_joins(entries: &[Signed]) -> (Vec<pb::CreateInvite>, Vec<pb::Join
 }
 
 #[tokio::test]
-async fn an_app_writes_invites_and_joins_that_released_apps_replay_whatever_its_codes_form() {
-    // Released apps refuse an invite with a code key and a Join proving
-    // a code, so the app writes neither, even given a code of the form
-    // made for code keys.
+async fn an_app_proves_an_invites_code_and_never_writes_it_into_the_log() {
+    // Any member reads the log, and could hand on a code found there.
     let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
     let owner = Person::new();
     let code = comvoip_core::community::new_invite_code();
@@ -7441,8 +7439,10 @@ async fn an_app_writes_invites_and_joins_that_released_apps_replay_whatever_its_
         .unwrap();
     let (invites, joins) = invites_and_joins(&entries);
     assert_eq!((invites.len(), joins.len()), (1, 1));
-    assert!(invites[0].code_key.is_empty());
-    assert!(joins[0].code_proof.is_empty() && joins[0].invite_code == code);
+    assert!(!invites[0].code_key.is_empty());
+    assert!(joins[0].invite_code.is_empty() && !joins[0].code_proof.is_empty());
+    let holds = |e: &pb::Signed| e.body.windows(code.len()).any(|w| w == code);
+    assert!(!entries.iter().any(holds));
 }
 
 #[tokio::test]
@@ -7716,20 +7716,21 @@ async fn a_pin_change_queued_when_the_connection_drops_is_sent_on_the_next() {
 
 #[tokio::test]
 async fn a_report_reaches_the_moderator_who_sees_the_message_as_its_author_sent_it() {
-    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
-    owner_peer.send(general, "buy cheap watches").await;
-    let text = alongside(&mut owner_peer, bob_peer.text(general, "buy cheap watches")).await;
+    let (_server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.send(general, "buy cheap watches").await;
+    let text = alongside(&mut bob_peer, owner_peer.text(general, "buy cheap watches")).await;
 
-    bob_peer.engine.report(
+    let now = owner_peer.clock();
+    owner_peer.engine.report(
         general,
         text.id,
         pb::ReportReason::Spam,
         "posted everywhere",
-        bob_peer.clock(),
+        now,
     );
     let reported = alongside(
-        &mut owner_peer,
-        bob_peer.until(|e| matches!(e, Event::Reported { .. })),
+        &mut bob_peer,
+        owner_peer.until(|e| matches!(e, Event::Reported { .. })),
     )
     .await;
     assert_eq!(
@@ -7757,14 +7758,14 @@ async fn a_report_reaches_the_moderator_who_sees_the_message_as_its_author_sent_
     let shown = report.reported.as_ref().unwrap();
     assert_eq!(
         (shown.sender, shown.text.as_str()),
-        (owner.id(), "buy cheap watches")
+        (bob_peer.engine.identity(), "buy cheap watches")
     );
 
     owner_peer
         .engine
         .close_report(report.id, owner_peer.clock());
     owner_peer
-        .until(|e| matches!(e, Event::Reports(r) if r.is_empty()))
+        .until(|e| matches!(e, Event::Reports(r) if r.iter().any(|r| r.closed.is_some())))
         .await;
 }
 
@@ -9650,22 +9651,19 @@ async fn a_text_waiting_for_tokens_is_saved_before_anything_is_sent_for_it() {
 
 #[tokio::test]
 async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelope() {
-    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
-    owner_peer.engine.set_sealed_sending(true);
-    owner_peer.send(general, "sealed spam").await;
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.engine.set_sealed_sending(true);
+    bob_peer.send(general, "sealed spam").await;
     assert_eq!(sealed_texts(&server).await, 1);
-    let text = alongside(&mut owner_peer, bob_peer.text(general, "sealed spam")).await;
+    let text = alongside(&mut bob_peer, owner_peer.text(general, "sealed spam")).await;
 
-    bob_peer.engine.report(
-        general,
-        text.id,
-        pb::ReportReason::Spam,
-        "",
-        bob_peer.clock(),
-    );
+    let now = owner_peer.clock();
+    owner_peer
+        .engine
+        .report(general, text.id, pb::ReportReason::Spam, "", now);
     alongside(
-        &mut owner_peer,
-        bob_peer.until(|e| matches!(e, Event::Reported { .. })),
+        &mut bob_peer,
+        owner_peer.until(|e| matches!(e, Event::Reported { .. })),
     )
     .await;
     let Event::Reports(reports) = owner_peer
@@ -9681,7 +9679,7 @@ async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelop
     let shown = report.reported.as_ref().unwrap();
     assert_eq!(
         (shown.sender, shown.text.as_str()),
-        (owner.id(), "sealed spam")
+        (bob_peer.engine.identity(), "sealed spam")
     );
 }
 

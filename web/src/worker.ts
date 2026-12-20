@@ -76,6 +76,7 @@ import { plain } from "./markdown";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
   AuditEntry,
+  AuditPage,
   Action,
   Invite,
   CommunityCopies,
@@ -10776,8 +10777,17 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return deleted;
     }
-    case "audit":
-      return JSON.parse(engineOf(shown())!.audit()) as unknown;
+    case "audit": {
+      const engine = engineOf(shown())!;
+      const page = JSON.parse(engine.audit_log(request.person, request.kind, request.limit)) as AuditPage;
+      const name = (id: string) => engine.name_of(id) ?? null;
+      page.entries = page.entries.map((e) => ({
+        ...e,
+        authorName: name(e.author),
+        parts: e.parts.map((p) => (typeof p !== "string" && "member" in p ? { ...p, name: name(p.member) } : p)),
+      }));
+      return page;
+    }
     case "signInPasskeyStart": {
       const started = await api<{ ceremony: string; options: unknown }>("/v1/account/passkey/login/start", {});
       signInCeremony = started.ceremony;

@@ -1,14 +1,15 @@
-// Managing a community: channels and categories, roles, members,
-// bans and the audit log. Who sees a channel is in Access.tsx, invites are
-// in Invites.tsx. Every change goes to the
+// Managing a community: channels and categories, roles, members and
+// bans. Who sees a channel is in Access.tsx, invites are in
+// Invites.tsx, the audit log in Audit.tsx. Every change goes to the
 // worker as an action; the worker signs it and the community applies it
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
 
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
-import { full, time } from "./dates";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { time } from "./dates";
 import { Client } from "./client";
 import { Access } from "./Access";
+import { Audit } from "./Audit";
 import { CopyLink, Invites } from "./Invites";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
@@ -24,7 +25,6 @@ import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
 import type {
   Action,
-  AuditEntry,
   AutomodRule,
   BotCard,
   Category,
@@ -1353,38 +1353,6 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
         )}
       </Add>
     </div>
-  );
-}
-
-function Audit({ client, community }: { client: Client; community: Community }) {
-  const [entries, setEntries] = useState<AuditEntry[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // Read again whenever the community changes while the log is open.
-  useEffect(() => {
-    client
-      .request<AuditEntry[]>({ op: "audit" })
-      .then(setEntries)
-      .catch((e: Error) => setError(e.message));
-  }, [client, community]);
-  const who = (id: string | undefined, name: string | null | undefined) => {
-    if (!id) return "";
-    const m = community.members.find((x) => x.id === id);
-    return m ? m.nickname || m.name : (name ?? `someone (${id.slice(0, 8)})`);
-  };
-  if (error) return <Notice kind="error">{error}</Notice>;
-  if (!entries) return <p className="muted">Loading…</p>;
-  return (
-    <ol className="audit plain" aria-label="Audit log">
-      {entries.map((e) => (
-        <li key={e.sequence}>
-          <strong>{who(e.author, e.authorName)}</strong> {e.kind}
-          {e.target && <strong> {who(e.target, e.targetName)}</strong>}
-          <time className="muted" dateTime={new Date(e.time * 1000).toISOString()} title={full(e.time)}>
-            {time(e.time)}
-          </time>
-        </li>
-      ))}
-    </ol>
   );
 }
 
