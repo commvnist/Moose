@@ -151,6 +151,9 @@ doesn't exist.
   The bell in a thread turns it on or off there.
 - **Write to a fellow member from their card:** "Message" for a friend, else
   "Add friend". Their picture and name beside a message open the card.
+- **It opens where you left it:** the same channel or conversation, which
+  your device keeps sealed. The browser's back and forward move between the
+  places you were in; on a phone, back leads from a channel to the list.
 - **Sign out of this device,** under Settings › Account or Devices. It says
   what is deleted here and what stays, offers to save a recovery key only
   this device has, and takes the device off your account's list.

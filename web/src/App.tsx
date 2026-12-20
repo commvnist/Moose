@@ -16,7 +16,9 @@ import { CallBack, CallButton, placeOf, VoiceChannel } from "./calls/CallStart";
 import { calls, useCallSounds, useInCall } from "./calls/live";
 import { Ringing } from "./calls/Ringing";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
-import { Keyboard, useChannelKeys, useWantedChannel } from "./Keyboard";
+import { seedSteps, useOnePane, usePlace } from "./steps";
+import { stepAtStart, useBack } from "./ui/back";
+import { Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
 import { APP } from "./name";
 import { passwordProblem } from "./password";
@@ -117,6 +119,7 @@ import type {
   CustomEmoji,
   HomeScreen,
   InitReply,
+  Opened,
   KeyChange,
   LinkPreview,
   LockState,
@@ -189,7 +192,7 @@ function route(): Route {
 /// Leaves a link's secret out of the address bar and history once it has
 /// done its job.
 function forgetLink() {
-  history.replaceState(null, "", "/");
+  history.replaceState(history.state, "", "/");
 }
 
 export function App() {
@@ -215,12 +218,13 @@ export function App() {
       setScreen(null);
     });
     client
-      .request<InitReply>({ op: "init" })
+      .request<InitReply>({ op: "init", step: stepAtStart() })
       .then((r) => {
         if ("locked" in r) {
           setLocked(r.locked);
           return;
         }
+        if (r.kept) seedSteps(r.kept);
         setAccount(r.account);
         setArrived(r.account);
         if (!r.account) {
@@ -785,8 +789,9 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   const noun = locked.pin ? (digits ? "PIN" : "passphrase") : "passkey";
   const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string }) =>
     client
-      .request<{ account: boolean; wrongTries: number; totalTries: number }>(request)
+      .request<Opened & { wrongTries: number; totalTries: number }>(request)
       .then((r) => {
+        if (r.kept) seedSteps(r.kept);
         if (r.wrongTries === 0 && r.totalTries < WARN_TRIES) return onOpen(r.account);
         setBusy(false);
         setWarned({
@@ -1690,7 +1695,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     [community, manageChannels],
   );
   const firstText = groups.flatMap((g) => g.channels).find((c) => c.kind === "text");
-  const [selected, setSelected] = useState<number | null>(null);
+  const [selected, setSelected] = useState<number | null>(() => lastChannel.get(screen.host) ?? null);
   // On a screen with room for one pane, which one shows (see `.app[data-pane]`).
   const [pane, setPane] = useState<Pane>("main");
   const paneApp = usePaneFocus(pane);
@@ -1717,6 +1722,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const onSearch = useCallback(() => setOpen({ dialog: "search" }), []);
   const onPerson = useCallback((id: string) => setOpen({ dialog: "member", id }), []);
   useWantedChannel(screen.host, showChannel);
+  usePlace(channel ? { host: screen.host, channel: channel.id } : null);
+  useBack(useOnePane() && pane === "main", () => setPane("list"));
+  useBack(thread !== null, () => setThread(null));
   useTitle(community ? (channel ? `#${channel.name} · ${community.name}` : community.name) : null, unreadCount(screen));
   useChannelKeys(
     useMemo(() => groups.flatMap((g) => g.channels).filter((c) => c.kind === "text").map((c) => c.id), [groups]),
@@ -3750,6 +3758,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   useEffect(() => {
     if (openKey) setPane("main");
   }, [openKey]);
+  usePlace({ conversation: openKey ?? null });
+  useBack(useOnePane() && pane === "main", () => setPane("list"));
   const show = (conversation: string) => {
     setPane("main");
     void client.request({ op: "home", conversation });

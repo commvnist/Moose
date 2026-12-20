@@ -10,7 +10,7 @@
 // Argon2id), so a copy opens nothing without it (docs/design/0003).
 
 import type { PlaceEntry } from "./levels";
-import type { ChatMessage, Draft, FileInfo, PendingMessage, Request } from "./protocol";
+import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
 import { emptied } from "./deletions";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
@@ -629,6 +629,7 @@ const ACCOUNT = ["account", "account@2"] as const;
 /// Beside each, the texts queued since it was written (`Beside`).
 const QUEUED = { account: "account-queued", "account@2": "account@2-queued" } as const;
 const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
+const DESK = ["desk", "desk@2"] as const;
 /// What is written and not sent, under names of its own: an app from before
 /// drafts were kept neither reads nor writes them.
 const DRAFTS = ["drafts", "drafts@2"] as const;
@@ -1108,7 +1109,7 @@ export class Store {
     const unkept = await call<Unkept | undefined>(this.db, "readonly", (s) => s.get(UNKEPT[0]));
     const rest = unkept && (await unseal<Unwritten[]>(old, unkept).catch(() => null));
     const parts = await this.handedParts(UNKEPT[0], old);
-    for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS]) {
+    for (const [before, after] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) {
       const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch(async (error: unknown) => {
@@ -1359,7 +1360,7 @@ export class Store {
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, ...UNKEPT, "lock", AUTHS]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
       return s.put(true, FORGETTING);
@@ -1446,6 +1447,21 @@ export class Store {
     } else {
       await this.write(name, value);
     }
+  }
+
+  /// Where the person was.
+  async loadDesk(): Promise<Remembered | null> {
+    return this.read<Remembered>(DESK);
+  }
+
+  /// Changes the desk as last stored, which another tab may have written.
+  changeDesk(change: (desk: Remembered | null) => Remembered): Promise<void> {
+    return this.exclusive(async () => {
+      // What doesn't open is a place forgotten: the next one replaces it.
+      const { value } = await this.opened<Remembered>(DESK);
+      const sealed = await seal(this.key!, change(value?.value ?? null));
+      await this.guarded(this.lock?.generation ?? null, (s) => s.put(sealed, this.lock ? DESK[1] : DESK[0]));
+    });
   }
 
   /// What `of` left written and unsent. Throws where that can't be told, so

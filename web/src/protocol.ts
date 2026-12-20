@@ -43,7 +43,10 @@ export interface Handover {
 }
 
 export type Request =
-  | { op: "init" }
+  /// `step`: the place this page's history entry names (steps.ts).
+  | { op: "init"; step?: string }
+  /// Keeps where the person is, by that step.
+  | { op: "remember"; step: string; place: Spot }
   /// Opens a locked device with its PIN or passphrase, or its passkey's
   /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
@@ -252,7 +255,7 @@ export type Request =
   | { op: "forget"; host: string }
   /// Shows Home: friends, requests and conversations; `conversation` opens
   /// one there.
-  | { op: "home"; conversation?: string }
+  | { op: "home"; conversation?: string | null }
   /// What the page shows: the channel of the server shown (`place` its
   /// host) or the conversation shown (`place` its key), and whether the
   /// page is seen. Messages shown while it is seen are read.
@@ -1198,7 +1201,21 @@ export type Push =
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.
-export type InitReply = { account: boolean } | { locked: LockedWays };
+export type InitReply = Opened | { locked: LockedWays };
+
+/// `kept`: what this device remembers of where the person was.
+export type Opened = { account: boolean; kept?: Remembered };
+
+/// What the app shows: a community's channel, or Home with a conversation
+/// (null: friends).
+export type Spot = { host: string; channel: number } | { conversation: string | null };
+
+export interface Remembered {
+  /// The place to open at.
+  place: Spot | null;
+  /// Places by the id the page's history names them by, oldest first.
+  steps: [string, Spot][];
+}
 
 /// The ways a locked device opens: its PIN's kind, and its passkey's
 /// credential and the lock's salt (base64url).

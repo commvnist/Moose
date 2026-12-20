@@ -95,6 +95,9 @@ import type {
   FriendRequest,
   Handover,
   HomeScreen,
+  Opened,
+  Remembered as Desk,
+  Spot,
   KeyChange,
   LockPasskey,
   LockState,
@@ -9425,9 +9428,42 @@ function openHistory(): Promise<History> {
   });
 }
 
-async function openAccount(): Promise<{ account: boolean }> {
+/// The place the page's history names, until the device is unlocked.
+let stepAsked: string | undefined;
+/// Places the history of open tabs may still name.
+const STEPS_KEPT = 50;
+
+/// Shows the place `step` names, or the last one, where it is still there.
+function returnToDesk(desk: Desk, step?: string): Desk {
+  const there = (p: Spot | null | undefined) =>
+    p && ("host" in p ? saved!.servers[p.host] : p.conversation === null || saved!.conversations.some((e) => e.conversation === p.conversation && !blockedIn(e))) ? p : null;
+  const place = there(desk.steps.find(([id]) => id === step)?.[1]) ?? there(desk.place);
+  if (place && "host" in place) {
+    active = place.host;
+  } else if (place) {
+    atHome = true;
+    selected = place.conversation;
+  }
+  return { ...desk, place };
+}
+
+function rememberPlace(step: string, place: Spot) {
+  return globalStore().changeDesk((desk) => {
+    const steps = (desk?.steps ?? []).filter(([id]) => id !== step);
+    steps.push([step, place]);
+    return { place, steps: steps.slice(-STEPS_KEPT) };
+  });
+}
+
+async function openAccount(step?: string): Promise<Opened> {
   const store = globalStore();
-  const raw = await store.load();
+  const [raw, desk] = await Promise.all([
+    store.load(),
+    store.loadDesk().catch((error: unknown) => {
+      console.warn("comvoip: the last place didn't open:", error);
+      return null;
+    }),
+  ]);
   // Messages kept while the app flag is off go.
   if (!KEEP_HISTORY) await History.erase();
   if (KEEP_HISTORY) {
@@ -9469,6 +9505,7 @@ async function openAccount(): Promise<{ account: boolean }> {
   active = saved.home;
   whoAmI(saved);
   placesChanged();
+  const kept = desk && returnToDesk(desk, step);
   postMessage({ type: "emoji", used: saved.emoji ?? [] } satisfies Push);
   unsent.clear();
   typed.clear();
@@ -9505,7 +9542,7 @@ async function openAccount(): Promise<{ account: boolean }> {
   void ownProfileKey(false)
     .then(() => push())
     .catch((e: unknown) => console.warn("comvoip: profile key not read:", e));
-  return { account: true };
+  return { account: true, ...(kept ? { kept } : {}) };
 }
 
 // -- Requests from the page ---------------------------------------------------
@@ -9579,9 +9616,10 @@ async function serve(request: Request): Promise<unknown> {
     case "init": {
       store = await Store.open();
       const locked = store.locked();
+      stepAsked = request.step;
       if (locked) return { locked: lockedWays(locked) };
       // Another tab may set a lock meanwhile.
-      return openAccount().catch(staleThrows);
+      return openAccount(stepAsked).catch(staleThrows);
     }
     case "unlock": {
       if (!store || !store.locked()) throw new Problem("This device isn't locked.");
@@ -9596,8 +9634,12 @@ async function serve(request: Request): Promise<unknown> {
         if (error instanceof LockGone) throw new Problem(error.message, "GONE");
         throw error;
       }
-      return { ...(await openAccount().catch(staleThrows)), wrongTries: failures, totalTries: total };
+      return { ...(await openAccount(stepAsked).catch(staleThrows)), wrongTries: failures, totalTries: total };
     }
+    case "remember":
+      // Nothing is kept for a page that outlives its account.
+      if (saved) await rememberPlace(request.step, request.place);
+      return null;
     case "lockState": {
       const passkey = store?.passkeyWay();
       return {

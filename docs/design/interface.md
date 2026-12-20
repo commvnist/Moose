@@ -125,6 +125,7 @@ The mark stands for the app, not for a place in it: on the sign-in and setup pag
 
 - A dialog starts in its first field, and one to be read first on itself; a question starts on "Cancel". With a finger, no keyboard opens unasked.
 - Closing gives focus back to what opened it. Escape and the system's back close the top layer only (`useBack`).
+- With nothing on top, back returns to the place shown before (`usePlace`). Where there is room for one pane, it returns to the list instead: a channel lies over its list there.
 - Focus always shows: a ring, or a field's accent edge.
 - What shows under the pointer has another way for fingers and keys, and hover styles stand in `@media (hover: hover)`.
 

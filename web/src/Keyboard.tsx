@@ -9,11 +9,18 @@ import type { Screen } from "./protocol";
 /// is shown and takes it.
 let wanted: { host: string; channel: number } | null = null;
 const wanting = new Set<() => void>();
+/// The channel each community shows when it is opened: the last one shown.
+export const lastChannel = new Map<string, number>();
 
-/// Shows `channel` of the community at `host`, switching to it first.
-export function goToChannel(client: Client, screen: Screen, host: string, channel: number) {
+/// Shows `channel` of the community at `host`, switching to it first unless
+/// `screen` already shows it.
+export function goToChannel(client: Client, screen: Screen | null, host: string, channel: number, go = true) {
   wanted = { host, channel };
-  if (screen.atHome || screen.host !== host) void client.request({ op: "switch", host });
+  lastChannel.set(host, channel);
+  if (go && (!screen || screen.atHome || screen.host !== host)) {
+    // A server left since: what is shown stays.
+    client.request({ op: "switch", host }).catch(() => (wanted = null));
+  }
   for (const f of wanting) f();
 }
 

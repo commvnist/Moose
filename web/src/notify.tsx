@@ -38,7 +38,7 @@ let openedFor: { place: string; conversation: boolean; since: number | null } | 
   const params = new URLSearchParams(location.search);
   const place = params.get("open");
   if (!place) return null;
-  history.replaceState(null, "", "/");
+  history.replaceState(history.state, "", "/");
   return { place, conversation: params.get("c") === "1", since: null };
 })();
 
