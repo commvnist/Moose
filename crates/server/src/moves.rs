@@ -31,6 +31,11 @@
 //! A copy that no move follows within 10 minutes of being complete, or
 //! whose log moves elsewhere, is dropped, but never while a move may name
 //! it ([`give_up`]), unless its old hub can't be read for a week after.
+//!
+//! What another server says of a conversation never touches what a space
+//! here holds of it: no copy starts while one is hosted or copied here
+//! ([`only_copy`]), and files already here pass only from a space that
+//! gave way to the very hub copied from ([`given_way_to`]).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -137,6 +142,13 @@ impl Source {
             copier: self.copier,
             replica: self.replica,
             grant: self.grant.clone(),
+        }
+    }
+
+    fn hub(&self) -> Hub {
+        Hub {
+            domain: self.from.clone(),
+            space: self.space,
         }
     }
 
@@ -592,6 +604,7 @@ async fn insert(
     let mut id = source.space.max(1);
     loop {
         let mut tx = app.pool.begin().await.map_err(ServerError::from)?;
+        only_copy(app, &mut tx, root, &source.hub()).await?;
         let inserted: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
             "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root, progress_at, copier, replica, moved_grant)
              VALUES ($1, $2, $3, false, $4, $5, $6, now(), $7, $8, $9)
@@ -634,6 +647,108 @@ async fn insert(
         tx.commit().await.map_err(ServerError::from)?;
         return Ok(Some(id));
     }
+}
+
+/// The spaces here whose log starts with the founding entry `root` names,
+/// this server's own community (space 0) among them.
+async fn holding(conn: &mut sqlx::PgConnection, root: &[u8]) -> Result<Vec<u64>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT o.id FROM (SELECT id FROM spaces UNION ALL SELECT 0) o
+         JOIN governance_log g ON g.space = o.id AND g.sequence = 0
+         WHERE g.hash = $1",
+    )
+    .bind(root)
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.into_iter().map(u).collect())
+}
+
+/// The hub that space `id`, hosted here until then, gave way to, by what
+/// this server itself stored: its log's move, or the side of a split that
+/// won against it. `None` while it is hosted here, and for a copy, whose
+/// log names the hub it follows. Once given, the answer stays: a space
+/// that gave way takes no entry again.
+pub(crate) async fn given_way_to(app: &App, id: u64) -> Result<Option<Hub>, ServerError> {
+    let found;
+    let service = if id == 0 {
+        &app.community
+    } else {
+        let row: Option<(bool, Option<Vec<u8>>)> =
+            sqlx::query_as("SELECT landed, superseded FROM spaces WHERE id = $1")
+                .bind(i(id))
+                .fetch_optional(&app.pool)
+                .await?;
+        let (Some((true, side)), Some(service)) = (row, app.spaces.get(id).await?) else {
+            return Ok(None);
+        };
+        service.adopt_superseded(side.and_then(|s| pb::Superseded::decode(s.as_slice()).ok()));
+        found = service;
+        &*found
+    };
+    // Another process may have stored the entry that moved it.
+    service.sync().await?;
+    Ok(service.moved_to().await)
+}
+
+/// Refuses a copy from `from` of the conversation the founding entry `root`
+/// names while another space here holds it: any member can make a server
+/// of their own show the log and name itself its hub, so only what this
+/// server stored says where the conversation went. A space that gave way
+/// to `from` itself is in no copy's way, nor is one that gave way to
+/// another hub once it holds no files. Judged, until `tx` ends, with no
+/// other copy of the same conversation starting.
+async fn only_copy(
+    app: &App,
+    tx: &mut sqlx::PgConnection,
+    root: &[u8; 32],
+    from: &Hub,
+) -> Result<(), Failure> {
+    let key: String = root.iter().map(|b| format!("{b:02x}")).collect();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("copy {key}"))
+        .execute(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+    let holding = holding(&mut *tx, root).await.map_err(ServerError::from)?;
+    for other in holding {
+        let Some(gone) = given_way_to(app, other).await? else {
+            let hosted: bool = sqlx::query_scalar(
+                "SELECT $1 = 0 OR EXISTS (SELECT 1 FROM spaces WHERE id = $1 AND landed)",
+            )
+            .bind(i(other))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+            return Err(if hosted {
+                refused(
+                    ErrorCode::NotPermitted,
+                    "This conversation is already on this server.",
+                )
+            } else {
+                refused(
+                    ErrorCode::Unavailable,
+                    "This server already has a copy of this conversation from another server. Try again in a few minutes.",
+                )
+            });
+        };
+        if gone == *from {
+            continue;
+        }
+        let holds_files: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM blobs WHERE space = $1 AND message IS NOT NULL)",
+        )
+        .bind(i(other))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        if holds_files {
+            return Err(refused(
+                ErrorCode::Unavailable,
+                "This server still keeps this conversation's files from before it moved. Try again in a few days.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why a copy stopped.
@@ -1530,7 +1645,20 @@ async fn copy_blob(app: &App, source: &Source, blob: &pb::PeerBlob) -> Result<()
     if bytes.len() as u64 != blob.size {
         return Err(Copying::Refused("a file isn't the size listed".into()));
     }
-    if !app.media.store_copy(source.id, blob, &bytes).await? {
+    // The file passes from the space here that gave way to this very hub,
+    // which just sent it, so no copy given up later takes the last of it.
+    let holder: Option<i64> =
+        sqlx::query_scalar("SELECT space FROM blobs WHERE id = $1 AND space <> $2")
+            .bind(&blob.id)
+            .bind(i(source.id))
+            .fetch_optional(&app.pool)
+            .await?;
+    let given_way = match holder.map(u) {
+        Some(holder) if given_way_to(app, holder).await? == Some(source.hub()) => Some(holder),
+        _ => None,
+    };
+    let stored = app.media.store_copy(source.id, blob, &bytes, given_way);
+    if !stored.await? {
         return Err(Copying::Refused(
             "this server is out of space for files".into(),
         ));
@@ -1694,6 +1822,7 @@ pub(crate) async fn keep_refusal(app: &App, source: &Source, reason: &str, secon
 pub(crate) async fn drop_copy(app: &App, source: &Source) {
     let id = source.id;
     let dropped = async {
+        let beside = held_beside(app, id).await?;
         let mut tx = app.pool.begin().await?;
         let gone: Option<i64> = sqlx::query_scalar(
             "DELETE FROM spaces WHERE id = $1 AND NOT landed AND copier = $2 RETURNING id",
@@ -1703,9 +1832,10 @@ pub(crate) async fn drop_copy(app: &App, source: &Source) {
         .fetch_optional(&mut *tx)
         .await?;
         if gone.is_some() {
-            delete_stored(&mut tx, id).await?;
+            delete_stored(&mut tx, id, &beside).await?;
         }
-        tx.commit().await
+        tx.commit().await?;
+        Ok::<_, ServerError>(())
     }
     .await;
     match dropped {
@@ -1716,8 +1846,57 @@ pub(crate) async fn drop_copy(app: &App, source: &Source) {
     }
 }
 
-/// Deletes what is stored for space `id`, whose row was just deleted.
-async fn delete_stored(tx: &mut sqlx::PgConnection, id: u64) -> Result<(), sqlx::Error> {
+/// The spaces here a copy `id` may have taken files from that weren't its
+/// to take: those of the same conversation that didn't give way to the hub
+/// it was copied from. [`only_copy`] lets no copy start beside one, so only
+/// a copy made before it did has any.
+async fn held_beside(app: &App, id: u64) -> Result<Vec<i64>, ServerError> {
+    let copy: Option<(Vec<u8>, String, i64)> = sqlx::query_as(
+        "SELECT g.hash, s.moved_from, s.moved_space FROM spaces s
+         JOIN governance_log g ON g.space = s.id AND g.sequence = 0
+         WHERE s.id = $1 AND s.moved_from IS NOT NULL",
+    )
+    .bind(i(id))
+    .fetch_optional(&app.pool)
+    .await?;
+    let Some((root, from, space)) = copy else {
+        return Ok(Vec::new());
+    };
+    let mut conn = app.pool.acquire().await?;
+    let ids = holding(&mut conn, &root).await?;
+    drop(conn);
+    let mut beside = Vec::new();
+    for other in ids.into_iter().filter(|&o| o != id) {
+        let gone = given_way_to(app, other).await?;
+        if !gone.is_some_and(|hub| hub.domain.to_string() == from && i(hub.space) == space) {
+            beside.push(i(other));
+        }
+    }
+    Ok(beside)
+}
+
+/// Deletes what is stored for copy `id`, whose row was just deleted. A
+/// file of a message a space in `beside` ([`held_beside`]) holds too goes
+/// to that space rather than with the copy, which took it from there.
+async fn delete_stored(
+    tx: &mut sqlx::PgConnection,
+    id: u64,
+    beside: &[i64],
+) -> Result<(), sqlx::Error> {
+    if !beside.is_empty() {
+        // Before any file's row, as every change to them (media.rs).
+        sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE blobs b SET space = m.space, channel = m.channel FROM messages m
+             WHERE b.space = $1 AND NOT b.doomed AND m.space = ANY($2) AND m.id = b.message",
+        )
+        .bind(i(id))
+        .bind(beside)
+        .execute(&mut *tx)
+        .await?;
+    }
     for delete in [
         "DELETE FROM messages WHERE space = $1",
         "DELETE FROM groups WHERE space = $1",
@@ -1735,6 +1914,7 @@ async fn delete_stored(tx: &mut sqlx::PgConnection, id: u64) -> Result<(), sqlx:
 /// Members' apps ask for a copy again, copied afresh from the hub.
 pub(crate) async fn delete_replica(app: &App, id: u64) {
     let dropped = async {
+        let beside = held_beside(app, id).await?;
         let mut tx = app.pool.begin().await?;
         let gone: Option<i64> = sqlx::query_scalar(
             "DELETE FROM spaces WHERE id = $1 AND replica AND NOT landed RETURNING id",
@@ -1743,9 +1923,10 @@ pub(crate) async fn delete_replica(app: &App, id: u64) {
         .fetch_optional(&mut *tx)
         .await?;
         if gone.is_some() {
-            delete_stored(&mut tx, id).await?;
+            delete_stored(&mut tx, id, &beside).await?;
         }
-        tx.commit().await
+        tx.commit().await?;
+        Ok::<_, ServerError>(())
     }
     .await;
     match dropped {

@@ -663,6 +663,66 @@ async fn a_network_peer_keeps_a_copy_of_a_community_and_serves_it_once_its_serve
     assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
 }
 
+/// A network peer that shows this server's own community as a space of its
+/// own, its log naming this server to keep copies, gets no copy started
+/// here, and the community keeps its files.
+#[tokio::test]
+async fn a_network_peers_copy_takes_no_file_of_this_servers_own_community() {
+    use common::kept::*;
+    let all = network().await;
+    let (a, b) = (&all[0], &all[1]);
+    let (owner, mut client) = community(a).await;
+    sqlx::query("UPDATE media_usage SET bytes = bytes + 4")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let entry = client.entry(&owner.identity, community_copies(&[A])).await;
+    client.submit(entry).await.unwrap();
+    let log = client.entries().await.unwrap();
+    shows_as_its_own(b, 5, pb::SpaceKind::Community, &log).await;
+    // Listed after it, so tried once it was: a community a keeps no part of.
+    let other = Person::new();
+    let first = found(&other);
+    let named = sign_entry(
+        &other.identity,
+        1,
+        Some(entry_hash(&first)),
+        now(),
+        community_copies(&[A]),
+    );
+    sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES (6, $1, 0)")
+        .bind([1u8; 32].as_slice())
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    store_log(b, 6, &[first, named]).await;
+    b.app.spaces.land(6).await.unwrap();
+    for space in [5i64, 6] {
+        sqlx::query("INSERT INTO space_replicas (space, domain) VALUES ($1, $2)")
+            .bind(space)
+            .bind(A)
+            .execute(&b.pool)
+            .await
+            .unwrap();
+    }
+    common::kept::until("the other community's copy", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM spaces WHERE moved_space = 6 AND copied_at IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM spaces WHERE moved_space = 5 AND copied_at IS NULL)",
+        )
+        .fetch_one(&a.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert_eq!(holds_file(a).await, Some((0, Some(100))));
+    let copied: Vec<i64> = sqlx::query_scalar("SELECT moved_space FROM spaces")
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(copied, [6]);
+}
+
 fn keyed_invite(code: &[u8]) -> Change {
     Change::CreateInvite(pb::CreateInvite {
         code_hash: invite_code_hash(code).to_vec(),

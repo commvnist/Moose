@@ -178,6 +178,12 @@ impl Media {
         self.dir.join(format!("{}.part", hex(id)))
     }
 
+    /// Where `space`'s copier writes a file before it is its copy's: a name
+    /// of its own, so copiers given the same id never write over another's.
+    fn copy_part(&self, id: &[u8], space: i64) -> PathBuf {
+        self.dir.join(format!("{}.{space:x}.part", hex(id)))
+    }
+
     /// Charges `amount` bytes to `member`'s upload allowance, if it holds
     /// them.
     pub(crate) fn charge(&self, member: &PublicKey, amount: f64) -> bool {
@@ -640,17 +646,18 @@ impl Media {
 
     /// Keeps a copy of a file one of a moving conversation's messages
     /// carries, as its hub stored it, counted against the media cap. A
-    /// file already here stays as it is; if the copy of this conversation
-    /// that moved away from here holds it, it passes to `space`, which is
-    /// served while that one is kept only for its log and purged a week
-    /// after its move. `Ok(false)` when the cap is full.
+    /// file another space here holds stays that space's, unless it is
+    /// `given_way`, the space of the same conversation that gave way to the
+    /// hub `bytes` came from ([`crate::moves::given_way_to`]): then it
+    /// passes to `space` as it is. `Ok(false)` when the cap is full.
     pub async fn store_copy(
         &self,
         space: u64,
         blob: &pb::PeerBlob,
         bytes: &[u8],
+        given_way: Option<u64>,
     ) -> Result<bool, ServerError> {
-        let part = self.part(&blob.id);
+        let part = self.copy_part(&blob.id, i(space));
         tokio::fs::write(&part, bytes).await?;
         let stored = async {
             let mut tx = self.pool.begin().await?;
@@ -666,13 +673,17 @@ impl Media {
                 return Ok(false);
             }
             // No upload token: a copy is complete, and never uploaded to.
-            // `inserted` is false for a file passed on from the copy that
-            // moved away (the same conversation: its founding entry is the
-            // one this copy was asked for), or left behind by this
-            // conversation's earlier copy, deleted since (its message gone,
-            // its space this one or no longer here), and no row comes back
-            // for one already here otherwise: a file whose message went in
-            // another conversation is never attached again.
+            // `inserted` is false for a file passed on from `given_way` (the
+            // same conversation: its founding entry is the one this copy was
+            // asked for), or left behind by an earlier copy, deleted since
+            // (its message gone, its space this one or no longer here), and
+            // no row comes back for one already here otherwise: a file whose
+            // message went in another conversation is never attached again.
+            let held: Option<(i64, bool)> =
+                sqlx::query_as("SELECT space, message IS NULL FROM blobs WHERE id = $1 FOR UPDATE")
+                    .bind(&blob.id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
             let inserted: Option<bool> = sqlx::query_scalar(
                 "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
                    read_hash, complete, message, attached_at, created_at)
@@ -683,8 +694,9 @@ impl Media {
                    AND blobs.read_hash = EXCLUDED.read_hash
                    AND blobs.complete AND NOT blobs.removed AND NOT blobs.doomed
                    AND ((blobs.message IS NULL AND (blobs.space = EXCLUDED.space
-                     OR NOT EXISTS (SELECT 1 FROM spaces WHERE id = blobs.space)))
-                   OR (blobs.space <> EXCLUDED.space
+                     OR (blobs.space <> 0
+                       AND NOT EXISTS (SELECT 1 FROM spaces WHERE id = blobs.space))))
+                   OR (blobs.space <> EXCLUDED.space AND blobs.space = $11
                    AND EXISTS (SELECT 1 FROM governance_log g, spaces s
                      WHERE s.id = EXCLUDED.space AND g.space = blobs.space AND g.sequence = 0
                        AND g.hash = s.moved_root)))
@@ -700,6 +712,7 @@ impl Media {
             .bind(i(blob.message))
             .bind(i(blob.attached_at))
             .bind(i(blob.created_at))
+            .bind(given_way.map(i))
             .fetch_optional(&mut *tx)
             .await?;
             if inserted == Some(true) {
@@ -707,7 +720,19 @@ impl Media {
                     .bind(i(blob.size))
                     .execute(&mut *tx)
                     .await?;
+            }
+            // One left behind may be what another server sent for this id:
+            // this copy's own hub's bytes take its place.
+            if inserted.is_some() && held.is_none_or(|(_, left_behind)| left_behind) {
                 tokio::fs::rename(&part, self.path(&blob.id)).await?;
+            }
+            if inserted.is_none() && held.is_some_and(|(holder, _)| holder != i(space)) {
+                tracing::warn!(
+                    space,
+                    file = hex(&blob.id),
+                    holder = held.map(|(holder, _)| holder),
+                    "a file a copied message carries is another space's here; the copy goes without it"
+                );
             }
             tx.commit().await?;
             Ok::<_, ServerError>(true)
@@ -750,13 +775,14 @@ impl Media {
                 .await?;
         }
         tx.commit().await?;
-        let doomed: Vec<Vec<u8>> = sqlx::query_scalar("SELECT id FROM blobs WHERE doomed")
-            .fetch_all(&self.pool)
-            .await?;
+        let doomed: Vec<(Vec<u8>, i64)> =
+            sqlx::query_as("SELECT id, space FROM blobs WHERE doomed")
+                .fetch_all(&self.pool)
+                .await?;
         let mut deleted = 0;
-        for id in doomed {
+        for (id, space) in doomed {
             let mut gone = true;
-            for path in [self.path(&id), self.part(&id)] {
+            for path in [self.path(&id), self.part(&id), self.copy_part(&id, space)] {
                 match tokio::fs::remove_file(&path).await {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

@@ -144,3 +144,67 @@ pub fn stop(server: &mut TestServer) {
     let _ = server.stop.take().unwrap().send(());
     server.task.abort();
 }
+
+/// [`stored_traffic`] in `space` from id 100 on, its file (tag 7) counted
+/// as an upload's is.
+pub async fn stored_file(server: &TestServer, space: u64) {
+    stored_traffic(server, space, 100, 7).await;
+    sqlx::query("UPDATE media_usage SET bytes = bytes + 4")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+/// What a member can do with a server of their own: `server` hosts `log`,
+/// of kind `kind`, as its space `space`, with [`stored_file`]'s messages.
+pub async fn shows_as_its_own(
+    server: &TestServer,
+    space: u64,
+    kind: pb::SpaceKind,
+    log: &[Signed],
+) {
+    sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES ($1, $2, $3)")
+        .bind(space as i64)
+        .bind([1u8; 32].as_slice())
+        .bind(kind as i32 as i16)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    store_log(server, space, log).await;
+    stored_file(server, space).await;
+    server.app.spaces.land(space).await.unwrap();
+}
+
+pub async fn store_log(server: &TestServer, space: u64, log: &[Signed]) {
+    for (sequence, entry) in log.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(space as i64)
+        .bind(sequence as i64)
+        .bind(entry_hash(entry).as_slice())
+        .bind(entry.encode_to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// Where `server` keeps the file [`stored_file`] stores.
+pub fn file_of(server: &TestServer) -> std::path::PathBuf {
+    server.app.config.media_dir.join("07".repeat(16))
+}
+
+/// The space holding that file and the message carrying it, as `server`
+/// has them after a media sweep; nothing once it is deleted.
+pub async fn holds_file(server: &TestServer) -> Option<(u64, Option<i64>)> {
+    server.app.media.sweep(now()).await.unwrap();
+    let row: Option<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT space, message FROM blobs WHERE id = $1")
+            .bind([7u8; 16].as_slice())
+            .fetch_optional(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(row.is_some(), file_of(server).exists());
+    row.map(|(space, message)| (space as u64, message))
+}

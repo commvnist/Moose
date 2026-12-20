@@ -402,7 +402,7 @@ async fn a_copy_takes_no_file_of_another_conversation() {
     assert!(
         a.app
             .media
-            .store_copy(other, &listed, &[1; 4])
+            .store_copy(other, &listed, &[1; 4], None)
             .await
             .unwrap()
     );
@@ -1065,7 +1065,7 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
     assert!(
         a.app
             .media
-            .store_copy(other, &listed, &[1; 4])
+            .store_copy(other, &listed, &[1; 4], None)
             .await
             .unwrap()
     );
@@ -1074,6 +1074,23 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
         .await
         .unwrap();
     assert_eq!(files, [(chat.space as i64, None)]);
+    // Nor one of this server's own community, which has no row in `spaces`.
+    sqlx::query("UPDATE blobs SET space = 0")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let media = &a.app.media;
+    assert!(
+        media
+            .store_copy(other, &listed, &[1; 4], None)
+            .await
+            .unwrap()
+    );
+    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(files, [(0, None)]);
 }
 
 /// A copy made again under another id, before the media sweep, keeps
@@ -1134,7 +1151,7 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     assert!(
         a.app
             .media
-            .store_copy(other, &listed, &[1; 4])
+            .store_copy(other, &listed, &[1; 4], None)
             .await
             .unwrap()
     );
@@ -1143,6 +1160,12 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
         .await
         .unwrap();
     assert_eq!(files, [(other as i64, Some(100))]);
+    // The deleted copy's hub may have been any: the bytes are this one's.
+    let hex = "07".repeat(16);
+    assert_eq!(
+        std::fs::read(a.app.config.media_dir.join(hex)).unwrap(),
+        [1; 4]
+    );
 }
 
 /// A hub serving message ids past what this server gives out: the copy
