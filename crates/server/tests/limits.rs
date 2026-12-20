@@ -376,6 +376,8 @@ enum Bad {
     Slow,
     /// Lists one more message id for ever.
     Endless,
+    /// Nothing: how often it is asked for message ids is counted.
+    Counted(&'static AtomicUsize),
     /// Sends a relay stream all but the end of the largest frame.
     HalfFrame(&'static AtomicUsize),
 }
@@ -428,6 +430,9 @@ async fn passed_on(inbound: TcpStream, target: SocketAddr, bad: Bad) -> std::io:
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 to_client.lock().await.write_all(&answer).await?;
                 continue;
+            }
+            Bad::Counted(asked) if line.contains("/message-ids?after=") => {
+                asked.fetch_add(1, Ordering::SeqCst);
             }
             Bad::HalfFrame(written) if line.contains("/listen") => {
                 let mut out = to_client.lock().await;
@@ -828,6 +833,47 @@ async fn one_person_s_relays_hold_little_memory_and_no_unfinished_frame() {
         WRITTEN.load(Ordering::SeqCst) >= 4
     })
     .await;
+}
+
+/// A copy checks a hub's list of message ids once for what it holds, also
+/// where the newest of them was deleted there since.
+#[tokio::test]
+async fn a_message_deleted_at_its_hub_is_not_asked_about_again_and_again() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let all = with_bad(&[Bad::Counted(&ASKED)]).await;
+    let (m, b) = (&all[1], &all[2]);
+    let chat = conversation(m, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let copy = until_kept(&mut bob, "m0.example", chat.space, &chat.root).await;
+    message(m, &chat).await;
+    let newest = message(m, &chat).await;
+    until("copying the messages", || async {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)")
+            .bind(copy as i64)
+            .bind(newest)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    sqlx::query("DELETE FROM messages WHERE space = $1 AND id = $2")
+        .bind(chat.space as i64)
+        .bind(newest)
+        .execute(&m.pool)
+        .await
+        .unwrap();
+    until("checking the list of ids", || async {
+        sqlx::query_scalar("SELECT coalesce(replica_checked, 0) >= $2 FROM spaces WHERE id = $1")
+            .bind(copy as i64)
+            .bind(newest)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let asked = ASKED.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(ASKED.load(Ordering::SeqCst), asked);
 }
 
 // -- Servers not known yet ----------------------------------------------------
