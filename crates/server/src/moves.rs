@@ -1674,19 +1674,24 @@ pub(crate) async fn finish(
 /// it goes on without what can't be had now, as `copied.lacks` then says:
 /// the conversation has no other hub, so holding it back would keep
 /// everyone out of it, and it was whole when its old hub took the move.
+/// Why it still lacks any, if it does.
 pub(crate) async fn fetch_lacked(
     app: &App,
     source: &Source,
     copied: &mut Copied,
-) -> Result<(), Copying> {
+) -> Result<Option<Lack>, Copying> {
     if !copied.lacks {
-        return Ok(());
+        return Ok(None);
     }
     let lack = fetch_missing(app, source, Some(copied), 0, u64::MAX).await?;
     copied.lacks = lack.is_some();
     match lack {
         Some(lack) if !source.replica && !copied.named() => Err(lack.unfinished()),
-        _ => Ok(()),
+        None => {
+            tracing::info!(from = %source.from, space = source.id, "a copy has all its files now");
+            Ok(None)
+        }
+        lack => Ok(lack),
     }
 }
 
@@ -2131,7 +2136,10 @@ async fn store_messages(
     match fetch_missing(app, source, Some(copied), after, page.through).await? {
         // A replica's later messages are worth keeping without a file, and a
         // copy its move names is the conversation now.
-        Some(_) if source.replica || copied.named() => {
+        Some(why) if source.replica || copied.named() => {
+            if !copied.lacks {
+                tracing::warn!(?why, from = %source.from, space = source.id, "a copy goes on without some of its files; they are tried again until it has them");
+            }
             copied.lacks = true;
             Ok(())
         }
@@ -2277,12 +2285,7 @@ pub(crate) async fn fetch_missing(
                 }
             }
             if let Some(why) = fetch_file(app, source, blob, named).await? {
-                let file: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
-                tracing::warn!(?why, from = %source.from, space = source.id, message = blob.message, file, "a copied message still lacks one of its files");
-                if let Lack::There(_) = why {
-                    // Unless it is the hub that doesn't answer, not the file.
-                    let _: pb::PeerGroups = pull(app, source, &source.path("groups")).await?;
-                }
+                tracing::debug!(?why, from = %source.from, space = source.id, message = blob.message, "a copied message still lacks one of its files");
                 lack = Some(why);
             }
         }
@@ -2334,7 +2337,12 @@ async fn fetch_file(
             app.media.not_missing(source.id, &blob.id).await?;
             return Ok(None);
         }
-        Err(e) => return Ok(Some(Lack::There(e.to_string()))),
+        Err(e @ PullError::Refused { .. }) => return Ok(Some(Lack::There(e.to_string()))),
+        Err(e) => {
+            // Unless it is the hub that doesn't answer, not the file.
+            let _: pb::PeerGroups = pull(app, source, &source.path("groups")).await?;
+            return Ok(Some(Lack::There(e.to_string())));
+        }
     };
     let stored = app.media.store_copy(source.id, blob, &bytes, given_way);
     Ok(match stored.await? {
@@ -2397,7 +2405,9 @@ pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
             Ok(None) => {
                 tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
             }
-            Ok(Some(_)) => {}
+            Ok(Some(why)) => {
+                tracing::warn!(?why, from = %source.from, space = id, "a conversation hosted here still lacks files its old server has; trying again in an hour");
+            }
             Err(Copying::Server(e)) => return Err(e),
             Err(e) => {
                 tracing::warn!(error = %e, from = %source.from, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");

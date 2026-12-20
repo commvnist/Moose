@@ -913,7 +913,8 @@ impl Media {
             return Ok(Noted::Known);
         }
         for id in places {
-            // One left behind gives up its place. The total's row is locked first, as everywhere, and only then.
+            // One left behind gives up its place. The total's row is locked
+            // first, as everywhere, and only then.
             let left_behind: bool = sqlx::query_scalar(concat!(
                 "SELECT EXISTS (SELECT 1 FROM blobs WHERE ",
                 left_behind!(),
