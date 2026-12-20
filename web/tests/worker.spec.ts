@@ -699,6 +699,154 @@ test("a conversation is reached at a server whose own community moved away", asy
   expect(await connections(app, OLD)).toBe(1);
 });
 
+test("joining is tried again while many join from one network, and ends at once when it is refused", async ({ context }) => {
+  test.setTimeout(60_000);
+  await device(context);
+  const app = await tab(context);
+  const join = () =>
+    app.worker.evaluate((host) => {
+      const g = globalThis as any;
+      g.joined = "waiting";
+      g.inside.serve({ op: "join", host, inviteCode: "code" }).then(
+        () => (g.joined = "in"),
+        (e: any) => (g.joined = [e.message, e.code]),
+      );
+    }, HUB);
+  const joined = () => app.worker.evaluate(() => (globalThis as any).joined);
+  const waits = () => app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host)?.screen.joinWaits ?? null, HUB);
+  const refused = async (message: string) => {
+    await says(app, HUB, { space: "", events: [{ type: "failed", channel: null, message, unsent: null }] });
+    await app.worker.evaluate(
+      (from) => (globalThis as any).sockets.findLast((s: any) => s.host === from).onclose?.({ code: 1005, reason: "" }),
+      HUB,
+    );
+  };
+  const card = (there: boolean) =>
+    app.worker.evaluate((ok) => {
+      globalThis.fetch = async () => {
+        if (!ok) throw new TypeError("away");
+        return new Response("card");
+      };
+    }, there);
+  const lost = () =>
+    app.worker.evaluate(
+      (from) => (globalThis as any).sockets.findLast((s: any) => s.host === from).onclose({ code: 1006, reason: "" }),
+      HUB,
+    );
+  const full = "Too many connections are open from your network. Try again in a moment.";
+  await join();
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  await refused(full);
+  expect(await joined()).toBe("waiting");
+  expect(await waits()).toBe("Many people are joining from your network. Trying again…");
+  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(2);
+  // Cancelled: not tried again.
+  await refused(full);
+  await ask(app, { op: "cancelJoin", host: HUB, inviteCode: "code" });
+  expect(await waits()).toBe(null);
+  await app.page.waitForTimeout(3000);
+  expect(await connections(app, HUB)).toBe(2);
+  // A refusal that doesn't pass ends it.
+  await join();
+  await expect.poll(() => connections(app, HUB)).toBe(3);
+  await refused("You're banned from this community.");
+  await expect.poll(joined).toEqual(["You're banned from this community.", undefined]);
+  // A connection that fails is one refused if the server answers otherwise.
+  await card(true);
+  await join();
+  await expect.poll(() => connections(app, HUB)).toBe(4);
+  await lost();
+  await expect.poll(waits).toBe("Many people are joining from your network. Trying again…");
+  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(5);
+  // Else it's away, and isn't tried again.
+  await card(false);
+  await lost();
+  await expect.poll(joined).toEqual(["hub.example can't be reached right now. Try again later.", "JOIN_WAITED"]);
+  // After three minutes it says so.
+  await join();
+  await expect.poll(() => connections(app, HUB)).toBe(6);
+  await app.worker.evaluate(() => {
+    const now = Date.now;
+    Date.now = () => now() + 3 * 60_000;
+  });
+  await refused(full);
+  await expect
+    .poll(joined)
+    .toEqual(["Too many people are joining from your network at the moment. Try again in a few minutes.", "JOIN_WAITED"]);
+});
+
+test("a join closed for those signing in from everywhere says the server is busy, not that many join from the network", async ({
+  context,
+}) => {
+  test.setTimeout(60_000);
+  await device(context);
+  const app = await tab(context);
+  await app.worker.evaluate(() => {
+    globalThis.fetch = async () => {
+      throw new TypeError("away");
+    };
+  });
+  await app.worker.evaluate((host) => {
+    const g = globalThis as any;
+    g.joined = "waiting";
+    g.inside.serve({ op: "join", host, inviteCode: "code" }).then(
+      () => (g.joined = "in"),
+      (e: any) => (g.joined = [e.message, e.code]),
+    );
+  }, HUB);
+  const joined = () => app.worker.evaluate(() => (globalThis as any).joined);
+  const waits = () => app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host)?.screen.joinWaits ?? null, HUB);
+  const evicted = () =>
+    app.worker.evaluate(
+      (from) =>
+        (globalThis as any).sockets
+          .findLast((s: any) => s.host === from)
+          .onclose({ code: 1013, reason: "1 Too many connections are signing in." }),
+      HUB,
+    );
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  // It answered: tried again without asking for its card, which here fails.
+  await evicted();
+  await expect.poll(waits).toBe("hub.example is busy. Trying again…");
+  expect(await joined()).toBe("waiting");
+  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(2);
+  await app.worker.evaluate(() => {
+    const now = Date.now;
+    Date.now = () => now() + 3 * 60_000;
+  });
+  await evicted();
+  await expect.poll(joined).toEqual(["hub.example is busy at the moment. Try again in a few minutes.", "JOIN_WAITED"]);
+});
+
+test("someone removed, for whom the server has no place, isn't tried again and again", async ({ context }) => {
+  test.setTimeout(60_000);
+  await device(context, false, { servers: { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } });
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: true }] });
+  const ended = () =>
+    app.worker.evaluate(
+      (from) =>
+        (globalThis as any).sockets
+          .findLast((s: any) => s.host === from)
+          .onclose({ code: 1013, reason: "0 Too many connections are open from your network." }),
+      HUB,
+    );
+  // A member comes back soon.
+  await ended();
+  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(2);
+  await app.worker.evaluate((at) => {
+    const { session } = (globalThis as any).inside.sessionOf(at);
+    const view = JSON.parse(session.view());
+    session.view = () => JSON.stringify({ ...view, member: false, removed: true });
+  }, HUB);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] });
+  expect(await app.worker.evaluate((at) => (globalThis as any).inside.sessionOf(at).screen.view.removed, HUB)).toBe(true);
+  await ended();
+  await app.page.waitForTimeout(5000);
+  expect(await connections(app, HUB)).toBe(2);
+});
+
 test("a community whose server is back before a copy is found goes on there", async ({ context }) => {
   const COPY = "copy.example";
   await device(context, false, { servers: { [HOME]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } } });

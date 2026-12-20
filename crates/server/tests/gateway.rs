@@ -1345,6 +1345,139 @@ async fn signed_in_non_members_are_limited_per_network_and_per_site() {
     assert!(reopened, "a closed socket gives its places back");
 }
 
+#[tokio::test]
+async fn a_class_behind_one_address_joins_and_stays_connected() {
+    use comvoip_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
+    let (server, owner, mut admin) = founded_with(|c| c.behind_proxy = true).await;
+    let entry = admin.entry(&owner.identity, invite(b"welcome")).await;
+    admin.submit(entry).await.unwrap();
+    let sign_in = async |person: &Person| {
+        let document = person.document(1, vec![]);
+        let (client, ready) =
+            Client::login_from(&server, person, document, Some("203.0.113.7")).await;
+        ready.map(|_| client).map_err(|e| code(&e))
+    };
+    let mut class = Vec::new();
+    for n in 0..40 {
+        let person = Person::new();
+        let mut client = sign_in(&person)
+            .await
+            .unwrap_or_else(|e| panic!("person {n}: {e:?}"));
+        let entry = client
+            .entry(&person.identity, join(&person, b"welcome"))
+            .await;
+        client.submit(entry).await.unwrap();
+        class.push((person, client));
+    }
+    // Accounts here in no community hold nobody up, and aren't held up.
+    let mut strangers = Vec::new();
+    for n in 0..=NON_MEMBER_SOCKETS_PER_NETWORK {
+        let person = Person::new();
+        // Signed in once, elsewhere, as making an account does.
+        let document = person.document(1, vec![]);
+        let (_, ready) = Client::login_from(&server, &person, document, Some("198.51.100.1")).await;
+        ready.expect("signed in elsewhere");
+        make_home_account(&server, &person, &format!("person{n}")).await;
+        strangers.push(sign_in(&person).await.expect("an account here"));
+    }
+    // Whoever is neither still has only the few places there are.
+    for _ in 0..NON_MEMBER_SOCKETS_PER_NETWORK {
+        strangers.push(sign_in(&Person::new()).await.expect("a place is free"));
+    }
+    assert_eq!(
+        sign_in(&Person::new()).await.err(),
+        Some(ErrorCode::RateLimited)
+    );
+    // Joining and leaving again gets nobody one more.
+    let (person, mut client) = class.pop().unwrap();
+    let entry = client
+        .entry(&person.identity, Change::Leave(pb::Leave {}))
+        .await;
+    client.submit(entry).await.unwrap();
+    assert_eq!(told_and_closed(client).await.1, 1013, "who left gives way");
+    let (person, client) = class.pop().unwrap();
+    let kick = Change::Kick(pb::Kick {
+        member: person.id().to_vec(),
+    });
+    let entry = admin.entry(&owner.identity, kick).await;
+    let sequence = admin.submit(entry).await.unwrap().sequence;
+    let (told, closed) = told_and_closed(client).await;
+    assert_eq!(closed, 1013, "who was removed gives way");
+    assert!(told.contains(&sequence), "and hears of it first: {told:?}");
+}
+
+#[tokio::test]
+async fn only_joining_the_community_frees_a_place_and_open_sign_ups_hold_one() {
+    use comvoip_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
+    let (server, _owner, _admin) = founded_with(|c| c.behind_proxy = true).await;
+    let sign_in = async |person: &Person, from: &str| {
+        let document = person.document(1, vec![]);
+        let (client, ready) = Client::login_from(&server, person, document, Some(from)).await;
+        ready.map(|_| client).map_err(|e| code(&e))
+    };
+    // An account made by open sign-up, in no community.
+    let person = Person::new();
+    drop(sign_in(&person, "198.51.100.1").await.unwrap());
+    make_home_account(&server, &person, "opened").await;
+    sqlx::query("UPDATE home_accounts SET open_signup = true WHERE name = 'opened'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let mut client = sign_in(&person, "203.0.113.7").await.unwrap();
+    // Starting a conversation makes it a member there, not of the community.
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    client.open_space(space).await.unwrap();
+    client
+        .submit(found_conversation(&person, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let mut others = Vec::new();
+    for _ in 1..NON_MEMBER_SOCKETS_PER_NETWORK {
+        let other = sign_in(&Person::new(), "203.0.113.7").await;
+        others.push(other.expect("a place is free"));
+    }
+    assert_eq!(
+        sign_in(&Person::new(), "203.0.113.7").await.err(),
+        Some(ErrorCode::RateLimited),
+        "neither an open sign-up nor a conversation frees a place"
+    );
+}
+
+/// Asks `client`'s server something, then reads until the server closes the
+/// connection: the log entries it told of, and the close code.
+async fn told_and_closed(mut client: Client) -> (Vec<u64>, u16) {
+    let request = pb::ClientFrame {
+        request_id: 99,
+        space: 0,
+        request: Some(Request::GetHead(pb::GetHead::default())),
+    };
+    let _ = client
+        .socket
+        .send(WsMessage::Binary(request.encode_to_vec().into()))
+        .await;
+    let mut told = Vec::new();
+    let read = async {
+        while let Some(Ok(message)) = client.socket.next().await {
+            match message {
+                WsMessage::Close(close) => return close.map_or(0, |c| u16::from(c.code)),
+                WsMessage::Binary(bytes) => {
+                    if let Some(Frame::Event(pb::Event {
+                        event: Some(pb::event::Event::EntryAppended(entry)),
+                    })) = pb::ServerFrame::decode(bytes.as_ref()).unwrap().frame
+                    {
+                        let entry = pb::CommunityEntry::decode(entry.body.as_slice()).unwrap();
+                        told.push(entry.sequence);
+                    }
+                }
+                _ => {}
+            }
+        }
+        0
+    };
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), read).await;
+    (told, closed.expect("the connection closes"))
+}
+
 /// `person`'s document, version `version`, listing `devices`.
 fn listing(person: &Person, version: u64, devices: &[PublicKey]) -> Signed {
     let certificate = |d: &PublicKey| issue_device_certificate(&person.identity, *d, "Laptop", 1);

@@ -1403,11 +1403,12 @@ function Shell({
         <JoinDialog
           host={joining.host}
           code={joining.code}
+          waits={screen.joinWaits}
           onJoin={() => setTaken(true)}
           onClose={() => setJoining(null)}
         />
       )}
-      {adding && <AddServer onClose={() => setAdding(false)} />}
+      {adding && <AddServer waits={screen.joinWaits} onClose={() => setAdding(false)} />}
       <OwnSettings screen={screen} />
       <PlaceMenu screen={screen} />
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
@@ -1491,11 +1492,11 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
 }
 
 /// Joining a server from an invite link someone sent.
-function AddServer({ onClose }: { onClose: () => void }) {
+function AddServer({ waits, onClose }: { waits: string | null; onClose: () => void }) {
   const [link, setLink] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [invite, setInvite] = useState<{ host: string; code: string } | null>(null);
-  if (invite) return <JoinDialog host={invite.host} code={invite.code} onClose={onClose} />;
+  if (invite) return <JoinDialog host={invite.host} code={invite.code} waits={waits} onClose={onClose} />;
   function next(event: FormEvent) {
     event.preventDefault();
     const parsed = parseInvite(link);
@@ -1521,11 +1522,25 @@ function AddServer({ onClose }: { onClose: () => void }) {
   );
 }
 
-/// An invite's community, and joining it with this account.
-function JoinDialog({ host, code, onJoin, onClose }: { host: string; code: string; onJoin?: () => void; onClose: () => void }) {
+/// An invite's community, and joining it with this account. `waits` says why
+/// the join isn't through yet, while it is tried again.
+function JoinDialog({
+  host,
+  code,
+  waits,
+  onJoin,
+  onClose,
+}: {
+  host: string;
+  code: string;
+  waits: string | null;
+  onJoin?: () => void;
+  onClose: () => void;
+}) {
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
+  const [again, setAgain] = useState(false);
   useEffect(() => {
     client
       .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: code, host })
@@ -1541,6 +1556,7 @@ function JoinDialog({ host, code, onJoin, onClose }: { host: string; code: strin
       onClose();
     } catch (e) {
       setWorking(false);
+      setAgain((e as WorkerError).code === "JOIN_WAITED");
       setError((e as Error).message);
     }
   }
@@ -1562,8 +1578,9 @@ function JoinDialog({ host, code, onJoin, onClose }: { host: string; code: strin
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
+        {working && waits && <Notice kind="info">{waits}</Notice>}
         <FormEnd
-          action={preview ? `Join ${preview.name}` : "Join"}
+          action={error && again ? "Try again" : preview ? `Join ${preview.name}` : "Join"}
           busy={working && "Joining…"}
           disabled={!preview}
           onAction={() => void join()}

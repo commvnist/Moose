@@ -418,6 +418,12 @@ doesn't exist.
   waited up to half a minute before they could write. Everyone getting in
   costs more traffic: sixteen at once send the server about 2.4 MB in
   all, where it was 0.9 MB with most of them refused.
+- **A class or an office can join behind one internet address.** Only
+  eight people new to a server could be connected from one address at a
+  time, even after they had joined, and the ninth was refused. Now a place
+  is free again once someone has joined, and people whose account on the
+  server came with an invite don't take one. Where many join at once, the app says so and tries
+  again for up to three minutes.
 - **The app no longer gets slower each time it is opened.** Every opening
   added keys to what a device saves with each message, and none were ever
   removed. Devices that piled them up clear them when next opened.

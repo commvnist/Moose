@@ -913,6 +913,8 @@ export interface Screen {
   /// Why this server was stopped, when it serves another community than
   /// the one this account joined there. Nothing reconnects to it.
   halted: string | null;
+  /// Why the join under way here isn't through yet, while it is tried again.
+  joinWaits: string | null;
   /// A standing warning about the server, shown until it clears.
   banner: string | null;
   /// How many failures were reported, so screens showing a change before

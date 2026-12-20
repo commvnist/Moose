@@ -91,9 +91,10 @@ pub const SOCKETS_PER_IDENTITY: usize = 32;
 /// a frame arriving on each holds at most 4 GiB per network.
 pub const SOCKETS_PER_NETWORK: usize = 256;
 pub const SOCKETS_PER_SITE: usize = 512;
-/// Of those, sockets of identities that are no member when they sign in.
-/// Such an identity costs nothing to make, so these get far fewer: a
-/// network's non-members hold at most 128 MiB in frames.
+/// Of those, sockets of identities that are neither a member of this
+/// server's community nor an account here ([`SocketHeld::recount`]). Such
+/// an identity costs nothing to make, so these get far fewer: a network's
+/// hold at most 128 MiB in frames.
 pub const NON_MEMBER_SOCKETS_PER_NETWORK: usize = 8;
 pub const NON_MEMBER_SOCKETS_PER_SITE: usize = 16;
 
@@ -191,10 +192,69 @@ impl Default for SocketPlaces {
     }
 }
 
+/// How long an answer to whether an identity is an account's here stands:
+/// the account may change its key or be taken over by another.
+const ACCOUNT_STANDS: Duration = Duration::from_secs(60);
+
+/// Whether one connection's identity is that of a member, as last read
+/// while the community's state was as it is, and of an account here, as
+/// last asked of the database: a document names any home it likes.
+#[derive(Default)]
+struct AccountHere {
+    member: Option<(u64, bool)>,
+    account: Option<(bool, Instant)>,
+}
+
+impl AccountHere {
+    /// Whether `identity` is one that cost something to get: a member of
+    /// the server's community, or an account here that an invite, the setup
+    /// link or a move made.
+    async fn vouches(&mut self, app: &App, identity: &PublicKey) -> Result<bool, sqlx::Error> {
+        // Asked before each frame: read again only once the state changed.
+        let written = app.community.written();
+        let member = match self.member {
+            Some((at, member)) if at == written => member,
+            _ => {
+                let member = app.community.is_member(identity).await;
+                self.member = Some((written, member));
+                member
+            }
+        };
+        if member {
+            return Ok(true);
+        }
+        if let Some((here, asked)) = self.account
+            && asked.elapsed() < ACCOUNT_STANDS
+        {
+            return Ok(here);
+        }
+        let here = crate::account::is_here(&app.pool, identity).await?;
+        self.account = Some((here, Instant::now()));
+        Ok(here)
+    }
+}
+
 /// The places one signed-in socket holds, given back when dropped.
 struct SocketHeld {
-    _places: Vec<Place<String>>,
+    _places: [Place<String>; 2],
     _identity: Place<PublicKey>,
+    /// Its places among the non-members, while it is counted as one.
+    non_member: Option<[Place<String>; 2]>,
+}
+
+impl SocketHeld {
+    /// Counts the socket, from `ip`, as a member's or not from now on. One
+    /// that becomes a member's gives its place among the others back, so
+    /// the next person behind its address gets in; one that stops being
+    /// takes a place again, or it would have kept one for nothing.
+    fn recount(&mut self, sockets: &SocketPlaces, ip: IpAddr, member: bool) -> Result<(), NoPlace> {
+        if member {
+            self.non_member = None;
+        } else if self.non_member.is_none() {
+            self.non_member = Some(sockets.non_member(ip).ok_or(NoPlace::Network)?);
+        }
+        Ok(())
+    }
 }
 
 /// Why a socket got no place.
@@ -206,27 +266,23 @@ enum NoPlace {
 impl SocketPlaces {
     /// Places for a socket of `identity` from `ip`, a member or not.
     fn take(&self, identity: PublicKey, ip: IpAddr, member: bool) -> Result<SocketHeld, NoPlace> {
-        let identity = self.by_identity.take(identity).ok_or(NoPlace::Identity)?;
-        let mut places = vec![
-            self.by_network.take(prefix(ip)).ok_or(NoPlace::Network)?,
-            self.by_site.take(site(ip)).ok_or(NoPlace::Network)?,
-        ];
-        if !member {
-            places.push(
-                self.non_members_by_network
-                    .take(prefix(ip))
-                    .ok_or(NoPlace::Network)?,
-            );
-            places.push(
-                self.non_members_by_site
-                    .take(site(ip))
-                    .ok_or(NoPlace::Network)?,
-            );
-        }
-        Ok(SocketHeld {
-            _places: places,
-            _identity: identity,
-        })
+        let mut held = SocketHeld {
+            _identity: self.by_identity.take(identity).ok_or(NoPlace::Identity)?,
+            _places: [
+                self.by_network.take(prefix(ip)).ok_or(NoPlace::Network)?,
+                self.by_site.take(site(ip)).ok_or(NoPlace::Network)?,
+            ],
+            non_member: None,
+        };
+        held.recount(self, ip, member)?;
+        Ok(held)
+    }
+
+    fn non_member(&self, ip: IpAddr) -> Option<[Place<String>; 2]> {
+        Some([
+            self.non_members_by_network.take(prefix(ip))?,
+            self.non_members_by_site.take(site(ip))?,
+        ])
     }
 }
 /// Spaces one connection may have open.
@@ -790,6 +846,13 @@ fn not_open() -> ApiError {
     )
 }
 
+/// Why a socket is closed to sign in again later. The app says its own
+/// network's crowd keeps it out only where a reason says "from your
+/// network" (web/src/worker.ts, `OWN_NETWORK`), as the test below holds.
+const SIGN_INS_FROM_NETWORK: &str = "Too many sign-ins from your network.";
+const OPEN_FROM_NETWORK: &str = "Too many connections are open from your network.";
+const SIGNING_IN_EVERYWHERE: &str = "Too many connections are signing in.";
+
 /// Closes a socket whose client should sign in again in `seconds`: code
 /// 1013 (try again later), its reason the whole seconds to wait first,
 /// then a space and `message`, which clients wait for at least.
@@ -836,7 +899,7 @@ async fn run(
             first.map_err(|_| "no auth in time")??
         }
         _ = &mut place.evicted => {
-            let _ = tx.send(try_again(1, "Too many connections are signing in.")).await;
+            let _ = tx.send(try_again(1, SIGNING_IN_EVERYWHERE)).await;
             return Err("closed for a newer socket signing in");
         }
     };
@@ -855,9 +918,7 @@ async fn run(
             format!("Slow down. Try again {}.", wait::after(wait)),
         );
         let _ = tx.send(COMMUNITY.error(request_id, &e, "auth rate")).await;
-        let _ = tx
-            .send(try_again(wait, "Too many sign-ins from your network."))
-            .await;
+        let _ = tx.send(try_again(wait, SIGN_INS_FROM_NETWORK)).await;
         return Err("auth rate limited");
     }
     let known = match auth
@@ -896,8 +957,17 @@ async fn run(
             return Err("login failed");
         }
     };
-    let member = app.community.is_member(&session.identity).await;
-    let _socket = match app.sockets.take(session.identity, ip, member) {
+    let mut account = AccountHere::default();
+    let vouched = match account.vouches(&app, &session.identity).await {
+        Ok(vouched) => vouched,
+        Err(e) => {
+            let _ = tx
+                .send(COMMUNITY.error(request_id, &ApiError::internal(), &e.to_string()))
+                .await;
+            return Err("login failed");
+        }
+    };
+    let mut socket = match app.sockets.take(session.identity, ip, vouched) {
         Ok(held) => held,
         Err(NoPlace::Identity) => {
             let e = ApiError::new(
@@ -975,7 +1045,29 @@ async fn run(
         tokio::select! {
             incoming = next_message(&mut rx) => {
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                let Some(request) = incoming? else { continue };
+                let incoming = incoming?;
+                // Before each frame, a ping too, so nobody keeps a member's
+                // place long after leaving or being removed.
+                match account.vouches(&app, &session.identity).await {
+                    Ok(vouched) if socket.recount(&app.sockets, ip, vouched).is_err() => {
+                        // First what is on its way, as that it was removed.
+                        let told = async {
+                            while let Ok(out) = events.recv().await {
+                                if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
+                                    tx.send(WsMessage::Binary(out.frame.clone())).await?;
+                                }
+                            }
+                            Ok::<_, axum::Error>(())
+                        };
+                        let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
+                        let _ = tx.send(try_again(5, OPEN_FROM_NETWORK)).await;
+                        return Err("too many sockets for the network");
+                    }
+                    Ok(_) => {}
+                    // Counted as before until the database answers again.
+                    Err(e) => tracing::warn!(error = %e, "asking whether a connection's account is here failed"),
+                }
+                let Some(request) = incoming else { continue };
                 let to = To(request.space);
                 // Every frame counts against the allowance, whatever space
                 // it names or whether that space exists.
@@ -1103,7 +1195,13 @@ async fn run(
                     Some(Request::MoveSpace(_) | Request::KeepReplica(_))
                 );
                 let request_id = request.request_id;
+                let joins = request.space == 0 && matches!(request.request, Some(Request::SubmitEntry(_)));
                 let response = respond(&app, community, &session, ip, request).await;
+                // A join this connection made is stored: others behind its
+                // address may be waiting for the place.
+                if joins && app.community.is_member(&session.identity).await {
+                    let _ = socket.recount(&app.sockets, ip, true);
+                }
                 let response = if asks_for_copy && waits_for_place(request_id, &response) {
                     match held.hold(response) {
                         Some(response) => response,
@@ -1855,6 +1953,14 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_network_s_own_crowd_is_said_to_come_from_it() {
+        for reason in [SIGN_INS_FROM_NETWORK, OPEN_FROM_NETWORK] {
+            assert!(reason.contains("from your network"), "{reason}");
+        }
+        assert!(!SIGNING_IN_EVERYWHERE.contains("from your network"));
+    }
 
     #[test]
     fn the_client_address_comes_from_the_proxy_only_when_configured() {
