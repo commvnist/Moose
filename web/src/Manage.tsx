@@ -6,9 +6,10 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Client } from "./client";
-import { CloseIcon, ShieldCheckIcon } from "./icons";
+import { ShieldCheckIcon } from "./icons";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
+import { Dialog } from "./ui/Dialog";
 import { originOf } from "./links";
 import type {
   Action,
@@ -98,46 +99,6 @@ export function Setting({ name, about, children }: { name: string; about?: strin
       </span>
       {children}
     </div>
-  );
-}
-
-// -- Dialog -------------------------------------------------------------------
-
-/// A modal dialog: focus stays inside it and Escape closes it.
-export function Dialog({
-  title,
-  onClose,
-  children,
-  wide,
-}: {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-  wide?: boolean;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current;
-    if (dialog && !dialog.open) dialog.showModal();
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      className={wide ? "dialog wide" : "dialog"}
-      aria-label={title}
-      onClose={onClose}
-      onClick={(e) => {
-        if (e.target === ref.current) onClose();
-      }}
-    >
-      <header className="dialog-header">
-        <h2>{title}</h2>
-        <button className="icon-button close" onClick={onClose} aria-label="Close" title="Close">
-          <CloseIcon size={20} />
-        </button>
-      </header>
-      {children}
-    </dialog>
   );
 }
 
@@ -314,7 +275,7 @@ export function CreateChannel({
         />
         <label>
           <span>Channel name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus data-autofocus />
         </label>
         {community.categories.length > 0 && <CategorySelect categories={community.categories} value={inside} onChange={setInside} />}
         <Notice screen={screen} />
@@ -344,7 +305,7 @@ export function CreateCategory({ client, screen, onClose }: { client: Client; sc
       <form className="stack" onSubmit={submit}>
         <label>
           <span>Category name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Projects" maxLength={100} autoFocus />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Projects" maxLength={100} autoFocus data-autofocus />
         </label>
         <Notice screen={screen} />
         <div className="actions">
@@ -1633,7 +1594,7 @@ export function MemberCard({
   }
 
   return (
-    <Dialog title={name} onClose={onClose}>
+    <Dialog title={name} onClose={onClose} start="dialog">
       <div className="stack">
         {profile}
         <p className="muted">

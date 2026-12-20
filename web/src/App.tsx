@@ -28,6 +28,7 @@ import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
 import { client, profiles } from "./session";
 import { Avatar } from "./ui/Avatar";
+import { Dialog } from "./ui/Dialog";
 import {
   Cancelled,
   NoPrf,
@@ -44,7 +45,6 @@ import {
   CommunitySettings,
   CreateCategory,
   CreateChannel,
-  Dialog,
   InviteDialog,
   MemberCard,
   P,
@@ -1349,7 +1349,7 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
           onChange={(e) => setAddress(e.target.value)}
           placeholder="you@your.server"
           autoComplete="username"
-          autoFocus
+          autoFocus data-autofocus
         />
         <small className="muted">You'll join from your own app, with the account you already have.</small>
       </label>
@@ -1594,7 +1594,7 @@ function AddServer({ onClose }: { onClose: () => void }) {
       <form onSubmit={next} className="stack">
         <label>
           <span>Invite link</span>
-          <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the link you were sent" autoFocus />
+          <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the link you were sent" autoFocus data-autofocus />
         </label>
         {error && (
           <p role="alert" className="error">
@@ -2622,7 +2622,7 @@ function Settings({ onClose }: { onClose: () => void }) {
     return <NewRecoveryKey client={client} holdsCurrent={screen?.recovery != null} onClose={onClose} />;
   }
   return (
-    <Dialog title="Settings" onClose={onClose}>
+    <Dialog title="Settings" onClose={onClose} start="dialog">
       <div className="stack">
         <h3 className="dialog-section">Your account</h3>
         <Setting name="Profile" about="Your picture, name, status and description.">
@@ -5551,7 +5551,7 @@ function GroupDetails({
   }
   const full = room <= 0;
   return (
-    <Dialog title="Group details" onClose={onClose}>
+    <Dialog title="Group details" onClose={onClose} start="dialog">
       <div className="stack">
         {can(community.permissions, P.manageServer) && !fixed ? (
           <form
@@ -5839,7 +5839,7 @@ function SearchDialog({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            autoFocus
+            autoFocus data-autofocus
             autoComplete="off"
             maxLength={200}
           />
@@ -6246,7 +6246,7 @@ function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
           </p>
           <label>
             <span>Link from the new device</span>
-            <input value={text} onChange={(e) => setText(e.target.value)} disabled={busy} autoFocus />
+            <input value={text} onChange={(e) => setText(e.target.value)} disabled={busy} autoFocus data-autofocus />
           </label>
           {error && (
             <p role="alert" className="error">
@@ -6276,7 +6276,7 @@ function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
               inputMode="numeric"
               autoComplete="one-time-code"
               disabled={busy}
-              autoFocus
+              autoFocus data-autofocus
             />
           </label>
           {error && (
@@ -6373,7 +6373,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
             autoComplete="off"
             spellCheck={false}
             disabled={busy}
-            autoFocus
+            autoFocus data-autofocus
           />
           <small className="muted">
             You need your recovery key to change keys. Without it, remove the device and change your passkey

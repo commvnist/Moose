@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Client } from "./client";
-import { Dialog } from "./Manage";
+import { Dialog } from "./ui/Dialog";
 import type { Screen } from "./protocol";
 
 // -- Going to a channel ---------------------------------------------------------
@@ -161,7 +161,7 @@ export function QuickSwitcher({ all, onClose }: { all: Destination[]; onClose: (
     <Dialog title="Jump to a channel or conversation" onClose={onClose}>
       <div className="quick-switcher">
         <input
-          autoFocus
+          autoFocus data-autofocus
           type="text"
           role="combobox"
           aria-label="Find a channel, conversation or community"

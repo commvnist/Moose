@@ -1343,17 +1343,37 @@ button.danger:hover:not(:disabled) {
 
 .dialog {
   width: min(28rem, calc(100vw - var(--space-32)));
-  max-height: calc(100dvh - 4rem);
+  max-height: calc(100dvh - var(--space-32));
   border: 1px solid var(--line);
   border-radius: var(--corner-12);
-  padding: var(--space-16) var(--space-24) var(--space-24);
+  padding: 0;
+  overflow: hidden;
   background: var(--canvas);
   color: var(--text);
   box-shadow: var(--shadow-overlay);
 }
 
+.dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.dialog:focus-visible {
+  outline: none;
+}
+
 .dialog.wide {
   width: min(45rem, calc(100vw - var(--space-32)));
+}
+
+/* The title and the cross stay; what is under them scrolls. Where it
+   starts is 4 above the body's own edge, for a first field's ring. */
+.dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-4) var(--space-24) var(--space-24);
 }
 
 .dialog::backdrop {
@@ -1482,20 +1502,30 @@ button.danger:hover:not(:disabled) {
 }
 
 .dialog-header {
+  flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: var(--space-16);
+  gap: var(--space-8);
+  padding: var(--space-16) var(--space-24) var(--space-12);
 }
 
 .dialog-header h2 {
+  flex: 1;
+  min-width: 0;
   font-size: var(--text-lg);
   line-height: var(--line-lg);
+  font-weight: var(--strong);
+  overflow-wrap: anywhere;
 }
 
-/* Its cross, not the button's edge, ends where the dialog's content does. */
+/* Their drawing, not the button's edge, ends where the content does. */
 .dialog-header .close {
-  margin: calc(-1 * var(--space-8)) calc(-1 * var(--space-8)) calc(-1 * var(--space-8)) 0;
+  align-self: flex-start;
+  margin-right: calc(-1 * var(--space-4));
+}
+
+.dialog-header .dialog-back {
+  margin-left: calc(-1 * var(--space-4));
 }
 
 .row {
@@ -3256,16 +3286,11 @@ ul.reports {
   }
   .sidebar {
     --slot: var(--height-36);
+    --row: var(--height-44);
   }
   .sidebar h3.category {
     padding-top: var(--space-4);
     padding-bottom: 0;
-  }
-  .channel {
-    min-height: var(--height-44);
-  }
-  .channel-row .edit {
-    top: calc((var(--row) - var(--slot)) / 2 + 1px);
   }
   .channel-header {
     gap: 0;
@@ -3274,8 +3299,16 @@ ul.reports {
   .channel-header .back {
     margin-left: calc(-1 * var(--space-12));
   }
+  .dialog-header {
+    padding-block: var(--space-8);
+  }
+
   .dialog-header .close {
-    margin: calc(-1 * var(--space-12)) calc(-1 * var(--space-12)) calc(-1 * var(--space-12)) 0;
+    margin-right: calc(-1 * var(--space-12));
+  }
+
+  .dialog-header .dialog-back {
+    margin-left: calc(-1 * var(--space-12));
   }
   .segmented label {
     padding: var(--space-8) var(--space-12);

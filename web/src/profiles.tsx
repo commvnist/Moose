@@ -4,7 +4,7 @@
 
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Client } from "./client";
-import { Dialog } from "./Manage";
+import { Dialog } from "./ui/Dialog";
 import { Avatar } from "./ui/Avatar";
 import {
   PROFILE_ABOUT_MAX,
