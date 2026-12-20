@@ -1,0 +1,127 @@
+// Stands in for the engine in the app's worker: one that holds the texts it
+// is to send, refuses or breaks when a test says so, and knows no one.
+
+interface Text {
+  ref: string;
+  sendId: string;
+  text: string;
+  channel: number;
+}
+
+/// What a test sends down a connection, as JSON in place of a frame. Each
+/// engine takes what is for its space; `breaks` is for every one.
+export interface Frame {
+  space: string;
+  events?: unknown[];
+  /// This text is refused: no longer queued, and told as failed.
+  refuse?: string;
+  /// The engine breaks off inside the call, as at a Rust panic: it answers
+  /// nothing from then on.
+  breaks?: boolean;
+}
+
+const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+const read = <T>(from: Uint8Array) => JSON.parse(new TextDecoder().decode(from)) as T;
+const b64 = (from: Uint8Array) =>
+  btoa(String.fromCharCode(...from)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+class Engine {
+  texts: Text[] = [];
+  events: unknown[] = [];
+  fresh: Uint8Array[] = [];
+  keep = "nothing";
+  broken = false;
+
+  constructor(readonly space: string) {}
+
+  snapshot() {
+    return bytes({ space: this.space, texts: this.texts });
+  }
+  queue_again(text: Uint8Array) {
+    this.texts.push(read<Text>(text));
+  }
+  forget_queued(id: Uint8Array) {
+    const held = this.texts.find((t) => t.sendId === b64(id));
+    this.texts = this.texts.filter((t) => t !== held);
+    return held && bytes(held);
+  }
+  queued() {
+    return JSON.stringify(
+      this.texts.map((t) => ({ ...t, queuedAt: 1, thread: null, title: "", attachments: [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
+    );
+  }
+  send_content(channel: number, json: string) {
+    const { text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json) as Partial<Text>;
+    const made = { ref: sendId, sendId, text, channel };
+    this.texts.push(made);
+    this.fresh.push(bytes(made));
+    this.keep = "queued";
+    return made.ref;
+  }
+  receive(data: Uint8Array) {
+    const frame = read<Frame>(data);
+    if (frame.space !== this.space) return;
+    if (frame.breaks) {
+      this.broken = true;
+      throw new Error("unreachable");
+    }
+    this.events.push(...(frame.events ?? []));
+    const refused = (JSON.parse(this.queued()) as Text[]).find((t) => t.text === frame.refuse);
+    if (refused) {
+      this.texts = this.texts.filter((t) => t.ref !== refused.ref);
+      this.events.push({ type: "failed", channel: refused.channel, message: "Refused.", unsent: refused });
+    }
+    this.keep = "soon";
+  }
+  take() {
+    const taken = { frames: [], sealed: [], events: JSON.stringify(this.events), keep: this.keep, queued: this.fresh, logMoved: false };
+    [this.events, this.fresh, this.keep] = [[], [], "nothing"];
+    return taken;
+  }
+  view() {
+    return JSON.stringify({ member: true, community: null, me: "me", hiding: false });
+  }
+}
+
+/// The engine as the worker calls it: what `Engine` doesn't have does
+/// nothing, and one that broke answers no call.
+function session(space: string): Session {
+  const engine = new Engine(space);
+  return new Proxy(engine, {
+    get(_, name) {
+      if (name === "texts") return engine.texts;
+      const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
+      return (...args: unknown[]) => {
+        if (engine.broken) throw new Error("recursive use of an object detected");
+        return typeof call === "function" ? (call as (...args: unknown[]) => unknown).apply(engine, args) : undefined;
+      };
+    },
+  }) as unknown as Session;
+}
+
+export class Session {
+  declare private readonly engine: unknown;
+  constructor() {
+    return session("");
+  }
+  static in_space(_keys: string, _host: string, space: string) {
+    return session(space);
+  }
+  static restore(snapshot: Uint8Array) {
+    const kept = read<{ space: string; texts: Text[] }>(snapshot);
+    const made = session(kept.space);
+    for (const t of kept.texts) (made as unknown as Engine).queue_again(bytes(t));
+    return made;
+  }
+}
+
+/// What a device keeps of a conversation in `space` with nothing to send.
+export const snapshotOf = (space: string) => b64(bytes({ space, texts: [] }));
+
+export default async () => undefined;
+export const identity_of = () => JSON.stringify({ identity: "me", hex: "me" });
+export const document_info = () =>
+  JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "" });
+export const public_key_of = () => "device";
+export const merge_servers = (list: string) => list;
+export const merge_entries = (_kind: string, list: string) => list;
