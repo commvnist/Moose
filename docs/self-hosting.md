@@ -455,8 +455,12 @@ has been moving the fewest bytes lately ends, so unfinished requests kept
 open on purpose make room for new ones. Requests the server itself is still
 working on don't end, so those that can wait for long have limits of their
 own: at most 100 from one IPv4 address or IPv6 /56, and 1,000 in all, wait
-for the card of a server not known here yet; more are told to try again in
-a moment. `/healthz` and people's connections are answered in any case. A
+for the card of a server that no community or group here has anything to
+do with; more are told to try again in a moment. Changes over 1 MiB that
+members send through their own servers share 64.5 MiB of memory, and
+further ones end what servers unknown here are sending first. At most 20
+people from one server, and 200 in all, wait to join a call that way.
+`/healthz` and people's connections are answered in any case. A
 request other than an upload has a minute to arrive, and longer if it is
 large. The log says when requests start being ended.
 

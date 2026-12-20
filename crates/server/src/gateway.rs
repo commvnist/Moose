@@ -21,6 +21,7 @@ use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::random_bytes;
 use crate::spaces::Lookup;
+use comvoip_core::address::Host;
 use comvoip_core::keys::PublicKey;
 use comvoip_core::wait;
 
@@ -1240,7 +1241,7 @@ pub(crate) async fn answer_relayed(
     app: &Arc<App>,
     community: &CommunityService,
     session: &Session,
-    ip: IpAddr,
+    (home, ip): (&Host, IpAddr),
     frame: pb::ClientFrame,
 ) -> axum::body::Bytes {
     let to = To(frame.space);
@@ -1294,7 +1295,16 @@ pub(crate) async fn answer_relayed(
             }
             _ => Ok(None),
         };
+        let joins = matches!(frame.request, Some(Request::JoinVoice(_)));
+        let join = joins.then(|| app.relay_joins.take(home.clone()));
         match large {
+            _ if matches!(join, Some(None)) => {
+                let busy = ApiError::new(
+                    ErrorCode::RateLimited,
+                    "Too many people are joining calls at once. Try again in a moment.",
+                );
+                to.error(id, &busy, "relayed joins per home")
+            }
             Ok(large) => {
                 let reply = handle(app, community, to, session, ip, id, frame.request).await;
                 drop(large);

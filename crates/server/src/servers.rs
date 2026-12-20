@@ -344,7 +344,8 @@ pub struct Peers {
     failed: Mutex<HashMap<Host, Instant>>,
     /// The names whose cards are being read for requests now.
     reading: Mutex<HashMap<Host, Weak<tokio::sync::Mutex<()>>>>,
-    /// Requests waiting for the card of a server known here, by its name:
+    /// Requests waiting for the card of a server this one has dealings
+    /// with ([`Peers::key_known`]), by its name:
     /// who sent one shows only once the card is read, so one that answers
     /// slowly keeps no more than these waiting.
     waiting: Arc<Places<Host>>,
@@ -352,8 +353,9 @@ pub struct Peers {
 }
 
 /// Requests that may wait at once for other servers' cards, where they give
-/// way to none of those under way (`requests::MOST`): for one known
-/// server's card; of one network (`community::site`) naming strangers; and
+/// way to none of those under way (`requests::MOST`): for the card of one
+/// server this one has dealings with; of one network (`community::site`)
+/// naming others; and
 /// of either kind in all. A wait is at most `CARD_TIMEOUT`, and for a minute
 /// after it the name is answered for without reading.
 const WAITING_FOR_ONE: usize = 50;
@@ -426,8 +428,10 @@ impl Peers {
     }
 
     /// As [`Peers::key`], for a request from `ip` that says it is from
-    /// `domain`, or names it: a name no card was read from lately is read
-    /// within what strangers may have read.
+    /// `domain`, or names it: one that has to wait for a card does so
+    /// within what strangers may have waiting, since a card read before
+    /// shows no more than that the name had one. A name no card was read
+    /// from lately is read within what strangers may have read.
     pub async fn key_for(
         &self,
         domain: &Host,
@@ -438,8 +442,8 @@ impl Peers {
             self.cards.lock().expect("cards lock").contains_key(domain)
                 || self.failed_lately(domain)
         };
-        if known() {
-            return self.key_known(domain, again).await;
+        if self.answers_at_once(domain, again) {
+            return self.key(domain, again).await.map_err(NoKey::Unread);
         }
         let Some(_waits) = self.strangers.waiting.take(crate::community::site(ip)) else {
             return Err(NoKey::Limited(1));
@@ -469,8 +473,9 @@ impl Peers {
     }
 
     /// As [`Peers::key`], for a request that says it is from `domain`, a
-    /// server known here, or names it: within the requests that may wait
-    /// for that server's card, which is read once for them all.
+    /// server of this one's network or one a space here deals with, or names
+    /// it: within the requests that may wait for that server's card, which
+    /// is read once for them all.
     pub async fn key_known(&self, domain: &Host, again: bool) -> Result<PublicKey, NoKey> {
         let mut _turn = None;
         if !self.answers_at_once(domain, again) {
@@ -753,6 +758,39 @@ mod tests {
         listener.accept().await.unwrap();
         let more = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
         assert!(more.is_err(), "its card was read more than once");
+    }
+
+    /// A name costs nothing, and a card read from it once says little: only
+    /// the network the requests come from bounds those that wait for it.
+    #[tokio::test]
+    async fn few_requests_of_one_network_wait_for_names_read_before() {
+        // Never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let names: Vec<Host> = (0..3)
+            .map(|n| Host::parse(&format!("n{n}.example")).unwrap())
+            .collect();
+        let peers = Peers::new(names.iter().map(|n| (n.clone(), origin.clone())).collect());
+        let key = SigningKey::generate().public();
+        for name in &names {
+            let card = Card {
+                key,
+                networks: vec![],
+            };
+            let read = Instant::now().checked_sub(2 * CARD_KEPT).unwrap();
+            peers
+                .cards
+                .lock()
+                .unwrap()
+                .insert(name.clone(), (card, read));
+        }
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let asks = (0..WAITING_OF_ONE + 5).map(|n| peers.key_for(&names[n % 3], false, ip));
+        let answers = futures_util::future::join_all(asks).await;
+        let refused = answers
+            .iter()
+            .filter(|a| matches!(a, Err(NoKey::Limited(_))));
+        assert_eq!(refused.count(), 5);
     }
 
     #[test]
