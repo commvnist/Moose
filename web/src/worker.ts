@@ -10025,6 +10025,9 @@ async function serve(request: Request): Promise<unknown> {
       homeNotice = null;
       const who = await lookUp(request.address);
       if (who.identity === me.identity) throw new Problem("That's your own address.");
+      if (request.identity && who.hex !== request.identity) {
+        throw new Problem(`${who.address} belongs to someone else now, or they changed their keys. Ask them for their address and add it under Friends.`);
+      }
       if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings under Blocked.`);
       if (present(saved.friends).some((f) => f.identity === who.identity)) {
         throw new Problem(`${who.name} is already your friend.`);

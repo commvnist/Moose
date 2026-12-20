@@ -77,6 +77,7 @@ import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
 import { channelPlace } from "./levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
+import { FriendSetting } from "./Befriend";
 import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { SetupCard } from "./Setup";
@@ -2028,6 +2029,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               member={m}
               onClose={close}
               profile={<MemberProfile member={m} />}
+              first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
               between={<BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />}
             />
           ) : null;

@@ -269,8 +269,9 @@ export type Request =
   /// The browser's push subscription, made with `pushKey`, or why there
   /// is none.
   | { op: "pushSubscription"; subscription: { endpoint: string; p256dh: string; auth: string } | null; problem?: string }
-  /// Sends a friend request to an address such as `bo@chat.example`.
-  | { op: "addFriend"; address: string }
+  /// Sends a friend request to an address such as `bo@chat.example`, only
+  /// if it is that of `identity` (hex) where that is given.
+  | { op: "addFriend"; address: string; identity?: string }
   /// Accepts or declines a friend request waiting in the inbox.
   | { op: "answerRequest"; id: number; accept: boolean }
   | { op: "removeFriend"; identity: string }

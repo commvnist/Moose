@@ -149,6 +149,8 @@ doesn't exist.
   channel notifies as its community does.
 - **Answers in your threads notify you:** those you started or wrote in.
   The bell in a thread turns it on or off there.
+- **Write to a fellow member from their card:** "Message" for a friend, else
+  "Add friend". Their picture and name beside a message open the card.
 
 ### Changed
 
