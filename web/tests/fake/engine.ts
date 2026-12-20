@@ -92,7 +92,7 @@ class Engine {
   }
   view() {
     const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [], webhooks: [] };
-    return JSON.stringify({ me: "me", member: true, removed: false, reading: false, community: { name: "", root: `root ${this.space}`, ...none } });
+    return JSON.stringify({ me: "me", member: true, removed: false, reading: false, community: { name: "", root: `root ${this.space}`, permissions: "0", ...none } });
   }
 }
 
