@@ -450,6 +450,72 @@ test("a message its sender deletes while none can be kept is not there at the ne
   expect(await keeps(next)).toEqual(["", "said after"]);
 });
 
+test("a message received is shown once it is on the disk, not before", async ({ context }) => {
+  // The conversation is listed at home, where the page shows it.
+  const listed = { conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 };
+  await device(context, false, { conversations: [listed] });
+  // What the worker tells the page.
+  await context.addInitScript(() => {
+    const Started = Worker;
+    (globalThis as any).Worker = class extends Started {
+      constructor(...args: ConstructorParameters<typeof Worker>) {
+        super(...args);
+        this.addEventListener("message", (e) => ((globalThis as any).posted ??= []).push(JSON.stringify(e.data)));
+      }
+    };
+  });
+  const app = await tab(context);
+  await ask(app, { op: "home", conversation: ROOM });
+  // The write beside the account is held open until let go.
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.letGo = false;
+    const { put, get } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (typeof key === "string" && key.startsWith("unkept+")) {
+        const hold = () => {
+          if (!g.letGo) get.call(this, "lock").onsuccess = hold;
+        };
+        hold();
+      }
+      return put.call(this, value, key);
+    };
+  });
+  const posted = () => app.page.evaluate(() => ((globalThis as any).posted ?? []).join("\n") as string);
+  await expect.poll(posted).toContain('"type":"screen"');
+  await says(app, HOME, { space: "7", events: [message(1, "arrived")] });
+  await expect.poll(() => shows(app)).toEqual(["arrived"]);
+  await app.page.waitForTimeout(300);
+  expect(await posted()).not.toContain("arrived");
+  await app.worker.evaluate(() => ((globalThis as any).letGo = true));
+  await expect.poll(posted).toContain("arrived");
+});
+
+test("a message received is shown though what follows it goes wrong", async ({ context }) => {
+  // Listed with no root yet: noting it in the list, after the message,
+  // fails, as the stand-in for the engine has no `mark_entry`.
+  const listed = { conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", addedAt: 1 };
+  await device(context, false, { conversations: [listed] });
+  await context.addInitScript(() => {
+    const Started = Worker;
+    (globalThis as any).Worker = class extends Started {
+      constructor(...args: ConstructorParameters<typeof Worker>) {
+        super(...args);
+        this.addEventListener("message", (e) => ((globalThis as any).posted ??= []).push(JSON.stringify(e.data)));
+      }
+    };
+  });
+  const app = await tab(context);
+  const errors: string[] = [];
+  app.worker.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  await ask(app, { op: "home", conversation: ROOM });
+  const posted = () => app.page.evaluate(() => ((globalThis as any).posted ?? []).join("\n") as string);
+  await expect.poll(posted).toContain('"type":"screen"');
+  await says(app, HOME, { space: "7", events: [message(1, "arrived")] });
+  await expect.poll(() => errors.join("\n")).toContain("mark_entry");
+  await expect.poll(posted).toContain("arrived");
+});
+
 test("the person is told once that drafts and messages not sent couldn't be opened", async ({ context }) => {
   await device(context);
   const before = await tab(context);

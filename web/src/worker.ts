@@ -1007,7 +1007,34 @@ let pushing = false;
 function push() {
   if (pushing) return;
   pushing = true;
-  queueMicrotask(pushNow);
+  queueMicrotask(() => {
+    const writing = onDisk();
+    if (writing) void writing.then(pushNow);
+    else pushNow();
+  });
+}
+
+/// How long a received message may wait to be shown for its write beside
+/// the account; past it, it is shown, and the next save takes it.
+const SHOWN_WRITTEN_MS = 2_000;
+
+/// Resolves once what was received so far is on the disk (`Store.onDisk`),
+/// so that what is shown is there at the next start, whenever the app
+/// ends; null when it is.
+function onDisk(): Promise<void> | null {
+  if (!store?.onDisk()) return null;
+  return (async () => {
+    const until = performance.now() + SHOWN_WRITTEN_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<void>((r) => (timer = setTimeout(r, SHOWN_WRITTEN_MS)));
+    for (let writing = store?.onDisk(); writing && performance.now() < until; writing = store?.onDisk()) {
+      if ((await Promise.race([writing.then(() => "written"), late.then(() => "late")])) === "late") {
+        console.error(`comvoip: received messages are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
+        break;
+      }
+    }
+    clearTimeout(timer);
+  })();
 }
 
 function pushNow() {
@@ -1165,6 +1192,8 @@ function apart(place: string, session: Session, act: (session: Session) => void)
     return true;
   } catch (error) {
     console.error(`comvoip: something went wrong with ${place}:`, error);
+    // What it showed before that, a message received among it, is shown.
+    push();
   }
   if (answers(session)) return true;
   setTimeout(() => readAgain(place, session, true));
@@ -10089,6 +10118,7 @@ onmessage = async (event: MessageEvent<Envelope>) => {
     }
   }
   // An answer never comes before the screen it speaks of.
+  await onDisk();
   pushNow();
   postMessage({ id, reply } satisfies ReplyEnvelope);
 };

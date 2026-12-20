@@ -612,6 +612,18 @@ const DRAFTS = ["drafts", "drafts@2"] as const;
 /// the mark of the account they go with: beside another (one an app saved
 /// that doesn't know them) they are out of date and are dropped.
 const UNKEPT = ["unkept", "unkept@2"] as const;
+/// What the history was handed since, each part written at once beside the
+/// account under its name and this: `unkept+{n}`, numbered in the order
+/// the writes are made, from any tab.
+const SINCE = "+";
+const since = (name: string) => IDBKeyRange.bound(`${name}${SINCE}`, `${name}${SINCE}\uffff`);
+/// What the parts hold, to be handed over again: the messages first, then
+/// the deletions, so that no deletion comes before the message it takes,
+/// whatever order the parts were written in.
+const handedAgain = (parts: { value: Unwritten[] }[]): Unwritten[] => {
+  const all = parts.flatMap((part) => part.value);
+  return [...all.filter((each) => "keep" in each), ...all.filter((each) => !("keep" in each))];
+};
 /// Before the name a record had, and its mark: one that didn't open, kept as
 /// it was. Nothing takes its place, and only forgetting the account or
 /// erasing the device deletes it.
@@ -692,6 +704,17 @@ export class Store {
   private history: History | null = null;
   /// What waits for a history while none opens.
   private held: Held | null = null;
+  /// Handed to the history and not written beside the account yet.
+  private handed: Unwritten[] = [];
+  private writingHanded: Promise<void> | null = null;
+  /// The last write of what was handed while it goes on; see `onDisk`.
+  private handing: Promise<void> | null = null;
+  /// The parts written beside the account since it was last saved, oldest
+  /// first, by name and weight, and the weight of what went with it then:
+  /// together at most `UNWRITTEN_MAX`.
+  private parts: { name: string; weight: number }[] = [];
+  private besideWeight = 0;
+  private partsOverflowed = false;
   /// The mark of the account saved last while `UNKEPT` goes with it.
   private carrying: string | null = null;
   /// Hears that something that didn't open was set aside.
@@ -1059,6 +1082,7 @@ export class Store {
     const beside = queued && (await unseal<Beside>(old, queued).catch(() => null));
     const unkept = await call<Unkept | undefined>(this.db, "readonly", (s) => s.get(UNKEPT[0]));
     const rest = unkept && (await unseal<Unwritten[]>(old, unkept).catch(() => null));
+    const parts = await this.handedParts(UNKEPT[0], old);
     for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS]) {
       const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
@@ -1077,10 +1101,12 @@ export class Store {
           again && before === "account" && beside?.after === mark(sealed)
             ? await seal(key, { ...beside, after: mark(again) } satisfies Beside)
             : null;
+        const moving = [
+          ...(rest && unkept?.of === mark(sealed) ? rest : []),
+          ...handedAgain(parts.filter((part) => part.of === mark(sealed))),
+        ];
         const waiting: Unkept | null =
-          again && before === "account" && rest && unkept?.of === mark(sealed)
-            ? { ...(await seal(key, rest)), of: mark(again) }
-            : null;
+          again && before === "account" && moving.length > 0 ? { ...(await seal(key, moving)), of: mark(again) } : null;
         await this.guarded(lock.generation, (s) => {
           const now = s.get(before);
           // A newer value written under the new key since stays.
@@ -1100,6 +1126,7 @@ export class Store {
             s.delete(QUEUED.account);
             if (unkept && rest === null) s.put(unkept, aside(UNKEPT[0], unkept));
             s.delete(UNKEPT[0]);
+            s.delete(since(UNKEPT[0]));
           };
           return kept;
         });
@@ -1154,6 +1181,11 @@ export class Store {
         else s.delete(QUEUED[name]);
         if (rest) s.put({ ...rest, of: mark(sealed) } satisfies Unkept, UNKEPT[at]);
         else s.delete(UNKEPT[at]);
+        // All of them are in what goes with it now.
+        for (const name of UNKEPT) s.delete(since(name));
+        this.besideWeight = unkept.reduce((sum, each) => sum + weight(each), 0);
+        this.parts = [];
+        this.partsOverflowed = false;
         written(s);
         return s.put(sealed, name);
       });
@@ -1182,11 +1214,75 @@ export class Store {
           if (!account.result || mark(account.result as Sealed) !== of) return;
           if (rest) s.put({ ...rest, of } satisfies Unkept, UNKEPT[at]);
           else s.delete(UNKEPT[at]);
+          for (const name of UNKEPT) s.delete(since(name));
+          this.besideWeight = unkept.reduce((sum, each) => sum + weight(each), 0);
+          this.parts = [];
+          this.partsOverflowed = false;
         };
         return account;
       });
       if (!rest) this.carrying = null;
     });
+  }
+
+  /// Writes what the history was just handed beside the account on the
+  /// disk, at once and in small parts, so that a message shown is on the
+  /// disk within moments, not only at the next save of the account: until
+  /// then the account saved counts it as received or not, and the next
+  /// start takes it either way.
+  private hand(all: Unwritten[]) {
+    this.handed.push(...all);
+    if (this.writingHanded) return;
+    this.writingHanded = Promise.resolve().then(() =>
+      this.exclusive(async () => {
+        this.writingHanded = null;
+        const parts = this.handed.splice(0);
+        if (parts.length === 0 || !this.key) return;
+        const beside = `${this.account() === ACCOUNT[0] ? UNKEPT[0] : UNKEPT[1]}${SINCE}`;
+        const sealed = await seal(this.key, parts);
+        await this.guarded(this.lock?.generation ?? null, (s) => {
+          const account = s.get(this.account());
+          const last = s.openKeyCursor(since(beside.slice(0, -1)), "prev");
+          last.onsuccess = () => {
+            if (!account.result) return;
+            const of = mark(account.result as Sealed);
+            const name = `${beside}${String(last.result ? Number(String(last.result.key).slice(beside.length)) + 1 : 0).padStart(12, "0")}`;
+            s.put({ ...sealed, of } satisfies Unkept, name);
+            this.carrying ??= of;
+            // Past the bound, the oldest parts go; the newest always stays.
+            this.parts.push({ name, weight: parts.reduce((sum, each) => sum + weight(each), 0) });
+            let size = this.parts.reduce((sum, part) => sum + part.weight, this.besideWeight);
+            let gone = 0;
+            while (size > UNWRITTEN_MAX && this.parts.length > 1) {
+              const oldest = this.parts.shift()!;
+              s.delete(oldest.name);
+              size -= oldest.weight;
+              gone += 1;
+            }
+            if (gone > 0 && !this.partsOverflowed) {
+              this.partsOverflowed = true;
+              console.error(`comvoip: messages received wait beside the account past ${UNWRITTEN_MAX} characters with no save of it; the oldest ${gone} parts went, and more go until it is saved`);
+            }
+          };
+          return account;
+        });
+      }).catch((error: unknown) => {
+        // The next save of the account takes them.
+        if (!(error instanceof StaleKey)) console.error("comvoip: messages just received weren't written beside the account:", error);
+      }),
+    );
+    const writing = this.writingHanded;
+    this.handing = writing;
+    void writing.then(() => {
+      if (this.handing === writing) this.handing = null;
+    });
+  }
+
+  /// Resolves once what was handed to the history so far is on the disk
+  /// beside the account, or its write failed (and the next save takes it);
+  /// null when it is.
+  onDisk(): Promise<void> | null {
+    return this.handing;
   }
 
   /// Saves `texts`, and what `by` changes, beside the account as this tab
@@ -1239,6 +1335,7 @@ export class Store {
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
       for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, ...UNKEPT, "lock", AUTHS]) s.delete(name);
+      for (const name of UNKEPT) s.delete(since(name));
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
       return s.put(true, FORGETTING);
     });
@@ -1394,9 +1491,10 @@ export class Store {
     if (this.lock) await history.claimGeneration();
     history.failing = failing;
     history.carry = () => this.carry();
+    history.handed = (all) => this.hand(all);
     this.history = history;
     // What the app ended before writing.
-    history.hand(await this.unkept());
+    history.hand(await this.unkept(), true);
     return history;
   }
 
@@ -1404,18 +1502,49 @@ export class Store {
   /// until one does at a later start. `left`: with what the last start left
   /// waiting for the same account, which would be lost at the next save.
   async hold(left: boolean): Promise<Held> {
-    this.held = new Held(left ? await this.unkept() : []);
+    this.held = new Held(left ? await this.unkept() : [], (all) => this.hand(all));
     return this.held;
   }
 
+  /// What the history hadn't written when the app ended: what went with
+  /// the account, and what was handed to it since.
   private async unkept(): Promise<Unwritten[]> {
     const unkept = await this.take<Unwritten[]>(UNKEPT);
-    if (!unkept) return [];
+    const name = this.account() === ACCOUNT[0] ? UNKEPT[0] : UNKEPT[1];
+    const parts = await this.handedParts(name, this.key!);
     const [account] = await this.exclusive(() => this.peek([this.account()]));
-    const { of } = unkept.sealed as Unkept;
-    if (!account || mark(account) !== of) return [];
-    this.carrying = of;
-    return unkept.value;
+    if (!account) return [];
+    const of = mark(account);
+    const beside = unkept && (unkept.sealed as Unkept).of === of ? unkept.value : [];
+    const after = parts.filter((part) => part.of === of);
+    this.besideWeight = beside.reduce((sum, each) => sum + weight(each), 0);
+    this.parts = after.map((part) => ({ name: part.name, weight: part.value.reduce((sum, each) => sum + weight(each), 0) }));
+    const all = [...beside, ...handedAgain(after)];
+    if (all.length > 0) this.carrying = of;
+    return all;
+  }
+
+  /// The parts handed to the history that were written beside the account
+  /// `name` since it was saved, in order, opened with `key`. One that
+  /// doesn't open is passed over: the account doesn't rest on it.
+  private async handedParts(name: string, key: CryptoKey): Promise<{ name: string; of: string; value: Unwritten[] }[]> {
+    const [names, kept] = await new Promise<[string[], Unkept[]]>((resolve, reject) => {
+      const tx = this.db.transaction(STORE, "readonly");
+      const names = tx.objectStore(STORE).getAllKeys(since(name));
+      const kept = tx.objectStore(STORE).getAll(since(name));
+      tx.oncomplete = () => resolve([names.result as string[], kept.result as Unkept[]]);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error("storage read aborted"));
+    });
+    const parts: { name: string; of: string; value: Unwritten[] }[] = [];
+    for (const [i, sealed] of kept.entries()) {
+      try {
+        parts.push({ name: names[i], of: sealed.of, value: await unseal<Unwritten[]>(key, sealed) });
+      } catch (error) {
+        console.error("comvoip: messages handed to the history don't open:", error);
+      }
+    }
+    return parts;
   }
 
   /// Opens what is kept under `names` (before a first lock, and after it),
@@ -1666,8 +1795,12 @@ export class Held {
   private all: Unwritten[] = [];
   private size = 0;
 
-  constructor(left: Unwritten[]) {
-    for (const each of left) this.add(each);
+  constructor(
+    left: Unwritten[],
+    /// Hears of what is added (`Store.hand`).
+    private handed: (all: Unwritten[]) => void = () => {},
+  ) {
+    for (const each of left) this.place(each);
   }
 
   keep(place: Place, message: KeptMessage) {
@@ -1722,7 +1855,13 @@ export class Held {
     this.size = this.all.reduce((sum, each) => sum + weight(each), 0);
   }
 
-  private add(each: Unwritten) {
+  /// Takes `each`, and has it written beside the account at once.
+  add(each: Unwritten) {
+    this.place(each);
+    this.handed([each]);
+  }
+
+  private place(each: Unwritten) {
     this.all.push(each);
     this.size += weight(each);
     let gone = 0;
@@ -1812,6 +1951,8 @@ export class History {
   failing: (failing: boolean) => void = () => {};
   /// Has what was saved with the account follow (`Store.carry`).
   carry: () => Promise<void> = () => Promise.resolve();
+  /// Hears of what is handed over (`Store.hand`).
+  handed: (all: Unwritten[]) => void = () => {};
 
   /// Whether the search index is kept up here (not in `adoptAll`'s copy).
   private live = true;
@@ -1988,11 +2129,13 @@ export class History {
     }
   }
 
-  hand(all: Unwritten[]) {
+  /// `kept`: already where the next start finds them.
+  hand(all: Unwritten[], kept = false) {
     for (const each of all) {
       this.unkept.set(each, weight(each));
       this.queue(each);
     }
+    if (!kept && all.length > 0) this.handed(all);
   }
 
   /// Stops trying: the history is deleted.
