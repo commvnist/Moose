@@ -221,16 +221,7 @@ impl Config {
             .map_err(|e: std::net::AddrParseError| {
                 ConfigError::Invalid("COMVOIP_LISTEN", e.to_string())
             })?;
-        let behind_proxy = match lookup("COMVOIP_BEHIND_PROXY").as_deref() {
-            None | Some("false") | Some("0") => false,
-            Some("true") | Some("1") => true,
-            Some(other) => {
-                return Err(ConfigError::Invalid(
-                    "COMVOIP_BEHIND_PROXY",
-                    format!("{other:?} is not true or false"),
-                ));
-            }
-        };
+        let behind_proxy = switch(&lookup, "COMVOIP_BEHIND_PROXY", false)?;
         let web_origin = match lookup("COMVOIP_WEB_ORIGIN") {
             Some(origin) => Url::parse(&origin)
                 .map_err(|e| ConfigError::Invalid("COMVOIP_WEB_ORIGIN", e.to_string()))?,
@@ -318,19 +309,23 @@ impl Config {
     }
 }
 
-/// `true`/`1` or `false`/`0`, or `default` when unset or empty.
+/// On or off in the ways people write it (`true`, `yes`, `on`, `1` and
+/// their opposites, in any case), or `default` when unset or empty.
 fn switch(
     lookup: &impl Fn(&str) -> Option<String>,
     name: &'static str,
     default: bool,
 ) -> Result<bool, ConfigError> {
-    match lookup(name).as_deref() {
-        None | Some("") => Ok(default),
-        Some("true") | Some("1") => Ok(true),
-        Some("false") | Some("0") => Ok(false),
-        Some(other) => Err(ConfigError::Invalid(
+    let Some(value) = lookup(name) else {
+        return Ok(default);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(default),
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => Err(ConfigError::Invalid(
             name,
-            format!("{other:?} is not true or false"),
+            format!("{value:?} is not true or false"),
         )),
     }
 }
@@ -512,6 +507,26 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_takes_the_words_people_write_and_refuses_others() {
+        let with = |value: &'static str| {
+            Config::from_lookup(lookup(&[
+                ("COMVOIP_DOMAIN", "a.example"),
+                ("COMVOIP_DATABASE_URL", "postgres://x"),
+                ("COMVOIP_BOTS", value),
+            ]))
+            .map(|c| c.bots)
+        };
+        for on in ["true", "yes", "On", "1"] {
+            assert!(with(on).unwrap(), "{on}");
+        }
+        for off in ["false", "No", "off", "0", ""] {
+            assert!(!with(off).unwrap(), "{off}");
+        }
+        let err = with("ture").unwrap_err();
+        assert!(err.to_string().starts_with("COMVOIP_BOTS is invalid"));
+    }
+
+    #[test]
     fn group_mode_is_shared_or_per_channel() {
         let with = |value: &'static str| {
             Config::from_lookup(lookup(&[
@@ -655,7 +670,7 @@ mod tests {
         let err = Config::from_lookup(lookup(&[
             ("COMVOIP_DOMAIN", "a.example"),
             ("COMVOIP_DATABASE_URL", "postgres://x"),
-            ("COMVOIP_BEHIND_PROXY", "yes"),
+            ("COMVOIP_BEHIND_PROXY", "maybe"),
         ]))
         .unwrap_err();
         assert!(

@@ -210,20 +210,7 @@ impl Media {
         cap_gb: u64,
         secret: [u8; 32],
     ) -> Result<Self, ServerError> {
-        let max_file = max_file_mb.saturating_mul(1_000_000);
-        // Apps pad a file to its Padmé length before sealing, so a file of
-        // exactly the limit is allowed at its padded length. The start
-        // check stays on the unpadded limit, so a configuration that
-        // started before still does; a padded file the cap can't hold is
-        // refused as out of space.
-        let max_sealed = sealed_len(padme(max_file));
-        let cap = cap_gb.saturating_mul(1_000_000_000);
-        if sealed_len(max_file) > cap {
-            return Err(ServerError::Config(format!(
-                "COMVOIP_MAX_FILE_MB ({max_file_mb}) is larger than COMVOIP_MEDIA_MAX_GB ({cap_gb}) allows; \
-                 lower the first or raise the second"
-            )));
-        }
+        let (max_sealed, cap) = limits(max_file_mb, cap_gb)?;
         // A name of its own, so processes starting together on one folder
         // never delete each other's probe.
         let probe = dir.join(format!(".probe-{}", hex(&crate::random_bytes::<8>())));
@@ -1211,6 +1198,24 @@ impl Media {
         }
         Ok(deleted)
     }
+}
+
+/// The largest sealed file and all files together, in bytes, for the two
+/// settings; refuses settings that leave no room for one file.
+pub fn limits(max_file_mb: u64, cap_gb: u64) -> Result<(u64, u64), ServerError> {
+    let max_file = max_file_mb.saturating_mul(1_000_000);
+    let cap = cap_gb.saturating_mul(1_000_000_000);
+    // Apps pad a file to its Padmé length before sealing, so a file of
+    // exactly the limit is allowed at its padded length. The check stays
+    // on the unpadded limit, so a configuration that started before still
+    // does; a padded file the cap can't hold is refused as out of space.
+    if sealed_len(max_file) > cap {
+        return Err(ServerError::Config(format!(
+            "COMVOIP_MAX_FILE_MB ({max_file_mb}) is larger than COMVOIP_MEDIA_MAX_GB ({cap_gb}) allows; \
+             lower the first or raise the second"
+        )));
+    }
+    Ok((sealed_len(padme(max_file)), cap))
 }
 
 /// Who owns a folder, for the message when it can't be written.

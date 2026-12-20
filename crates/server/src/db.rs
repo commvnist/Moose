@@ -2,6 +2,8 @@
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 
+use crate::error::ServerError;
+
 /// Connects, retrying for up to 60 seconds while the database starts, and
 /// brings the schema up to date.
 pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
@@ -64,6 +66,35 @@ pub async fn settled(pool: &PgPool, name: &str, first: &[u8]) -> Result<Vec<u8>,
         .bind(name)
         .fetch_one(pool)
         .await
+}
+
+/// Refuses a name other than the one this database's community was set up
+/// under: its members' accounts, links and passkeys carry that name, so
+/// under another they'd all be stranded. A server set up before the name
+/// was kept keeps the one it runs under now.
+pub async fn keep_domain(
+    pool: &PgPool,
+    domain: &comvoip_core::address::Host,
+) -> Result<(), ServerError> {
+    const NAME: &str = "domain";
+    if let Some(stored) = setting(pool, NAME).await? {
+        let stored = String::from_utf8_lossy(&stored);
+        if *stored != domain.to_string() {
+            return Err(ServerError::Config(format!(
+                "this server is {stored}, and a server's name can't change, since accounts and \
+                 invite links carry it; set COMVOIP_DOMAIN back to {stored}"
+            )));
+        }
+        return Ok(());
+    }
+    let set_up: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM governance_log WHERE space = 0)")
+            .fetch_one(pool)
+            .await?;
+    if set_up {
+        set_setting(pool, NAME, domain.to_string().as_bytes()).await?;
+    }
+    Ok(())
 }
 
 pub async fn delete_setting(pool: &PgPool, name: &str) -> Result<(), sqlx::Error> {
