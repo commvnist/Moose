@@ -677,6 +677,11 @@ enum Pending {
         slot: Id,
         head: u64,
     },
+    /// Taking the slot's group to start it again at epoch `at`.
+    RestartLease {
+        slot: Id,
+        at: u64,
+    },
     Groups,
     History {
         channel: Id,
@@ -992,6 +997,9 @@ struct Slot {
     lease: Option<u64>,
     /// Another device holds the claim: not tried for again before then.
     lease_held_until: Option<u64>,
+    /// The server was asked for the group, to start it again at this epoch,
+    /// and this device may do so from this time on.
+    restart_claim: Option<(u64, u64)>,
     /// A commit the server gave names this log head, past this device's;
     /// the log was fetched again this many times for it, and is fetched
     /// next (or the server taken for hiding) at this time.
@@ -3816,6 +3824,9 @@ impl Engine {
                 s.again = true;
                 self.idle(slot);
             }
+            (Pending::RestartLease { slot, at }, Reply::CommitLease(lease)) => {
+                self.restart_claimed(slot, at, lease.other);
+            }
             (Pending::Groups, Reply::Groups(groups)) => self.named(groups),
             (Pending::Upload { handle }, Reply::UploadReady(u)) => {
                 self.events.push(Event::UploadReady {
@@ -4193,6 +4204,10 @@ impl Engine {
                     self.group_refused(slot, code, e.message);
                 }
             },
+            // A server from before such claims, or nothing to claim any
+            // more: the group is looked at again, and the server orders
+            // one start of it whoever claims.
+            Pending::RestartLease { slot, at } => self.restart_claimed(slot, at, false),
             // Entries wait meanwhile: asked again after a pause that
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).
@@ -5534,7 +5549,12 @@ impl Engine {
                 return self.start_group(slot);
             }
             if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
-                return self.restart_group(slot, page.epoch);
+                match self.claim_restart(slot, page.epoch) {
+                    Turn::Now => return self.restart_group(slot, page.epoch),
+                    Turn::Later => self.idle(slot),
+                    Turn::Claiming => {}
+                }
+                return Ok(());
             }
             // A name formed again: the group the server keeps under it is
             // the one that ended before the log formed this one, which no
@@ -5737,9 +5757,10 @@ impl Engine {
     /// is made only under the server's claim on it, so no two devices
     /// compute it; adding a device that has since published packages moves
     /// no head and needs none. A group's replacement after a commit every
-    /// device refuses, and an orphaned group's restart, don't come here:
-    /// they commit at once, since the claim is keyed by log head, which
-    /// the refused commit already covers.
+    /// device refuses doesn't come here: it is made at once, since the
+    /// claim is keyed by log head, which the refused commit already covers.
+    /// An orphaned group's start has a claim of its own
+    /// ([`Engine::claim_restart`]).
     fn my_turn(&mut self, slot: Id, claim: bool) -> Turn {
         // A replica takes no commit, whatever is queued for the hub, and a
         // hub with another log none built on this one.
@@ -5797,6 +5818,7 @@ impl Engine {
             Request::ClaimCommit(pb::ClaimCommit {
                 group: slot,
                 head_sequence: head,
+                restart_at: 0,
             }),
         );
         Turn::Claiming

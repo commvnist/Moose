@@ -9592,6 +9592,38 @@ async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
     }
 }
 
+/// A restore puts every device out at once. One holds the claim to start
+/// the group again, and is never heard of.
+#[tokio::test]
+async fn a_group_another_device_starts_again_is_left_to_it_for_a_minute() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let mut other = Meddler::join(&server, &mut owner_peer, general).await;
+    owner_peer.engine.disconnected();
+    sqlx::query("UPDATE groups SET epoch = epoch + (1 << 20)")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let claim = pb::ClaimCommit {
+        group: general,
+        head_sequence: other.raw.head().await.sequence,
+        restart_at: group_epoch(&mut other.raw, general).await,
+    };
+    let Ok(Reply::CommitLease(lease)) = other.raw.request(Request::ClaimCommit(claim)).await else {
+        panic!("no lease");
+    };
+    assert!(!lease.other);
+
+    let mut owner_peer = back(&server, owner_peer).await;
+    for ahead in [0, 10_000, 50_000] {
+        owner_peer.clock_ahead_ms = ahead;
+        owner_peer.run_for(Duration::from_secs(1)).await;
+        assert_eq!(owner_peer.double.commits, 0, "{ahead} ms on");
+    }
+    owner_peer.clock_ahead_ms = 80_000;
+    owner_peer.ready(general).await;
+    assert_eq!(owner_peer.double.commits, 1);
+}
+
 /// The server takes the lost change from Bob's app, not from the owner's.
 #[tokio::test]
 async fn a_change_one_member_cannot_give_back_is_left_to_the_others() {

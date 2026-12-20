@@ -123,14 +123,16 @@ doesn't exist.
 - **An app whose messages the server can't take for now asks less and
   less often.** It tried hundreds of times a minute, on the app's battery
   and the server's time. It goes on as soon as something changes.
+- **An open app rests while it has no connection,** and in a call nobody
+  else has joined yet. It could keep the processor busy all the time.
 - **What was said while an app was out of a channel is read once it is
   back,** replies in threads too, where its owner may read older messages.
   Someone who has them must be online; until then the app says so once and
   asks again now and then, however long it stays open. No member can keep
   such a message from someone by answering with made-up keys.
 - **Apps get over a server that was put back to an older backup.** They
-  give it the changes it lost and set the channels' encryption up again;
-  before, channels stayed silent. Restoring a server isn't supported until
+  give it the changes it lost and set the encryption of channels and calls
+  up again; before, channels stayed silent. Restoring a server isn't supported until
   it has its own part of this, which is still to come.
 
 ### Security

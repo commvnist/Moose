@@ -89,12 +89,17 @@ pub(crate) struct Restarts {
 }
 
 impl Restarts {
+    /// When the next start may be.
+    fn next(&self) -> u64 {
+        self.last_ms + RESTART_WAITS_MS[self.count.min(RESTART_WAITS_MS.len() - 1)]
+    }
+
     /// Counts a start at `now`, or says when the next may be.
     fn start(&mut self, now: u64) -> Result<(), u64> {
         if self.count > 0 && now >= self.last_ms + RESTARTS_FORGOTTEN_MS {
             self.count = 0;
         }
-        let at = self.last_ms + RESTART_WAITS_MS[self.count.min(RESTART_WAITS_MS.len() - 1)];
+        let at = self.next();
         if now < at {
             return Err(at);
         }
@@ -465,6 +470,58 @@ impl Engine {
         // Started at the epoch the next page gives.
         s.orphan = true;
         self.get_commits(slot, 0, 1, false);
+    }
+
+    /// Whether this device starts the slot's group again now, at epoch
+    /// `at`: once the server told it that no other device is doing so. One
+    /// that is gets a minute, once; then this device starts it all the
+    /// same, and the server orders one group.
+    pub(crate) fn claim_restart(&mut self, slot: Id, at: u64) -> Turn {
+        if self.contested() {
+            return Turn::Later;
+        }
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            return Turn::Later;
+        };
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        let claimed = s.restart_claim.filter(|&(epoch, _)| epoch == at);
+        // Nothing is claimed that can't be used at once.
+        let from = claimed.map_or(0, |(_, from)| from).max(s.restarts.next());
+        if now < from {
+            s.turn_at = Some(from);
+            return Turn::Later;
+        }
+        s.restart_claim = None;
+        if claimed.is_some() {
+            return Turn::Now;
+        }
+        self.request(
+            Pending::RestartLease { slot, at },
+            Request::ClaimCommit(pb::ClaimCommit {
+                group: slot,
+                head_sequence: readers.head.sequence,
+                restart_at: at,
+            }),
+        );
+        Turn::Claiming
+    }
+
+    /// The server answered the claim to start the slot's group again at
+    /// epoch `at`: another device holds it (`other`), or this one goes on,
+    /// after a look at what the group has become meanwhile.
+    pub(crate) fn restart_claimed(&mut self, slot: Id, at: u64, other: bool) {
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        if other {
+            let from = now + LEASE_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS);
+            s.restart_claim = Some((at, from));
+            s.turn_at = Some(from);
+        } else {
+            s.restart_claim = Some((at, now));
+            s.again = true;
+        }
+        self.idle(slot);
     }
 
     /// Whether this device may start the slot's group again now; if only
