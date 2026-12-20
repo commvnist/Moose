@@ -918,6 +918,9 @@ struct Queued {
     /// start).
     signing: Signing,
     pay: Pay,
+    /// It shows nothing, so the server wakes no one for it. Not kept over a
+    /// restart.
+    quiet: bool,
 }
 
 impl Queued {
@@ -937,6 +940,7 @@ impl Queued {
             deletes: Vec::new(),
             signing: Signing::Never,
             pay: Pay::Control,
+            quiet: false,
         }
     }
 
@@ -966,6 +970,7 @@ impl Queued {
             deletes: Vec::new(),
             signing: Signing::Never,
             pay: Pay::Control,
+            quiet: false,
         }
     }
 
@@ -1072,6 +1077,7 @@ impl Queued {
                 .iter()
                 .filter_map(|d| Some((d.id, d.message_ref.as_slice().try_into().ok()?)))
                 .collect(),
+            quiet: false,
         }
     }
 }
@@ -3248,6 +3254,18 @@ impl Engine {
             thread: text.thread(),
             text: t.clone(),
         })
+    }
+
+    /// Sends `content`, which shows nothing, for what every sealed message
+    /// carries (the names key): no device is woken for it.
+    pub fn send_quietly(&mut self, channel: Id, content: pb::Content, now_ms: u64) {
+        self.set_time(now_ms);
+        if let Err(problem) = rich::check(&content) {
+            return self.fail(Some(channel), problem);
+        }
+        let mut queued = Queued::new(content);
+        queued.quiet = true;
+        self.queue_text(channel, queued);
     }
 
     /// Deletes this member's own message for everyone: `named` holds the
@@ -7313,6 +7331,7 @@ impl Engine {
         }
         let control = matches!(next, Outgoing::Control(_));
         let pins = matches!(next, Outgoing::Pins(_));
+        let quiet = matches!(next, Outgoing::Text(text) if text.quiet);
         let thread = match next {
             Outgoing::Text(text) => text.thread().map_or(0, |t| t.id),
             _ => 0,
@@ -7451,6 +7470,7 @@ impl Engine {
                 attachments,
                 wake: wake_hints,
                 webhook_post,
+                quiet,
                 payment,
                 attach_secrets: Vec::new(),
                 delete_tag,

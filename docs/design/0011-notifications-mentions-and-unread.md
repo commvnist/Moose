@@ -97,6 +97,7 @@ When the community is on Erin's home itself (a self-hoster's own users), the hom
 - The push sent: RFC 8291 `aes128gcm` content, one record, 64 bytes of plaintext before padding: `{"t": token id, "k": kind}` padded with spaces, so every push has the same size. `TTL: 86400`, `Urgency: high` for mention and message, `normal` for all. VAPID (RFC 8292) JWT with `aud` the endpoint's origin, `sub` `https://{domain}`, expiry 12 h. A 404 or 410 from the push service deletes the subscription; 429 and 5xx are logged and not retried (the next wake tries again).
 - Inbox items (friend requests, conversation invites) wake the recipient's devices at the home directly, kind `message`.
 - A changed password wakes the account's other devices at the home directly, kind `account`, whatever was pushed before it. No request can ask for this kind. An app from before it shows "New message".
+- A message marked `quiet` (`SendMessage`) wakes no device: the one by which a new group's names key travels, which no app shows.
 
 **Gateway: a device's wake at a server.** A new request (`ClientFrame` request 50), on any space (the community, 0, or a conversation hosted or relayed here):
 

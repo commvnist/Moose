@@ -505,6 +505,9 @@ message SendMessage {
   // SEND tokens pay for. SEND_SIGNED_IN when the server knows which device
   // sent one named: only that device's member deletes it, signed in.
   repeated Deletion deletes = 61;
+  // It shows nothing (it only carries a key), so it wakes no device. A
+  // server from before this wakes them as for any message.
+  bool quiet = 52;
 }
 
 // One message to delete, shown to be the sender's by the secret its
