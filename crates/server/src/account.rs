@@ -56,6 +56,8 @@ const SESSION_MAX_DAYS: i32 = 90;
 const CEREMONY_MINUTES: i32 = 5;
 const MAX_ITEM_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: i64 = 1000;
+/// A vault key wrapped under a password is 72 bytes.
+const MAX_WRAPPED_KEY_BYTES: usize = 256;
 /// All of a vault's items together: what a key change, which sends the
 /// whole vault again, can carry under its request limit.
 const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
@@ -420,6 +422,26 @@ pub struct PasswordLoginFinish {
     /// As for a passkey sign-in.
     #[serde(default)]
     pub device_key: Option<String>,
+}
+
+/// Starts a change of the signed-in account's password.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasswordChangeStart {
+    /// The registration request for the new password.
+    pub request: String,
+}
+
+/// Finishes it, with a sign-in under the current password begun at
+/// `/v1/account/password/login/start`.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasswordChangeFinish {
+    pub login_ceremony: String,
+    pub finalization: String,
+    pub ceremony: String,
+    pub upload: String,
+    /// The vault key wrapped under the new password: the vault item
+    /// `wrap/password`.
+    pub wrapped: String,
 }
 
 /// A new version of the account's own identity document.
@@ -1767,23 +1789,36 @@ pub async fn password_login_finish(
     let (name, state) = take_ceremony(&app.pool, "password-login", &body.ceremony).await?;
     let name =
         name.ok_or_else(|| ServerError::Corrupt("password ceremony without a name".into()))?;
+    let finished = password_finish(&app, &name, &state, &body.finalization, device);
+    limit_guesses(&app, peer, &headers, &name, finished).await
+}
+
+/// Runs `attempt`, which checks a password of `name`, within the limits on
+/// wrong ones.
+async fn limit_guesses<T>(
+    app: &App,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    name: &str,
+    attempt: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
     // Wrong passwords on one name are limited per site and in all;
     // starts aren't, since anyone may start a sign-in for any name. Each
     // finish is charged before it runs, so finishes sent together can't
     // all pass, and is given back unless it fails.
-    let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    let ip = client_ip(app.config.behind_proxy, peer, headers);
     let now = Instant::now();
     let by_site = app
         .accounts
         .failed_by_site
-        .charge(&(name.clone(), community::site(ip)), now)
+        .charge(&(name.to_owned(), community::site(ip)), now)
         .map_err(Failure::limited)?;
     let by_name = app
         .accounts
         .failed_by_name
-        .charge(&name, now)
+        .charge(&name.to_owned(), now)
         .map_err(Failure::limited)?;
-    let finished = password_finish(&app, name, &state, &body.finalization, device).await;
+    let finished = attempt.await;
     if let Err(e) = &finished
         && matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
     {
@@ -1793,14 +1828,9 @@ pub async fn password_login_finish(
     finished
 }
 
-/// Finishes the OPAQUE exchange begun for `name` and makes a session.
-async fn password_finish(
-    app: &App,
-    name: String,
-    state: &[u8],
-    finalization: &str,
-    device: Option<PublicKey>,
-) -> Result<Json<SessionBody>, Failure> {
+/// Finishes an OPAQUE exchange: the device knew the password of the record
+/// whose hash this returns, which the caller checks is still the account's.
+fn password_proved<'a>(state: &'a [u8], finalization: &str) -> Result<&'a [u8], Failure> {
     let (record_hash, state) = state
         .split_at_checked(32)
         .ok_or_else(|| ServerError::Corrupt("password ceremony too short".into()))?;
@@ -1811,22 +1841,114 @@ async fn password_finish(
     state
         .finish(finalization, ServerLoginParameters::default())
         .map_err(|_| Failure::sign_in_failed())?;
+    Ok(record_hash)
+}
+
+/// Finishes the OPAQUE exchange begun for `name` and makes a session.
+async fn password_finish(
+    app: &App,
+    name: &str,
+    state: &[u8],
+    finalization: &str,
+    device: Option<PublicKey>,
+) -> Result<Json<SessionBody>, Failure> {
+    let record_hash = password_proved(state, finalization)?;
     // The record the exchange ran against must still be the account's (a
     // dummy exchange for an unknown name cannot finish, but check anyway);
     // locked, so a key change commits wholly before or after this session.
     let mut tx = app.pool.begin().await?;
     let record: Option<Option<Vec<u8>>> =
         sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1 FOR SHARE")
-            .bind(&name)
+            .bind(name)
             .fetch_optional(&mut *tx)
             .await?;
     match record {
         Some(Some(r)) if Sha256::digest(&r).as_slice() == record_hash => {}
         _ => return Err(Failure::sign_in_failed()),
     }
-    let token = new_session(&mut tx, &name, device).await?;
+    let token = new_session(&mut tx, name, device).await?;
     tx.commit().await?;
-    Ok(Json(SessionBody { token, name }))
+    Ok(Json(SessionBody {
+        token,
+        name: name.to_owned(),
+    }))
+}
+
+/// `POST /v1/account/password/change/start`: the registration response for
+/// a new password of the signed-in account.
+pub async fn password_change_start(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordChangeStart>,
+) -> Result<Json<OpaqueStarted>, Failure> {
+    limit(&app, peer, &headers)?;
+    let name = signed_in(&app.pool, &headers).await?;
+    let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
+        .map_err(|_| Failure::malformed())?;
+    let started =
+        ServerRegistration::<Suite>::start(&app.accounts.opaque, request, name.as_bytes())
+            .map_err(|_| Failure::malformed())?;
+    let ceremony = put_ceremony(&app.pool, "password-change", Some(&name), &[]).await?;
+    Ok(Json(OpaqueStarted {
+        ceremony,
+        response: B64.encode(started.message.serialize()),
+    }))
+}
+
+/// `POST /v1/account/password/change/finish`: puts a new password in place
+/// of the account's current one, which the request proves, with the vault
+/// key wrapped under it, both or neither. A session alone isn't enough, so
+/// whoever holds one can't take the account over. Sessions stay: a device
+/// signs others out by taking them off the identity document.
+pub async fn password_change_finish(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordChangeFinish>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let wrapped = decode_b64(&body.wrapped)?;
+    if wrapped.is_empty() || wrapped.len() > MAX_WRAPPED_KEY_BYTES {
+        return Err(Failure::malformed());
+    }
+    let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(&body.upload)?)
+        .map_err(|_| Failure::malformed())?;
+    let record = ServerRegistration::<Suite>::finish(upload).serialize();
+    let (changing, _) = take_ceremony(&app.pool, "password-change", &body.ceremony).await?;
+    let (proving, state) = take_ceremony(&app.pool, "password-login", &body.login_ceremony).await?;
+    if changing.as_ref() != Some(&name) || proving.as_ref() != Some(&name) {
+        return Err(Failure::malformed());
+    }
+    let changed = async {
+        let record_hash = password_proved(&state, &body.finalization)?;
+        let mut tx = app.pool.begin().await?;
+        lock_account(&mut tx, &name, &headers).await?;
+        let current: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1")
+                .bind(&name)
+                .fetch_one(&mut *tx)
+                .await?;
+        if current.is_none_or(|r| Sha256::digest(&r).as_slice() != record_hash) {
+            return Err(Failure::sign_in_failed());
+        }
+        sqlx::query("UPDATE home_accounts SET opaque_record = $2 WHERE name = $1")
+            .bind(&name)
+            .bind(record.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, 'wrap/password', $2, 1)
+             ON CONFLICT (name, item) DO UPDATE SET ciphertext = $2, version = vault_items.version + 1",
+        )
+        .bind(&name)
+        .bind(&wrapped)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(StatusCode::NO_CONTENT)
+    };
+    limit_guesses(&app, peer, &headers, &name, changed).await
 }
 
 // -- Signed-in account -----------------------------------------------------
@@ -1966,6 +2088,15 @@ pub async fn vault_list(
     Ok(Json(VaultItems { items }))
 }
 
+/// Tells the account's connected devices to read it again, so what one
+/// changes shows on all of them while they are open.
+fn account_changed(app: &App, identity: PublicKey) {
+    app.events.send(Outgoing::to_identity(
+        identity,
+        pb::event::Event::InboxChanged(pb::InboxChanged {}),
+    ));
+}
+
 pub async fn vault_put(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -2036,13 +2167,8 @@ pub async fn vault_put(
                 .fetch_one(&mut *tx)
                 .await?;
         tx.commit().await?;
-        // The account's other devices read the vault again, so what one
-        // changes shows on all of them while they are open.
         if let Ok(identity) = PublicKey::from_bytes(&identity) {
-            app.events.send(Outgoing::to_identity(
-                identity,
-                pb::event::Event::InboxChanged(pb::InboxChanged {}),
-            ));
+            account_changed(&app, identity);
         }
         return Ok(Json(VaultPutResult { version }).into_response());
     }
@@ -2255,6 +2381,7 @@ pub async fn identity_put(
             .copied()
             .collect(),
     );
+    account_changed(&app, document.identity_key);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

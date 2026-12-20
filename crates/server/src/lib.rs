@@ -493,6 +493,14 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/account/password/login/finish",
             post(account::password_login_finish),
         )
+        .route(
+            "/v1/account/password/change/start",
+            post(account::password_change_start),
+        )
+        .route(
+            "/v1/account/password/change/finish",
+            post(account::password_change_finish),
+        )
         .route("/v1/signup", get(account::signup))
         .route("/v1/account/me", get(account::me))
         .route("/v1/account/sign-out", post(account::sign_out))

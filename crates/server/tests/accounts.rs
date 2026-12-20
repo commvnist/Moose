@@ -122,6 +122,16 @@ impl Http {
         )
         .await
     }
+
+    async fn post_json_as(&self, path: &str, token: &str, body: Value) -> HttpReply {
+        self.send(
+            self.client
+                .post(format!("{}{path}", self.base))
+                .bearer_auth(token)
+                .json(&body),
+        )
+        .await
+    }
 }
 
 /// A new account's identity document naming `name@chat.example`.
@@ -3734,4 +3744,89 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
     assert_eq!(made.status, 200, "{made:?}");
     let served = served_document(&http, "alice").await;
     assert_eq!((served.version, served.identity_key), (2, alice.id()));
+}
+
+/// Changes the password of the account `token` signs in, proving
+/// `current` by a sign-in of `prover`.
+async fn password_change(
+    http: &Http,
+    token: &str,
+    prover: &str,
+    current: &str,
+    new: &str,
+) -> HttpReply {
+    let (login, state) = password_login_begun(http, prover, current).await;
+    let decode = |r: &HttpReply| B64.decode(r.body["response"].as_str().unwrap()).unwrap();
+    let mut rng = rand_core::OsRng;
+    let finalization = match state.finish(
+        &mut rng,
+        current.as_bytes(),
+        CredentialResponse::<Suite>::deserialize(&decode(&login)).unwrap(),
+        ClientLoginFinishParameters::default(),
+    ) {
+        Ok(finished) => finished.message.serialize().to_vec(),
+        Err(_) => other_finalization(),
+    };
+    let client = ClientRegistration::<Suite>::start(&mut rng, new.as_bytes()).unwrap();
+    let request = json!({ "request": B64.encode(client.message.serialize()) });
+    let started = http
+        .post_json_as("/v1/account/password/change/start", token, request)
+        .await;
+    assert_eq!(started.status, 200, "{:?}", started.body);
+    let finished = client
+        .state
+        .finish(
+            &mut rng,
+            new.as_bytes(),
+            RegistrationResponse::<Suite>::deserialize(&decode(&started)).unwrap(),
+            ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap();
+    http.post_json_as(
+        "/v1/account/password/change/finish",
+        token,
+        json!({
+            "login_ceremony": login.body["ceremony"],
+            "finalization": B64.encode(finalization),
+            "ceremony": started.body["ceremony"],
+            "upload": B64.encode(finished.message.serialize()),
+            "wrapped": B64.encode("wrapped anew"),
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_password_changes_only_with_the_current_one_and_its_wrapped_key_with_it() {
+    let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    let invited = || json!({ "invite_code": B64.encode(b"code") });
+    let ada = password_register(&http, "ada", "old", &Person::new(), invited()).await;
+    let token = ada.body["token"].as_str().unwrap();
+    let bob = password_register(&http, "bob", "bobs", &Person::new(), invited()).await;
+    assert_eq!(bob.status, 200, "{:?}", bob.body);
+    let wrapped = async || {
+        let vault = http.get_as("/v1/account/vault", token).await;
+        let items = vault.body["items"].as_array().unwrap().clone();
+        items
+            .into_iter()
+            .find(|i| i["item"] == "wrap/password")
+            .map(|i| i["ciphertext"].clone())
+    };
+    let before = wrapped().await;
+
+    // A session is not enough: neither a wrong password nor the sign-in of
+    // another account changes it.
+    let wrong = password_change(&http, token, "ada", "guess", "new").await;
+    assert_eq!(wrong.status, 401, "{:?}", wrong.body);
+    let others = password_change(&http, token, "bob", "bobs", "new").await;
+    assert_eq!(others.status, 400, "{:?}", others.body);
+    assert_eq!(wrapped().await, before);
+    assert_eq!(password_login(&http, "ada", "old").await.status, 200);
+
+    let changed = password_change(&http, token, "ada", "old", "new").await;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    assert_eq!(wrapped().await, Some(json!(B64.encode("wrapped anew"))));
+    assert_eq!(password_login(&http, "ada", "new").await.status, 200);
+    assert_eq!(password_login(&http, "ada", "old").await.status, 401);
 }
