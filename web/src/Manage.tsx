@@ -9,6 +9,7 @@ import { full, time } from "./dates";
 import { Client } from "./client";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
+import { P, permissionWords } from "./permissions";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -33,24 +34,6 @@ import type {
 } from "./protocol";
 
 export type Community = NonNullable<View["community"]>;
-
-// Permission bits; their positions are fixed by the signed log's format.
-export const P = {
-  administrator: 1n << 0n,
-  manageServer: 1n << 1n,
-  manageRoles: 1n << 2n,
-  manageChannels: 1n << 3n,
-  viewAuditLog: 1n << 4n,
-  createInvite: 1n << 5n,
-  changeNickname: 1n << 6n,
-  manageNicknames: 1n << 7n,
-  kickMembers: 1n << 8n,
-  banMembers: 1n << 9n,
-  timeoutMembers: 1n << 10n,
-  viewChannel: 1n << 16n,
-  sendMessages: 1n << 17n,
-  readMessageHistory: 1n << 18n,
-} as const;
 
 /// What a bot is granted in each channel picked for it: to read, answer
 /// and read back.
@@ -516,7 +499,7 @@ type Setting = "allow" | "inherit" | "deny";
 function Overwrites({ client, screen, community, channel }: { client: Client; screen: Screen; community: Community; channel: Channel }) {
   const [subjects, setSubjects] = useLocal(channel.overwrites, screen.failures);
   const [adding, setAdding] = useState("");
-  const names = community.permissionNames.filter((p) => p.channel);
+  const names = community.permissionNames.filter((p) => p.channel).map((p) => ({ value: p.value, ...permissionWords(p) }));
   const missing = community.roles.filter((r) => !subjects.some((o) => o.role === r.id));
   const [open, setOpen] = useState<string | null>(null);
 
@@ -580,13 +563,16 @@ function Overwrites({ client, screen, community, channel }: { client: Client; sc
             {open === key(o) && (
               <table className="tristate">
                 <tbody>
-                  {names.map(({ value, name }) => {
+                  {names.map(({ value, name, about }) => {
                     const bit = BigInt(value);
                     const current: Setting =
                       (BigInt(o.allow) & bit) !== 0n ? "allow" : (BigInt(o.deny) & bit) !== 0n ? "deny" : "inherit";
                     return (
                       <tr key={value}>
-                        <th scope="row">{name}</th>
+                        <th scope="row">
+                          {name}
+                          {about && <small className="muted">{about}</small>}
+                        </th>
                         <td>
                           <div role="radiogroup" aria-label={`${name} for ${subjectName(o)}`} className="segmented">
                             {(["deny", "inherit", "allow"] as Setting[]).map((s) => (
@@ -1093,17 +1079,29 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       )}
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
       <Told fresh notice={screen.notice} />
+      <p className="muted">A permission applies as soon as it is switched.</p>
       {groups.map(([title, inGroup]) => (
         <fieldset key={title} className="switches">
           <legend>{title}</legend>
           {community.permissionNames
             .filter((p) => inGroup(BigInt(p.value)))
-            .map((p) => (
-              <label key={p.value} className="toggle">
-                <input type="checkbox" checked={(BigInt(permissions) & BigInt(p.value)) !== 0n} onChange={(e) => toggle(p.value, e.target.checked)} />
-                <span>{p.name}</span>
-              </label>
-            ))}
+            .map((p) => {
+              const { name, about } = permissionWords(p);
+              return (
+                <label key={p.value} className="toggle">
+                  <input
+                    type="checkbox"
+                    aria-label={name}
+                    checked={(BigInt(permissions) & BigInt(p.value)) !== 0n}
+                    onChange={(e) => toggle(p.value, e.target.checked)}
+                  />
+                  <span>
+                    {name}
+                    {about && <small className="muted">{about}</small>}
+                  </span>
+                </label>
+              );
+            })}
         </fieldset>
       ))}
       {!role.everyone && (

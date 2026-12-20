@@ -49,7 +49,6 @@ import {
   CreateChannel,
   InviteDialog,
   MemberCard,
-  P,
   act,
   can,
   colorOf,
@@ -94,6 +93,7 @@ import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings } from "./Settings"
 import { clock, day, full, sameDay, time } from "./dates";
 import { SetupCard } from "./Setup";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
+import { P } from "./permissions";
 import { onlyEmoji, plain } from "./markdown";
 import { fold, type Reacted, type Shown } from "./rich";
 import { named } from "./emoji";

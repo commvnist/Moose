@@ -1863,6 +1863,10 @@ label.toggle span {
   padding: var(--space-4) 0;
 }
 
+.tristate small {
+  display: block;
+}
+
 .tristate td {
   text-align: right;
 }

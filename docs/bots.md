@@ -37,9 +37,9 @@ comvoip-bot init --name Weather          # its keys, in ./comvoip-bot
 comvoip-bot card --command "weather: Today's forecast"
 ```
 
-`card` prints a code. In the community, an admin with Manage Server opens
-**Community settings > Bots**, pastes the code, presses **Read card**,
-picks the channels and presses **Add** with the bot's name. Then run it:
+`card` prints a code. In the community, an admin with "Manage community"
+opens **Community settings > Bots**, presses **Add bot…**, pastes the code,
+presses **Read card**, picks the channels and presses **Add** with the bot's name. Then run it:
 
 ```sh
 comvoip-bot run --server chat.example.com
