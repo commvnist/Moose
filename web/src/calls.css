@@ -184,8 +184,14 @@
   padding-inline: var(--space-8);
 }
 
+/* Beside each other, or under each other where large text needs it. */
+:is(.ringing, .ended) .call-ways {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr));
+}
+
 .popover.call-devices {
-  width: 18rem;
+  width: min(18rem, calc(100vw - var(--space-32)));
   padding: var(--space-16);
 }
 
@@ -830,15 +836,26 @@ button.primary.accept {
 
 .ringing-who {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-12);
 }
 
+/* Under the picture where large text leaves no room beside it. */
 .ringing-who > div {
+  flex: 1 1 7rem;
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* A long name leaves room for the answer. */
+.ringing-who :is(strong, .muted) {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .ringing .fine {
@@ -925,6 +942,11 @@ button.primary.accept {
 .device-setting select {
   max-width: 100%;
   min-width: 11.25rem;
+}
+
+.call-devices .device-setting select {
+  width: 100%;
+  min-width: 0;
 }
 
 .level-meter {
