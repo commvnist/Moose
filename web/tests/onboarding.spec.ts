@@ -3002,16 +3002,12 @@ test.describe.serial("a community from its setup link", () => {
       const here = await context.newPage();
       await here.goto(ORIGIN);
       await friends(here);
-      const mine = here.getByRole("region", { name: "Your devices" }).getByRole("listitem");
-      await expect(mine.filter({ hasNotText: "Signed out." })).toHaveCount(2, { timeout: 60_000 });
-      // The laptop said the removal to the old home, where the browser
-      // was signed in, and which tells it to delete. The new home has no
-      // word of it, so this page can't say the browser deleted anything,
-      // until the person erases it from here.
-      const out = mine.filter({ hasText: "Signed out. It may still hold messages." });
-      await expect(out).toHaveCount(1, { timeout: 30_000 });
-      await out.getByRole("button", { name: /^Erase / }).click();
-      await expect(out).toHaveCount(0, { timeout: 30_000 });
+      // The laptop said the removal to the old home, which tells the
+      // browser to delete. No device signed in here left it out, so
+      // this page doesn't offer to erase it.
+      await expect(here.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, {
+        timeout: 60_000,
+      });
       await here.reload();
       await expect.poll(() => served(ORIGIN), { timeout: 30_000 }).toBe(await served(atE));
       await context.close();
@@ -5864,6 +5860,12 @@ test("a device left out while away keeps the one added meanwhile, and only Remov
     await expect(await devices(laptop)).toHaveCount(3, { timeout: 30_000 });
     const dropped = wasm.without_device(seed, document(), wasm.public_key_of(deviceSeed));
     store(dropped, (JSON.parse(wasm.document_info(dropped)) as { version: number }).version);
+    // A document only brought to the home left the phone out: the laptop
+    // takes it, but offers nothing to erase.
+    await laptop.reload();
+    const left = await devices(laptop);
+    await expect(left.filter({ has: laptop.getByRole("button", { name: /^Remove/ }) })).toHaveCount(1, { timeout: 30_000 });
+    await expect(left).toHaveCount(2);
 
     await phone.goto(origin);
     const asked = phone.getByRole("region", { name: "Did you remove this device?" });
@@ -5895,6 +5897,18 @@ test("a device left out while away keeps the one added meanwhile, and only Remov
     await tablet.reload();
     await expect(tablet.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
     await laptop.unroute(word);
+    // Erase asks first, and says how it left; cancelled, it says nothing.
+    let asking = "";
+    laptop.once("dialog", (d) => {
+      asking = d.message();
+      void d.dismiss();
+    });
+    await out.getByRole("button", { name: /^Erase/ }).click();
+    await expect.poll(() => asking).toContain("No device signed in to your account removed it.");
+    await tablet.reload();
+    await expect(tablet.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
+    await expect(out).toHaveCount(1);
+    laptop.once("dialog", (d) => void d.accept());
     await out.getByRole("button", { name: /^Erase/ }).click();
     await expect(out).toHaveCount(0, { timeout: 30_000 });
     await expect(tablet.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({ timeout: 60_000 });
@@ -5930,6 +5944,15 @@ test("new keys in a log delete nothing until a home has them from a signed-in de
     const asked = phone.getByRole("region", { name: "Did you change your keys?" });
     await expect(asked).toBeVisible({ timeout: 60_000 });
     // It keeps the account, and what it held of it.
+    expect((await keptAccount(phone)).identity).toBeTruthy();
+    // The safe answer comes first, and the other says what it does.
+    await expect(asked.getByRole("button")).toHaveText(["I didn't change them", "I changed them: delete everything on this device…"]);
+    await asked.getByRole("button", { name: "I didn't change them" }).click();
+    await expect(asked.getByRole("status")).toContainText("Then someone else has your recovery key.");
+    await asked.getByRole("button", { name: /^I changed them/ }).click();
+    const sure = phone.getByRole("dialog", { name: "Delete your account from this device?" });
+    await sure.getByRole("button", { name: "Cancel" }).click();
+    await expect(sure).toHaveCount(0);
     expect((await keptAccount(phone)).identity).toBeTruthy();
     await phone.reload();
     await expect(asked).toBeVisible({ timeout: 60_000 });

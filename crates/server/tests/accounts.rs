@@ -3255,6 +3255,10 @@ async fn only_the_removal_of_a_device_by_name_from_a_signed_in_one_tells_it_to_d
     let mut listed = devices().await.signed_in;
     listed.sort();
     assert_eq!(listed, signed_in);
+    // Of the two left out, only the one a signed-in device's document
+    // left out is offered to erase: the gateway's document left the phone
+    // out first.
+    assert_eq!(devices().await.signed_out, [B64.encode(tablet.to_vec())]);
     assert_eq!(remove_device(&http, &B64.encode([7; 32]), &lost).await, 401);
     assert_eq!(
         remove_device(&http, token, &owner.device.public()).await,

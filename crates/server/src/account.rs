@@ -1940,6 +1940,9 @@ pub struct AccountDevices {
     pub signed_in: Vec<String>,
     /// Those the person removed.
     pub removed: Vec<String>,
+    /// Those that a document stored by a device signed in to the account
+    /// left out, never one that a document only brought here did.
+    pub signed_out: Vec<String>,
 }
 
 /// `GET /v1/account/devices` (session required).
@@ -1966,9 +1969,17 @@ pub async fn devices(
     .bind(&name)
     .fetch_all(&app.pool)
     .await?;
+    let signed_out = sqlx::query_scalar(
+        "SELECT device_key FROM signed_out_devices JOIN home_accounts USING (identity_key)
+         WHERE name = $1",
+    )
+    .bind(&name)
+    .fetch_all(&app.pool)
+    .await?;
     Ok(Json(AccountDevices {
         signed_in: encoded(signed_in),
         removed: encoded(removed),
+        signed_out: encoded(signed_out),
     }))
 }
 
@@ -2355,6 +2366,15 @@ pub async fn identity_put(
         .bind(&revoked)
         .bind(bearer_hash(&headers)?)
         .bind(&listed)
+        .execute(&mut *tx)
+        .await?;
+        // A device signed in to the account left these out.
+        sqlx::query(
+            "INSERT INTO signed_out_devices (identity_key, device_key)
+             SELECT $1, unnest($2::bytea[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(document.identity_key.as_bytes().as_slice())
+        .bind(&revoked)
         .execute(&mut *tx)
         .await?;
         // A removed device's shares go, so neither it nor a copy of what

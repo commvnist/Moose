@@ -3276,15 +3276,24 @@ function HeardRemovalBanner({ address, onRefuse }: { address: string | null; onR
 /// home has from a signed-in device.
 function HeardKeysBanner() {
   const [deleting, setDeleting] = useState(false);
+  const [notMe, setNotMe] = useState(false);
   return (
     <div className="banner" role="region" aria-label="Did you change your keys?">
       <p>
         <strong>Did you change your account's keys?</strong> Something signed with your recovery key says so, but your
-        server, {serverName(location.host)}, has no word of it from you. Nothing was deleted here. If it wasn't you,
-        someone else has your recovery key: make a new one, then change your keys.
+        server, {serverName(location.host)}, has no word of it from you. Nothing was deleted here.
       </p>
+      {notMe && (
+        <p role="status">
+          Then someone else has your recovery key. Keep this device as it is: make a new recovery key, then change your
+          keys.
+        </p>
+      )}
       <div className="row">
-        <button onClick={() => setDeleting(true)}>I changed them</button>
+        <button onClick={() => setNotMe(true)}>I didn't change them</button>
+        <button className="danger" onClick={() => setDeleting(true)}>
+          I changed them: delete everything on this device…
+        </button>
       </div>
       {deleting && <DeleteHere onDelete={() => client.request({ op: "followKeys" })} onClose={() => setDeleting(false)} />}
     </div>
@@ -6346,7 +6355,16 @@ function Friends({
                 <button
                   className="small"
                   aria-label={`Erase ${d.label || "Unnamed device"}`}
-                  onClick={() => void run(() => client.request({ op: "eraseOther", device: d.device }))}
+                  onClick={() => {
+                    const name = d.label || "Unnamed device";
+                    if (
+                      confirm(
+                        `Erase ${name}? No device signed in to your account removed it. If it's yours and you didn't remove it, someone has your account's keys: keep it, and change your keys.`,
+                      )
+                    ) {
+                      void run(() => client.request({ op: "eraseOther", device: d.device }));
+                    }
+                  }}
                 >
                   Erase it
                 </button>

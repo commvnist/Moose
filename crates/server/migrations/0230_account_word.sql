@@ -18,3 +18,12 @@ CREATE TABLE announced_moves (
     address TEXT NOT NULL,
     version BIGINT NOT NULL
 );
+
+-- The devices that a document stored by a device signed in to the account
+-- left out. One that a document only brought here left out isn't listed:
+-- the account's devices offer to erase only these.
+CREATE TABLE signed_out_devices (
+    identity_key BYTEA NOT NULL,
+    device_key BYTEA NOT NULL,
+    PRIMARY KEY (identity_key, device_key)
+);

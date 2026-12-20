@@ -34,12 +34,19 @@ doesn't exist.
   Removed that way on another device, it deletes everything once it
   reaches your server. Anything else that takes it off your account only
   signs it out: it keeps its messages and asks "Did you remove this device
-  from your account?". That includes a removal with version 0.6 of the app,
-  and one made before your server was updated. Settings lists such a
-  device as "Signed out. It may still hold messages." with "Erase it".
-  Update your server for this: with version 0.6 there, a removed device
-  asks instead of deleting. A device that still runs version 0.6 deletes
-  what it kept as before.
+  from your account?". Settings lists a device that one of your devices
+  signed out this way as "Signed out. It may still hold messages." with
+  "Erase it", which asks first.
+  - **Removing a device with version 0.6 of the app no longer wipes a
+    device on this version: it signs it out instead.** It keeps what it
+    has and asks, and whoever holds it answers. Erase it from a device on
+    this version. A device locked with a PIN and remote wipe still shuts:
+    the removal drops its share on your server. Reloading a page left
+    open on version 0.6 gets this version.
+  - The same holds for a removal made before your server was updated, and
+    with version 0.6 on your server a removed device asks instead of
+    deleting. A device that still runs version 0.6 deletes what it kept
+    as before.
 - **New keys delete what your other devices kept only when you changed them
   while signed in.** If a device hears of new keys that your server has no
   word of, it keeps everything and asks "Did you change your account's

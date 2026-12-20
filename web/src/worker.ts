@@ -6209,7 +6209,7 @@ async function wasRemoved(device: string): Promise<boolean> {
 /// The account's devices as its home knows them: those signed in, and
 /// those the person removed. Null where it can't be asked, or is up to
 /// 0.6.2.
-async function homeDevices(): Promise<{ signed_in: string[]; removed: string[] } | null> {
+async function homeDevices(): Promise<{ signed_in: string[]; removed: string[]; signed_out?: string[] } | null> {
   if (!saved?.token) return null;
   try {
     const response = await authed(saved.token, "GET", "/v1/account/devices");
@@ -6230,6 +6230,10 @@ async function lookAtSignedOut() {
   const listed = info(keysOf(saved).document).devices.map((d) => d.device);
   const kept = new Map(saved.signedOut.map((d) => [d.device, d]));
   for (const device of [...known.removed, ...listed]) kept.delete(device);
+  // Only one a device signed in to the account left out: a document signed
+  // with the account's keys alone may have left out the person's own.
+  const leftOut = new Set(known.signed_out ?? []);
+  for (const device of kept.keys()) if (!leftOut.has(device)) kept.delete(device);
   signedOut = [...kept.values()];
   saved.signedOut = signedOut;
   await persist();
