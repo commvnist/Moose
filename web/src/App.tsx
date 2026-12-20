@@ -3640,7 +3640,7 @@ function Conversation({
                         mark={hook ? "webhook" : members.get(m.message.sender)?.bot ? "bot" : undefined}
                         relayedBy={hook ? label(members.get(m.message.sender)) : undefined}
                         grouped={false}
-                        today={new Date().toDateString()}
+                        dated
                         where={where}
                         canDelete={false}
                         canAct={false}
@@ -3952,8 +3952,6 @@ const MessageList = memo(function MessageList({
   /// The first message not yet read when the list opened, marked "New".
   newFrom?: number | null;
 }) {
-  // Rows compare it, so a time shown without its date gains one at midnight.
-  const today = new Date().toDateString();
   const names = useCallback((identity: string) => label(members.get(identity)), [members]);
   return messages.map((m, i) => {
     const message = m.message;
@@ -3994,7 +3992,6 @@ const MessageList = memo(function MessageList({
           commandFor={message.commandFor ? (commandBot ? label(commandBot) : "a bot") : undefined}
           repliedAs={webhookName(m.replied?.message, webhooks)}
           grouped={grouped}
-          today={today}
           mentioned={mentionNames(m.text, members, roles)}
           where={where}
           canDelete={canDelete}
@@ -4039,7 +4036,7 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     a.commandFor === b.commandFor &&
     a.repliedAs === b.repliedAs &&
     a.grouped === b.grouped &&
-    a.today === b.today &&
+    a.dated === b.dated &&
     a.mentioned.length === b.mentioned.length &&
     a.mentioned.every((n, i) => n === b.mentioned[i]) &&
     a.where === b.where &&
@@ -4128,8 +4125,8 @@ interface MessageRowProps {
   /// Follows a message from the same sender within five minutes, so shows
   /// no name or avatar of its own.
   grouped: boolean;
-  /// The date of the render (`toDateString`); see `time`.
-  today: string;
+  /// Stands apart from its day's divider, so its time says the day too.
+  dated?: boolean;
   /// The names its mentions show, from `mentionNames`.
   mentioned: string[];
   where: string;
@@ -4165,6 +4162,7 @@ const MessageRow = memo(function MessageRow({
   commandFor,
   repliedAs,
   grouped,
+  dated,
   where,
   canDelete,
   canAct,
@@ -4194,6 +4192,7 @@ const MessageRow = memo(function MessageRow({
   const mentions = useMemo(() => mentionsShown(shown.text, mentioned), [shown.text, mentioned]);
   const [revealed, setRevealed] = useState(false);
   const hidden = Boolean(shown.held) && !revealed;
+  const sent = full(message.serverTime);
   return (
     <div
       className={["message", grouped && "grouped", message.mention && "mentioned", focused && "focused"].filter(Boolean).join(" ")}
@@ -4202,7 +4201,7 @@ const MessageRow = memo(function MessageRow({
       tabIndex={TAP_FOCUS}
     >
       {grouped ? (
-        <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
+        <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={sent} aria-label={sent}>
           {clock(message.serverTime)}
         </time>
       ) : (
@@ -4220,8 +4219,8 @@ const MessageRow = memo(function MessageRow({
               </>
             )}
             {mark === "bot" && <span className="badge">Bot</span>}
-            <time className="muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
-              {time(message.serverTime)}
+            <time className="muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={sent} aria-label={sent}>
+              {dated ? time(message.serverTime) : clock(message.serverTime)}
             </time>
           </div>
         )}
