@@ -8319,6 +8319,8 @@ async function finishAccount(state: Saved, session: { token: string }) {
     active = key;
     open(key);
   }
+  // No state saved before this one holds a text still to be sent.
+  opened = true;
 }
 
 /// The home's connection: its community, or, for an account in none
