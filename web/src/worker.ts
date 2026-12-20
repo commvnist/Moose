@@ -109,6 +109,7 @@ import type {
   ServerTab,
   UploadChip,
   View,
+  WakeLevel,
 } from "./protocol";
 import {
   conversationChannel,
@@ -129,6 +130,7 @@ import { deletionKey, emptied } from "./deletions";
 import { editsMessage } from "./rich";
 import { SEALED_PLACEHOLDERS, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
+import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
 import {
   AuthMissing,
@@ -164,6 +166,7 @@ import {
   type Held,
   type WrittenBy,
   type WrittenChanges,
+  type BlockedEntry,
 } from "./store";
 import { legible } from "./legible";
 import { end, Saver, type Keep } from "./saver";
@@ -510,6 +513,7 @@ function emptyScreen(host: string): Screen {
     home: null,
     notify: null,
     contacts: { verified: [], changed: [] },
+    blocked: { keys: [], people: [] },
     copies: null,
   };
 }
@@ -591,6 +595,7 @@ interface Space {
     | "name"
     | "kind"
     | "connection"
+    | "blocked"
     | "gone"
     | "replaced"
     | "host"
@@ -687,6 +692,11 @@ function memberConnKey(community: string, host: string): string {
 /// Every connection: communities' and conversations'.
 function allConns(): Conn[] {
   return [...conns.values(), ...identityConns.values(), ...memberConns.values()];
+}
+
+/// Every conversation open here.
+function allSpaces(): Space[] {
+  return allConns().flatMap((c) => [...c.spaces.values()]);
 }
 
 /// What this device keeps of `c`'s community: none for a connection kept
@@ -1064,6 +1074,15 @@ function pushNow() {
     home,
     notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
     contacts: contacts(),
+    blocked: {
+      keys: [...blocked()],
+      people: blockedPeople(present(saved?.blocked ?? [])).map(({ identity, name, address, addedAt }) => ({
+        identity,
+        name,
+        address,
+        since: Math.floor(addedAt / 1000),
+      })),
+    },
     copies: communityCopies(c),
   });
   if (changed) postMessage({ type: "screen", change: changed } satisfies Push);
@@ -1718,6 +1737,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (c.via === null && c.host === saved?.home) relayAll();
         if (c.via === null && c.host === saved?.home) {
           void syncInbox();
+          void readVault();
           void startDms();
         }
         changed = true;
@@ -1756,6 +1776,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       case "inboxChanged":
         void syncInbox();
+        void readVault();
         break;
       case "changed":
         changed = true;
@@ -2651,7 +2672,7 @@ async function search(where: string, conversation: boolean, k: Keeper | null | u
     [{ ...place, channels }],
     query,
     SEARCH_LIMIT,
-    (h) => !deleting.has(`${h.channel}:${h.id}`) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
+    (h) => !deleting.has(`${h.channel}:${h.id}`) && !blocked().has(h.sender) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
   );
 }
 
@@ -3494,7 +3515,7 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
       if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
       // Reactions and edits change messages already counted; a call
       // declined was told to its caller as it happened.
-      if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined") continue;
+      if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;
       badge ??= out.channels[channel] = { count: 0, mentions: 0 };
       badge.count += 1;
       if (m.mention) badge.mentions += 1;
@@ -3550,18 +3571,25 @@ function nameFormer(c: Conn) {
   c.screen.former = missing.size > 0 ? (JSON.parse(engine.former(JSON.stringify([...missing]))) as Screen["former"]) : {};
 }
 
+/// What notifies at `place`: every message of a conversation, unless it is
+/// with someone blocked, and in a community what this device chose.
+function levelOf(place: string, conversation: boolean): WakeLevel {
+  if (!conversation) return saved?.notify?.levels[place] ?? "mentions";
+  const entry = saved?.conversations.find((e) => e.conversation === place);
+  return entry && blockedIn(entry) ? "none" : "all";
+}
+
 /// Asks the page to show a notification for message `m` at `place`, when
 /// notifications are on, the message is new and from someone else, and
-/// the place's level asks for it: every message of a conversation, and in
-/// a community every message or only those that mention this member. A
-/// message automod holds back notifies no one: it shows hidden. The page
+/// the place's level asks for it (`levelOf`). A message automod holds back,
+/// or from someone blocked, notifies no one: it shows hidden. The page
 /// shows it only while it isn't looked at.
 function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
   const notify = saved?.notify;
   const view = k.screen.view;
-  if (!notify?.on || !view || m.sender === view.me || m.held) return;
+  if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
   if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
-  const level = conversation ? "all" : (notify.levels[place] ?? "mentions");
+  const level = levelOf(place, conversation);
   if (level === "none") return;
   const mention = k.session?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
   if (level === "mentions" && !mention) return;
@@ -3603,7 +3631,7 @@ async function wake(place: string, k: Keeper, conversation: boolean) {
   const notify = saved?.notify;
   const session = k.session;
   if (!notify || !session || !saved?.token) return;
-  const level = !notify.on || !notify.push?.on ? "none" : conversation ? "all" : (notify.levels[place] ?? "mentions");
+  const level = !notify.on || !notify.push?.on ? "none" : levelOf(place, conversation);
   if (level === "none") {
     wakeRefused.delete(place);
     if (notify.tokens[place]) session.set_wake("", "none", Date.now());
@@ -5036,10 +5064,11 @@ function title(entry: ConversationEntry, s: Space | null): string {
     const friend = present(saved!.friends).find((f) => f.dm === entry.conversation);
     if (friend) return friend.name;
   }
-  if (entry.name) return entry.name;
   const others = (s?.screen.view?.community?.members ?? []).filter((m) => m.id !== me?.hex).map((m) => m.name);
-  if (entry.kind === "group") return unnamedGroup(others);
-  return others.length > 0 ? others.join(", ") : "Conversation";
+  // With someone no longer a friend: still by their name.
+  if (entry.kind === "direct" && others.length > 0) return others.join(", ");
+  if (entry.name) return entry.name;
+  return entry.kind === "group" ? unnamedGroup(others) : "Conversation";
 }
 
 /// A conversation's call, from its view: the server's word on who is in
@@ -5049,13 +5078,17 @@ function conversationCall(view: View | null): ConversationCall | null {
   const channel = community?.channels.find((c) => c.kind === "text" && c.canView);
   if (!view || !community || !channel || channel.voice.length === 0) return null;
   const names = new Map(community.members.map((m) => [m.id, m.nickname || m.name]));
-  const others = [...new Set(channel.voice.map((p) => p.identity))].filter((id) => id !== view.me);
+  // Those blocked come last, and a call with no one else doesn't ring.
+  const ignored = (id: string) => Number(blocked().has(id));
+  const others = [...new Set(channel.voice.map((p) => p.identity))]
+    .filter((id) => id !== view.me)
+    .sort((a, b) => ignored(a) - ignored(b));
   return {
     channel: channel.id,
     names: others.map((id) => names.get(id) ?? "Someone"),
     address: community.members.find((m) => m.id === others[0])?.address,
     mine: channel.voice.some((p) => p.identity === view.me),
-    startedAt: channel.callStarted,
+    startedAt: others.length > 0 && others.every(ignored) ? null : channel.callStarted,
     canConnect: channel.canConnect,
     canSpeak: channel.canSpeak,
     canVideo: channel.canVideo,
@@ -5073,7 +5106,11 @@ function lastWritten(e: ConversationEntry): number {
 function homeScreen(): HomeScreen | null {
   if (!saved) return null;
   const waiting = new Set(saved.outbox.map((o) => o.recipient));
-  const conversations = present(saved.conversations).filter((e) => saved!.spaces[e.conversation]);
+  // A direct conversation with someone blocked is off the list, once it is
+  // no longer the one shown.
+  const conversations = present(saved.conversations).filter(
+    (e) => saved!.spaces[e.conversation] && ((atHome && e.conversation === selected) || !blockedIn(e)),
+  );
   // The one last written in first, as this device knows them.
   const wrote = new Map(conversations.map((e) => [e, lastWritten(e)]));
   conversations.sort((a, b) => wrote.get(b)! - wrote.get(a)!);
@@ -5087,6 +5124,7 @@ function homeScreen(): HomeScreen | null {
       uploads: uploadsFor(s.key),
       name: title(shown, s),
       kind: shown.kind,
+      blocked: blockedIn(shown),
       connection: connOf(s)?.screen.connection ?? "offline",
       replaced: shown.replaced === true,
       gone: isGone(shown),
@@ -5104,7 +5142,7 @@ function homeScreen(): HomeScreen | null {
     };
   }
   return {
-    friends: present(saved.friends).map((f) => ({
+    friends: shownFriends().map((f) => ({
       identity: f.identity,
       hex: hexOf(f.identity),
       address: f.address,
@@ -5112,7 +5150,7 @@ function homeScreen(): HomeScreen | null {
       conversation: f.dm ?? null,
       waiting: waiting.has(f.identity),
     })),
-    requests,
+    requests: requests.filter((r) => !blocked().has(r.hex)),
     // An ask kept after a friend's group invite waits only for their
     // answer: they are listed as a friend, not as a request to cancel.
     asked: Object.entries(saved.asked)
@@ -5298,6 +5336,101 @@ function setFriend(identity: string, fields: Partial<Omit<FriendEntry, "identity
   void syncVault("friends");
 }
 
+// -- Blocking people -------------------------------------------------------------
+//
+// What someone blocked sends still arrives, as a shared place gives every
+// member what is sent there; this account's apps then keep it out of sight.
+// Nothing is asked of any server, whose refusal would tell them.
+
+let blockedNow: { list: BlockedEntry[] | undefined; keys: Set<string> } = { list: undefined, keys: new Set() };
+
+/// Every key blocked, hex.
+function blocked(): Set<string> {
+  const list = saved?.blocked;
+  if (blockedNow.list !== list) blockedNow = { list, keys: blockedKeys(present(list ?? [])) };
+  return blockedNow.keys;
+}
+
+/// The friends shown: none blocked, who stay friends behind it.
+function shownFriends(): FriendEntry[] {
+  const friends = present(saved?.friends ?? []);
+  return blocked().size === 0 ? friends : friends.filter((f) => !blocked().has(hexOf(f.identity)));
+}
+
+/// The key of the person blocked that direct conversation `entry` is with,
+/// hex, or null.
+function blockedIn(entry: ConversationEntry): string | null {
+  if (entry.kind !== "direct" || blocked().size === 0) return null;
+  const people = [
+    ...saved!.friends.filter((f) => f.dm === entry.conversation).map((f) => hexOf(f.identity)),
+    ...(findSpace(entry.conversation)?.screen.view?.community?.members ?? []).map((m) => m.id),
+  ];
+  return people.find((id) => blocked().has(id)) ?? null;
+}
+
+function markBlocked(identity: string, on: boolean, fields: Pick<BlockedEntry, "name" | "address" | "also"> | null) {
+  if (!saved) return;
+  saved.blocked = JSON.parse(
+    mark_entry(JSON.stringify(saved.blocked), "identity", identity, on, Date.now(), JSON.stringify(fields ?? {})),
+  ) as BlockedEntry[];
+}
+
+/// Keeps the keys `view` shows someone blocked to have besides those known.
+function learnBlocked(view: View) {
+  if (blocked().size === 0 || !view.community) return;
+  const learnt = learnKeys(present(saved!.blocked), view.community.members);
+  if (learnt.length === 0) return;
+  for (const { identity, name, address, also } of learnt) markBlocked(identity, true, { name, address, also });
+  void persist();
+  void syncVault("blocked");
+}
+
+/// After who is blocked changed from `before`: what they share shows or
+/// hides, and their direct conversations wake this device or no longer do.
+function blockedChanged(before: Set<string>) {
+  const now = blocked();
+  if (before.size === now.size && [...now].every((k) => before.has(k))) return;
+  for (const s of allSpaces()) if (s.screen.view?.community) learnBlocked(s.screen.view);
+  for (const c of allConns()) if (c.screen.view?.community) learnBlocked(c.screen.view);
+  pushProfiles();
+  for (const e of present(saved!.conversations)) {
+    const s = e.kind === "direct" ? findSpace(e.conversation) : null;
+    if (s?.screen.view?.member) void wake(s.key, s, true);
+  }
+}
+
+async function block(identity: string, name: string, address?: string) {
+  if (!saved || !me) throw new Problem("Make an account first.");
+  if (!/^[0-9a-f]{64}$/.test(identity)) throw new Problem("That person can't be blocked.");
+  const own = [me.hex, ...allConns().map((c) => c.screen.view?.me)];
+  if (own.includes(identity)) throw new Problem("That's you.");
+  const before = blocked();
+  const also = saved.blocked.find((e) => e.identity === identity)?.also;
+  markBlocked(identity, true, { name, address, ...(also ? { also } : {}) });
+  blockedChanged(before);
+  // What was asked of them, or by them, is over: an answer of theirs that
+  // comes later finds nothing asked.
+  const theirs = (key: string) => blocked().has(hexOf(key));
+  for (const asked of Object.keys(saved.asked)) if (theirs(asked)) delete saved.asked[asked];
+  saved.outbox = saved.outbox.filter((o) => !theirs(o.recipient));
+  const dropped = requests.filter((r) => theirs(r.identity));
+  requests = requests.filter((r) => !dropped.includes(r));
+  push();
+  await persist();
+  void syncVault("blocked");
+  for (const r of dropped) void account("DELETE", `/v1/inbox/${r.id}`).catch(() => null);
+}
+
+async function unblock(identity: string) {
+  if (!saved) return;
+  const before = blocked();
+  for (const e of entriesOf(present(saved.blocked), [identity])) markBlocked(e.identity, false, null);
+  blockedChanged(before);
+  push();
+  await persist();
+  void syncVault("blocked");
+}
+
 // -- Verifying contacts --------------------------------------------------------
 
 /// A hex identity key as base64url, or null if it isn't one.
@@ -5466,6 +5599,15 @@ function contactKey(hex: string): string {
 /// Kept until then, so a home that can't be reached is asked again.
 function follow(old: string, next: string, name: string | null) {
   if (!saved) return;
+  if (blocked().has(hexOf(old)) && !blocked().has(hexOf(next))) {
+    const before = blocked();
+    for (const e of entriesOf(present(saved.blocked), [hexOf(old)])) {
+      markBlocked(e.identity, true, { name: e.name, address: e.address, also: [...(e.also ?? []), hexOf(next)] });
+    }
+    blockedChanged(before);
+    void persist();
+    void syncVault("blocked");
+  }
   noteKeyChange(old, next, name);
   const follows = (saved.follows ??= []);
   if (!follows.some((f) => f.old === old && f.next === next)) {
@@ -6710,6 +6852,12 @@ async function inboxOnce() {
       const friend = present(saved.friends).find((f) => f.identity === who.identity);
       const asked = saved.asked[who.identity];
       const dms = opened.kind.dmsAtHome === true;
+      // From someone blocked: gone unseen. Only a friend's direct conversation
+      // is still joined, hidden, so it is there if they are unblocked.
+      if (blocked().has(who.hex) && !(friend && opened.kind.type === "conversationInvite" && opened.kind.kind !== "group")) {
+        drop(id, false);
+        continue;
+      }
       switch (opened.kind.type) {
         case "friendRequest":
           if (asked || friend) {
@@ -6791,7 +6939,7 @@ async function inboxOnce() {
   const hosts = new Map<number, boolean>();
   strangers.forEach(({ id, opened }, i) => {
     if (!shown[i]) return;
-    waiting.push({ id, identity: opened.sender, address: opened.address, name: opened.name, sentAt: opened.sentAt });
+    waiting.push({ id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name, sentAt: opened.sentAt });
     hosts.set(id, opened.kind.dmsAtHome === true);
   });
   // Swapped in together, so an answer never reads one without the other.
@@ -7013,6 +7161,7 @@ async function syncOnce() {
     const remote = current
       ? new TextDecoder().decode(vault_open(vaultKey, "servers", current.ciphertext))
       : "[]";
+    vaultSeen.set("servers", current?.version ?? 0);
     const merged = merge_servers(JSON.stringify(saved.list), remote);
     apply(JSON.parse(merged) as ListEntry[]);
     if (merged === merge_servers(remote, "[]")) return;
@@ -7020,7 +7169,10 @@ async function syncOnce() {
       ciphertext: vault_seal(vaultKey, "servers", new TextEncoder().encode(merged)),
       version: current?.version ?? 0,
     });
-    if (put.ok) return;
+    if (put.ok) {
+      vaultSeen.set("servers", ((await put.json()) as { version: number }).version);
+      return;
+    }
     if (put.status !== 409) throw new Error(`saving the server list answered ${put.status}`);
     // Changed on another device meanwhile: merge with that and try again.
     current = ((await put.json()) as { current: Item | null }).current;
@@ -7032,10 +7184,11 @@ let vaulting: Promise<void> = Promise.resolve();
 /// Merges this device's friends, conversations, verified people or
 /// member keys with the vault's and saves the merge to both, as
 /// `syncList` does for servers. Resolves whether this device's list now
-/// holds the vault's.
-function syncVault(item: VaultList): Promise<boolean> {
+/// holds the vault's. `read` is the item, where it was just read (null: the
+/// vault has none).
+function syncVault(item: VaultList, read?: VaultItem | null): Promise<boolean> {
   const done = vaulting.then(() =>
-    vaultOnce(item).catch((error: unknown) => {
+    vaultOnce(item, read).catch((error: unknown) => {
       console.warn(`comvoip: ${item} didn't sync:`, error);
       return false;
     }),
@@ -7044,17 +7197,66 @@ function syncVault(item: VaultList): Promise<boolean> {
   return done;
 }
 
-type VaultList = "friends" | "conversations" | "verified" | "members";
+type VaultList = "friends" | "conversations" | "verified" | "blocked" | "members";
 
-async function vaultOnce(item: VaultList): Promise<boolean> {
+const VAULT_LISTS: VaultList[] = ["members", "friends", "verified", "blocked", "conversations"];
+
+interface VaultItem {
+  item: string;
+  ciphertext: string;
+  version: number;
+}
+
+/// The version of each vault item as last read or saved here.
+const vaultSeen = new Map<string, number>();
+let vaultRead: Promise<void> | null = null;
+let vaultAgain = false;
+
+/// Reads the vault and takes each list another device changed since this
+/// one last did: at the start, when the home says something of the
+/// account's changed, and after a time away from it.
+function readVault(): Promise<void> {
+  if (vaultRead) {
+    vaultAgain = true;
+    return vaultRead;
+  }
+  const once = async () => {
+    if (!saved?.vaultKey || !saved.token || movedTo()) return;
+    const listed = await account("GET", "/v1/account/vault");
+    if (!listed.ok) return;
+    const { items } = (await listed.json()) as { items: VaultItem[] };
+    const changed = (item: string) => {
+      const found = items.find((i) => i.item === item);
+      return found ? found.version !== vaultSeen.get(item) : !vaultSeen.has(item);
+    };
+    for (const item of VAULT_LISTS) if (changed(item)) void syncVault(item, items.find((i) => i.item === item) ?? null);
+    if (changed("servers")) void syncList();
+    await vaulting;
+  };
+  vaultRead = once()
+    .catch((error: unknown) => console.warn("comvoip: the vault wasn't read:", error))
+    .finally(() => {
+      vaultRead = null;
+      if (vaultAgain) {
+        vaultAgain = false;
+        void readVault();
+      }
+    });
+  return vaultRead;
+}
+
+async function vaultOnce(item: VaultList, read?: VaultItem | null): Promise<boolean> {
   if (!saved?.vaultKey || !saved.token || movedTo()) return false;
   const vaultKey = saved.vaultKey;
   const key = item === "conversations" ? "conversation" : item === "members" ? "root" : "identity";
-  type Item = { item: string; ciphertext: string; version: number };
-  const listed = await account("GET", "/v1/account/vault");
-  if (!listed.ok) return false;
-  let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === item) ?? null;
+  let current = read ?? null;
+  if (read === undefined) {
+    const listed = await account("GET", "/v1/account/vault");
+    if (!listed.ok) return false;
+    current = ((await listed.json()) as { items: VaultItem[] }).items.find((i) => i.item === item) ?? null;
+  }
   for (let attempt = 0; attempt < 3; attempt++) {
+    vaultSeen.set(item, current?.version ?? 0);
     const remote = current ? new TextDecoder().decode(vault_open(vaultKey, item, current.ciphertext)) : "[]";
     const merged = merge_entries(JSON.stringify(saved[item] ?? []), remote, key);
     if (item === "members") {
@@ -7084,6 +7286,10 @@ async function vaultOnce(item: VaultList): Promise<boolean> {
     } else if (item === "verified") {
       saved.verified = JSON.parse(merged) as VerifiedEntry[];
       holdForKnownChanges();
+    } else if (item === "blocked") {
+      const before = blocked();
+      saved.blocked = JSON.parse(merged) as BlockedEntry[];
+      blockedChanged(before);
     } else {
       saved.conversations = JSON.parse(merged) as ConversationEntry[];
       // One another device took off the list goes from this one too, with
@@ -7102,9 +7308,12 @@ async function vaultOnce(item: VaultList): Promise<boolean> {
       ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(merged)),
       version: current?.version ?? 0,
     });
-    if (put.ok) return true;
+    if (put.ok) {
+      vaultSeen.set(item, ((await put.json()) as { version: number }).version);
+      return true;
+    }
     if (put.status !== 409) throw new Error(`saving ${item} answered ${put.status}`);
-    current = ((await put.json()) as { current: Item | null }).current;
+    current = ((await put.json()) as { current: VaultItem | null }).current;
   }
   return false;
 }
@@ -7201,6 +7410,7 @@ function viewOf(session: Session): View {
   for (const channel of c.channels) channel.topic = legible(channel.topic);
   for (const member of c.members) member.nickname = legible(member.nickname);
   for (const ban of c.bans) if (ban.name) ban.name = legible(ban.name);
+  learnBlocked(view);
   return view;
 }
 
@@ -8206,6 +8416,7 @@ async function signInWith(
   void syncList();
   void syncVault("friends");
   void syncVault("verified");
+  void syncVault("blocked");
   void syncVault("conversations");
 }
 
@@ -8577,7 +8788,18 @@ async function readProfile(address: string) {
 
 function pushProfiles() {
   const shown: Record<string, Profile> = {};
-  for (const [address, { profile }] of profiles) if (profile) shown[address] = profile;
+  const hidden = new Set(
+    blocked().size === 0
+      ? []
+      : [
+          ...present(saved!.blocked).map((e) => e.address),
+          ...[...allConns(), ...allSpaces()]
+            .flatMap((k) => k.screen.view?.community?.members ?? [])
+            .filter((m) => blocked().has(m.id))
+            .map((m) => m.address),
+        ],
+  );
+  for (const [address, { profile }] of profiles) if (profile && !hidden.has(address)) shown[address] = profile;
   postMessage({ type: "profiles", profiles: shown } satisfies Push);
 }
 
@@ -8792,6 +9014,7 @@ function handOver(port: MessagePort) {
     list: saved.list,
     friends: saved.friends,
     verified: saved.verified,
+    blocked: saved.blocked,
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
@@ -8832,7 +9055,7 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 
 /// The vault of an account made from what a device holds of it.
 function sealedLists(vaultKey: string, held: Omit<Handover, "profile">) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], conversations, profileKey, members } = held;
+  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], conversations, profileKey, members } = held;
   const seal = (item: string, value: unknown) => ({
     item,
     ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(JSON.stringify(value))),
@@ -8842,6 +9065,7 @@ function sealedLists(vaultKey: string, held: Omit<Handover, "profile">) {
     seal("servers", list),
     seal("friends", friends),
     seal("verified", verified),
+    seal("blocked", blocked),
     seal("conversations", conversations),
     ...(profileKey ? [seal("profile", { key: profileKey })] : []),
     ...(members ? [seal("members", members)] : []),
@@ -8915,6 +9139,7 @@ function accountMade(admission: Admission) {
   void syncList();
   void syncVault("friends");
   void syncVault("verified");
+  void syncVault("blocked");
   void syncVault("conversations");
 }
 
@@ -9035,10 +9260,9 @@ async function openAccount(): Promise<{ account: boolean }> {
     for (const key of Object.keys(saved.spaces)) openSpace(key);
   }
   opened = true;
+  // The server list at once, as it says when it can't be saved.
   void syncList();
-  void syncVault("friends");
-  void syncVault("verified");
-  void syncVault("conversations");
+  void readVault();
   void flushOutbox();
   void homeDocument(homeName(saved)).then((d) => (d ? adopt(d) : undefined));
   void moveProfile();
@@ -9649,6 +9873,9 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "home": {
+      const back = saved?.conversations.find((e) => e.conversation === selected);
+      // Come back to, the conversation with someone blocked isn't shown.
+      if (!atHome && back && blockedIn(back)) selected = null;
       atHome = true;
       homeNotice = null;
       if (request.conversation !== undefined) {
@@ -9662,6 +9889,7 @@ async function serve(request: Request): Promise<unknown> {
       homeNotice = null;
       const who = await lookUp(request.address);
       if (who.identity === me.identity) throw new Problem("That's your own address.");
+      if (blocked().has(who.hex)) throw new Problem(`You blocked ${who.name}. Unblock them first, in Settings under Blocked.`);
       if (present(saved.friends).some((f) => f.identity === who.identity)) {
         throw new Problem(`${who.name} is already your friend.`);
       }
@@ -9706,6 +9934,12 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return null;
     }
+    case "block":
+      await block(request.identity, request.name, request.address);
+      return null;
+    case "unblock":
+      await unblock(request.identity);
+      return null;
     case "removeFriend": {
       if (!saved) return null;
       await forgetContact(request.identity);

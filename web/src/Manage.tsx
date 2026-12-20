@@ -1569,6 +1569,7 @@ export function MemberCard({
   member,
   onClose,
   profile,
+  between,
 }: {
   client: Client;
   screen: Screen;
@@ -1577,6 +1578,8 @@ export function MemberCard({
   onClose: () => void;
   /// Their picture and what their profile says, shown first.
   profile?: ReactNode;
+  /// What this account can do about them for itself, whatever its roles.
+  between?: ReactNode;
 }) {
   const p = community.permissions;
   const me = screen.view?.me;
@@ -1620,6 +1623,7 @@ export function MemberCard({
             </button>
           </Setting>
         )}
+        {!self && between}
         {verifying && (
           <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}

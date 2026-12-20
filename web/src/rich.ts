@@ -53,13 +53,16 @@ export function editsMessage(
   );
 }
 
+const NOBODY: ReadonlySet<string> = new Set();
+
 /// Folds `list` (ordered by id) into the messages to show. An edit counts
 /// only when its sender sent the message it names, and the newest edit
 /// wins; a reaction counts until its sender removes it. Reactions and
 /// edits whose message isn't loaded wait in the list until it is. Deleted
 /// messages are left out, and those whose deletion is on its way (`online`),
-/// except where others' replies are in the thread one roots.
-export function fold(list: ChatMessage[], me: string | undefined, online: boolean): Shown[] {
+/// except where others' replies are in the thread one roots. What the
+/// `blocked` react with and what they said in a quote stay out.
+export function fold(list: ChatMessage[], me: string | undefined, online: boolean, blocked: ReadonlySet<string> = NOBODY): Shown[] {
   const byId = new Map<number, ChatMessage>();
   for (const m of list) if (!m.reaction && !m.edit) byId.set(m.id, m);
   const gone = (m: ChatMessage) => !!m.deleted || (!!m.deleting && online);
@@ -76,6 +79,7 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
       const target = byId.get(m.edit.target);
       if (target && editsMessage(m, target)) edits.set(target.id, m);
     } else if (m.reaction) {
+      if (blocked.has(m.sender)) continue;
       const { target, emoji, custom, remove } = m.reaction;
       if (!named(target, m.targetRef)) continue;
       const on = reactions.get(target) ?? new Map<string, { emoji: string; custom?: CustomEmoji; who: string[] }>();
@@ -116,7 +120,7 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
     if (m.replyTo !== undefined) {
       const target = named(m.replyTo, m.targetRef);
       const quoted = target && current(target);
-      shown.replied = target && gone(target) ? (target.hidden ? null : "deleted") : target && quoted ? { message: target, text: quoted.held ? "(hidden)" : quoted.text } : null;
+      shown.replied = target && gone(target) ? (target.hidden ? null : "deleted") : target && quoted ? { message: target, text: quoted.held || blocked.has(target.sender) ? "(hidden)" : quoted.text } : null;
     }
     return shown;
   });

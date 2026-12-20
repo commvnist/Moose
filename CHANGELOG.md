@@ -135,6 +135,12 @@ doesn't exist.
   the sender of, the app asks first.
 - **"Remove from this device"** takes any message out of view on one device
   alone. Nobody else is told.
+- **Block someone,** from their card, a message, a friend request or your
+  friends list. What they write, their reactions and their profile are
+  hidden, their calls don't ring and you don't hear them in shared ones, and
+  nothing of theirs notifies you. They aren't told. It holds on all your
+  devices; the list is under Settings › Blocked, which also says what
+  blocking can't do.
 
 ### Changed
 
@@ -155,6 +161,9 @@ doesn't exist.
 - **Conversations stand in the order of their last message.**
 - **On a phone, what you can do with a message opens below it,** and no
   longer over the words above. "Jump to present" covers no words either.
+- **Your devices keep up with each other.** A friend added, a server joined
+  or someone blocked on one device shows on the others at once, not when
+  they are next opened. It needs a server of this version.
 - **Names show at once.** Who joins by a link made from now on sees what the
   channels are called straight away, and a new group shows its own name
   before anyone writes in it. The servers still can't read either.

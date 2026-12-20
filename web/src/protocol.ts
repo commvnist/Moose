@@ -3,7 +3,7 @@
 // page can obtain and which it hands straight to the worker.
 
 import type { Change } from "./changes";
-import type { ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
+import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
 export const GROUP_SIZE = 10;
@@ -27,6 +27,8 @@ export interface Handover {
   friends: FriendEntry[];
   /// Absent from a page of a release before contact verification.
   verified?: VerifiedEntry[];
+  /// Absent from a page of a release before blocking.
+  blocked?: BlockedEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -334,6 +336,10 @@ export type Request =
   | { op: "checkContactCode"; identity: string; code: string }
   | { op: "setVerified"; identity: string; verified: boolean }
   | { op: "keyChangeSeen"; identity: string }
+  /// Blocks someone, or takes it back, on every device of the account;
+  /// `identity` is a hex key they are known by. They aren't told.
+  | { op: "block"; identity: string; name: string; address?: string }
+  | { op: "unblock"; identity: string }
   | { op: "removeDevice"; device: string }
   /// What a key change must make: a new password when the account has one.
   | { op: "keyChangeNeeds" }
@@ -898,6 +904,7 @@ export interface Screen {
   /// People this account verified, and the key changes of friends and
   /// verified people not yet acknowledged.
   contacts: Contacts;
+  blocked: Blocked;
   home: HomeScreen | null;
   notify: NotifyState | null;
   /// Copies of the community shown on its server's network, offered to a
@@ -928,6 +935,13 @@ export interface Contacts {
   /// Hex identity keys.
   verified: string[];
   changed: KeyChange[];
+}
+
+/// People this account blocked.
+export interface Blocked {
+  /// Every hex key they are known by, as members are named.
+  keys: string[];
+  people: { identity: string; name: string; address?: string; since: number }[];
 }
 
 /// A person's identity key changed: shown until acknowledged.
@@ -972,6 +986,8 @@ export interface FriendRequest {
   /// The inbox item's id.
   id: number;
   identity: string;
+  /// `identity` in hex, as members are named.
+  hex: string;
   address: string;
   name: string;
   sentAt: number;
@@ -1015,6 +1031,8 @@ export interface ConversationScreen {
   key: string;
   name: string;
   kind: "direct" | "group";
+  /// In a direct conversation: the hex key of the other person, blocked.
+  blocked: string | null;
   connection: Connection;
   view: View | null;
   messages: Record<number, ChatMessage[]>;

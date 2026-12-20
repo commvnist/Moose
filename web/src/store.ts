@@ -123,6 +123,21 @@ export interface VerifiedEntry {
   changedTo?: string | null;
 }
 
+/// Someone this account blocked, as the vault item `blocked` every device
+/// of the account shares holds it: blocked while `addedAt` is later than
+/// `removedAt`.
+export interface BlockedEntry {
+  /// The key they were blocked under, hex: their identity, or the key of a
+  /// community they are in where only that was known.
+  identity: string;
+  name: string;
+  address?: string;
+  /// The other keys they are known by, hex, as learnt since.
+  also?: string[];
+  addedAt: number;
+  removedAt?: number;
+}
+
 /// A friend's or a verified person's identity key that a log moved to
 /// another key, shown until the person acknowledges it. Keys base64url.
 export interface KeyNotice {
@@ -214,6 +229,7 @@ export interface Saved {
   recoveryMadeAt: number;
   friends: FriendEntry[];
   verified: VerifiedEntry[];
+  blocked: BlockedEntry[];
   /// Key changes of friends and verified people, shown until
   /// acknowledged and kept a while after, so each is noted once.
   keyNotices: KeyNotice[];
@@ -310,6 +326,7 @@ export function socialDefaults() {
   return {
     friends: [] as FriendEntry[],
     verified: [] as VerifiedEntry[],
+    blocked: [] as BlockedEntry[],
     keyNotices: [] as KeyNotice[],
     conversations: [] as ConversationEntry[],
     spaces: {} as Record<string, SavedSpace>,

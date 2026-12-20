@@ -118,3 +118,28 @@ export function groupedWith(above: ChatMessage, m: Shown): boolean {
     dayOf(above.serverTime) === dayOf(now.serverTime)
   );
 }
+
+/// `entries` with each run of messages that are `hidden`, as from people
+/// blocked, as one entry at the run's first. A run ends with its day, and
+/// where `parted` says something stands between two messages.
+export function foldBlocked<E extends { shown: Shown }>(
+  entries: E[],
+  hidden: (m: ChatMessage) => boolean,
+  parted: (above: ChatMessage, below: ChatMessage, at: number) => boolean,
+): (E & { blocked?: number[] })[] {
+  const out: (E & { blocked?: number[] })[] = [];
+  let run: number[] | null = null;
+  entries.forEach((e, i) => {
+    const m = e.shown.message;
+    const above = entries[i - 1]?.shown.message;
+    if (!hidden(m)) {
+      run = null;
+      out.push(e);
+    } else if (run && dayOf(above.serverTime) === dayOf(m.serverTime) && !parted(above, m, i)) {
+      run.push(m.id);
+    } else {
+      out.push({ ...e, blocked: (run = [m.id]) });
+    }
+  });
+  return out;
+}

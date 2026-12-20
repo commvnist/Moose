@@ -20,7 +20,7 @@ import type {
 import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
 import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, RejoinTries, rejoins, waitToRejoin } from "./callReconnect";
-import { onPersonVolumes, personVolume, Playback } from "./callVolume";
+import { isSilenced, onPersonVolumes, personVolume, Playback } from "./callVolume";
 import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats, type Quality } from "./callState";
 import type { Client } from "./client";
 import { LevelMeter } from "./micLevel";
@@ -301,7 +301,7 @@ export class Calls {
       if (live) void this.settingsChanged(live, was, now);
     });
     onPersonVolumes(() => {
-      if (this.live) this.gate(this.live);
+      if (this.live && this.gate(this.live)) this.changed();
     });
   }
 
@@ -1356,8 +1356,8 @@ export class Calls {
   }
 
   /// Plays only what may play (callMedia.ts): mutes audio that may not,
-  /// and shows a camera or screen only where it may. True if one came or
-  /// went.
+  /// and shows a camera or screen only where it may, and of no one blocked.
+  /// True if one came or went.
   private gate(live: Live): boolean {
     const room = live.room;
     const me = room?.localParticipant.identity ?? null;
@@ -1373,13 +1373,14 @@ export class Calls {
     }
     for (const [device, sound] of live.screenSounds) {
       const playable = mayPlay(device, me, { encrypted: sound.publication.isEncrypted }, keysOf(device));
-      sound.element.muted = live.state.deafened || !playable;
+      sound.element.muted = live.state.deafened || !playable || isSilenced(live.keys.current.get(device)?.identity);
       this.refused(live, sound.element);
     }
     let changed = false;
     for (const p of live.state.participants) {
       const sender = p.me ? room?.localParticipant : room?.remoteParticipants.get(p.device);
       const shown = (source: Track.Source): MediaStreamTrack | null => {
+        if (!p.me && isSilenced(p.identity)) return null;
         const publication = sender?.getTrackPublication(source);
         if (!publication?.track || publication.isMuted) return null;
         const sent = { encrypted: publication.isEncrypted };

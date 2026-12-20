@@ -6,6 +6,7 @@ import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNo
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
 import { date } from "./dates";
+import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
 import { originOf, serverName } from "./links";
@@ -32,7 +33,7 @@ import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 /// them again.
 export const LOCK_CHANGED = "comvoip-lock-changed";
 
-type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "emoji" | "shortcuts";
+type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "blocked" | "emoji" | "shortcuts";
 
 /// Where the settings are open: at a section, at none yet (null), or not.
 let openAt: Name | null | undefined;
@@ -95,6 +96,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
     },
     { id: "voice", name: "Voice and video", body: <VoiceSettingsSection /> },
     ...(home || canPreview ? [{ id: "messages", name: "Messages", body: <Messages home={home} /> }] : []),
+    { id: "blocked", name: "Blocked", body: <BlockedPeople screen={screen} /> },
     { id: "emoji", name: "Emoji", body: <CustomEmojiSettings /> },
     // Not where there are no keys to press.
     ...(matchMedia("(any-pointer: fine)").matches ? [{ id: "shortcuts", name: "Shortcuts", body: <ShortcutsList /> }] : []),

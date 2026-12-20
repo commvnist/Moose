@@ -199,6 +199,19 @@
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+/* In line with the text of the messages around it, past their pictures. */
+.blocked-messages {
+  padding-inline-start: calc(var(--space-32) + var(--space-12) + var(--space-8));
+}
+
+.blocked-messages p {
+  margin: 0;
+}
+
+.blocked-messages button.link {
+  padding: 0;
+}
+
 .message.unshown p {
   font-style: italic;
 }

@@ -1958,8 +1958,22 @@ ul.reports {
   }
 }
 
-.people li > button:not(.icon-button) {
+.people li > button:not(.icon-button),
+.people .row > button:not(.icon-button) {
   min-width: 6rem;
+}
+
+/* A request's answers go under it where they would cut its address short. */
+.people .asks {
+  flex-wrap: wrap;
+}
+
+.people .asks .who {
+  flex-basis: 10rem;
+}
+
+.people .asks .row {
+  margin-left: auto;
 }
 
 /* Rows reach past the headings by their own padding, so their pictures
