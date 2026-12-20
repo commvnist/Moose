@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use crate::account::Failure;
 use crate::community::CommunityService;
 use crate::gateway::{client_ip, now_seconds};
+use crate::servers::NoKey;
 use crate::{App, community};
 
 /// The header a server's request is signed in.
@@ -133,24 +134,13 @@ pub async fn authenticate(
     app.peer_ip_limits
         .take(&community::prefix(ip), Instant::now())
         .map_err(Failure::limited)?;
-    let from = signed_by(app, method, path, headers, body).await?;
+    let from = PeerHeader::read(headers, ip)?
+        .verify(app, method, path, body)
+        .await?;
     app.peer_limits
         .take(&from, Instant::now())
         .map_err(Failure::limited)?;
     Ok(from)
-}
-
-/// The server that signed this request, once it passes checks 2 and 3;
-/// the caller applies the rate limits.
-pub async fn signed_by(
-    app: &App,
-    method: &str,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<Host, Failure> {
-    let header = PeerHeader::read(headers)?;
-    header.verify(app, method, path, body).await
 }
 
 /// A request's `ComVOIP-Peer` header, read, and signed within
@@ -160,10 +150,12 @@ pub struct PeerHeader {
     from: Host,
     time: u64,
     signature: Vec<u8>,
+    /// Where the request came from.
+    ip: IpAddr,
 }
 
 impl PeerHeader {
-    pub fn read(headers: &HeaderMap) -> Result<PeerHeader, Failure> {
+    pub fn read(headers: &HeaderMap, ip: IpAddr) -> Result<PeerHeader, Failure> {
         let malformed =
             || Failure::bad_request("A server's request carried no valid ComVOIP-Peer header.");
         let value = headers
@@ -186,6 +178,7 @@ impl PeerHeader {
             from,
             time,
             signature,
+            ip,
         })
     }
 
@@ -198,11 +191,29 @@ impl PeerHeader {
     /// its body is: the card is read, or found cached, for the signature
     /// anyway.
     pub async fn sender_known(&self, app: &App) -> Result<(), Failure> {
-        app.peers
-            .key(&self.from, false)
-            .await
-            .map(|_| ())
-            .map_err(|e| unknown(&e.to_string()))
+        self.key(app, false).await.map(|_| ())
+    }
+
+    /// The sender's key as its card gives it, read again with `again`.
+    async fn key(&self, app: &App, again: bool) -> Result<PublicKey, Failure> {
+        let known = async || {
+            app.peers
+                .key(&self.from, again)
+                .await
+                .map_err(|e| unknown(&e.to_string()))
+        };
+        // A server this one's network lists is no stranger.
+        if app.network.lists(&self.from) {
+            return known().await;
+        }
+        match app.peers.key_for(&self.from, again, self.ip).await {
+            Ok(key) => Ok(key),
+            Err(NoKey::Unread(e)) => Err(unknown(&e.to_string())),
+            // Nor is one that a space here has dealings with: names made up
+            // elsewhere never keep it waiting, not after a restart either.
+            Err(NoKey::Limited(_)) if app.spaces.deal_with(&self.from).await? => known().await,
+            Err(NoKey::Limited(wait)) => Err(Failure::limited(wait)),
+        }
     }
 
     /// The server that signed `method`, `path` and `body` with this
@@ -226,18 +237,10 @@ impl PeerHeader {
             signature: self.signature.clone(),
         };
         let verifies = |key: PublicKey| key.verify(Purpose::PeerRequest, &signed).is_ok();
-        let key = app
-            .peers
-            .key(&self.from, false)
-            .await
-            .map_err(|e| unknown(&e.to_string()))?;
+        let key = self.key(app, false).await?;
         if !verifies(key) {
             // Its key may have changed since its card was read.
-            let again = app
-                .peers
-                .key(&self.from, true)
-                .await
-                .map_err(|e| unknown(&e.to_string()))?;
+            let again = self.key(app, true).await?;
             if !verifies(again) {
                 return Err(unknown("a peer request its sender's key didn't sign"));
             }

@@ -341,6 +341,15 @@ pub fn site(ip: IpAddr) -> String {
     }
 }
 
+/// The network many sites share, a hoster's or a provider's: the /32 of an
+/// IPv6 address, the /16 of an IPv4 one.
+pub(crate) fn wide(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => format!("{}.{}/16", v4.octets()[0], v4.octets()[1]),
+        IpAddr::V6(v6) => format!("{:x}:{:x}::/32", v6.segments()[0], v6.segments()[1]),
+    }
+}
+
 pub(crate) fn refused(e: &EntryError) -> ApiError {
     match e {
         EntryError::WrongSequence { .. } | EntryError::WrongPrevious => ApiError::new(

@@ -543,3 +543,73 @@ async fn a_copy_takes_only_the_groups_its_log_knows() {
     .unwrap();
     assert!(held.is_empty(), "{} of them are held", held.len());
 }
+
+// -- Servers not known yet ----------------------------------------------------
+
+#[tokio::test]
+async fn one_network_has_few_unknown_servers_looked_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (asked, slowly) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (counted, delay) = (asked.clone(), slowly.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let delay = delay.load(Ordering::SeqCst) as u64;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let answer =
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = socket.write_all(answer).await;
+        }
+    });
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.behind_proxy = true;
+        for n in 0..60 {
+            let name = Host::parse(&format!("victim{n}.example")).unwrap();
+            let at = format!("http://{addr}").parse().unwrap();
+            c.peer_origins.insert(name, at);
+        }
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let ask = async |from: &str, n: usize| {
+        http.post(url(&server, "/v1/peer/spaces/1/listen"))
+            .header("x-forwarded-for", from)
+            .header("comvoip-peer", format!("victim{n}.example {} AAAA", now()))
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let mut refused = 0;
+    for n in 0..50 {
+        // Four /64s of one site.
+        let from = format!("2a00:1450:4001:ab0{}::1", n % 4);
+        refused += usize::from(ask(&from, n).await == 429);
+    }
+    let fetched = asked.load(Ordering::SeqCst);
+    assert!((30..=32).contains(&fetched), "{fetched} were looked up");
+    assert_eq!(refused, 50 - fetched);
+    // Another network's servers are looked up all the same, once for all
+    // the requests that come meanwhile.
+    slowly.store(1000, Ordering::SeqCst);
+    let together = (0..40).map(|_| ask("2a00:1450:4002::1", 55));
+    let answers = futures_util::future::join_all(together).await;
+    assert!(!answers.contains(&429), "{answers:?}");
+    slowly.store(0, Ordering::SeqCst);
+    assert_eq!(asked.load(Ordering::SeqCst), fetched + 1);
+    // And so is, from where the first came, one a space here deals with.
+    sqlx::raw_sql(
+        "INSERT INTO spaces (id, creator, kind) VALUES (7, decode(repeat('01', 32), 'hex'), 2);
+         INSERT INTO space_replicas (space, domain) VALUES (7, 'victim56.example')",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let from = "2a00:1450:4001:ab00::1";
+    assert_eq!(ask(from, 57).await, 429);
+    assert_ne!(ask(from, 56).await, 429);
+    assert_eq!(asked.load(Ordering::SeqCst), fetched + 2);
+}

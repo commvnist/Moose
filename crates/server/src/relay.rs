@@ -145,7 +145,7 @@ async fn relayed(
     // its signature covers, before any of the body is read: the header's
     // form and time, and that the server it names has a card. That it
     // sent the request is known only once the body is read.
-    let header = peer::PeerHeader::read(headers)?;
+    let header = peer::PeerHeader::read(headers, ip)?;
     header.sender_known(app).await?;
     let length: usize = headers
         .get(header::CONTENT_LENGTH)
