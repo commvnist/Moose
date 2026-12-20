@@ -253,7 +253,11 @@ export function Messages({
   const mine = useMemo<RowActions>(
     () => ({
       ...actions,
-      hold: setHolding,
+      hold: (key) => {
+        setHolding(key);
+        // What a key opened was closed: the same key opens it again.
+        if (key === null) setTapped((was) => (was?.open ? { key: was.key } : was));
+      },
       edit: (key) => {
         if (key !== null) log.current?.hold(key);
         actions.edit(key);
