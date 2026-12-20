@@ -7,15 +7,16 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type ClipboardEvent,
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import type { CallState } from "./call";
-import { callSounds } from "./callSounds";
-import { ActiveCall, CallPerson } from "./CallControls";
+import { CallBar } from "./calls/CallBar";
+import { CallSide } from "./calls/CallStage";
+import { CallBack, CallButton, CallLine, placeOf, VoiceChannel } from "./calls/CallStart";
+import { calls, useCallSounds, useInCall } from "./calls/live";
+import { Ringing } from "./calls/Ringing";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { draftKey, keepDraft, keptDraft } from "./drafts";
@@ -27,7 +28,7 @@ import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
-import { calls, client, profiles } from "./session";
+import { client, profiles } from "./session";
 import { Avatar } from "./ui/Avatar";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
@@ -67,11 +68,8 @@ import {
   HashIcon,
   HomeIcon,
   LockIcon,
-  MaximizeIcon,
   PaperclipIcon,
   PencilIcon,
-  PhoneIcon,
-  PhoneOffIcon,
   PinIcon,
   PinOffIcon,
   PlusIcon,
@@ -87,7 +85,7 @@ import {
   TrashIcon,
   UsersIcon,
 } from "./icons";
-import { play, startRing } from "./sounds";
+import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
 import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings } from "./Settings";
 import { clock, day, full, sameDay, time } from "./dates";
@@ -141,16 +139,12 @@ import type {
 
 showUnreadOnIcon(client);
 
-function useCall() {
-  return useSyncExternalStore(calls.subscribe, calls.snapshot);
-}
-
 /// Locks a locked device again after its chosen time without input, by
 /// reloading into the unlock screen; never during a call, and the time
 /// counts from the call's end.
 function useIdleLock() {
   const inCall = useRef(false);
-  inCall.current = !!useCall().call;
+  inCall.current = useInCall();
   useEffect(() => {
     let idle: number | null = null;
     let last = Date.now();
@@ -1312,18 +1306,6 @@ function useUnreadSound(screen: Screen) {
   }, [marked]);
 }
 
-/// Sounds for the call this device is in: joining and leaving it, others
-/// joining and leaving (unless deafened), mute and deafen.
-function useCallSounds() {
-  const { call } = useCall();
-  const before = useRef<CallState | null>(null);
-  useEffect(() => {
-    const was = before.current;
-    before.current = call;
-    for (const sound of callSounds(was, call)) play(sound);
-  }, [call]);
-}
-
 /// The server rail beside the shown server's community, and a join the
 /// page was opened for.
 function Shell({
@@ -1352,7 +1334,7 @@ function Shell({
   }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
-  const inCall = useCall().call !== null;
+  const inCall = useInCall();
   useMuteKey(calls, inCall);
   useTalkKey(calls, inCall);
   useIdleLock();
@@ -1858,8 +1840,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         <Me screen={screen} members={members} />
       </aside>
       <main className="conversation">
-        <OnePaneCallBar />
-        <CallVideos where={screen.host} members={members} />
+        <CallSide where={screen.host} />
         {channel ? (
           <Conversation
             key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
@@ -2103,244 +2084,6 @@ function former(id: string, p: { name: string; address?: string }): Member {
   };
 }
 
-/// A voice channel: joins its call, and lists who is in it. While this
-/// device is in the call, the list is the call's group, which says who
-/// can hear; otherwise it is the server's word.
-function VoiceChannel({ channel, host, members }: { channel: Channel; host: string; members: Map<string, Member> }) {
-  const { call } = useCall();
-  const here = call?.where === host && call.channel === channel.id ? call : null;
-  // Not in the call: who is in it, by the server's word.
-  const people = channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)), address: members.get(p.identity)?.address }));
-  return (
-    <div className="voice-channel">
-      <button
-        className={here ? "channel active" : "channel"}
-        disabled={!channel.canConnect}
-        title={channel.canConnect ? undefined : "You can't join this channel's calls"}
-        aria-label={here ? `${channel.name}, you're in this call` : `Join ${channel.name}`}
-        onClick={() => {
-          if (!here) void calls.join(host, channel.id, channel.name, channel);
-        }}
-      >
-        <span className="sigil" aria-hidden="true">
-          <SpeakerIcon size={16} />
-        </span>
-        <span className="channel-name">{channel.name}</span>
-      </button>
-      {here && here.participants.length > 0 ? (
-        <ul className="voice-people" aria-label={`In ${channel.name}`}>
-          {here.participants.map((p) => {
-            const name = p.identity ? label(members.get(p.identity)) : "Joining…";
-            return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} of={p.identity ? members.get(p.identity)?.address : undefined} size="small" />} />;
-          })}
-        </ul>
-      ) : (
-        people.length > 0 && (
-          <ul className="voice-people" aria-label={`In ${channel.name}`}>
-            {people.map((p) => (
-              <li key={p.key}>
-                <Avatar name={p.name} of={p.address} size="small" />
-                <span>{p.name}</span>
-              </li>
-            ))}
-          </ul>
-        )
-      )}
-    </div>
-  );
-}
-
-/// Starts or joins a conversation's call.
-function CallButton({
-  conversation,
-  title,
-  channel,
-  call,
-}: {
-  conversation: string;
-  title: string;
-  channel: Channel;
-  call: ConversationCall | null;
-}) {
-  const { call: live } = useCall();
-  if (live?.where === conversation && live.channel === channel.id) return null;
-  // A call this account is in on another device is joined all the same.
-  const joining = call !== null;
-  return (
-    <span className="call-start">
-      {joining && !call.mine && <span className="call-status">Call in progress</span>}
-      <button
-        className={joining ? undefined : "icon-button"}
-        disabled={!channel.canConnect}
-        title={channel.canConnect ? (joining ? undefined : "Call") : "You can't call in this conversation"}
-        aria-label={joining ? "Join the call" : "Call"}
-        onClick={() => void calls.join(conversation, channel.id, title, channel)}
-      >
-        <PhoneIcon size={joining ? 16 : 18} />
-        {joining && "Join"}
-      </button>
-    </span>
-  );
-}
-
-/// Who is in the conversation's call, while this device is in it.
-function CallPeople({ where, channel, members }: { where: string; channel: number; members: Map<string, Member> }) {
-  const { call } = useCall();
-  if (call?.where !== where || call.channel !== channel) return null;
-  return (
-    <ul className="call-people voice-people" aria-label="In this call">
-      {call.participants.map((p) => {
-        const name = p.identity ? label(members.get(p.identity)) : "Joining…";
-        return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} of={p.identity ? members.get(p.identity)?.address : undefined} size="small" />} />;
-      })}
-    </ul>
-  );
-}
-
-/// How long a conversation's call rings for those not in it.
-const RING_MS = 60_000;
-
-/// A conversation's call rings for a minute after it starts, wherever the
-/// app is, until this account joins it on any device or declines it here.
-function Ringing({ conversations }: { conversations: ConversationTab[] }) {
-  const { call: live } = useCall();
-  const [declined, setDeclined] = useState<Set<string>>(new Set());
-  const [now, setNow] = useState(Date.now());
-  const ringing = conversations.filter(
-    (c) =>
-      c.call &&
-      !c.call.mine &&
-      c.call.canConnect &&
-      c.call.startedAt !== null &&
-      now - c.call.startedAt < RING_MS &&
-      !declined.has(`${c.key} ${c.call.startedAt}`) &&
-      live?.where !== c.key,
-  );
-  const next = Math.min(...ringing.map((c) => c.call!.startedAt! + RING_MS));
-  useEffect(() => {
-    if (!Number.isFinite(next)) return;
-    const t = setTimeout(() => setNow(Date.now()), Math.max(0, next - Date.now()) + 50);
-    return () => clearTimeout(t);
-  }, [next]);
-  // Screens arrive often; take the time afresh with each.
-  useEffect(() => setNow(Date.now()), [conversations]);
-  useRingTone(ringing.length > 0);
-  const c = ringing[0];
-  const call = c?.call ?? null;
-  const caller = call?.names[0] ?? "Someone";
-  const text = !c ? "" : c.kind === "group" ? `${caller} is calling ${c.name}` : `${caller} is calling`;
-  // The announcement goes to a live region that is always there, since a
-  // region added with its text may not be read out.
-  const announce = (
-    <div className="visually-hidden" aria-live="assertive">
-      {text}
-    </div>
-  );
-  if (!c || !call) return announce;
-  return (
-    // Not a modal dialog: it takes no focus from what the person is typing.
-    <>
-      {announce}
-      <section className="ringing" role="region" aria-label="Incoming call">
-        <Avatar name={c.kind === "group" ? c.name : caller} />
-        <div>
-          <strong>{text}</strong>
-          <small className="muted">End-to-end encrypted</small>
-        </div>
-        <div className="row">
-          <button
-            className="danger"
-            onClick={() => setDeclined((d) => new Set(d).add(`${c.key} ${call.startedAt}`))}
-          >
-            <PhoneOffIcon size={16} />
-            Decline
-          </button>
-          <button
-            className="primary accept"
-            onClick={() => {
-              void client.request({ op: "home", conversation: c.key });
-              void calls.join(c.key, call.channel, c.name, call);
-            }}
-          >
-            <PhoneIcon size={16} />
-            Join
-          </button>
-        </div>
-      </section>
-    </>
-  );
-}
-
-/// Rings while `on` (sounds.ts's `startRing`). A browser that hasn't yet
-/// heard from the person here may keep it silent; the ring shows either
-/// way.
-function useRingTone(on: boolean) {
-  useEffect(() => (on ? startRing() : undefined), [on]);
-}
-
-/// The cameras shown in the call this device is in, this device's own
-/// included, above whatever is open.
-function CallVideos({ where, members }: { where: string | null; members: Map<string, Member> }) {
-  const { call } = useCall();
-  if (!call) return null;
-  // Names are known where the call's members are shown.
-  const names = call.where === where ? members : new Map<string, Member>();
-  const name = (p: CallState["participants"][number]) =>
-    p.identity && names.has(p.identity) ? label(names.get(p.identity)) : "Someone";
-  const screens = call.participants.filter((p) => p.screen);
-  const cameras = call.participants.filter((p) => p.video);
-  if (screens.length === 0 && cameras.length === 0) return null;
-  return (
-    <section className="call-videos" aria-label="Video">
-      {screens.map((p) => (
-        <ScreenTile key={`screen ${p.device}`} track={p.screen!} name={p.me ? "Your screen" : `${name(p)}'s screen`} />
-      ))}
-      {cameras.map((p) => (
-        <figure key={p.device} className={p.speaking ? "speaking" : undefined}>
-          <VideoTrack track={p.video!} mirrored={p.me} />
-          <figcaption>{p.me ? "You" : name(p)}</figcaption>
-        </figure>
-      ))}
-    </section>
-  );
-}
-
-/// A shared screen: shown whole, never cropped, with a button that fills
-/// the screen with it.
-function ScreenTile({ track, name }: { track: MediaStreamTrack; name: string }) {
-  const ref = useRef<HTMLElement>(null);
-  return (
-    <figure ref={ref} className="screen">
-      <VideoTrack track={track} mirrored={false} />
-      <figcaption>{name}</figcaption>
-      {document.fullscreenEnabled && (
-        <button
-          type="button"
-          className="icon-button full-screen"
-          aria-label={`Show ${name} full screen`}
-          title="Full screen"
-          onClick={() => void ref.current?.requestFullscreen().catch(() => undefined)}
-        >
-          <MaximizeIcon size={16} />
-        </button>
-      )}
-    </figure>
-  );
-}
-
-function VideoTrack({ track, mirrored }: { track: MediaStreamTrack; mirrored: boolean }) {
-  const ref = useRef<HTMLVideoElement>(null);
-  useEffect(() => {
-    const video = ref.current;
-    if (!video) return;
-    video.srcObject = new MediaStream([track]);
-    return () => {
-      video.srcObject = null;
-    };
-  }, [track]);
-  return <video ref={ref} autoPlay playsInline muted className={mirrored ? "mirrored" : undefined} />;
-}
-
 /// Which pane shows where the screen has room for one: the list of
 /// channels or conversations, or what is open.
 type Pane = "list" | "main";
@@ -2376,31 +2119,6 @@ function BackButton({ label, onClick }: { label: string; onClick: () => void }) 
       <ChevronLeftIcon size={20} />
     </button>
   );
-}
-
-/// The call's controls above what is open, where the screen has room for
-/// one pane and so hides the list that holds them otherwise.
-function OnePaneCallBar() {
-  const { call, error } = useCall();
-  if (!call && !error) return null;
-  return (
-    <div className="one-pane-only pane-call">
-      <CallBar />
-    </div>
-  );
-}
-
-/// The call this device is in, wherever it is: mute, deafen and leave.
-function CallBar() {
-  const { call, error } = useCall();
-  if (!call) {
-    return error ? (
-      <div className="call-bar" role="alert">
-        {error}
-      </div>
-    ) : null;
-  }
-  return <ActiveCall calls={calls} call={call} error={error} />;
 }
 
 function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
@@ -2712,6 +2430,7 @@ function Conversation({
   webhooks = NO_WEBHOOKS,
   onMembers,
   conversation,
+  calls: callsTo,
   title,
   call,
   readOnly = null,
@@ -2742,6 +2461,8 @@ function Conversation({
   onMembers?: () => void;
   /// A conversation's key, when this is one rather than a community's channel.
   conversation?: string;
+  /// Whom its call rings for: the other person, or everyone in the group.
+  calls?: "direct" | "group";
   /// Shown in place of the channel's name.
   title?: string;
   /// A conversation's call under way.
@@ -2889,6 +2610,10 @@ function Conversation({
     if (!editing) keepDraft(keptAt, draft ? mentions.sent(draft) : "");
   }, [keptAt, draft, editing]);
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
+  const place = useMemo(
+    () => (conversation && callsTo && readOnly === null ? placeOf(conversation, title ?? channel.name, callsTo, channel, call ?? null) : null),
+    [conversation, callsTo, readOnly, title, channel, call],
+  );
   const nameOf = useCallback((identity: string) => label(members.get(identity)), [members]);
 
   const log = useRef<HTMLDivElement>(null);
@@ -3159,7 +2884,7 @@ function Conversation({
       cancel();
     } else if (event.key === "ArrowUp" && !draft && !editing && maySend) {
       // As in most chat apps: the up arrow edits the newest of one's own.
-      const mine = messages.findLast((m) => m.message.sender === me && m.message.webhook == null && m.text && m.message.ref);
+      const mine = messages.findLast((m) => m.message.sender === me && m.message.webhook == null && m.text && m.message.ref && !m.message.call);
       if (mine) {
         event.preventDefault();
         startEdit(mine);
@@ -3253,7 +2978,7 @@ function Conversation({
             <UsersIcon size={20} />
           </button>
         )}
-        {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
+        {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && <CallButton place={place} where={conversation} channel={channel.id} call={call ?? null} />}
         {onMembers && (
           <button className="icon-button narrow-only" onClick={onMembers} aria-label="Members" title="Members">
             <UsersIcon size={20} />
@@ -3261,7 +2986,6 @@ function Conversation({
         )}
       </header>
       {banners}
-      {conversation && <CallPeople where={conversation} channel={channel.id} members={members} />}
       <div
         ref={log}
         className="messages"
@@ -3315,21 +3039,23 @@ function Conversation({
           </ul>
         )}
         {!forum && (
-          <MessageList
-            messages={rootOnly ?? messages}
-            members={members}
-            webhooks={webhooks}
-            roles={roleById}
-            where={where}
-            canDelete={channel.canManageMessages}
-            focused={focused}
-            newFrom={newFrom}
-            reportAs={reportAs}
-            me={me}
-            maySend={maySend}
-            actions={actions}
-            {...rowActions}
-          />
+          <CallBack value={place}>
+            <MessageList
+              messages={rootOnly ?? messages}
+              members={members}
+              webhooks={webhooks}
+              roles={roleById}
+              where={where}
+              canDelete={channel.canManageMessages}
+              focused={focused}
+              newFrom={newFrom}
+              reportAs={reportAs}
+              me={me}
+              maySend={maySend}
+              actions={actions}
+              {...rowActions}
+            />
+          </CallBack>
         )}
         {root && (
           <>
@@ -3944,6 +3670,7 @@ const MessageList = memo(function MessageList({
   newFrom?: number | null;
 }) {
   const names = useCallback((identity: string) => label(members.get(identity)), [members]);
+  const lastCall = messages.findLast((m) => m.message.call)?.message.id;
   return messages.map((m, i) => {
     const message = m.message;
     const previous = messages[i - 1]?.message;
@@ -3957,6 +3684,7 @@ const MessageList = memo(function MessageList({
       previous !== undefined &&
       !newDay &&
       m.replied === undefined &&
+      !previous.call &&
       previous.sender === message.sender &&
       (previous.webhook ?? null) === (message.webhook ?? null) &&
       message.serverTime - previous.serverTime < 300;
@@ -3974,29 +3702,43 @@ const MessageList = memo(function MessageList({
           </div>
         )}
         <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
-        <MessageRow
-          shown={m}
-          name={webhook ? webhook.name : label(sender)}
-          address={webhook ? undefined : sender?.address}
-          mark={webhook ? "webhook" : sender?.bot ? "bot" : undefined}
-          relayedBy={webhook ? label(sender) : undefined}
-          commandFor={message.commandFor ? (commandBot ? label(commandBot) : "a bot") : undefined}
-          repliedAs={webhookName(m.replied?.message, webhooks)}
-          grouped={grouped}
-          mentioned={mentionNames(m.text, members, roles)}
-          where={where}
-          canDelete={canDelete}
-          focused={message.id === focused}
-          replies={counts?.get(message.id) ?? 0}
-          pinned={pinned?.has(message.id) ?? false}
-          onThread={message.hash && !message.thread ? onThread : undefined}
-          onPin={message.hash ? onPin : undefined}
-          canReport={reportAs !== undefined && message.sender !== reportAs}
-          canAct={canAct}
-          canEdit={canAct && message.sender === me && message.webhook == null && !!m.text}
-          names={names}
-          actions={actions}
-        />
+        {message.call ? (
+          <CallLine
+            id={message.id}
+            note={message.call}
+            mine={message.sender === me}
+            name={label(sender)}
+            time={clock(message.serverTime)}
+            iso={new Date(message.serverTime * 1000).toISOString()}
+            full={full(message.serverTime)}
+            focused={message.id === focused}
+            last={message.id === lastCall}
+          />
+        ) : (
+          <MessageRow
+            shown={m}
+            name={webhook ? webhook.name : label(sender)}
+            address={webhook ? undefined : sender?.address}
+            mark={webhook ? "webhook" : sender?.bot ? "bot" : undefined}
+            relayedBy={webhook ? label(sender) : undefined}
+            commandFor={message.commandFor ? (commandBot ? label(commandBot) : "a bot") : undefined}
+            repliedAs={webhookName(m.replied?.message, webhooks)}
+            grouped={grouped}
+            mentioned={mentionNames(m.text, members, roles)}
+            where={where}
+            canDelete={canDelete}
+            focused={message.id === focused}
+            replies={counts?.get(message.id) ?? 0}
+            pinned={pinned?.has(message.id) ?? false}
+            onThread={message.hash && !message.thread ? onThread : undefined}
+            onPin={message.hash ? onPin : undefined}
+            canReport={reportAs !== undefined && message.sender !== reportAs}
+            canAct={canAct}
+            canEdit={canAct && message.sender === me && message.webhook == null && !!m.text}
+            names={names}
+            actions={actions}
+          />
+        )}
         </ErrorBoundary>
       </Fragment>
     );
@@ -4631,11 +4373,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         <Account name={home.displayName} address={home.address} />
       </aside>
       <main className="conversation">
-        <OnePaneCallBar />
-        <CallVideos
-          where={open?.key ?? null}
-          members={new Map((open?.view?.community?.members ?? []).map((m) => [m.id, m]))}
-        />
+        <CallSide where={open?.key ?? null} />
         {open ? (
           <ConversationPane
             conversation={open}
@@ -4736,6 +4474,7 @@ function ConversationPane({
       me={conversation.view?.me}
       conversation={conversation.key}
       title={conversation.name}
+      calls={conversation.kind}
       call={call}
       onBack={onBack}
       backLabel="Conversations"
@@ -4795,7 +4534,6 @@ function GroupDetails({
   const [added, setAdded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { call } = useCall();
   const me = community.members.find((m) => m.id === group.view?.me);
   const fixed = group.gone || group.replaced || group.reading !== null || !group.view?.member;
   const run = (request: Parameters<typeof client.request>[0], then?: () => void) => {
@@ -4961,7 +4699,7 @@ function GroupDetails({
                   if (!yes) return;
                   // A call goes on if leaving is refused.
                   run({ op: "leaveGroup", key: group.key }, () => {
-                    if (call?.where === group.key) void calls.leave();
+                    if (calls.snapshot().call?.where === group.key) void calls.leave();
                   });
                 }}
               >

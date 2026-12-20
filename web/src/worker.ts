@@ -1717,6 +1717,7 @@ function addMessage(
     ...(m.shown ? { shown: m.shown } : {}),
     ...(m.webhook != null ? { webhook: m.webhook } : {}),
     ...(m.commandFor ? { commandFor: m.commandFor } : {}),
+    ...(m.call ? { call: m.call } : {}),
   };
   // Messages mostly arrive in order; insert the rare late one in place.
   let i = list.length;
@@ -1856,6 +1857,7 @@ function received(
     held: event.held ?? null,
     ...(event.webhook != null ? { webhook: event.webhook } : {}),
     ...(event.commandFor ? { commandFor: event.commandFor } : {}),
+    ...(event.call ? { call: event.call } : {}),
     attachments: event.attachments.map((a) => ({
       blob: a.blob,
       name: a.name,
@@ -2728,8 +2730,9 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i];
       if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
-      // Reactions and edits change messages already counted.
-      if (m.sender === me || m.reaction || m.edit) continue;
+      // Reactions and edits change messages already counted; a call
+      // declined was told to its caller as it happened.
+      if (m.sender === me || m.reaction || m.edit || m.call === "declined") continue;
       if (m.mention === undefined && known) m.mention = k.session!.mentions_me(channel, m.sender, m.text, Date.now());
       badge ??= out.channels[channel] = { count: 0, mentions: 0 };
       badge.count += 1;
@@ -3375,6 +3378,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         {
           const kept = received(s.key, s, event);
           if (kept && !kept.reaction && !kept.edit) notifyOf(s.key, s, kept, true);
+          if (kept?.call === "declined" && !event.history) {
+            const mine = kept.sender === screen.view?.me;
+            postMessage({ type: "call", where: s.key, event: { type: "callDeclined", channel: kept.channel, mine } } satisfies Push);
+          }
         }
         changed = true;
         break;
@@ -3949,6 +3956,7 @@ function conversationCall(view: View | null): ConversationCall | null {
   return {
     channel: channel.id,
     names: others.map((id) => names.get(id) ?? "Someone"),
+    address: community.members.find((m) => m.id === others[0])?.address,
     mine: channel.voice.some((p) => p.identity === view.me),
     startedAt: channel.callStarted,
     canConnect: channel.canConnect,
@@ -7633,6 +7641,25 @@ async function serve(request: Request): Promise<unknown> {
       if (c) flush(c);
       else if (s) afterSpace(spaceConn(hostOf(request.where))!, s);
       return null;
+    }
+    case "callNote": {
+      const s = findSpace(request.where);
+      if (!s?.session) throw new Problem("Not connected yet. Try again in a moment.");
+      // As for any message: nothing goes to someone whose keys changed
+      // until that is acknowledged.
+      if (keyChangeIn(request.where)?.hold) return null;
+      // The words are for apps that don't know the note.
+      const text = request.note === "missed" ? "Missed call" : "Declined your call";
+      s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note }), Date.now());
+      afterSpace(spaceConn(hostOf(request.where))!, s);
+      push();
+      return null;
+    }
+    case "callNames": {
+      const c = conns.get(request.where);
+      const s = c ? null : findSpace(request.where);
+      const members = (c ?? s)?.screen.view?.community?.members ?? [];
+      return Object.fromEntries(members.map((m) => [m.id, { name: m.nickname || m.name, address: m.address }]));
     }
     case "init": {
       store = await Store.open();

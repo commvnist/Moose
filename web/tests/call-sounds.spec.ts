@@ -2,11 +2,11 @@
 // shown roster emptying and filling again while a dropped call is rejoined.
 
 import { test, expect } from "@playwright/test";
-import type { CallParticipant, CallState } from "../src/call";
+import type { CallParticipant, CallState } from "../src/callState";
 import { callSounds } from "../src/callSounds";
 
-const me = { device: "d1", me: true, joining: false } as CallParticipant;
-const other = { device: "d2", me: false, joining: false } as CallParticipant;
+const me = { device: "d1", me: true, joining: false, leaving: false } as CallParticipant;
+const other = { device: "d2", me: false, joining: false, leaving: false } as CallParticipant;
 const state = (s: Partial<CallState>) =>
   ({ muted: false, deafened: false, status: "connected", settling: false, participants: [me], ...s }) as CallState;
 

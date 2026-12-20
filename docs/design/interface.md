@@ -155,6 +155,34 @@ What a permission is called, and the line that explains it, is in `permissions.t
 
 What people write may run from right to left. It belongs in an element with `dir="auto"`, names included, and styles say `start` and `end` for what should turn with it. The messages don't do this yet.
 
+## Calls
+
+**The call's bar says what is happening**, at the foot of the list, or above what is open on a phone. It is shown from the press that starts or joins a call, before anything has been asked of a server.
+
+| State | Words | A way on |
+|---|---|---|
+| Starting one | Calling… | Leave |
+| Joining one, or a voice channel | Connecting… | Leave |
+| In it | Connected | The controls, and "Devices and connection" |
+| The connection broke | Reconnecting…, then the try and how many there are, until people can hear each other again | Leave |
+| A group's call nobody joined within a minute | No answer yet | Wait, or leave |
+| The other person declined, or a minute passed | "Dov declined", "Dov didn't answer" | Call again |
+| It never connected | The call couldn't connect, and why | Try again |
+| It was lost for good | The call was cut off | Join again |
+| Someone took this member out | You're no longer in the call | Close |
+
+A call that ended by itself stays in the bar until it is closed or another starts. One its own caller leaves just goes.
+
+**One place at a time offers to call or join.** While the bar offers the way back to a conversation's call, its header shows no "Call" or "Join" and its log no "Call back"; while a call rings, its card alone offers to answer. A call under way is joined from the header. Otherwise the newest line of a call offers to call back; older ones are history. A line is as high with its button as without.
+
+**What was shown before a drop stays off after it.** When a call comes back by itself, the bar says that the camera or the shared screen is off, with one press to turn it on again. Neither starts by itself.
+
+**A call nobody answered leaves a line in its conversation**, which counts as unread for those it rang for. It is an ordinary encrypted message marked as a call's (`Text.call`), so a server can't tell it from any other, and an app that doesn't know the mark shows its words. The caller's app sends it, so none is left if that app is closed while it rings. Someone who declines a direct call tells its caller the same way; declining a group's only stops the ring.
+
+**Pictures stand above the conversation**, each person once. A shared screen is large, with everyone else in a strip; without one, all are the same size. A press on a picture makes it large, and a press on the large one makes all the same size again. They can be hidden, or fill the window. On a phone they give way to the bar while a message is being written; on its side, they stand beside the conversation. While nobody shows a picture, people are listed by name.
+
+Each part of the screen that shows the call reads only what it needs through `useCall` (`web/src/calls/live.ts`), so a change to one person draws that person alone.
+
 ## Questions to ask of a screen
 
 1. What did someone open this for, and does exactly one filled button finish it?

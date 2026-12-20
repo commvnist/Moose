@@ -1,10 +1,11 @@
 // What is left to do after someone signs up or sets a server up: one small
 // card at the foot of the lists, whose steps open a dialog each.
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
+import { calls, useCall } from "./calls/live";
 import { CopyIcon } from "./icons";
 import type { Screen } from "./protocol";
-import { calls, client } from "./session";
+import { client } from "./session";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
@@ -142,7 +143,8 @@ const CALL_CHECK_MS = 25_000;
 /// blocks its ports is the usual reason it doesn't. "Done" and "Skip" end
 /// the offer.
 function CallCheck({ host, voice, onClose }: { host: string; voice: { id: number; name: string }; onClose: () => void }) {
-  const { call, error } = useSyncExternalStore(calls.subscribe, calls.snapshot);
+  const { call, ended } = useCall((v) => v);
+  const error = ended?.place.test ? ended.text : null;
   const [state, setState] = useState<"idle" | "testing" | "works" | "failed">("idle");
   const [why, setWhy] = useState<string | null>(null);
   /// The failed attempt reached the call server's signalling, so only its
@@ -200,7 +202,16 @@ function CallCheck({ host, voice, onClose }: { host: string; voice: { id: number
     setState("testing");
     setWhy(null);
     // Joined muted: no microphone is asked for.
-    void calls.join(host, voice.id, voice.name, { canSpeak: false, canVideo: false, canShareScreen: false });
+    void calls.join({
+      where: host,
+      channel: voice.id,
+      title: voice.name,
+      kind: "community",
+      test: true,
+      canSpeak: false,
+      canVideo: false,
+      canShareScreen: false,
+    });
   }
   const done = () => void client.request({ op: "callChecked" }).then(onClose, onClose);
   return (

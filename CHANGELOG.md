@@ -13,6 +13,15 @@ doesn't exist.
 - **Appearance.** Settings › Appearance chooses light, dark or what your
   device uses, and the size of text. The size your browser is set to counts
   too.
+- **A missed call leaves a line in its conversation** and counts as
+  unread, with a button to call back. People on 0.6.0 see it as a message
+  that says "Missed call". The server can't tell it from other messages.
+- **The caller is told when a call is declined or not answered.** A direct
+  call ends by itself after a minute without an answer.
+- **The microphone, speaker, camera and shared screen's quality can be
+  changed from the call's own controls.** A new quality applies to the
+  screen already being shared.
+- **A picture in a call can be made large, hidden, or fill the window.**
 
 ### Changed
 
@@ -52,6 +61,16 @@ doesn't exist.
 - **Easier to hit and to see.** On a touch screen every button can be hit
   on 44 pixels. Fields have a stronger outline, and high contrast modes
   show what is chosen.
+- **Calls have a new layout.** A shared screen is large with everyone else
+  in a strip, and the conversation stays in view under it. Without a shared
+  screen everyone has the same size, and each person is shown once, also
+  with their camera off.
+- **A call shows its state as soon as it is started or joined**, says in
+  plain words how it ended, and offers to call or join again.
+- **A call that dropped and came back says that your camera or shared screen
+  is off**, and turns it on again with one press.
+- **Large calls are lighter.** Only the person who starts or stops speaking
+  is drawn again, and cameras are received no larger than they are shown.
 
 ### Fixed
 
@@ -61,6 +80,7 @@ doesn't exist.
   their first field.
 - A panel of emoji, or of a person in a call, no longer opens past the
   window's edge.
+- A call left within its first minute no longer rings the person who left.
 
 ## [0.6.0] - 2026-12-20
 
