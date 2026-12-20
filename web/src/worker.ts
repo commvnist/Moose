@@ -1006,7 +1006,6 @@ function pushNow() {
   if (!pushing) return;
   pushing = false;
   markSeen();
-  asideSeen();
   const c = conns.get(active);
   const screen = c?.screen ?? emptyScreen(active);
   wantProfiles(c?.screen.view ?? null);
@@ -6333,12 +6332,13 @@ async function inboxOnce() {
   if (!response.ok) return;
   const { items } = (await response.json()) as { items: { id: number; item: string }[] };
   pruneAsked();
-  let handled = 0;
-  // What the item changed here is saved first: the home has the only copy.
-  const drop = async (id: number) => {
-    handled += 1;
-    await persist();
-    return account("DELETE", `/v1/inbox/${id}`);
+  // Those done with, deleted together at the end: what they changed here is
+  // saved first, as the home has the only copy, and once for all of them.
+  const done: number[] = [];
+  let changed = false;
+  const drop = (id: number, changes: boolean) => {
+    done.push(id);
+    changed ||= changes;
   };
   type Opened = {
     sender: string;
@@ -6352,88 +6352,95 @@ async function inboxOnce() {
   // Answers and invites from people this account knows come first;
   // strangers' requests, whose homes must be asked about them, after.
   const strangers: { id: number; opened: Opened }[] = [];
-  for (const { id, item } of items) {
-    let opened: Opened;
-    try {
-      opened = JSON.parse(open_inbox_item(item)) as Opened;
-    } catch {
-      await drop(id);
-      continue;
-    }
-    if (opened.recipient !== me.identity) {
-      await drop(id);
-      continue;
-    }
-    const who = { identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name };
-    const friend = present(saved.friends).find((f) => f.identity === who.identity);
-    const asked = saved.asked[who.identity];
-    const dms = opened.kind.dmsAtHome === true;
-    switch (opened.kind.type) {
-      case "friendRequest":
-        if (asked || friend) {
-          // Asked each other, or asked again by a friend: answer it.
-          if (await verified(who.address, who.identity)) {
-            enqueue(who.address, who.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome });
-            if (!friend) {
-              const theyAsk = who.hex < me.hex;
-              await befriend(
-                who,
-                theyAsk ? { hex: who.hex, dmsAtHome: dms } : { hex: me.hex, dmsAtHome: saved.dmsAtHome },
-                { dmsAtHome: theyAsk ? saved.dmsAtHome : dms },
-              );
+  try {
+    for (const { id, item } of items) {
+      let opened: Opened;
+      try {
+        opened = JSON.parse(open_inbox_item(item)) as Opened;
+      } catch {
+        drop(id, false);
+        continue;
+      }
+      if (opened.recipient !== me.identity) {
+        drop(id, false);
+        continue;
+      }
+      const who = { identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name };
+      const friend = present(saved.friends).find((f) => f.identity === who.identity);
+      const asked = saved.asked[who.identity];
+      const dms = opened.kind.dmsAtHome === true;
+      switch (opened.kind.type) {
+        case "friendRequest":
+          if (asked || friend) {
+            // Asked each other, or asked again by a friend: answer it.
+            if (await verified(who.address, who.identity)) {
+              enqueue(who.address, who.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome });
+              if (!friend) {
+                const theyAsk = who.hex < me.hex;
+                await befriend(
+                  who,
+                  theyAsk ? { hex: who.hex, dmsAtHome: dms } : { hex: me.hex, dmsAtHome: saved.dmsAtHome },
+                  { dmsAtHome: theyAsk ? saved.dmsAtHome : dms },
+                );
+              }
+              drop(id, true);
             }
-            await drop(id);
+          } else {
+            strangers.push({ id, opened });
           }
-        } else {
-          strangers.push({ id, opened });
-        }
-        break;
-      case "friendAccept":
-        if (asked && (await verified(who.address, who.identity))) {
-          await befriend(who, { hex: me.hex, dmsAtHome: saved.dmsAtHome }, { dmsAtHome: dms });
-        }
-        if (!asked || confirmedNow(who.address, who.identity)) await drop(id);
-        break;
-      case "conversationInvite":
-        if (friend) {
-          await friendMoved(who.identity, who.address);
-          const was = friend.dm;
-          joinConversation(friend, opened.kind);
-          // A friend who moved home starts the direct conversation their
-          // old home hosted again, which replaces that one: a direct
-          // conversation hosted neither here nor at the friend's home now.
-          const now = present(saved.friends).find((f) => f.identity === who.identity);
-          const hostName = was ? serverName(hostOf(was)) : null;
-          if (
-            was &&
-            now?.dm !== was &&
-            hostName !== serverName(saved.home) &&
-            hostName !== domainOf(now?.address ?? who.address)
-          ) {
-            replaceConversation(was, friend.name);
+          break;
+        case "friendAccept":
+          if (asked && (await verified(who.address, who.identity))) {
+            await befriend(who, { hex: me.hex, dmsAtHome: saved.dmsAtHome }, { dmsAtHome: dms });
           }
-          await drop(id);
-        } else if (asked) {
-          // Someone asked, whose invite overtook their answer: the invite
-          // answers too.
-          if (await verified(who.address, who.identity)) {
-            await allow(who.identity, true);
-            setFriend(who.identity, { address: who.address, name: who.name, addressVersion: confirmedVersion(who) });
-            // A direct invite settles who hosts; after a group invite the
-            // answer still decides it, so the ask is kept for it.
-            if (opened.kind.kind !== "group") delete saved.asked[who.identity];
-            await persist();
-            joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind);
-            await drop(id);
+          // From a friend, it may have been taken before and not saved.
+          if (!asked || confirmedNow(who.address, who.identity)) drop(id, !!(asked || friend));
+          break;
+        case "conversationInvite":
+          if (friend) {
+            await friendMoved(who.identity, who.address);
+            const was = friend.dm;
+            joinConversation(friend, opened.kind);
+            // A friend who moved home starts the direct conversation their
+            // old home hosted again, which replaces that one: a direct
+            // conversation hosted neither here nor at the friend's home now.
+            const now = present(saved.friends).find((f) => f.identity === who.identity);
+            const hostName = was ? serverName(hostOf(was)) : null;
+            if (
+              was &&
+              now?.dm !== was &&
+              hostName !== serverName(saved.home) &&
+              hostName !== domainOf(now?.address ?? who.address)
+            ) {
+              replaceConversation(was, friend.name);
+            }
+            drop(id, true);
+          } else if (asked) {
+            // Someone asked, whose invite overtook their answer: the invite
+            // answers too.
+            if (await verified(who.address, who.identity)) {
+              await allow(who.identity, true);
+              setFriend(who.identity, { address: who.address, name: who.name, addressVersion: confirmedVersion(who) });
+              // A direct invite settles who hosts; after a group invite the
+              // answer still decides it, so the ask is kept for it.
+              if (opened.kind.kind !== "group") delete saved.asked[who.identity];
+              await persist();
+              joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind);
+              drop(id, true);
+            }
+          } else {
+            // Only a friend's invite is taken.
+            drop(id, false);
           }
-        } else {
-          // Only a friend's invite is taken.
-          await drop(id);
-        }
-        break;
-      default:
-        await drop(id);
+          break;
+        default:
+          drop(id, false);
+      }
     }
+  } finally {
+    // Also where one of them failed: the others are done with.
+    if (changed) await persist();
+    for (const id of done) await account("DELETE", `/v1/inbox/${id}`);
   }
   // Shown only once the sender's home confirms the address it claims;
   // until then it waits, unseen. The homes are asked all at once, so
@@ -6451,7 +6458,7 @@ async function inboxOnce() {
   requestHosts = hosts;
   // Items left for a home that didn't confirm are looked at again once
   // it may be asked again.
-  const left = items.length - handled - waiting.length;
+  const left = items.length - done.length - waiting.length;
   if (inboxTimer) clearTimeout(inboxTimer);
   inboxTimer = null;
   const again = Math.min(...[...unconfirmed.values()].filter((t) => t > Date.now()));
@@ -6581,6 +6588,7 @@ let listWarning: string | null = null;
 /// Why messages received aren't in the kept history.
 let keepWarning: string | null = null;
 const KEEP_FAILS = "New messages can't be stored on this device right now. Free some space on it, then open the app again.";
+const KEEPS_NONE = "Messages can't be stored on this device right now. Close the app everywhere on it, then open it again.";
 /// The drafts and messages not sent that were set aside and the person
 /// hasn't read of.
 let asideNames: string[] = [];
@@ -6618,10 +6626,10 @@ async function lookForAside() {
   }
 }
 
-/// Notes that the person has that on screen: it stays until the app closes,
-/// and isn't said again at the next start.
-function asideSeen() {
-  if (asideTold || !viewing.visible || accountWarning() !== ASIDE_SAID) return;
+/// The person has `warning` on screen. That of what was set aside stays
+/// until the app closes, and isn't said again at the next start.
+function warningSeen(warning: string) {
+  if (asideTold || warning !== ASIDE_SAID) return;
   asideTold = true;
   void store?.tell(asideNames).catch((error: unknown) => console.error("comvoip: couldn't note what was said:", error));
 }
@@ -8574,8 +8582,10 @@ function whoAmI(state: Saved) {
 }
 
 async function finishAccount(state: Saved, session: { token: string }) {
-  // Any messages here are another account's, and don't say whose.
-  if (!saved) await history?.clear();
+  if (!saved && KEEP_HISTORY) {
+    history = await globalStore().newHistory(openHistory).catch(staleThrows);
+    keepWarning = history ? null : KEEPS_NONE;
+  }
   state.token = session.token;
   saved = state;
   whoAmI(state);
@@ -8601,17 +8611,39 @@ function openHome() {
 
 /// Opens the account this device keeps, once its store is open, and
 /// connects to its servers.
+/// How long a start without an account waits for the kept messages.
+const HISTORY_WAIT_MS = 5000;
+
+function openHistory(): Promise<History> {
+  return globalStore().openHistory(stale, (failing) => {
+    keepWarning = failing ? KEEP_FAILS : null;
+    push();
+  });
+}
+
 async function openAccount(): Promise<{ account: boolean }> {
   const store = globalStore();
   const raw = await store.load();
-  if (!raw) await store.finishForgetting();
   // Messages kept while the app flag is off go.
   if (!KEEP_HISTORY) await History.erase();
   if (KEEP_HISTORY) {
-    history = await store.openHistory(stale, (failing) => {
-      keepWarning = failing ? KEEP_FAILS : null;
-      push();
-    });
+    const forgotten = await store.finishForgetting().then(
+      () => true,
+      (error: unknown) => {
+        console.error("comvoip: another account's messages aren't deleted yet; going on without any:", error);
+        return false;
+      },
+    );
+    if (forgotten) {
+      history = await (raw ? openHistory() : within(openHistory(), HISTORY_WAIT_MS)).catch((error: unknown) => {
+        // Making an account here deletes one that is damaged.
+        if (raw || error instanceof StaleKey) throw error;
+        console.error("comvoip: couldn't open the kept messages:", error);
+        return null;
+      });
+    } else {
+      keepWarning = KEEPS_NONE;
+    }
   }
   if (!KEEP_HISTORY) await store.eraseDrafts();
   if (!raw) {
@@ -9193,13 +9225,15 @@ async function serve(request: Request): Promise<unknown> {
     case "latest":
       await reading(request)?.rest();
       return null;
+    case "warningSeen":
+      warningSeen(request.warning);
+      return null;
     case "viewing": {
       const left = viewing;
       if (request.place !== null && request.channel !== null && (left.place !== request.place || left.channel !== request.channel)) {
         openedAt.set(`${request.place}#${request.channel}`, saved?.read?.[request.place]?.channels[request.channel] ?? null);
       }
       viewing = { place: request.place, channel: request.channel, visible: request.visible };
-      asideSeen();
       if (left.place !== null && left.channel !== null && (left.place !== viewing.place || left.channel !== viewing.channel)) {
         const k = left.place.includes("/") ? findSpace(left.place) : conns.get(left.place);
         // What was read back there needn't be held while it isn't shown.

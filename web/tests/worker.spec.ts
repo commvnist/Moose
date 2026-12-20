@@ -26,8 +26,17 @@ globalThis.WebSocket = class {
 };
 `;
 /// Put after it: what a test asks of it and looks at.
-const INSIDE =
-  "\nglobalThis.inside = { serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, kept: () => history };";
+const INSIDE = `
+globalThis.inside = { serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, kept: () => history };
+/// Signed out where the device can sign in again, and storing failing, as
+/// \`warn\` says; put back as they were with nothing.
+const was = { vaultKey: null };
+inside.warn = (w) => {
+  if (w) was.vaultKey = saved.vaultKey;
+  listWarning = w?.signedOut ? LIST_UNSAVED : null;
+  keepWarning = w?.storing ? KEEP_FAILS : null;
+  saved.vaultKey = w?.signedOut ? "a vault key" : was.vaultKey;
+};`;
 
 test.beforeAll(async () => {
   const asked = readdirSync(path("../src"))
@@ -304,11 +313,9 @@ const messagesKept = ({ page }: Tab): Promise<number> =>
       }),
   );
 
-test("messages stay when no account is found, and go once another is made", async ({ context }) => {
-  await keepMessage(context);
-  const app = await tab(context);
-  expect(await messagesKept(app)).toBe(1);
-  await app.worker.evaluate(async (home) => {
+/// Signs an account in, in a tab that has none.
+const signIn = ({ worker }: Tab) =>
+  worker.evaluate(async (home) => {
     const account = {
       ...{ home, identity: JSON.stringify({ document: "" }), list: [], vaultKey: null, token: null, servers: {}, spaces: {} },
       ...{ recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [] },
@@ -316,7 +323,51 @@ test("messages stay when no account is found, and go once another is made", asyn
     };
     await (globalThis as any).inside.finishAccount(account, { token: "t" });
   }, HOME);
+/// The warning about the account the app shows.
+const accountWarning = ({ worker }: Tab): Promise<string> => worker.evaluate(() => (globalThis as any).inside.accountWarning() ?? "");
+
+test("messages stay when no account is found, and go once another is made", async ({ context }) => {
+  await keepMessage(context);
+  const app = await tab(context);
+  expect(await messagesKept(app)).toBe(1);
+  await signIn(app);
   expect(await messagesKept(app)).toBe(0);
+});
+
+/// Holds the search index's lock in the tab's page, as a tab that hangs does.
+const hangSearch = ({ page }: Tab) =>
+  page.evaluate(() => new Promise<void>((held) => void navigator.locks.request("comvoip-search-index", () => (held(), new Promise(() => {})))));
+
+test("signing in deletes another account's messages when they can't be emptied", async ({ context }) => {
+  await keepMessage(context);
+  const app = await tab(context);
+  await hangSearch(app);
+  await signIn(app);
+  expect(await messagesKept(app)).toBe(0);
+  expect(await accountWarning(app)).not.toContain("can't be stored");
+});
+
+test("signing in goes on without kept messages when another account's can't be deleted, and the next start deletes them", async ({ context }) => {
+  await keepMessage(context);
+  const app = await tab(context);
+  await hangSearch(app);
+  // A tab that never lets go of them.
+  await app.page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        const asked = indexedDB.open("comvoip-history");
+        asked.onsuccess = () => {
+          (globalThis as any).held = asked.result;
+          resolve();
+        };
+      }),
+  );
+  await signIn(app);
+  expect(await accountWarning(app)).toContain("can't be stored");
+  await app.page.close();
+  const next = await tab(context);
+  expect(await messagesKept(next)).toBe(0);
+  expect(await accountWarning(next)).not.toContain("can't be stored");
 });
 
 test("the person is told once that drafts and messages not sent couldn't be opened", async ({ context }) => {
@@ -339,18 +390,28 @@ test("the person is told once that drafts and messages not sent couldn't be open
       }),
   );
   await before.page.close();
-  const warning = ({ worker }: Tab) => worker.evaluate(() => (globalThis as any).inside.accountWarning());
-  const look = (app: Tab, visible: boolean) => ask(app, { op: "viewing", place: null, channel: null, visible });
   // Not seen yet, so said again.
   const hidden = await tab(context);
-  await look(hidden, false);
-  expect(await warning(hidden)).toContain("couldn't be opened");
+  expect(await accountWarning(hidden)).toContain("couldn't be opened");
   await hidden.page.close();
+  // Behind being signed out and storing failing: what is on screen first is
+  // the way back in, and what was set aside isn't said while it waits.
+  const behind = await tab(context);
+  const warn = (w: { signedOut?: boolean; storing?: boolean } | null) =>
+    behind.worker.evaluate((w) => (globalThis as any).inside.warn(w), w);
+  await warn({ signedOut: true, storing: true });
+  expect(await accountWarning(behind)).toContain("signed out");
+  await ask(behind, { op: "warningSeen", warning: await accountWarning(behind) });
+  await warn({ storing: true });
+  expect(await accountWarning(behind)).toContain("can't be stored");
+  await ask(behind, { op: "warningSeen", warning: await accountWarning(behind) });
+  await warn(null);
+  await behind.page.close();
   const seen = await tab(context);
-  expect(await warning(seen)).toContain("couldn't be opened");
-  await look(seen, true);
+  expect(await accountWarning(seen)).toContain("couldn't be opened");
+  await ask(seen, { op: "warningSeen", warning: await accountWarning(seen) });
   await seen.page.close();
-  expect(await warning(await tab(context)) ?? "").not.toContain("couldn't be opened");
+  expect(await accountWarning(await tab(context))).not.toContain("couldn't be opened");
 });
 
 test("an engine that breaks on a frame keeps what came in it from no other, and starts again", async ({ context }) => {

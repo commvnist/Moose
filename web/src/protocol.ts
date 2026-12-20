@@ -245,6 +245,8 @@ export type Request =
   /// host) or the conversation shown (`place` its key), and whether the
   /// page is seen. Messages shown while it is seen are read.
   | { op: "viewing"; place: string | null; channel: number | null; visible: boolean }
+  /// The account's warning came on screen.
+  | { op: "warningSeen"; warning: string }
   /// Changes this device's notification settings.
   | { op: "notify"; on?: boolean; text?: boolean; host?: string; level?: WakeLevel }
   /// The home's key for push subscriptions, base64url.

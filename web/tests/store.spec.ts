@@ -132,25 +132,117 @@ test("what was written stays when a lock is set while more is written", async ({
   expect(await (await unlocked(tab)).evaluate(() => is.drafts())).toEqual(["before", "meanwhile"]);
 });
 
-test("what one tab wrote stays when another sets a lock", async ({ tab }) => {
-  const [writes, locks] = [await tab(), await tab()];
-  const kept = writes.evaluate(async () => {
-    const kept: string[] = [];
-    for (;;) {
-      const text = String(kept.length).padStart(5, "0");
-      try {
-        await is.write(text);
-      } catch (error) {
-        return { kept, refused: (error as Error).constructor.name };
-      }
-      kept.push(text);
-    }
+const place = { where: "here", root: "r" };
+const message = (id: number, text: string) => ({ id, channel: 1, sender: 2, sentAt: 1, serverTime: 1, text, held: null, attachments: [] });
+
+for (const cut of [false, true]) {
+  test(`a message not written yet stays over a first lock${cut ? " cut short" : ""}`, async ({ tab }) => {
+    const page = await tab();
+    const locked = await page.evaluate(
+      async ([place, m, cut]) => {
+        const { put, get } = IDBObjectStore.prototype;
+        IDBObjectStore.prototype.put = function (value, key) {
+          if (this.name === "messages") throw new DOMException("broken", "UnknownError");
+          return put.call(this, value, key);
+        };
+        const history = await store.openHistory(() => {});
+        history.keep(place, m);
+        await store.save({ home: "here.example" }, []);
+        if (cut) {
+          // The tab ends once the account is under the new key.
+          const failing = IDBObjectStore.prototype.put;
+          let moved = false;
+          IDBObjectStore.prototype.put = function (value, key) {
+            if (key === "account@2") moved = true;
+            return failing.call(this, value, key);
+          };
+          IDBObjectStore.prototype.get = function (key) {
+            if (moved && this.transaction.mode === "readonly") throw new Error("the tab ended");
+            return get.call(this, key);
+          };
+        }
+        return is.lock(history).then(() => "set", (error: Error) => error.message);
+      },
+      [place, message(1, "kept"), cut] as const,
+    );
+    expect(locked).toBe(cut ? "the tab ended" : "set");
+    await page.close();
+    const found = await (await unlocked(tab)).evaluate(async (place) => {
+      const history = await store.openHistory(() => {});
+      return (await history.newest(place, 9)).messages.map((m: any) => m.text);
+    }, place);
+    expect(found).toEqual(["kept"]);
   });
-  await expect.poll(() => writes.evaluate(() => is.records("drafts").then((r: unknown[]) => r.length))).toBe(1);
-  await locks.evaluate(() => is.lock());
-  const { kept: before, refused } = await kept;
-  expect(refused).toBe("StaleKey");
-  expect(await locks.evaluate(() => is.drafts())).toEqual(before);
+}
+
+test("a message deleted while writing fails stays deleted", async ({ tab }) => {
+  const left = await (await tab()).evaluate(
+    async ([place, m]) => {
+      const history = await store.openHistory(() => {});
+      await history.newest(place, 1);
+      const { transaction } = IDBDatabase.prototype;
+      let step = 0;
+      IDBDatabase.prototype.transaction = function (names, mode, options) {
+        if (this.name === "comvoip-history") {
+          // The first deletion can't be written, once.
+          if (mode === "readwrite" && step === 0) {
+            step = 1;
+            throw new DOMException("busy", "UnknownError");
+          }
+          // The message waits behind a read, and is deleted during it.
+          if (mode === "readonly" && step === 1) {
+            step = 2;
+            history.drop(place, 1, 2);
+          }
+        }
+        return transaction.call(this, names, mode, options);
+      };
+      history.drop(place, 1, 99);
+      const read = history.newest(place, 1);
+      history.keep(place, m);
+      await read;
+      while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 50));
+      return [step, (await history.newest(place, 9)).messages.length];
+    },
+    [place, message(2, "deleted")] as const,
+  );
+  expect(left).toEqual([2, 0]);
+});
+
+test("messages of an account an earlier version forgot only in part don't stop a new one", async ({ tab }) => {
+  const page = await tab();
+  await page.evaluate(
+    async ([place, m]) => {
+      const history = await store.openHistory(() => {});
+      history.keep(place, m);
+      await store.save({ home: "here.example" }, []);
+      await is.lock(history);
+      // It ended with the account and its lock gone, and the messages not.
+      await new Promise<void>((resolve) => {
+        const asked = indexedDB.open("comvoip");
+        asked.onsuccess = () => {
+          asked.result.transaction("kv", "readwrite").objectStore("kv").clear().onsuccess = () => {
+            asked.result.close();
+            resolve();
+          };
+        };
+      });
+    },
+    [place, message(1, "old")] as const,
+  );
+  await page.close();
+  const now = await (await tab()).evaluate(
+    async ([place, m]) => {
+      let reloads = 0;
+      const open = () => store.openHistory(() => reloads++);
+      const first = await open();
+      const history = await store.newHistory(open);
+      history.keep(place, m);
+      return [history === first, reloads, (await history.newest(place, 9)).messages.map((x: any) => x.text)];
+    },
+    [place, message(2, "new")] as const,
+  );
+  expect(now).toEqual([true, 0, ["new"]]);
 });
 
 test("a tab that opened before another set a lock doesn't find the account gone", async ({ tab }) => {

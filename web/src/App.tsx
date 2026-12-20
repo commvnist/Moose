@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type RefObject,
 } from "react";
 import { CallBar } from "./calls/CallBar";
 import { CallSide } from "./calls/CallStage";
@@ -2224,6 +2225,21 @@ function Account({ name, address }: { name: string; address: string }) {
   );
 }
 
+/// Tells the app once `warning` is on screen in `line`: on a phone the list
+/// may hide it, and some are said only once.
+function useSeen(line: RefObject<HTMLElement | null>, warning: string | null) {
+  useEffect(() => {
+    if (!warning || !line.current) return;
+    const seen = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      seen.disconnect();
+      void client.request({ op: "warningSeen", warning });
+    });
+    seen.observe(line.current);
+    return () => seen.disconnect();
+  }, [line, warning]);
+}
+
 /// A conversation whose server has been out of reach for a week, or that
 /// another one replaced: what this device kept of it can be read. A gone
 /// group can be started again here with the same friends; a replaced
@@ -2456,7 +2472,8 @@ function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
   );
 }
 
-/// The account's standing problem. On a device that keeps an account its home
+/// The account's standing problem, which the app hears of once it was on
+/// screen. On a device that keeps an account its home
 /// doesn't know it is signed in to, or doesn't have any more, with the way
 /// out.
 function AccountBanner({ screen }: { screen: Screen }) {
@@ -2464,11 +2481,15 @@ function AccountBanner({ screen }: { screen: Screen }) {
   const close = () => setOpen(null);
   const address = screen.home?.address;
   const signIn = address ? screen.signIn : null;
+  const line = useRef<HTMLParagraphElement>(null);
+  useSeen(line, screen.warning);
   return (
     <>
       {screen.warning && (
         <div className="banner" role="region" aria-label={signIn ? "You're signed out" : "Warning"}>
-          <p role="status">{screen.warning}</p>
+          <p role="status" ref={line}>
+            {screen.warning}
+          </p>
           {signIn && (
             <div className="row">
               <button type="button" onClick={() => setOpen(signIn)}>
