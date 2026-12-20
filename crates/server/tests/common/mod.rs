@@ -59,6 +59,13 @@ pub fn media_dir() -> std::path::PathBuf {
 }
 
 pub async fn fresh_database() -> PgPool {
+    comvoip_server::db::connect(&empty_database().await)
+        .await
+        .unwrap()
+}
+
+/// The URL of a new database without a schema.
+pub async fn empty_database() -> String {
     let admin_url = std::env::var("COMVOIP_TEST_DATABASE_URL")
         .expect("set COMVOIP_TEST_DATABASE_URL to a PostgreSQL URL that may create databases (scripts/test-db.sh)");
     let admin = PgPool::connect(&admin_url)
@@ -72,11 +79,10 @@ pub async fn fresh_database() -> PgPool {
         .execute(&admin)
         .await
         .unwrap();
-    let url = match admin_url.rsplit_once('/') {
+    match admin_url.rsplit_once('/') {
         Some((base, _)) => format!("{base}/{name}"),
         None => panic!("COMVOIP_TEST_DATABASE_URL needs a database path"),
-    };
-    comvoip_server::db::connect(&url).await.unwrap()
+    }
 }
 
 impl TestServer {
