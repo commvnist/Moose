@@ -3557,6 +3557,15 @@ test.describe.serial("a community from its setup link", () => {
       await page.reload();
       await expect(club).toBeVisible({ timeout: 30_000 });
 
+      // Another tab's page request hangs, as on a dead connection: it is
+      // given up, or it would hold up the worker that comes next.
+      const hung = await context.newPage();
+      const asked = new Promise<void>((done) => {
+        void context.route(isPage, () => done(), { times: 1 });
+      });
+      void hung.goto(ORIGIN_B).catch(() => undefined);
+      await asked;
+
       // A worker whose release only differs in bytes offers nothing; one of
       // another release, found when the tab is shown again, takes over the
       // open tab, which offers to reload.
@@ -3564,6 +3573,7 @@ test.describe.serial("a community from its setup link", () => {
       const before = await takenOver();
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await expect.poll(takenOver, { timeout: 30_000 }).toBeGreaterThan(before);
+      await hung.close();
       await expect(page.getByText("A new version is ready.")).toHaveCount(0);
       // That worker settles before the next release is looked for.
       await expect

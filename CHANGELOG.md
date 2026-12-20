@@ -67,6 +67,10 @@ doesn't exist.
 
 - The desktop app opened at login on Linux goes on doing so after an update
   that moves the program, once the new version has been opened.
+- A new version of the server reaches open apps at once. It could wait up
+  to five minutes, with a reload still showing the old one, when a page
+  had been asked for over a connection that had died. Going to this
+  version can still take that long, as the one before it decides.
 - The app loads itself again as it should when a dialog closes in the same
   moment.
 - A dialog no longer leaves the app stuck when its window is narrowed or a
