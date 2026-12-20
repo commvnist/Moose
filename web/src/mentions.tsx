@@ -118,6 +118,44 @@ function typing(draft: string, caret: number): { start: number; query: string } 
   return m ? { start: caret - m[2].length - 1, query: m[2].toLowerCase() } : null;
 }
 
+const CODE = /(```[\s\S]*?```|`[^`\n]+`)/;
+
+/// `text` as sent: each "@Name" in it becomes its token. A name picked
+/// from the list is the one picked; one typed out is the only member or
+/// role of that name, in any case, and stays as typed where there are two.
+/// The longest name wins, so "@Ann Lee" isn't taken for "@Ann", and code
+/// stays as written.
+export function withTokens(text: string, picked: MentionOption[], options: MentionOption[]): string {
+  if (!text.includes("@")) return text;
+  const names = new Map<string, MentionOption | null>();
+  for (const o of options) {
+    const name = o.shown.toLowerCase();
+    names.set(name, names.has(name) ? null : o);
+  }
+  for (const o of picked) names.set(o.shown.toLowerCase(), o);
+  const usable = [...names].filter((n): n is [string, MentionOption] => n[1] !== null && n[1].shown !== n[1].token);
+  usable.sort((a, b) => b[0].length - a[0].length);
+  return text
+    .split(CODE)
+    .map((part, i) => {
+      const low = part.toLowerCase();
+      // Code, or a letter whose small form is of another length, which
+      // would shift the rest.
+      if (i % 2 === 1 || low.length !== part.length) return part;
+      let out = "";
+      let from = 0;
+      for (const m of part.matchAll(/(?<![\p{L}\p{N}_@<])@/gu)) {
+        if (m.index < from) continue;
+        const found = usable.find(([name]) => low.startsWith(name, m.index) && !/^[\p{L}\p{N}_]/u.test(part.slice(m.index + name.length)));
+        if (!found) continue;
+        out += part.slice(from, m.index) + found[1].token;
+        from = m.index + found[0].length;
+      }
+      return out + part.slice(from);
+    })
+    .join("");
+}
+
 /// The composer's mention picker: what it offers for the "@" before the
 /// caret, the keys that move through and pick from it, and the draft as
 /// sent, with each picked name as its token.
@@ -179,17 +217,7 @@ export function useMentions(draft: string, setDraft: (d: string) => void, option
     return false;
   }
 
-  /// The draft as sent: each picked name still in it becomes its token,
-  /// longest first, so "@Ann Lee" isn't taken for "@Ann".
-  function sent(text: string): string {
-    let out = text;
-    for (const o of [...picked].sort((a, b) => b.shown.length - a.shown.length)) {
-      if (o.shown === o.token) continue;
-      const escaped = o.shown.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      out = out.replace(new RegExp(`${escaped}(?![\\p{L}\\p{N}_])`, "gu"), o.token);
-    }
-    return out;
-  }
+  const sent = (text: string) => withTokens(text, picked, options);
 
   /// A sent text back as a draft, to edit it: each mention token it holds
   /// shown as its name, and counted as picked, so `sent` gives the tokens

@@ -9,7 +9,7 @@
 // is kept only wrapped, under a key a PIN or passphrase gives (through
 // Argon2id), so a copy opens nothing without it (docs/design/0003).
 
-import type { ChatMessage, FileInfo } from "./protocol";
+import type { ChatMessage, Draft, FileInfo, PendingMessage, Request } from "./protocol";
 import { plain } from "./markdown";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
@@ -232,6 +232,8 @@ export interface Saved {
   /// Hosts by when a connection there was last lost and none signed in
   /// since: a group whose host stays out of reach a week is shown as gone.
   unreachable?: Record<string, number>;
+  /// The emoji last used on this device, the newest first.
+  emoji?: string[];
   /// Whether direct conversations with new friends should be hosted on
   /// this account's server.
   dmsAtHome: boolean;
@@ -591,6 +593,42 @@ function call<T>(db: IDBDatabase, mode: IDBTransactionMode, run: (s: IDBObjectSt
 /// first names, can't overwrite what the new key seals.
 const ACCOUNT = ["account", "account@2"] as const;
 const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
+/// What is written and not sent, under names of its own: an app from before
+/// drafts were kept neither reads nor writes them.
+const DRAFTS = ["drafts", "drafts@2"] as const;
+/// One tab at a time changes the drafts, each only its own.
+const DRAFTS_LOCK = "comvoip-drafts";
+
+/// A message on its way (`pending.failed` false) or not sent, kept until it
+/// arrives or is removed: the account has the first as well, but each tab
+/// saves its own account over the others'. Its files are not kept: they are
+/// the person's own, and were never copied here.
+export interface KeptUnsent {
+  /// The community or conversation it was for, as the app shows it.
+  where: string;
+  pending: PendingMessage;
+  request: Extract<Request, { op: "send" }>;
+  /// The tab sending it, where one is.
+  tab?: string;
+}
+
+/// What was written here and has gone nowhere else.
+export interface Written {
+  drafts: Record<string, Draft>;
+  /// By `PendingMessage.key`.
+  unsent: Record<string, KeptUnsent>;
+}
+
+/// What to keep in place of what was kept under each key; null erases it.
+export interface WrittenChanges {
+  drafts?: Record<string, Draft | null>;
+  unsent?: Record<string, KeptUnsent | null>;
+}
+
+interface KeptDrafts extends Partial<Written> {
+  /// The identity that wrote them: another account's are not shown.
+  of: string;
+}
 
 export class Store {
   /// Writes and the switch to a new storage key run one at a time, so no
@@ -959,7 +997,7 @@ export class Store {
   private async rekey(key: CryptoKey, history: History | boolean): Promise<void> {
     const lock = this.lock!;
     const old = lock.rekeying!;
-    for (const [before, after] of [ACCOUNT, SIGNING_IN]) {
+    for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS]) {
       const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch((error: unknown) => {
@@ -998,11 +1036,29 @@ export class Store {
     return this.write(() => (this.lock ? ACCOUNT[1] : ACCOUNT[0]), saved);
   }
 
+  /// Keeps the account and what `of` wrote in one write, so that whenever
+  /// the app ends, a message is either still written or on its way, and
+  /// never both or neither.
+  async saveWith(saved: Saved, of: string, changes: WrittenChanges): Promise<void> {
+    await this.changing(of, changes, (written) =>
+      this.exclusive(async () => {
+        const at = this.lock ? 1 : 0;
+        const account = await seal(this.key!, saved);
+        const beside = written && (await seal(this.key!, written));
+        await this.guarded(this.lock?.generation ?? null, (s) => {
+          if (beside) s.put(beside, DRAFTS[at]);
+          else for (const name of DRAFTS) s.delete(name);
+          return s.put(account, ACCOUNT[at]);
+        });
+      }),
+    );
+  }
+
   /// Deletes everything kept for the account, the messages it received
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
-      for (const name of [...ACCOUNT, ...SIGNING_IN, "lock"]) s.delete(name);
+      for (const name of [...ACCOUNT, ...SIGNING_IN, ...DRAFTS, "lock"]) s.delete(name);
       return s.count();
     });
     this.lock = null;
@@ -1024,6 +1080,74 @@ export class Store {
     } else {
       await this.write(name, value);
     }
+  }
+
+  /// What `of` left written and unsent. What doesn't open is nothing: a
+  /// lock set by an app that doesn't know it leaves it under a key gone.
+  async written(of: string): Promise<Written> {
+    const old = this.lock?.rekeying;
+    try {
+      let kept = await this.read<KeptDrafts>(DRAFTS[this.lock ? 1 : 0]);
+      if (!kept && old) {
+        const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(DRAFTS[0]));
+        kept = sealed ? await unseal<KeptDrafts>(old, sealed) : null;
+      }
+      if (kept?.of === of) return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {} };
+    } catch (error) {
+      console.error("comvoip: the drafts kept here didn't open:", error);
+    }
+    return { drafts: {}, unsent: {} };
+  }
+
+  /// Keeps `changes`. The others stay as another tab may have left them.
+  async changeWritten(of: string, changes: WrittenChanges): Promise<void> {
+    await this.changing(of, changes, (written) =>
+      written ? this.write(() => DRAFTS[this.lock ? 1 : 0], written) : this.eraseDrafts(),
+    );
+  }
+
+  /// Changes the messages `of` hasn't sent as `act` does, no other tab
+  /// between its reading and its writing, and answers what it answers.
+  async changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>) => T): Promise<T> {
+    let answer!: T;
+    await this.changing(
+      of,
+      (written) => (answer = act(written.unsent)),
+      (written) => (written ? this.write(() => DRAFTS[this.lock ? 1 : 0], written) : this.eraseDrafts()),
+    );
+    return answer;
+  }
+
+  /// Gives `put` what `of` wrote with `changes` made to it, null for
+  /// nothing, while no other tab changes it.
+  private async changing(
+    of: string,
+    changes: WrittenChanges | ((written: Written) => void),
+    put: (written: KeptDrafts | null) => Promise<void>,
+  ): Promise<void> {
+    await navigator.locks.request(DRAFTS_LOCK, async () => {
+      const { drafts, unsent } = await this.written(of);
+      const change = <T>(kept: Record<string, T>, by: Record<string, T | null> = {}) => {
+        for (const [key, value] of Object.entries(by)) {
+          if (value) kept[key] = value;
+          else delete kept[key];
+        }
+        return Object.keys(kept).length;
+      };
+      if (typeof changes === "function") changes({ drafts, unsent });
+      const by = typeof changes === "function" ? {} : changes;
+      const left = change(drafts, by.drafts) + change(unsent, by.unsent);
+      await put(left > 0 ? { of, drafts, unsent } : null);
+    });
+  }
+
+  async eraseDrafts(): Promise<void> {
+    await this.exclusive(() =>
+      this.guarded(this.lock?.generation ?? null, (s) => {
+        s.delete(DRAFTS[0]);
+        return s.delete(DRAFTS[1]);
+      }),
+    );
   }
 
   /// The messages this browser keeps, sealed under the same key.
@@ -1482,6 +1606,63 @@ export class History {
       const range = IDBKeyRange.bound([place.where, place.root, channel, from], [place.where, place.root, channel, before], false, true);
       const rows = await readAll<Row>(this.db, MESSAGES, range, count + 1);
       return rows.length > count ? null : this.open(rows);
+    });
+  }
+
+  /// Up to `count` messages of `channel` kept at `place` after message
+  /// `after` and before message `before`, oldest first, and whether more
+  /// are kept between those and `before`.
+  later(place: Place, channel: number, after: number, before: number, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
+    return this.run("read messages", async () => {
+      if (after + 1 >= before) return { messages: [], more: false };
+      const range = IDBKeyRange.bound([place.where, place.root, channel, after], [place.where, place.root, channel, before], true, true);
+      const rows = await readAll<Row>(this.db, MESSAGES, range, count + 1);
+      return { messages: await this.open(rows.slice(0, count)), more: rows.length > count };
+    });
+  }
+
+  /// The messages `ids` of `channel` that are kept at `place`.
+  some(place: Place, channel: number, ids: number[]): Promise<KeptMessage[]> {
+    return this.run("read messages", async () => {
+      const rows: Row[] = [];
+      await transaction(this.db, "readonly", async (tx) => {
+        const store = tx.objectStore(MESSAGES);
+        const asked = ids.map((id) => request<Row | undefined>(store.get([place.where, place.root, channel, id])));
+        for (const row of await Promise.all(asked)) if (row) rows.push(row);
+      });
+      return this.open(rows);
+    });
+  }
+
+  /// How many messages of `channel` are kept at `place` before message
+  /// `before` and after message `after`.
+  count(place: Place, channel: number, before: number, after = -Infinity): Promise<number> {
+    return this.run("count messages", async () => {
+      if (after >= before) return 0;
+      const range = IDBKeyRange.bound([place.where, place.root, channel, after], [place.where, place.root, channel, before], true, true);
+      let count = 0;
+      await transaction(this.db, "readonly", async (tx) => {
+        count = await request(tx.objectStore(MESSAGES).count(range));
+      });
+      return count;
+    });
+  }
+
+  /// The id of the message `rank` places after the oldest of `channel`
+  /// kept at `place`; null past the newest.
+  idAt(place: Place, channel: number, rank: number): Promise<number | null> {
+    return this.run("find a message", async () => {
+      const range = IDBKeyRange.bound([place.where, place.root, channel], [place.where, place.root, channel, Infinity]);
+      let id: number | null = null;
+      await transaction(this.db, "readonly", async (tx) => {
+        let cursor = await request<IDBCursor | null>(tx.objectStore(MESSAGES).openKeyCursor(range));
+        if (cursor && rank > 0) {
+          cursor.advance(rank);
+          cursor = await request<IDBCursor | null>(cursor.request as IDBRequest);
+        }
+        id = cursor ? (cursor.primaryKey as Key)[3] : null;
+      });
+      return id;
     });
   }
 

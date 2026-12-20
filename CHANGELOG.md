@@ -32,9 +32,39 @@ doesn't exist.
   changed from the call's own controls.** A new quality applies to the
   screen already being shared.
 - **A picture in a call can be made large, hidden, or fill the window.**
+- **Pictures open over the window,** with arrows to the ones before and
+  after, pinch or wheel to come closer, copy and save. Sound and video play
+  in place, and nothing of them is fetched before you press play.
+- **A whole emoji picker,** with search, the ones you last used and skin
+  tones.
+- **A message that couldn't be sent stays where it is,** with all its words,
+  "Try again" and "Remove", and so does a forum post. Both, and what still
+  waits for a connection, are there after a restart too.
+- **Files to send show what they are,** and can be dropped anywhere on the
+  conversation. Of more than 10 the first 10 are kept.
+- **Search, pins and quoted messages go to the message,** however far back
+  this device keeps it. Pinned messages it keeps can be read offline, and
+  each is unpinned from the list of them.
 
 ### Changed
 
+- **What you read stays where it is,** whatever arrives, loads or changes
+  size around it. A conversation of 100,000 messages scrolls as a short one
+  does, and the scroll bar stands for all of it.
+- **Your message shows as you press Enter,** with a clock if it takes more
+  than a second to reach the server.
+- **The messages are one stop of the Tab key.** The arrows go from one to
+  the next, Enter goes into one, Escape back to the field. Messages are
+  edited in place.
+- **A name typed after "@" mentions its person** where only one goes by it.
+- **What you were writing is there after a restart or a crash,** with the
+  message it answers. It is kept encrypted with your messages on this
+  device, and erased when you send it, empty it or sign out.
+- **A file chosen just before you press Enter goes with the message.** It
+  could be left out.
+- **Conversations stand in the order of their last message.**
+- **On a phone, what you can do with a message opens below it,** and no
+  longer over the words above. "Jump to present" covers no words either.
 - **Settings keep still.** Your own settings, a community's and a channel's
   open in one window that stays the same size, with its sections in a list
   at the left. On a phone they fill the screen: the list first, then a
@@ -136,6 +166,15 @@ doesn't exist.
   give it the changes it lost and set the encryption of channels and calls
   up again; before, channels stayed silent. Restoring a server isn't supported until
   it has its own part of this, which is still to come.
+- A message the app refused (a rule, slow mode, a pause) said "Sending"
+  for ever. It says "Not sent" and keeps its words.
+- Two messages with the same words are told apart while they are sent.
+- With the app open in two tabs, a message waiting for a connection could be
+  lost when the other tab saved. It stays, and trying it again from either
+  tab never sends it twice, also where it had arrived after all.
+- Accents stacked over a letter no longer draw over other messages.
+- A file's or a person's name can't turn the writing direction to pass for
+  another name.
 
 ### Security
 

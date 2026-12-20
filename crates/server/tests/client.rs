@@ -834,13 +834,14 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
             ..Default::default()
         })),
     };
-    alice_peer
+    let queued = alice_peer
         .engine
         .send_content(general, replying, None, now_ms());
     let reply = tokio::join!(
         alice_peer.text(general, "replying"),
         owner_peer.text(general, "replying")
     );
+    assert_eq!(reply.0.reference, queued);
     assert_eq!(reply.1.reply_to, Some(got.1.id));
     // Both name the message by the same reference, the sender's own echo
     // and the copy the server stored alike.
@@ -1886,7 +1887,7 @@ async fn files_sent_with_a_message_reach_another_member_sealed() {
         name: "notes.bin".into(),
         r#type: "application/octet-stream".into(),
         size: plain.len() as u64,
-        padded_size: 0,
+        ..Default::default()
     };
     owner_peer
         .engine
@@ -1985,7 +1986,7 @@ async fn a_refused_send_gives_up_only_its_own_files() {
         name: "f.txt".into(),
         r#type: "text/plain".into(),
         size: 15,
-        padded_size: 0,
+        ..Default::default()
     };
     let now = now_ms();
     owner_peer
@@ -7602,14 +7603,20 @@ async fn automod_and_slow_mode_stop_a_text_before_it_is_sent_and_automod_hides_o
     let head = owner_peer.engine.community().unwrap().head_sequence + 2;
     alongside(&mut owner_peer, bob_peer.at_head(head)).await;
 
-    let failed = |e: &Event, what: &str| matches!(e, Event::Failed { channel: Some(c), message } if *c == general && message.contains(what));
+    // Each is given back with its words, to be sent again or kept.
+    let failed = |e: &Event, what: &str, text: &str| {
+        matches!(e, Event::Failed { channel: Some(c), message, unsent: Some(u) }
+            if *c == general && message.contains(what) && u.text.body == text)
+    };
     bob_peer
         .engine
         .send_text(general, "darn it", bob_peer.clock());
-    bob_peer.until(|e| failed(e, "No swearing")).await;
+    bob_peer
+        .until(|e| failed(e, "No swearing", "darn it"))
+        .await;
     // His earlier text holds slow mode's interval from when it was stored.
     bob_peer.engine.send_text(general, "fine", bob_peer.clock());
-    bob_peer.until(|e| failed(e, "Slow mode")).await;
+    bob_peer.until(|e| failed(e, "Slow mode", "fine")).await;
 
     // A member reading the history sees Bob's earlier text hidden by the
     // rule now in force.
@@ -7686,7 +7693,7 @@ async fn a_forum_posts_title_is_judged_by_automod_and_reported_and_a_thread_repl
         .engine
         .send_placed(forum, None, "darn again", "clean", vec![], bob_peer.clock());
     bob_peer
-        .until(|e| matches!(e, Event::Failed { channel: Some(c), message } if *c == forum && message.contains("No swearing")))
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), message, .. } if *c == forum && message.contains("No swearing")))
         .await;
 
     // A member reading the forum later sees the post held by its title.
@@ -9559,6 +9566,337 @@ async fn a_head_too_far_past_the_servers_is_marked_without_asking_the_sender() {
         bob_peer.engine.community().unwrap().head_sequence,
         server_head
     );
+}
+
+// -- A message sent again by its send id --------------------------------------
+
+/// Sends `content` as `send_id` with the connection cut before the answer,
+/// then connects an engine restored from before it was sent, as the app has
+/// when another tab saved over the state that held it.
+async fn send_and_forget(
+    server: &TestServer,
+    mut peer: Peer,
+    channel: u64,
+    content: pb::Content,
+    thread: Option<ThreadRef>,
+    send_id: [u8; 16],
+) -> (Peer, [u8; 16]) {
+    let state = peer.engine.snapshot();
+    let now = peer.clock();
+    let reference = peer.engine.send_as(channel, content, thread, send_id, now);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut gone = false;
+    while !gone {
+        let (frames, events) = peer.engine.take();
+        let failed = |e: &Event| matches!(e, Event::Failed { .. });
+        assert!(!events.iter().any(failed), "refused: {events:?}");
+        for frame in frames {
+            gone |= matches!(
+                pb::ClientFrame::decode(frame.as_slice()).unwrap().request,
+                Some(Request::SendMessage(_))
+            );
+            let message = WsMessage::Binary(frame.into());
+            peer.socket.send(message).await.unwrap();
+        }
+        for (_, frame) in peer.engine.take_sealed() {
+            gone = true;
+            let url = format!("http://{}/v1/sealed", server.addr);
+            let post = reqwest::Client::new().post(url).body(frame);
+            post.send().await.unwrap();
+        }
+        if !gone {
+            assert!(tokio::time::Instant::now() < deadline, "not sent in 20 s");
+            peer.step(deadline).await;
+        }
+    }
+    while stored_as(server, send_id).await == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "not stored in 20 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(peer);
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    assert!(engine.queued().is_empty());
+    let peer = Peer::connect_engine(server, engine, Double::default()).await;
+    (peer, reference)
+}
+
+async fn stored_as(server: &TestServer, send_id: [u8; 16]) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE send_id = $1")
+        .bind(send_id.as_slice())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// The one message `peer` shows by `reference`, once it has run a while
+/// with nothing said to have failed.
+async fn shown_once(peer: &mut Peer, reference: [u8; 16]) -> Text {
+    let ours = |e: &Event| matches!(e, Event::Message(m) if m.reference == reference);
+    let Event::Message(shown) = peer.until(ours).await else {
+        unreachable!()
+    };
+    peer.run_for(Duration::from_millis(700)).await;
+    assert!(!peer.events.iter().any(ours), "shown twice");
+    assert!(
+        !peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Failed { .. })),
+        "said to have failed: {:?}",
+        peer.events
+    );
+    assert!(peer.engine.queued().is_empty());
+    *shown
+}
+
+#[tokio::test]
+async fn a_message_sent_again_after_its_answer_was_lost_is_stored_and_shown_once() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.send(general, "root").await;
+    let heard = bob_peer.text(general, "root").await;
+    let root = root_of(&heard);
+    let mut admin = Client::login(&server, &owner).await.0;
+    let forum = Change::CreateChannel(pb::CreateChannel {
+        name: "ideas".into(),
+        forum: true,
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, forum).await;
+    admin.submit(entry).await.unwrap();
+    let forum = owner_peer.channel_after("ideas").await;
+    owner_peer.ready(forum).await;
+    alongside(&mut owner_peer, bob_peer.ready(forum)).await;
+
+    let text = |body: &str, title: &str, to: Option<&Text>| pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: body.into(),
+            title: title.into(),
+            reply_to: to.map_or_else(Vec::new, |to| to.id.to_be_bytes().to_vec()),
+            reply_ref: to.map_or_else(Vec::new, |to| to.reference.to_vec()),
+            ..Default::default()
+        })),
+    };
+    let edit = pb::Content {
+        kind: Some(pb::content::Kind::Edit(pb::Edit {
+            target: root.id,
+            target_ref: heard.reference.to_vec(),
+            body: "root, edited".into(),
+            ..Default::default()
+        })),
+    };
+    for (n, (channel, thread, content)) in [
+        (general, None, text("plain", "", None)),
+        (general, None, text("an answer", "", Some(&heard))),
+        (general, Some(root), text("in the thread", "", None)),
+        (forum, None, text("please", "Dark mode", None)),
+        (general, None, edit),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = [n as u8 + 1; 16];
+        let reference;
+        (owner_peer, reference) =
+            send_and_forget(&server, owner_peer, channel, content.clone(), thread, id).await;
+        let now = owner_peer.clock();
+        let again = owner_peer
+            .engine
+            .send_again(channel, content, thread, id, now);
+        assert_eq!(again, reference);
+        let mine = alongside(&mut bob_peer, shown_once(&mut owner_peer, reference)).await;
+        let theirs = shown_once(&mut bob_peer, reference).await;
+        assert_eq!(stored_as(&server, id).await, 1);
+        // Named alike by both, so that it can be answered and pinned.
+        assert_eq!((mine.id, mine.hash), (theirs.id, theirs.hash));
+        assert_eq!((mine.thread, &mine.title), (thread, &theirs.title));
+    }
+}
+
+#[tokio::test]
+async fn a_message_stored_with_its_files_keeps_them_when_sent_again_with_new_uploads() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let mut contents = Vec::new();
+    for n in [1u8, 2] {
+        let sent = uploaded(&server, &mut owner_peer, general, n).await;
+        contents.push((
+            sent.clone(),
+            pb::Content {
+                kind: Some(pb::content::Kind::Text(pb::Text {
+                    body: "with a file".into(),
+                    attachments: vec![sent],
+                    ..Default::default()
+                })),
+            },
+        ));
+    }
+    let (second, (first_file, first)) = (contents.pop().unwrap().1, contents.pop().unwrap());
+    let id = [9; 16];
+    let (mut owner_peer, reference) =
+        send_and_forget(&server, owner_peer, general, first, None, id).await;
+    let now = owner_peer.clock();
+    owner_peer.engine.send_again(general, second, None, id, now);
+    let mine = alongside(&mut bob_peer, shown_once(&mut owner_peer, reference)).await;
+    let theirs = shown_once(&mut bob_peer, reference).await;
+    assert_eq!(stored_as(&server, id).await, 1);
+    assert_eq!(mine.attachments, [first_file]);
+    assert_eq!(mine.attachments, theirs.attachments);
+}
+
+/// A small file sealed and uploaded for `channel`.
+async fn uploaded(server: &TestServer, peer: &mut Peer, channel: u64, n: u8) -> pb::Attachment {
+    use sha2::{Digest, Sha256};
+    let (key, secret) = ([n; 32], [n + 100; 32]);
+    let sealed = comvoip_core::attachment::seal(&key, b"contents");
+    let hash = Sha256::digest(secret).to_vec();
+    let now = peer.clock();
+    let handle = peer
+        .engine
+        .create_upload(channel, sealed.len() as u64, hash, now);
+    let Event::UploadReady { blob, token, .. } = peer
+        .until(|e| matches!(e, Event::UploadReady { handle: h, .. } if *h == handle))
+        .await
+    else {
+        unreachable!()
+    };
+    let name: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+    let put = reqwest::Client::new()
+        .put(format!("http://{}/v1/media/{name}", server.addr))
+        .bearer_auth(&token)
+        .body(sealed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status().as_u16(), 204);
+    pb::Attachment {
+        blob,
+        read_secret: secret.to_vec(),
+        key: key.to_vec(),
+        name: "notes.bin".into(),
+        r#type: "application/octet-stream".into(),
+        size: 8,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_message_stored_sealed_is_found_when_it_is_sent_again_signed_in() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.engine.set_sealed_sending(true);
+    // Leaves tokens for the next.
+    bob_peer.send(general, "first").await;
+    let content = pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: "second".into(),
+            ..Default::default()
+        })),
+    };
+    let id = [5; 16];
+    let (mut bob_peer, reference) =
+        send_and_forget(&server, bob_peer, general, content.clone(), None, id).await;
+    assert_eq!(sealed_texts(&server).await, 2);
+    let now = bob_peer.clock();
+    bob_peer.engine.send_again(general, content, None, id, now);
+    alongside(&mut owner_peer, shown_once(&mut bob_peer, reference)).await;
+    assert_eq!(stored_as(&server, id).await, 1);
+}
+
+#[tokio::test]
+async fn a_refused_message_goes_out_when_sent_again_and_one_stored_is_never_refused() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let slow = |seconds| {
+        Change::EditChannel(pb::EditChannel {
+            channel: general,
+            slowmode_seconds: Some(seconds),
+            ..Default::default()
+        })
+    };
+    let mut admin = Client::login(&server, &owner).await.0;
+    for (seconds, body) in [(60, "first"), (60, "second"), (0, "second")] {
+        let entry = admin.entry(&owner.identity, slow(seconds)).await;
+        admin.submit(entry).await.unwrap();
+        let head = admin.head().await.sequence;
+        alongside(&mut owner_peer, bob_peer.at_head(head)).await;
+        if seconds > 0 {
+            bob_peer.engine.send_text(general, body, now_ms());
+            if body == "first" {
+                bob_peer.text(general, body).await;
+            }
+            continue;
+        }
+        // Refused, so stored nowhere: the same one goes once it may.
+        let Event::Failed {
+            unsent: Some(unsent),
+            ..
+        } = bob_peer.until(|e| matches!(e, Event::Failed { .. })).await
+        else {
+            panic!("the words weren't given back");
+        };
+        let id = unsent.send_id;
+        assert_eq!(stored_as(&server, id).await, 0);
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::Text(unsent.text)),
+        };
+        let now = bob_peer.clock();
+        let again = bob_peer.engine.send_again(general, content, None, id, now);
+        assert_eq!(again, unsent.reference);
+        shown_once(&mut bob_peer, again).await;
+        assert_eq!(stored_as(&server, id).await, 1);
+
+        // Timed out since: the stored one is still answered, another isn't.
+        let timeout = Change::Timeout(pb::Timeout {
+            member: bob_peer.engine.identity().as_bytes().to_vec(),
+            until: now_ms() / 1000 + 600,
+            ..Default::default()
+        });
+        let entry = admin.entry(&owner.identity, timeout).await;
+        admin.submit(entry).await.unwrap();
+        let mut frames = Vec::new();
+        for send_id in [id, [1; 16]] {
+            frames.push(Request::SendMessage(pb::SendMessage {
+                channel: general,
+                epoch: 1,
+                envelope: vec![1],
+                send_id: send_id.to_vec(),
+                ..Default::default()
+            }));
+        }
+        let mut answers = Vec::new();
+        for (n, request) in frames.into_iter().enumerate() {
+            let request_id = 900_000 + n as u64;
+            let frame = pb::ClientFrame {
+                request_id,
+                space: 0,
+                request: Some(request),
+            };
+            let frame = WsMessage::Binary(frame.encode_to_vec().into());
+            bob_peer.socket.send(frame).await.unwrap();
+            answers.push(answer_to(&mut bob_peer, request_id).await);
+        }
+        assert!(matches!(&answers[0], Reply::MessageAccepted(_)));
+        assert!(
+            matches!(&answers[1], Reply::Error(e) if e.code == i32::from(ErrorCode::NotPermitted))
+        );
+    }
+}
+
+/// The server's answer to `request_id`, read past the engine.
+async fn answer_to(peer: &mut Peer, request_id: u64) -> Reply {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let message = tokio::time::timeout_at(deadline, peer.socket.next())
+            .await
+            .expect("an answer within 20 s")
+            .unwrap()
+            .unwrap();
+        let WsMessage::Binary(bytes) = message else {
+            continue;
+        };
+        if let Some(Frame::Response(r)) = pb::ServerFrame::decode(bytes).unwrap().frame
+            && r.request_id == request_id
+        {
+            return r.result.unwrap();
+        }
+    }
 }
 
 /// A member whose changes the server slows down: the app offers the next

@@ -913,11 +913,6 @@ button.primary.accept {
   overflow-wrap: anywhere;
 }
 
-/* Nothing to do with a message shows nothing. */
-.message .message-actions:empty {
-  display: none;
-}
-
 /* As high as the words, so a line is as high with it as without, and the
    log keeps still as calls come and go; pressed over more than it shows. */
 .call-line > .link {

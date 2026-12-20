@@ -16,6 +16,7 @@
 }
 
 /* Buttons that are text, rows or chips set their own height. */
+
 button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .person-name, .call-details-toggle, .replied) {
   min-height: 0;
 }
@@ -178,9 +179,6 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   border: 2px solid var(--sunken);
 }
 
-@media (max-width: 37.5em) {
-}
-
 .elsewhere {
   margin-top: var(--space-16);
   text-align: left;
@@ -234,7 +232,7 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 }
 
 .sidebar h3,
-.members h3 {
+.members h2 {
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   text-transform: uppercase;
@@ -329,11 +327,6 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent-strong);
   font-weight: var(--strong);
-}
-
-.message.mentioned {
-  background: var(--warning-soft);
-  box-shadow: inset 3px 0 0 var(--warning);
 }
 
 .mention-picker {
@@ -442,6 +435,7 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 }
 
 .conversation {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -511,7 +505,7 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   margin-right: var(--space-8);
 }
 
-.channel-header h2 {
+.channel-header h1 {
   min-width: 0;
   font-size: var(--text-md);
   line-height: var(--line-md);
@@ -545,177 +539,17 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   vertical-align: 0;
 }
 
-.messages {
-  flex: 1;
-  overflow-y: auto;
-  padding: var(--space-16);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+.app-failed {
+  max-width: 30rem;
+  margin: auto;
+  padding: 0 var(--space-16);
 }
-
-/* A day's first message, under a line naming the day. */
-.day-divider {
-  display: flex;
-  align-items: center;
-  gap: var(--space-12);
-  margin: var(--space-16) 0 var(--space-4);
-  color: var(--muted);
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-  font-weight: var(--strong);
-}
-
-.day-divider::before,
-.day-divider::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--line);
-}
-
-.messages > .earlier {
-  align-self: center;
-  margin-bottom: var(--space-8);
-}
-
-/* The log keeps the reader's place itself (src/logScroll.ts), so the
-   browser's own anchoring would move it twice. */
-.messages {
-  overflow-anchor: none;
-}
-
-/* Where the messages not yet read start. */
-.new-divider {
-  display: flex;
-  align-items: center;
-  gap: var(--space-8);
-  margin: var(--space-8) 0 var(--space-4);
-  color: var(--danger);
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-  font-weight: var(--strong);
-  text-transform: uppercase;
-}
-
-.new-divider::before {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--danger);
-}
-
-/* Over the log's foot while the reader is scrolled up. */
-.jump-present {
-  align-self: center;
-  position: relative;
-  z-index: 1;
-  margin: calc(-1 * var(--space-48)) 0 var(--space-12);
-  padding: var(--space-8) var(--space-12);
-  border: 0;
-  border-radius: var(--corner-full);
-  background: var(--text);
-  color: var(--canvas);
-  font-size: var(--text-sm);
-  line-height: var(--line-sm);
-  font-weight: var(--strong);
-  box-shadow: var(--shadow-overlay);
-}
-
-@media (hover: hover) {
-  .jump-present:hover {
-    background: var(--text);
-    opacity: 0.9;
-  }
-}
-
-.message.unshown p {
-  margin: 0;
-  font-style: italic;
-}
-
 .empty {
   margin: auto;
   color: var(--muted);
   text-align: center;
   padding: var(--space-32);
   max-width: 26rem;
-}
-
-.message {
-  display: flex;
-  gap: var(--space-12);
-  padding: var(--space-4) var(--space-8);
-  border-radius: var(--corner-8);
-  transition: background var(--motion-100);
-}
-
-.message:not(.grouped) {
-  margin-top: var(--space-8);
-}
-
-.day-divider + .message {
-  margin-top: var(--space-4);
-}
-
-@media (hover: hover) {
-  .message:not(.mentioned, .focused):hover {
-    background: var(--surface);
-  }
-}
-
-.message .meta strong {
-  font-weight: var(--strong);
-}
-
-/* A grouped message's time sits in the avatar's place, shown on hover.
-   It appears at once: faded part way in, its text is too faint to read. */
-.message .gutter {
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-
-  text-align: right;
-  white-space: nowrap;
-  opacity: 0;
-}
-
-.message:focus-within .gutter {
-  opacity: 1;
-}
-
-@media (hover: hover) {
-  .message:hover .gutter {
-    opacity: 1;
-  }
-}
-
-.message .body {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.message p {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.message .meta {
-  display: flex;
-  gap: var(--space-8);
-  align-items: baseline;
-}
-
-.message time {
-  flex: none;
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-}
-
-/* A search's match, once scrolled to. */
-.message.focused {
-  background: var(--chosen);
-  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* Message search: the field, what it found, and the words matched. */
@@ -789,21 +623,6 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   border-radius: var(--corner-6);
 }
 
-.message.pending {
-  opacity: 0.6;
-  padding-left: calc(var(--space-8) + var(--space-32) + var(--space-12));
-}
-
-.message.failed {
-  opacity: 1;
-  color: var(--danger);
-}
-
-.gutter {
-  width: var(--space-32);
-  flex: none;
-}
-
 .avatar {
   width: var(--space-32);
   height: var(--space-32);
@@ -855,64 +674,6 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 
 .avatar[data-fill="8"] {
   background: var(--avatar-8);
-}
-
-/* A field by its ground and the line it stands on, which is at 3:1; a
-   whole outline at that strength is the loudest thing on the page. */
-.composer {
-  position: relative;
-  display: flex;
-  align-items: flex-end;
-  gap: var(--space-4);
-  margin: var(--space-8) var(--space-16) var(--space-16);
-  padding: var(--space-4);
-  border: 1px solid var(--line);
-  border-bottom-color: var(--control);
-  border-radius: var(--corner-12);
-  background: var(--surface);
-  transition:
-    border-color var(--motion-100),
-    box-shadow var(--motion-100);
-}
-
-.composer:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--ring);
-}
-
-.composer textarea,
-.composer textarea:focus-visible {
-  resize: none;
-  min-height: var(--height-36);
-  max-height: 10rem;
-  outline: none;
-  border: none;
-  box-shadow: none;
-  background: transparent;
-  padding: var(--space-8);
-  field-sizing: content;
-}
-
-/* A long name in the hint is cut short, not a second line. */
-.composer textarea:placeholder-shown {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.composer textarea:disabled {
-  cursor: not-allowed;
-}
-
-.composer .send {
-  flex: none;
-  height: var(--height-36);
-  border-radius: var(--corner-8);
-}
-
-.composer .send.icon-only {
-  width: var(--height-36);
-  padding: 0;
 }
 
 .members {
@@ -1805,19 +1566,16 @@ label.toggle > span:not(.role-tag) {
   }
 }
 
-.channel-row .edit,
-.message .message-actions {
+.channel-row .edit {
   opacity: 0;
 }
 
-.channel-row:focus-within .edit,
-.message:focus-within .message-actions {
+.channel-row:focus-within .edit {
   opacity: 1;
 }
 
 @media (hover: hover) {
-  .channel-row:hover .edit,
-  .message:hover .message-actions {
+  .channel-row:hover .edit {
     opacity: 1;
   }
 }
@@ -1837,104 +1595,11 @@ label.toggle > span:not(.role-tag) {
   .channel-row:has(.edit):focus-within .count {
     display: block;
   }
-
-  .message:not(:focus-within) .message-actions {
-    pointer-events: none;
-  }
-
-  .message:focus {
-    outline: none;
-  }
 }
 
 .row-actions {
   display: inline-flex;
   gap: var(--space-2);
-}
-
-.message {
-  position: relative;
-}
-
-.message .message-actions {
-  position: absolute;
-  top: calc(-1 * var(--space-12));
-  right: var(--space-8);
-  display: flex;
-  border: 1px solid var(--line);
-  border-radius: var(--corner-8);
-  background: var(--raised);
-  box-shadow: var(--shadow-raised);
-}
-
-/* Message text as formatted (markdown.ts). */
-.message .text {
-  overflow-wrap: anywhere;
-}
-
-.message .text p,
-.message .text li {
-  white-space: pre-wrap;
-}
-
-.message .text ul,
-.message .text ol {
-  margin: var(--space-4) 0;
-  padding-left: var(--space-24);
-}
-
-.message .text blockquote {
-  margin: var(--space-4) 0;
-  padding-left: var(--space-12);
-  border-left: 3px solid var(--line);
-}
-
-.message .text .message-heading {
-  margin: var(--space-4) 0 var(--space-2);
-}
-
-.message .text code {
-  font-family: var(--mono);
-  font-size: 0.85em;
-  padding: 0 var(--space-4);
-  border-radius: var(--corner-6);
-  background: var(--sunken);
-}
-
-.message .text .code-block {
-  margin: var(--space-4) 0;
-  padding: var(--space-8) var(--space-12);
-  border-radius: var(--corner-8);
-  background: var(--sunken);
-  overflow-x: auto;
-}
-
-.message .text .code-block code {
-  padding: 0;
-  background: none;
-  white-space: pre;
-}
-
-.message .text a {
-  color: var(--accent-strong);
-}
-
-.spoiler {
-  border: 1px solid transparent;
-  border-radius: var(--corner-6);
-  background: var(--text);
-  color: transparent;
-  cursor: pointer;
-}
-
-.spoiler > span {
-  visibility: hidden;
-}
-
-.spoiler.shown {
-  background: var(--sunken);
-  color: inherit;
-  cursor: auto;
 }
 
 img.emoji {
@@ -1944,150 +1609,128 @@ img.emoji {
   vertical-align: -0.3em;
 }
 
-.message .text.jumbo img.emoji {
-  width: 3rem;
-  height: 3rem;
+.popover.emoji-picker {
+  width: min(22.5rem, 100vw - var(--space-16));
+  padding: var(--space-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  overflow: hidden;
 }
 
-.message .edited {
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-  /* Readable on a focused or mentioned row's tint too. */
-  color: color-mix(in srgb, var(--muted) 80%, var(--text));
+.emoji-groups {
+  display: flex;
+  justify-content: space-between;
 }
 
-.replied {
-  display: block;
+.emoji-group {
+  flex: 1;
   min-width: 0;
-  min-height: 0;
-  font-weight: var(--regular);
-  max-width: 100%;
-  margin: 0 0 var(--space-2);
-  padding: 0 0 0 var(--space-8);
+  min-height: var(--height-36);
+  padding: 0;
   border: none;
-  border-left: 2px solid var(--line);
+  border-bottom: 2px solid transparent;
   border-radius: 0;
   background: none;
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-  text-align: left;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  cursor: pointer;
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  filter: grayscale(1);
 }
 
-div.replied {
-  cursor: default;
+.emoji-group.on {
+  border-bottom-color: var(--accent);
+  filter: none;
 }
 
-.reactions {
+/* Of one height whatever is found, so the panel never moves. */
+.emoji-all {
+  flex: 0 1 18rem;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  outline: none;
+}
+
+.emoji-all > div {
+  box-sizing: border-box;
+}
+
+.emoji-head {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-4);
-  margin-top: var(--space-4);
-}
-
-.reaction {
-  display: inline-flex;
   align-items: center;
-  gap: var(--space-4);
-  padding: var(--space-2) var(--space-8);
-  border: 1px solid var(--line);
-  border-radius: var(--corner-full);
-  background: var(--surface);
-  font-size: var(--text-sm);
-  line-height: var(--line-sm);
-
-}
-
-.reaction.mine {
-  border-color: var(--accent);
-  background: var(--chosen);
-}
-
-.reaction .tally {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  color: var(--muted);
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   font-weight: var(--strong);
 }
 
-.link-preview {
+.emoji-line {
   display: flex;
-  gap: var(--space-8);
-  max-width: 26rem;
-  margin-top: var(--space-4);
-  padding: var(--space-8);
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--accent);
-  border-radius: var(--corner-8);
-  background: var(--surface);
-  color: inherit;
-  text-decoration: none;
-}
-
-.link-preview img {
-  width: 4rem;
-  height: 4rem;
-  flex: none;
-  object-fit: cover;
-  border-radius: var(--corner-6);
-}
-
-.link-preview > span {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.link-preview small {
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-}
-
-.popover.emoji-picker {
-  width: 15rem;
-  padding: var(--space-8);
-}
-
-.emoji-grid {
-  display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: var(--space-2);
 }
 
 .emoji-choice {
-  padding: var(--space-4);
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
   border: none;
+  border-radius: var(--corner-6);
   background: none;
   font-size: var(--text-xl);
   line-height: var(--line-xl);
-
 }
 
-.emoji-choice:focus-visible {
+.emoji-none {
+  padding: var(--space-16) var(--space-4);
+}
+
+.emoji-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  min-height: var(--height-36);
+  padding-inline-start: var(--space-4);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.emoji-foot > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.emoji-foot .emoji-choice {
+  width: var(--height-36);
+  height: var(--height-36);
+}
+
+@media (pointer: coarse) {
+  .emoji-group {
+    min-height: var(--height-44);
+  }
+
+  .emoji-foot .emoji-choice {
+    width: var(--height-44);
+    height: var(--height-44);
+  }
+}
+
+.emoji-choice:focus-visible,
+.emoji-foot .emoji-choice[aria-pressed="true"] {
   background: var(--hover);
 }
 
 @media (hover: hover) {
-  .emoji-choice:hover {
+  .emoji-choice:hover,
+  .emoji-group:hover {
     background: var(--hover);
   }
-}
-
-.composing {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 0 var(--space-16) calc(-1 * var(--space-4));
-  padding: var(--space-4) var(--space-8);
-  border-radius: var(--corner-8) var(--corner-8) 0 0;
-  background: var(--sunken);
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
 }
 
 .emoji-list {
@@ -2118,11 +1761,6 @@ div.replied {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* A text automod hides until shown. */
-.message .held button.link {
-  padding: 0;
 }
 
 .slowmode {
@@ -2188,7 +1826,7 @@ ul.reports {
   padding: 0;
 }
 
-.members-dialog h3 {
+.members-dialog section h2 {
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   text-transform: uppercase;
@@ -2428,88 +2066,6 @@ ul.reports {
   box-shadow: var(--shadow-overlay);
 }
 
-/* Files: in the composer, and in messages. */
-.composer > .icon-button {
-  flex: none;
-  width: var(--height-36);
-  height: var(--height-36);
-  border-radius: var(--corner-8);
-}
-
-.uploads {
-  list-style: none;
-  margin: 0 var(--space-16);
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-8);
-}
-
-.upload {
-  display: flex;
-  align-items: center;
-  gap: var(--space-8);
-  padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12);
-  border: 1px solid var(--line);
-  border-radius: var(--corner-8);
-  background: var(--surface);
-  max-width: 100%;
-}
-
-.upload progress {
-  width: 6rem;
-}
-
-.file-name {
-  overflow-wrap: anywhere;
-}
-
-.attachment {
-  margin: var(--space-4) 0 0;
-}
-
-.attachment.image img,
-.attachment.image .image-placeholder {
-  display: block;
-  max-width: min(100%, 22rem);
-  max-height: 19rem;
-  border-radius: var(--corner-8);
-}
-
-.attachment.image .image-placeholder {
-  padding: var(--space-16);
-  background: var(--sunken);
-}
-
-.attachment.file {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-12);
-  max-width: 22rem;
-  padding: var(--space-8) var(--space-12);
-  border: 1px solid var(--line);
-  border-radius: var(--corner-8);
-  background: var(--surface);
-}
-
-.attachment.file > div {
-  flex: 1;
-  min-width: 0;
-}
-
-.attachment.file small {
-  white-space: nowrap;
-}
-
-.attachment.file .file-icon {
-  color: var(--accent);
-}
-
-.attachment.image img {
-  box-shadow: var(--shadow-raised);
-}
-
 .toast {
   position: fixed;
   bottom: var(--space-16);
@@ -2578,31 +2134,6 @@ ul.reports {
   margin-left: var(--space-2);
 }
 
-.message .replies {
-  display: block;
-  margin-top: var(--space-2);
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-  font-weight: var(--strong);
-}
-
-.message .pinned-mark {
-  display: inline-flex;
-  gap: var(--space-4);
-  align-items: center;
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-}
-
-.thread-divider {
-  margin: var(--space-12) var(--space-8) var(--space-4);
-  padding-bottom: var(--space-4);
-  border-bottom: 1px solid var(--line);
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
-  color: var(--muted);
-}
-
 .posts {
   list-style: none;
   margin: 0;
@@ -2640,6 +2171,16 @@ ul.reports {
   overflow-wrap: anywhere;
 }
 
+/* One not sent shows all that was written, to be read or copied. */
+.posts .whole {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.posts .row-end {
+  width: 100%;
+}
+
 .composer.forum {
   flex-wrap: wrap;
 }
@@ -2662,17 +2203,24 @@ ul.reports {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
   max-height: 60vh;
   overflow-y: auto;
 }
 
-.pins .pin-gone {
+.pins > li {
   display: flex;
-  gap: var(--space-12);
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-4) var(--space-8);
+  flex-direction: column;
+  gap: var(--space-8);
+  padding-block: var(--space-12);
+}
+
+.pins > li + li {
+  border-top: 1px solid var(--line);
+}
+
+/* As the dialog's title and buttons, not set in from them. */
+.pins .message {
+  padding-inline: 0;
 }
 
 .composer.forum textarea {
@@ -2685,7 +2233,7 @@ ul.reports {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-12);
-  margin: 0 var(--space-16) calc(-1 * var(--space-4));
+  margin: 0 var(--space-16) var(--space-4);
   font-size: var(--text-xs);
   line-height: var(--line-xs);
 }
@@ -2711,7 +2259,7 @@ ul.reports {
 
 .command-hints {
   list-style: none;
-  margin: 0 var(--space-16);
+  margin: 0 var(--space-16) var(--space-8);
   padding: var(--space-4);
   border: 1px solid var(--line);
   border-radius: var(--corner-8);

@@ -109,7 +109,7 @@ fn security_headers(config: &Config) -> Vec<(HeaderName, HeaderValue)> {
     };
     let policy = format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; \
-         connect-src 'self' {connect}; img-src 'self' data: blob:; style-src 'self'; \
+         connect-src 'self' {connect}; img-src 'self' data: blob:; media-src blob:; style-src 'self'; \
          font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
          form-action 'self'"
     );

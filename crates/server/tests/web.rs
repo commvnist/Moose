@@ -55,6 +55,7 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
             "script-src 'self' 'wasm-unsafe-eval';",
             "connect-src 'self' wss: https:;",
             "frame-ancestors 'none'",
+            "media-src blob:;",
             "object-src 'none'",
             "base-uri 'none'",
         ] {

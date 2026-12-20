@@ -14,7 +14,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_client::{
-    Engine, Event, Intent, Keys, MoveStage, Notice, Place, Restored, Trust, rich,
+    Engine, Event, Intent, Keys, MoveStage, Notice, Place, Restored, Trust, Unsent, rich,
 };
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
@@ -1469,13 +1469,14 @@ impl Session {
         text: &str,
         attachments: &str,
         now_ms: f64,
-    ) -> Result<(), JsError> {
+    ) -> Result<String, JsError> {
         self.send_placed(channel, "", "", text, attachments, now_ms)
     }
 
     /// As send_message, placed: `thread` is `""` for none, else the JSON
     /// `{id, hash}` (hash base64url) of the thread's root as its message
     /// event gave them; `title` is a forum post's title, else `""`.
+    /// Answers as send_content.
     pub fn send_placed(
         &mut self,
         channel: f64,
@@ -1484,7 +1485,7 @@ impl Session {
         text: &str,
         attachments: &str,
         now_ms: f64,
-    ) -> Result<(), JsError> {
+    ) -> Result<String, JsError> {
         let thread = if thread.is_empty() {
             None
         } else {
@@ -1496,9 +1497,10 @@ impl Session {
         let list: Value = serde_json::from_str(attachments)
             .map_err(|_| JsError::new("attachments are a JSON array"))?;
         let parsed = attachments_of(&list)?;
-        self.engine
-            .send_placed(channel as Id, thread, title, text, parsed, now_ms as u64);
-        Ok(())
+        let reference =
+            self.engine
+                .send_placed(channel as Id, thread, title, text, parsed, now_ms as u64);
+        Ok(b64(&reference))
     }
 
     /// Replaces a channel's pins: `pins` is a JSON array of `{id, hash}`
@@ -1536,13 +1538,16 @@ impl Session {
     /// edit, the thread of the message it names); an emoji is
     /// `{name, type, image}` and a preview `{url, title, description, site,
     /// imageType, image}`, bytes base64url. A message the engine refuses
-    /// gets a failed event.
+    /// gets a failed event. `sendId` (16 random bytes, base64url) makes
+    /// later tries of it one message: those have the same one, and `again`.
+    /// Answers the `ref` its message event has once it
+    /// is sent, and its failed event in `unsent` if it isn't.
     pub fn send_content(
         &mut self,
         channel: f64,
         message: &str,
         now_ms: f64,
-    ) -> Result<(), JsError> {
+    ) -> Result<String, JsError> {
         let m: Value = serde_json::from_str(message)
             .map_err(|_| JsError::new("a message is a JSON object"))?;
         let text = || m["text"].as_str().unwrap_or_default().to_owned();
@@ -1597,13 +1602,38 @@ impl Session {
             }),
             _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
         };
-        self.engine.send_content(
-            channel as Id,
-            pb::Content { kind: Some(kind) },
-            thread,
-            now_ms as u64,
-        );
-        Ok(())
+        let (channel, now_ms) = (channel as Id, now_ms as u64);
+        let content = pb::Content { kind: Some(kind) };
+        let reference = match m["sendId"].as_str() {
+            None => self.engine.send_content(channel, content, thread, now_ms),
+            Some(id) => {
+                let id = unb64(id)?
+                    .try_into()
+                    .map_err(|_| JsError::new("a send id is 16 bytes"))?;
+                if m["again"].as_bool().unwrap_or_default() {
+                    self.engine.send_again(channel, content, thread, id, now_ms)
+                } else {
+                    self.engine.send_as(channel, content, thread, id, now_ms)
+                }
+            }
+        };
+        Ok(b64(&reference))
+    }
+
+    /// The messages written here that their servers haven't taken, an
+    /// earlier run's too, as a JSON array in the order they go: `{ref,
+    /// sendId, channel, queuedAt, thread, title, text, attachments, replyTo,
+    /// targetRef, emoji, previews}`, each as its message event gives it;
+    /// `queuedAt` is in Unix seconds, 0 where that isn't known.
+    pub fn queued(&self) -> String {
+        Value::from(
+            self.engine
+                .queued()
+                .iter()
+                .map(unsent_json)
+                .collect::<Vec<_>>(),
+        )
+        .to_string()
     }
 
     /// Asks for an upload of `size` sealed bytes to `channel`; answered
@@ -2113,8 +2143,8 @@ fn emoji_json(e: &pb::CustomEmoji) -> Value {
     json!({"name": e.name, "type": e.r#type, "image": b64(&e.image)})
 }
 
-/// A JSON array of `{blob, readSecret, key, name, type, size}`, bytes
-/// base64url; null or absent is none.
+/// A JSON array of `{blob, readSecret, key, name, type, size, paddedSize?,
+/// width?, height?}`, bytes base64url; null or absent is none.
 fn attachments_of(list: &Value) -> Result<Vec<pb::Attachment>, JsError> {
     let field = |a: &Value, name: &str| -> Result<Vec<u8>, JsError> {
         unb64(
@@ -2134,6 +2164,8 @@ fn attachments_of(list: &Value) -> Result<Vec<pb::Attachment>, JsError> {
                 r#type: a["type"].as_str().unwrap_or_default().to_owned(),
                 size: a["size"].as_f64().unwrap_or_default() as u64,
                 padded_size: a["paddedSize"].as_f64().unwrap_or_default() as u64,
+                width: a["width"].as_f64().unwrap_or_default() as u32,
+                height: a["height"].as_f64().unwrap_or_default() as u32,
             })
         })
         .collect()
@@ -2176,6 +2208,50 @@ fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
         .collect()
 }
 
+fn attachment_json(a: &pb::Attachment) -> Value {
+    json!({
+        "blob": b64(&a.blob),
+        "readSecret": b64(&a.read_secret),
+        "key": b64(&a.key),
+        "name": a.name,
+        "type": a.r#type,
+        "size": a.size,
+        "paddedSize": a.padded_size,
+        "width": a.width,
+        "height": a.height,
+    })
+}
+
+fn preview_json(p: &pb::LinkPreview) -> Value {
+    json!({
+        "url": p.url,
+        "title": p.title,
+        "description": p.description,
+        "site": p.site,
+        "imageType": p.image_type,
+        "image": b64(&p.image),
+    })
+}
+
+/// A message not sent, its parts as its message event gives them.
+fn unsent_json(u: &Unsent) -> Value {
+    let t = &u.text;
+    json!({
+        "ref": b64(&u.reference),
+        "sendId": b64(&u.send_id),
+        "channel": u.channel,
+        "queuedAt": u.queued_at,
+        "thread": u.thread.as_ref().map(thread_json),
+        "title": t.title,
+        "text": t.body,
+        "attachments": t.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
+        "replyTo": <[u8; 8]>::try_from(t.reply_to.as_slice()).ok().map(u64::from_be_bytes),
+        "targetRef": (!t.reply_ref.is_empty()).then(|| b64(&t.reply_ref)),
+        "emoji": t.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
+        "previews": t.previews.iter().map(preview_json).collect::<Vec<_>>(),
+    })
+}
+
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
 /// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
@@ -2184,7 +2260,8 @@ fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
 /// `{type: "restored", state: "over" | "settingUp" | "joinLost" |
 /// "differs"}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
-/// channel, message}` or `{type: "notice", notice: "hidingChanges" |
+/// channel, message, unsent}` (`unsent` as `Session::queued` lists them,
+/// or null) or `{type: "notice", notice: "hidingChanges" |
 /// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
 /// trust?: "fine" | "warn" | "paused"}`.
 fn event_json(event: &Event) -> Value {
@@ -2227,28 +2304,13 @@ fn event_json(event: &Event) -> Value {
             "sentAt": m.sent_at,
             "serverTime": m.server_time,
             "text": m.text,
-            "attachments": m.attachments.iter().map(|a| json!({
-                "blob": b64(&a.blob),
-                "readSecret": b64(&a.read_secret),
-                "key": b64(&a.key),
-                "name": a.name,
-                "type": a.r#type,
-                "size": a.size,
-                "paddedSize": a.padded_size,
-            })).collect::<Vec<_>>(),
+            "attachments": m.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
             "ref": b64(&m.reference),
             "replyTo": m.reply_to,
             "targetRef": m.target_ref.map(|r| b64(&r)),
             "emoji": m.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
-            "previews": m.previews.iter().map(|p| json!({
-                "url": p.url,
-                "title": p.title,
-                "description": p.description,
-                "site": p.site,
-                "imageType": p.image_type,
-                "image": b64(&p.image),
-            })).collect::<Vec<_>>(),
+            "previews": m.previews.iter().map(preview_json).collect::<Vec<_>>(),
             "reaction": match &m.kind {
                 rich::Kind::Reaction { target, emoji, remove } => json!({
                     "target": target,
@@ -2342,9 +2404,16 @@ fn event_json(event: &Event) -> Value {
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }
-        Event::Failed { channel, message } => {
-            json!({"type": "failed", "channel": channel, "message": message})
-        }
+        Event::Failed {
+            channel,
+            message,
+            unsent,
+        } => json!({
+            "type": "failed",
+            "channel": channel,
+            "message": message,
+            "unsent": unsent.as_deref().map(unsent_json),
+        }),
         Event::AdmissionRefused { message } => {
             json!({"type": "admissionRefused", "message": message})
         }

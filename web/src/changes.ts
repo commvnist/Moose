@@ -1,0 +1,164 @@
+// What the worker tells the page: only what changed since it last did.
+// Both ends are here. `Sent` is the worker's memory of what the page has;
+// `apply` gives the page the next screen, in which everything that did not
+// change is the same object as before, so what shows it need not draw again.
+//
+// Messages are compared as objects: a shown message is never changed in
+// place, it is replaced. The rest is compared by what it says.
+
+import type { ChatMessage, Screen } from "./protocol";
+
+/// A list of messages as it changed: the first `keep` and the last `tail`
+/// the page has stay, with `items` between them.
+export interface ListChange {
+  keep: number;
+  items: ChatMessage[];
+  tail: number;
+}
+
+type Lists = Record<number, ChatMessage[]>;
+
+/// What changed of an object: fields set anew, fields that are lists of
+/// messages by channel (null: gone), and fields that are objects with
+/// changes of their own.
+export interface Change {
+  set?: Record<string, unknown>;
+  drop?: string[];
+  lists?: Record<string, Record<number, ListChange | null>>;
+  within?: Record<string, Change>;
+}
+
+/// Fields holding messages by channel, and those sent in parts.
+const LISTS = new Set(["messages", "loaded"]);
+const PARTS = new Set(["view", "community", "home", "conversation"]);
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/// What a reader of an object was sent of it.
+class Memory {
+  /// The object itself, where the same one again means nothing changed.
+  private whole: object | null = null;
+  private said = new Map<string, string | undefined>();
+  private lists = new Map<string, Map<number, ChatMessage[]>>();
+  private within = new Map<string, Memory>();
+  /// Says whose parts these are: another conversation's share nothing.
+  key: unknown;
+
+  constructor(private name: string) {}
+
+  change(now: Record<string, unknown>): Change | null {
+    // The view is made anew from the engine's word and never written to.
+    if (this.name === "view" && this.whole === now) return null;
+    this.whole = now;
+    const out: Change = {};
+    for (const [field, value] of Object.entries(now)) {
+      if (LISTS.has(field)) {
+        const lists = this.listChanges(field, value as Lists);
+        if (lists) (out.lists ??= {})[field] = lists;
+      } else if (PARTS.has(field) && isObject(value)) {
+        const key = field === "conversation" ? value.key : field;
+        let memory = this.within.get(field);
+        const fresh = !memory || memory.key !== key;
+        if (!memory || fresh) {
+          memory = new Memory(field);
+          memory.key = key;
+          this.within.set(field, memory);
+        }
+        const change = memory.change(value);
+        if (fresh) (out.set ??= {})[field] = null;
+        if (change || fresh) (out.within ??= {})[field] = change ?? {};
+        this.said.delete(field);
+      } else {
+        const says = JSON.stringify(value);
+        if (this.said.has(field) && this.said.get(field) === says) continue;
+        this.said.set(field, says);
+        this.within.delete(field);
+        (out.set ??= {})[field] = value;
+      }
+    }
+    for (const field of [...this.said.keys()]) {
+      if (field in now) continue;
+      this.said.delete(field);
+      (out.drop ??= []).push(field);
+    }
+    return out.set || out.lists || out.within || out.drop ? out : null;
+  }
+
+  private listChanges(field: string, now: Lists): Record<number, ListChange | null> | null {
+    let sent = this.lists.get(field);
+    const first = !sent;
+    if (!sent) this.lists.set(field, (sent = new Map()));
+    const out: Record<number, ListChange | null> = {};
+    let any = first;
+    for (const [key, list] of Object.entries(now)) {
+      const channel = Number(key);
+      const change = listChange(sent.get(channel), list);
+      if (!change) continue;
+      sent.set(channel, [...list]);
+      out[channel] = change;
+      any = true;
+    }
+    for (const channel of sent.keys()) {
+      if (now[channel]) continue;
+      sent.delete(channel);
+      out[channel] = null;
+      any = true;
+    }
+    return any ? out : null;
+  }
+}
+
+/// How `now` differs from `was`, or null where it doesn't.
+export function listChange(was: ChatMessage[] | undefined, now: ChatMessage[]): ListChange | null {
+  if (!was) return { keep: 0, items: now, tail: 0 };
+  const most = Math.min(was.length, now.length);
+  let keep = 0;
+  while (keep < most && was[keep] === now[keep]) keep += 1;
+  if (keep === was.length && keep === now.length) return null;
+  let tail = 0;
+  while (tail < most - keep && was[was.length - 1 - tail] === now[now.length - 1 - tail]) tail += 1;
+  return { keep, items: now.slice(keep, now.length - tail), tail };
+}
+
+/// The worker's memory of the page: what it has of the server shown.
+export class Sent {
+  private memory = new Memory("screen");
+  private host: string | null = null;
+
+  /// What to send for `screen`; null when the page has it all.
+  change(screen: Screen): Change | null {
+    if (screen.host !== this.host) {
+      this.host = screen.host;
+      this.memory = new Memory("screen");
+    }
+    return this.memory.change(screen as unknown as Record<string, unknown>);
+  }
+}
+
+function applyTo(was: Record<string, unknown>, change: Change): Record<string, unknown> {
+  const next = { ...was, ...change.set };
+  for (const field of change.drop ?? []) delete next[field];
+  for (const [field, lists] of Object.entries(change.lists ?? {})) {
+    const all = { ...(was[field] as Lists | undefined) };
+    for (const [key, list] of Object.entries(lists)) {
+      const channel = Number(key);
+      if (!list) {
+        delete all[channel];
+        continue;
+      }
+      const had = all[channel] ?? [];
+      all[channel] = [...had.slice(0, list.keep), ...list.items, ...had.slice(had.length - list.tail)];
+    }
+    next[field] = all;
+  }
+  for (const [field, inner] of Object.entries(change.within ?? {})) {
+    next[field] = applyTo((next[field] as Record<string, unknown> | null) ?? {}, inner);
+  }
+  return next;
+}
+
+/// The page's next screen. A change that sets `host` starts from nothing.
+export function apply(was: Screen | null, change: Change): Screen {
+  const from = change.set && "host" in change.set ? {} : (was ?? {});
+  return applyTo(from as Record<string, unknown>, change) as unknown as Screen;
+}

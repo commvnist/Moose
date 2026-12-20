@@ -60,7 +60,7 @@ function appHeaders(/** @type {URL} */ url) {
   return {
     "content-security-policy":
       "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; " +
-      `connect-src 'self' ${connect}; img-src 'self' data: blob:; style-src 'self'; ` +
+      `connect-src 'self' ${connect}; img-src 'self' data: blob:; media-src blob:; style-src 'self'; ` +
       "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",

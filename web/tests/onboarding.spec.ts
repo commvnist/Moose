@@ -171,6 +171,13 @@ async function screen(page: Page, name: string) {
     const { violations } = await new AxeBuilder({ page })
       .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
       .analyze();
+    // The rule for it speaks only of a list that happens to scroll now.
+    const shut = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>("[role=log]")]
+        .filter((log) => log.checkVisibility() && ![log, ...log.querySelectorAll<HTMLElement>("*")].some((e) => e.tabIndex >= 0 && e.checkVisibility()))
+        .map((log) => log.ariaLabel),
+    );
+    expect.soft(shut, `lists in ${name} the keyboard can't reach`).toEqual([]);
     const found = violations.map((v) => `${v.id}: ${v.help} at ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
     expect.soft(found, `accessibility of ${name} (${colorScheme})`).toEqual([]);
   }
@@ -279,6 +286,12 @@ function indexedWords(page: Page): Promise<string[]> {
 
 function log(page: Page) {
   return page.getByRole("log", { name: "Messages in general" });
+}
+
+/// Does `what` to a message: its buttons are there while it is pointed at.
+async function act(message: Locator, what: string) {
+  await message.hover();
+  await message.getByRole("button", { name: what, exact: true }).click();
 }
 
 /// Keeps the page's peer connections, so a test can read what its
@@ -501,6 +514,27 @@ function kept(page: Page) {
           const keys = db.transaction(names[0]).objectStore(names[0]).getAllKeys();
           keys.onsuccess = () => done((keys.result as IDBValidKey[]).map(String));
           keys.onerror = () => fail(keys.error);
+        };
+      }),
+  );
+}
+
+/// The size of the sealed record of what was written in the page's browser
+/// and not sent, 0 for none: it grows as a message is added.
+function writtenBytes(page: Page) {
+  return page.evaluate(
+    () =>
+      new Promise<number>((done, fail) => {
+        const request = indexedDB.open("comvoip");
+        request.onerror = () => fail(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const record = db.transaction("kv").objectStore("kv").get("drafts");
+          record.onsuccess = () => {
+            db.close();
+            done((record.result as { data: ArrayBuffer } | undefined)?.data.byteLength ?? 0);
+          };
+          record.onerror = () => fail(record.error);
         };
       }),
   );
@@ -895,10 +929,11 @@ test.describe.serial("a community from its setup link", () => {
     chooser = owner.waitForEvent("filechooser");
     await owner.getByRole("button", { name: "Attach files" }).click();
     await (await chooser).setFiles({ name: "notes.html", mimeType: "text/html", buffer: notes });
-    await expect(chips.getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    await expect(chips.getByText("notes.html")).toBeVisible();
+    await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
     await send(owner, "the notes");
 
-    const image = log(erin).getByRole("img", { name: "cover.png" });
+    const image = log(erin).getByRole("button", { name: "Open cover.png" }).locator("img");
     await expect(image).toBeVisible({ timeout: 30_000 });
     // The page's security policy keeps it from fetching its own object
     // URLs, so the image is read back by its pixels: red, then blue.
@@ -986,7 +1021,7 @@ test.describe.serial("a community from its setup link", () => {
     // A reaction, and another member's on top of it.
     await reply.hover();
     await reply.getByRole("button", { name: "Add reaction" }).click();
-    await owner.getByRole("dialog", { name: "Reaction" }).getByRole("button", { name: "🎉" }).click();
+    await owner.getByRole("dialog", { name: "Reaction" }).getByRole("button", { name: "party popper" }).click();
     const party = log(erin).getByRole("button", { name: /^🎉, 1 reaction from Ada/ });
     await expect(party).toBeVisible({ timeout: 30_000 });
     await party.click();
@@ -1012,9 +1047,10 @@ test.describe.serial("a community from its setup link", () => {
     // The up arrow edits one's newest message; readers see the new text.
     const box = owner.getByRole("textbox", { name: "Message #general" });
     await box.press("ArrowUp");
-    await expect(box).toHaveValue("is **anyone** reading the _first_ chapter?");
-    await box.fill("is anyone reading the second chapter?");
-    await box.press("Enter");
+    const editing = owner.getByRole("textbox", { name: "Edit your message" });
+    await expect(editing).toHaveValue("is **anyone** reading the _first_ chapter?");
+    await editing.fill("is anyone reading the second chapter?");
+    await editing.press("Enter");
     const edited = log(erin).locator(".message .text", { hasText: "is anyone reading the second chapter?" });
     await expect(edited).toBeVisible({ timeout: 30_000 });
     await expect(edited.getByText("(edited)")).toBeVisible();
@@ -1076,7 +1112,7 @@ test.describe.serial("a community from its setup link", () => {
     await send(owner, "the reading list is up");
     const listed = log(owner).locator(".message", { hasText: "the reading list is up" });
     await expect(listed).toBeVisible({ timeout: 30_000 });
-    await listed.getByRole("button", { name: "Pin message" }).click();
+    await act(listed, "Pin message");
     await expect(erin.getByRole("button", { name: "Pinned messages 1" })).toBeVisible({ timeout: 30_000 });
     await erin.getByRole("button", { name: "Pinned messages 1" }).click();
     const pins = erin.getByRole("dialog", { name: "Pinned in #general" });
@@ -1086,7 +1122,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // Erin replies in its thread: the reply shows there, and the channel
     // shows only how many replies it has.
-    await log(erin).locator(".message", { hasText: "the reading list is up" }).getByRole("button", { name: "Reply in thread" }).click();
+    await act(log(erin).locator(".message", { hasText: "the reading list is up" }), "Reply in thread");
     const reply = erin.getByRole("textbox", { name: "Reply in thread" });
     await reply.fill("can we add a mystery?");
     await reply.press("Enter");
@@ -1179,7 +1215,7 @@ test.describe.serial("a community from its setup link", () => {
     // A moderator's deletion reaches everyone.
     await send(erin, "delete me");
     await expect(log(owner).getByText("delete me")).toBeVisible({ timeout: 30_000 });
-    await log(owner).locator(".message", { hasText: "delete me" }).getByRole("button", { name: "Delete message" }).click();
+    await act(log(owner).locator(".message", { hasText: "delete me" }), "Delete message");
     await agree(owner);
     await expect(log(erin).getByText("delete me")).toHaveCount(0, { timeout: 30_000 });
     await expect(log(erin).getByText("hello from Erin")).toBeVisible();
@@ -1325,9 +1361,10 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(owner).locator(".message", { hasText: "for the notes" })).not.toHaveClass(/\bmentioned\b/);
     // Editing it shows the name, not its token, and keeps the mention.
     await box.press("ArrowUp");
-    await expect(box).toHaveValue("thanks @Erin for the notes");
-    await box.fill("thanks @Erin for all the notes");
-    await box.press("Enter");
+    const editing = owner.getByRole("textbox", { name: "Edit your message" });
+    await expect(editing).toHaveValue("thanks @Erin for the notes");
+    await editing.fill("thanks @Erin for all the notes");
+    await editing.press("Enter");
     const edited = log(erin).locator(".message", { hasText: "for all the notes" });
     await expect(edited.locator(".mention")).toHaveText("@Erin", { timeout: 30_000 });
 
@@ -2217,7 +2254,7 @@ test.describe.serial("a community from its setup link", () => {
     const enter = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();
       await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-      await expect(page.getByText("Offline. Reconnecting…")).toHaveCount(0, { timeout: 30_000 });
+      await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
     };
     await enter(owner);
     await enter(erin);
@@ -2596,6 +2633,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(recovery.length).toBeGreaterThan(20);
     await banner.getByRole("button", { name: "Close" }).click();
 
+    await box(bea).fill("half a thought");
     await home(bea);
     const account = await settingsOf(bea, "Account");
     await account.getByRole("button", { name: "Change keys…" }).click();
@@ -2639,6 +2677,9 @@ test.describe.serial("a community from its setup link", () => {
     // The account goes on, with new keys, in her community and in both
     // conversations, the one hosted on Erin's server too.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    // What she was writing is still there, kept under the new keys.
+    await bea.reload();
+    await expect(box(bea)).toHaveValue("half a thought", { timeout: 60_000 });
     await send(bea, "said after the key change");
     await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
     await open(bea, /^Erin/);
@@ -3312,7 +3353,7 @@ test.describe.serial("a community from its setup link", () => {
       await expect(moving.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move").first()).toBeVisible({
         timeout: 30_000,
       });
-      const reconnecting = moving.getByText(/^(Offline\. Reconnecting…|Connecting…)$/);
+      const reconnecting = moving.getByText(/^(You're offline\.|Connecting…)/);
       await expect(reconnecting).toHaveCount(0, { timeout: 30_000 });
       const skew = (ms: number) =>
         gatewayOf(moving).evaluate((ms) => {
@@ -3472,16 +3513,60 @@ test.describe.serial("a community from its setup link", () => {
     const club = page.getByRole("heading", { name: "Go club" });
     await expect(club).toBeVisible({ timeout: 30_000 });
 
+    // The device is in the channel's encryption: it can write there.
+    await send(page, "from the new device");
+    await expect(log(page).locator("[data-message]", { hasText: "from the new device" })).toHaveCount(1, { timeout: 30_000 });
+
     // With no network, the app opens from what the device kept, and says
     // it is offline.
     await context.setOffline(true);
     await page.reload();
     await expect(club).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByText("Offline. Reconnecting…")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toBeVisible({ timeout: 30_000 });
+    // What is written meanwhile is still there after another reload, and
+    // goes once: the same words twice are two messages.
+    const going = log(page).locator(".message.pending", { hasText: "back on Monday" });
+    for (const n of [1, 2]) {
+      const before = await writtenBytes(page);
+      await send(page, "back on Monday");
+      await expect(going).toHaveCount(n);
+      // Shown before it is stored, which a reload must wait for.
+      await expect.poll(() => writtenBytes(page)).toBeGreaterThan(before);
+    }
+    await page.reload();
+    await expect(going).toHaveCount(2, { timeout: 30_000 });
     await context.setOffline(false);
-    await expect(page.getByText("Offline. Reconnecting…")).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
+    await expect(log(page).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
+    await expect(going).toHaveCount(0);
 
-    // A server that doesn't answer the page within 3 seconds: the kept
+    // Another tab saves its own copy of the account over this one's, which
+    // holds the message on its way: the words stay, and go when asked to.
+    const other = await context.newPage();
+    await other.goto(ORIGIN_B);
+    await expect(log(other).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
+    await context.setOffline(true);
+    await page.reload(); // a connection already open stays so
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toBeVisible({ timeout: 30_000 });
+    const before = await writtenBytes(page);
+    await send(page, "the hall is booked");
+    const booked = log(page).locator(".message", { hasText: "the hall is booked" });
+    await expect(booked).toHaveCount(1);
+    await expect.poll(() => writtenBytes(page)).toBeGreaterThan(before);
+    await other.getByRole("button", { name: "Add emoji" }).click();
+    await other.getByRole("button", { name: "thumbs up", exact: true }).first().click();
+    await page.reload();
+    await expect(booked).toContainText("Not sent", { timeout: 30_000 });
+    await context.setOffline(false);
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
+    await booked.getByRole("button", { name: "Try again" }).click();
+    for (const tab of [page, other]) {
+      await expect(log(tab).locator("[data-message]", { hasText: "the hall is booked" })).toHaveCount(1, { timeout: 30_000 });
+    }
+    await expect(booked).toHaveCount(1);
+    await other.close();
+
+    // A server that doesn't answer the page within 0.8 seconds: the kept
     // page opens instead.
     const isPage = (url: URL) => url.host === `${DOMAIN_B}:${PORT_B}` && url.pathname === "/";
     let stall!: () => void;
@@ -4015,7 +4100,7 @@ test("a device keeps showing what it received after the server that hosted it is
     await alice.context().close();
     await stop(serverX);
     execFileSync("psql", [process.env.COMVOIP_TEST_DATABASE_URL!, "-qc", `DROP DATABASE ${x.db} WITH (FORCE)`]);
-    await expect(bob.getByText(/^(Offline\. Reconnecting…|Connecting…)$/)).toBeVisible({ timeout: 30_000 });
+    await expect(bob.getByText(/^(You're offline\.|Connecting…)/)).toBeVisible({ timeout: 30_000 });
     await gateway.evaluate(() => {
       (globalThis as unknown as { __gateway: { skew: number } }).__gateway.skew = 0;
     });
@@ -5447,7 +5532,9 @@ test("a member searches the messages their device kept, finds files by name, nev
     const chooser = erin.waitForEvent("filechooser");
     await erin.getByRole("button", { name: "Attach files" }).click();
     await (await chooser).setFiles({ name: "minutes.txt", mimeType: "text/plain", buffer: Buffer.from("the meeting's minutes") });
-    await expect(erin.getByRole("list", { name: "Files to send" }).getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    const chips = erin.getByRole("list", { name: "Files to send" });
+    await expect(chips.getByText("minutes.txt")).toBeVisible();
+    await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
     await erin.getByRole("textbox", { name: "Message #general" }).press("Enter");
     await expect(log(erin).getByText("minutes.txt")).toBeVisible({ timeout: 30_000 });
 
@@ -5468,7 +5555,7 @@ test("a member searches the messages their device kept, finds files by name, nev
 
     // A message deleted for everyone is no longer found, and its words
     // leave the index this device keeps.
-    await log(erin).locator(".message", { hasText: "a secret pancake plan" }).getByRole("button", { name: "Delete message" }).click();
+    await act(log(erin).locator(".message", { hasText: "a secret pancake plan" }), "Delete message");
     await agree(erin);
     await expect(log(erin).getByText("a secret pancake plan")).toHaveCount(0, { timeout: 30_000 });
     await erin.getByRole("button", { name: "Search messages" }).click();
@@ -5531,6 +5618,18 @@ test("a member searches the messages their device kept, finds files by name, nev
     await erin.reload();
     await expect(log(erin).getByText("filler 59")).toBeVisible({ timeout: 30_000 });
     await expect(log(erin).getByText("Crêpes at Anna's on Friday")).toHaveCount(0);
+    // Older ones are read back to by scrolling.
+    await expect
+      .poll(
+        async () => {
+          await log(erin).evaluate((el) => el.scrollBy(0, -500));
+          return log(erin).getByText("Crêpes at Anna's on Friday").count();
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(1);
+    await erin.reload();
+    await expect(log(erin).getByText("filler 59")).toBeVisible({ timeout: 30_000 });
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("crepes");
     await matches.first().getByRole("button").click();
@@ -6175,6 +6274,13 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(ben.getByText("Slow mode is on: one message every 1 minute.")).toBeVisible({ timeout: 30_000 });
     await send(ben, "oh darn");
     await expect(ben.getByText('it matches this server\'s rule "No swearing"')).toBeVisible();
+    // What he wrote stays his, after a reload too, until he removes it.
+    const refused = log(ben).locator(".message.failed", { hasText: "oh darn" });
+    await expect(refused).toContainText("Not sent");
+    await ben.reload();
+    await expect(refused).toContainText("Not sent", { timeout: 60_000 });
+    await refused.getByRole("button", { name: "Remove" }).click();
+    await expect(refused).toHaveCount(0);
     await send(ben, "the tomatoes are in");
     await expect(log(ada).getByText("the tomatoes are in")).toBeVisible({ timeout: 30_000 });
     await expect(ben.getByText(/Slow mode: you can send again in \d+ seconds\./)).toBeVisible();
@@ -6187,9 +6293,10 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(log(ada).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
     await expect(ada.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
     await adaBox.press("ArrowUp");
-    await expect(adaBox).toHaveValue("buy my seeds");
-    await adaBox.fill("buy my seeds at seeds.example");
-    await adaBox.press("Enter");
+    const editing = ada.getByRole("textbox", { name: "Edit your message" });
+    await expect(editing).toHaveValue("buy my seeds");
+    await editing.fill("buy my seeds at seeds.example");
+    await editing.press("Enter");
     const said = log(ben).locator(".message", { hasText: "buy my seeds at seeds.example" });
     await expect(said.getByText("(edited)")).toBeVisible({ timeout: 30_000 });
     await said.hover();
@@ -6230,6 +6337,15 @@ test("moderators set automod and slow mode, members report a message, and modera
     await ben.getByRole("textbox", { name: "New post" }).fill("bring yours");
     await ben.getByRole("textbox", { name: "New post" }).press("Enter");
     await expect(posts(ben).getByRole("button", { name: /Seed swap/ })).toBeVisible({ timeout: 30_000 });
+    // A post refused keeps its title and its text.
+    await ben.getByRole("textbox", { name: "Post title" }).fill("Darn frost");
+    await ben.getByRole("textbox", { name: "New post" }).fill("every bean is gone");
+    await ben.getByRole("textbox", { name: "New post" }).press("Enter");
+    const unsent = posts(ben).getByRole("listitem").filter({ hasText: "Not sent" });
+    await expect(unsent).toContainText(/Darn frost.*every bean is gone/);
+    await expect(unsent.getByRole("button", { name: "Try again" })).toBeVisible();
+    await unsent.getByRole("button", { name: "Remove" }).click();
+    await expect(unsent).toHaveCount(0);
     await ada.getByRole("button", { name: "Community settings" }).click();
     await ada.getByRole("button", { name: "Moderation", exact: true }).click();
     await ada.getByRole("button", { name: "New rule…" }).click();
@@ -6241,9 +6357,10 @@ test("moderators set automod and slow mode, members report a message, and modera
     await posts(ben).getByRole("button", { name: /Hidden post/ }).click();
     const reply = ben.getByRole("textbox", { name: "Reply in thread" });
     await reply.press("ArrowUp");
-    await expect(reply).toHaveValue("bring yours");
-    await reply.fill("bring your seeds");
-    await reply.press("Enter");
+    const rewriting = ben.getByRole("textbox", { name: "Edit your message" });
+    await expect(rewriting).toHaveValue("bring yours");
+    await rewriting.fill("bring your seeds");
+    await rewriting.press("Enter");
     await forum(ada).click();
     await expect(posts(ada).getByText("bring your seeds")).toBeVisible({ timeout: 30_000 });
     await ben.reload();
@@ -6616,9 +6733,11 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await expect(post).toContainText("relayed by Gil");
     await screen(page, "bot-and-webhook-messages");
     // The member whose app relayed it can't edit it: the words aren't theirs.
+    await post.hover();
+    await expect(post.getByRole("button", { name: "Reply", exact: true })).toBeVisible();
     await expect(post.getByRole("button", { name: "Edit message" })).toHaveCount(0);
     await box.press("ArrowUp");
-    await expect(page.getByText("Editing your message")).toHaveCount(0);
+    await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveCount(0);
     // A reply to it, and a search that finds it, name the webhook, not
     // the member whose app relayed it.
     await post.hover();
@@ -6626,7 +6745,7 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await expect(page.getByRole("status").filter({ hasText: "Replying to" })).toContainText("Replying to Deploys");
     await send(page, "Thanks");
     const thanks = log(page).locator(".message", { hasText: "Thanks" });
-    await expect(thanks.locator(".replied strong")).toHaveText("Deploys", { timeout: 30_000 });
+    await expect(thanks.locator(".replied")).toHaveText(/^Deploys/, { timeout: 30_000 });
     await page.getByRole("button", { name: "Search messages" }).click();
     const search = page.getByRole("dialog", { name: "Search Garden club" });
     await search.getByRole("searchbox", { name: "Search messages" }).fill("deploy");
@@ -6725,16 +6844,11 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await owner.reload();
     await expect(general(owner).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
     expect(await atEnd(owner)).toBe(true);
-    // Reaching the top loads earlier messages above, and the rows read stay
-    // where they were rather than the list jumping to the newest.
-    const firstShown = await general(owner).locator("[data-message]").first().getAttribute("data-message");
-    const wasFirst = general(owner).locator(`[data-message="${firstShown}"]`);
-    const earlier = general(owner).getByRole("button", { name: "Show earlier messages" });
-    await expect(earlier).toBeVisible({ timeout: 30_000 });
-    // Near the top they load by themselves, with no click on the button.
+    // The list is as long as the whole history from the start: its top is
+    // the first message, which loads once it is gone to.
+    const wasFirst = general(owner).getByText("note 1", { exact: true });
     await general(owner).evaluate((el) => (el.scrollTop = 0));
-    await expect(general(owner).getByText("note 1", { exact: true })).toBeAttached({ timeout: 30_000 });
-    await expect(wasFirst).toBeInViewport();
+    await expect(wasFirst).toBeInViewport({ timeout: 30_000 });
     expect(await atEnd(owner)).toBe(false);
 
     // A message arriving meanwhile doesn't move the list; a bar offers it.
@@ -6763,6 +6877,20 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await notesBox.fill("for the notes channel");
     await owner.getByRole("button", { name: "general", exact: true }).click();
     await expect(box(owner)).toHaveValue("half a thought about @Max");
+
+    // It is there after the app was closed, until it is emptied.
+    await owner.waitForTimeout(1500);
+    await owner.reload();
+    await expect(box(owner)).toHaveValue("half a thought about @Max", { timeout: 30_000 });
+    await notes.click();
+    await expect(notesBox).toHaveValue("for the notes channel");
+    await notesBox.fill("");
+    await owner.waitForTimeout(500);
+    await owner.reload();
+    await notes.click({ timeout: 30_000 });
+    await expect(notesBox).toHaveValue("");
+    await notesBox.fill("for the notes channel");
+    await owner.getByRole("button", { name: "general", exact: true }).click();
 
     // Ctrl+K finds a channel by a few of its letters.
     await owner.keyboard.press("Control+k");
@@ -6795,7 +6923,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect(owner.getByRole("button", { name: "general", exact: true })).toBeVisible();
     await send(reader, "probe top 1");
     await expect(reader.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    await general(reader).locator(".message", { hasText: "probe top 0" }).getByRole("button", { name: "Reply in thread" }).click();
+    await act(general(reader).locator(".message", { hasText: "probe top 0" }), "Reply in thread");
     const reply = reader.getByRole("textbox", { name: "Reply in thread" });
     await reply.fill("probe reply 1");
     await reply.press("Enter");
