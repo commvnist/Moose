@@ -3684,11 +3684,12 @@ const MessageList = memo(function MessageList({
       previous !== undefined &&
       !newDay &&
       m.replied === undefined &&
+      !message.call &&
       !previous.call &&
       previous.sender === message.sender &&
       (previous.webhook ?? null) === (message.webhook ?? null) &&
       message.serverTime - previous.serverTime < 300;
-    const canAct = maySend && !!message.ref;
+    const canAct = maySend && !!message.ref && !message.call;
     return (
       <Fragment key={message.id}>
         {newDay && (
@@ -3702,43 +3703,31 @@ const MessageList = memo(function MessageList({
           </div>
         )}
         <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
-        {message.call ? (
-          <CallLine
-            id={message.id}
-            note={message.call}
-            mine={message.sender === me}
-            name={label(sender)}
-            time={clock(message.serverTime)}
-            iso={new Date(message.serverTime * 1000).toISOString()}
-            full={full(message.serverTime)}
-            focused={message.id === focused}
-            last={message.id === lastCall}
-          />
-        ) : (
-          <MessageRow
-            shown={m}
-            name={webhook ? webhook.name : label(sender)}
-            address={webhook ? undefined : sender?.address}
-            mark={webhook ? "webhook" : sender?.bot ? "bot" : undefined}
-            relayedBy={webhook ? label(sender) : undefined}
-            commandFor={message.commandFor ? (commandBot ? label(commandBot) : "a bot") : undefined}
-            repliedAs={webhookName(m.replied?.message, webhooks)}
-            grouped={grouped}
-            mentioned={mentionNames(m.text, members, roles)}
-            where={where}
-            canDelete={canDelete}
-            focused={message.id === focused}
-            replies={counts?.get(message.id) ?? 0}
-            pinned={pinned?.has(message.id) ?? false}
-            onThread={message.hash && !message.thread ? onThread : undefined}
-            onPin={message.hash ? onPin : undefined}
-            canReport={reportAs !== undefined && message.sender !== reportAs}
-            canAct={canAct}
-            canEdit={canAct && message.sender === me && message.webhook == null && !!m.text}
-            names={names}
-            actions={actions}
-          />
-        )}
+        <MessageRow
+          shown={m}
+          name={webhook ? webhook.name : label(sender)}
+          address={webhook ? undefined : sender?.address}
+          mark={webhook ? "webhook" : sender?.bot ? "bot" : undefined}
+          relayedBy={webhook ? label(sender) : undefined}
+          commandFor={message.commandFor ? (commandBot ? label(commandBot) : "a bot") : undefined}
+          repliedAs={webhookName(m.replied?.message, webhooks)}
+          grouped={grouped}
+          callMine={!!message.call && message.sender === me}
+          callLast={message.id === lastCall}
+          mentioned={mentionNames(m.text, members, roles)}
+          where={where}
+          canDelete={canDelete}
+          focused={message.id === focused}
+          replies={counts?.get(message.id) ?? 0}
+          pinned={pinned?.has(message.id) ?? false}
+          onThread={message.hash && !message.thread && !message.call ? onThread : undefined}
+          onPin={message.hash && !message.call ? onPin : undefined}
+          canReport={reportAs !== undefined && message.sender !== reportAs}
+          canAct={canAct}
+          canEdit={canAct && message.sender === me && message.webhook == null && !!m.text}
+          names={names}
+          actions={actions}
+        />
         </ErrorBoundary>
       </Fragment>
     );
@@ -3769,6 +3758,8 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     a.commandFor === b.commandFor &&
     a.repliedAs === b.repliedAs &&
     a.grouped === b.grouped &&
+    a.callMine === b.callMine &&
+    a.callLast === b.callLast &&
     a.dated === b.dated &&
     a.mentioned.length === b.mentioned.length &&
     a.mentioned.every((n, i) => n === b.mentioned[i]) &&
@@ -3858,6 +3849,10 @@ interface MessageRowProps {
   /// Follows a message from the same sender within five minutes, so shows
   /// no name or avatar of its own.
   grouped: boolean;
+  /// Of a message that stands for a call: whether it is this member's, and
+  /// the newest, which offers to call.
+  callMine?: boolean;
+  callLast?: boolean;
   /// Stands apart from its day's divider, so its time says the day too.
   dated?: boolean;
   /// The names its mentions show, from `mentionNames`.
@@ -3895,6 +3890,8 @@ const MessageRow = memo(function MessageRow({
   commandFor,
   repliedAs,
   grouped,
+  callMine,
+  callLast,
   dated,
   where,
   canDelete,
@@ -3926,6 +3923,18 @@ const MessageRow = memo(function MessageRow({
   const [revealed, setRevealed] = useState(false);
   const hidden = Boolean(shown.held) && !revealed;
   const sent = full(message.serverTime);
+  // Edited to say something else, it is a message like any other.
+  const line = message.call && !shown.edited && (
+    <CallLine
+      note={message.call}
+      mine={!!callMine}
+      name={name}
+      time={clock(message.serverTime)}
+      iso={new Date(message.serverTime * 1000).toISOString()}
+      full={sent}
+      last={!!callLast}
+    />
+  );
   return (
     <div
       className={["message", grouped && "grouped", message.mention && "mentioned", focused && "focused"].filter(Boolean).join(" ")}
@@ -3933,7 +3942,7 @@ const MessageRow = memo(function MessageRow({
       id={`message-${message.id}`}
       tabIndex={TAP_FOCUS}
     >
-      {grouped ? (
+      {line ? null : grouped ? (
         <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={sent} aria-label={sent}>
           {clock(message.serverTime)}
         </time>
@@ -3941,8 +3950,9 @@ const MessageRow = memo(function MessageRow({
         <Avatar name={name} of={address} />
       )}
       <div className="body">
+        {line}
         {shown.replied !== undefined && <RepliedTo replied={shown.replied} names={names} as={repliedAs} />}
-        {!grouped && (
+        {!grouped && !line && (
           <div className="meta">
             <strong>{name}</strong>
             {mark === "webhook" && (
@@ -3970,7 +3980,7 @@ const MessageRow = memo(function MessageRow({
             )}
           </p>
         )}
-        {!hidden && shown.text && (
+        {!hidden && !line && shown.text && (
           <div className={onlyEmoji(shown.text, emoji) ? "text jumbo" : "text"}>
             <Markdown text={shown.text} emoji={emoji} mentions={mentions} />
             {shown.edited && <small className="muted edited"> (edited)</small>}

@@ -15,7 +15,9 @@ doesn't exist.
   too.
 - **A missed call leaves a line in its conversation** and counts as
   unread, with a button to call back. People on 0.6.0 see it as a message
-  that says "Missed call". The server can't tell it from other messages.
+  that says "Missed call". It is encrypted like any message. The server
+  isn't told what it is, though it can guess from its timing, since it
+  sees who joins and leaves a call.
 - **The caller is told when a call is declined or not answered.** A direct
   call ends by itself about a minute after it started, if nobody answers.
 - **The microphone, speaker, camera and shared screen's quality can be

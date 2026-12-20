@@ -164,7 +164,9 @@ message Text {
   Command command = 41;
   // What became of a conversation's call, for which this text stands: its
   // body says the same in words, for apps that don't know the value. Sealed
-  // and sent as any text, so the server can't tell it from one.
+  // and sent as any text: the server isn't told what it is, though it can
+  // guess from its timing, since it sees who joins and leaves a call. An
+  // app shows a note only for a text of a conversation that is nothing more.
   CallNote call = 110;
 }
 

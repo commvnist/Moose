@@ -112,26 +112,22 @@ function Here({ name }: { name: string }) {
 /// The conversation's call, for the lines in its log to call back with.
 export const CallBack = createContext<CallPlace | null>(null);
 
-/// The line a call leaves in its conversation when it wasn't answered.
+/// What a message that stands for a call says in place of its text.
 export const CallLine = memo(function CallLine({
-  id,
   note,
   mine,
   name,
   time,
   iso,
   full,
-  focused,
   last,
 }: {
-  id: number;
   note: CallNote;
   mine: boolean;
   name: string;
   time: string;
   iso: string;
   full: string;
-  focused: boolean;
   /// The newest such line, which offers to call while the header offers
   /// no call to join and the bar no way back.
   last: boolean;
@@ -146,9 +142,9 @@ export const CallLine = memo(function CallLine({
       ? "You declined a call."
       : `${name} declined your call.`;
   return (
-    <div className={`call-line${missed && !mine ? " missed" : ""}${focused ? " focused" : ""}`} id={`message-${id}`} data-message={id}>
+    <div className={missed && !mine ? "call-line missed" : "call-line"}>
       {missed ? <PhoneMissedIcon size={16} /> : <PhoneOffIcon size={16} />}
-      <span title={text}>{text}</span>
+      <span>{text}</span>
       <time className="muted" dateTime={iso} title={full}>
         {time}
       </time>

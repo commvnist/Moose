@@ -78,6 +78,7 @@ import type {
   ConversationCall,
   Admission,
   CallEvent,
+  CallNote,
   Push,
   Badge,
   ChatMessage,
@@ -1835,6 +1836,27 @@ type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" 
   edit: NonNullable<ChatMessage["edit"]> | null;
 };
 
+/// What a note of a call says to apps that don't know it: the first is
+/// sent, and any is recognised. Keep old ones when the words change.
+const NOTE_WORDS: Record<CallNote, string[]> = { missed: ["Missed call"], declined: ["Declined your call"] };
+
+/// Whether `m`, marked as `note`, is nothing more than that. A mark is only
+/// its sender's word, and a note is shown in place of the message: one that
+/// says or carries anything else shows as the message it is.
+function isNote(where: string, m: ArrivedMessage, note: CallNote): boolean {
+  return (
+    // A conversation's key; a community is kept by its host alone.
+    where.includes("/") &&
+    NOTE_WORDS[note].includes(m.text) &&
+    m.attachments.length === 0 &&
+    !m.thread &&
+    !m.title &&
+    m.replyTo === null &&
+    m.webhook == null &&
+    !m.commandFor
+  );
+}
+
 /// A message the engine opened: shown, and kept if it is new here. Answers
 /// it as kept, or null when it was already here. One asked for by id goes
 /// beside the channel's pages, and isn't kept.
@@ -1857,7 +1879,7 @@ function received(
     held: event.held ?? null,
     ...(event.webhook != null ? { webhook: event.webhook } : {}),
     ...(event.commandFor ? { commandFor: event.commandFor } : {}),
-    ...(event.call ? { call: event.call } : {}),
+    ...(event.call && isNote(where, event, event.call) ? { call: event.call } : {}),
     attachments: event.attachments.map((a) => ({
       blob: a.blob,
       name: a.name,
@@ -7648,8 +7670,7 @@ async function serve(request: Request): Promise<unknown> {
       // As for any message: nothing goes to someone whose keys changed
       // until that is acknowledged.
       if (keyChangeIn(request.where)?.hold) return null;
-      // The words are for apps that don't know the note.
-      const text = request.note === "missed" ? "Missed call" : "Declined your call";
+      const text = NOTE_WORDS[request.note][0];
       s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note }), Date.now());
       afterSpace(spaceConn(hostOf(request.where))!, s);
       push();

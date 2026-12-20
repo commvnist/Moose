@@ -877,20 +877,24 @@ button.primary.accept {
 
 .call-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-8);
-  margin-top: var(--space-8);
-  padding: var(--space-4) var(--space-8);
-  border-radius: var(--corner-8);
+  gap: 0 var(--space-8);
   color: var(--muted);
   font-size: var(--text-sm);
   line-height: var(--line-sm);
-  white-space: nowrap;
 }
 
 .call-line > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: calc(100% - var(--space-24));
+  overflow-wrap: anywhere;
+}
+
+/* Nothing to do with a message shows nothing. */
+.message .message-actions:empty {
+  display: none;
 }
 
 /* As high as the words, so a line is as high with it as without, and the
@@ -915,10 +919,6 @@ button.primary.accept {
 
 .call-line.missed > span {
   font-weight: var(--strong);
-}
-
-.call-line.focused {
-  background: var(--chosen);
 }
 
 /* Settings › Voice: device pickers and the microphone test. */
