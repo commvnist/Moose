@@ -38,6 +38,8 @@ pub enum Purpose {
 }
 
 impl Purpose {
+    /// Part of every signature made so far: the protocol's own words, which
+    /// never follow the product's name (web/scripts/kept.mjs pins them).
     fn context(self) -> &'static [u8] {
         match self {
             Purpose::DeviceCertificate => b"comvoip.v1 device-certificate",
