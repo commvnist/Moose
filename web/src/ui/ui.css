@@ -20,6 +20,17 @@
   overflow-wrap: anywhere;
 }
 
+/* As wide as the column of buttons over them. */
+.dialog .actions:not(:has(> :nth-child(3))) > button {
+  min-width: var(--action);
+}
+
+/* A button for what stands over it, in the same column. */
+.dialog .aside {
+  display: flex;
+  margin-left: auto;
+}
+
 /* A button's words, and those it has while it works, in one place. */
 .words {
   display: grid;
@@ -362,6 +373,7 @@ button.surface-item.active:hover:not(:disabled) {
 
   .channel-header {
     gap: 0;
+    padding-block: var(--space-2);
     padding-right: var(--space-8);
   }
 

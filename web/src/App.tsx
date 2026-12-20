@@ -1536,6 +1536,7 @@ function JoinDialog({ host, code, onJoin, onClose }: { host: string; code: strin
           disabled={!preview}
           onAction={() => void join()}
           onCancel={cancel}
+          stops
         />
       </div>
     </Dialog>
@@ -2446,7 +2447,9 @@ function FriendName({
         {friend.name}
         {children}
       </strong>
-      <small className="muted">{friend.address}</small>
+      <small className="muted address" title={friend.address}>
+        {friend.address}
+      </small>
       {status && <small className="member-status">{status}</small>}
       {waiting && <small className="muted">{waiting}</small>}
     </span>
@@ -4525,7 +4528,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   };
   const banners = (
     <>
-      {open && <ConnectionBanner connection={open.connection} />}
+      {/* Without its messages yet, its page says so itself. */}
+      {open?.view?.community && <ConnectionBanner connection={open.connection} />}
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />

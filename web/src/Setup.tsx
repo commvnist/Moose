@@ -115,6 +115,7 @@ export function SaveRecoveryKey({ recovery, onClose }: { recovery: string; onClo
         <code className="recovery-key">{recovery}</code>
         <button
           type="button"
+          className="aside"
           onClick={() =>
             void navigator.clipboard?.writeText(recovery).then(
               () => setCopied(true),
@@ -238,7 +239,7 @@ function CallCheck({ host, voice, onClose }: { host: string; voice: { id: number
         ) : state === "failed" ? (
           <FormEnd action="Try again" onAction={start} disabled={busy} cancel="Skip" onCancel={done} />
         ) : (
-          <FormEnd action="Test a call" busy={testing && "Testing…"} disabled={busy} onAction={start} onCancel={onClose} />
+          <FormEnd action="Test a call" busy={testing && "Testing…"} disabled={busy} onAction={start} onCancel={onClose} stops />
         )}
       </div>
     </Dialog>

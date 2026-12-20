@@ -24,10 +24,12 @@ export function FormEnd({
   onAction,
   onCancel,
   cancel = "Cancel",
+  stops,
 }: {
   /// The main button, named for what it does: "Create channel", "Save".
   action: string;
-  /// The same while it is being done ("Saving…"), which holds both buttons.
+  /// The same while it is being done ("Saving…"), which holds both buttons,
+  /// "Cancel" only where it can't stop it.
   busy?: string | false | null;
   disabled?: boolean;
   /// What it does can't be taken back.
@@ -40,11 +42,13 @@ export function FormEnd({
   onAction?: () => void;
   onCancel?: () => void;
   cancel?: string;
+  /// Cancelling stops what is being done, so it can be pressed meanwhile.
+  stops?: boolean;
 }) {
   return (
     <div className="actions">
       {onCancel && (
-        <button type="button" onClick={onCancel} disabled={!!busy}>
+        <button type="button" onClick={onCancel} disabled={!!busy && !stops}>
           {cancel}
         </button>
       )}

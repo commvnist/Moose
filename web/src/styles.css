@@ -550,7 +550,7 @@ textarea:focus-visible {
 
 .count {
   margin-left: auto;
-  min-width: 1.125rem;
+  min-width: var(--space-16);
   padding: 0 var(--space-4);
   border-radius: var(--corner-full);
   background: var(--alert);
@@ -1527,13 +1527,14 @@ button.primary.danger {
 /* The buttons at the right of a dialog are one column: as wide as each
    other, whatever their words. */
 .dialog {
-  --action: 9rem;
+  --action: 9.25rem;
 }
 
 .dialog .field-row > :is(button, .button-like),
 .dialog .setting > :is(button, select),
 .dialog :is(.setting, .spread) > .row > button,
 .dialog .spread > button,
+.dialog .aside,
 .dialog .row:has(> input, > select) > button {
   min-width: var(--action);
 }
@@ -2520,7 +2521,7 @@ ul.reports {
 
 /* Rows reach past the headings by their own padding, so their pictures
    and buttons line up with what is above and below. */
-.friends-body .people {
+:is(.friends-body, .dialog-body, .surface-section) .people {
   margin-inline: calc(-1 * var(--space-8));
 }
 
@@ -2536,13 +2537,20 @@ ul.reports {
   font-weight: var(--strong);
 }
 
-/* A long address wraps rather than running under the buttons. */
+/* A long name wraps rather than running under the buttons; an address is
+   cut, and whole in its tooltip. */
 .people .who {
   flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.people .address {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Calls */
