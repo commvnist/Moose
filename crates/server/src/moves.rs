@@ -130,6 +130,7 @@ const TOO_SLOW: &str = "Copying this conversation from its server took too long.
 const PULL_TIMEOUT: Duration = Duration::from_secs(30);
 const FILE_TIMEOUT: Duration = Duration::from_secs(60);
 const _: () = assert!(FILE_TIMEOUT.as_secs() < LEASE_SECONDS as u64);
+const RENEWED_EVERY: Duration = Duration::from_secs(LEASE_SECONDS as u64 / 3);
 /// The most one answer may be: a page is at most 8 MiB, with framing.
 const PULL_BYTES: usize = 24 * 1024 * 1024;
 
@@ -231,6 +232,18 @@ struct CopyPlace {
 const PULLS: usize = 16;
 const PULLS_FROM_SLOW: usize = 4;
 const FILE_PLACES: u32 = 4;
+/// Answers read at once for copies their moves name, which land without a
+/// copy place: apart from everything else, so only other landings are ever
+/// before one. From hubs that used up a visit before, fewer, and apart from
+/// the rest. Files have their own: one may take `FILE_TIMEOUT`.
+const LANDING_PULLS: usize = 16;
+const LANDING_PULLS_FROM_SLOW: usize = 8;
+const LANDING_FILES: usize = 4;
+/// Of those, from one server, whichever landings they are for: each waits
+/// its turn for each answer, so that large landings don't hold up a small
+/// one, whoever had them made.
+const LANDING_PULLS_FROM_ONE: usize = 2;
+const LANDING_FILES_FROM_ONE: usize = 1;
 /// How far a hub may fall behind the slowest link during one visit before
 /// it counts as slow, and before the visit ends.
 pub(crate) const SLOW_AFTER: Duration = Duration::from_secs(5);
@@ -242,6 +255,58 @@ pub struct Pulls {
     slow: Semaphore,
     /// The hubs whose last copy or visit was answered quickly.
     proven: std::sync::Mutex<HashSet<Host>>,
+    landings: Landings,
+}
+
+/// The places for what copies read that land without a copy place.
+struct Landings {
+    quick: Semaphore,
+    slow: Semaphore,
+    files: Semaphore,
+    hubs: std::sync::Mutex<HashMap<Host, std::sync::Weak<LandingsFrom>>>,
+    /// The hubs that used up a landing's visit since they last landed one.
+    slowed: std::sync::Mutex<HashSet<Host>>,
+}
+
+/// One hub's turns among them.
+struct LandingsFrom {
+    pulls: Semaphore,
+    files: Semaphore,
+    slow: bool,
+}
+
+impl Landings {
+    /// What a landing's visit to `hub` takes its turns by.
+    fn from(&self, hub: &Host) -> Arc<LandingsFrom> {
+        let slow = self.slowed.lock().expect("slowed lock").contains(hub);
+        let mut hubs = self.hubs.lock().expect("landings lock");
+        if let Some(from) = hubs.get(hub).and_then(std::sync::Weak::upgrade)
+            && from.slow == slow
+        {
+            return from;
+        }
+        hubs.retain(|_, from| from.strong_count() > 0);
+        let from = Arc::new(LandingsFrom {
+            pulls: Semaphore::new(LANDING_PULLS_FROM_ONE),
+            files: Semaphore::new(LANDING_FILES_FROM_ONE),
+            slow,
+        });
+        hubs.insert(hub.clone(), Arc::downgrade(&from));
+        from
+    }
+
+    /// Notes whether `hub` used up a landing's visit.
+    fn note(&self, hub: &Host, slow: bool) {
+        let mut slowed = self.slowed.lock().expect("slowed lock");
+        if !slow {
+            slowed.remove(hub);
+        } else {
+            if slowed.len() >= 10_000 {
+                slowed.clear();
+            }
+            slowed.insert(hub.clone());
+        }
+    }
 }
 
 impl Pulls {
@@ -270,6 +335,13 @@ impl Default for Pulls {
             quick: Semaphore::new(PULLS),
             slow: Semaphore::new(PULLS_FROM_SLOW),
             proven: std::sync::Mutex::default(),
+            landings: Landings {
+                quick: Semaphore::new(LANDING_PULLS),
+                slow: Semaphore::new(LANDING_PULLS_FROM_SLOW),
+                files: Semaphore::new(LANDING_FILES),
+                hubs: std::sync::Mutex::default(),
+                slowed: std::sync::Mutex::default(),
+            },
         }
     }
 }
@@ -294,6 +366,8 @@ pub(crate) enum Pace {
     New,
     /// To one that kept a visit waiting.
     Slow,
+    /// A copy its move names, landing without a copy place.
+    Landing,
 }
 
 impl Pace {
@@ -302,7 +376,7 @@ impl Pace {
         match self {
             Pace::New => SLOW_AFTER,
             Pace::Log => LOG_WITHIN,
-            Pace::Copy | Pace::Quick | Pace::Slow => VISIT,
+            Pace::Copy | Pace::Quick | Pace::Slow | Pace::Landing => VISIT,
         }
     }
 }
@@ -316,6 +390,10 @@ pub(crate) struct Visit {
     /// The one file a hub's replicas fetch at a time, and the one those
     /// charged to an account do.
     files: Vec<Arc<Semaphore>>,
+    /// Its hub's turns, for a landing, and how long it waited for those of
+    /// files.
+    landing: Option<Arc<LandingsFrom>>,
+    queued: std::sync::Mutex<Duration>,
 }
 
 impl Visit {
@@ -325,7 +403,49 @@ impl Visit {
             waited: std::sync::Mutex::default(),
             answered: AtomicBool::new(false),
             files,
+            landing: None,
+            queued: std::sync::Mutex::default(),
         })
+    }
+
+    /// A visit to `hub` for a copy that lands without a copy place.
+    fn landing(pulls: &Pulls, hub: &Host) -> Arc<Self> {
+        Arc::new(Self {
+            pace: Pace::Landing,
+            waited: std::sync::Mutex::default(),
+            answered: AtomicBool::new(false),
+            files: Vec::new(),
+            landing: Some(pulls.landings.from(hub)),
+            queued: std::sync::Mutex::default(),
+        })
+    }
+
+    /// A landing's turn for one answer, or for a file: its hub's, then one
+    /// of all. `None` once it waited a visit's time for files' turns: the
+    /// conversation lands without those, which are fetched later.
+    async fn turn<'a>(
+        &'a self,
+        landings: &'a Landings,
+        file: bool,
+    ) -> Option<[tokio::sync::SemaphorePermit<'a>; 2]> {
+        let from = self.landing.as_ref()?;
+        let (own, all) = if file {
+            (&from.files, &landings.files)
+        } else if from.slow {
+            (&from.pulls, &landings.slow)
+        } else {
+            (&from.pulls, &landings.quick)
+        };
+        // Never closed.
+        let both = async { Some([own.acquire().await.ok()?, all.acquire().await.ok()?]) };
+        if !file {
+            return both.await;
+        }
+        let queued = *self.queued.lock().expect("visit lock");
+        let began = tokio::time::Instant::now();
+        let turn = tokio::time::timeout(VISIT.saturating_sub(queued), both).await;
+        *self.queued.lock().expect("visit lock") += began.elapsed();
+        turn.ok()?
     }
 
     /// How long the hub kept this visit waiting so far.
@@ -359,8 +479,15 @@ impl Visit {
         if self.over() {
             return Err(late());
         }
+        let _turn = match self.pace {
+            Pace::Landing => {
+                let turn = self.turn(&pulls.landings, places == FILE_PLACES).await;
+                Some(turn.ok_or_else(late)?)
+            }
+            _ => None,
+        };
         let _places = match self.pace {
-            Pace::Copy | Pace::Log => None,
+            Pace::Copy | Pace::Log | Pace::Landing => None,
             Pace::Quick => Some(pulls.quick.acquire_many(places).await),
             Pace::New | Pace::Slow => Some(pulls.slow.acquire_many(places).await),
         };
@@ -418,6 +545,14 @@ impl Source {
     fn again(&self) -> Source {
         Source {
             visit: Some(Visit::new(Pace::Copy, Vec::new())),
+            ..self.at(self.from.clone(), self.space)
+        }
+    }
+
+    /// The same copy, landing without a copy place.
+    fn landing(&self, pulls: &Pulls) -> Source {
+        Source {
+            visit: Some(Visit::landing(pulls, &self.from)),
             ..self.at(self.from.clone(), self.space)
         }
     }
@@ -832,7 +967,8 @@ async fn begin(
             }));
     };
     let source = Source { id, ..source };
-    tokio::spawn(run(app.clone(), source, place, account.to_vec()));
+    let account = account.to_vec();
+    tokio::spawn(run(app.clone(), source, Some(place), account, false));
     Ok(Asked {
         id,
         stage: Stage::Copying,
@@ -941,8 +1077,8 @@ async fn lacks_now(app: &App, id: u64, from: &Host) -> Result<bool, Failure> {
 /// Takes over copying space `id` if its copier stopped and a copy may
 /// start here now.
 pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
-    let held: Option<(Vec<u8>, Option<String>)> = sqlx::query_as(
-        "SELECT creator, moved_from FROM spaces
+    let held: Option<(Vec<u8>, Option<String>, bool)> = sqlx::query_as(
+        "SELECT creator, moved_from, copied_at IS NOT NULL OR ready_at IS NOT NULL FROM spaces
          WHERE id = $1 AND NOT landed AND NOT (replica AND copied_at IS NOT NULL)
            AND (progress_at IS NULL OR progress_at < now() - make_interval(secs => $2))",
     )
@@ -950,15 +1086,16 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
     .bind(f64::from(LEASE_SECONDS))
     .fetch_optional(&app.pool)
     .await?;
-    let Some((account, from)) = held else {
+    let Some((account, from, complete)) = held else {
         return Ok(());
     };
     let from = from
         .and_then(|from| Host::parse(&from).ok())
         .ok_or_else(|| ServerError::Corrupt(format!("space {id} moves from a bad domain")))?;
-    let Some(place) = copy_place(app, &account, &from, true) else {
+    let place = copy_place(app, &account, &from, true);
+    if place.is_none() && !complete {
         return Ok(());
-    };
+    }
     let copier: [u8; 16] = crate::random_bytes();
     // A complete replica is the replica follower's (replicas.rs).
     let claimed: Option<(String, i64, bool, Option<Vec<u8>>)> = sqlx::query_as(
@@ -984,7 +1121,7 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
             grant: grant.and_then(|g| Signed::decode(g.as_slice()).ok()),
             visit: None,
         };
-        tokio::spawn(run(app.clone(), source, place, account));
+        tokio::spawn(run(app.clone(), source, place, account, complete));
     }
     Ok(())
 }
@@ -1228,8 +1365,25 @@ async fn pull_held<T: comvoip_proto::Message + Default>(
     copied: &Copied,
     path: &str,
 ) -> Result<T, Copying> {
-    progress(app, source, copied).await?;
-    Ok(pull(app, source, path).await?)
+    Ok(holding(app, source, copied, pull(app, source, path)).await??)
+}
+
+/// Does `work` for the copier, its lease renewed first and for as long as
+/// the work waits its turn.
+async fn holding<T>(
+    app: &App,
+    source: &Source,
+    copied: &Copied,
+    work: impl Future<Output = T>,
+) -> Result<T, Copying> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        progress(app, source, copied).await?;
+        tokio::select! {
+            done = &mut work => return Ok(done),
+            () = tokio::time::sleep(RENEWED_EVERY) => {}
+        }
+    }
 }
 
 /// Stores one entry of the copy, as it came, and what it removes.
@@ -1256,11 +1410,21 @@ async fn store_entry(
 /// `place`, one of the process's copy places, for `account`. Once its hub
 /// kept it waiting too long while others wait for a place, it leaves its own
 /// to them, and goes on from what is stored when its turn comes again.
-async fn run(app: Arc<App>, source: Source, place: CopyPlace, account: Vec<u8>) {
+///
+/// One that was `complete` once waits for no place: until its move names it
+/// it reads only its log, and then it is the conversation, closed to
+/// everyone until it lands, which reads what it lacks in turns of its own
+/// ([`Landings`]).
+async fn run(
+    app: Arc<App>,
+    source: Source,
+    mut place: Option<CopyPlace>,
+    account: Vec<u8>,
+    mut complete: bool,
+) {
     let mut unreachable_since: Option<Instant> = None;
-    let mut place = Some(place);
     loop {
-        if place.is_none() {
+        if place.is_none() && !complete {
             place = wait_for_place(&app, &source, &account).await;
             if place.is_none() {
                 tracing::info!(from = %source.from, space = source.id, "a copy landed, was dropped or was taken over elsewhere; its copier here stops");
@@ -1268,7 +1432,7 @@ async fn run(app: Arc<App>, source: Source, place: CopyPlace, account: Vec<u8>) 
             }
         }
         let source = source.again();
-        let refusal = match copy(&app, &source, &mut place, &account).await {
+        let refusal = match copy(&app, &source, &mut place, &mut complete).await {
             Ok(()) => return,
             Err(Copying::Unreachable(e)) => {
                 let visit = source.visit.as_ref().expect("set above");
@@ -1279,9 +1443,11 @@ async fn run(app: Arc<App>, source: Source, place: CopyPlace, account: Vec<u8>) 
                 let since = *unreachable_since.get_or_insert_with(Instant::now);
                 if since.elapsed() <= app.config.move_wait {
                     tracing::info!(error = %e, from = %source.from, space = source.id, "a conversation's hub couldn't be read; trying again in 5 seconds");
-                    if others_wait(&app) {
+                    let gives_up = others_wait(&app);
+                    if gives_up {
                         place = None;
-                    } else if !slow {
+                    }
+                    if !slow && (complete || !gives_up) {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                     continue;
@@ -1517,22 +1683,29 @@ impl Copied {
     }
 }
 
-/// One copy, from what is stored here so far to the move landing.
+/// One copy, from what is stored here so far to the move landing: without a
+/// place, what was `complete` before takes no more than its log until then.
 async fn copy(
     app: &Arc<App>,
     source: &Source,
     place: &mut Option<CopyPlace>,
-    account: &[u8],
+    complete: &mut bool,
 ) -> Result<(), Copying> {
     let mut copied = load(app, source.id).await?;
-    pass(app, source, &mut copied).await?;
-    fetch_lacked(app, source, &mut copied).await?;
-    if source
-        .visit
-        .as_ref()
-        .is_some_and(|v| v.waited() < SLOW_AFTER)
-    {
-        app.pulls.prove(&source.from, true);
+    if place.is_some() {
+        pass(app, source, &mut copied).await?;
+        fetch_lacked(app, source, &mut copied).await?;
+        if source
+            .visit
+            .as_ref()
+            .is_some_and(|v| v.waited() < SLOW_AFTER)
+        {
+            app.pulls.prove(&source.from, true);
+        }
+    } else {
+        // No bound of an incomplete copy applies to it.
+        copied.complete = true;
+        pass_log(app, source, &mut copied).await?;
     }
     // Marked complete, unless its answer was withdrawn (`give_up`), which
     // is never given again: a kept copy's week ([`keep`]) counts from its
@@ -1551,6 +1724,7 @@ async fn copy(
         return Err(Copying::Stopped);
     }
     copied.complete = true;
+    *complete = true;
     if source.replica {
         // Served from now on, read-only, and followed by whichever
         // process's follower takes its lease, let go here (replicas.rs).
@@ -1583,7 +1757,7 @@ async fn copy(
         }
         tokio::time::sleep(POLL).await;
         // Waiting for its move it needs no place, but to take more than
-        // its log; it has one again before it lands.
+        // its log before that.
         if others_wait(app) {
             *place = None;
         }
@@ -1594,13 +1768,18 @@ async fn copy(
             pass_log(app, source, &mut copied).await?;
         }
     }
+    let last = match place {
+        Some(_) => source.again(),
+        None => source.landing(&app.pulls),
+    };
+    let landed = finish(app, &last, &mut copied, 0).await;
     if place.is_none() {
-        *place = wait_for_place(app, source, account).await;
-        if place.is_none() {
-            return Err(Copying::Stopped);
+        let over = last.visit.as_ref().is_some_and(|v| v.over());
+        if landed.is_ok() || over {
+            app.pulls.landings.note(&source.from, over);
         }
     }
-    finish(app, &source.again(), &mut copied, 0).await
+    landed
 }
 
 /// Lands a copy its move names: takes the last of what the old hub stored,
@@ -2222,16 +2401,18 @@ pub(crate) async fn fetch_missing(
         };
         after = last.message;
         for blob in &missing {
-            match copied {
-                Some(copied) => progress(app, source, copied).await?,
+            let fetched = fetch_file(app, source, blob, named);
+            let fetched = match copied {
+                Some(copied) => holding(app, source, copied, fetched).await??,
                 None => {
                     sqlx::query("UPDATE spaces SET progress_at = now() WHERE id = $1")
                         .bind(i(source.id))
                         .execute(&app.pool)
                         .await?;
+                    fetched.await?
                 }
-            }
-            if let Some(why) = fetch_file(app, source, blob, named).await? {
+            };
+            if let Some(why) = fetched {
                 let file: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
                 tracing::warn!(?why, from = %source.from, space = source.id, message = blob.message, file, "a copied message still lacks one of its files");
                 if let Lack::There(_) = why {
@@ -2938,6 +3119,29 @@ pub async fn check_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn one_hub_s_landings_leave_turns_to_another_s_and_wait_briefly_for_files() {
+        let pulls = Pulls::default();
+        let [busy, other] = ["busy.example", "other.example"].map(|h| Host::parse(h).unwrap());
+        let visits: Vec<_> = (0..4).map(|_| Visit::landing(&pulls, &busy)).collect();
+        let landings = &pulls.landings;
+        let _first = visits[0].turn(landings, false).await.unwrap();
+        let _second = visits[1].turn(landings, false).await.unwrap();
+        let third = visits[2].turn(landings, false);
+        let soon = Duration::from_secs(60);
+        assert!(tokio::time::timeout(soon, third).await.is_err());
+        let theirs = Visit::landing(&pulls, &other);
+        let turn = tokio::time::timeout(soon, theirs.turn(landings, false));
+        assert!(turn.await.unwrap().is_some());
+
+        let _file = visits[0].turn(landings, true).await.unwrap();
+        let began = tokio::time::Instant::now();
+        for _ in 0..2 {
+            assert!(visits[3].turn(landings, true).await.is_none());
+        }
+        assert!(began.elapsed() < 2 * VISIT);
+    }
 
     /// Whether a visit at `pace`, which its hub kept waiting for `waited`
     /// already, gets an answer.
