@@ -1709,9 +1709,13 @@ impl Delivery {
         // publishes none here, and the next sweep leaves it alone.
         let swept = community
             .with_member_devices(|devices| async move {
-                sqlx::query_as::<_, (Vec<u8>, bool)>(
-                    "DELETE FROM key_packages WHERE space = $2 AND device_key <> ALL($1)
-                     RETURNING package, last_resort AND NOT call",
+                // One package a device comes back: a device may hold a hundred
+                // more, 16 KiB each.
+                sqlx::query_scalar::<_, Vec<u8>>(
+                    "WITH swept AS
+                       (DELETE FROM key_packages WHERE space = $2 AND device_key <> ALL($1)
+                        RETURNING package, last_resort AND NOT call AS names_owner)
+                     SELECT package FROM swept WHERE names_owner",
                 )
                 .bind(devices)
                 .bind(sp(community))
@@ -1719,8 +1723,7 @@ impl Delivery {
                 .await
             })
             .await?;
-        let last_resort = swept.iter().filter(|(_, last_resort)| *last_resort);
-        for (n, (package, _)) in last_resort.enumerate() {
+        for (n, package) in swept.iter().enumerate() {
             // A connection that falls behind on these closes too: after many
             // left at once, they are told in turns.
             if n > 0 && n % SWEPT_AT_ONCE == 0 {

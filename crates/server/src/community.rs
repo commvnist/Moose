@@ -2061,8 +2061,9 @@ impl CommunityService {
     /// document lists devices without their say, but a device signs its key
     /// packages and they name the member it belongs to: so the packages it
     /// published here decide, not who listed it first, which would keep
-    /// someone out whose devices were listed before they joined. A device
-    /// with none here is taken as listed.
+    /// someone out whose devices were listed before they joined. They decide
+    /// for someone who left too, or their devices could be taken while they
+    /// are out. A device with none here is taken as listed.
     ///
     /// The device's own word also counts: `session`, the identity and the
     /// device that submit the entry, may list itself.
@@ -2101,13 +2102,7 @@ impl CommunityService {
         };
         for listed in &member.identity.document().devices {
             let device = &listed.device_key;
-            if c.members.get(was).is_some_and(|m| lists(m, device))
-                || session == (is, device)
-                || !next
-                    .members
-                    .iter()
-                    .any(|(o, m)| o != is && lists(m, device))
-            {
+            if c.members.get(was).is_some_and(|m| lists(m, device)) || session == (is, device) {
                 continue;
             }
             let package: Option<Vec<u8>> = sqlx::query_scalar(

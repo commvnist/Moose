@@ -1499,3 +1499,82 @@ async fn a_device_lists_itself_though_its_packages_name_who_had_it_before() {
     let entry = laptop_client.entry(&bob.identity, lists(document)).await;
     laptop_client.submit(entry).await.unwrap();
 }
+
+/// Listed by another member before they first connected, with packages of
+/// their own here since.
+#[tokio::test]
+async fn devices_a_member_listed_first_come_back_with_their_owner() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client
+        .entry(&owner.identity, invite(b"welcome"))
+        .await;
+    owner_client.submit(entry).await.unwrap();
+    let (alice, mallory) = (Person::new(), Person::new());
+    let phone = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::generate(),
+    };
+    let devices = [alice.device.public(), phone.device.public()];
+    let mut client = member_with_packages(&server, &mallory).await;
+    let taking = lists(listing(
+        &mallory,
+        2,
+        &[mallory.device.public(), devices[0], devices[1]],
+    ));
+    let entry = client.entry(&mallory.identity, taking).await;
+    client.submit(entry).await.unwrap();
+
+    let document = listing(&alice, 1, &devices);
+    let joining = || {
+        Change::Join(pb::Join {
+            invite_code: b"welcome".to_vec(),
+            identity_document: Some(document.clone()),
+            ..Default::default()
+        })
+    };
+    let (mut laptop, _) = Client::login_with(&server, &alice, document.clone()).await;
+    let entry = laptop.entry(&alice.identity, joining()).await;
+    laptop.submit(entry).await.unwrap();
+    let (mut other, _) = Client::login_with(&server, &phone, document.clone()).await;
+    let publish = pb::PublishKeyPackages {
+        packages: vec![],
+        last_resort: device(&phone).last_resort_key_package().unwrap(),
+        call: false,
+    };
+    other
+        .request(Request::PublishKeyPackages(publish))
+        .await
+        .unwrap();
+
+    let entry = laptop
+        .entry(&alice.identity, Change::Leave(pb::Leave {}))
+        .await;
+    laptop.submit(entry).await.unwrap();
+    let entry = laptop.entry(&alice.identity, joining()).await;
+    laptop.submit(entry).await.unwrap();
+}
+
+/// While someone is out of the community, their packages still name them.
+#[tokio::test]
+async fn the_devices_of_someone_who_left_cannot_be_listed_by_another() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client
+        .entry(&owner.identity, invite(b"welcome"))
+        .await;
+    owner_client.submit(entry).await.unwrap();
+    let (alice, mallory) = (Person::new(), Person::new());
+    let mut alice_client = member_with_packages(&server, &alice).await;
+    let mut client = member_with_packages(&server, &mallory).await;
+    let entry = alice_client
+        .entry(&alice.identity, Change::Leave(pb::Leave {}))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+
+    let devices = [mallory.device.public(), alice.device.public()];
+    let entry = client
+        .entry(&mallory.identity, lists(listing(&mallory, 2, &devices)))
+        .await;
+    let refused = client.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+}
