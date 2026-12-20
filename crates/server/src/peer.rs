@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
+use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::servers::NoKey;
 use crate::{App, community};
@@ -154,6 +155,33 @@ pub struct PeerHeader {
     ip: IpAddr,
 }
 
+/// The server a request says it is from, which nothing shows yet.
+pub fn named(headers: &HeaderMap) -> Option<Host> {
+    let value = headers.get(HEADER)?.to_str().ok()?;
+    Host::parse(value.split(' ').next()?).ok()
+}
+
+/// The key of `server`, which a request from `ip` names, by its card, read
+/// again with `again`. Only a server of this one's network, or one a space
+/// here has dealings with, is no stranger: others' names never keep it
+/// waiting, not after a restart either.
+pub async fn key_of(
+    app: &App,
+    server: &Host,
+    again: bool,
+    ip: IpAddr,
+) -> Result<Result<PublicKey, NoKey>, ServerError> {
+    if app.network.lists(server) {
+        return Ok(app.peers.key_known(server, again).await);
+    }
+    match app.peers.key_for(server, again, ip).await {
+        Err(NoKey::Limited(_)) if app.spaces.deal_with(server).await? => {
+            Ok(app.peers.key_known(server, again).await)
+        }
+        read => Ok(read),
+    }
+}
+
 impl PeerHeader {
     pub fn read(headers: &HeaderMap, ip: IpAddr) -> Result<PeerHeader, Failure> {
         let malformed =
@@ -196,20 +224,7 @@ impl PeerHeader {
 
     /// The sender's key as its card gives it, read again with `again`.
     async fn key(&self, app: &App, again: bool) -> Result<PublicKey, Failure> {
-        // A server this one's network lists is no stranger.
-        let read = if app.network.lists(&self.from) {
-            app.peers.key_known(&self.from, again).await
-        } else {
-            match app.peers.key_for(&self.from, again, self.ip).await {
-                // Nor is one that a space here has dealings with: names made
-                // up elsewhere never keep it waiting, not after a restart
-                // either.
-                Err(NoKey::Limited(_)) if app.spaces.deal_with(&self.from).await? => {
-                    app.peers.key_known(&self.from, again).await
-                }
-                read => read,
-            }
-        };
+        let read = key_of(app, &self.from, again, self.ip).await?;
         read.map_err(|e| match e {
             NoKey::Unread(e) => unknown(&e.to_string()),
             NoKey::Limited(wait) => Failure::limited(wait),

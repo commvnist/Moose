@@ -164,12 +164,8 @@ pub async fn redeem(
     }
     // Both checks to come need the card of the server it names as its
     // issuer, so it is read here, within what may wait for one.
-    let issuers_key = async |again| {
-        let read = if again || app.network.lists(&issuer) {
-            app.peers.key_known(&issuer, again).await
-        } else {
-            app.peers.key_for(&issuer, false, ip).await
-        };
+    let issuers_key = async |again| -> Result<PublicKey, Failure> {
+        let read = crate::peer::key_of(&app, &issuer, again, ip).await?;
         read.map_err(|e| match e {
             NoKey::Limited(wait) => Failure::limited(wait),
             NoKey::Unread(e) => unavailable(&e.to_string()),

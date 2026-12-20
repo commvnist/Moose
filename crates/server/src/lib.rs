@@ -197,10 +197,8 @@ pub struct App {
     /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
     /// more than 128 MiB.
     pub assembling: Arc<tokio::sync::Semaphore>,
-    /// Places for reading a large relayed request's body
-    /// (`relay::RELAY_BODIES`), apart from `assembling`, one per network
-    /// (`community::site`).
-    pub relay_bodies: Arc<Places<String>>,
+    /// The homes whose members were relayed here lately, and from where.
+    pub homes: Arc<relay::Homes>,
     /// Relayed requests waiting for others' large replies to be sent, per
     /// network they come from (`community::site`): each holds a place of
     /// those under way (`requests::MOST`) meanwhile.
@@ -208,6 +206,9 @@ pub struct App {
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
     pub move_checks: Arc<Places<comvoip_core::address::Host>>,
+    /// Relayed requests to join a call, by the home that relays them: each
+    /// waits for LiveKit, which may be down.
+    pub relay_joins: Arc<Places<comvoip_core::address::Host>>,
     /// The identities assembling a commit now: one each.
     pub assembling_by: std::sync::Mutex<std::collections::HashSet<comvoip_core::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
@@ -377,9 +378,10 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
         open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
         assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
-        relay_bodies: Places::new(relay::RELAY_BODIES_PER_NETWORK, relay::RELAY_BODIES),
+        homes: Arc::default(),
         relay_waits: Places::new(relay::WAITING_OF_ONE, relay::WAITING),
         move_checks: Places::new(moves::CHECKS_AT_ONE, moves::CHECKS),
+        relay_joins: Places::new(relay::JOINS_OF_ONE, relay::JOINS),
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -427,6 +429,7 @@ pub fn router(app: Arc<App>) -> Router {
         requests::MOST,
         app.config.behind_proxy,
         app.allowances.clone(),
+        app.homes.clone(),
     );
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))

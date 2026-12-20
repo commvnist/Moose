@@ -61,26 +61,25 @@ pub const SIGNED_WITHIN: u64 = 300;
 /// The largest relayed request: a whole commit, as a connection assembles
 /// one from parts, with the signatures and document around it.
 pub const MAX_RELAYED_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 256 * 1024;
-/// Bodies past this take one of the places kept for large relayed bodies
-/// (`App::relay_bodies`) while they are read, so large ones are few at
-/// once.
+/// Bodies past this count apart from others while they are held
+/// (`requests::Most::bytes_relayed`): whose they are shows only once all of
+/// one is read.
 pub(crate) const SMALL_BODY: usize = 1024 * 1024;
 /// Relayed requests that may wait for others' large replies at once, from
 /// one network (`community::site`) and in all.
 pub const WAITING_OF_ONE: usize = 100;
 pub const WAITING: usize = 1000;
-/// Large relayed bodies read at once, per process: apart from the places
-/// members' own connections assemble commits in, so relaying servers
-/// can't take those.
-pub const RELAY_BODIES: usize = 4;
-/// Large relayed bodies read at once from one network. A body's sender
-/// is verified only once the body is read, so any network can name a
-/// server with a card while it sends one slowly: it holds this many
-/// places at most, leaving the rest to other networks' servers.
-pub const RELAY_BODIES_PER_NETWORK: usize = 1;
+/// Relayed requests to join a call that may wait for LiveKit at once, from
+/// one home and in all.
+pub const JOINS_OF_ONE: usize = 20;
+pub const JOINS: usize = 200;
+/// How long a home is known by the network it relayed a member from.
+const HOME_KNOWN: Duration = Duration::from_secs(24 * 3600);
+/// Homes known at once, and networks of each: those used last.
+const HOMES: usize = 10_000;
+const HOME_SITES: usize = 8;
 /// How long a relayed body may take to arrive, beyond the time its length
-/// needs on the slowest link: a sender trickling it holds its place no
-/// longer.
+/// needs on the slowest link.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
 /// How often a stream with nothing to say says it is alive.
 pub const KEEPALIVE: Duration = Duration::from_secs(20);
@@ -217,6 +216,39 @@ pub struct ToDevice {
     pub held: Option<Held>,
 }
 
+/// Homes that relayed a request of a member here, and the networks they did
+/// so from: what a request says of its sender is taken from there, until
+/// its signature is checked.
+#[derive(Default)]
+pub struct Homes(Mutex<HashMap<Host, Vec<(String, Instant)>>>);
+
+impl Homes {
+    /// Whether `home` relayed a member from `site` in the last day.
+    pub fn know(&self, home: &Host, site: &str) -> bool {
+        let homes = self.0.lock().expect("homes lock");
+        let sites = homes.get(home).into_iter().flatten();
+        let mut theirs = sites.filter(|(known, _)| known == site);
+        theirs.any(|(_, at)| at.elapsed() < HOME_KNOWN)
+    }
+
+    fn note(&self, home: &Host, site: String, now: Instant) {
+        let mut homes = self.0.lock().expect("homes lock");
+        if homes.len() >= HOMES && !homes.contains_key(home) {
+            let last = |sites: &[(String, Instant)]| sites.iter().map(|(_, at)| *at).max();
+            let oldest = homes.iter().min_by_key(|(_, sites)| last(sites));
+            if let Some(oldest) = oldest.map(|(home, _)| home.clone()) {
+                homes.remove(&oldest);
+            }
+        }
+        let sites = homes.entry(home.clone()).or_default();
+        sites.retain(|(known, _)| *known != site);
+        if sites.len() >= HOME_SITES {
+            sites.remove(0);
+        }
+        sites.push((site, now));
+    }
+}
+
 fn unsigned(cause: &str) -> Failure {
     peer::refused(
         StatusCode::UNAUTHORIZED,
@@ -268,17 +300,6 @@ async fn relayed(
             "That's too large to send.",
         ));
     }
-    let _place = if length > SMALL_BODY {
-        Some(app.relay_bodies.take(community::site(ip)).ok_or_else(|| {
-            Failure::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                ErrorCode::RateLimited,
-                "The server is taking in other large changes. The app will try again in a moment.",
-            )
-        })?)
-    } else {
-        None
-    };
     let within = BODY_WITHIN
         + Duration::from_secs(length as u64 / app.config.slowest_link_bytes_per_second.max(1));
     let body = tokio::time::timeout(within, axum::body::to_bytes(body, length))
@@ -371,6 +392,7 @@ async fn relayed(
     if !fresh {
         return Err(unsigned("a relayed request taken before"));
     }
+    app.homes.note(&peer, community::site(ip), Instant::now());
     Ok(Relayed {
         service,
         server: peer,
@@ -400,7 +422,8 @@ pub async fn submit(
             "A conversation is opened through its stream.",
         ));
     }
-    let reply = gateway::answer_relayed(&app, &r.service, &r.session, r.ip, r.frame).await;
+    let from = (&r.server, r.ip);
+    let reply = gateway::answer_relayed(&app, &r.service, &r.session, from, r.frame).await;
     Ok(peer::answer_bytes(reply))
 }
 
