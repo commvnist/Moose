@@ -3944,6 +3944,16 @@ impl Meddler {
         }
     }
 
+    /// Claims the group as if to start it again.
+    async fn claim_restart(&mut self, group: u64) {
+        let claim = pb::ClaimCommit {
+            group,
+            head_sequence: self.raw.head().await.sequence,
+            restart_at: self.commits(group, 0).await.epoch,
+        };
+        let _ = self.raw.request(Request::ClaimCommit(claim)).await;
+    }
+
     /// Replaces the group by one that no device can join.
     async fn replace_by_nothing(&mut self, channel: u64) {
         let epoch = self.commits(channel, 0).await.epoch;
@@ -4120,6 +4130,9 @@ async fn a_member_replacing_the_group_by_nothing_silences_it_a_minute_at_most_ea
         let mut secs = 0;
         while !bob_peer.heard(&text) {
             assert!(secs < 75, "round {round}: silent after {secs} s");
+            if secs == 55 {
+                meddler.claim_restart(general).await;
+            }
             pass(&mut owner_peer, &mut bob_peer, 5).await;
             secs += 5;
         }

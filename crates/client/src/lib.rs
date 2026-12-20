@@ -677,10 +677,9 @@ enum Pending {
         slot: Id,
         head: u64,
     },
-    /// Taking the slot's group to start it again at epoch `at`.
+    /// Taking the slot's group to start it again.
     RestartLease {
         slot: Id,
-        at: u64,
     },
     Groups,
     History {
@@ -997,9 +996,9 @@ struct Slot {
     lease: Option<u64>,
     /// Another device holds the claim: not tried for again before then.
     lease_held_until: Option<u64>,
-    /// The server was asked for the group, to start it again at this epoch,
-    /// and this device may do so from this time on.
-    restart_claim: Option<(u64, u64)>,
+    /// The server was asked for the group, to start it again, and this
+    /// device may do so from this time on.
+    restart_from: Option<u64>,
     /// A commit the server gave names this log head, past this device's;
     /// the log was fetched again this many times for it, and is fetched
     /// next (or the server taken for hiding) at this time.
@@ -3824,8 +3823,8 @@ impl Engine {
                 s.again = true;
                 self.idle(slot);
             }
-            (Pending::RestartLease { slot, at }, Reply::CommitLease(lease)) => {
-                self.restart_claimed(slot, at, lease.other);
+            (Pending::RestartLease { slot }, Reply::CommitLease(lease)) => {
+                self.restart_claimed(slot, lease.other);
             }
             (Pending::Groups, Reply::Groups(groups)) => self.named(groups),
             (Pending::Upload { handle }, Reply::UploadReady(u)) => {
@@ -4207,7 +4206,7 @@ impl Engine {
             // A server from before such claims, or nothing to claim any
             // more: the group is looked at again, and the server orders
             // one start of it whoever claims.
-            Pending::RestartLease { slot, at } => self.restart_claimed(slot, at, false),
+            Pending::RestartLease { slot } => self.restart_claimed(slot, false),
             // Entries wait meanwhile: asked again after a pause that
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).

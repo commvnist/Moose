@@ -94,9 +94,14 @@ impl Restarts {
         self.last_ms + RESTART_WAITS_MS[self.count.min(RESTART_WAITS_MS.len() - 1)]
     }
 
+    /// Whether this device started the group lately.
+    fn lately(&self, now: u64) -> bool {
+        self.count > 0 && now < self.last_ms + RESTARTS_FORGOTTEN_MS
+    }
+
     /// Counts a start at `now`, or says when the next may be.
     fn start(&mut self, now: u64) -> Result<(), u64> {
-        if self.count > 0 && now >= self.last_ms + RESTARTS_FORGOTTEN_MS {
+        if !self.lately(now) {
             self.count = 0;
         }
         let at = self.next();
@@ -206,6 +211,7 @@ impl Engine {
             out.started = 0;
             out.start_at = None;
             out.look_at = None;
+            s.restart_from = None;
         }
     }
 
@@ -474,8 +480,11 @@ impl Engine {
 
     /// Whether this device starts the slot's group again now, at epoch
     /// `at`: once the server told it that no other device is doing so. One
-    /// that is gets a minute, once; then this device starts it all the
-    /// same, and the server orders one group.
+    /// that is gets a minute, once until a group holds this device again,
+    /// whatever epochs pass meanwhile; then this device starts it all the
+    /// same, and the server orders one group. After a start within the last
+    /// hour it asks for nothing: a member who keeps replacing the group
+    /// could claim it each time as well, and double every wait.
     pub(crate) fn claim_restart(&mut self, slot: Id, at: u64) -> Turn {
         if self.contested() {
             return Turn::Later;
@@ -485,19 +494,17 @@ impl Engine {
         };
         let now = self.now_ms;
         let s = self.slots.entry(slot).or_default();
-        let claimed = s.restart_claim.filter(|&(epoch, _)| epoch == at);
         // Nothing is claimed that can't be used at once.
-        let from = claimed.map_or(0, |(_, from)| from).max(s.restarts.next());
+        let from = s.restart_from.unwrap_or(0).max(s.restarts.next());
         if now < from {
             s.turn_at = Some(from);
             return Turn::Later;
         }
-        s.restart_claim = None;
-        if claimed.is_some() {
+        if s.restart_from.is_some() || s.restarts.lately(now) {
             return Turn::Now;
         }
         self.request(
-            Pending::RestartLease { slot, at },
+            Pending::RestartLease { slot },
             Request::ClaimCommit(pb::ClaimCommit {
                 group: slot,
                 head_sequence: readers.head.sequence,
@@ -507,18 +514,18 @@ impl Engine {
         Turn::Claiming
     }
 
-    /// The server answered the claim to start the slot's group again at
-    /// epoch `at`: another device holds it (`other`), or this one goes on,
-    /// after a look at what the group has become meanwhile.
-    pub(crate) fn restart_claimed(&mut self, slot: Id, at: u64, other: bool) {
+    /// The server answered the claim to start the slot's group again:
+    /// another device holds it (`other`), or this one goes on, after a look
+    /// at what the group has become meanwhile.
+    pub(crate) fn restart_claimed(&mut self, slot: Id, other: bool) {
         let now = self.now_ms;
         let s = self.slots.entry(slot).or_default();
         if other {
             let from = now + LEASE_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS);
-            s.restart_claim = Some((at, from));
+            s.restart_from = Some(from);
             s.turn_at = Some(from);
         } else {
-            s.restart_claim = Some((at, now));
+            s.restart_from = Some(now);
             s.again = true;
         }
         self.idle(slot);
