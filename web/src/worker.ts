@@ -2303,6 +2303,12 @@ type Emptying = Keeper & { screen: { loaded?: Screen["loaded"] } };
 /// from the screen, its notification and what this device kept. One with
 /// another sender or ref isn't theirs, and stays.
 function takeDeletion(where: string, k: Emptying, channel: number, id: number, sender: string, ref: string) {
+  // One "Not sent" here had arrived after all.
+  const sent = sender === k.screen.view?.me ? k.screen.pending.find((p) => p.ref === ref) : undefined;
+  if (sent) {
+    k.screen.pending = k.screen.pending.filter((p) => p !== sent);
+    settled(sent.key, "arrived");
+  }
   if (memory().deleted.has(deletionKey(sender, ref))) return;
   remember("unmatched", deletionKey(sender, ref));
   empty(where, k, channel, id, sender, ref, false);
