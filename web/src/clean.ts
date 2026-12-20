@@ -55,15 +55,31 @@ const LIKE = new Map(
   }).flatMap(([as, from]) => [...from].map((c) => [c, as] as const)),
 );
 
-const likeness = new Map<string, string>();
+// Capitals whose small letters look like another Latin one, or like none.
+const LIKE_CAPITAL = new Map(
+  Object.entries({ b: "ВΒ", h: "НΗ", m: "Μ", n: "Ν", y: "Υ", z: "Ζ" }).flatMap(([as, from]) =>
+    [...from].map((c) => [c, as] as const),
+  ),
+);
 
-/// The same for two names a reader could take for one another: without
-/// case, marks, spaces and punctuation, each look-alike letter as one.
-export function alike(name: string): string {
+const likeness = new Map<string, string[]>();
+
+/// What a reader could take `name` for, without case, marks, spaces and
+/// punctuation, each look-alike letter as one: two names that share any
+/// look alike. Both as it is written and in small letters, as a capital
+/// and its small letter can look like different ones.
+export function looks(name: string): string[] {
   let found = likeness.get(name);
   if (found === undefined) {
-    const letters = [...name.normalize("NFKD").toLowerCase()].map((c) => LIKE.get(c) ?? c).join("");
-    found = letters.replace(/[^\p{L}\p{N}\p{Extended_Pictographic}$|!]+/gu, "").replace(/rn/g, "m").replace(/vv/g, "w") || name;
+    const letters = [...name.normalize("NFKD")];
+    const as = (small: (c: string) => string) =>
+      letters
+        .map((c) => LIKE.get(small(c)) ?? small(c))
+        .join("")
+        .replace(/[^\p{L}\p{N}\p{Extended_Pictographic}$|!]+/gu, "")
+        .replace(/rn/g, "m")
+        .replace(/vv/g, "w") || name;
+    found = [...new Set([as((c) => LIKE_CAPITAL.get(c) ?? c.toLowerCase()), as((c) => c.toLowerCase())])];
     // The names of the communities open now; started over, not weeded.
     if (likeness.size > 20_000) likeness.clear();
     likeness.set(name, found);
@@ -85,10 +101,9 @@ export function cleaned(view: View): View {
   for (const m of c.members) {
     m.name = personName(m.name);
     if (m.nickname) m.nickname = visible(m.nickname);
-    const key = alike(m.nickname || m.name);
-    holders.set(key, (holders.get(key) ?? 0) + 1);
+    for (const look of looks(m.nickname || m.name)) holders.set(look, (holders.get(look) ?? 0) + 1);
   }
-  for (const m of c.members) if (holders.get(alike(m.nickname || m.name))! > 1) m.alike = true;
+  for (const m of c.members) if (looks(m.nickname || m.name).some((look) => holders.get(look)! > 1)) m.alike = true;
   return view;
 }
 
@@ -105,7 +120,7 @@ function plainLabel(label: string): boolean {
   if (/[^\p{L}\p{M}\p{N}-]/u.test(label)) return false;
   const letters = [...label].filter((c) => /\p{L}/u.test(c));
   const script = [...SCRIPTS, EAST].find((s) => letters.every((c) => s.test(c)));
-  return !!script && !(script !== SCRIPTS[0] && /^[\x21-\x7e]*$/.test(alike(label)));
+  return !!script && !(script !== SCRIPTS[0] && looks(label).some((look) => /^[\x21-\x7e]*$/.test(look)));
 }
 
 /// A web address as it opens and as shown, or null for what isn't one. The

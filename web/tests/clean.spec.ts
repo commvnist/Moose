@@ -1,7 +1,7 @@
 // Names, links and file names chosen by others, as they are shown.
 
 import { test, expect } from "@playwright/test";
-import { alike, cleaned, fileName, personName, webLink } from "../src/clean";
+import { cleaned, fileName, looks, personName, webLink } from "../src/clean";
 import { parse } from "../src/markdown";
 import type { View } from "../src/protocol";
 import { watchConsole } from "./console";
@@ -18,8 +18,8 @@ test("a name keeps its letters and loses what nobody sees", () => {
 });
 
 test("members whose names look the same are marked, and only they", () => {
-  for (const [a, b] of [["Ana", "Аnа"], ["Ana", "ana "], ["paypal", "paypaI"], ["Mo\u200Bderator", "Moderator"], ["Warren", "Warnen"]]) {
-    const same = alike(personName(a)) === alike(personName(b));
+  for (const [a, b] of [["Ana", "Аnа"], ["Ana", "ana "], ["paypal", "paypaI"], ["Ben", "\u0412en"], ["Henry", "\u041denry"], ["Nina", "\u039dina"], ["\u0391\u039d\u039d\u0391", "\u0386\u03bd\u03bd\u03b1"], ["Mo\u200Bderator", "Moderator"], ["Warren", "Warnen"]]) {
+    const same = looks(personName(a)).some((look) => looks(personName(b)).includes(look));
     expect(same, `${a} and ${b}`).toBe(a !== "Warren");
   }
   const member = (name: string, nickname = "") => ({ name, nickname });
