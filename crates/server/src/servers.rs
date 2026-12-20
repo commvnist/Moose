@@ -350,6 +350,7 @@ pub struct Peers {
     /// slowly keeps no more than these waiting.
     waiting: Arc<Places<Host>>,
     strangers: Strangers,
+    people: People,
 }
 
 /// Requests that may wait at once for other servers' cards, where they give
@@ -361,6 +362,15 @@ pub struct Peers {
 const WAITING_FOR_ONE: usize = 50;
 const WAITING_OF_ONE: usize = 100;
 const WAITING: usize = 1000;
+/// And of one person this server serves, for the server of a call.
+const WAITING_OF_PERSON: usize = 5;
+
+/// What people this server serves, who showed who they are, may make it
+/// read: apart from strangers, so that none of those holds up their calls.
+struct People {
+    by_person: Limiter<[u8; 32]>,
+    waiting: Arc<Places<[u8; 32]>>,
+}
 
 /// What requests that nothing yet shows to be from a server may make this
 /// one read: cards of names it never read one from. The wide network keeps
@@ -424,6 +434,11 @@ impl Peers {
             reading: Mutex::default(),
             waiting: Places::new(WAITING_FOR_ONE, WAITING),
             strangers: Strangers::default(),
+            people: People {
+                // One for each unknown server whose call somebody joins.
+                by_person: Limiter::new(1.0 / 60.0, 10.0),
+                waiting: Places::new(WAITING_OF_PERSON, WAITING),
+            },
         }
     }
 
@@ -438,6 +453,48 @@ impl Peers {
         again: bool,
         ip: IpAddr,
     ) -> Result<PublicKey, NoKey> {
+        let within = |now| {
+            let s = &self.strangers;
+            s.by_site
+                .take(&crate::community::site(ip), now)
+                .and_then(|()| s.by_wide_network.take(&crate::community::wide(ip), now))
+                .and_then(|()| s.all.take(&(), now))
+                .inspect_err(|_| {
+                    if s.refused.first((), now) {
+                        tracing::warn!(
+                            from = crate::community::site(ip),
+                            "a network named more servers unknown here than are looked up for one; more are refused for now"
+                        );
+                    }
+                })
+        };
+        let waits = || self.strangers.waiting.take(crate::community::site(ip));
+        self.key_within(domain, again, waits, within).await
+    }
+
+    /// As [`Peers::key`], for `person`, whom this server serves and who
+    /// showed it, within what one person may have read and waiting.
+    pub async fn key_for_person(
+        &self,
+        domain: &Host,
+        again: bool,
+        person: &PublicKey,
+    ) -> Result<PublicKey, NoKey> {
+        let waits = || self.people.waiting.take(*person.as_bytes());
+        let within = |now| self.people.by_person.take(person.as_bytes(), now);
+        self.key_within(domain, again, waits, within).await
+    }
+
+    /// As [`Peers::key`]: where it has to wait for a card, with a place of
+    /// `waits`; a name no card was read from lately is read only if
+    /// `within` allows it.
+    async fn key_within<K: std::hash::Hash + Eq + Clone>(
+        &self,
+        domain: &Host,
+        again: bool,
+        waits: impl FnOnce() -> Option<crate::limits::Place<K>>,
+        within: impl FnOnce(Instant) -> Result<(), u64>,
+    ) -> Result<PublicKey, NoKey> {
         let known = || {
             self.cards.lock().expect("cards lock").contains_key(domain)
                 || self.failed_lately(domain)
@@ -445,7 +502,7 @@ impl Peers {
         if self.answers_at_once(domain, again) {
             return self.key(domain, again).await.map_err(NoKey::Unread);
         }
-        let Some(_waits) = self.strangers.waiting.take(crate::community::site(ip)) else {
+        let Some(_waits) = waits() else {
             return Err(NoKey::Limited(1));
         };
         // Read once for all who ask meanwhile: a server's first requests
@@ -453,21 +510,7 @@ impl Peers {
         let reading = self.reading(domain);
         let _one = reading.lock().await;
         if !known() {
-            let now = Instant::now();
-            let s = &self.strangers;
-            s.by_site
-                .take(&crate::community::site(ip), now)
-                .and_then(|()| s.by_wide_network.take(&crate::community::wide(ip), now))
-                .and_then(|()| s.all.take(&(), now))
-                .map_err(|wait| {
-                    if s.refused.first((), now) {
-                        tracing::warn!(
-                            from = crate::community::site(ip),
-                            "a network named more servers unknown here than are looked up for one; more are refused for now"
-                        );
-                    }
-                    NoKey::Limited(wait)
-                })?;
+            within(Instant::now()).map_err(NoKey::Limited)?;
         }
         self.key(domain, again).await.map_err(NoKey::Unread)
     }
@@ -792,12 +835,12 @@ mod tests {
         // Never answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let names: Vec<Host> = (0..3)
+        let names: Vec<Host> = (0..4)
             .map(|n| Host::parse(&format!("n{n}.example")).unwrap())
             .collect();
         let peers = Peers::new(names.iter().map(|n| (n.clone(), origin.clone())).collect());
         let key = SigningKey::generate().public();
-        for name in &names {
+        for name in &names[..3] {
             let card = Card {
                 key,
                 networks: vec![],
@@ -816,6 +859,13 @@ mod tests {
             .iter()
             .filter(|a| matches!(a, Err(NoKey::Limited(_))));
         assert_eq!(refused.count(), 5);
+        // Nor does one person have many wait, whom this server serves.
+        let asks = (0..WAITING_OF_PERSON + 2).map(|_| peers.key_for_person(&names[3], false, &key));
+        let answers = futures_util::future::join_all(asks).await;
+        let refused = answers
+            .iter()
+            .filter(|a| matches!(a, Err(NoKey::Limited(_))));
+        assert_eq!(refused.count(), 2);
     }
 
     #[test]

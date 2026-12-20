@@ -14,6 +14,7 @@ use common::kept::*;
 use common::*;
 use comvoip_core::account::Suite;
 use comvoip_core::address::Host;
+use comvoip_server::config::LiveKitConfig;
 use opaque_ke::ClientRegistration;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -1063,8 +1064,10 @@ async fn one_network_has_few_requests_waiting_for_an_unknown_server() {
     assert_eq!(refused, 20, "{answers:?}");
 }
 
-#[tokio::test]
-async fn one_network_has_few_unknown_servers_looked_up() {
+/// A server without a card, where `victim0.example` to `victim59.example`
+/// are: its address, how often it was asked, and the milliseconds it takes
+/// to answer.
+async fn victims() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (asked, slowly) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -1079,13 +1082,23 @@ async fn one_network_has_few_unknown_servers_looked_up() {
             let _ = socket.write_all(answer).await;
         }
     });
+    (addr, asked, slowly)
+}
+
+fn know_victims(c: &mut Config, addr: SocketAddr) {
+    for n in 0..60 {
+        let name = Host::parse(&format!("victim{n}.example")).unwrap();
+        let at = format!("http://{addr}").parse().unwrap();
+        c.peer_origins.insert(name, at);
+    }
+}
+
+#[tokio::test]
+async fn one_network_has_few_unknown_servers_looked_up() {
+    let (addr, asked, slowly) = victims().await;
     let server = TestServer::start_configured(fresh_database().await, |c| {
         c.behind_proxy = true;
-        for n in 0..60 {
-            let name = Host::parse(&format!("victim{n}.example")).unwrap();
-            let at = format!("http://{addr}").parse().unwrap();
-            c.peer_origins.insert(name, at);
-        }
+        know_victims(c, addr);
     })
     .await;
     let http = reqwest::Client::new();
@@ -1307,4 +1320,75 @@ async fn one_site_makes_three_accounts_an_hour_however_many_networks_it_has() {
     }
     assert!((100..=101).contains(&made), "{made} from one hoster");
     assert_eq!(sign_up("2a02::1".into(), "someone".into()).await, 200);
+}
+
+#[tokio::test]
+async fn a_call_ticket_has_another_server_asked_only_for_who_showed_who_they_are() {
+    let (addr, asked, _) = victims().await;
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        know_victims(c, addr);
+        c.federated_calls = true;
+        c.livekit = Some(LiveKitConfig {
+            public_url: "ws://livekit.invalid".into(),
+            api_url: "http://127.0.0.1:9".into(),
+            api_key: "comvoip".into(),
+            api_secret: "a-test-secret-of-at-least-32-chars".into(),
+        });
+    })
+    .await;
+    let (alice, bob, mallory) = (Person::new(), Person::new(), Person::new());
+    for (person, name) in [(&alice, "alice"), (&bob, "bob")] {
+        Client::login(&server, person).await;
+        make_home_account(&server, person, name).await;
+    }
+    let here = server.app.config.domain.to_string();
+    // A ticket for `person` and `device` that names server `n`, whose key
+    // nobody here has yet.
+    let redeem = async |person: &Person, device: &SigningKey, n: usize| {
+        let ticket = pb::CallTicket {
+            issuer: format!("victim{n}.example"),
+            via: here.clone(),
+            space: 1,
+            channel: 1,
+            identity: person.id().to_vec(),
+            device: device.public().to_vec(),
+            publish: vec![],
+            expires: now() + 60,
+        };
+        let presentation = pb::TicketPresentation {
+            ticket: Some(
+                mallory
+                    .identity
+                    .sign(Purpose::CallTicket, ticket.encode_to_vec()),
+            ),
+            via: here.clone(),
+            time: now(),
+            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+        };
+        let body = pb::RedeemTicket {
+            presentation: Some(
+                device.sign(Purpose::TicketPresentation, presentation.encode_to_vec()),
+            ),
+            identity_document: Some(person.document(1, vec![])),
+        };
+        reqwest::Client::new()
+            .post(url(&server, "/v1/calls/ticket"))
+            .body(body.encode_to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    // Mallory names Alice, whose document anyone may have.
+    assert_eq!(redeem(&alice, &mallory.device, 0).await, 403);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    // Alice has ten servers asked, and then waits; Bob doesn't.
+    for n in 0..10 {
+        assert_eq!(redeem(&alice, &alice.device, n).await, 503);
+    }
+    assert_eq!(redeem(&alice, &alice.device, 10).await, 429);
+    assert_eq!(asked.load(Ordering::SeqCst), 10);
+    assert_eq!(redeem(&bob, &bob.device, 10).await, 503);
+    assert_eq!(asked.load(Ordering::SeqCst), 11);
 }

@@ -44,6 +44,9 @@ doesn't exist.
     together there, one may be refused and can be sent again in a moment.
   - **Joining a call on another server** can be refused for a moment with
     "Too many people are joining calls at once. Try again in a moment."
+  - **Joining a call that is held on another server** asks that server
+    about you only once your app has shown who you are. Each person may
+    have ten new servers asked, then one more a minute.
 - **An account stays signed in on at most 50 devices and browsers.** Past
   that, the one unused longest is signed out, first among those that
   aren't in your list of devices.
