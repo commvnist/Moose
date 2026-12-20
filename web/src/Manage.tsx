@@ -7,7 +7,6 @@
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import { full, time } from "./dates";
 import { Client } from "./client";
-import { ShieldCheckIcon } from "./icons";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
 import { ask } from "./ui/ask";
@@ -84,11 +83,25 @@ function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
 
 /// A row of a dialog: what it is at the left, and what can be done about
 /// it, one or two buttons, at the right.
-export function Setting({ name, about, children }: { name: string; about?: string; children?: ReactNode }) {
+export function Setting({
+  name,
+  about,
+  mark,
+  children,
+}: {
+  name: string;
+  about?: string;
+  /// How it stands, as a mark after its name.
+  mark?: ReactNode;
+  children?: ReactNode;
+}) {
   return (
     <div className="setting">
       <span>
-        <strong>{name}</strong>
+        <strong>
+          {name}
+          {mark}
+        </strong>
         {about && <small className="muted">{about}</small>}
       </span>
       {children}
@@ -1514,6 +1527,7 @@ export function MemberCard({
   const [verifying, setVerifying] = useState(false);
   const name = member.nickname || member.name;
   const keyChange = screen.contacts.changed.find((c) => c.identity === member.id);
+  const verified = screen.contacts.verified.includes(member.id);
 
   function setRole(role: number, on: boolean) {
     const roles = on ? [...held, role] : held.filter((r) => r !== role);
@@ -1526,16 +1540,18 @@ export function MemberCard({
       <div className="stack">
         {profile}
         <p className="muted">
-          {member.address} · {member.online ? "Online" : "Offline"}
-          <VerifiedBadge identity={member.id} contacts={screen.contacts} />
-          {member.owner && <span className="badge">owner</span>}
+          {member.address}
+          {member.owner && " · Owner"} · {member.online ? "Online" : "Offline"}
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
         {!self && (
-          <Setting name="Encryption" about={`Make sure it's really ${name} you're writing to.`}>
+          <Setting
+            name="Encryption"
+            about={verified ? `You made sure it's really ${name} you're writing to.` : `Make sure it's really ${name} you're writing to.`}
+            mark={verified && <VerifiedBadge identity={member.id} contacts={screen.contacts} />}
+          >
             <button type="button" onClick={() => setVerifying(true)}>
-              <ShieldCheckIcon size={16} />
-              Verify…
+              {verified ? "Check…" : "Verify…"}
             </button>
           </Setting>
         )}
