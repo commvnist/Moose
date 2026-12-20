@@ -971,7 +971,7 @@ async fn run(
                 let to = To(request.space);
                 // Every frame counts against the allowance, whatever space
                 // it names or whether that space exists.
-                if let Err(wait) = limit.take(Instant::now()) {
+                if let Err(wait) = limit.take(tokio::time::Instant::now().into_std()) {
                     let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again {}.", wait::after(wait)));
                     tx.send(to.error(request.request_id, &e, "request rate")).await.map_err(|_| "send failed")?;
                     continue;

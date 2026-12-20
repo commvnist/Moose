@@ -150,7 +150,8 @@ struct Double {
     alter_relayed: bool,
     /// Live messages in the first channel arrive labelled as the second's.
     relabel: Option<(u64, u64)>,
-    /// Live texts, as the server sent them.
+    /// Texts as the server sent them, live or in a page of history: one
+    /// sent while a page is asked for comes by either first.
     captured: std::cell::RefCell<Vec<pb::StoredMessage>>,
     /// Stored messages added to every page of history.
     page_extra: Vec<pb::StoredMessage>,
@@ -181,6 +182,14 @@ impl Double {
             let (entry, _) = comvoip_core::community::open_entry(e).unwrap();
             self.hide_from.is_some_and(|from| entry.sequence >= from)
         };
+        if let Some(Frame::Response(pb::Response {
+            result: Some(Reply::Messages(page)),
+            ..
+        })) = &frame.frame
+        {
+            let texts = page.messages.iter().filter(|m| !m.control).cloned();
+            self.captured.borrow_mut().extend(texts);
+        }
         match &mut frame.frame {
             Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
                 pb::event::Event::EntryAppended(entry) if hidden(entry) => return None,
@@ -7076,13 +7085,21 @@ async fn a_text_the_server_moves_to_another_channel_or_sends_again_is_shown_once
         .captured
         .borrow()
         .iter()
-        .find(|m| m.channel == random)
+        .filter(|m| m.channel == random)
+        .min_by_key(|m| m.id)
         .cloned()
         .unwrap();
     // An unknown field added to the envelope's framing, outside its
     // encryption, makes it other bytes.
     let reframed = |envelope: &mut Vec<u8>| envelope.extend_from_slice(&[0x78, 0x01]);
-    let mut again = bob_peer.double.captured.borrow().last().cloned().unwrap();
+    let newest = bob_peer
+        .double
+        .captured
+        .borrow()
+        .iter()
+        .max_by_key(|m| m.id)
+        .cloned();
+    let mut again = newest.unwrap();
     again.id += 1_000_000;
     reframed(&mut again.envelope);
     let frame = pb::ServerFrame {
