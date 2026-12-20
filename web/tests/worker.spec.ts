@@ -6,7 +6,7 @@ import { test, expect, type BrowserContext, type Page, type Worker } from "@play
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
-import type { Part } from "./fake/engine";
+import { snapshotOf, type Part } from "./fake/engine";
 
 const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;
@@ -77,12 +77,13 @@ const OTHER = `${HOME}/8`;
 const HUB = "hub.example";
 
 /// Keeps an account in two conversations in this browser; `followed`, also
-/// in its home's community, which has moved to `HUB`.
-async function device(context: BrowserContext, followed = false) {
+/// in its home's community, which has moved to `HUB`; `more`, with that in
+/// its account.
+async function device(context: BrowserContext, followed = false, more: Record<string, unknown> = {}) {
   const page = await context.newPage();
   await page.goto(origin);
   await page.evaluate(
-    async ([home, rooms, hub, store, engine]) => {
+    async ([home, rooms, hub, store, engine, more]) => {
       const { Store } = await import(store);
       const { snapshotOf } = await import(engine);
       const account = {
@@ -91,10 +92,11 @@ async function device(context: BrowserContext, followed = false) {
         ...{ asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA" },
         servers: !hub ? {} : { [home]: { snapshot: snapshotOf("9"), intent: null, inviteLink: null, at: { host: hub, space: "9" } } },
         spaces: Object.fromEntries(rooms.map((r) => [r, { snapshot: snapshotOf(r.split("/")[1]), intent: null, invites: [] }])),
+        ...more,
       };
       await (await Store.open()).save(account, []);
     },
-    [HOME, [ROOM, OTHER], followed ? HUB : "", "/src/store.ts", "/tests/fake/engine.ts"] as const,
+    [HOME, [ROOM, OTHER], followed ? HUB : "", "/src/store.ts", "/tests/fake/engine.ts", more] as const,
   );
   await page.close();
 }
@@ -286,4 +288,53 @@ test("a move still reaches the new server when the old one is signed in to again
     return app.worker.evaluate(() => (globalThis as any).moved);
   };
   await expect.poll(moved).toEqual([NEW, "5"]);
+});
+
+test("a community read from a copy goes back to its server, however often that couldn't be reached", async ({ context }) => {
+  const COPY = "copy.example";
+  const times = { addedAt: 1, sealedRecovery: "" };
+  // Known to its servers by a key of its own, as communities away from home.
+  await device(context, true, {
+    list: [{ server: HOME, root: "root", ...times }],
+    members: [{ root: "root", seed: "", recovery: "", ...times }],
+  });
+  const app = await tab(context);
+  await app.worker.evaluate(
+    ([home, copy]) => {
+      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const community = { ...lists, name: "Book club", root: "root", permissions: "0", replicaServers: [copy], revealingInvites: 0 };
+      const s = (globalThis as any).inside.sessionOf(home);
+      s.session.view = () => JSON.stringify({ member: true, community, me: "me", hiding: false });
+      s.session.back_to_hub = () => true;
+    },
+    [HOME, COPY] as const,
+  );
+  const lost = (host: string) =>
+    app.worker.evaluate((from) => (globalThis as any).sockets.findLast((s: any) => s.host === from).onclose({ code: 1006, reason: "" }), host);
+  const at = () => app.worker.evaluate((home) => (globalThis as any).inside.sessionOf(home).host, HOME);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] }, { space: "9", events: [{ type: "changed" }] });
+  await lost(HUB);
+  await expect.poll(() => connections(app, COPY), { timeout: 15_000 }).toBe(1);
+  await says(app, COPY, { space: "", events: [{ type: "signedIn", member: false }] });
+  await says(app, COPY, { space: "", events: [{ type: "replicaProgress", from: HUB, space: "9", stage: "ready", to: "3" }] });
+  expect(await at()).toBe(COPY);
+  // Tried again meanwhile, and lost before it signed in.
+  const tried = await connections(app, HUB);
+  expect(tried).toBeGreaterThan(1);
+  await lost(HUB);
+  await expect.poll(() => connections(app, HUB), { timeout: 15_000 }).toBe(tried + 1);
+  await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] });
+  expect(await at()).toBe(HUB);
+});
+
+test("a conversation is reached at a server whose own community moved away", async ({ context }) => {
+  const OLD = "old.example";
+  const snapshot = snapshotOf("9");
+  await device(context, false, {
+    servers: { [OLD]: { snapshot, intent: null, inviteLink: null, at: { host: HUB, space: "9" } } },
+    spaces: { [`${OLD}/7`]: { snapshot, intent: null, invites: [] } },
+  });
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  expect(await connections(app, OLD)).toBe(1);
 });

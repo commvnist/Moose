@@ -2358,8 +2358,9 @@ function open(host: string): Conn {
   if (c && keys.profile !== null && !c.member) {
     // Conversations there keep the identity's connection; the community
     // gets one of its own, signed in with the member key.
+    const needed = neededFor(c);
     conns.delete(host);
-    if (c.spaces.size > 0) identityConns.set(host, c);
+    if (needed) identityConns.set(host, c);
     else close(c);
     c = undefined;
   }
@@ -2464,7 +2465,11 @@ function memberConnFor(community: string, host: string): Conn {
 /// whether or not this account is in its community.
 function connFor(host: string): Conn {
   const existing = spaceConn(host);
-  if (existing && !existing.member) return existing;
+  if (existing && !existing.member) {
+    // With its community followed elsewhere, it was left signed out.
+    if (existing.community && !existing.session) start(existing, signingInOnly(host));
+    return existing;
+  }
   const c = newConn(host, existing ? identityConns : conns);
   start(c, new Session(saved!.identity, serverName(host), "{}"));
   return c;
@@ -2677,7 +2682,7 @@ function hostCommunity(
     // its connection there, signed in with the member key only.
     if (c.session !== moving) end(c);
     start(c, signingInOnlyAs(communityKeys(c.host).identity, c.host));
-  } else if (!c.member && parseHost(c.host) && (c.spaces.size > 0 || c.host === saved?.home || at.host === c.host)) {
+  } else if (!c.member && parseHost(c.host) && (neededFor(c) || c.host === saved?.home || at.host === c.host)) {
     if (c.session !== moving) end(c);
     start(c, signingInOnly(c.host));
   } else {
@@ -5912,16 +5917,25 @@ function askForCopies(c: Conn) {
 /// Closes `c` once nothing uses it, if it was opened only to look for,
 /// read or move to a copy.
 function closeIfIdle(c: Conn) {
-  if (c.movesHere > 0) return;
-  if (c.via !== null) {
-    if (c.spaces.size > 0 || [...seeking].some(([key, x]) => key === c.via && x.at === c.host)) return;
-    close(c);
-    return;
+  if (neededFor(c)) return;
+  if (c.via === null) {
+    if (!copyConns.has(c.host) || c.host === saved?.home || saved?.servers[c.host]) return;
+    copyConns.delete(c.host);
   }
-  if (!copyConns.has(c.host) || c.spaces.size > 0 || c.host === saved?.home || saved?.servers[c.host]) return;
-  if ([...seeking.values()].some((x) => x.at === c.host)) return;
-  copyConns.delete(c.host);
   close(c);
+}
+
+/// Whether `c` carries something, or something waits on it, besides the
+/// community of `c`'s own: a conversation on it, a move there, a copy
+/// looked for there, or a conversation read from a copy until `c`, its
+/// hub, is reached again. Asked before `c` closes as unused.
+function neededFor(c: Conn): boolean {
+  return (
+    c.spaces.size > 0 ||
+    c.movesHere > 0 ||
+    [...seeking].some(([key, x]) => x.at === c.host && (c.via === null || key === c.via)) ||
+    allConns().some((at) => [...at.spaces.values()].some((s) => readOnly(s) && s.reading!.host === c.host && serves(c, s)))
+  );
 }
 
 /// A server asked for a copy answered: the conversation is read there
@@ -6041,7 +6055,7 @@ function relay(s: Space) {
   home.spaces.set(s.key, s);
   s.session.open_space(Date.now());
   afterSpace(home, s);
-  if (hub && hub.spaces.size === 0 && !saved.servers[hub.host]) close(hub);
+  if (hub && !neededFor(hub) && !saved.servers[hub.host]) close(hub);
   push();
 }
 

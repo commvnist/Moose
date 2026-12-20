@@ -182,6 +182,11 @@ doesn't exist.
   happened to reconnect to the old server in between. The app now shows
   "Moving", then that it is done or what stopped it, with "Try again",
   also when you have closed the settings meanwhile.
+- **The app returns to a server that was away.** A community read from a
+  copy meanwhile could stay with the copy, where nothing can be sent,
+  until the app was opened anew. And a direct or group conversation on a
+  server that used to hold one of your communities could stay on
+  "Connecting" once that community had moved away.
 - A message the app refused (a rule, slow mode, a pause) said "Sending"
   for ever. It says "Not sent" and keeps its words.
 - Two messages with the same words are told apart while they are sent.
