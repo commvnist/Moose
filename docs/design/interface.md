@@ -128,8 +128,11 @@ A person without a picture has one of nine fills, the same everywhere (`Avatar`)
 - What comes late has its room from the start. A picture's comes sealed with the file and is another person's word, so it is held to a fixed box (`pictures.ts`).
 - Only rows near the screen are on the page. What must be found, counted or copied comes from the messages, not from the page.
 - A message shows as Enter is pressed, and as sent only once the server has it. One that won't go keeps its words, with "Try again" and "Remove".
-- The messages are one stop of the Tab key: up and down between them, right or Enter into one, Escape back to the field. What can be done with a message is on the one in use.
+- The messages are one stop of the Tab key: up and down between them, right or Enter into one, Escape back to the field. What can be done with a message is on the one in use: over its corner with a pointer, and under a finger in the row itself, below the words, which grows downwards and holds still above.
 - A row draws again only when it shows something else: what it is given stays the same object until then.
+
+- A button that ends a message (editing one, or one not sent) stands at the right of the words, small, in the order of a form.
+- The last message ends 16 above the list's edge, and the list 8 above whatever follows it: the field, a notice or the files to send. "Jump to present" has a line of its own between them, so it covers nothing.
 
 ## Saying how things stand
 

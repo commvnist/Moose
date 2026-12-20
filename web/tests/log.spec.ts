@@ -128,6 +128,42 @@ test("what is being read stays where it is", async ({ page }) => {
   await stays("text twice as large", () => page.addStyleTag({ content: ".messages { font-size: 200%; line-height: 2 }" }), true);
 });
 
+test("under a finger a message's tools open below it, cover no words and move nothing above", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await open(page);
+  const tools = page.getByRole("toolbar", { name: "Message actions" });
+  const keys = Object.keys(await places(page));
+  // One in the middle, then the newest, whose tools need room made for them.
+  for (const key of [keys.at(-3)!, keys.at(-1)!]) {
+    const before = await places(page);
+    await page.locator(`[data-message="${key}"] .said`).tap();
+    await settled(page);
+    await expect(tools).toBeInViewport({ ratio: 1 });
+    const now = await page.evaluate((key) => {
+      const row = document.querySelector(`[data-key="${key}"]`)!;
+      const bar = row.querySelector("[role=toolbar]")!.getBoundingClientRect();
+      const said = [...document.querySelectorAll(".said")].map((s) => s.getBoundingClientRect());
+      return { top: row.getBoundingClientRect().top, over: said.filter((s) => s.bottom > bar.top + 1 && s.top < bar.bottom - 1).length };
+    }, key);
+    expect(now.over).toBe(0);
+    if (key !== keys.at(-1)) {
+      const view = (await page.locator(".messages").boundingBox())!;
+      expect(Math.abs(now.top - view.y - before[key])).toBeLessThan(1.5);
+    }
+  }
+  // Put away, the list is at its end again, and stays there as the newest grows.
+  const tap = (key: string) => page.locator(`[data-message="${key}"] .said`).tap();
+  await tap(keys.at(-1)!);
+  await tap(keys.at(-3)!);
+  await expect(tools).toHaveCount(1);
+  await tap(keys.at(-3)!);
+  await expect(tools).toHaveCount(0);
+  await tell(page, (fake) => fake.arrive({ reaction: { target: 100000, emoji: "🎉", remove: false }, targetRef: "ref100000" }));
+  await expect(page.locator('[data-message="100000"] .reaction')).toBeInViewport({ ratio: 1 });
+  await context.close();
+});
+
 test("reading back through 100,000 messages moves each row as far as the scroll, and keeps few of them", async ({ page }) => {
   test.slow();
   await open(page);

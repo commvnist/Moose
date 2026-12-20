@@ -301,11 +301,7 @@ export function Composer({
                 <span className="file-name" title={f.name} dir="auto">
                   <span className="file-start">{f.name}</span>
                 </span>
-                {f.ready ? (
-                  <small className="muted">Ready</small>
-                ) : (
-                  <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />
-                )}
+                {!f.ready && <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />}
                 <button
                   type="button"
                   className="icon-button small"

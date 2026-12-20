@@ -2770,7 +2770,7 @@ ul.reports {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-12);
-  margin: 0 var(--space-16) calc(-1 * var(--space-4));
+  margin: 0 var(--space-16) var(--space-4);
   font-size: var(--text-xs);
   line-height: var(--line-xs);
 }
@@ -2796,7 +2796,7 @@ ul.reports {
 
 .command-hints {
   list-style: none;
-  margin: 0 var(--space-16);
+  margin: 0 var(--space-16) var(--space-8);
   padding: var(--space-4);
   border: 1px solid var(--line);
   border-radius: var(--corner-8);

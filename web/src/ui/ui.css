@@ -419,8 +419,6 @@ button.surface-item.active:hover:not(:disabled) {
   .replied,
   .message .replies,
   .message .plain-button,
-  .edit-end .link,
-  .unsent .link,
   .call-details-toggle,
   .person-name {
     position: relative;
@@ -456,7 +454,7 @@ button.surface-item.active:hover:not(:disabled) {
     padding-top: var(--space-8);
   }
 
-  :is(.reaction, .message .replies, .unsent .link, .edit-end .link, .call-details-toggle)::after {
+  :is(.reaction, .message .replies, .jump-present button, .call-details-toggle)::after {
     content: "";
     position: absolute;
     inset: 50% 0 auto;

@@ -35,12 +35,18 @@ const TALLEST = 3_500_000;
 /// How long the list stands still before it counts as at rest.
 const REST = 140;
 
+export type Where = "middle" | "third" | "least" | "end";
+
 export interface LogHandle {
   /// Scrolls to the newest row, and follows it.
   toEnd(): void;
-  /// Brings row `key` into view: in the middle, a third from the top, or by
-  /// as little as it takes. False where the row isn't held.
-  reveal(key: string, where: "middle" | "third" | "least"): boolean;
+  /// Brings row `key` into view: in the middle, a third from the top, by
+  /// as little as it takes, or its end alone, as far as its start stays in
+  /// view. False where the row isn't held.
+  reveal(key: string, where: Where): boolean;
+  /// Keeps row `key` where it is through the change about to be drawn,
+  /// whatever grows or goes above it.
+  hold(key: string): void;
   /// As `reveal`, "least", and gives the row focus.
   focus(key: string): void;
   /// The row drawn for `key`.
@@ -130,7 +136,7 @@ export function Log({
     land: null as { key: string; top: number } | null,
     all: false,
     /// A row to scroll to once it is drawn.
-    goal: null as { key: string; where: "middle" | "third" | "least" } | null,
+    goal: null as { key: string; where: Where } | null,
     /// A row to give focus once it is drawn.
     focus: null as string | null,
     tops: new Map<string, number>(),
@@ -275,18 +281,22 @@ export function Log({
       if (goal && row != null) {
         const height = layout.height(layout.indexOf(goal.key));
         const now = el.scrollTop;
+        const under = goal.key === keys.at(-1) ? FOOT : MARGIN;
         let to = now;
         if (goal.where === "third") to = row - view / 3;
         else if (goal.where === "middle") to = row - Math.max((view - height) / 2, MARGIN);
+        else if (goal.where === "end") to = Math.max(now, Math.min(row + height + under - view, row - MARGIN));
         else if (row < now + MARGIN) to = row - MARGIN;
-        else if (row + height > now + view - MARGIN) to = Math.min(row + height + MARGIN - view, row - MARGIN);
+        else if (row + height > now + view - under) to = Math.min(row + height + under - view, row - MARGIN);
         at.top = Math.min(Math.max(0, to), Math.max(0, total - view));
         at.near = total - view - at.top < NEAR_END;
         at.following = total - view - at.top < AT_END;
         at.goal = null;
         layout.hang(at.top, at.from, at.to);
         pending = true;
-      } else if (at.following) {
+      } else if (at.following || total - view - at.top < AT_END) {
+        // Also where what went below leaves the reader at the newest.
+        at.following = true;
         at.top = Math.max(0, total - view);
         at.near = true;
         pending = grew || at.put !== at.top;
@@ -505,6 +515,12 @@ export function Log({
         at.following = false;
         draw();
         return true;
+      },
+      hold(key) {
+        const top = at.tops.get(key);
+        if (top === undefined) return;
+        layout.put(key, top);
+        at.following = false;
       },
       focus(key) {
         if (!layout.has(key)) return;

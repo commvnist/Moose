@@ -9,6 +9,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  margin-bottom: var(--space-8);
 }
 
 /* The list keeps the reader's place itself (Log.tsx), so the browser's own
@@ -26,6 +27,7 @@
 }
 
 .messages.in-flow {
+  margin-bottom: var(--space-8);
   padding-block: var(--space-16);
 }
 
@@ -98,25 +100,24 @@
   color: var(--muted);
 }
 
-/* Over the list's foot while the reader is away from it. */
+/* Under the list while the reader is away from its end, so it covers no
+   words: the list gives way at its foot, and nothing in it moves. */
 .jump-present {
-  position: absolute;
-  bottom: var(--space-12);
-  left: 50%;
-  translate: -50% 0;
-  z-index: 2;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-8);
-  width: max-content;
-  max-width: calc(100% - var(--space-32));
-  padding: var(--space-4) var(--space-16) var(--space-4) var(--space-12);
-  border: 1px solid var(--line);
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: var(--space-8) var(--space-16) 0;
+}
+
+.jump-present button {
+  position: relative;
+  max-width: 100%;
+  min-height: var(--height-28);
+  padding: var(--space-2) var(--space-16) var(--space-2) var(--space-12);
   border-radius: var(--corner-full);
   background: var(--raised);
   font-size: var(--text-sm);
   line-height: var(--line-sm);
-  box-shadow: var(--shadow-overlay);
 }
 
 /* Said once, over the messages and not among them: nothing moves as the
@@ -307,14 +308,38 @@
   animation-delay: 1s;
 }
 
-.message .unsent {
-  color: var(--danger);
+/* What ends a message that asks something of its sender: a word at the
+   left, the buttons at the right, as a form has them. */
+.message .row-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-12);
+  max-width: 45rem;
+  margin-top: var(--space-4);
   font-size: var(--text-sm);
   line-height: var(--line-sm);
 }
 
-.message .unsent button.link {
-  padding-inline: 0;
+.message .row-end button {
+  min-width: 0;
+  padding: var(--space-2) var(--space-12);
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.message .unsent {
+  color: var(--danger);
+}
+
+.message .unsent + .actions {
+  width: fit-content;
+}
+
+@media (pointer: fine) {
+  .message .row-end button {
+    min-height: var(--height-28);
+  }
 }
 
 .message .message-actions {
@@ -345,16 +370,28 @@
   outline-offset: -2px;
 }
 
-/* Larger there, they would cover the words they are for. */
+/* Under a finger they are as wide as the words, so they stand below them, in
+   the row: the first on the text's own edge, and within reach where the
+   message goes on past the window. */
 @media (pointer: coarse) {
-  .message .message-actions:not(.under) {
-    top: auto;
-    bottom: calc(100% - var(--space-4));
+  .message:has(> .message-actions) {
+    flex-wrap: wrap;
+    row-gap: 0;
   }
 
+  .message .message-actions,
   .message .message-actions.under {
-    bottom: auto;
-    top: calc(100% - var(--space-4));
+    --in: calc((var(--height-44) - var(--space-16)) / 2);
+    position: sticky;
+    inset: auto;
+    bottom: 0;
+    flex: 0 0 100%;
+    flex-wrap: wrap;
+    padding-inline-start: calc(var(--space-32) + var(--space-12) - var(--in));
+    border: 0;
+    border-radius: 0;
+    background: inherit;
+    box-shadow: none;
   }
 }
 
@@ -724,19 +761,9 @@ div.replied {
   padding: var(--space-4) var(--space-8);
 }
 
-.edit-end {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-4) var(--space-12);
+.edit-keys {
   font-size: var(--text-xs);
   line-height: var(--line-xs);
-}
-
-.edit-end button.link {
-  font-size: inherit;
-  line-height: inherit;
-  padding-inline: 0;
 }
 
 @media (pointer: coarse) {
@@ -751,7 +778,7 @@ div.replied {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin: 0 var(--space-16) calc(-1 * var(--space-4));
+  margin: 0 var(--space-16) var(--space-4);
   padding: var(--space-4) var(--space-8);
   border-radius: var(--corner-8) var(--corner-8) 0 0;
   background: var(--sunken);
@@ -769,10 +796,11 @@ div.replied {
 .uploads {
   flex: none;
   list-style: none;
-  margin: 0 var(--space-16);
+  margin: 0 var(--space-16) var(--space-8);
   padding: 0;
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  /* Equally wide, as many as fit; on a phone one, as wide as the field. */
+  grid-template-columns: repeat(auto-fill, minmax(min(16rem, 100%), 1fr));
   gap: var(--space-8);
   max-height: 12rem;
   overflow-y: auto;
@@ -782,8 +810,7 @@ div.replied {
   display: flex;
   align-items: center;
   gap: var(--space-8);
-  width: 16rem;
-  max-width: 100%;
+  min-width: 0;
   padding: var(--space-4);
   border: 1px solid var(--line);
   border-radius: var(--corner-8);
@@ -797,11 +824,6 @@ div.replied {
 .upload progress {
   width: var(--space-48);
   flex: none;
-}
-
-.upload small {
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
 }
 
 .upload-picture {
@@ -830,7 +852,7 @@ div.replied {
   display: flex;
   align-items: flex-end;
   gap: var(--space-4);
-  margin: var(--space-8) var(--space-16) var(--space-16);
+  margin: 0 var(--space-16) var(--space-16);
   padding: var(--space-4);
   border: 1px solid var(--line);
   border-bottom-color: var(--control);

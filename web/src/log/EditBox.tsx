@@ -5,6 +5,7 @@ import type { Shown } from "../rich";
 import { useMentions } from "../mentions";
 import { useLinkPreviews } from "../previews";
 import type { LinkPreview } from "../protocol";
+import { FormEnd } from "../ui/FormEnd";
 import { useMentionOptions } from "./writing";
 import { MentionPicker } from "./MentionPicker";
 
@@ -65,15 +66,10 @@ export function EditBox({ shown, onSave, onCancel }: { shown: Shown; onSave: (te
         aria-controls={mentions.open ? "edit-mentions" : undefined}
         aria-activedescendant={mentions.open ? `edit-mention-${mentions.index}` : undefined}
       />
-      <span className="edit-end">
-        <button type="button" className="link" onClick={onCancel}>
-          Cancel
-        </button>
-        <button type="submit" className="link" disabled={!draft.trim()}>
-          Save
-        </button>
+      <div className="row-end">
         <span className="muted edit-keys">Enter saves, Esc cancels</span>
-      </span>
+        <FormEnd action="Save" disabled={!draft.trim()} onCancel={onCancel} />
+      </div>
     </form>
   );
 }

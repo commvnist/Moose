@@ -245,13 +245,26 @@ export function Messages({
     () => ({
       ...actions,
       hold: setHolding,
+      edit: (key) => {
+        if (key !== null) log.current?.hold(key);
+        actions.edit(key);
+      },
       tools: (key) => {
+        log.current?.hold(key);
         setTapped({ key, react: false });
         requestAnimationFrame(() => log.current?.row(key)?.querySelector<HTMLElement>(".message-action")?.focus());
       },
     }),
     [actions],
   );
+
+  // Under a finger its tools stand below a message, and a field is taller
+  // than the text it edits: the row grows downwards, and is followed by as
+  // little as shows its end.
+  const grown = editing ?? tapped?.key ?? null;
+  useLayoutEffect(() => {
+    if (grown !== null && log.current?.row(grown)) log.current.reveal(grown, "end");
+  }, [grown]);
 
   // A row that went with focus on it hands it to the one in its place.
   useLayoutEffect(() => {
@@ -359,6 +372,7 @@ export function Messages({
     if (!touch.current || (e.target as Element).closest(CONTROL)) return;
     if (!getSelection()?.isCollapsed) return;
     const key = rowAt(e.target);
+    if (key !== null) log.current?.hold(key);
     setTapped(key === null || tapped?.key === key ? null : { key, react: false });
   };
 
@@ -523,11 +537,13 @@ export function Messages({
         {...onDrag}
       />
       {away && (
-        <button type="button" className="jump-present" onClick={toEnd}>
-          <ArrowDownIcon size={16} />
-          {unseen > 0 && `${unseen} new ${unseen === 1 ? "message" : "messages"} · `}
-          Jump to present
-        </button>
+        <div className="jump-present">
+          <button type="button" onClick={toEnd}>
+            <ArrowDownIcon size={16} />
+            {unseen > 0 && `${unseen} new ${unseen === 1 ? "message" : "messages"} · `}
+            Jump to present
+          </button>
+        </div>
       )}
       <p className="visually-hidden" aria-live="polite">
         {heard}

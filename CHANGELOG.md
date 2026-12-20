@@ -23,7 +23,8 @@ doesn't exist.
 - **Files to send show what they are,** and can be dropped anywhere on the
   conversation. Of more than 10 the first 10 are kept.
 - **Search, pins and quoted messages go to the message,** however far back
-  this device keeps it.
+  this device keeps it. Pinned messages it keeps can be read offline, and
+  each is unpinned from the list of them.
 
 ### Changed
 
@@ -42,6 +43,8 @@ doesn't exist.
 - **A file chosen just before you press Enter goes with the message.** It
   could be left out.
 - **Conversations stand in the order of their last message.**
+- **On a phone, what you can do with a message opens below it,** and no
+  longer over the words above. "Jump to present" covers no words either.
 - **Settings keep still.** Your own settings, a community's and a channel's
   open in one window that stays the same size, with its sections in a list
   at the left. On a phone they fill the screen: the list first, then a

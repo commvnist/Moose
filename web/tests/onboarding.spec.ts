@@ -885,7 +885,8 @@ test.describe.serial("a community from its setup link", () => {
     chooser = owner.waitForEvent("filechooser");
     await owner.getByRole("button", { name: "Attach files" }).click();
     await (await chooser).setFiles({ name: "notes.html", mimeType: "text/html", buffer: notes });
-    await expect(chips.getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    await expect(chips.getByText("notes.html")).toBeVisible();
+    await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
     await send(owner, "the notes");
 
     const image = log(erin).getByRole("button", { name: "Open cover.png" }).locator("img");
@@ -5419,7 +5420,9 @@ test("a member searches the messages their device kept, finds files by name, nev
     const chooser = erin.waitForEvent("filechooser");
     await erin.getByRole("button", { name: "Attach files" }).click();
     await (await chooser).setFiles({ name: "minutes.txt", mimeType: "text/plain", buffer: Buffer.from("the meeting's minutes") });
-    await expect(erin.getByRole("list", { name: "Files to send" }).getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    const chips = erin.getByRole("list", { name: "Files to send" });
+    await expect(chips.getByText("minutes.txt")).toBeVisible();
+    await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
     await erin.getByRole("textbox", { name: "Message #general" }).press("Enter");
     await expect(log(erin).getByText("minutes.txt")).toBeVisible({ timeout: 30_000 });
 

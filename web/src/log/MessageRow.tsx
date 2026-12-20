@@ -230,16 +230,17 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
           </button>
         )}
         {state === "failed" && (
-          <p className="unsent">
-            Not sent{" · "}
-            <button type="button" tabIndex={-1} className="link" onClick={() => actions.retry(k)}>
-              Try again
-            </button>
-            {" · "}
-            <button type="button" tabIndex={-1} className="link" onClick={() => actions.discard(k)}>
-              Remove
-            </button>
-          </p>
+          <div className="row-end">
+            <span className="unsent">Not sent</span>
+            <div className="actions">
+              <button type="button" tabIndex={-1} onClick={() => actions.discard(k)}>
+                Remove
+              </button>
+              <button type="button" tabIndex={-1} onClick={() => actions.retry(k)}>
+                Try again
+              </button>
+            </div>
+          </div>
         )}
       </div>
       {!state && !editing && may !== 0 && may !== MAY.person && (
