@@ -8,6 +8,36 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-20
+
+This release only changes the server and how Caddy passes requests to it.
+Please install it soon: it closes a security problem that concerns every
+server with accounts. The apps stay as they are.
+
+### Security
+
+- **Accounts are better protected when someone moves to a server or signs
+  in.** What was wrong will be described here once servers have had time
+  to update. One thing you may notice: if you move back to a server that
+  still has an account of yours from before you changed your keys, you may
+  get a second one beside it, under another name. "Change keys" and signing
+  in work as before.
+
+### Fixed
+
+- **A server no longer stops answering for ten seconds after one failed
+  request.** Apps showed no connection, and messages, files and calls
+  waited, although the server was running. Caddy passed the server over
+  after a single failure, and most servers have only the one to ask.
+
+### Upgrade notes
+
+- `deploy/Caddyfile` changed. The installer's `--update` puts it in place.
+  If you run Compose by hand, take the new file too and start Caddy anew:
+  `docker compose up -d --force-recreate caddy`.
+- There is no migration and no new setting. Going back to 0.6.1 works on
+  the same database, and brings both problems back.
+
 ## [0.6.1] - 2026-12-20
 
 This release only changes the server and how it is set up. Please install
@@ -1052,6 +1082,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.6.2]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.2
 [0.6.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.1
 [0.6.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.0
 [0.5.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.5.1
