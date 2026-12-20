@@ -493,6 +493,80 @@ async fn a_move_to_a_home_keeping_a_replica_lands_the_replica() {
     assert_eq!(stored(b, id).await, stored(a, chat.space).await);
 }
 
+/// A replica follows its conversation to its new hub also where the move
+/// was in the log its first copy took, or its process stopped after taking
+/// it: no later entry of the old hub's says so again.
+#[tokio::test]
+async fn a_replica_whose_copy_took_the_move_follows_the_new_hub() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let carol = Person::new();
+    let inviter = &mut chat.at_a_alice;
+    join_by_invite(a, inviter, &chat.alice, &carol, "carol@c.example").await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let at_b = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let mut at_c_carol = at_home(c, &carol, "carol@c.example").await;
+    let at_c = until_kept(&mut at_c_carol, A, chat.space, &chat.root).await;
+
+    at_b_bob.space = 0;
+    let asked = at_b_bob.request(Request::MoveSpace(pb::MoveSpace {
+        from: A.into(),
+        space: chat.space,
+        root_hash: chat.root.clone(),
+        grant: None,
+    }));
+    asked.await.unwrap();
+    let (mut at_a_bob, _) =
+        Client::login_with(a, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    at_a_bob.open_space(chat.space).await.unwrap();
+    let head = at_a_bob.head().await.sequence;
+    let to_b = Change::HubMove(pb::HubMove {
+        space: at_b,
+        to_domain: B.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: head,
+        reachability: vec![],
+    });
+    let moved = at_a_bob.entry(&chat.bob.identity, to_b).await;
+    at_a_bob.submit(moved).await.unwrap();
+    let follows = async || -> Option<String> {
+        sqlx::query_scalar("SELECT moved_from FROM spaces WHERE id = $1 AND copied_at IS NOT NULL")
+            .bind(at_c as i64)
+            .fetch_optional(&c.pool)
+            .await
+            .unwrap()
+    };
+    let following = async || follows().await.as_deref() == Some(B);
+    until("following the new hub", &following).await;
+
+    // As where its process stopped before the copy was complete.
+    let back = async |complete: bool| {
+        sqlx::query(
+            "UPDATE spaces SET moved_from = $2, moved_space = $3, progress_at = NULL, copier = NULL,
+               copied_at = CASE WHEN $4 THEN copied_at END
+             WHERE id = $1",
+        )
+        .bind(at_c as i64)
+        .bind(A)
+        .bind(chat.space as i64)
+        .bind(complete)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    };
+    back(false).await;
+    comvoip_server::moves::sweep(&c.app).await.unwrap();
+    until("the copy to be complete", || async {
+        follows().await.is_some()
+    })
+    .await;
+    assert_eq!(follows().await.as_deref(), Some(B));
+    // And after it.
+    back(true).await;
+    until("following the new hub again", &following).await;
+}
+
 /// A copy deleted and copied again before the media sweep keeps its
 /// files: the new copy's messages own them again.
 #[tokio::test]

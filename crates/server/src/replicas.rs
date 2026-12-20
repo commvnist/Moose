@@ -134,6 +134,16 @@ impl Followed {
         self.log_behind(head) || self.groups_behind(head) || self.messages_behind(head)
     }
 
+    /// Whether its log names another hub than the one it follows, or this
+    /// server: its copier took the move and stopped before acting on it. Or
+    /// it was pointed at the hub of a failover (failover.rs), whose entry it
+    /// hasn't read there yet.
+    fn elsewhere(&self) -> bool {
+        let from = &self.source;
+        let hub = self.copied.state.hub.as_ref();
+        hub.is_some_and(|h| h.domain != from.from || h.space != from.space)
+    }
+
     fn log_behind(&self, head: &pb::PeerHead) -> bool {
         head.log_head > self.copied.state.head_sequence
     }
@@ -508,6 +518,7 @@ impl Follower {
                 }
             };
             let wanted = behind
+                || f.elsewhere()
                 || f.settled(now).is_some()
                 || f.counted_at.elapsed() >= self.app.config.recount_every
                 || f.lacks_due(&self.app);
@@ -580,6 +591,9 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     // What the hub said moved, unless the copy is counted again first.
     let mut moved = f.head.take();
     let recount = f.counted_at.elapsed() >= app.config.recount_every;
+    if f.elsewhere() {
+        moved = None;
+    }
     if recount {
         moved = None;
         match moves::load(app, id).await {
@@ -631,7 +645,9 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
         }
         Ok::<_, Copying>(())
     };
-    match pulled.await {
+    let pulled = pulled.await;
+    let read = pulled.is_ok();
+    match pulled {
         Ok(()) => {
             f.failures = 0;
             f.retry_at = None;
@@ -670,7 +686,7 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     // stopped the log naming this server is the last its hub sends here.
     // At each recount, whether it is still kept is asked again as well:
     // this server, or its hub, may have left the network.
-    if f.copied.state.head_sequence != head || recount {
+    if f.copied.state.head_sequence != head || recount || (read && f.elsewhere()) {
         return settle(app, landing, f).await;
     }
     Some(f)
