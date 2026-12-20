@@ -12,6 +12,8 @@ import {
   PROFILE_STATUS_MAX,
   type Profile,
 } from "./protocol";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice } from "./ui/Notice";
 
 /// A profile as shown: its picture as an object URL.
 export interface Shown {
@@ -252,18 +254,9 @@ export function EditProfile({
           them. Your display name is public, so people can find you by your address.
         </p>
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
-        <div className="actions">
-          <button type="button" onClick={onClose} disabled={busy}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={busy || !name.trim()}>
-            {busy ? "Saving…" : "Save"}
-          </button>
-        </div>
+        <FormEnd action="Save" busy={busy && "Saving…"} disabled={!name.trim()} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -329,18 +322,14 @@ export function NewRecoveryKey({
           </label>
         )}
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
-        <div className="actions">
-          <button type="button" onClick={onClose} disabled={busy}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={busy || (!holdsCurrent && !current.trim())}>
-            {busy ? "Making a new key…" : "Make a new recovery key"}
-          </button>
-        </div>
+        <FormEnd
+          action="Make a new recovery key"
+          busy={busy && "Making a new key…"}
+          disabled={(!holdsCurrent && !current.trim())}
+          onCancel={onClose}
+        />
       </form>
     </Dialog>
   );

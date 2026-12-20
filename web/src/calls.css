@@ -22,9 +22,11 @@
   min-width: 0;
 }
 
-.call-details-toggle:hover:not(:disabled),
-.person-name:hover:not(:disabled) {
-  background: var(--hover);
+@media (hover: hover) {
+  .call-details-toggle:hover:not(:disabled),
+  .person-name:hover:not(:disabled) {
+    background: var(--hover);
+  }
 }
 
 .person-name {
@@ -105,34 +107,20 @@
   color: var(--danger);
 }
 
-/* The panel hangs under the whole row, as wide as the list, so the
-   sidebar's edge never cuts it. */
-.voice-people li {
-  position: relative;
-}
-
 .person-menu {
   min-width: 0;
   display: inline-flex;
 }
 
-.person-panel {
-  position: absolute;
-  z-index: 30;
-  top: calc(100% + 0.1875rem);
-  left: 0;
-  right: 0;
-  min-width: 11.25rem;
+.popover.person-panel {
+  width: 16rem;
   padding: var(--space-12);
+}
+
+.person-panel:popover-open {
   display: flex;
   flex-direction: column;
   gap: var(--space-8);
-  background: var(--canvas);
-  color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: var(--corner-8);
-  box-shadow: var(--shadow-overlay);
-  white-space: normal;
 }
 
 .person-panel .fine {

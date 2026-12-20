@@ -3,7 +3,10 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { AppFailed, ErrorBoundary } from "./ErrorBoundary";
 import { startOffline } from "./offline";
+import { Questions } from "./ui/ask";
+import { Sayings } from "./ui/Notice";
 import "./styles.css";
+import "./ui/ui.css";
 
 /// Offers a reload once a new release has taken over this tab's page.
 function UpdatePrompt() {
@@ -25,6 +28,8 @@ createRoot(document.getElementById("root")!).render(
     <ErrorBoundary what="the app" fallback={(retry) => <AppFailed retry={retry} />}>
       <App />
     </ErrorBoundary>
+    <Questions />
+    <Sayings />
     <UpdatePrompt />
   </StrictMode>,
 );

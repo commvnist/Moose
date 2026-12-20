@@ -1,0 +1,58 @@
+// What a form or dialog ends with: "Cancel" at the left, the main button
+// at the right, as wide as each other whatever their words.
+
+import type { ReactNode } from "react";
+
+/// A button's words, and those it has while it works. Both hold their
+/// room, so the button doesn't change its width under the pointer.
+export function Words({ children, busy }: { children: ReactNode; busy: string | false | null | undefined }) {
+  return (
+    <span className="words">
+      <span className={busy ? "unseen" : undefined}>{children}</span>
+      {busy && <span>{busy}</span>}
+    </span>
+  );
+}
+
+export function FormEnd({
+  action,
+  busy,
+  disabled,
+  danger,
+  quiet,
+  onAction,
+  onCancel,
+  cancel = "Cancel",
+}: {
+  /// The main button, named for what it does: "Create channel", "Save".
+  action: string;
+  /// The same while it is being done ("Saving…"), which holds both buttons.
+  busy?: string | false | null;
+  disabled?: boolean;
+  /// What it does can't be taken back.
+  danger?: boolean;
+  /// Something above it is the screen's main button.
+  quiet?: boolean;
+  /// Left out, the button sends the form it ends.
+  onAction?: () => void;
+  onCancel?: () => void;
+  cancel?: string;
+}) {
+  return (
+    <div className="actions">
+      {onCancel && (
+        <button type="button" onClick={onCancel} disabled={!!busy}>
+          {cancel}
+        </button>
+      )}
+      <button
+        type={onAction ? "button" : "submit"}
+        className={quiet ? undefined : danger ? "primary danger" : "primary"}
+        disabled={disabled || !!busy}
+        onClick={onAction}
+      >
+        <Words busy={busy}>{action}</Words>
+      </button>
+    </div>
+  );
+}

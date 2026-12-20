@@ -1,7 +1,7 @@
 // The call this device is in: its bar of controls, and each person in it
 // with their own volume.
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { canShareScreens, type CallParticipant, type CallState, type CallStats, type Calls, type Quality } from "./call";
 import { MAX_VOLUME, setPersonVolume, usePersonVolumes } from "./callVolume";
 import {
@@ -16,6 +16,7 @@ import {
   VideoOffIcon,
 } from "./icons";
 import { hotkeyName, useVoiceSettings } from "./voice";
+import { Popover } from "./ui/Popover";
 import "./calls.css";
 
 const QUALITY: Record<Quality, { bars: number; name: string } | null> = {
@@ -201,29 +202,8 @@ function PersonMenu({ person, identity, name }: { person: CallParticipant; ident
   const [open, setOpen] = useState(false);
   const volumes = usePersonVolumes();
   const chosen = volumes[identity] ?? { volume: 1, muted: false };
-  const panel = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const id = useId();
-  useEffect(() => {
-    if (!open) return;
-    panel.current?.querySelector<HTMLElement>("input")?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.stopPropagation();
-      setOpen(false);
-      button.current?.focus();
-    };
-    const onPointer = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (!panel.current?.contains(target) && !button.current?.contains(target)) setOpen(false);
-    };
-    addEventListener("keydown", onKey, true);
-    addEventListener("pointerdown", onPointer, true);
-    return () => {
-      removeEventListener("keydown", onKey, true);
-      removeEventListener("pointerdown", onPointer, true);
-    };
-  }, [open]);
   const percent = Math.round(chosen.volume * 100);
   return (
     <span className="person-menu">
@@ -244,7 +224,7 @@ function PersonMenu({ person, identity, name }: { person: CallParticipant; ident
         )}
       </button>
       {open && (
-        <div ref={panel} id={id} className="person-panel" role="dialog" aria-label={`${name}, in this call`}>
+        <Popover anchor={button} id={id} label={`${name}, in this call`} onClose={() => setOpen(false)} className="person-panel">
           <div className="person-volume">
             <span>
               <label htmlFor={`${id}-volume`}>Volume</label>
@@ -277,7 +257,7 @@ function PersonMenu({ person, identity, name }: { person: CallParticipant; ident
             <QualityBars quality={person.quality} /> {statsText(person.stats)}
           </p>
           <p className="fine">Kept on this device for {name}.</p>
-        </div>
+        </Popover>
       )}
     </span>
   );

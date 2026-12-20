@@ -18,7 +18,7 @@ let opener: Element | null = null;
 /// behind it and the system's back close it.
 ///
 /// It starts on the element marked `data-autofocus`, else on its first text
-/// field, else on the dialog itself. With a finger only a marked field
+/// field, else on the dialog itself; a question starts on "Cancel". With a finger only a marked field
 /// counts, since it opens the keyboard. `start="dialog"` is for a dialog
 /// read before it is filled in. Closed, it gives focus back to what opened it.
 export function Dialog({
@@ -29,7 +29,7 @@ export function Dialog({
   wide,
   surface,
   start,
-  alert,
+  asks,
 }: {
   title: string;
   onClose: () => void;
@@ -40,8 +40,8 @@ export function Dialog({
   /// The settings frame (SettingsSurface), which brings its own body.
   surface?: boolean;
   start?: "dialog";
-  /// The id of the sentence that asks for an answer (ConfirmDialog).
-  alert?: string;
+  /// Asks a question: the id of the sentence under it (ui/ask.tsx).
+  asks?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -58,7 +58,7 @@ export function Dialog({
     if (!dialog.open) dialog.showModal();
     const touch = matchMedia("(pointer: coarse)").matches;
     const field =
-      dialog.querySelector<HTMLElement>("[data-autofocus]") ??
+      dialog.querySelector<HTMLElement>(asks ? ".actions > button" : "[data-autofocus]") ??
       (touch || start === "dialog" ? null : dialog.querySelector<HTMLElement>(`.dialog-body :is(${FIELD})`));
     (field ?? dialog).focus({ preventScroll: field === null });
     // After what it holds, not before it.
@@ -90,9 +90,9 @@ export function Dialog({
       ref={ref}
       tabIndex={-1}
       className={["dialog", wide && "wide", surface && "surface"].filter(Boolean).join(" ")}
-      role={alert ? "alertdialog" : undefined}
+      role={asks ? "alertdialog" : undefined}
       aria-labelledby={titleId}
-      aria-describedby={alert}
+      aria-describedby={asks}
       // Its closing is the app's to do, so it never closes under a form
       // that is still at work. A file picker's cancel comes by here too.
       onCancel={(e) => {

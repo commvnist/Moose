@@ -4,7 +4,6 @@
 
 import {
   Fragment,
-  useEffect,
   useMemo,
   useRef,
   useState,
@@ -12,6 +11,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { parse, plain, type Inline } from "./markdown";
 import type { CustomEmoji, LinkPreview } from "./protocol";
@@ -19,6 +19,9 @@ import type { Reacted } from "./rich";
 import { COMMON, emojiUrl, forget, keep, library, shrink, validName } from "./emoji";
 import { CloseIcon } from "./icons";
 import { MentionsIn } from "./mentions";
+import { FormEnd } from "./ui/FormEnd";
+import { Popover } from "./ui/Popover";
+import { Notice } from "./ui/Notice";
 
 let kept = library();
 const subscribe = (changed: () => void) => {
@@ -170,40 +173,22 @@ export function emojiMap(emoji: CustomEmoji[]): Map<string, string> {
   return new Map(emoji.map((e) => [e.name, emojiUrl(e)]));
 }
 
-/// A popover of emoji to pick from: the common ones, then this device's
-/// custom ones. Closes on Escape or a click outside.
+/// Emoji to pick from, beside `anchor`: the common ones, then this
+/// device's custom ones.
 export function EmojiPicker({
+  anchor,
   label,
   onPick,
   onClose,
 }: {
+  anchor: RefObject<HTMLElement | null>;
   label: string;
   onPick: (emoji: string, custom?: CustomEmoji) => void;
   onClose: () => void;
 }) {
   const custom = useEmojiLibrary();
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    box.current?.querySelector("button")?.focus();
-    const away = (e: MouseEvent) => {
-      if (box.current && !box.current.contains(e.target as Node)) onClose();
-    };
-    document.addEventListener("mousedown", away);
-    return () => document.removeEventListener("mousedown", away);
-  }, [onClose]);
   return (
-    <div
-      ref={box}
-      className="emoji-picker"
-      role="dialog"
-      aria-label={label}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.stopPropagation();
-          onClose();
-        }
-      }}
-    >
+    <Popover anchor={anchor} label={label} onClose={onClose} side="above" align="end" className="emoji-picker">
       <div className="emoji-grid">
         {COMMON.map((e) => (
           <button key={e} type="button" className="emoji-choice" aria-label={e} onClick={() => onPick(e)}>
@@ -224,7 +209,7 @@ export function EmojiPicker({
         ))}
       </div>
       {custom.length === 0 && <p className="fine">Add your own emoji in Settings.</p>}
-    </div>
+    </Popover>
   );
 }
 
@@ -392,16 +377,10 @@ export function CustomEmojiSettings() {
             />
           </label>
         </div>
-        <div className="actions">
-          <button type="submit" disabled={busy}>
-            Add emoji
-          </button>
-        </div>
+        <FormEnd action="Add emoji" disabled={busy} />
       </form>
       {problem && (
-        <p className="error" role="alert">
-          {problem}
-        </p>
+        <Notice kind="error">{problem}</Notice>
       )}
     </>
   );

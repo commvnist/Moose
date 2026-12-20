@@ -1049,3 +1049,7 @@ export interface ReplyEnvelope {
   id: number;
   reply: Reply;
 }
+
+/// How the worker's notice starts when it tells of a report that went
+/// well: the one notice that isn't a problem (ui/Notice.tsx).
+export const REPORTED = "Reported to ";

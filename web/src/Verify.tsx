@@ -9,6 +9,8 @@ import { Setting } from "./Manage";
 import { Dialog } from "./ui/Dialog";
 import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons";
 import type { Contacts, KeyChange } from "./protocol";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice } from "./ui/Notice";
 
 /// The part of the Barcode Detection API used here, which TypeScript's DOM
 /// types don't include yet.
@@ -135,9 +137,7 @@ export function VerifyDialog({
             }} />}
         {result && <p role="status">{result}</p>}
         {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
         {canScan && (
           <Setting name={`${name}'s code`} about="This device's camera compares it for you.">
@@ -165,27 +165,16 @@ export function VerifyDialog({
             </button>
           </Setting>
         )}
-        <div className="actions">
-          {verified ? (
-            <button type="button" className="primary" onClick={onClose}>
-              Done
-            </button>
-          ) : (
-            <>
-              <button type="button" onClick={onClose}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="primary"
-                disabled={!shown}
-                onClick={() => void act(() => client.request({ op: "setVerified", identity, verified: true }))}
-              >
-                Mark as verified
-              </button>
-            </>
-          )}
-        </div>
+        {verified ? (
+          <FormEnd action="Done" onAction={onClose} />
+        ) : (
+          <FormEnd
+            action="Mark as verified"
+            disabled={!shown}
+            onAction={() => void act(() => client.request({ op: "setVerified", identity, verified: true }))}
+            onCancel={onClose}
+          />
+        )}
       </div>
     </Dialog>
   );

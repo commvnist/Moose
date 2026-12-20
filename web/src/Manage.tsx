@@ -9,7 +9,10 @@ import { Client } from "./client";
 import { ShieldCheckIcon } from "./icons";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
+import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
 import type {
   Action,
@@ -100,15 +103,6 @@ export function Setting({ name, about, children }: { name: string; about?: strin
       {children}
     </div>
   );
-}
-
-/// What went wrong with the last change, if anything.
-function Notice({ screen }: { screen: Screen }) {
-  return screen.notice ? (
-    <p role="alert" className="error">
-      {screen.notice}
-    </p>
-  ) : null;
 }
 
 // -- Tabs ---------------------------------------------------------------------
@@ -278,15 +272,8 @@ export function CreateChannel({
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus data-autofocus />
         </label>
         {community.categories.length > 0 && <CategorySelect categories={community.categories} value={inside} onChange={setInside} />}
-        <Notice screen={screen} />
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={!clean}>
-            Create channel
-          </button>
-        </div>
+        <Told fresh notice={screen.notice} />
+        <FormEnd action="Create channel" disabled={!clean} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -307,15 +294,8 @@ export function CreateCategory({ client, screen, onClose }: { client: Client; sc
           <span>Category name</span>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Projects" maxLength={100} autoFocus data-autofocus />
         </label>
-        <Notice screen={screen} />
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={!name.trim()}>
-            Create category
-          </button>
-        </div>
+        <Told fresh notice={screen.notice} />
+        <FormEnd action="Create category" disabled={!name.trim()} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -363,15 +343,8 @@ export function CategorySettings({
         {siblings.length > 1 && (
           <PositionSelect others={siblings.filter((k) => k.id !== category.id)} value={to} onChange={setChosen} />
         )}
-        <Notice screen={screen} />
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={!name.trim() || (!renamed && to === at)}>
-            Save
-          </button>
-        </div>
+        <Told fresh notice={screen.notice} />
+        <FormEnd action="Save" disabled={!name.trim() || (!renamed && to === at)} onCancel={onClose} />
       </form>
       <div className="stack apart">
         <Setting name="Delete category" about="Its channels stay.">
@@ -380,7 +353,7 @@ export function CategorySettings({
             className="danger"
             aria-label="Delete category"
             onClick={async () => {
-              if (!confirm(`Delete the ${category.name} category? Its channels stay.`)) return;
+              if (!(await ask({ title: `Delete the ${category.name} category?`, about: "Its channels stay.", act: "Delete" }))) return;
               await act(client, { kind: "deleteCategory", category: category.id });
               onClose();
             }}
@@ -542,12 +515,8 @@ export function ChannelSettings({
                   onChange={setChosen}
                 />
               )}
-              <Notice screen={screen} />
-              <div className="actions">
-                <button className="primary" type="submit" disabled={!clean || !changed}>
-                  Save changes
-                </button>
-              </div>
+              <Told fresh notice={screen.notice} />
+              <FormEnd action="Save" disabled={!clean || !changed} />
             </form>
             <div className="stack apart">
               <Setting name="Delete channel" about={voice ? undefined : "Its messages go with it."}>
@@ -556,7 +525,12 @@ export function ChannelSettings({
                   className="danger"
                   aria-label="Delete channel"
                   onClick={async () => {
-                    if (!confirm(`Delete ${channel.name}?${voice ? "" : " Its messages go with it."}`)) return;
+                    const yes = await ask({
+                      title: `Delete ${voice ? "" : "#"}${channel.name}?`,
+                      about: voice ? "It can't be brought back." : "Its messages go with it, and can't be brought back.",
+                      act: "Delete",
+                    });
+                    if (!yes) return;
                     await act(client, { kind: "deleteChannel", channel: channel.id });
                     onClose();
                   }}
@@ -580,7 +554,7 @@ export function ChannelSettings({
                 <small className="muted">Only the roles and members you allow below can see it.</small>
               </span>
             </label>
-            <Notice screen={screen} />
+            <Told fresh notice={screen.notice} />
             <Overwrites client={client} screen={screen} community={community} channel={channel} />
           </div>
         )}
@@ -753,12 +727,8 @@ function Overview({ client, screen, community }: { client: Client; screen: Scree
           <span>Community name</span>
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
         </label>
-        <Notice screen={screen} />
-        <div className="actions">
-          <button className="primary" type="submit" disabled={!name.trim() || name.trim() === community.name}>
-            Save
-          </button>
-        </div>
+        <Told fresh notice={screen.notice} />
+        <FormEnd action="Save" disabled={!name.trim() || name.trim() === community.name} />
       </form>
       {screen.copies && <Copies client={client} copies={screen.copies} />}
     </>
@@ -955,9 +925,13 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
                 )}
               </span>
               <button
-                className="danger"
-                onClick={() => {
-                  if (confirm(`Delete the rule ${r.name}?`)) save(rules.filter((_, j) => j !== i));
+                onClick={async () => {
+                  const yes = await ask({
+                    title: `Delete the rule ${r.name}?`,
+                    about: "New messages are no longer checked against it.",
+                    act: "Delete",
+                  });
+                  if (yes) save(rules.filter((_, j) => j !== i));
                 }}
                 aria-label={`Delete rule ${r.name}`}
               >
@@ -1024,12 +998,8 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
               ))}
             </fieldset>
           )}
-          <Notice screen={screen} />
-          <div className="actions">
-            <button className="primary" type="submit" disabled={!ready}>
-              Add rule
-            </button>
-          </div>
+          <Told fresh notice={screen.notice} />
+          <FormEnd action="Add rule" disabled={!ready} />
         </form>
       )}
     </section>
@@ -1145,7 +1115,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
         </>
       )}
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
-      <Notice screen={screen} />
+      <Told fresh notice={screen.notice} />
       {groups.map(([title, inGroup]) => (
         <fieldset key={title} className="switches">
           <legend>{title}</legend>
@@ -1166,8 +1136,13 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
               type="button"
               className="danger"
               aria-label="Delete role"
-              onClick={() => {
-                if (confirm(`Delete the ${role.name} role?`)) void act(client, { kind: "deleteRole", role: role.id });
+              onClick={async () => {
+                const yes = await ask({
+                  title: `Delete the ${role.name} role?`,
+                  about: "Members who have it lose what it allows.",
+                  act: "Delete",
+                });
+                if (yes) void act(client, { kind: "deleteRole", role: role.id });
               }}
             >
               Delete
@@ -1182,7 +1157,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
 function Bans({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   return (
     <div className="stack">
-      <Notice screen={screen} />
+      <Told fresh notice={screen.notice} />
       {community.bans.length === 0 ? (
         <p className="muted">Nobody is banned.</p>
       ) : (
@@ -1258,7 +1233,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
         A bot is a member with keys of its own, run by whoever set it up with <code>comvoip-bot</code>. It reads and
         sends only in the channels picked here, and members see it marked as a bot.
       </p>
-      <Notice screen={screen} />
+      <Told fresh notice={screen.notice} />
       {bots.length === 0 ? (
         <p className="muted">No bots yet.</p>
       ) : (
@@ -1283,11 +1258,9 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
                     Channels
                   </button>
                   <button
-                    className="danger"
-                    onClick={() => {
-                      if (confirm(`Remove the bot ${b.name}? It stops reading at once.`)) {
-                        void act(client, { kind: "removeBot", member: b.id });
-                      }
+                    onClick={async () => {
+                      const yes = await ask({ title: `Remove the bot ${b.name}?`, about: "It stops reading at once.", act: "Remove" });
+                      if (yes) void act(client, { kind: "removeBot", member: b.id });
                     }}
                   >
                     Remove
@@ -1304,14 +1277,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
                   }}
                 >
                   <ChannelPicks community={community} picked={editChannels} onChange={setEditChannels} label={`Channels ${b.name} can read and send in`} />
-                  <div className="actions">
-                    <button type="button" onClick={() => setEditing(null)}>
-                      Cancel
-                    </button>
-                    <button className="primary" type="submit">
-                      Save
-                    </button>
-                  </div>
+                  <FormEnd action="Save" onCancel={() => setEditing(null)} />
                 </form>
               )}
             </li>
@@ -1351,9 +1317,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
           />
         </label>
         {problem && (
-          <p className="error" role="alert">
-            {problem}
-          </p>
+          <Notice kind="error">{problem}</Notice>
         )}
         {card && (
           <>
@@ -1364,11 +1328,10 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
             <ChannelPicks community={community} picked={channels} onChange={setChannels} label={`Channels ${card.name} can read and send in`} />
           </>
         )}
-        <div className="actions">
-          <button className="primary" type="submit" disabled={!code.trim() || (card !== null && channels.length === 0)}>
-            {card ? `Add ${card.name}` : "Read card"}
-          </button>
-        </div>
+        <FormEnd
+          action={card ? `Add ${card.name}` : "Read card"}
+          disabled={!code.trim() || (card !== null && channels.length === 0)}
+        />
       </form>
     </div>
   );
@@ -1417,7 +1380,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
         <code>{'{"content": "Deploy finished"}'}</code> to its URL. Posts reach this server unencrypted and wait there, for
         up to a day, until a member's app or the webhook's bot encrypts them into the channel.
       </p>
-      <Notice screen={screen} />
+      <Told fresh notice={screen.notice} />
       {community.webhooks.length === 0 ? (
         <p className="muted">No webhooks yet.</p>
       ) : (
@@ -1434,18 +1397,21 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
                   </span>
                   <span className="row">
                     <button
-                      onClick={() => {
-                        if (confirm(`Make a new URL for ${w.name}? The old one stops working.`)) {
-                          void issue((token) => ({ kind: "rotateWebhook", webhook: w.id, token }));
-                        }
+                      onClick={async () => {
+                        const yes = await ask({
+                          title: `Make a new URL for ${w.name}?`,
+                          about: "The old one stops working at once.",
+                          act: "Make new URL",
+                        });
+                        if (yes) void issue((token) => ({ kind: "rotateWebhook", webhook: w.id, token }));
                       }}
                     >
                       New URL
                     </button>
                     <button
-                      className="danger"
-                      onClick={() => {
-                        if (confirm(`Delete the webhook ${w.name}?`)) void act(client, { kind: "deleteWebhook", webhook: w.id });
+                      onClick={async () => {
+                        const yes = await ask({ title: `Delete the webhook ${w.name}?`, about: "Its URL stops working at once.", act: "Delete" });
+                        if (yes) void act(client, { kind: "deleteWebhook", webhook: w.id });
                       }}
                     >
                       Delete
@@ -1507,11 +1473,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
             </select>
           </label>
         )}
-        <div className="actions">
-          <button className="primary" type="submit" disabled={!name.trim() || !channel}>
-            Create webhook
-          </button>
-        </div>
+        <FormEnd action="Create webhook" disabled={!name.trim() || !channel} />
       </form>
     </div>
   );
@@ -1532,7 +1494,7 @@ function Audit({ client, community }: { client: Client; community: Community }) 
     const m = community.members.find((x) => x.id === id);
     return m ? m.nickname || m.name : (name ?? `someone (${id.slice(0, 8)})`);
   };
-  if (error) return <p className="error">{error}</p>;
+  if (error) return <Notice kind="error">{error}</Notice>;
   if (!entries) return <p className="muted">Loading…</p>;
   return (
     <ol className="audit plain" aria-label="Audit log">
@@ -1614,20 +1576,16 @@ export function MemberCard({
         {verifying && (
           <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}
-        {timedOut && <p className="warning">Timed out until {new Date(member.timeoutUntil * 1000).toLocaleString()}</p>}
+        {timedOut && <Notice kind="warning" still>Timed out until {new Date(member.timeoutUntil * 1000).toLocaleString()}</Notice>}
         {member.unverified && (
-          <p className="warning">
+          <Notice kind="warning" still>
             {community.verification === "approval"
               ? "New member: can read, and can send or speak once approved."
               : `New member: can send or speak from ${new Date((member.joinedAt + 600) * 1000).toLocaleTimeString()}.`}
-          </p>
+          </Notice>
         )}
         {member.unverified && community.verification === "approval" && can(p, P.timeoutMembers) && (
-          <div className="actions">
-            <button className="primary" onClick={() => void act(client, { kind: "approve", member: member.id })}>
-              Approve
-            </button>
-          </div>
+          <FormEnd action="Approve" onAction={() => void act(client, { kind: "approve", member: member.id })} />
         )}
         {mayNick && (
           <form
@@ -1665,7 +1623,7 @@ export function MemberCard({
               .join(", ")}
           </p>
         )}
-        <Notice screen={screen} />
+        <Told fresh notice={screen.notice} />
         {!self && !member.owner && (can(p, P.timeoutMembers) || can(p, P.kickMembers) || can(p, P.banMembers)) && (
           <section className="stack" aria-labelledby="moderation-title">
             <h3 id="moderation-title" className="dialog-section">
@@ -1689,10 +1647,14 @@ export function MemberCard({
                     </select>
                   </label>
                   <button
-                    className="danger"
-                    onClick={() => {
+                    onClick={async () => {
                       const text = TIMEOUTS.find(([, s]) => s === length)?.[0] ?? "";
-                      if (!confirm(`Time ${name} out for ${text}? They can read but not send or speak.`)) return;
+                      const yes = await ask({
+                        title: `Time ${name} out for ${text}?`,
+                        about: "They can read but not send or speak.",
+                        act: "Time out",
+                      });
+                      if (!yes) return;
                       void act(client, { kind: "timeout", member: member.id, until: Math.floor(Date.now() / 1000) + length });
                     }}
                   >
@@ -1703,14 +1665,18 @@ export function MemberCard({
             {can(p, P.kickMembers) && (
               <Setting name="Remove from the community" about="They can come back with an invite.">
                 <button
-                  className="danger"
                   onClick={async () => {
-                    if (!confirm(`Remove ${name} from the community? They can come back with an invite.`)) return;
+                    const yes = await ask({
+                      title: `Remove ${name} from ${community.name}?`,
+                      about: "They can come back with an invite.",
+                      act: "Remove",
+                    });
+                    if (!yes) return;
                     await act(client, { kind: "kick", member: member.id });
                     onClose();
                   }}
                 >
-                  Kick
+                  Remove
                 </button>
               </Setting>
             )}
@@ -1719,7 +1685,7 @@ export function MemberCard({
                 className="field-row"
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!confirm(`Ban ${name}? They can't come back until unbanned.`)) return;
+                  if (!(await ask({ title: `Ban ${name}?`, about: "They can't come back until unbanned.", act: "Ban" }))) return;
                   await act(client, { kind: "ban", member: member.id, reason: reason.trim() || undefined });
                   onClose();
                 }}
@@ -1728,7 +1694,7 @@ export function MemberCard({
                   <span>Ban reason</span>
                   <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Optional" maxLength={512} />
                 </label>
-                <button className="danger" type="submit">
+                <button type="submit">
                   Ban
                 </button>
               </form>
@@ -1824,22 +1790,17 @@ export function InviteDialog({
           </label>
         </div>
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
-        <Notice screen={screen} />
+        <Told fresh notice={screen.notice} />
         {shown && <CopyLink link={shown} label="Invite link" main />}
-        <div className="actions">
-          {!standing && !shown && (
-            <button type="button" onClick={onClose}>
-              Cancel
-            </button>
-          )}
-          <button className={standing || shown ? undefined : "primary"} onClick={() => void make()} disabled={busy}>
-            {busy ? "Making a link…" : "Create link"}
-          </button>
-        </div>
+        <FormEnd
+          action="Create link"
+          busy={busy && "Making a link…"}
+          quiet={!!(standing || shown)}
+          onAction={() => void make()}
+          onCancel={standing || shown ? undefined : onClose}
+        />
       </div>
     </Dialog>
   );

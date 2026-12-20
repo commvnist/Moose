@@ -1,0 +1,330 @@
+/* The shared parts (web/src/ui), and what holds for every control: size
+   under a finger, high contrast. Loaded after styles.css, so these win.
+   docs/design/interface.md says when to use which. */
+
+/* -- The end of a form or dialog ------------------------------------------ */
+
+/* At the right, the main button last, every one as wide as the widest. */
+.actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  width: fit-content;
+  max-width: 100%;
+  margin-left: auto;
+  gap: var(--space-8);
+}
+
+.actions > button {
+  min-width: 6rem;
+  overflow-wrap: anywhere;
+}
+
+/* A button's words, and those it has while it works, in one place. */
+.words {
+  display: grid;
+}
+
+.words > span {
+  grid-area: 1 / 1;
+}
+
+.unseen {
+  visibility: hidden;
+}
+
+@media (max-width: 37.5em) {
+  .actions {
+    width: 100%;
+  }
+
+  .actions > button {
+    min-width: 0;
+    padding-inline: var(--space-8);
+  }
+
+  /* More than two: two by two. */
+  .actions:has(> :nth-child(3)) {
+    grid-auto-flow: row;
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+/* -- Notices -------------------------------------------------------------- */
+
+.notice {
+  margin: 0;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid transparent;
+  border-radius: var(--corner-8);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.notice.error {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.notice.warning {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.notice.info {
+  color: var(--text);
+  background: var(--sunken);
+}
+
+/* Over the composer, as wide as it. */
+.conversation > .notice,
+.friends-body > .notice {
+  flex: none;
+  margin: 0 var(--space-16) var(--space-8);
+}
+
+.friends-body > .notice {
+  margin-inline: 0;
+}
+
+/* A word on something in a row, in the colour of what it means. */
+small.error {
+  color: var(--danger);
+}
+
+small.warning {
+  display: block;
+  color: var(--warning);
+}
+
+/* What was done, said at the window's foot for a moment. */
+.sayings {
+  position: fixed;
+  inset: auto 0 var(--space-24);
+  width: fit-content;
+  max-width: calc(100vw - var(--space-32));
+  margin: 0 auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.sayings:not(:has(> *)) {
+  position: absolute;
+}
+
+.toast {
+  padding: var(--space-8) var(--space-16);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-8);
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: var(--shadow-overlay);
+}
+
+/* -- Panels beside what opened them ---------------------------------------- */
+
+.popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-12);
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: var(--shadow-overlay);
+  max-width: calc(100vw - var(--space-16));
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  font-weight: var(--regular);
+  white-space: normal;
+  text-align: left;
+  /* It isn't hidden with what it belongs to. */
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.popover:focus-visible {
+  outline: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .popover {
+    animation: rise var(--motion-160) var(--ease);
+  }
+}
+
+/* -- Under a finger --------------------------------------------------------- */
+
+/* Every target is 44 high and wide, and fields hold text of 16px or more,
+   below which iPhones zoom the page on focus. */
+@media (pointer: coarse) {
+  button,
+  input:not([type="checkbox"], [type="radio"], [type="range"]),
+  textarea,
+  select,
+  label.button-like {
+    min-height: var(--height-44);
+  }
+
+  input,
+  textarea,
+  select {
+    font-size: var(--text-lg);
+    line-height: var(--line-lg);
+  }
+
+  .icon-button,
+  .icon-button.small {
+    min-width: var(--height-44);
+    height: var(--height-44);
+  }
+
+  .sidebar {
+    --slot: var(--height-44);
+    --row: var(--height-44);
+  }
+
+  .sidebar .icon-button {
+    min-height: 0;
+  }
+
+  .sidebar h3.category {
+    padding-top: var(--space-4);
+    padding-bottom: 0;
+  }
+
+  .server {
+    width: var(--height-44);
+    height: var(--height-44);
+  }
+
+  .members .member,
+  .members-dialog .member,
+  .segmented label,
+  label.toggle,
+  fieldset > label {
+    min-height: var(--height-44);
+  }
+
+  .segmented label {
+    padding-block: var(--space-12);
+  }
+
+  .channel-header {
+    gap: 0;
+    padding-right: var(--space-8);
+  }
+
+  .channel-header .back {
+    margin-left: calc(-1 * var(--space-12));
+  }
+
+  .dialog-header {
+    padding-block: var(--space-8);
+  }
+
+  .dialog-header .close {
+    margin-right: calc(-1 * var(--space-12));
+  }
+
+  .dialog-header .dialog-back {
+    margin-left: calc(-1 * var(--space-12));
+  }
+
+  .people .icon-button + .icon-button {
+    margin-left: calc(-1 * var(--space-8));
+  }
+
+  .people .icon-button:last-child {
+    margin-right: calc(-1 * var(--space-12));
+  }
+
+  .message .message-actions {
+    top: calc(-1 * var(--space-32));
+  }
+
+  .composer textarea,
+  .composer textarea:focus-visible {
+    min-height: var(--height-44);
+    padding-block: var(--space-8);
+  }
+
+  .composer > .icon-button,
+  .composer .send,
+  .composer .send.icon-only {
+    width: var(--height-44);
+    height: var(--height-44);
+  }
+
+  button.replied {
+    min-height: var(--space-24);
+  }
+
+  /* Chips and links in the log keep their size; what can be hit is 44. */
+  .reaction,
+  .message .replies,
+  .call-details-toggle,
+  .person-name {
+    position: relative;
+    min-height: 0;
+  }
+
+  .reaction {
+    padding: var(--space-4) var(--space-12);
+  }
+
+  .person-name {
+    min-height: var(--height-44);
+  }
+
+  :is(.reaction, .message .replies, .call-details-toggle)::after {
+    content: "";
+    position: absolute;
+    inset: 50% 0 auto;
+    height: var(--height-44);
+    min-width: var(--height-44);
+    translate: 0 -50%;
+  }
+}
+
+/* -- High contrast ---------------------------------------------------------- */
+
+/* Those modes draw no grounds or shadows: what they say here is said by a
+   line, and what is a picture keeps its colours. */
+@media (forced-colors: active) {
+  .channel.active,
+  .server.active,
+  .role-item.active,
+  .segmented label.on,
+  .quick-switcher li.active,
+  .mention-picker li[aria-selected="true"],
+  .message.focused {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  button.primary {
+    border: 2px solid ButtonText;
+  }
+
+  .avatar,
+  .swatch,
+  .dot,
+  .count,
+  .qr {
+    forced-color-adjust: none;
+  }
+
+  .call-control[aria-pressed="true"] {
+    border-color: Highlight;
+  }
+}

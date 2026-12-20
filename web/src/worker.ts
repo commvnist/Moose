@@ -114,6 +114,7 @@ import {
   PROFILE_PICTURE_TYPES,
   PROFILE_STATUS_MAX,
   shownInline,
+  REPORTED,
 } from "./protocol";
 import { takesNaming } from "./threads";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
@@ -1518,8 +1519,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "reported":
         screen.notice =
           event.reached < event.moderators
-            ? `Reported to ${event.reached} of ${event.moderators} moderators.`
-            : "Reported to the moderators.";
+            ? `${REPORTED}${event.reached} of ${event.moderators} moderators.`
+            : `${REPORTED}the moderators.`;
         changed = true;
         break;
       case "admissionRefused":
