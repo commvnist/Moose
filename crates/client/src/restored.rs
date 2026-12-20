@@ -398,10 +398,19 @@ impl Engine {
 
     /// Tells the person what a restore means here, if that changed.
     pub(crate) fn tell_restored(&mut self) {
+        // A slot that ended, or whose channels this member may no longer
+        // read, gets no group back. While the groups are being named
+        // nothing says which slots there are.
+        if self.naming.is_none() {
+            let mut lost = std::mem::take(&mut self.restoring.lost);
+            lost.retain(|&slot| self.slot_channels(slot).iter().any(|&c| self.can_read(c)));
+            self.restoring.lost = lost;
+        }
+        let out = !self.member && !self.removed;
         let r = &self.restoring;
         let state = if r.differs {
             Restored::Differs
-        } else if r.join_at.is_some() || r.join_looks > 0 {
+        } else if out && (r.join_at.is_some() || r.join_looks > 0) {
             Restored::JoinLost
         } else if r.giving.is_some() || !r.lost.is_empty() {
             Restored::SettingUp
@@ -419,6 +428,27 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::tests::{T0, engine};
+
+    #[test]
+    fn a_restore_is_over_once_nothing_is_left_to_wait_for() {
+        // Nobody but the server knows that the join was given back.
+        let mut e = engine();
+        e.restoring.join_looks = 2;
+        e.tell_restored();
+        assert_eq!(e.restoring.told, Restored::JoinLost);
+        e.ready(pb::Ready {
+            member: true,
+            ..Default::default()
+        });
+        assert_eq!(e.restoring.told, Restored::Over);
+
+        // A channel deleted, or closed to this member, before its group
+        // was started again.
+        e.restoring.told = Restored::SettingUp;
+        e.restoring.lost.insert(7);
+        e.tell_restored();
+        assert_eq!(e.restoring.told, Restored::Over);
+    }
 
     #[test]
     fn nothing_of_a_restore_is_due_while_offline() {

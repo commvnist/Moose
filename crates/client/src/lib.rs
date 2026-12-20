@@ -4257,8 +4257,8 @@ impl Engine {
         {
             self.removed = true;
         }
-        self.tell_restored();
         self.member = ready.member;
+        self.tell_restored();
         self.events.push(Event::SignedIn {
             member: ready.member,
         });
@@ -5194,12 +5194,14 @@ impl Engine {
             for ch in self.channels.values_mut() {
                 ch.outbox.clear();
             }
+            self.tell_restored();
             return self.fail(None, "You're no longer a member of this community.");
         }
         for channel in changed {
             self.sync_channel(channel);
         }
         self.tell_contested();
+        self.tell_restored();
         // Who may be in a call may have changed.
         self.sync_calls();
         self.submit_next();
