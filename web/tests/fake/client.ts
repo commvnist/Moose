@@ -422,6 +422,7 @@ export class Client {
   requests: Request[] = [];
   request<T = unknown>(request: Request): Promise<T> {
     this.requests.push(request);
+    if (request.op === "sendAgain") fake.again.push(request.key);
     return serve(request) as Promise<T>;
   }
   onScreen(listener: (s: Screen) => void) {
@@ -442,6 +443,8 @@ export class Client {
 const stored: { at: number; drafts: Record<string, Draft | null> }[] = [];
 
 const fake = {
+  /// The messages the page asked to send again.
+  again: [] as string[],
   arrive,
   stored,
   /// Changes the screen as the worker would.

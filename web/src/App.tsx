@@ -85,7 +85,7 @@ import { legible } from "./legible";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
 import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
 import { FileCard } from "./log/Files";
-import { NotSent, type RowActions } from "./log/MessageRow";
+import { failureOf, NotSent, type RowActions } from "./log/MessageRow";
 import { LoneMessage, Messages, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
 import type { FileRef } from "./log/opened";
 import { keepSame, pendingShown, rowKey } from "./log/rows";
@@ -1618,6 +1618,15 @@ function RemoveServer({ host, name }: { host: string; name: string }) {
   );
 }
 
+/// Asks whether to send a message again that may have arrived.
+function sendTwice() {
+  return ask({
+    title: "Send this message again?",
+    about: "Your keys were changed after it went out. If it arrived, it will be there twice, or come back if it was deleted.",
+    act: "Send again",
+  });
+}
+
 /// Asks, then leaves the open community.
 async function leaveCommunity(name: string) {
   const yes = await ask({
@@ -2813,7 +2822,7 @@ function Conversation({
       ...messages.map((shown) => ({ shown })),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
-        state: p.failed ? (p.filesGone ? ("lost" as const) : ("failed" as const)) : online ? ("sending" as const) : ("waiting" as const),
+        state: p.failed ? failureOf(p) : online ? ("sending" as const) : ("waiting" as const),
       })),
     ];
   }, [messages, pending, me, online]);
@@ -3079,9 +3088,11 @@ function Conversation({
     person: (id) => onPerson?.(id),
     jump: goTo,
     openPicture: setPicture,
-    retry: (key) => {
+    retry: async (key) => {
       const mine = ownOf(key);
-      const lost = pending.find((p) => p.key === key && p.filesGone);
+      const row = pending.find((p) => p.key === key);
+      if (row?.unsure && !(await sendTwice())) return;
+      const lost = row?.filesGone && row;
       if (lost) {
         const to = all.find((m) => m.id === lost.replyTo);
         composer.current?.write({
@@ -3482,7 +3493,7 @@ function Posts({
             <FileCard key={i} file={{ blob: "", ...file }} at={null} />
           ))}
           {p.failed ? (
-            <NotSent lost={p.filesGone === true} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
+            <NotSent how={failureOf(p)} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
           ) : (
             <small className="muted">{online ? "Sending…" : "Waiting for a connection"}</small>
           )}

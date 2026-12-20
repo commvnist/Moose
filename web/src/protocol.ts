@@ -741,6 +741,9 @@ export interface PendingMessage {
   /// It failed and the app was closed since, so its files are no longer at
   /// hand: it is written again instead of sent again.
   filesGone?: true;
+  /// It failed, but may have arrived, and the server couldn't tell another
+  /// try from a new message: the account's keys were changed since.
+  unsure?: true;
 }
 
 /// A file in the composer.

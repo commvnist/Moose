@@ -2591,6 +2591,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(recovery.length).toBeGreaterThan(20);
     await banner.getByRole("button", { name: "Close" }).click();
 
+    await box(bea).fill("half a thought");
     await home(bea);
     const account = await settingsOf(bea, "Account");
     await account.getByRole("button", { name: "Change keys…" }).click();
@@ -2634,6 +2635,9 @@ test.describe.serial("a community from its setup link", () => {
     // The account goes on, with new keys, in her community and in both
     // conversations, the one hosted on Erin's server too.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    // What she was writing is still there, kept under the new keys.
+    await bea.reload();
+    await expect(box(bea)).toHaveValue("half a thought", { timeout: 60_000 });
     await send(bea, "said after the key change");
     await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
     await open(bea, /^Erin/);

@@ -314,6 +314,33 @@ test("a message sent as a file is chosen for it goes with the file", async ({ pa
   await expect(field).toHaveValue("");
 });
 
+test("a message that may have arrived says so, and is sent again only once that is agreed to", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => {
+    const row = { channel: 1, at: Math.floor(Date.now() / 1000), failed: true, unsure: true } as const;
+    fake.set({
+      pending: [
+        { ...row, key: "a", text: "before the keys changed", files: [] },
+        { ...row, key: "b", text: "with a picture", files: [{ name: "a.png", type: "image/png", size: 9 }], filesGone: true },
+      ],
+    });
+  });
+  await expect(page.locator(".message", { hasText: "with a picture" })).toContainText(
+    "Not sent: it may have arrived. Its files have to be chosen again.",
+  );
+  const row = page.locator(".message", { hasText: "before the keys changed" });
+  await expect(row).toContainText("Not sent: it may have arrived");
+  const again = row.getByRole("button", { name: "Try again" });
+  const question = page.getByRole("alertdialog", { name: "Send this message again?" });
+  await again.click();
+  await question.getByRole("button", { name: "Cancel" }).click();
+  await expect(question).toHaveCount(0);
+  await expect(row).toContainText("Not sent: it may have arrived");
+  await again.click();
+  await question.getByRole("button", { name: "Send again" }).click();
+  await expect.poll(() => tell(page, (fake) => fake.again)).toEqual(["a"]);
+});
+
 test("a sound plays in place", async ({ page }) => {
   await open(page, "n=24");
   const row = page.locator("[data-message]", { hasText: "voice-22.mp3" });

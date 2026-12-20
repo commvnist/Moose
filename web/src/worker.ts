@@ -2757,6 +2757,35 @@ async function saveAlong(changes: WrittenChanges | null, earlier: Promise<void>)
   tellErased(changes);
 }
 
+/// Saves the account under its new identity, and in the same write what was
+/// written here under `was`, the one before. No engine sends those messages
+/// any more: they are shown as not sent. One that went out may have arrived,
+/// and under the new keys the server wouldn't know it again.
+async function saveWrittenBy(was: string) {
+  const earlier = drafting;
+  const moved = saving.then(async () => {
+    await earlier;
+    if (!saved || !store || !me) return;
+    const written = await store.written(was);
+    for (const [key, kept] of Object.entries(written.unsent)) {
+      const now = failed(kept);
+      if (kept.request.sendId) now.pending.unsure = true;
+      written.unsent[key] = now;
+      unsent.set(key, now);
+      const row = sessionOf(kept.where)?.screen.pending.find((p) => p.key === key);
+      if (row) Object.assign(row, now.pending);
+    }
+    await store.saveWith(saved, me.identity, written);
+  });
+  saving = moved;
+  // What is written from now on waits for it.
+  drafting = moved.catch(() => undefined);
+  await moved.catch((error: unknown) => {
+    if (error instanceof StaleKey) stale();
+    throw error;
+  });
+}
+
 async function withCarried(changes: WrittenChanges, write: (all: WrittenChanges) => Promise<void>) {
   const over = (was: WrittenChanges, now: WrittenChanges) => ({
     drafts: { ...was.drafts, ...now.drafts },
@@ -6862,9 +6891,10 @@ async function takeNewKeys(change: KeptKeyChange) {
   s.vaultKey = change.vaultKey;
   s.keysChangedAt = Date.now();
   delete s.keyChange;
+  const was = me?.identity;
   whoAmI(s);
   confirmed.clear();
-  await persist();
+  await (was && KEEP_HISTORY ? saveWrittenBy(was) : persist());
   for (const host of Object.keys(s.servers)) open(host);
   for (const key of Object.keys(s.spaces)) openSpace(key);
   push();

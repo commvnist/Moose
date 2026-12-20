@@ -19,7 +19,7 @@ import { onlyEmoji } from "../markdown";
 import { mentionsShown } from "../mentions";
 import { EmojiPicker } from "../EmojiPicker";
 import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessageParts";
-import type { ChatMessage, CustomEmoji, LinkPreview } from "../protocol";
+import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../protocol";
 import type { Shown } from "../rich";
 import { Avatar } from "../ui/Avatar";
 import { EditBox } from "./EditBox";
@@ -91,9 +91,23 @@ export interface RowProps {
   actions: RowActions;
 }
 
-/// How a message on its way stands: "lost" wasn't sent either, and its files
-/// are no longer at hand to send it again.
-export type State = "sending" | "waiting" | "failed" | "lost";
+/// How a message on its way stands.
+export type State = "sending" | "waiting" | Failure;
+
+/// How a message that wasn't sent stands: one "lost" hasn't got its files at
+/// hand any more, one "unsure" may have arrived all the same.
+const NOT_SENT = {
+  failed: "Not sent",
+  lost: "Not sent. Its files have to be chosen again.",
+  unsure: "Not sent: it may have arrived",
+  unsureLost: "Not sent: it may have arrived. Its files have to be chosen again.",
+};
+export type Failure = keyof typeof NOT_SENT;
+
+export const failureOf = (p: Pick<PendingMessage, "filesGone" | "unsure">): Failure =>
+  p.unsure ? (p.filesGone ? "unsureLost" : "unsure") : p.filesGone ? "lost" : "failed";
+
+const isLost = (state: State | undefined) => state === "lost" || state === "unsureLost";
 
 /// Names as one value, so that a row compares them at once.
 const BETWEEN = "\u0000";
@@ -109,17 +123,17 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
   const hidden = Boolean(shown.held) && !revealed;
   const sent = full(message.serverTime);
   const id = `message-${k}`;
-  const failed = state === "failed" || state === "lost";
+  const failure = state && state in NOT_SENT ? (state as Failure) : null;
   const classes = ["message"];
   if (grouped) classes.push("grouped");
   if (message.mention) classes.push("mentioned");
   if (props.focused) classes.push("focused");
   if (tools) classes.push("active");
   if (state) classes.push("pending");
-  if (failed) classes.push("failed");
+  if (failure) classes.push("failed");
   const label = state === "waiting" ? "Waiting for a connection" : "Sending";
   const when = state ? (
-    failed ? null : (
+    failure ? null : (
       <span className="sending muted" role="img" aria-label={label} title={label}>
         <ClockIcon size={16} />
       </span>
@@ -208,7 +222,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
           {props.commandFor && <p className="muted command-used">Used a command for {props.commandFor}</p>}
           {!hidden &&
             message.attachments.map((a, index) =>
-              state === "lost" ? (
+              isLost(state) ? (
                 <FileCard key={index} file={a} at={null} />
               ) : (
                 <Attached
@@ -237,8 +251,8 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             {replies === 1 ? "1 reply" : `${replies} replies`}
           </button>
         )}
-        {failed && (
-          <NotSent lost={state === "lost"} tabIndex={-1} onRemove={() => actions.discard(k)} onRetry={() => actions.retry(k)} />
+        {failure && (
+          <NotSent how={failure} tabIndex={-1} onRemove={() => actions.discard(k)} onRetry={() => actions.retry(k)} />
         )}
       </div>
       {!state && !editing && may !== 0 && may !== MAY.person && (
@@ -256,25 +270,25 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
 
 /// What ends a message that wasn't sent.
 export function NotSent({
-  lost,
+  how,
   tabIndex,
   onRemove,
   onRetry,
 }: {
-  lost: boolean;
+  how: Failure;
   tabIndex?: number;
   onRemove: () => void;
   onRetry: () => void;
 }) {
   return (
     <div className="row-end">
-      <span className="unsent">{lost ? "Not sent. Its files have to be chosen again." : "Not sent"}</span>
+      <span className="unsent">{NOT_SENT[how]}</span>
       <div className="actions">
         <button type="button" tabIndex={tabIndex} onClick={onRemove}>
           Remove
         </button>
         <button type="button" tabIndex={tabIndex} onClick={onRetry}>
-          {lost ? "Write again" : "Try again"}
+          {isLost(how) ? "Write again" : "Try again"}
         </button>
       </div>
     </div>
