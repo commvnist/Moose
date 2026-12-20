@@ -3467,6 +3467,10 @@ test.describe.serial("a community from its setup link", () => {
     const club = page.getByRole("heading", { name: "Go club" });
     await expect(club).toBeVisible({ timeout: 30_000 });
 
+    // The device is in the channel's encryption: it can write there.
+    await send(page, "from the new device");
+    await expect(log(page).locator("[data-message]", { hasText: "from the new device" })).toHaveCount(1, { timeout: 30_000 });
+
     // With no network, the app opens from what the device kept, and says
     // it is offline.
     await context.setOffline(true);

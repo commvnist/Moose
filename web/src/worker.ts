@@ -81,6 +81,7 @@ import type {
   Push,
   Badge,
   ChatMessage,
+  Draft,
   Report,
   Connection,
   Contacts,
@@ -2753,6 +2754,7 @@ async function saveAlong(changes: WrittenChanges | null, earlier: Promise<void>)
   if (!changes || !me || !KEEP_HISTORY) return store.save(saved);
   await earlier;
   await withCarried(changes, (all) => store!.saveWith(saved!, me!.identity, all));
+  tellErased(changes);
 }
 
 async function withCarried(changes: WrittenChanges, write: (all: WrittenChanges) => Promise<void>) {
@@ -2771,7 +2773,25 @@ async function withCarried(changes: WrittenChanges, write: (all: WrittenChanges)
 }
 
 const keepWritten = (changes: WrittenChanges) =>
-  keepDrafts((of) => withCarried(changes, (all) => store!.changeWritten(of, all)));
+  keepDrafts(async (of) => {
+    await withCarried(changes, (all) => store!.changeWritten(of, all));
+    tellErased(changes);
+  });
+
+/// The drafts as this tab last kept them. A channel has one for all tabs,
+/// so sending from one erases what another is writing there: told of it,
+/// that one keeps its own again.
+const typed = new Map<string, Draft>();
+const erasedChannel = new BroadcastChannel("comvoip-drafts");
+erasedChannel.onmessage = ({ data: keys }: MessageEvent<string[]>) => {
+  const mine = keys.flatMap((key) => (typed.has(key) ? [[key, typed.get(key)!] as const] : []));
+  if (mine.length > 0) void keepWritten({ drafts: Object.fromEntries(mine) });
+};
+
+function tellErased({ drafts = {} }: WrittenChanges) {
+  const keys = Object.keys(drafts).filter((key) => drafts[key] === null);
+  if (keys.length > 0) erasedChannel.postMessage(keys);
+}
 
 /// Keeps drafts as `change` says, given the identity they are of. An
 /// operator's choice that devices keep no messages holds for them too.
@@ -2801,6 +2821,7 @@ function forgetKept(place: string) {
     await withCarried(changes, (all) => store!.changeWritten(of, all));
   });
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
+  for (const key of typed.keys()) if (key.startsWith(`${place}\u0000`)) typed.delete(key);
   history?.forget(place);
   if (saved?.read) delete saved.read[place];
   if (saved?.notify) delete saved.notify.tokens[place];
@@ -3113,7 +3134,10 @@ function keepUnsent(where: string, pending: PendingMessage, { files: _, draft, .
   const kept: KeptUnsent = { where, pending: { ...pending }, request, ...(pending.failed ? {} : { tab: TAB }) };
   unsent.set(pending.key, kept);
   along.unsent[pending.key] = kept;
-  if (draft) along.drafts[draft] = null;
+  if (draft) {
+    typed.delete(draft);
+    along.drafts[draft] = null;
+  }
   keepSoon();
 }
 
@@ -8089,6 +8113,7 @@ async function openAccount(): Promise<{ account: boolean }> {
   whoAmI(saved);
   postMessage({ type: "emoji", used: saved.emoji ?? [] } satisfies Push);
   unsent.clear();
+  typed.clear();
   along = nothing();
   carried = nothing();
   if (KEEP_HISTORY) {
@@ -8551,6 +8576,10 @@ async function serve(request: Request): Promise<unknown> {
       await persist();
       return null;
     case "keepDrafts":
+      for (const [key, draft] of Object.entries(request.drafts)) {
+        if (draft) typed.set(key, draft);
+        else typed.delete(key);
+      }
       await keepWritten({ drafts: request.drafts });
       return null;
     case "attach":
