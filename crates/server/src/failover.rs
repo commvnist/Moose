@@ -1492,10 +1492,14 @@ async fn follow_new_hub(app: &App, id: u64, hub: &Host, space: u64) -> Result<()
 pub async fn tell(app: Arc<App>) {
     let mut tick = tokio::time::interval(TELL_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let failing = crate::health::Outage::default();
     loop {
         tick.tick().await;
-        if let Err(e) = tell_due(&app).await {
-            tracing::warn!(error = %e, "telling servers of failovers failed; retrying in 5 seconds");
+        let done = tell_due(&app).await;
+        if failing.now(done.is_err())
+            && let Err(e) = done
+        {
+            tracing::warn!(error = %e, "telling servers of failovers failed; retrying every 5 seconds");
         }
     }
 }

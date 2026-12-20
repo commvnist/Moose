@@ -258,11 +258,15 @@ pub async fn follow(app: Arc<App>) {
     };
     let mut tick = tokio::time::interval(FOLLOW_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let failing = crate::health::Outage::default();
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if let Err(e) = follower.claim().await {
-                    tracing::warn!(error = %e, "following replicas failed; retrying in a second");
+                let claimed = follower.claim().await;
+                if failing.now(claimed.is_err())
+                    && let Err(e) = claimed
+                {
+                    tracing::warn!(error = %e, "following replicas failed; retrying each second");
                 }
             }
             Some(done) = follower.work.join_next_with_id() => follower.done(done).await,
