@@ -518,7 +518,6 @@ use comvoip_proto::Message as _;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::tests::{T0, engine};
 
     #[test]

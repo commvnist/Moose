@@ -158,7 +158,10 @@ impl MissingKeys {
         }
         let first = self.asked_at.take().is_some();
         let below = self.asked_below;
-        let asked = lacking.iter().rev().filter(|e| below.is_none_or(|b| **e < b));
+        let asked = lacking
+            .iter()
+            .rev()
+            .filter(|e| below.is_none_or(|b| **e < b));
         for (i, epoch) in asked.enumerate() {
             let asked = self.epochs.entry(*epoch).or_default();
             // The newest asked for had room on any page.
@@ -226,7 +229,12 @@ impl Engine {
         // An epoch asked for before is asked for again only by itself, so
         // a key nobody holds doesn't hold up the older ones.
         let otherwise = missing_older || wrong_key.is_some();
-        let asked = |epoch: &u64| missing.epochs.get(epoch).map_or((0, 0), |a| (a.times, a.at));
+        let asked = |epoch: &u64| {
+            missing
+                .epochs
+                .get(epoch)
+                .map_or((0, 0), |a| (a.times, a.at))
+        };
         let due = |epoch: &u64| match asked(epoch) {
             (0, _) => 0,
             (n, _) if n < ASKS_FOR_EPOCH && !otherwise => 0,

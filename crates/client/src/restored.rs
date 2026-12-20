@@ -284,7 +284,12 @@ impl Engine {
     /// The server didn't say where its log ends: asked again later, if
     /// giving back goes on from there.
     pub(crate) fn giving_look_failed(&mut self) {
-        if self.restoring.giving.as_ref().is_some_and(|g| g.at.is_none()) {
+        if self
+            .restoring
+            .giving
+            .as_ref()
+            .is_some_and(|g| g.at.is_none())
+        {
             self.put_giving_off();
         }
     }
