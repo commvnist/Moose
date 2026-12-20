@@ -1,13 +1,13 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Client } from "./client";
 import { Dialog } from "./ui/Dialog";
-import type { Screen } from "./protocol";
+import type { FoundMessage, Screen } from "./protocol";
 
 // -- Going to a channel ---------------------------------------------------------
 
-/// A channel asked for by the quick switcher, until the community it is in
-/// is shown and takes it.
-let wanted: { host: string; channel: number } | null = null;
+/// A channel, and perhaps a message in it, asked for until the community
+/// or conversation it is in is shown and takes it.
+let wanted: { host: string; channel: number; message?: number } | null = null;
 const wanting = new Set<() => void>();
 /// The channel each community shows when it is opened: the last one shown.
 export const lastChannel = new Map<string, number>();
@@ -24,16 +24,25 @@ export function goToChannel(client: Client, screen: Screen | null, host: string,
   for (const f of wanting) f();
 }
 
-/// Calls `show` with each channel asked for of the community at `host`.
-export function useWantedChannel(host: string, show: (channel: number) => void) {
+/// Shows the message a search found, in its community or conversation.
+export function goToMessage(client: Client, screen: Screen | null, hit: FoundMessage) {
+  if (!hit.conversation) goToChannel(client, screen, hit.where, hit.channel);
+  wanted = { host: hit.where, channel: hit.channel, message: hit.id };
+  if (hit.conversation) void client.request({ op: "home", conversation: hit.where });
+  for (const f of wanting) f();
+}
+
+/// Calls `show` with each channel, and message, asked for of the community
+/// at `host` or the conversation of that key.
+export function useWantedChannel(host: string, show: (channel: number, message?: number) => void) {
   const latest = useRef(show);
   latest.current = show;
   useEffect(() => {
     const take = () => {
       if (wanted?.host !== host) return;
-      const channel = wanted.channel;
+      const { channel, message } = wanted;
       wanted = null;
-      latest.current(channel);
+      latest.current(channel, message);
     };
     take();
     wanting.add(take);

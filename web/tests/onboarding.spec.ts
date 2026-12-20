@@ -1108,7 +1108,7 @@ test.describe.serial("a community from its setup link", () => {
     // by the words the edit took out; picking it shows it.
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("first");
-    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await expect(search.getByRole("status")).toContainText("Nothing found here since");
     await find("chapter");
     await expect(matches).toHaveCount(1);
     await expect(matches.first()).toContainText("second chapter");

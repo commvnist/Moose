@@ -2050,6 +2050,23 @@ export class History {
     return this.index.search(places, query, limit, shows);
   }
 
+  /// The time of the oldest message kept in `places`.
+  async oldest(places: SearchPlace[]): Promise<number | null> {
+    const firsts = await transaction(this.db, "readonly", (tx) =>
+      Promise.all(
+        places.flatMap(({ where, root, channels }) =>
+          channels.map((channel) =>
+            request<IDBCursorWithValue | null>(
+              tx.objectStore(MESSAGES).openCursor(IDBKeyRange.bound([where, root, channel], [where, root, channel, []])),
+            ).then((at) => (at?.value as Row | undefined)?.t ?? Infinity),
+          ),
+        ),
+      ),
+    );
+    const time = Math.min(...firsts, Infinity);
+    return time === Infinity ? null : time;
+  }
+
   /// Seals every kept message again under `key` (from `previous`), for
   /// the lock `generation`; reads wait until it is done. Safe to repeat.
   adopt(key: CryptoKey, generation: string, previous: CryptoKey): Promise<void> {

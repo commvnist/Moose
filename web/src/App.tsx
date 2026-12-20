@@ -1,5 +1,4 @@
 import {
-  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -18,7 +17,7 @@ import { Ringing } from "./calls/Ringing";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
 import { stepAtStart, useBack } from "./ui/back";
-import { Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
+import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
 import { APP } from "./name";
 import { passwordProblem } from "./password";
@@ -89,7 +88,6 @@ import { plain } from "./markdown";
 import { fold, type Shown } from "./rich";
 import { library, named } from "./emoji";
 import { answered } from "./drafts";
-import { legible } from "./legible";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
 import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
 import { FileCard } from "./log/Files";
@@ -100,8 +98,7 @@ import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
-import { segments, terms } from "./search";
-import type { SearchHit, SearchResult } from "./store";
+import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
@@ -1721,7 +1718,10 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   };
   const onSearch = useCallback(() => setOpen({ dialog: "search" }), []);
   const onPerson = useCallback((id: string) => setOpen({ dialog: "member", id }), []);
-  useWantedChannel(screen.host, showChannel);
+  useWantedChannel(screen.host, (id, message) => {
+    showChannel(id);
+    if (message !== undefined) setFocus({ channel: id, id: message });
+  });
   usePlace(channel ? { host: screen.host, channel: channel.id } : null);
   useBack(useOnePane() && pane === "main", () => setPane("list"));
   useBack(thread !== null, () => setThread(null));
@@ -1981,13 +1981,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       {open?.dialog === "search" && (
         <SearchDialog
           scope={community.name}
-          channels={community.channels}
-          members={members}
-          webhooks={screen.view?.community?.webhooks}
           onPick={(hit) => {
-            setSelected(hit.channel);
-            setFocus({ channel: hit.channel, id: hit.id });
             close();
+            goToMessage(client, screen, hit);
           }}
           onClose={close}
         />
@@ -3943,6 +3939,7 @@ function ConversationPane({
   const [details, setDetails] = useState(false);
   const [focus, setFocus] = useState<Focus | null>(null);
   useViewing(conversation.key, channel?.id ?? null);
+  useWantedChannel(conversation.key, (channel, id) => id !== undefined && setFocus({ channel, id }));
   if (!community || !channel) {
     return (
       <>
@@ -4007,10 +4004,9 @@ function ConversationPane({
       <SearchDialog
         scope={conversation.name}
         conversation={conversation.key}
-        members={members}
         onPick={(hit) => {
-          setFocus({ channel: hit.channel, id: hit.id });
           setSearching(false);
+          goToMessage(client, null, hit);
         }}
         onClose={() => setSearching(false)}
       />
@@ -4307,149 +4303,6 @@ function PickFriends({
 interface Focus {
   channel: number;
   id: number;
-}
-
-/// How long a search waits for typing to pause before it runs.
-const SEARCH_PAUSE_MS = 250;
-
-/// Searches the messages this device kept of a community (`channels`) or
-/// a conversation (`conversation`), and hands the match picked to `onPick`.
-function SearchDialog({
-  scope,
-  channels,
-  conversation,
-  members,
-  webhooks = NO_WEBHOOKS,
-  onPick,
-  onClose,
-}: {
-  /// The community's or conversation's name.
-  scope: string;
-  channels?: Channel[];
-  conversation?: string;
-  members: Map<string, Member>;
-  /// The community's webhooks, whose posts show under their names.
-  webhooks?: Webhook[];
-  onPick: (hit: SearchHit) => void;
-  onClose: () => void;
-}) {
-  const [query, setQuery] = useState("");
-  const [result, setResult] = useState<SearchResult | null | undefined>(undefined);
-  const [searched, setSearched] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const latest = useRef(0);
-
-  useEffect(() => {
-    const wanted = query.trim();
-    if (terms(wanted).length === 0) {
-      latest.current += 1;
-      setResult(undefined);
-      setSearched("");
-      setBusy(false);
-      setError(null);
-      return;
-    }
-    const run = ++latest.current;
-    setBusy(true);
-    const timer = setTimeout(() => {
-      client.request({ op: "search", query: wanted, conversation }).then(
-        (value) => {
-          if (run !== latest.current) return;
-          setResult(value as SearchResult | null);
-          setSearched(wanted);
-          setError(null);
-          setBusy(false);
-        },
-        (e: unknown) => {
-          if (run !== latest.current) return;
-          setError(e instanceof Error ? e.message : String(e));
-          setBusy(false);
-        },
-      );
-    }, SEARCH_PAUSE_MS);
-    return () => clearTimeout(timer);
-  }, [query, conversation]);
-
-  const marked = terms(searched);
-  return (
-    <Dialog title={`Search ${scope}`} onClose={onClose} wide>
-      <form className="search" role="search" onSubmit={(e) => e.preventDefault()}>
-        <label>
-          Search messages
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            autoFocus data-autofocus
-            autoComplete="off"
-            maxLength={200}
-          />
-        </label>
-      </form>
-      <div className="search-status" role="status">
-        {error ? null : busy ? (
-          "Searching…"
-        ) : result === undefined ? (
-          "Finds messages this device has kept, by the words they start with."
-        ) : result === null ? (
-          "This device doesn't keep messages, so there is nothing to search."
-        ) : (
-          [
-            result.hits.length === 0
-              ? "No messages found."
-              : result.capped
-                ? `Showing the newest ${result.hits.length} matches. Add words to narrow it down.`
-                : `${result.hits.length} ${result.hits.length === 1 ? "match" : "matches"}.`,
-            result.partial ? " Older messages are still being added to search, so some may be missing." : "",
-          ].join("")
-        )}
-      </div>
-      {error && (
-        <Notice kind="error">{error}</Notice>
-      )}
-      {!busy && result && result.hits.length > 0 && (
-        <ul className="search-results" aria-label="Matches">
-          {result.hits.map((hit) => {
-            const webhook = webhookName(hit, webhooks);
-            const sender = webhook ?? label(members.get(hit.sender));
-            const where = channels?.find((c) => c.id === hit.channel)?.name;
-            return (
-              <li key={`${hit.channel}:${hit.id}`}>
-                <button type="button" className="search-hit" onClick={() => onPick(hit)}>
-                  <span className="meta">
-                    <strong>{sender}</strong>
-                    {webhook && <small className="muted">relayed by {label(members.get(hit.sender))}</small>}
-                    {where && <span className="muted">#{where}</span>}
-                    <time className="muted" dateTime={new Date(hit.serverTime * 1000).toISOString()}>
-                      {time(hit.serverTime)}
-                    </time>
-                  </span>
-                  {hit.text && <Marked text={hit.text} terms={marked} />}
-                  {hit.files.map((name, i) => (
-                    <span key={i} className="file-name muted">
-                      <Marked text={legible(name)} terms={marked} />
-                    </span>
-                  ))}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </Dialog>
-  );
-}
-
-/// `text` with each word that begins with one of `terms` marked.
-function Marked({ text, terms }: { text: string; terms: string[] }) {
-  return (
-    <span className="search-text">
-      {segments(text).map((s, i) =>
-        s.word && terms.some((t) => s.word!.startsWith(t)) ? <mark key={i}>{s.text}</mark> : <Fragment key={i}>{s.text}</Fragment>,
-      )}
-    </span>
-  );
 }
 
 function Friends({

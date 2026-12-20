@@ -655,8 +655,17 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   gap: var(--space-4);
 }
 
+.search-further {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-8);
+  margin-top: var(--space-12);
+}
+
 .search-hit {
   display: grid;
+  justify-content: start;
   gap: var(--space-4);
   width: 100%;
   text-align: left;

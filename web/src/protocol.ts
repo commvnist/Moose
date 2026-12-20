@@ -4,7 +4,7 @@
 
 import type { Change } from "./changes";
 import type { PlaceEntry } from "./levels";
-import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
+import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
 export const GROUP_SIZE = 10;
@@ -328,10 +328,10 @@ export type Request =
   | { op: "lastRead"; channel: number; conversation?: string }
   /// Shows only the newest messages of `channel` again.
   | { op: "latest"; channel: number; conversation?: string }
-  /// Searches the messages this device kept of the community shown, or of
-  /// a conversation: answers a `SearchResult`, or null where this device
-  /// keeps no messages.
-  | { op: "search"; query: string; conversation?: string }
+  /// Searches the messages this device kept of the community shown, of a
+  /// conversation, or of all of them (`everywhere`): answers a
+  /// `SearchReply`, or null where this device keeps no messages.
+  | { op: "search"; query: string; conversation?: string; everywhere: boolean; limit: number }
   /// Shows the kept messages of `channel` around message `id`: answers
   /// whether it is now shown.
   | { op: "showFrom"; channel: number; id: number; conversation?: string }
@@ -1201,6 +1201,26 @@ export type Push =
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.
+/// A kept message that matched, with what is shown beside it.
+export interface FoundMessage extends SearchHit {
+  /// `where` is a conversation, not a community.
+  conversation: boolean;
+  /// The community's or conversation's name.
+  place: string;
+  channelName: string | null;
+  /// Who sent it, and the webhook it is a relayed post of.
+  name: string;
+  relayed: string | null;
+}
+
+export interface SearchReply extends SearchResult {
+  hits: FoundMessage[];
+  /// The time of the oldest message looked through, if any.
+  since: number | null;
+  /// The account has other devices, which may keep other messages.
+  others: boolean;
+}
+
 export type InitReply = Opened | { locked: LockedWays };
 
 /// `kept`: what this device remembers of where the person was.

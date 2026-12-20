@@ -154,6 +154,10 @@ doesn't exist.
 - **It opens where you left it:** the same channel or conversation, which
   your device keeps sealed. The browser's back and forward move between the
   places you were in; on a phone, back leads from a channel to the list.
+- **Search says how far it looked:** back to the oldest message this device
+  keeps, and that another of your devices may have older ones. "Look in all
+  your places" searches every community and conversation at once, and more
+  than 50 matches can be shown.
 - **Sign out of this device,** under Settings › Account or Devices. It says
   what is deleted here and what stays, offers to save a recovery key only
   this device has, and takes the device off your account's list.

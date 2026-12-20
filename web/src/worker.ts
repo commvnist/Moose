@@ -95,8 +95,10 @@ import type {
   FriendRequest,
   Handover,
   HomeScreen,
+  FoundMessage,
   Opened,
   Remembered as Desk,
+  SearchReply,
   Spot,
   KeyChange,
   LockPasskey,
@@ -159,7 +161,7 @@ import {
   type Place,
   type Proof,
   type Remote,
-  type SearchResult,
+  type SearchHit,
   type ReadMarks,
   type Saved,
   type SavedNotify,
@@ -2656,33 +2658,69 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
   return reading;
 }
 
-/// The newest matches a search answers.
-const SEARCH_LIMIT = 50;
 
-/// Searches what this device kept of `where`'s current session: a
-/// community's, or a conversation's.
-async function search(where: string, conversation: boolean, k: Keeper | null | undefined, query: string): Promise<SearchResult | null> {
+/// One place's part in a search: what of it may be shown, and by which
+/// names.
+function searchable(where: string, conversation: boolean) {
+  const k = conversation ? findSpace(where) : conns.get(where);
   const place = k ? placeOf(where, k) : null;
-  if (!history) return null;
   const view = k?.screen.view ?? null;
-  const kept = conversation ? conversationChannel(view) : null;
+  const own = conversation ? conversationChannel(view) : null;
   const shown = conversation
-    ? kept ? [kept] : []
+    ? own ? [own] : []
     : (view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView);
-  const channels = shown.map((c) => c.id);
-  if (!place || channels.length === 0) return { hits: [], capped: false, partial: false };
+  if (!k || !place || shown.length === 0) return null;
   // What automod hides is found only by those who may show it.
   const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
-  const session = k?.session;
+  const session = k.session;
   // Gone from view already, and found again only if the server refuses.
-  const queued = JSON.parse((k && sessionIn(k)?.deletions_queued()) || "[]") as [number, number][];
+  const queued = JSON.parse(sessionIn(k)?.deletions_queued() || "[]") as [number, number][];
   const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));
-  return history.search(
-    [{ ...place, channels }],
-    query,
-    SEARCH_LIMIT,
-    (h) => !deleting.has(`${h.channel}:${h.id}`) && !blocked().has(h.sender) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
-  );
+  const entry = conversation ? saved?.conversations.find((e) => e.conversation === where) : undefined;
+  return {
+    place: { ...place, channels: shown.map((c) => c.id) },
+    shows: (h: SearchHit) =>
+      !deleting.has(`${h.channel}:${h.id}`) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
+    named: (h: SearchHit): FoundMessage => {
+      const member = view?.community?.members.find((m) => m.id === h.sender);
+      return {
+        ...h,
+        conversation,
+        place: entry ? title(entry, findSpace(where)) : (view?.community?.name ?? serverName(where)),
+        channelName: conversation ? null : (shown.find((c) => c.id === h.channel)?.name ?? null),
+        name: member ? member.nickname || member.name : ((conversation && peopleOf(where)[h.sender]?.name) || "Someone"),
+        relayed: h.webhook != null ? (view?.community?.webhooks.find((w) => w.id === h.webhook)?.name ?? null) : null,
+      };
+    },
+  };
+}
+
+/// Searches what this device kept of `where`'s current session, a
+/// community's or a conversation's, or of all of this account's.
+async function search(where: string, conversation: boolean, everywhere: boolean, query: string, limit: number): Promise<SearchReply | null> {
+  if (!history || !saved) return null;
+  const all = everywhere
+    ? [
+        ...Object.keys(saved.servers).map((host) => [host, false] as const),
+        // One with someone blocked is hidden, so nothing in it is found.
+        ...saved.conversations.filter((e) => !blockedIn(e)).map((e) => [e.conversation, true] as const),
+      ]
+    : [[where, conversation] as const];
+  const parts = new Map(all.flatMap(([key, isOne]) => {
+    const part = searchable(key, isOne);
+    return part ? [[key, part] as const] : [];
+  }));
+  const places = [...parts.values()].map((p) => p.place);
+  const [result, since] = await Promise.all([
+    history.search(places, query, limit, (h) => !blocked().has(h.sender) && parts.get(h.where)!.shows(h)),
+    history.oldest(places),
+  ]);
+  return {
+    ...result,
+    hits: result.hits.map((h) => parts.get(h.where)!.named(h)),
+    since,
+    others: devices(saved).some((d) => !d.current),
+  };
 }
 
 function newConn(host: string, into = conns, key = host): Conn {
@@ -10065,7 +10103,7 @@ async function serve(request: Request): Promise<unknown> {
       return fetchFile(request.where, request.channel, request.message, request.index);
     case "search": {
       const where = request.conversation ?? active;
-      return search(where, !!request.conversation, request.conversation ? findSpace(request.conversation) : conns.get(active), request.query);
+      return search(where, !!request.conversation, request.everywhere, request.query, request.limit);
     }
     case "showFrom": {
       if (reading(request)) return (await reading(request)!.jump({ id: request.id })) !== null;
