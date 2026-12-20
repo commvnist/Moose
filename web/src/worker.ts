@@ -1036,14 +1036,16 @@ function connect(c: Conn) {
   };
   ws.onmessage = (event) => {
     if (!c.session || c.socket !== ws) return;
-    try {
-      const frame = new Uint8Array(event.data as ArrayBuffer);
-      c.session.receive(frame, Date.now());
-      // Each conversation's session takes only its own space's frames.
-      for (const s of c.spaces.values()) s.session?.receive(frame, Date.now());
-    } catch (error) {
-      console.warn(`comvoip: closing the connection to ${c.host} after a bad frame:`, error);
-      ws.close();
+    const frame = new Uint8Array(event.data as ArrayBuffer);
+    // Each conversation's session takes only its own space's frames. One
+    // that refuses a frame, or breaks on it, keeps it from no other.
+    for (const session of sessionsOf(c)) {
+      try {
+        session.receive(frame, Date.now());
+      } catch (error) {
+        console.warn(`comvoip: closing the connection to ${c.host} after a bad frame:`, error);
+        ws.close();
+      }
     }
     // Also after a bad one: what another session took of it is in its state,
     // and a save due now would count it as handled.
@@ -1054,8 +1056,13 @@ function connect(c: Conn) {
     const wasSignedIn = c.signedIn;
     c.socket = null;
     c.signedIn = false;
-    c.session?.disconnected();
-    for (const s of c.spaces.values()) s.session?.disconnected();
+    for (const session of sessionsOf(c)) {
+      try {
+        session.disconnected();
+      } catch (error) {
+        console.warn(`comvoip: an engine on the connection to ${c.host} broke off:`, error);
+      }
+    }
     if (c.joining && !c.reached) {
       // Never reached: nothing is kept of a join that didn't start.
       fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`);
@@ -1095,9 +1102,15 @@ function connect(c: Conn) {
 /// so a reload while its server can't be reached finds what the page showed
 /// (the servers keeping copies, above all); then shows its events.
 function after(c: Conn) {
-  const session = c.session;
-  if (!session) return;
-  const { frames, sealed, events: json, keep, queued, logMoved } = session.take() as Taken & { sealed: Sealed[] };
+  if (!c.session) return;
+  afterOwn(c, c.session);
+  for (const s of [...c.spaces.values()]) afterSpace(c, s);
+}
+
+function afterOwn(c: Conn, session: Session) {
+  const taken = takeFrom(c.host, session);
+  if (!taken) return;
+  const { frames, sealed, events: json, keep, queued, logMoved } = taken;
   const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
   saver.took(
@@ -1118,7 +1131,24 @@ function after(c: Conn) {
   );
   handle(c, events);
   schedule(c);
-  for (const s of [...c.spaces.values()]) afterSpace(c, s);
+}
+
+/// The engines on `c`: its own, and its conversations'.
+function sessionsOf(c: Conn): Session[] {
+  return [c.session, ...[...c.spaces.values()].map((s) => s.session)].filter((s) => s !== null);
+}
+
+/// What `session`, the engine at `place`, gives; null for one that broke
+/// off inside a call, whose place then starts again. That stops no other
+/// engine on the connection from being asked.
+function takeFrom(place: string, session: Session): (Taken & { sealed: Sealed[] }) | null {
+  try {
+    return session.take() as Taken & { sealed: Sealed[] };
+  } catch (error) {
+    console.error(`comvoip: the engine of ${place} broke off:`, error);
+    setTimeout(() => readAgain(place, session, true));
+    return null;
+  }
 }
 
 /// What a session gives to send, save and show (`Session.take`).
@@ -1146,20 +1176,27 @@ function keepState(place: string, kept: { snapshot: string | null } | undefined,
 
 /// An engine that broke off inside a call answers nothing any more. The
 /// place it ran starts again from what this device saved of it last, as
-/// after a reload; where that was tried just before, the person is told.
-function readAgain(place: string, session: Session) {
-  const own = place.includes("/") ? undefined : conns.get(place);
+/// after a reload; where that was tried just before, the person is told,
+/// and one that is `mute`, giving nothing at all, ends.
+function readAgain(place: string, session: Session, mute = false) {
+  const own = allConns().find((c) => c.session === session);
   const s = findSpace(place);
-  const broken = s?.session === session ? s : own?.session === session ? own : null;
+  const broken = own ?? (s?.session === session ? s : null);
   // It ended meanwhile.
   if (!saved || !broken) return;
-  const last = readAgainAt.get(place);
-  readAgainAt.set(place, Date.now());
+  // An engine that only signs in keeps nothing that could be read.
+  const signsIn = own && (own.community || !keptOf(own)) ? own : null;
+  const key = signsIn ? `${place} (signing in)` : place;
+  const last = readAgainAt.get(key);
+  readAgainAt.set(key, Date.now());
   let at: Conn | Space | null | undefined = broken;
   if (last === undefined || Date.now() - last > READ_AGAIN_MS) {
     try {
-      if (own) {
-        stopCommunity(own);
+      if (signsIn) {
+        end(signsIn);
+        start(signsIn, signsInOn(signsIn));
+      } else if (!place.includes("/")) {
+        stopCommunity(conns.get(place)!);
         at = open(place);
       } else if (s) {
         if (s.wakeTimer) clearTimeout(s.wakeTimer);
@@ -1174,6 +1211,8 @@ function readAgain(place: string, session: Session) {
       console.error(`comvoip: what was saved of ${place} can't be opened:`, error);
     }
   }
+  // Left running, it would have every frame close the connection.
+  if (mute && broken.session === session) end(broken);
   if (at) at.screen.notice = "Something went wrong here, and new changes aren't saved on this device. Reload the app.";
   push();
 }
@@ -2544,6 +2583,12 @@ function signingInOnly(host: string): Session {
   return signingInOnlyAs(saved!.identity, host);
 }
 
+/// A session made anew for `c`, which keeps nothing of a community.
+function signsInOn(c: Conn): Session {
+  if (c.member) return signingInOnlyAs(communityKeys(c.via ?? c.host).identity, c.host);
+  return c.community ? signingInOnly(c.host) : new Session(saved!.identity, serverName(c.host), "{}");
+}
+
 /// A session for `host` that signs in only, with `keys`.
 function signingInOnlyAs(keys: string, host: string): Session {
   const session = new Session(keys, serverName(host), "{}");
@@ -3877,7 +3922,9 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
 function afterSpace(c: Conn, s: Space) {
   const session = s.session;
   if (!session) return;
-  const { frames, events: json, keep, queued, logMoved } = session.take() as Taken;
+  const taken = takeFrom(s.of ?? s.key, session);
+  if (!taken) return;
+  const { frames, events: json, keep, queued, logMoved } = taken;
   const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
   saver.took(

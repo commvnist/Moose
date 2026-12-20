@@ -176,3 +176,28 @@ test("what waits to be sent and has no entry among the messages written goes on 
   await one.page.close();
   expect(await sends(await tab(context))).toHaveLength(1);
 });
+
+test("an engine that breaks on a frame keeps what came in it from no other, and starts again", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await write(app, "refused");
+  const sockets = () => app.worker.evaluate(() => (globalThis as any).sockets.length as number);
+  const before = await sockets();
+  await app.worker.evaluate(
+    ([home, frames]) => {
+      const { inside, sockets } = globalThis as any;
+      const c = inside.conns.get(home);
+      // One frame for both: the connection's own engine breaks on it.
+      const receive = c.session.receive;
+      const [breaks, refuses] = frames.map((f) => new TextEncoder().encode(JSON.stringify(f)));
+      c.session = new Proxy(c.session, { get: (s, name) => (name === "receive" ? () => receive(breaks) : s[name]) });
+      sockets.at(-1).onmessage({ data: refuses.buffer });
+    },
+    [HOME, [{ space: "", breaks: true }, { space: "7", refuse: "refused" }]] as const,
+  );
+  expect(await rows(app)).toEqual([["refused", "not sent"]]);
+  await expect.poll(sockets).toBe(before + 1);
+  await write(app, "after");
+  await says(app, { space: "7", refuse: "after" });
+  expect(await rows(app)).toEqual([["refused", "not sent"], ["after", "not sent"]]);
+});
