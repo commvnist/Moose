@@ -310,7 +310,7 @@
 
 /* What ends a message that asks something of its sender: a word at the
    left, the buttons at the right, as a form has them. */
-.message .row-end {
+:is(.message, .post) .row-end {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -321,23 +321,23 @@
   line-height: var(--line-sm);
 }
 
-.message .row-end button {
+:is(.message, .post) .row-end button {
   min-width: 0;
   padding: var(--space-2) var(--space-12);
   font-size: inherit;
   line-height: inherit;
 }
 
-.message .unsent {
+:is(.message, .post) .unsent {
   color: var(--danger);
 }
 
-.message .unsent + .actions {
+:is(.message, .post) .unsent + .actions {
   width: fit-content;
 }
 
 @media (pointer: fine) {
-  .message .row-end button {
+  :is(.message, .post) .row-end button {
     min-height: var(--height-28);
   }
 }
@@ -430,9 +430,9 @@
 .link-preview strong,
 .search-hit > *,
 .reported > *,
-.posts .post > :is(strong, .words) {
+.posts .post > :is(strong, .whole) {
   overflow: clip;
-  overflow-clip-margin: var(--space-4);
+  overflow-clip-margin: var(--space-2);
 }
 
 .message .text li {

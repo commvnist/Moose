@@ -18,8 +18,9 @@ doesn't exist.
   in place, and nothing of them is fetched before you press play.
 - **A whole emoji picker,** with search, the ones you use most and skin
   tones.
-- **A message that couldn't be sent stays where it is,** with "Try again"
-  and "Remove".
+- **A message that couldn't be sent stays where it is,** with all its words,
+  "Try again" and "Remove", and so does a forum post. Both, and what still
+  waits for a connection, are there after a restart too.
 - **Files to send show what they are,** and can be dropped anywhere on the
   conversation. Of more than 10 the first 10 are kept.
 - **Search, pins and quoted messages go to the message,** however far back
@@ -90,6 +91,9 @@ doesn't exist.
   their first field.
 - A panel of emoji, or of a person in a call, no longer opens past the
   window's edge.
+- A message the app refused (a rule, slow mode, a pause) said "Sending"
+  for ever. It says "Not sent" and keeps its words.
+- Two messages with the same words are told apart while they are sent.
 - Accents stacked over a letter no longer draw over other messages.
 - A file's or a person's name can't turn the writing direction to pass for
   another name.

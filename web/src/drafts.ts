@@ -43,6 +43,13 @@ export function keepDraft(key: string, draft: Draft) {
   }
 }
 
+/// Forgets the draft under `key` as it is sent. It is erased on the device
+/// once the message is kept there in its place (worker.ts `saveAlong`).
+export function sentDraft(key: string) {
+  drafts.delete(key);
+  changed.delete(key);
+}
+
 function store() {
   clearTimeout(timer);
   timer = 0;

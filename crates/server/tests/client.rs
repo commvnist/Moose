@@ -816,13 +816,14 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
             ..Default::default()
         })),
     };
-    alice_peer
+    let queued = alice_peer
         .engine
         .send_content(general, replying, None, now_ms());
     let reply = tokio::join!(
         alice_peer.text(general, "replying"),
         owner_peer.text(general, "replying")
     );
+    assert_eq!(reply.0.reference, queued);
     assert_eq!(reply.1.reply_to, Some(got.1.id));
     // Both name the message by the same reference, the sender's own echo
     // and the copy the server stored alike.
@@ -6675,14 +6676,20 @@ async fn automod_and_slow_mode_stop_a_text_before_it_is_sent_and_automod_hides_o
     let head = owner_peer.engine.community().unwrap().head_sequence + 2;
     alongside(&mut owner_peer, bob_peer.at_head(head)).await;
 
-    let failed = |e: &Event, what: &str| matches!(e, Event::Failed { channel: Some(c), message, .. } if *c == general && message.contains(what));
+    // Each is given back with its words, to be sent again or kept.
+    let failed = |e: &Event, what: &str, text: &str| {
+        matches!(e, Event::Failed { channel: Some(c), message, unsent: Some(u) }
+            if *c == general && message.contains(what) && u.text.body == text)
+    };
     bob_peer
         .engine
         .send_text(general, "darn it", bob_peer.clock());
-    bob_peer.until(|e| failed(e, "No swearing")).await;
+    bob_peer
+        .until(|e| failed(e, "No swearing", "darn it"))
+        .await;
     // His earlier text holds slow mode's interval from when it was stored.
     bob_peer.engine.send_text(general, "fine", bob_peer.clock());
-    bob_peer.until(|e| failed(e, "Slow mode")).await;
+    bob_peer.until(|e| failed(e, "Slow mode", "fine")).await;
 
     // A member reading the history sees Bob's earlier text hidden by the
     // rule now in force.

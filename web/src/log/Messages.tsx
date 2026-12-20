@@ -26,13 +26,13 @@ import { mentionNames } from "../mentions";
 import type { Member, Role, Span, Webhook } from "../protocol";
 import type { Shown } from "../rich";
 import { Log, type LogHandle } from "./Log";
-import { joined, MAY, MessageRow, type RowActions } from "./MessageRow";
+import { joined, MAY, MessageRow, type RowActions, type State } from "./MessageRow";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
 /// A row: a message, and how it stands where it is on its way.
 export interface Entry {
   shown: Shown;
-  state?: "sending" | "waiting" | "failed";
+  state?: State;
 }
 
 export interface MessagesHandle {

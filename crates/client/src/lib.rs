@@ -179,6 +179,7 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 /// A text or change sent while reading a replica ([`Engine::read_at`]).
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
 const NO_NAMES_KEY: &str = "Names here are sealed, and this device hasn't got their key yet. It comes with the next message anyone sends here; try again then.";
+const REMOVED: &str = "You're no longer a member of this community.";
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
@@ -335,12 +336,11 @@ pub enum Event {
     /// found the server already set up.
     AdmissionRefused { message: String },
     /// Something failed that the person should know of, with what to do.
-    /// `text` is the words of a message given up, which won't be sent;
-    /// `None` where no message was.
+    /// `unsent` is the message given up, where one was: it won't be sent.
     Failed {
         channel: Option<Id>,
         message: String,
-        text: Option<String>,
+        unsent: Option<Box<Unsent>>,
     },
     /// Something about the community's state the person should know of.
     Notice(Notice),
@@ -493,6 +493,19 @@ pub struct Message {
     pub webhook: Option<Id>,
     /// A command for a bot, which only that bot opens; `text` is empty.
     pub command: Option<pb::Command>,
+}
+
+/// A text a person wrote here that its server hasn't taken: one queued
+/// ([`Engine::queued`]), or one given up ([`Event::Failed`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unsent {
+    pub channel: Id,
+    /// The [`Message::reference`] it has once sent, the same on every try.
+    pub reference: [u8; 16],
+    /// When it was queued, Unix seconds; 0 where an older app queued it.
+    pub queued_at: u64,
+    pub thread: Option<ThreadRef>,
+    pub text: pb::Text,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -762,6 +775,8 @@ struct Queued {
     /// The webhook post it relays: the webhook, and the post's id. Its
     /// content carries the webhook's mark.
     relay: Option<(Id, u64)>,
+    /// When it was queued, Unix seconds; 0 where that isn't known.
+    queued_at: u64,
 }
 
 impl Queued {
@@ -775,6 +790,7 @@ impl Queued {
             send_id: comvoip_core::keys::random_bytes(),
             thread,
             relay: None,
+            queued_at: 0,
         }
     }
 
@@ -798,6 +814,7 @@ impl Queued {
             send_id,
             thread: None,
             relay: Some((post.webhook, post.id)),
+            queued_at: 0,
         }
     }
 
@@ -856,6 +873,7 @@ impl Queued {
             content: Some(self.content.clone()),
             webhook: self.relay.map_or(0, |(w, _)| w),
             webhook_post: self.relay.map_or(0, |(_, p)| p),
+            queued_at: self.queued_at,
         }
     }
 
@@ -881,6 +899,7 @@ impl Queued {
             send_id,
             thread,
             relay: (q.webhook_post != 0).then_some((q.webhook, q.webhook_post)),
+            queued_at: q.queued_at,
         }
     }
 }
@@ -2694,7 +2713,8 @@ impl Engine {
     /// (a top-level message of the channel, by its id and hash as its
     /// [`Message`] gave them), or, at the top level of a forum channel, as
     /// a post titled `title` (1 to [`MAX_TITLE`] characters, which a
-    /// forum post needs and nothing else may have).
+    /// forum post needs and nothing else may have). Answers as
+    /// [`Engine::send_content`].
     pub fn send_placed(
         &mut self,
         channel: Id,
@@ -2703,7 +2723,7 @@ impl Engine {
         text: &str,
         attachments: Vec<pb::Attachment>,
         now_ms: u64,
-    ) {
+    ) -> [u8; 16] {
         self.send_content(
             channel,
             pb::Content {
@@ -2716,7 +2736,7 @@ impl Engine {
             },
             thread,
             now_ms,
-        );
+        )
     }
 
     /// As [`Engine::send_placed`], for any person's message: a text with
@@ -2724,38 +2744,89 @@ impl Engine {
     /// reaction or an edit. `thread` places a text, and is sealed in it;
     /// for a reaction or edit it is the thread of the message named, so
     /// that thread's pages carry it (the server, which can't tell, counts
-    /// it as a reply there). One [`rich::check`] refuses gets
-    /// [`Event::Failed`] at once, saying why.
+    /// it as a reply there). One that may not be sent gets
+    /// [`Event::Failed`] at once, saying why. Answers the
+    /// [`Message::reference`] it has once sent, by which it is told from
+    /// another with the same words.
     pub fn send_content(
         &mut self,
         channel: Id,
         mut content: pb::Content,
         thread: Option<ThreadRef>,
         now_ms: u64,
-    ) {
+    ) -> [u8; 16] {
         self.set_time(now_ms);
         if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
             t.thread = thread.map_or(0, |t| t.id);
             t.thread_hash = thread.map_or_else(Vec::new, |t| t.hash.to_vec());
             t.title = t.title.trim().to_owned();
-            let forum_post = thread.is_none() && self.is_forum(channel);
+        }
+        let problem = self.content_problem(channel, &content, thread.is_some());
+        let queued = Queued::placed(content, thread);
+        let reference = self.reference_of(&queued);
+        match problem {
+            Some(why) => self.give_up_text(channel, &queued, why),
+            None => self.queue_text(channel, queued),
+        }
+        reference
+    }
+
+    /// Why `content` can't be sent in `channel` as it is made.
+    fn content_problem(
+        &self,
+        channel: Id,
+        content: &pb::Content,
+        threaded: bool,
+    ) -> Option<String> {
+        if let Some(pb::content::Kind::Text(t)) = &content.kind {
+            let forum_post = !threaded && self.is_forum(channel);
             if forum_post && (t.title.is_empty() || t.title.chars().count() > MAX_TITLE) {
-                return self.fail(
-                    Some(channel),
-                    format!("Give the post a title of up to {MAX_TITLE} characters."),
-                );
+                return Some(format!(
+                    "Give the post a title of up to {MAX_TITLE} characters."
+                ));
             }
             if !forum_post && !t.title.is_empty() {
-                return self.fail(Some(channel), "Only forum posts have titles.");
+                return Some("Only forum posts have titles.".into());
             }
             if t.attachments.len() > MAX_ATTACHMENTS {
-                return self.fail(Some(channel), "Send up to 10 files at once.");
+                return Some("Send up to 10 files at once.".into());
             }
         }
-        if let Err(problem) = rich::check(&content) {
-            return self.fail(Some(channel), problem);
-        }
-        self.queue_text(channel, Queued::placed(content, thread));
+        rich::check(content).err().map(Into::into)
+    }
+
+    /// The reference `queued` has as a message of this identity's.
+    fn reference_of(&self, queued: &Queued) -> [u8; 16] {
+        comvoip_core::encryption::message_ref(&self.identity(), &queued.send_id)
+    }
+
+    /// The texts a person wrote here that their servers haven't taken yet,
+    /// in the order they go, channel by channel: those of an earlier run
+    /// too. Not a command, which is never shown.
+    pub fn queued(&self) -> Vec<Unsent> {
+        self.channels
+            .iter()
+            .flat_map(|(&channel, ch)| ch.outbox.iter().map(move |o| (channel, o)))
+            .filter_map(|(channel, o)| match o {
+                Outgoing::Text(text) => self.as_unsent(channel, text),
+                Outgoing::Control(_) | Outgoing::Pins(_) => None,
+            })
+            .collect()
+    }
+
+    /// `text` as the person wrote it; `None` for what they see no message
+    /// of: a reaction, an edit, a command or a relayed webhook post.
+    fn as_unsent(&self, channel: Id, text: &Queued) -> Option<Unsent> {
+        let Some(pb::content::Kind::Text(t)) = &text.content.kind else {
+            return None;
+        };
+        (t.command.is_none() && text.relay.is_none()).then(|| Unsent {
+            channel,
+            reference: self.reference_of(text),
+            queued_at: text.queued_at,
+            thread: text.thread(),
+            text: t.clone(),
+        })
     }
 
     /// Sends the command `name` with `args` in `channel`, sealed so that
@@ -2799,26 +2870,25 @@ impl Engine {
         );
     }
 
-    /// Queues a text for `channel`, or fails at once where none may be sent.
-    fn queue_text(&mut self, channel: Id, text: Queued) {
-        if !self.text_channels().iter().any(|(id, _)| *id == channel) {
-            return self.fail(Some(channel), "Messages can't be sent here.");
+    /// Queues a text for `channel`, or gives it up at once where none may
+    /// be sent.
+    fn queue_text(&mut self, channel: Id, mut text: Queued) {
+        let refused = if !self.text_channels().iter().any(|(id, _)| *id == channel) {
+            Some("Messages can't be sent here.".to_owned())
+        } else if self.gossip.hiding {
+            Some(HIDING.into())
+        } else if self.is_reading() {
+            Some(READING.into())
+        } else if self.paused_for_moderator(channel) {
+            Some(PAUSED.into())
+        } else {
+            self.automod_refusal(channel, text.title())
+                .or_else(|| self.refuse_text(channel, text.said()))
+        };
+        if let Some(why) = refused {
+            return self.give_up_text(channel, &text, why);
         }
-        if self.gossip.hiding {
-            return self.fail(Some(channel), HIDING);
-        }
-        if self.is_reading() {
-            return self.fail(Some(channel), READING);
-        }
-        if self.paused_for_moderator(channel) {
-            return self.fail(Some(channel), PAUSED);
-        }
-        if let Some(why) = self
-            .automod_refusal(channel, text.title())
-            .or_else(|| self.refuse_text(channel, text.said()))
-        {
-            return self.fail(Some(channel), why);
-        }
+        text.queued_at = self.now;
         self.channels
             .entry(channel)
             .or_default()
@@ -3037,16 +3107,14 @@ impl Engine {
         }
     }
 
-    /// Says that a queued text won't be sent; a reaction or an edit is no
-    /// message of its own, so only why is said.
+    /// Says that a text won't be sent, with the text where it is a message
+    /// of its own.
     fn unsent(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
+        let unsent = self.as_unsent(channel, text).map(Box::new);
         self.events.push(Event::Failed {
             channel: Some(channel),
             message: why.into(),
-            text: match &text.content.kind {
-                Some(pb::content::Kind::Text(t)) => Some(t.body.clone()),
-                _ => None,
-            },
+            unsent,
         });
     }
 
@@ -3528,7 +3596,7 @@ impl Engine {
         self.events.push(Event::Failed {
             channel,
             message: message.into(),
-            text: None,
+            unsent: None,
         });
     }
 
@@ -5104,10 +5172,20 @@ impl Engine {
             self.member = false;
             self.removed = true;
             self.changes.clear();
-            for ch in self.channels.values_mut() {
-                ch.outbox.clear();
+            let mut written = Vec::new();
+            for (&id, ch) in &mut self.channels {
+                for item in ch.outbox.drain(..) {
+                    if let Outgoing::Text(text) = item
+                        && text.relay.is_none()
+                    {
+                        written.push((id, text));
+                    }
+                }
             }
-            return self.fail(None, "You're no longer a member of this community.");
+            for (id, text) in written {
+                self.unsent(id, &text, REMOVED);
+            }
+            return self.fail(None, REMOVED);
         }
         for channel in changed {
             self.sync_channel(channel);
@@ -6236,9 +6314,8 @@ impl Engine {
                 .get_mut(&channel)
                 .and_then(|c| c.outbox.pop_front())
             {
-                self.give_up_files(&text);
+                self.give_up_text(channel, &text, why);
             }
-            self.fail(Some(channel), why);
             return self.send_next(slot);
         }
         // A text with no files goes sealed where the wallet pays for it;
@@ -8135,6 +8212,49 @@ mod tests {
             ["older", "oldest"]
         );
         assert_ne!(older[0].send_id, older[1].send_id);
+    }
+
+    #[test]
+    fn a_text_not_sent_is_given_back_whole_by_the_reference_it_was_queued_under() {
+        let mut e = engine();
+        let post = pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: "words".into(),
+                title: "Title".into(),
+                ..Default::default()
+            })),
+        };
+        let given_up = |e: &mut Engine| {
+            let mut found = e.take().1.into_iter().filter_map(|ev| match ev {
+                Event::Failed { unsent, .. } => unsent,
+                _ => None,
+            });
+            found
+                .next()
+                .map(|u| (u.reference, u.text.title, u.text.body))
+        };
+        let whole = |reference| Some((reference, "Title".to_owned(), "words".to_owned()));
+        // Refused at once: no such channel, and no forum.
+        let reference = e.send_content(1, post.clone(), None, T0);
+        assert_eq!(given_up(&mut e), whole(reference));
+        // Queued, then kept through a restart, then given up.
+        let mut queued = Queued::placed(post, None);
+        queued.queued_at = 7;
+        let reference = e.reference_of(&queued);
+        let ch = e.channels.entry(1).or_default();
+        ch.outbox.push_back(Outgoing::Text(queued));
+        let mut restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
+        let listed = restored.queued();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|u| (u.channel, u.reference, u.queued_at))
+                .collect::<Vec<_>>(),
+            [(1, reference, 7)]
+        );
+        restored.stop_sending();
+        assert_eq!(given_up(&mut restored), whole(reference));
+        assert!(restored.queued().is_empty());
     }
 
     #[test]

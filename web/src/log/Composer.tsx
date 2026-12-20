@@ -11,7 +11,7 @@ import {
   type KeyboardEvent,
   type Ref,
 } from "react";
-import { answered, draftKey, keepDraft, keptDraft } from "../drafts";
+import { answered, draftKey, keepDraft, keptDraft, sentDraft } from "../drafts";
 import { named } from "../emoji";
 import { CloseIcon, FileIcon, PaperclipIcon, SendIcon, SmileIcon } from "../icons";
 import { useMentions } from "../mentions";
@@ -38,6 +38,8 @@ import { useMentionOptions } from "./writing";
 export type Answered = NonNullable<Draft["replyTo"]>;
 
 export interface Written {
+  /// The key of the draft it was (drafts.ts).
+  draft: string;
   /// With its mentions as the text carries them.
   text: string;
   title: string;
@@ -59,6 +61,8 @@ export interface ComposerHandle {
   focus(): void;
   reply(m: Shown): void;
   attach(files: Iterable<File>): void;
+  /// Puts back what was written, after what is in the field.
+  write(words: Draft): void;
 }
 
 /// Small pictures of the files being sent, by upload, for this page's life.
@@ -185,7 +189,9 @@ export function Composer({
       onCommand(command, (slash[2] ?? "").trim());
       return;
     }
+    sentDraft(keptAt);
     onSend({
+      draft: keptAt,
       text: mentions.sent(text),
       title: forum ? title.trim() : "",
       files,
@@ -264,6 +270,12 @@ export function Composer({
       box.current?.focus();
     },
     attach: (list) => void attach(list),
+    write(words) {
+      setDraft(mentions.restore([draft && mentions.sent(draft), words.text].filter(Boolean).join("\n")));
+      if (words.title) setTitle(words.title);
+      if (words.replyTo) setReplying(words.replyTo);
+      box.current?.focus();
+    },
   }));
 
   function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {

@@ -3466,8 +3466,19 @@ test.describe.serial("a community from its setup link", () => {
     await page.reload();
     await expect(club).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText("You're offline. Messages go when you're back.")).toBeVisible({ timeout: 30_000 });
+    // What is written meanwhile is still there after another reload, and
+    // goes once: the same words twice are two messages.
+    const going = log(page).locator(".message.pending", { hasText: "back on Monday" });
+    for (const n of [1, 2]) {
+      await send(page, "back on Monday");
+      await expect(going).toHaveCount(n);
+    }
+    await page.reload();
+    await expect(going).toHaveCount(2, { timeout: 30_000 });
     await context.setOffline(false);
     await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
+    await expect(log(page).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
+    await expect(going).toHaveCount(0);
 
     // A server that doesn't answer the page within 0.8 seconds: the kept
     // page opens instead.
@@ -6162,6 +6173,13 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(ben.getByText("Slow mode is on: one message every 1 minute.")).toBeVisible({ timeout: 30_000 });
     await send(ben, "oh darn");
     await expect(ben.getByText('it matches this server\'s rule "No swearing"')).toBeVisible();
+    // What he wrote stays his, after a reload too, until he removes it.
+    const refused = log(ben).locator(".message.failed", { hasText: "oh darn" });
+    await expect(refused).toContainText("Not sent");
+    await ben.reload();
+    await expect(refused).toContainText("Not sent", { timeout: 60_000 });
+    await refused.getByRole("button", { name: "Remove" }).click();
+    await expect(refused).toHaveCount(0);
     await send(ben, "the tomatoes are in");
     await expect(log(ada).getByText("the tomatoes are in")).toBeVisible({ timeout: 30_000 });
     await expect(ben.getByText(/Slow mode: you can send again in \d+ seconds\./)).toBeVisible();
@@ -6218,6 +6236,15 @@ test("moderators set automod and slow mode, members report a message, and modera
     await ben.getByRole("textbox", { name: "New post" }).fill("bring yours");
     await ben.getByRole("textbox", { name: "New post" }).press("Enter");
     await expect(posts(ben).getByRole("button", { name: /Seed swap/ })).toBeVisible({ timeout: 30_000 });
+    // A post refused keeps its title and its text.
+    await ben.getByRole("textbox", { name: "Post title" }).fill("Darn frost");
+    await ben.getByRole("textbox", { name: "New post" }).fill("every bean is gone");
+    await ben.getByRole("textbox", { name: "New post" }).press("Enter");
+    const unsent = posts(ben).getByRole("listitem").filter({ hasText: "Not sent" });
+    await expect(unsent).toContainText(/Darn frost.*every bean is gone/);
+    await expect(unsent.getByRole("button", { name: "Try again" })).toBeVisible();
+    await unsent.getByRole("button", { name: "Remove" }).click();
+    await expect(unsent).toHaveCount(0);
     await ada.getByRole("button", { name: "Community settings" }).click();
     await ada.getByRole("button", { name: "Moderation", exact: true }).click();
     await ada.getByRole("button", { name: "New rule…" }).click();

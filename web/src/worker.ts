@@ -143,6 +143,7 @@ import {
   type MemberEntry,
   type LockInfo,
   type NewWay,
+  type KeptUnsent,
   type Place,
   type Proof,
   type Remote,
@@ -153,6 +154,7 @@ import {
   type SavedServer,
   type SavedSpace,
   type VerifiedEntry,
+  type WrittenChanges,
 } from "./store";
 import { legible } from "./legible";
 import { passwordProblem } from "./password";
@@ -1064,16 +1066,23 @@ function after(c: Conn) {
   };
   const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
+  const earlier = drafting;
+  let changes: WrittenChanges | null = null;
+  let saves = false;
   if (frames.length > 0 || sealed.length > 0 || save || logMoved) {
+    saves = true;
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
         const kept = keptOf(c);
         // A session that only signs in, while the community is followed
         // elsewhere, keeps nothing.
-        if (!saved || !store || !kept || c.community || session !== c.session) return;
+        if (!saved || !store || !kept || c.community || session !== c.session) {
+          if (changes) void keepWritten(changes);
+          return;
+        }
         kept.snapshot = snapshot;
-        await store.save(saved);
+        await saveAlong(changes, earlier);
       })
       .then(
         () => {
@@ -1092,6 +1101,7 @@ function after(c: Conn) {
       );
   }
   handle(c, events);
+  changes = takeAlong(saves ? earlier : null);
   schedule(c);
   for (const s of [...c.spaces.values()]) afterSpace(c, s);
 }
@@ -1147,6 +1157,20 @@ function schedule(c: Conn) {
   );
 }
 
+/// A message the engine has not sent, as it gives it.
+type Unsent = Pick<ChatMessage, "channel" | "text"> & {
+  ref: string;
+  /// Unix seconds, 0 where that isn't known.
+  queuedAt: number;
+  thread: ThreadRef | null;
+  title: string;
+  attachments: ArrivedFile[];
+  replyTo: number | null;
+  targetRef: string | null;
+  emoji: CustomEmoji[];
+  previews: LinkPreview[];
+};
+
 type EngineEvent =
   | { type: "signedIn"; member: boolean }
   | { type: "spaceCreated"; space: string }
@@ -1167,8 +1191,8 @@ type EngineEvent =
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
   | { type: "uploadRefused"; handle: number; message: string }
-  /// `text`: the words of a message given up, where one was.
-  | { type: "failed"; channel: number | null; message: string; text: string | null }
+  /// `unsent`: the message given up, where one was.
+  | { type: "failed"; channel: number | null; message: string; unsent: Unsent | null }
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
@@ -1578,7 +1602,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.channel === null && joinRefused(c, kept, event.message)) return;
         screen.notice = event.message;
         screen.failures += 1;
-        if (event.channel !== null) sendFailed(screen, event.channel, event.text);
+        if (event.unsent) sendFailed(c.host, screen, event.unsent);
         changed = true;
         break;
       case "notice":
@@ -1646,14 +1670,13 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
 }
 
 function notice(
-  screen: Pick<Screen, "notice" | "banner" | "pending" | "messages"> & { view: View | null },
+  screen: Pick<Screen, "notice" | "banner" | "messages"> & { view: View | null },
   event: Extract<EngineEvent, { type: "notice" }>,
 ) {
   switch (event.notice) {
     case "hidingChanges":
       screen.notice =
         "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
-      for (const p of screen.pending) p.failed = true;
       break;
     case "trackingSenders":
       screen.notice =
@@ -1702,15 +1725,12 @@ function change(list: ChatMessage[] | undefined, id: number, fields: Partial<Cha
   if (judged.has(was)) judged.add(list[at]);
 }
 
-/// Shows `m` at `where`, unless shown already; answers whether it was new.
-/// A message this device kept stands for none sent from here meanwhile
-/// (`sentHere` false), though one of its sender's own sent here may have
-/// the same text.
+/// Shows `m` at `where`, unless shown already, in place of the one on its
+/// way that it is; answers whether it was new.
 function addMessage(
   screen: Pick<Screen, "messages" | "pending"> & { view: View | null },
   m: KeptMessage,
   where: string,
-  sentHere = true,
 ): boolean {
   // Kept by the message that carries them, so another message naming the
   // same file with other secrets changes nothing of this one's. A message
@@ -1725,6 +1745,12 @@ function addMessage(
       paddedSize: a.paddedSize ?? 0,
     }),
   );
+  // One given up may have arrived all the same, its answer lost.
+  const sent = m.ref ? screen.pending.find((p) => p.ref === m.ref) : undefined;
+  if (sent) {
+    screen.pending = screen.pending.filter((p) => p !== sent);
+    settled(sent.key);
+  }
   const list = (screen.messages[m.channel] ??= []);
   const at = placeIn(list, m.id);
   const shown = list[at]?.id === m.id ? list[at] : undefined;
@@ -1755,20 +1781,7 @@ function addMessage(
     ...(m.webhook != null ? { webhook: m.webhook } : {}),
     ...(m.commandFor ? { commandFor: m.commandFor } : {}),
   };
-  if (sentHere && screen.view && m.sender === screen.view.me && !m.reaction && !m.edit) {
-    const p = screen.pending.findIndex(
-      (x) =>
-        x.channel === m.channel &&
-        x.thread === m.thread?.id &&
-        x.text === m.text &&
-        x.files.length === m.attachments.length,
-    );
-    if (p >= 0) {
-      const [sent] = screen.pending.splice(p, 1);
-      outgoing.delete(sent.key);
-      message.sentKey = sent.key;
-    }
-  }
+  if (sent) message.sentKey = sent.key;
   list.splice(at, 0, message);
   return true;
 }
@@ -2037,7 +2050,7 @@ function showKept(where: string, k: Keeper) {
   void history.newest(place, KEPT_FIRST).then(({ messages, earlier }) => {
     if (k.session !== session) return;
     for (const m of messages) {
-      if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
+      if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where);
     }
     k.screen.earlier = earlier;
     judgeHeld(k);
@@ -2079,7 +2092,7 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
       list: () => messages[channel] ?? [],
       setList: (list) => (messages[channel] = list),
       add: (m) => {
-        if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
+        if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where);
       },
       readTo: () => saved?.read?.[where]?.channels[channel] ?? Infinity,
       live: () => k.screen.messages === messages,
@@ -2213,6 +2226,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.screen.earlier = [];
   c.screen.spans = {};
   c.screen.view = viewOf(session);
+  if (!c.community) showUnsent(c.host, c.screen, session);
   showKept(c.host, c);
   if (c.socket) {
     const old = c.socket;
@@ -2686,6 +2700,44 @@ async function persist() {
 /// The last change of the drafts kept here.
 let drafting: Promise<void> = Promise.resolve();
 
+/// What changes of what is written here (store.ts `Written`) once the engine
+/// has answered what it was last asked: set by the request, or by an event.
+let along: Required<WrittenChanges> = { drafts: {}, unsent: {} };
+
+/// Takes those changes to go with the save of a session just begun, after
+/// those of `earlier`; where none was (`earlier` null) they are kept now.
+function takeAlong(earlier: Promise<void> | null): WrittenChanges | null {
+  const changes = along;
+  if (Object.keys(changes.drafts).length + Object.keys(changes.unsent).length === 0) return null;
+  along = { drafts: {}, unsent: {} };
+  if (!earlier) {
+    void keepWritten(changes);
+    return null;
+  }
+  drafting = saving;
+  return changes;
+}
+
+/// Saves the account with `changes` in the same write, so that a message is
+/// never both still written and on its way, nor neither.
+async function saveAlong(changes: WrittenChanges | null, earlier: Promise<void>) {
+  if (!saved || !store) return;
+  if (!changes || !me || !KEEP_HISTORY) return store.save(saved);
+  await earlier;
+  try {
+    await store.saveWith(saved, me.identity, changes);
+  } catch (error) {
+    // They go with the next save.
+    along = {
+      drafts: { ...changes.drafts, ...along.drafts },
+      unsent: { ...changes.unsent, ...along.unsent },
+    };
+    throw error;
+  }
+}
+
+const keepWritten = (changes: WrittenChanges) => keepDrafts((of) => store!.changeWritten(of, changes));
+
 /// Keeps drafts as `change` says, given the identity they are of. An
 /// operator's choice that devices keep no messages holds for them too.
 function keepDrafts(change: (of: string) => Promise<void>): Promise<void> {
@@ -2704,9 +2756,14 @@ function keepDrafts(change: (of: string) => Promise<void>): Promise<void> {
 /// messages, what of them was read, and what was written there and not sent.
 function forgetKept(place: string) {
   void keepDrafts(async (of) => {
-    const there = Object.keys(await store!.drafts(of)).filter((key) => key.startsWith(`${place}\u0000`));
-    if (there.length > 0) await store!.changeDrafts(of, Object.fromEntries(there.map((key) => [key, null])));
+    const { drafts, unsent } = await store!.written(of);
+    const gone = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, null]));
+    await store!.changeWritten(of, {
+      drafts: gone(Object.keys(drafts).filter((key) => key.startsWith(`${place}\u0000`))),
+      unsent: gone(Object.keys(unsent).filter((key) => unsent[key].where === place)),
+    });
   });
+  for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
   history?.forget(place);
   if (saved?.read) delete saved.read[place];
   if (saved?.notify) delete saved.notify.tokens[place];
@@ -3003,51 +3060,137 @@ function shownFile(a: Pick<ArrivedFile, "blob" | "name" | "type" | "size" | "roo
 /// this worker, and the page names a file by its blob alone.
 const fileSecrets = new FileSecrets();
 
-/// Marks the message of `channel` the engine gave up as not sent: the
-/// oldest on its way that says `text`. Those behind it still go. The engine
-/// gives up its files too.
-function sendFailed(screen: { pending: PendingMessage[] }, channel: number, text: string | null) {
-  if (text === null) return;
-  const p = screen.pending.find((x) => x.channel === channel && !x.failed && x.text === text);
-  if (p) p.failed = true;
+/// Messages on their way and what they were made of, by their key, to send
+/// them once more when they fail. `files` is null for one that had some and
+/// was given up before the app was last opened: only their names were kept.
+const outgoing = new Map<string, { request: SendRequest; where: string; files: Upload[] | null }>();
+
+/// Messages that weren't sent, as this device keeps them.
+const unsent = new Map<string, KeptUnsent>();
+
+type SendRequest = Extract<Request, { op: "send" }>;
+
+/// Keeps a message that wasn't sent until it is sent or removed.
+function keepUnsent(where: string, pending: PendingMessage, { files: _, draft, ...request }: SendRequest) {
+  const kept: KeptUnsent = { where, pending: { ...pending, failed: true }, request };
+  unsent.set(pending.key, kept);
+  along.unsent[pending.key] = kept;
+  if (draft) along.drafts[draft] = null;
 }
 
-/// Messages on their way and what they were made of, by their key, to send
-/// them once more when they fail.
-const outgoing = new Map<string, { request: Extract<Request, { op: "send" }>; where: string; files: Upload[] }>();
+/// Forgets what was kept to send message `key` again: it was sent, or
+/// removed.
+function settled(key: string) {
+  outgoing.delete(key);
+  if (unsent.delete(key)) void keepWritten({ unsent: { [key]: null } });
+}
+
+/// The row of a message the engine has, and what it would be sent again
+/// with, for one written before the app was last closed.
+function rowOf(where: string, u: Unsent): PendingMessage {
+  const row: PendingMessage = {
+    key: u.ref,
+    ref: u.ref,
+    channel: u.channel,
+    ...(u.thread ? { thread: u.thread.id } : {}),
+    ...(u.title ? { title: u.title } : {}),
+    text: u.text,
+    at: u.queuedAt || Math.floor(Date.now() / 1000),
+    files: u.attachments.map((a) => {
+      const { blob: _, ...file } = shownFile(a);
+      return file;
+    }),
+    ...(u.replyTo !== null ? { replyTo: u.replyTo } : {}),
+    ...(u.emoji.length ? { emoji: u.emoji } : {}),
+    ...(u.previews.length ? { previews: u.previews } : {}),
+    failed: false,
+    ...(u.attachments.length ? { filesGone: true } : {}),
+  };
+  const request: SendRequest = {
+    op: "send",
+    key: u.ref,
+    channel: u.channel,
+    ...(where.includes("/") ? { conversation: where } : {}),
+    text: u.text,
+    ...(u.thread ? { thread: u.thread } : {}),
+    ...(u.title ? { title: u.title } : {}),
+    ...(u.replyTo !== null && u.targetRef ? { replyTo: { id: u.replyTo, ref: u.targetRef } } : {}),
+    ...(u.emoji.length ? { emoji: u.emoji } : {}),
+    ...(u.previews.length ? { previews: u.previews } : {}),
+  };
+  outgoing.set(row.key, { request, where, files: u.attachments.length ? null : [] });
+  return row;
+}
+
+/// Marks the message the engine gave up as not sent. Those behind it still
+/// go. The engine gives up its files too. One that is shown had arrived, its
+/// answer lost.
+function sendFailed(where: string, screen: Pick<Screen, "pending" | "messages">, u: Unsent) {
+  if (screen.messages[u.channel]?.some((m) => m.ref === u.ref)) return;
+  let row = screen.pending.find((p) => p.ref === u.ref);
+  if (!row) screen.pending.push((row = rowOf(where, u)));
+  row.failed = true;
+  const sent = outgoing.get(row.key);
+  if (sent) keepUnsent(where, row, sent.request);
+}
+
+/// Shows the messages not sent at `where`, as `session` starts: those it
+/// still sends, and those given up until now. One it doesn't know of any
+/// more, as a session made anew doesn't, won't go.
+function showUnsent(where: string, screen: { pending: PendingMessage[] }, session: Session) {
+  const queued = JSON.parse(session.queued()) as Unsent[];
+  const was = screen.pending;
+  const rows = queued.map((u) => {
+    const row = was.find((p) => p.ref === u.ref) ?? rowOf(where, u);
+    row.failed = false;
+    return row;
+  });
+  for (const p of was) {
+    if (rows.includes(p)) continue;
+    const sent = outgoing.get(p.key);
+    if (p.ref && !p.failed && sent) {
+      p.failed = true;
+      keepUnsent(where, p, sent.request);
+    }
+    rows.push(p);
+  }
+  for (const [key, kept] of unsent) {
+    if (kept.where !== where || rows.some((p) => p.key === key || (p.ref && p.ref === kept.pending.ref))) continue;
+    const files = kept.pending.files.length > 0;
+    rows.push({ ...kept.pending, ...(files ? { filesGone: true } : {}) });
+    outgoing.set(key, { request: kept.request, where, files: files ? null : [] });
+  }
+  screen.pending = rows.sort((a, b) => a.at - b.at);
+}
 
 /// Hands a message to the engine, its files uploaded.
-function deliverMessage(request: Extract<Request, { op: "send" }>, where: string, files: Upload[]) {
+function deliverMessage(pending: PendingMessage, request: SendRequest, where: string, files: Upload[]) {
   const target = sessionOf(where);
   if (!target) throw new Problem("Not connected yet.");
-  const attachments = files.map((u) => ({
-    blob: u.blob,
-    readSecret: u.secret,
-    key: u.key,
-    name: u.name,
-    type: u.type,
-    size: u.size,
-    ...(u.pixels ?? {}),
-  }));
-  const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
-  const title = request.title?.trim() ?? "";
-  const text = request.text.trim();
-  if (request.replyTo || request.emoji?.length || request.previews?.length) {
-    const message = {
-      kind: "text",
-      text,
-      attachments,
-      replyTo: request.replyTo?.id,
-      targetRef: request.replyTo?.ref,
-      emoji: request.emoji ?? [],
-      previews: request.previews ?? [],
-      thread,
-      title,
-    };
-    target.session.send_content(request.channel, JSON.stringify(message), Date.now());
-  } else {
-    target.session.send_placed(request.channel, thread ? JSON.stringify(thread) : "", title, text, JSON.stringify(attachments), Date.now());
-  }
+  const message = {
+    kind: "text",
+    text: request.text.trim(),
+    attachments: files.map((u) => ({
+      blob: u.blob,
+      readSecret: u.secret,
+      key: u.key,
+      name: u.name,
+      type: u.type,
+      size: u.size,
+      ...(u.pixels ?? {}),
+    })),
+    replyTo: request.replyTo?.id,
+    targetRef: request.replyTo?.ref,
+    emoji: request.emoji ?? [],
+    previews: request.previews ?? [],
+    thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
+    title: request.title?.trim() ?? "",
+  };
+  pending.ref = target.session.send_content(request.channel, JSON.stringify(message), Date.now());
+  // The engine has it: it is no draft any more, nor one that wasn't sent.
+  if (request.draft) along.drafts[request.draft] = null;
+  delete request.draft;
+  if (unsent.delete(pending.key)) along.unsent[pending.key] = null;
   target.flush();
 }
 
@@ -3057,14 +3200,14 @@ async function retrySend(key: string) {
   const sent = outgoing.get(key);
   const screen = sent && sessionOf(sent.where)?.screen;
   const pending = screen?.pending.find((p) => p.key === key);
-  if (!sent || !pending || !pending.failed) return;
+  if (!sent?.files || !pending || !pending.failed) return;
   pending.failed = false;
   push();
   try {
     const files = sent.files.map((u) => newUpload(u.where, u.channel, u.file, u.pixels));
     await Promise.all(files.map((u) => putUpload(u)));
     sent.files = files;
-    deliverMessage(sent.request, sent.where, files);
+    deliverMessage(pending, sent.request, sent.where, files);
   } catch (e) {
     pending.failed = true;
     screen!.notice = e instanceof Error ? e.message : String(e);
@@ -3396,6 +3539,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.spans = {};
   s.screen.view = viewOf(s.session);
   notePeople(s);
+  showUnsent(s.key, s.of === null ? s.screen : (conns.get(s.of)?.screen ?? s.screen), s.session);
   showKept(s.key, s);
   if (c.signedIn) {
     s.session.open_space(Date.now());
@@ -3415,14 +3559,21 @@ function afterSpace(c: Conn, s: Space) {
   };
   const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
+  const earlier = drafting;
+  let changes: WrittenChanges | null = null;
+  let saves = false;
   if (frames.length > 0 || save || logMoved) {
+    saves = true;
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
         const kept = s.of === null ? saved?.spaces[s.key] : saved?.servers[s.of];
-        if (!saved || !store || !kept || session !== s.session) return;
+        if (!saved || !store || !kept || session !== s.session) {
+          if (changes) void keepWritten(changes);
+          return;
+        }
         kept.snapshot = snapshot;
-        await store.save(saved);
+        await saveAlong(changes, earlier);
       })
       .then(
         () => {
@@ -3437,6 +3588,7 @@ function afterSpace(c: Conn, s: Space) {
       );
   }
   handleSpace(c, s, events);
+  changes = takeAlong(saves ? earlier : null);
   if (s.wakeTimer) clearTimeout(s.wakeTimer);
   s.wakeTimer = null;
   const at = s.session?.next_wakeup();
@@ -3579,7 +3731,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         screen.notice = isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
         screen.failures += 1;
         if (event.type === "admissionRefused") s.refused = true;
-        if (event.type === "failed" && event.channel !== null) sendFailed(screen, event.channel, event.text);
+        if (event.type === "failed" && event.unsent) sendFailed(s.key, screen, event.unsent);
         if (event.type === "failed" && event.channel === null && !acting) {
           if (RACED.test(event.message)) raced = true;
           else dropped = true;
@@ -7788,7 +7940,12 @@ async function openAccount(): Promise<{ account: boolean }> {
   await persist();
   active = saved.home;
   whoAmI(saved);
-  if (KEEP_HISTORY) postMessage({ type: "drafts", drafts: await store.drafts(me!.identity) } satisfies Push);
+  unsent.clear();
+  if (KEEP_HISTORY) {
+    const written = await store.written(me!.identity);
+    for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
+    postMessage({ type: "drafts", drafts: written.drafts } satisfies Push);
+  }
   // The keys were changed, on another device or by this one's own
   // change whose answer was lost: settle that before connecting.
   const moved = await lookForKeyChange();
@@ -8111,24 +8268,11 @@ async function serve(request: Request): Promise<unknown> {
       const where = request.conversation ?? active;
       const files = (request.files ?? []).map((id) => uploads.get(id)).filter((u) => u !== undefined);
       if (!text && files.length === 0) return null;
-      if (request.conversation && (request.thread || request.title)) {
-        throw new Problem("Conversations have no threads or forum posts.");
-      }
-      if (files.some((u) => u.where !== where || u.channel !== request.channel)) {
-        throw new Problem("Those files belong to another conversation.");
-      }
-      if (files.some((u) => !u.blob || u.sent < u.total || u.put)) {
-        throw new Problem("Wait for your files to finish uploading.");
-      }
-      const held = request.conversation ? keyChangeIn(request.conversation) : null;
-      if (held?.hold) throw new Problem(`${held.name}'s safety number changed. Read the notice above before you send.`);
-      const target = sessionOf(where);
-      if (!target) throw new Problem("Not connected yet.");
-      for (const u of files) uploads.delete(u.id);
-      target.screen.pending.push({
+      const pending: PendingMessage = {
         key: request.key,
         channel: request.channel,
         ...(request.thread ? { thread: request.thread.id } : {}),
+        ...(request.title ? { title: request.title } : {}),
         text,
         at: Math.floor(Date.now() / 1000),
         files: files.map(unplaced),
@@ -8136,15 +8280,34 @@ async function serve(request: Request): Promise<unknown> {
         ...(request.emoji?.length ? { emoji: request.emoji } : {}),
         ...(request.previews?.length ? { previews: request.previews } : {}),
         failed: false,
-      });
-      target.screen.notice = null;
-      outgoing.set(request.key, { request, where, files });
+      };
+      const target = sessionOf(where);
+      const others = target?.screen.pending.filter((p) => p.key !== request.key) ?? [];
       try {
-        deliverMessage(request, where, files);
+        if (request.conversation && (request.thread || request.title)) {
+          throw new Problem("Conversations have no threads or forum posts.");
+        }
+        if (files.some((u) => u.where !== where || u.channel !== request.channel)) {
+          throw new Problem("Those files belong to another conversation.");
+        }
+        if (files.some((u) => !u.blob || u.sent < u.total || u.put)) {
+          throw new Problem("Wait for your files to finish uploading.");
+        }
+        const held = request.conversation ? keyChangeIn(request.conversation) : null;
+        if (held?.hold) throw new Problem(`${held.name}'s safety number changed. Read the notice above before you send.`);
+        if (!target) throw new Problem("Not connected yet.");
+        for (const u of files) uploads.delete(u.id);
+        target.screen.pending = [...others, pending];
+        target.screen.notice = null;
+        outgoing.set(request.key, { request, where, files });
+        deliverMessage(pending, request, where, files);
       } catch (e) {
-        // Not taken: the page says so of the row it drew.
+        // Not taken: the page says so of the row it drew, and it is there
+        // after a restart too.
         outgoing.delete(request.key);
-        target.screen.pending = target.screen.pending.filter((p) => p.key !== request.key);
+        if (target) target.screen.pending = others;
+        keepUnsent(where, pending, request);
+        takeAlong(null);
         throw e;
       }
       push();
@@ -8154,11 +8317,11 @@ async function serve(request: Request): Promise<unknown> {
       await retrySend(request.key);
       return null;
     case "discard": {
-      const sent = outgoing.get(request.key);
-      outgoing.delete(request.key);
-      const screen = sent && sessionOf(sent.where)?.screen;
+      const screen = sessionOf(request.conversation ?? active)?.screen;
       // Only one that failed: the engine still sends the others.
-      if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key || !p.failed);
+      if (screen?.pending.some((p) => p.key === request.key && !p.failed)) return null;
+      if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key);
+      settled(request.key);
       push();
       return null;
     }
@@ -8226,7 +8389,7 @@ async function serve(request: Request): Promise<unknown> {
         throw new Problem("That isn't a bot card. Copy the whole code `comvoip-bot card` printed.");
       }
     case "keepDrafts":
-      await keepDrafts((of) => store!.changeDrafts(of, request.drafts));
+      await keepWritten({ drafts: request.drafts });
       return null;
     case "attach":
       return attach(request.conversation ?? active, request.channel, request.file, request.size);

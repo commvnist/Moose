@@ -80,10 +80,12 @@ import { P } from "./permissions";
 import { plain } from "./markdown";
 import { fold, type Shown } from "./rich";
 import { library, named } from "./emoji";
+import { answered } from "./drafts";
 import { legible } from "./legible";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
 import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
-import type { RowActions } from "./log/MessageRow";
+import { FileCard } from "./log/Files";
+import { NotSent, type RowActions } from "./log/MessageRow";
 import { LoneMessage, Messages, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
 import type { FileRef } from "./log/opened";
 import { keepSame, pendingShown, rowKey } from "./log/rows";
@@ -2811,7 +2813,7 @@ function Conversation({
       ...messages.map((shown) => ({ shown })),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
-        state: p.failed ? ("failed" as const) : online ? ("sending" as const) : ("waiting" as const),
+        state: p.failed ? (p.filesGone ? ("lost" as const) : ("failed" as const)) : online ? ("sending" as const) : ("waiting" as const),
       })),
     ];
   }, [messages, pending, me, online]);
@@ -2989,6 +2991,7 @@ function Conversation({
         key,
         channel: channel.id,
         ...(root ? { thread: root.id } : {}),
+        ...(w.title ? { title: w.title } : {}),
         text: w.text,
         at: Math.floor(Date.now() / 1000),
         files: w.files.map((f) => ({ name: f.name, type: f.type, size: f.size, ...(f.room ? { room: f.room } : {}) })),
@@ -3001,6 +3004,7 @@ function Conversation({
         op: "send",
         key,
         ...place,
+        draft: w.draft,
         text: w.text,
         files: w.files.map((f) => f.id),
         ...(thread ? { thread } : {}),
@@ -3077,7 +3081,16 @@ function Conversation({
     openPicture: setPicture,
     retry: (key) => {
       const mine = ownOf(key);
-      if (mine) hand(mine);
+      const lost = pending.find((p) => p.key === key && p.filesGone);
+      if (lost) {
+        const to = all.find((m) => m.id === lost.replyTo);
+        composer.current?.write({
+          text: lost.text,
+          ...(lost.title ? { title: lost.title } : {}),
+          ...(to ? { replyTo: answered(to) } : {}),
+        });
+        actions.discard(key);
+      } else if (mine) hand(mine);
       else void client.request({ op: "sendAgain", key, conversation });
     },
     discard: (key) => {
@@ -3253,6 +3266,8 @@ function Conversation({
           <Posts
             messages={messages}
             pending={pending}
+            online={online}
+            actions={actions}
             all={all}
             members={members}
             webhooks={webhooks}
@@ -3425,6 +3440,8 @@ function Conversation({
 function Posts({
   messages,
   pending,
+  online,
+  actions,
   all,
   members,
   webhooks,
@@ -3434,6 +3451,8 @@ function Posts({
 }: {
   messages: Shown[];
   pending: PendingMessage[];
+  online: boolean;
+  actions: RowActions;
   all: ChatMessage[];
   members: Map<string, Member>;
   webhooks: Webhook[];
@@ -3446,10 +3465,20 @@ function Posts({
     <ul className="posts" aria-label={`Posts in ${name}`}>
       {pending.map((p) => (
         <li key={p.key} className="post waiting">
-          <span className="snippet" dir="auto">
-            {plain(p.text, true)}
-          </span>
-          <small className="muted">{p.failed ? "Not sent" : "Sending…"}</small>
+          <strong dir="auto">{p.title}</strong>
+          {p.text && (
+            <span className={p.failed ? "whole" : "muted snippet"} dir="auto">
+              {p.failed ? p.text : plain(p.text, true)}
+            </span>
+          )}
+          {p.files.map((file, i) => (
+            <FileCard key={i} file={{ blob: "", ...file }} at={null} />
+          ))}
+          {p.failed ? (
+            <NotSent lost={p.filesGone === true} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
+          ) : (
+            <small className="muted">{online ? "Sending…" : "Waiting for a connection"}</small>
+          )}
         </li>
       ))}
       {[...messages]

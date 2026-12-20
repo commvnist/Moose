@@ -197,6 +197,8 @@ message QueuedText {
   // `attachments` repeat for a text so an older app restoring this still
   // sends it. Unset: a text of `body` and `attachments`.
   Content content = 4;
+  // When it was queued, Unix seconds; 0 where an older app queued it.
+  uint64 queued_at = 5;
   // As Text.thread, .thread_hash and .title.
   uint64 thread = 10;
   bytes thread_hash = 11;

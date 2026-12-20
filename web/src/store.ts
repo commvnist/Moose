@@ -9,7 +9,7 @@
 // is kept only wrapped, under a key a PIN or passphrase gives (through
 // Argon2id), so a copy opens nothing without it (docs/design/0003).
 
-import type { ChatMessage, Draft, FileInfo } from "./protocol";
+import type { ChatMessage, Draft, FileInfo, PendingMessage, Request } from "./protocol";
 import { plain } from "./markdown";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
@@ -597,10 +597,31 @@ const DRAFTS = ["drafts", "drafts@2"] as const;
 /// One tab at a time changes the drafts, each only its own.
 const DRAFTS_LOCK = "comvoip-drafts";
 
-interface KeptDrafts {
+/// A message that wasn't sent, kept until it is or is removed. Its files are
+/// not: they are the person's own, and were never copied here.
+export interface KeptUnsent {
+  /// The community or conversation it was for, as the app shows it.
+  where: string;
+  pending: PendingMessage;
+  request: Extract<Request, { op: "send" }>;
+}
+
+/// What was written here and has gone nowhere else.
+export interface Written {
+  drafts: Record<string, Draft>;
+  /// By `PendingMessage.key`.
+  unsent: Record<string, KeptUnsent>;
+}
+
+/// What to keep in place of what was kept under each key; null erases it.
+export interface WrittenChanges {
+  drafts?: Record<string, Draft | null>;
+  unsent?: Record<string, KeptUnsent | null>;
+}
+
+interface KeptDrafts extends Partial<Written> {
   /// The identity that wrote them: another account's are not shown.
   of: string;
-  drafts: Record<string, Draft>;
 }
 
 export class Store {
@@ -1009,6 +1030,24 @@ export class Store {
     return this.write(() => (this.lock ? ACCOUNT[1] : ACCOUNT[0]), saved);
   }
 
+  /// Keeps the account and what `of` wrote in one write, so that whenever
+  /// the app ends, a message is either still written or on its way, and
+  /// never both or neither.
+  async saveWith(saved: Saved, of: string, changes: WrittenChanges): Promise<void> {
+    await this.changing(of, changes, (written) =>
+      this.exclusive(async () => {
+        const at = this.lock ? 1 : 0;
+        const account = await seal(this.key!, saved);
+        const beside = written && (await seal(this.key!, written));
+        await this.guarded(this.lock?.generation ?? null, (s) => {
+          if (beside) s.put(beside, DRAFTS[at]);
+          else for (const name of DRAFTS) s.delete(name);
+          return s.put(account, ACCOUNT[at]);
+        });
+      }),
+    );
+  }
+
   /// Deletes everything kept for the account, the messages it received
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
@@ -1037,9 +1076,9 @@ export class Store {
     }
   }
 
-  /// The drafts `of` left, by key. What doesn't open is no draft: a lock
-  /// set by an app that doesn't know them leaves them under a key gone.
-  async drafts(of: string): Promise<Record<string, Draft>> {
+  /// What `of` left written and unsent. What doesn't open is nothing: a
+  /// lock set by an app that doesn't know it leaves it under a key gone.
+  async written(of: string): Promise<Written> {
     const old = this.lock?.rekeying;
     try {
       let kept = await this.read<KeptDrafts>(DRAFTS[this.lock ? 1 : 0]);
@@ -1047,24 +1086,34 @@ export class Store {
         const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(DRAFTS[0]));
         kept = sealed ? await unseal<KeptDrafts>(old, sealed) : null;
       }
-      return kept?.of === of ? kept.drafts : {};
+      if (kept?.of === of) return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {} };
     } catch (error) {
       console.error("comvoip: the drafts kept here didn't open:", error);
-      return {};
     }
+    return { drafts: {}, unsent: {} };
   }
 
-  /// Keeps each of `changes` in place of what was kept under its key; null
-  /// erases it. The others stay as another tab may have left them.
-  async changeDrafts(of: string, changes: Record<string, Draft | null>): Promise<void> {
+  /// Keeps `changes`. The others stay as another tab may have left them.
+  async changeWritten(of: string, changes: WrittenChanges): Promise<void> {
+    await this.changing(of, changes, (written) =>
+      written ? this.write(() => DRAFTS[this.lock ? 1 : 0], written) : this.eraseDrafts(),
+    );
+  }
+
+  /// Gives `put` what `of` wrote with `changes` made to it, null for
+  /// nothing, while no other tab changes it.
+  private async changing(of: string, changes: WrittenChanges, put: (written: KeptDrafts | null) => Promise<void>): Promise<void> {
     await navigator.locks.request(DRAFTS_LOCK, async () => {
-      const drafts = await this.drafts(of);
-      for (const [key, draft] of Object.entries(changes)) {
-        if (draft) drafts[key] = draft;
-        else delete drafts[key];
-      }
-      if (Object.keys(drafts).length === 0) await this.eraseDrafts();
-      else await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts } satisfies KeptDrafts);
+      const { drafts, unsent } = await this.written(of);
+      const change = <T>(kept: Record<string, T>, by: Record<string, T | null> = {}) => {
+        for (const [key, value] of Object.entries(by)) {
+          if (value) kept[key] = value;
+          else delete kept[key];
+        }
+        return Object.keys(kept).length;
+      };
+      const left = change(drafts, changes.drafts) + change(unsent, changes.unsent);
+      await put(left > 0 ? { of, drafts, unsent } : null);
     });
   }
 

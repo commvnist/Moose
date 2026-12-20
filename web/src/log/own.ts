@@ -1,6 +1,7 @@
 // The messages this page drew as they were written, before the worker has
 // them. They belong to the page and not to the conversation shown, so one
-// that won't go is still there, with its words, after looking elsewhere.
+// that won't go is still there, with its words, after looking elsewhere. The
+// worker keeps those through a restart.
 
 import { useMemo, useSyncExternalStore } from "react";
 import type { Client } from "../client";
@@ -35,12 +36,14 @@ export function useOwn(where: string): PendingMessage[] {
 export async function deliver(client: Client, o: Own): Promise<void> {
   const { key } = o.pending;
   const as = (failed: boolean): Own => ({ ...o, pending: { ...o.pending, failed } });
+  // Another draft may be under its key by the time it is sent again.
+  const { draft: _, ...again } = o.request;
   set([...all.filter((x) => x.pending.key !== key), as(false)]);
   try {
     await client.request(o.request);
     forget(key);
   } catch (e) {
-    set(all.map((x) => (x.pending.key === key ? as(true) : x)));
+    set(all.map((x) => (x.pending.key === key ? { ...as(true), request: again } : x)));
     throw e;
   }
 }

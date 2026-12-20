@@ -363,6 +363,7 @@ async function serve(r: Request): Promise<unknown> {
       push();
       return null;
     case "send": {
+      if (r.draft) stored.push({ at: performance.now(), drafts: { [r.draft]: null } });
       if (refused) throw new WorkerError(refused);
       if (held) await new Promise<void>((done) => held!.push(done));
       const files = screen.uploads.filter((u) => r.files?.includes(u.id)).map(({ name, type, size, room }) => ({ name, type, size, ...(room ? { room } : {}) }));

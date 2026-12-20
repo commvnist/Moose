@@ -23,7 +23,7 @@ import type { ChatMessage, CustomEmoji, LinkPreview } from "../protocol";
 import type { Shown } from "../rich";
 import { Avatar } from "../ui/Avatar";
 import { EditBox } from "./EditBox";
-import { Attached } from "./Files";
+import { Attached, FileCard } from "./Files";
 import type { FileRef } from "./opened";
 
 /// What a member may do with a message, as bits.
@@ -87,10 +87,13 @@ export interface RowProps {
   /// Its tools show; "react" with the emoji to choose from.
   tools: boolean | "react";
   editing: boolean;
-  /// A message on its way, waiting for a connection, or not sent and why.
-  state?: "sending" | "waiting" | "failed";
+  state?: State;
   actions: RowActions;
 }
+
+/// How a message on its way stands: "lost" wasn't sent either, and its files
+/// are no longer at hand to send it again.
+export type State = "sending" | "waiting" | "failed" | "lost";
 
 /// Names as one value, so that a row compares them at once.
 const BETWEEN = "\u0000";
@@ -106,16 +109,17 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
   const hidden = Boolean(shown.held) && !revealed;
   const sent = full(message.serverTime);
   const id = `message-${k}`;
+  const failed = state === "failed" || state === "lost";
   const classes = ["message"];
   if (grouped) classes.push("grouped");
   if (message.mention) classes.push("mentioned");
   if (props.focused) classes.push("focused");
   if (tools) classes.push("active");
   if (state) classes.push("pending");
-  if (state === "failed") classes.push("failed");
+  if (failed) classes.push("failed");
   const label = state === "waiting" ? "Waiting for a connection" : "Sending";
   const when = state ? (
-    state === "failed" ? null : (
+    failed ? null : (
       <span className="sending muted" role="img" aria-label={label} title={label}>
         <ClockIcon size={16} />
       </span>
@@ -203,14 +207,18 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
           )}
           {props.commandFor && <p className="muted command-used">Used a command for {props.commandFor}</p>}
           {!hidden &&
-            message.attachments.map((a, index) => (
-              <Attached
-                key={index}
-                file={a}
-                at={state ? null : { where, channel: message.channel, message: message.id, index }}
-                onOpen={actions.openPicture}
-              />
-            ))}
+            message.attachments.map((a, index) =>
+              state === "lost" ? (
+                <FileCard key={index} file={a} at={null} />
+              ) : (
+                <Attached
+                  key={index}
+                  file={a}
+                  at={state ? null : { where, channel: message.channel, message: message.id, index }}
+                  onOpen={actions.openPicture}
+                />
+              ),
+            )}
           <Previews previews={shown.previews} />
         </div>
         <Reactions
@@ -229,18 +237,8 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             {replies === 1 ? "1 reply" : `${replies} replies`}
           </button>
         )}
-        {state === "failed" && (
-          <div className="row-end">
-            <span className="unsent">Not sent</span>
-            <div className="actions">
-              <button type="button" tabIndex={-1} onClick={() => actions.discard(k)}>
-                Remove
-              </button>
-              <button type="button" tabIndex={-1} onClick={() => actions.retry(k)}>
-                Try again
-              </button>
-            </div>
-          </div>
+        {failed && (
+          <NotSent lost={state === "lost"} tabIndex={-1} onRemove={() => actions.discard(k)} onRetry={() => actions.retry(k)} />
         )}
       </div>
       {!state && !editing && may !== 0 && may !== MAY.person && (
@@ -255,6 +253,33 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
     </div>
   );
 });
+
+/// What ends a message that wasn't sent.
+export function NotSent({
+  lost,
+  tabIndex,
+  onRemove,
+  onRetry,
+}: {
+  lost: boolean;
+  tabIndex?: number;
+  onRemove: () => void;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="row-end">
+      <span className="unsent">{lost ? "Not sent. Its files have to be chosen again." : "Not sent"}</span>
+      <div className="actions">
+        <button type="button" tabIndex={tabIndex} onClick={onRemove}>
+          Remove
+        </button>
+        <button type="button" tabIndex={tabIndex} onClick={onRetry}>
+          {lost ? "Write again" : "Try again"}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 /// What can be done with a message: shown on the row pointed at, tapped or
 /// reached with the keyboard, and made only then.

@@ -2718,6 +2718,16 @@ ul.reports {
   overflow-wrap: anywhere;
 }
 
+/* One not sent shows all that was written, to be read or copied. */
+.posts .whole {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.posts .row-end {
+  width: 100%;
+}
+
 .composer.forum {
   flex-wrap: wrap;
 }

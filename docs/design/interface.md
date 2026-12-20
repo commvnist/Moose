@@ -130,7 +130,6 @@ A person without a picture has one of nine fills, the same everywhere (`Avatar`)
 - A message shows as Enter is pressed, and as sent only once the server has it. One that won't go keeps its words, with "Try again" and "Remove".
 - The messages are one stop of the Tab key: up and down between them, right or Enter into one, Escape back to the field. What can be done with a message is on the one in use: over its corner with a pointer, and under a finger in the row itself, below the words, which grows downwards and holds still above.
 - A row draws again only when it shows something else: what it is given stays the same object until then.
-
 - A button that ends a message (editing one, or one not sent) stands at the right of the words, small, in the order of a form.
 - What people wrote never draws outside its own place: text clips (`overflow: clip`), and names go through `legible` (`web/src/legible.ts`), which takes out marks that turn the writing direction and shortens stacked accents.
 - The last message ends 16 above the list's edge, and the list 8 above whatever follows it: the field, a notice or the files to send. "Jump to present" has a line of its own between them, so it covers nothing.

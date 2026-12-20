@@ -5,6 +5,7 @@ import { test, expect, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
+import type { KeptUnsent, Saved } from "../src/store";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 
@@ -327,10 +328,10 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
     const store = await Store.open();
     const other = await Store.open();
     await Promise.all([
-      store.changeDrafts("ada", { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } } }),
-      other.changeDrafts("ada", { design: { text: "from another tab" } }),
+      store.changeWritten("ada", { drafts: { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } } } }),
+      other.changeWritten("ada", { drafts: { design: { text: "from another tab" } } }),
     ]);
-    const before = { mine: await store.drafts("ada"), another: await store.drafts("bea"), readable: await readable() };
+    const before = { mine: (await store.written("ada")).drafts, another: (await store.written("bea")).drafts, readable: await readable() };
     const secret = crypto.getRandomValues(new Uint8Array(32));
     const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } as const;
     await store.relock(null, { pin: { secret, way }, passkey: null }, false, null, null);
@@ -338,9 +339,11 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
     const shut = locked.locked() !== null && !(await readable());
     const names = Object.keys(await raw());
     await locked.unlock({ kind: "pin", secret }, false, null as never);
-    const after = await locked.drafts("ada");
-    await locked.changeDrafts("ada", { design: null });
-    const left = Object.keys(await locked.drafts("ada"));
+    const after = (await locked.written("ada")).drafts;
+    // A message that wasn't sent takes the place of its draft.
+    const message = { where: "", pending: { key: "k" }, request: { op: "send", text: "from another tab" } } as KeptUnsent;
+    await locked.saveWith({ home: "here" } as Saved, "ada", { drafts: { design: null }, unsent: { k: message } });
+    const left = { saved: await locked.load(), ...(await locked.written("ada")) };
     await locked.forget();
     return { before, shut, names, after, left, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
   });
@@ -350,6 +353,7 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
   expect(seen.names).toContain("drafts@2");
   expect(seen.names).not.toContain("drafts");
   expect(seen.after).toEqual(both);
-  expect(seen.left).toEqual(["general"]);
+  expect(seen.left).toMatchObject({ saved: { home: "here" }, unsent: { k: { request: { text: "from another tab" } } } });
+  expect(Object.keys(seen.left.drafts)).toEqual(["general"]);
   expect(seen.gone).toEqual([]);
 });

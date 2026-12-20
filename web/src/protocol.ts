@@ -93,6 +93,8 @@ export type Request =
       replyTo?: { id: number; ref: string };
       emoji?: CustomEmoji[];
       previews?: LinkPreview[];
+      /// The key of the draft it was written as, which ends with it.
+      draft?: string;
     }
   /// Sends a message that failed once more, or forgets it.
   | { op: "sendAgain" | "discard"; key: string; conversation?: string }
@@ -715,8 +717,13 @@ export interface PendingMessage {
   /// sent (`ChatMessage.sentKey`).
   key: string;
   channel: number;
+  /// The `ref` it has once sent, from when it is queued: what tells it from
+  /// another with the same words.
+  ref?: string;
   /// The thread root's id, for a reply.
   thread?: number;
+  /// A forum post's.
+  title?: string;
   text: string;
   /// When it was written, in Unix seconds.
   at: number;
@@ -726,6 +733,9 @@ export interface PendingMessage {
   emoji?: CustomEmoji[];
   previews?: LinkPreview[];
   failed: boolean;
+  /// It failed and the app was closed since, so its files are no longer at
+  /// hand: it is written again instead of sent again.
+  filesGone?: true;
 }
 
 /// A file in the composer.
