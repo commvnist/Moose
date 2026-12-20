@@ -337,6 +337,10 @@ doesn't exist.
   community did.
 - A friend's answer or an invitation to a conversation could be lost when the
   app was closed the moment it came.
+- When the app can't store messages because it is still open somewhere on
+  the device with another account's, it now keeps those that arrive, and
+  deletions of them, until it is opened again. Before, all but the newest 50
+  of each channel were missing on the device after that.
 - Two messages with the same words are told apart while they are sent.
 - **Messages are sent sooner.** The app asked the server a question and
   saved everything it holds before each one. It now sends at once, and

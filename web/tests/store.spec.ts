@@ -343,3 +343,18 @@ test("search finds what is kept when another tab looks while a lock is set", asy
   });
   await expect.poll(() => first.evaluate(() => (globalThis as any).look())).toBe(1);
 });
+
+test("what waits for a history keeps the newest received within its bound, and room a deletion frees", async ({ tab }) => {
+  const left = await (await tab()).evaluate(async (path) => {
+    const { Held } = await import(path);
+    const place = { where: "here", root: "r" };
+    const big = (id: number) => ({ id, channel: 1, sender: "bea", sentAt: id, serverTime: id, text: "x".repeat(100_000), attachments: [] });
+    const held = new Held([]);
+    for (let id = 1; id <= 39; id++) held.keep(place, big(id));
+    held.drop(place, 1, 39);
+    for (let id = 40; id <= 42; id++) held.keep(place, big(id));
+    return held.unwritten().map((each: any) => ("keep" in each ? each.keep.id : `-${each.drop}`));
+  }, "/src/store.ts");
+  // 4,000,000 characters hold 39 of these; the one deleted makes room for one.
+  expect(left).toEqual([...Array.from({ length: 36 }, (_, i) => i + 3), "-39", 40, 41, 42]);
+});

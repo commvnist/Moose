@@ -157,6 +157,7 @@ import {
   type SavedSpace,
   type VerifiedEntry,
   type Gone,
+  type Held,
   type WrittenBy,
   type WrittenChanges,
 } from "./store";
@@ -261,6 +262,9 @@ function globalStore(): Store {
 }
 /// The messages this device keeps; null while the app flag is off.
 let history: History | null = null;
+/// What is received while no history opens, kept beside the account for
+/// the next start's.
+let held: Held | null = null;
 let saved: Saved | null = null;
 const saver = new Saver(
   {
@@ -2092,8 +2096,8 @@ function judgeHeld(k: Keeper) {
 
 /// Where `k`'s messages are kept: under its log's root, read from the
 /// session where the shown view has none yet.
-function placeOf(where: string, k: Keeper): Place | null {
-  if (!history || !k.session) return null;
+function placeOf(where: string, k: Keeper, kept: History | Held | null = history): Place | null {
+  if (!kept || !k.session) return null;
   const root = k.screen.view?.community?.root ?? viewOf(k.session).community?.root;
   return root ? { where, root } : null;
 }
@@ -2174,8 +2178,9 @@ function received(
   const there = list.find((x) => x.id === m.id);
   const unnamed = there && !there.hash ? there : undefined;
   // Kept before it is shown, so that what goes wrong there loses nothing.
-  const place = there ? null : placeOf(where, k);
-  if (place) history!.keep(place, m);
+  const into = history ?? held;
+  const place = there ? null : placeOf(where, k, into);
+  if (place) into!.keep(place, m);
   if (!addMessage(k.screen, m, where)) {
     if (unnamed?.hash) keepAgain(where, k, m.channel, m.id);
     return null;
@@ -2226,13 +2231,14 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
   const gone = [...new Set([id, ...removed.map((m) => m.id), ...list.filter(named).map((m) => m.id)])];
   // Dropped here before it leaves the screen, so that what goes wrong there
   // leaves no text behind.
-  const place = placeOf(where, k);
+  const into = history ?? held;
+  const place = placeOf(where, k, into);
   // First, while each message is still kept to name them: its edits and
   // reactions kept but not loaded.
-  if (place) for (const x of new Set([id, ...removed.map((m) => m.id)])) history!.dropAnswered(place, channel, x);
+  if (place) for (const x of new Set([id, ...removed.map((m) => m.id)])) into!.dropAnswered(place, channel, x);
   for (const x of gone) {
     k.dropped.add(`${channel}:${x}`);
-    if (place) history!.drop(place, channel, x);
+    if (place) into!.drop(place, channel, x);
   }
   k.screen.messages[channel] = list.filter((m) => !gone.includes(m.id));
   const loaded = k.screen.loaded;
@@ -2243,14 +2249,15 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
 /// Keeps message `id` again as it is now shown: marked, say.
 function keepAgain(where: string, k: Keeper, channel: number, id: number) {
   const m = k.screen.messages[channel]?.find((x) => x.id === id);
-  const place = placeOf(where, k);
+  const into = history ?? held;
+  const place = placeOf(where, k, into);
   if (!m || !place) return;
   const attachments = m.attachments.flatMap((a, index) => {
     const secret = fileSecrets.get(where, channel, id, index);
     return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key, paddedSize: secret.paddedSize ?? 0 }] : [];
   });
   const { sentKey: _, ...kept } = m;
-  history!.keep(place, { ...kept, attachments });
+  into!.keep(place, { ...kept, attachments });
 }
 
 /// Shows what this device kept for `k`'s current session, once its root
@@ -3080,7 +3087,7 @@ function forgetKept(place: string) {
   for (const [key, x] of Object.entries(along.unsent)) if (x?.where === place) along.unsent[key] = null;
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
   for (const key of typed.keys()) if (key.startsWith(`${place}\u0000`)) typed.delete(key);
-  history?.forget(place);
+  (history ?? held)?.forget(place);
   if (saved?.read) delete saved.read[place];
   if (saved?.notify) delete saved.notify.tokens[place];
 }
@@ -6588,7 +6595,8 @@ let listWarning: string | null = null;
 /// Why messages received aren't in the kept history.
 let keepWarning: string | null = null;
 const KEEP_FAILS = "New messages can't be stored on this device right now. Free some space on it, then open the app again.";
-const KEEPS_NONE = "Messages can't be stored on this device right now. Close the app everywhere on it, then open it again.";
+const KEEPS_NONE =
+  "Messages can't be stored on this device right now. They are kept until the app is opened again; close it everywhere on this device, then open it again.";
 /// The drafts and messages not sent that were set aside and the person
 /// hasn't read of.
 let asideNames: string[] = [];
@@ -7092,6 +7100,7 @@ async function removed(keysChanged = false) {
   saver.forget();
   await saver.settled();
   history = null;
+  held = null;
   await store?.forget();
   postMessage({ type: "removed", keysChanged } satisfies Push);
 }
@@ -8585,6 +8594,8 @@ async function finishAccount(state: Saved, session: { token: string }) {
   if (!saved && KEEP_HISTORY) {
     history = await globalStore().newHistory(openHistory).catch(staleThrows);
     keepWarning = history ? null : KEEPS_NONE;
+    // What waits beside the account saved before is another account's.
+    if (!history) held = await globalStore().hold(false);
   }
   state.token = session.token;
   saved = state;
@@ -8643,6 +8654,7 @@ async function openAccount(): Promise<{ account: boolean }> {
       });
     } else {
       keepWarning = KEEPS_NONE;
+      if (raw) held = await store.hold(true);
     }
   }
   if (!KEEP_HISTORY) await store.eraseDrafts();
