@@ -13,6 +13,7 @@
 mod call;
 mod catch_up;
 pub mod mentions;
+mod missing_keys;
 mod moderation;
 mod place;
 mod placement;
@@ -28,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use catch_up::Gossip;
 pub use comvoip_core::gossip::Trust;
+use missing_keys::MissingKeys;
 pub use moderation::{Report, Reported};
 pub use place::Place;
 use place::{Outside, Restarts};
@@ -128,10 +130,6 @@ const MAX_EARLY: usize = 500;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
-/// The most keyring requests a device makes for a channel on one
-/// connection: the first, and a few more while answers bring keys that
-/// fail to open history.
-const MAX_KEYRING_ASKS: usize = 4;
 /// Why nothing is sent in a restricted channel after a week without a
 /// moderator's attestation.
 const PAUSED: &str = "Sending is paused here until a moderator is online.";
@@ -1024,13 +1022,11 @@ struct Channel {
     /// first.
     outbox: VecDeque<Outgoing>,
     /// The secrets that open the answers to this device's keyring
-    /// requests on this connection, at most [`MAX_KEYRING_ASKS`]: an
+    /// requests on this connection, at most [`missing_keys::SAVED_UP`]: an
     /// answer to an earlier request may come after a later one is made.
     keyring: Vec<KeyringSecret>,
-    /// A keyring was asked for on this connection; asked again only after
-    /// an answer brings keys, up to [`MAX_KEYRING_ASKS`] times, or on the
-    /// next connection.
-    asked_keyring: bool,
+    /// What it lacks keys for, and the asking.
+    missing: MissingKeys,
     /// Keyring requests this device claimed on this connection, so one
     /// seen again in history isn't answered twice.
     keyring_claimed: BTreeSet<u64>,
@@ -2723,7 +2719,7 @@ impl Engine {
                 .outbox
                 .retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
             channel.keyring.clear();
-            channel.asked_keyring = false;
+            channel.missing.reconnected();
             channel.keyring_claimed.clear();
         }
     }
@@ -3227,6 +3223,7 @@ impl Engine {
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .chain(self.catch_up_wakeup())
             .chain(self.restoring_wakeup())
+            .chain(self.missing_keys_wakeup())
             .chain(self.trust_wakeup())
             .chain(self.calls_wakeup())
             .chain(self.names_retry_at)
@@ -3247,6 +3244,7 @@ impl Engine {
         }
         self.catch_up_tick();
         self.restoring_tick();
+        self.missing_keys_tick();
         self.attest_if_due();
         self.calls_tick();
         if self.names_retry_at.is_some_and(|at| self.now_ms >= at) {
@@ -6642,11 +6640,7 @@ impl Engine {
         let channel = m.channel;
         let slot = self.slot_of(channel);
         let newest = slot.map_or(0, |s| self.slot_newest(s));
-        let me = self.identity();
-        let may_read_history = self.community.as_ref().is_some_and(|c| {
-            c.channel_permissions(&me, channel, self.now)
-                .contains(Permissions::READ_MESSAGE_HISTORY)
-        });
+        let may_read_history = self.reads_history(channel);
         // A group that doesn't carry the channel yet (it moved in, and the
         // group's commit after the move hasn't come) opens nothing of it.
         let group = slot
@@ -6667,17 +6661,19 @@ impl Engine {
             // under a log head it hasn't replayed: wait for the group.
             Err(EncryptionError::BehindLog) => Err(true),
             Err(EncryptionError::NoEpochKey(e)) if e > group.epoch() => Err(true),
-            // Sealed before the group took this device in: left unseen for
-            // the history asked for then, which gets its key by keyring.
-            // That page leaves out replies in threads, so one is told as
-            // missed. A control message is shown to nobody: none is missed.
+            // Sealed while the group went on without this device: shown with
+            // history once another member's keyring brings the key. A control
+            // message is shown to nobody, so nothing is missed.
             Err(EncryptionError::NoEpochKey(e))
-                if (m.control || (may_read_history && m.thread == 0))
-                    && group
-                        .keys_unbroken_since(channel)
-                        .is_some_and(|oldest| e < oldest) =>
+                if (may_read_history || m.control)
+                    && group.channel_epoch(channel).is_some_and(|now| e < now) =>
             {
-                return;
+                if m.control {
+                    ch.seen.insert(m.id);
+                    return;
+                }
+                ch.missing.note(m.id, e);
+                return self.ask_keyring(channel, false, None, BTreeSet::new());
             }
             // The server accepted it at the group's epoch then; a commit
             // ordered after it has since moved this device on.
@@ -6804,17 +6800,31 @@ impl Engine {
                 }
             }
             Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
-                let added = ch.keyring.iter().find_map(|secret| {
-                    self.device
-                        .accept_keyring(group, secret, opened, &readers)
-                        .ok()
+                let answered = ch.keyring.iter().enumerate().find_map(|(i, secret)| {
+                    let added = self.device.accept_keyring(group, secret, opened, &readers);
+                    Some((i + 1 == ch.keyring.len(), added.ok()?))
                 });
-                if let Some(added) = added
-                    && added > 0
-                {
+                let Some((newest_request, added)) = answered else {
+                    return;
+                };
+                ch.missing.answered(opened.identity, newest_request, added);
+                if added == 0 {
+                    // Whoever answered lacks what was asked for.
+                    if newest_request {
+                        self.ask_keyring(channel, false, None, BTreeSet::new());
+                    }
+                } else {
                     // Older messages may open now; a later page of keys, if
                     // any is still missing or wrong, is asked for from there.
-                    ch.asked_keyring = false;
+                    let opens: Vec<u64> = ch
+                        .missing
+                        .messages()
+                        .filter(|&(_, epoch)| group.has_key_for(channel, epoch))
+                        .map(|(id, _)| id)
+                        .collect();
+                    for ids in opens.chunks(MAX_PINS) {
+                        self.load_messages(channel, ids.to_vec());
+                    }
                     self.request(
                         Pending::History { channel },
                         Request::GetHistory(pb::GetHistory {
@@ -6838,10 +6848,6 @@ impl Engine {
     /// asked for) and shows what it holds. Answers whether a pin list in
     /// it counted, and whether any message in it couldn't be opened.
     fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> (bool, bool) {
-        let me = self.identity();
-        let may_read_history = self
-            .current_readers(channel)
-            .is_some_and(|r| r.history.contains(&me));
         let slot = self.slot_of(channel);
         let Some(group) = slot
             .and_then(|slot| self.slots.get_mut(&slot))
@@ -6915,6 +6921,9 @@ impl Engine {
                     {
                         missing_older = true;
                     }
+                    if !m.pins && now_epoch.is_some_and(|now| epoch < now) {
+                        ch.missing.note(m.id, epoch);
+                    }
                     unopened = true;
                     continue;
                 }
@@ -6940,6 +6949,7 @@ impl Engine {
                 }
             };
             ch.seen.insert(m.id);
+            ch.missing.opened(m.id);
             if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, m.id) {
                 continue;
             }
@@ -6988,41 +6998,7 @@ impl Engine {
                 self.keyring_content(channel, id, &request, newest);
             }
         }
-        let Some(group) = slot
-            .and_then(|slot| self.slots.get(&slot))
-            .and_then(|s| s.group.as_ref())
-        else {
-            return (pins_counted, unopened);
-        };
-        let ch = self.channels.entry(channel).or_default();
-        if (missing_older || wrong_key.is_some())
-            && may_read_history
-            && !ch.asked_keyring
-            && ch.keyring.len() < MAX_KEYRING_ASKS
-        {
-            ch.asked_keyring = true;
-            // Keys below those held without a gap, or up to the newest epoch a
-            // wrong key may hold, whichever reaches further.
-            let oldest = group.keys_unbroken_since(channel);
-            let below = match (missing_older, wrong_key) {
-                (true, _) if oldest.is_none() => None,
-                (true, wrong) => oldest.max(wrong.map(|e| e + 1)),
-                (false, wrong) => wrong.map(|e| e + 1),
-            };
-            // Keys that failed came from the members who offered them: any
-            // other reader answers.
-            let (secret, request) = match (below, wrong_key) {
-                (below, Some(_)) => {
-                    let not_from: Vec<_> = failed_from.into_iter().collect();
-                    self.device.keyring_request_not_from(below, &not_from)
-                }
-                (Some(below), None) => self.device.keyring_request_before(below),
-                (None, None) => self.device.keyring_request(),
-            };
-            ch.keyring.push(secret);
-            ch.outbox.push_back(Outgoing::Control(request));
-            self.sync_channel(channel);
-        }
+        self.ask_keyring(channel, missing_older, wrong_key, failed_from);
         (pins_counted, unopened)
     }
 

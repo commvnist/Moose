@@ -2214,6 +2214,14 @@ impl Group {
             .unwrap_or_default()
     }
 
+    /// Whether a key of `channel` is held, or was offered, for `epoch`: one
+    /// to try on a message of that epoch.
+    pub fn has_key_for(&self, channel: Id, epoch: u64) -> bool {
+        self.channels
+            .get(&channel)
+            .is_some_and(|c| c.keys.contains_key(&epoch) || c.candidates.contains_key(&epoch))
+    }
+
     /// Whether a confirmed key of `channel` is held for `epoch`
     /// ([`HeldKey::vouched_by`]): a message of that epoch that fails to
     /// open with it is no sign of a wrong key.

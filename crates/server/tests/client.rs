@@ -3697,14 +3697,17 @@ async fn said_while_a_phone_waits(history: bool, reply: bool) -> (bool, bool) {
 
 #[tokio::test]
 async fn what_is_said_while_a_new_device_waits_to_be_added_is_read_once_it_is() {
-    assert_eq!(said_while_a_phone_waits(true, false).await, (true, false));
+    for reply in [false, true] {
+        let seen = said_while_a_phone_waits(true, reply).await;
+        assert_eq!(seen, (true, false), "reply: {reply}");
+    }
 }
 
 #[tokio::test]
-async fn what_no_history_brings_to_a_device_that_waited_is_told_as_missed() {
-    for (history, reply) in [(true, true), (false, false)] {
-        let seen = said_while_a_phone_waits(history, reply).await;
-        assert_eq!(seen, (false, true), "history: {history}, reply: {reply}");
+async fn what_a_device_that_waited_may_not_read_is_told_as_missed() {
+    for reply in [false, true] {
+        let seen = said_while_a_phone_waits(false, reply).await;
+        assert_eq!(seen, (false, true), "reply: {reply}");
     }
 }
 
@@ -4171,6 +4174,71 @@ async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
     pass(&mut owner_peer, &mut bob_peer, 1).await;
     bob_peer.send(general, "in again").await;
     alongside(&mut bob_peer, owner_peer.text(general, "in again")).await;
+}
+
+/// The owner's device, connected all along, is put out again and again.
+#[tokio::test]
+async fn texts_and_replies_missed_in_gaps_all_day_are_read() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.send(general, "root").await;
+    let root = root_of(&alongside(&mut bob_peer, owner_peer.text(general, "root")).await);
+    for round in 0..7 {
+        let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+        let device = owner_peer.engine.device_key();
+        let package = meddler.claim(device).await;
+        meddler.renew(general, device, &package, false).await;
+        pass(&mut owner_peer, &mut bob_peer, 1).await;
+        let (text, reply) = (format!("text {round}"), format!("reply {round}"));
+        bob_peer.send(general, &text).await;
+        let now = bob_peer.clock();
+        bob_peer
+            .engine
+            .send_placed(general, Some(root), "", &reply, vec![], now);
+        pass(&mut owner_peer, &mut bob_peer, 1).await;
+        pass(&mut owner_peer, &mut bob_peer, 6).await;
+        for missed in [&text, &reply] {
+            let heard = tokio::time::timeout(
+                Duration::from_secs(10),
+                alongside(&mut bob_peer, owner_peer.text(general, missed)),
+            );
+            assert!(heard.await.expect(missed).history);
+        }
+        assert!(!told_unopened(&owner_peer), "{:?}", owner_peer.events);
+        pass(&mut owner_peer, &mut bob_peer, 3600).await;
+    }
+}
+
+/// Nobody answers for hours; then one does, but only another device's
+/// claim, which goes unused, reaches the server.
+#[tokio::test]
+async fn an_unanswered_request_for_keys_is_made_again_now_and_then() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let device = owner_peer.engine.device_key();
+    let package = meddler.claim(device).await;
+    bob_peer.double.drop_control = true;
+    meddler.renew(general, device, &package, false).await;
+    pass(&mut owner_peer, &mut bob_peer, 1).await;
+    bob_peer.send(general, "while out").await;
+    pass(&mut owner_peer, &mut bob_peer, 6).await;
+    pass(&mut owner_peer, &mut bob_peer, 1).await;
+    let asked = owner_peer.double.sent_control;
+    let mut made = vec![];
+    for _ in 0..24 {
+        pass(&mut owner_peer, &mut bob_peer, 310).await;
+        made.push(owner_peer.double.sent_control - asked);
+    }
+    // After 5 minutes, then an hour after that.
+    assert_eq!((made[0], made[11]), (1, 1), "{made:?}");
+    assert_eq!((made[12], made[23]), (2, 2), "{made:?}");
+    assert!(!owner_peer.heard("while out"));
+
+    bob_peer.double.drop_control = false;
+    bob_peer.double.refuse_keyring_claims = usize::MAX;
+    pass(&mut owner_peer, &mut bob_peer, 7200).await;
+    let heard = alongside(&mut bob_peer, owner_peer.text(general, "while out"));
+    let heard = tokio::time::timeout(Duration::from_secs(10), heard).await;
+    assert!(heard.expect("not answered").history);
 }
 
 /// The owner's app takes Bob's running phone out and adds it again each
