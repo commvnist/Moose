@@ -141,6 +141,10 @@ The mark stands for the app, not for a place in it: on the sign-in and setup pag
 
 Nothing is reported twice, and what was so already when a screen opened isn't announced as news.
 
+**What a server refuses is said in its own sentence.** Where it sent none, `refusal.ts` says who can't be reached and what to do next (`refusalOf`, or `noAnswer` where only a status is left). No status number and no code is ever shown: they go to the console. A server's sentence names the next step too, and says to ask the server's owner for what only they can change.
+
+A server writes how long to wait with `wait.rs` in `crates/core`, at the end of "Try again …": "in a moment" below five seconds, then seconds, then about so many minutes or hours, rounded up so that nobody tries too soon.
+
 ## Words
 
 Plain, short, in sentence case, with "you" for the person. Say what happens, not how.
