@@ -526,8 +526,19 @@ function emptyScreen(host: string): Screen {
   };
 }
 
+/// A place whose server can wake this device.
+interface Wakeful {
+  /// What became of this device's wake here since it last signed in: to be
+  /// asked for, asked for at a level, or not to be had. Absent before that.
+  wakeAsked?: "due" | WakeLevel | "failed";
+  /// How often it was refused there for a move that hadn't landed yet.
+  wakeTries?: number;
+  /// The name last kept for its pushes.
+  wakeName?: string;
+}
+
 /// One server's session and connection.
-interface Conn {
+interface Conn extends Wakeful {
   host: string;
   session: Session | null;
   /// Whether `session` came from a snapshot, so signs in only.
@@ -591,7 +602,7 @@ type ReplicaAnswer = Extract<EngineEvent, { type: "replicaProgress" } | { type: 
 type MoveAnswer = Extract<EngineEvent, { type: "moveProgress" } | { type: "moveRefused" }>;
 
 /// A conversation's session, on its host's connection.
-interface Space {
+interface Space extends Wakeful {
   key: string;
   host: string;
   space: string;
@@ -1413,7 +1424,7 @@ type EngineEvent =
   | { type: "signedIn"; member: boolean }
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
-  | { type: "wakeRefused"; message: string }
+  | { type: "wakeRefused"; message: string; again: boolean }
   | { type: "moved"; domain: string; space: string }
   | { type: "joinMoved"; domain: string; space: string }
   | { type: "superseded"; domain: string; space: string }
@@ -1692,6 +1703,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
+        // Only signing in here, the community's wake is for the other server.
+        if (elsewhere || !c.community) wakeAgain(c.community ?? c);
         if (event.member) {
           delete kept?.banned;
           // A leave on its way when the connection was lost never landed, and
@@ -1738,7 +1751,6 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         for (const s of c.spaces.values()) {
           if (s.session && !onItsOwn(c, s)) apart(keptAs(s), s.session, (session) => session.open_space(Date.now()));
         }
-        if (event.member) void wake(c.host, c, false);
         askForCopies(c);
         backToHub(c);
         // The account's work at home. A member key's connection reaching
@@ -1780,7 +1792,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       }
       case "wakeRefused":
-        wakeRefused.add(c.host);
+        wakeFailed(c.host, c.community ?? c, false, event.again);
         changed = true;
         break;
       case "spaceRefused":
@@ -1894,6 +1906,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   // A leave the server refused: a later removal is someone else's doing.
   if (!screen.view.removed && events.some((e) => e.type === "failed" && e.channel === null)) c.leaving = false;
   if (c.community) c.community.screen.view = screen.view;
+  wakeDue(c.host, c.community ?? c, false);
   showKept(c.host, c);
   judgeHeld(c);
   markDeleting(c);
@@ -2155,7 +2168,7 @@ const KEEP_HISTORY = import.meta.env.VITE_COMVOIP_LOCAL_HISTORY !== "0";
 const KEPT_FIRST = 50;
 
 /// A community's or conversation's session, as its kept messages need it.
-interface Keeper {
+interface Keeper extends Wakeful {
   session: Session | null;
   screen: Pick<Screen, "messages" | "pending" | "earlier" | "spans"> & { view: View | null };
   /// The session whose kept messages were shown, so a new one shows them
@@ -3790,33 +3803,87 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   postMessage({ type: "notify", title: heading, body, tag: place, place, conversation, message: m.id });
 }
 
+/// Asks for the wake of `place` as soon as its server would grant one: at
+/// the sign-in, or when the log lists this device, after a join, a founding
+/// or a link. Keeps the place's name up to date from then on.
+function wakeDue(place: string, k: Keeper, conversation: boolean) {
+  const named = k.wakeName !== undefined && k.wakeName !== wakeNameOf(place, k, conversation);
+  // Once the events at hand are dealt with, as it goes through the session.
+  if (k.wakeAsked === "due" || named) queueMicrotask(() => void wake(place, k, conversation));
+}
+
+/// Signed in: the wake is to be asked for.
+function wakeAgain(k: Keeper) {
+  k.wakeAsked = "due";
+  k.wakeTries = 0;
+}
+
+/// The server of `place` refused this device's wake: for good, or `again`,
+/// as a move there hasn't landed yet, which takes seconds. Then it is asked
+/// again after 1 s, 2 s and so on, for about two minutes.
+function wakeFailed(place: string, k: Keeper, conversation: boolean, again: boolean) {
+  k.wakeAsked = "failed";
+  const tries = (k.wakeTries = (k.wakeTries ?? 0) + 1);
+  if (!again || tries > WAKE_TRIES) {
+    wakeRefused.add(place);
+    return;
+  }
+  setTimeout(
+    () => {
+      if (k.wakeAsked === "failed") void wake(place, k, conversation);
+    },
+    1000 * 2 ** (tries - 1),
+  );
+}
+
+const WAKE_TRIES = 7;
+
 /// Gives the server of `place` (a community's host or a conversation's
 /// key) this device's wake at its level, once push is on; with
-/// notifications off or the level "none", takes it away. A token is made
-/// once per place and kept, so a reconnection renews the same one.
+/// notifications off or the level "none", takes it away. Asks once per
+/// sign-in and level. A token is made once per place and kept, so a
+/// reconnection renews the same one.
 async function wake(place: string, k: Keeper, conversation: boolean) {
   const notify = saved?.notify;
   const session = k.session;
-  if (!notify || !session || !saved?.token) return;
+  if (!notify || !saved?.token || !session?.lists_this_device()) return;
   const level = !notify.on || !notify.push?.on ? "none" : levelOf(place, conversation);
+  const asks = k.wakeAsked !== undefined && k.wakeAsked !== level;
+  if (asks) k.wakeAsked = level;
   if (level === "none") {
     wakeRefused.delete(place);
-    if (notify.tokens[place]) session.set_wake("", "none", Date.now());
-    return;
+    if (!asks || !notify.tokens[place]) return;
+    session.set_wake("", "none", Date.now());
+  } else {
+    if (!notify.tokens[place]) {
+      // The first to ask makes the token.
+      if (!asks) return;
+      const r = await authed(saved.token, "POST", "/v1/push/tokens").catch(() => null);
+      if (!r?.ok) {
+        if (k.wakeAsked === level) k.wakeAsked = "failed";
+        return;
+      }
+      const made = (await r.json()) as { id: string; token: string };
+      notify.tokens[place] ??= made.token;
+      void persist();
+    }
+    const token = notify.tokens[place];
+    await nameToken(token, place, k, conversation);
+    if (!asks || k.session !== session || k.wakeAsked !== level) return;
+    // The notice shows only the latest answer.
+    wakeRefused.delete(place);
+    session.set_wake(token, level, Date.now());
   }
-  let token = notify.tokens[place];
-  if (!token) {
-    const r = await authed(saved.token, "POST", "/v1/push/tokens").catch(() => null);
-    if (!r?.ok) return;
-    const made = (await r.json()) as { id: string; token: string };
-    token = notify.tokens[place] = made.token;
-    void persist();
-  }
-  await nameToken(token, place, k, conversation);
-  if (k.session !== session) return;
-  // The notice shows only the latest answer.
-  wakeRefused.delete(place);
-  session.set_wake(token, level, Date.now());
+  const c = allConns().find((c) => c === k);
+  if (c) after(c);
+  for (const at of allConns()) for (const s of [...at.spaces.values()]) if (s === k) afterSpace(at, s);
+}
+
+/// What a push from `place` calls it.
+function wakeNameOf(place: string, k: Keeper, conversation: boolean): string {
+  if (!conversation) return k.screen.view?.community?.name ?? serverName(place);
+  const entry = saved?.conversations.find((e) => e.conversation === place);
+  return entry ? title(entry, findSpace(place)) : "a conversation";
 }
 
 /// What a push with `token`'s id shows: the place's name, kept where the
@@ -3824,12 +3891,7 @@ async function wake(place: string, k: Keeper, conversation: boolean) {
 /// locked and message text is off, no name is kept, so a locked phone shows
 /// none.
 async function nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
-  const entry = conversation ? saved?.conversations.find((e) => e.conversation === place) : undefined;
-  const name = conversation
-    ? entry
-      ? title(entry, findSpace(place))
-      : "a conversation"
-    : (k.screen.view?.community?.name ?? serverName(place));
+  const name = (k.wakeName = wakeNameOf(place, k, conversation));
   const hidden = !!store?.isLockSet() && !saved?.notify?.text;
   const id = b64(unb64(token).slice(0, 8));
   // While a mute lasts, the service worker shows its pushes without a sound.
@@ -3873,8 +3935,8 @@ function refusedNames(): string[] {
 /// Every place's wake, again: after a change of settings or of push.
 function wakeAll() {
   for (const c of allConns()) {
-    if (c.screen.view?.member) void wake(c.host, c, false);
-    for (const s of c.spaces.values()) if (s.screen.view?.member) void wake(s.key, s, true);
+    void wake(c.host, c.community ?? c, false);
+    for (const s of c.spaces.values()) if (s.of === null) void wake(s.key, s, true);
   }
 }
 
@@ -4633,7 +4695,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         }
         s.opens = Math.max(0, s.opens - 1);
         s.signedInOn = c.socket;
-        if (event.member) void wake(s.key, s, true);
+        wakeAgain(s);
         changed = true;
         break;
       case "ready":
@@ -4645,7 +4707,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         uploadAnswered(s.key, event);
         break;
       case "wakeRefused":
-        wakeRefused.add(s.key);
+        wakeFailed(s.key, s, true, event.again);
         changed = true;
         break;
       case "message":
@@ -4713,6 +4775,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   screen.view = viewOf(s.session);
   if (screen.view.removed && !wasOut) s.inIt = false;
   notePeople(s);
+  wakeDue(s.key, s, true);
   showKept(s.key, s);
   judgeHeld(s);
   markDeleting(s);

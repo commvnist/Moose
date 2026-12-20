@@ -315,6 +315,11 @@ doesn't exist.
 - **Everyone in a large community is notified.** In a community of
   thousands, a message for everyone reached only some of those whose app
   was closed.
+- **A new conversation or community notifies you from the start.** One you
+  began, joined or were added to while the app was open sent nothing to the
+  closed app until the app had been opened once more. The same held for a
+  conversation or community that had moved to another server, and for a
+  device you had just signed in on.
 - **A copy of a conversation no longer waits for another server that is
   slow.** Copies from servers that answer go on meanwhile.
 - **A conversation that moves while a server is copying it is followed

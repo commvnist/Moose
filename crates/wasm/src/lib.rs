@@ -1462,6 +1462,12 @@ impl Session {
         self.engine.disconnected();
     }
 
+    /// Whether this space's log lists this device: until it does, the
+    /// server refuses its wakes.
+    pub fn lists_this_device(&self) -> bool {
+        self.engine.log_lists_this_device()
+    }
+
     /// Asks this space's server to wake this device through its home
     /// while it isn't connected: `token` base64url from the home's
     /// `POST /v1/push/tokens` (empty stops it), `level` "all",
@@ -2536,7 +2542,9 @@ fn event_json(event: &Event) -> Value {
         Event::UploadRefused { handle, message } => {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
         }
-        Event::WakeRefused { message } => json!({"type": "wakeRefused", "message": message}),
+        Event::WakeRefused { message, again } => {
+            json!({"type": "wakeRefused", "message": message, "again": again})
+        }
         Event::DeletedRoot {
             channel,
             id,

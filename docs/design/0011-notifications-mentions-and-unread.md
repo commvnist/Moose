@@ -127,7 +127,7 @@ enum WakeLevel {
 
 An older server answers `SetWake` with an error; the app then counts that server as giving no wakes until its next connection, and doesn't retry. "No connection to this process" is per process: with several processes (`COMVOIP_PROCESSES`), a device connected to another one may be woken too; its push notification and the app's own carry the same tag, so the device shows one.
 
-A device's wake is coalesced per space to one each 30 s (a mention after an "all" wake still goes). Wakes go out from a queue of at most 10,000, 16 requests at once, batched per home; past the queue's size wakes are dropped and counted in a log line. A wake row unused and unrenewed for 30 days is deleted; a device renews it on every connection.
+A device's wake is coalesced per space to one each 30 s (a mention after an "all" wake still goes). Wakes go out from a queue of at most 10,000, 16 requests at once, batched per home; past the queue's size wakes are dropped and counted in a log line. A wake row unused and unrenewed for 30 days is deleted; a device renews it on every connection. The app asks once for each place: when it signs in there, or, where the log doesn't list the device yet, as soon as it does (a conversation begun or joined while the app runs, a device linked later). It asks again when the level changes, and, at a server a conversation or community has just moved to, for about two minutes while that server refuses it because the move hasn't landed.
 
 ### Stored data
 

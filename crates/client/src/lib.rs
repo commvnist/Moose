@@ -463,8 +463,9 @@ pub enum Event {
     /// The server refused upload `handle`, saying why.
     UploadRefused { handle: u64, message: String },
     /// The server refused this device's `SetWake`, saying why: it gives
-    /// this device no wakes until it connects again.
-    WakeRefused { message: String },
+    /// this device no wakes until it connects again, or `again`, until the
+    /// space's move there has landed.
+    WakeRefused { message: String, again: bool },
     /// The open reports this device holds, newest first, each opened and
     /// checked ([`Engine::fetch_reports`]).
     Reports(Vec<Report>),
@@ -4700,7 +4701,10 @@ impl Engine {
             Pending::RemoveUpload => {}
             // A server that doesn't take it (an older one) gives this
             // device no wakes until it connects again.
-            Pending::SetWake => self.events.push(Event::WakeRefused { message: e.message }),
+            Pending::SetWake => self.events.push(Event::WakeRefused {
+                message: e.message,
+                again: matches!(code, ErrorCode::SpaceMoved | ErrorCode::SpaceMoving),
+            }),
             // Sent again on the next connection.
             Pending::ReportKey => {}
             Pending::Reports | Pending::CloseReport => self.fail(None, e.message),
@@ -5772,7 +5776,7 @@ impl Engine {
     }
 
     /// The log's document of this identity lists this device.
-    fn log_lists_this_device(&self) -> bool {
+    pub fn log_lists_this_device(&self) -> bool {
         self.community
             .as_ref()
             .and_then(|c| c.members.get(&self.identity()))
