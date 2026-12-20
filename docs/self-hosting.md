@@ -220,10 +220,16 @@ the channels' encryption again, which takes some seconds, and go on.
 Someone who joined after the backup can't get in until the app of another
 member who saw them join has connected. If none has it, invite them again.
 
-**Tell people who made their account here after the backup not to sign out or
-clear the app's data.** Their account is gone from the server, with its
-password and passkeys, and their keys are only on the device now. There they
-stay signed in, but can't sign in on another one.
+**Tell people who made their account here after the backup to open the app and
+press "Make it again…", and not to clear its data before.** Their account is
+gone from the server, with its password and passkeys, and its keys are only on
+their devices. They choose a new password, and their name, friends, servers
+and conversations come back from the device. On their other devices they then
+press "Sign in again…" and use that password.
+
+A device whose "Remote wipe" was turned on, or whose PIN was changed with it
+on, after the backup can't be unlocked any more: half of what opens it was on
+the server. Taking the restore back is the only way to open it.
 
 A bot built from the Rust crate of a version before 0.7.0 can stay silent
 after a restore until you build it again.

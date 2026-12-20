@@ -1510,9 +1510,9 @@ say_apps_give_back() {
     say "  2. People and devices you removed after the backup may be back until an app"
     say "     that saw it connects. Look, and remove again whoever is still there."
     say "Someone who joined after the backup is in again once another member's app that"
-    say "saw them join has connected. If they also made their account here since, tell"
-    say "them: don't sign out or clear the app's data. The account is gone from the"
-    say "server, so their keys are only on their device."
+    say "saw them join has connected. If they also made their account here since, it is"
+    say "gone from the server, and its keys are only on their device. Tell them not to"
+    say "clear the app's data, and to open the app and press \"Make it again\"."
 }
 
 say_restored() { # say_restored <folder>

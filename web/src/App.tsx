@@ -88,7 +88,7 @@ import {
 } from "./icons";
 import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
-import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings } from "./Settings";
+import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { clock, day, full, sameDay, time } from "./dates";
 import { SetupCard } from "./Setup";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
@@ -406,13 +406,25 @@ export function App() {
 /// passkey or by name and password. From an invite page, `inviteCode`
 /// joins that invite's community once signed in. `second` when the screen
 /// has another main button.
-function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode?: string; second?: boolean }) {
+/// `own` is the name of the account this device kept, to sign in to again;
+/// empty where the account has another name now, which is asked for.
+function SignIn({
+  onDone,
+  inviteCode,
+  second,
+  own,
+}: {
+  onDone: () => void;
+  inviteCode?: string;
+  second?: boolean;
+  own?: string;
+}) {
   const [linkingHere, setLinkingHere] = useState(false);
   // The password form first, as accounts are made with a password first;
   // a passkey where this browser likely has one.
   const [password, setPassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
-  const [name, setName] = useState("");
+  const [name, setName] = useState(own ?? "");
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -420,6 +432,7 @@ function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode
   useEffect(() => {
     void passkeysLikely().then(setPasskeyOffered);
     // A linked account whose sign-in didn't finish is offered again.
+    if (own !== undefined) return;
     client
       .request<{ address: string } | null>({ op: "linkKept" })
       .then((kept) => kept && setLinkingHere(true))
@@ -463,7 +476,7 @@ function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode
   }
 
   if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} />;
-  const fromDevice = busy === null && (
+  const fromDevice = busy === null && own === undefined && (
     <button type="button" className="link" onClick={() => setLinkingHere(true)}>
       Use a signed-in device
     </button>
@@ -495,6 +508,7 @@ function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode
           onChange={(e) => setName(e.target.value)}
           placeholder={`you@${location.hostname}`}
           autoComplete="username"
+          readOnly={!!own}
           disabled={busy !== null}
         />
       </label>
@@ -1672,11 +1686,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       <ConnectionBanner connection={screen.connection} />
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-      {screen.warning && (
-        <div className="banner" role="status">
-          {screen.warning}
-        </div>
-      )}
+      <SignedOutBanner screen={screen} />
     </>
   );
   return (
@@ -2383,6 +2393,107 @@ function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
         </button>
       </div>
     </div>
+  );
+}
+
+/// On a device that keeps an account its home doesn't know it is signed in
+/// to, or doesn't have any more.
+function SignedOutBanner({ screen }: { screen: Screen }) {
+  const [open, setOpen] = useState<"again" | "anew" | "renamed" | null>(null);
+  const close = () => setOpen(null);
+  const address = screen.home?.address;
+  const signIn = address ? screen.signIn : null;
+  return (
+    <>
+      {screen.warning && (
+        <div className="banner" role="region" aria-label="You're signed out">
+          <p>{screen.warning}</p>
+          {signIn && (
+            <div className="row">
+              <button type="button" onClick={() => setOpen(signIn)}>
+                {signIn === "anew" ? "Make it again…" : "Sign in again…"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {open === "again" && address && (
+        <Dialog title="Sign in again" onClose={close}>
+          <SignIn own={address.slice(0, address.lastIndexOf("@"))} onDone={close} />
+        </Dialog>
+      )}
+      {open === "anew" && address && (
+        <SignUpAgain address={address} onClose={close} onRenamed={() => setOpen("renamed")} />
+      )}
+      {open === "renamed" && (
+        <Dialog title="Sign in again" onClose={close}>
+          <p>
+            Your account is on your server again, under another name, since its old one was taken. The device where you
+            made it again shows the new name.
+          </p>
+          <SignIn own="" onDone={close} />
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose: () => void; onRenamed: () => void }) {
+  const [password, setPassword] = useState("");
+  // The address before and after, where the name was taken.
+  const [renamed, setRenamed] = useState<{ from: string; to: string } | null>(null);
+  const { busy, error, run } = useRun();
+  const name = (of: string) => of.slice(0, of.lastIndexOf("@"));
+  if (renamed) {
+    return (
+      <Dialog title="Your account has a new name" onClose={onClose}>
+        <p>
+          The name {name(renamed.from)} is taken on your server now, so your address is <strong>{renamed.to}</strong>.
+          Sign in with the name {name(renamed.to)} from now on, also on your other devices.
+        </p>
+        <FormEnd action="OK" onAction={onClose} />
+      </Dialog>
+    );
+  }
+  const make = () =>
+    client.request<string | null>({ op: "signUpAgain", password }).then(
+      (to) => (to ? setRenamed({ from: address, to }) : onClose()),
+      (err: Error) => {
+        if (!(err instanceof WorkerError) || err.code !== "RENAMED") throw err;
+        onRenamed();
+      },
+    );
+  return (
+    <Dialog title="Make your account again" onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (password) void run(make);
+        }}
+      >
+        <p>
+          It's the same account, with the friends, servers and conversations this device has. If you use other devices,
+          open the app there afterwards and sign in again with the password you choose here.
+        </p>
+        <label>
+          <span>Choose a password</span>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="At least 12 characters"
+            autoComplete="new-password"
+            aria-describedby="again-password-hint"
+            disabled={busy}
+            autoFocus
+          />
+          <PasswordHint id="again-password-hint" password={password} names={[name(address)]} />
+        </label>
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action="Make account" busy={busy && "Making it…"} disabled={!password} onCancel={onClose} />
+      </form>
+    </Dialog>
   );
 }
 
@@ -4249,6 +4360,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
       {/* Without its messages yet, its page says so itself. */}
       {open?.view?.community && <ConnectionBanner connection={open.connection} />}
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+      <SignedOutBanner screen={screen} />
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
       )}

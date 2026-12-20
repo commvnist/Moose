@@ -446,6 +446,7 @@ function emptyScreen(host: string): Screen {
     callCheck: false,
     recovery: null,
     warning: null,
+    signIn: null,
     notice: null,
     halted: null,
     banner: null,
@@ -953,6 +954,7 @@ function push() {
       callCheck: saved?.servers[active]?.callCheck === true,
       recovery: saved?.recovery ?? null,
       warning: listWarning,
+      signIn: listWarning && saved?.vaultKey ? (accountLost ? "anew" : "again") : null,
       // With no community shown (none at home), Home is.
       atHome: atHome || !saved?.servers[active],
       home,
@@ -5805,8 +5807,12 @@ let syncing: Promise<void> = Promise.resolve();
 /// for the account API, or it lapsed. Signing in on a device (S11's
 /// device sign-in) gives a new one.
 let listWarning: string | null = null;
+/// Whether the home has no account of this identity any more.
+let accountLost = false;
 const LIST_UNSAVED =
   "You're signed out on this device. Sign in again, so your other devices see changes to your server list.";
+const ACCOUNT_LOST =
+  "Your server doesn't have your account any more, as when it's put back to a day before you signed up or changed your keys. Your account's keys are still on this device, so don't clear its data.";
 
 /// Merges this device's server list with the vault's, saves the merge to
 /// both, and starts or stops servers another device added or left. Runs
@@ -5821,8 +5827,7 @@ function syncList(): Promise<void> {
 async function syncOnce() {
   if (!saved || movedTo()) return;
   if (!saved.vaultKey || !saved.token) {
-    listWarning = LIST_UNSAVED;
-    push();
+    await warnSignedOut();
     return;
   }
   const { vaultKey, token } = saved;
@@ -5833,8 +5838,7 @@ async function syncOnce() {
     // The session lapsed after 30 days unused (only signing in renews it),
     // or a key change on another device ended it.
     void lookForKeyChange();
-    listWarning = LIST_UNSAVED;
-    push();
+    await warnSignedOut();
     return;
   }
   if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
@@ -6033,6 +6037,113 @@ async function homeDocument(name: string): Promise<string | null> {
     return b64(new Uint8Array(await response.arrayBuffer()));
   } catch {
     return null;
+  }
+}
+
+/// Whether the home has an account of this identity under `name`; null
+/// when that can't be told now. Another identity under the name isn't it:
+/// someone else took the name, or the home has this account from before its
+/// keys were changed.
+async function accountHere(name = saved && homeName(saved)): Promise<boolean | null> {
+  if (!saved || !name) return null;
+  const { identity } = info(keysOf(saved).document);
+  try {
+    const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    if (response.status === 404) return false;
+    if (!response.ok) return null;
+    return info(b64(new Uint8Array(await response.arrayBuffer()))).identity === identity;
+  } catch {
+    return null;
+  }
+}
+
+async function warnSignedOut() {
+  accountLost = (await accountHere()) === false;
+  listWarning = accountLost ? ACCOUNT_LOST : LIST_UNSAVED;
+  push();
+}
+
+/// This device, which kept its account, is signed in to it again by `token`,
+/// as `name`: another than before where it was taken when the account was
+/// made again.
+async function signedInAgain(token: string, name: string) {
+  if (!saved) return;
+  saved.token = token;
+  listWarning = null;
+  accountLost = false;
+  await persist();
+  push();
+  const newest = await homeDocument(name);
+  if (newest) await adopt(newest);
+  void syncList();
+  void syncVault("friends");
+  void syncVault("verified");
+  void syncVault("conversations");
+}
+
+/// Makes this device's account again at its home, which was put back to
+/// before it was made: the same identity, vault key and lists, and a new
+/// password. The home takes it as it takes a move by a member. Returns the
+/// account's new address where its name was taken meanwhile.
+async function signUpAgain(password: string): Promise<string | null> {
+  const state = saved;
+  if (!state?.vaultKey || movedTo()) throw new Problem("Reload the app, then try again.");
+  const here = await accountHere();
+  if (here === null) throw new Problem("Can't reach your server. Check your connection and try again.");
+  if (here) {
+    await warnSignedOut();
+    throw new Problem("Your account is on your server. Sign in to it with its password.");
+  }
+  const problem = await passwordProblem(password, ownNames(state));
+  if (problem) throw new Problem(problem);
+  const keys = keysOf(state);
+  const { vaultKey } = state;
+  const profile = profiles.get(info(keys.document).address)?.profile;
+  // An account in no community there was made by open sign-up.
+  const open = !tabs().some((t) => t.member && (state.servers[t.host]?.at?.host ?? t.host) === state.home) && (await signupOpen());
+  const held = { ...state, ...keys };
+  const registration = new PasswordRegistration(password);
+  try {
+    const [name, started] = await withFreeName(
+      homeName(state),
+      (name) =>
+        api<{ ceremony: string; response: string }>("/v1/account/password/register/start", {
+          name,
+          request: registration.request,
+          ...(open ? { open: true } : memberProof(held, name)),
+        }),
+      homeName(state),
+    );
+    const finished = JSON.parse(registration.finish(password, started.response)) as { upload: string; exportKey: string };
+    const document = with_address(keys.identitySeed, keys.document, `${name}@${location.hostname}`);
+    const session = await api<{ token: string }>("/v1/account/password/register/finish", {
+      ceremony: started.ceremony,
+      upload: finished.upload,
+      account: {
+        identity_document: document,
+        vault: [
+          ...sealedLists(vaultKey, { ...held, document, changedAt: state.keysChangedAt }),
+          { item: "wrap/password", ciphertext: wrap_for_password(vaultKey, finished.exportKey) },
+        ],
+        device_key: public_key_of(keys.deviceSeed),
+      },
+    });
+    const renamed = name === homeName(state) ? null : `${name}@${location.hostname}`;
+    await adopt(document);
+    if (profile) state.profileToMove = { ...profile, picture: profile.picture ? b64(profile.picture) : null };
+    await signedInAgain(session.token, name);
+    void moveProfile();
+    return renamed;
+  } catch (error) {
+    if (error instanceof Problem && /already have an account here/.test(error.message)) {
+      throw new Problem("Your account is on your server again, under another name.", "RENAMED");
+    }
+    if (!(error instanceof Problem) || !/member of its community/.test(error.message)) throw error;
+    throw new Problem(
+      "Your server doesn't know yet that you're in its community. It hears that from another member's app: once someone else has opened theirs, or you have joined by an invite link again, try again.",
+    );
+  } finally {
+    registration.free();
   }
 }
 
@@ -6772,6 +6883,36 @@ async function linkConfirm(code: string) {
   linking = null;
 }
 
+/// The device a sign-in is for: the one that kept its account here, or else
+/// a new one (null).
+async function signingIn(): Promise<{ deviceKey: string; pending: PendingDevice | null }> {
+  if (saved) return { deviceKey: public_key_of(keysOf(saved).deviceSeed), pending: null };
+  const pending = await pendingDevice();
+  return { deviceKey: pending.deviceKey, pending };
+}
+
+/// Ends a sign-in for `device`, once its session and vault key are at hand.
+async function signedInBy(
+  session: { token: string; name: string },
+  device: { pending: PendingDevice | null },
+  vaultKey: string,
+  items: { item: string; ciphertext: string }[],
+  inviteCode?: string,
+) {
+  if (device.pending) return signInWith(session, device.pending, vaultKey, items, inviteCode);
+  const here = await accountHere(session.name);
+  if (!saved || !here) {
+    signOut(session.token);
+    throw new Problem(
+      here === null
+        ? "Can't reach your server. Check your connection and try again."
+        : "That's another account than the one on this device.",
+    );
+  }
+  saved.vaultKey = vaultKey;
+  await signedInAgain(session.token, session.name);
+}
+
 /// Finishes signing this browser in to an account, once its session and
 /// vault key are at hand: reads the identity from the vault, adds this
 /// device to the home's newest document (applying it again on top of
@@ -6969,30 +7110,36 @@ async function makeMemberKey(root: string) {
   }
 }
 
+/// What admits a member's identity to an account named `name` here.
+function memberProof(
+  { identitySeed, document, list, members }: Pick<Handover, "identitySeed" | "document" | "list" | "members">,
+  name: string,
+) {
+  const time = Math.floor(Date.now() / 1000);
+  // Where the account took part under a member key, that key shows the
+  // link to it.
+  const root = list.find((e) => e.server === location.host)?.root;
+  const member = root && present(members ?? []).find((m) => m.root === root);
+  const memberPart = member
+    ? (JSON.parse(member_move_proof(member.seed, identitySeed, document, location.hostname, name, time * 1000)) as {
+        profile: string;
+        signature: string;
+      })
+    : null;
+  return {
+    member_proof: {
+      document,
+      signature: move_proof(identitySeed, location.hostname, name, time * 1000),
+      time,
+      ...(memberPart ? { member_profile: memberPart.profile, member_signature: memberPart.signature } : {}),
+    },
+  };
+}
+
 /// What admits an account named `name` here: a move's proof is signed
 /// for that name.
 function admissionBody(admission: Admission, name: string) {
-  if ("move" in admission) {
-    const handover = movingHandover();
-    const time = Math.floor(Date.now() / 1000);
-    // Where the account took part under a member key, that key shows the
-    // link to it.
-    const root = handover.list.find((e) => e.server === location.host)?.root;
-    const member = root && present(handover.members ?? []).find((m) => m.root === root);
-    const memberPart = member
-      ? (JSON.parse(
-          member_move_proof(member.seed, handover.identitySeed, handover.document, location.hostname, name, time * 1000),
-        ) as { profile: string; signature: string })
-      : null;
-    return {
-      member_proof: {
-        document: handover.document,
-        signature: move_proof(handover.identitySeed, location.hostname, name, time * 1000),
-        time,
-        ...(memberPart ? { member_profile: memberPart.profile, member_signature: memberPart.signature } : {}),
-      },
-    };
-  }
+  if ("move" in admission) return memberProof(movingHandover(), name);
   if ("open" in admission) return { open: true };
   return "claimToken" in admission
     ? { claim_token: admission.claimToken }
@@ -7006,11 +7153,15 @@ function baseName(admission: Admission, displayName: string): string {
 }
 
 /// Tries `start` with the name suggested from `displayName`, then with
-/// numbered variants while the name is taken.
-async function withFreeName<T>(displayName: string, start: (name: string) => Promise<T>): Promise<[string, T]> {
+/// numbered variants while the name is taken. `first` is tried before them.
+async function withFreeName<T>(
+  displayName: string,
+  start: (name: string) => Promise<T>,
+  first?: string,
+): Promise<[string, T]> {
   const base = suggest_name(displayName).slice(0, 26).replace(/[._-]+$/, "") || "user";
   for (let attempt = 0; attempt < 6; attempt++) {
-    const name = attempt === 0 ? base : `${base}${Math.floor(1000 + Math.random() * 9000)}`;
+    const name = attempt === 0 ? (first ?? base) : `${base}${Math.floor(1000 + Math.random() * 9000)}`;
     try {
       return [name, await start(name)];
     } catch (error) {
@@ -7499,11 +7650,29 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
   return { address: current.address, from };
 }
 
+/// The vault of an account made from what a device holds of it.
+function sealedLists(vaultKey: string, held: Omit<Handover, "profile">) {
+  const { identitySeed, document, changedAt, list, friends, verified = [], conversations, profileKey, members } = held;
+  const seal = (item: string, value: unknown) => ({
+    item,
+    ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(JSON.stringify(value))),
+  });
+  return [
+    seal("identity", { identitySeed, document, ...(changedAt ? { changedAt } : {}) }),
+    seal("servers", list),
+    seal("friends", friends),
+    seal("verified", verified),
+    seal("conversations", conversations),
+    ...(profileKey ? [seal("profile", { key: profileKey })] : []),
+    ...(members ? [seal("members", members)] : []),
+  ];
+}
+
 /// The new home's account for a move, named `name`: this page's own device
 /// listed in the identity's next document, which names the new address,
 /// and a new vault key sealing what the old page handed over.
 function movedAccount(name: string) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], conversations, profileKey, members } = movingHandover();
+  const { identitySeed, document, changedAt, list, profileKey, members } = movingHandover();
   const host = location.host;
   const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
   const made = JSON.parse(
@@ -7512,19 +7681,7 @@ function movedAccount(name: string) {
   const vaultKey = vault_key();
   const listed = present(list).some((e) => e.server === host);
   const servers = listed ? list : [...list.filter((e) => e.server !== host), { server: host, addedAt: Date.now() }];
-  const seal = (item: string, value: unknown) => ({
-    item,
-    ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(JSON.stringify(value))),
-  });
-  const items = [
-    seal("identity", { identitySeed, document: made.document, ...(changedAt ? { changedAt } : {}) }),
-    seal("servers", servers),
-    seal("friends", friends),
-    seal("verified", verified),
-    seal("conversations", conversations),
-    ...(profileKey ? [seal("profile", { key: profileKey })] : []),
-    ...(members ? [seal("members", members)] : []),
-  ];
+  const items = sealedLists(vaultKey, { ...movingHandover(), document: made.document, list: servers });
   const root = servers.find((e) => e.server === host)?.root;
   const state: Saved = {
     home: host,
@@ -8426,7 +8583,7 @@ async function serve(request: Request): Promise<unknown> {
       const ceremony = signInCeremony;
       if (!ceremony) throw new Problem("Start again: the sign-in was interrupted.");
       signInCeremony = null;
-      const device = await pendingDevice();
+      const device = await signingIn();
       const session = await api<{ token: string; name: string }>(
         "/v1/account/passkey/login/finish",
         { ceremony, credential: request.credential, device_key: device.deviceKey },
@@ -8453,9 +8610,11 @@ async function serve(request: Request): Promise<unknown> {
           "NO_PRF",
         );
       }
-      await signInWith(session, device, vaultKey, items, request.inviteCode);
+      await signedInBy(session, device, vaultKey, items, request.inviteCode);
       return null;
     }
+    case "signUpAgain":
+      return signUpAgain(request.password);
     case "signInPassword": {
       const typed = request.name.trim().toLowerCase();
       const at = typed.lastIndexOf("@");
@@ -8476,7 +8635,7 @@ async function serve(request: Request): Promise<unknown> {
           throw new Problem("That name and password don't match an account here.");
         }
         await dropPendingUnlessFor(name);
-        const device = await pendingDevice();
+        const device = await signingIn();
         const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
           ceremony: started.ceremony,
           finalization: finished.finalization,
@@ -8489,7 +8648,7 @@ async function serve(request: Request): Promise<unknown> {
           throw new Problem("This account has no password set. Sign in with its passkey.");
         }
         const vaultKey = unwrap_for_password(wrapped.ciphertext, finished.exportKey);
-        await signInWith(session, device, vaultKey, items, request.inviteCode);
+        await signedInBy(session, device, vaultKey, items, request.inviteCode);
       } finally {
         login.free();
       }

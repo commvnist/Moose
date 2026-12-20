@@ -250,6 +250,12 @@ doesn't exist.
 - **Apps get over a server that was put back to an older backup.** They
   give it the changes it lost and set the encryption of channels and calls
   up again; before, channels stayed silent.
+- **You can sign in again on a device that was signed out,** with "Sign in
+  again…" where the app says so. There was no way to before, short of
+  erasing the device's data.
+- **An account lost by putting a server back isn't lost for good.** If it was
+  made after the backup, the app offers "Make it again…" on a device that has
+  it: the same account and name, with its friends, servers and conversations.
 
 ### Upgrade and operation notes
 

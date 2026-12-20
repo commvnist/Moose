@@ -178,6 +178,9 @@ export type Request =
       inviteCode?: string;
     }
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
+  /// Makes this device's account again, with the same keys, at a home that
+  /// went back to before it was made.
+  | { op: "signUpAgain"; password: string }
   /// Moving home. The two pages' workers talk over a message channel whose
   /// ends the pages pass on, so the identity never reaches either page.
   /// On the page of the account's current home: hands the identity over on
@@ -776,6 +779,9 @@ export interface Screen {
   /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
+  /// What ends `warning`: signing in to the account on this device, or
+  /// making it again at a home that doesn't have it any more.
+  signIn: "again" | "anew" | null;
   notice: string | null;
   /// Why this server was stopped, when it serves another community than
   /// the one this account joined there. Nothing reconnects to it.
