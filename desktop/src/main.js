@@ -26,6 +26,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { APP } from "./name.js";
 import { autostartEntry, LOGIN_ARG } from "./login.js";
 import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
@@ -186,7 +187,7 @@ async function setOpenAtLogin(/** @type {boolean} */ on) {
     }
   } catch (error) {
     console.error(`couldn't ${on ? "add the app to" : "remove the app from"} the programs opened at login: ${error}`);
-    dialog.showErrorBox("ComVOIP", `Couldn't change whether ComVOIP opens at login: ${error}`);
+    dialog.showErrorBox(APP, `Couldn't change whether ${APP} opens at login: ${error}`);
   }
   menu();
 }
@@ -365,7 +366,7 @@ ipcMain.handle("comvoip:badge", (event, /** @type {unknown} */ count) => {
   if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
   if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return false;
   unread = count;
-  tray?.setToolTip(count > 0 ? `ComVOIP: ${count} unread` : "ComVOIP");
+  tray?.setToolTip(count > 0 ? `${APP}: ${count} unread` : APP);
   return process.platform === "win32" || app.setBadgeCount(count);
 });
 
@@ -436,12 +437,12 @@ function menu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
   tray?.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "Open ComVOIP", click: () => reveal() },
+      { label: `Open ${APP}`, click: () => reveal() },
       { label: "Mute or Unmute", click: () => toggleMute() },
       { type: "separator" },
       ...settingItems(),
       { type: "separator" },
-      { label: "Quit ComVOIP", click: () => app.quit() },
+      { label: `Quit ${APP}`, click: () => app.quit() },
     ]),
   );
 }
@@ -505,7 +506,7 @@ if (!app.requestSingleInstanceLock()) {
       height: 800,
       minWidth: 420,
       minHeight: 520,
-      title: "ComVOIP",
+      title: APP,
       show: false,
       webPreferences: {
         preload: path.join(here, "preload.cjs"),
@@ -644,7 +645,7 @@ if (!app.requestSingleInstanceLock()) {
       powerMonitor.on("shutdown", () => (quitting = true));
       if (TRAY) {
         tray = new Tray(path.join(here, "..", "build", "icons", "32x32.png"));
-        tray.setToolTip(unread > 0 ? `ComVOIP: ${unread} unread` : "ComVOIP");
+        tray.setToolTip(unread > 0 ? `${APP}: ${unread} unread` : APP);
         tray.on("click", () => reveal());
       }
       menu();
@@ -659,7 +660,7 @@ if (!app.requestSingleInstanceLock()) {
     })
     .catch((error) => {
       console.error(error);
-      dialog.showErrorBox("ComVOIP couldn't start", String(error.message ?? error));
+      dialog.showErrorBox(`${APP} couldn't start`, String(error.message ?? error));
       app.exit(1);
     });
 }

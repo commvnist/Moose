@@ -4,6 +4,7 @@
 // quality of the sound and shared screens it sends.
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { APP } from "./name";
 import { desktop } from "./desktop";
 import { LevelMeter, levelShare } from "./micLevel";
 import {
@@ -184,7 +185,7 @@ export function VoiceSettingsSection() {
           about={
             voice.talkKey
               ? desktop
-                ? "Hold it to talk while ComVOIP is in front. Your system doesn't tell apps when a key held elsewhere is let go, so it can't work in the background."
+                ? `Hold it to talk while ${APP} is in front. Your system doesn't tell apps when a key held elsewhere is let go, so it can't work in the background.`
                 : "Hold it to talk while this page is in front."
               : "The key you hold to talk."
           }
@@ -198,7 +199,7 @@ export function VoiceSettingsSection() {
         about={
           voice.muteKey
             ? desktop
-              ? "Mutes and unmutes you in a call, even while ComVOIP is in the background."
+              ? `Mutes and unmutes you in a call, even while ${APP} is in the background.`
               : "Mutes and unmutes you in a call while this page is in front."
             : "A key that mutes and unmutes you in a call."
         }

@@ -4,6 +4,7 @@
 // a different number on each side.
 
 import { useEffect, useRef, useState } from "react";
+import { APP } from "./name";
 import { Client } from "./client";
 import { Setting } from "./Manage";
 import { Dialog } from "./ui/Dialog";
@@ -57,7 +58,7 @@ const RESULTS = {
   matches: (name: string) => `The codes match. ${name} is verified.`,
   differs: (name: string) =>
     `This code doesn't match. It may not be ${name}'s code, or someone may be in between you. Don't mark ${name} as verified.`,
-  unreadable: () => "That isn't a ComVOIP verification code. Try again.",
+  unreadable: () => `That isn't a ${APP} verification code. Try again.`,
 };
 
 /// Shows the safety number and this side's QR code for the person with

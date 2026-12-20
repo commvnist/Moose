@@ -1,3 +1,4 @@
+import { APP } from "./name";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
 /// Shows `fallback` in place of `children` once rendering them throws,
@@ -31,7 +32,7 @@ export function AppFailed({ retry }: { retry: () => void }) {
   return (
     <main className="app-failed" role="alert">
       <h1>Something went wrong</h1>
-      <p>ComVOIP hit a problem showing this page. Your messages and keys are safe on this device.</p>
+      <p>{APP} hit a problem showing this page. Your messages and keys are safe on this device.</p>
       <p>
         <button type="button" className="primary" onClick={() => location.reload()}>
           Reload

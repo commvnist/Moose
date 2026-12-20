@@ -22,6 +22,7 @@ import { draftKey, keepDraft, keptDraft } from "./drafts";
 import { Keyboard, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useLogScroll } from "./logScroll";
 import { useTitle } from "./title";
+import { APP } from "./name";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
@@ -387,7 +388,7 @@ export function App() {
   return (
     <Centered>
       <Logo />
-      <h1>Welcome to ComVOIP</h1>
+      <h1>Welcome to {APP}</h1>
       {signup === "open" ? (
         <>
           <p className="muted">Private chat and calls with your friends and communities.</p>
@@ -1195,7 +1196,7 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
   if (!open) {
     return (
       <button type="button" className="link" onClick={() => setOpen(true)}>
-        Already have a ComVOIP account?
+        Already have a {APP} account?
       </button>
     );
   }
