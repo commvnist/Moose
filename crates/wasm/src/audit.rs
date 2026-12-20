@@ -139,8 +139,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The log's entries that match `query`, newest first, and whether more
-/// do: `{entries: [{sequence, author, time, kind, parts, reason?}],
-/// more}`. `kind` is "people", "channels", "roles", "messages",
+/// do: `{entries: [{sequence, author, time, kind, parts, removed?,
+/// reason?}], more}`. `removed` is whom it took out, without a ban (hex).
+/// `kind` is "people", "channels", "roles", "messages",
 /// "community" or "devices"; a part is a string, or `{name}`, `{member}`
 /// (hex), `{permissions}`, `{until}` or `{seconds}`.
 pub fn read(log: &[Signed], key: Option<&NamesKey>, query: &Query) -> Value {
@@ -152,6 +153,10 @@ pub fn read(log: &[Signed], key: Option<&NamesKey>, query: &Query) -> Value {
             continue;
         };
         let Some(change) = entry.change else { continue };
+        let removed = match &change {
+            Change::Kick(c) => Some(hex(&c.member)),
+            _ => None,
+        };
         let line = describe(
             &mut then,
             key,
@@ -187,6 +192,7 @@ pub fn read(log: &[Signed], key: Option<&NamesKey>, query: &Query) -> Value {
                 Part::Until(t) => json!({"until": t}),
                 Part::Seconds(s) => json!({"seconds": s}),
             }).collect::<Vec<_>>(),
+            "removed": removed,
             "reason": (!line.reason.is_empty()).then_some(line.reason),
         }));
         if found.len() > query.limit {

@@ -175,7 +175,8 @@ doesn't exist.
   their invite links, deletes their webhooks and their messages of the last
   hour, day or week, and says what each does. When the connection is lost
   halfway it says what isn't done yet, and trying again does the rest.
-  Community settings › Bans has "Clean up…" for what is left later on.
+  Bans and the audit log have "Clean up…" for what someone banned or
+  removed left, later on.
 - **Invite links have a list** under Community settings › Invites: who made
   each, who came by it, and "Cancel link". One made by an older version is
   marked: its code can be read by members once someone joined by it, so a

@@ -3,10 +3,11 @@
 import { Fragment, useEffect, useState } from "react";
 import { Client } from "./client";
 import { full, time } from "./dates";
-import { PERMISSIONS } from "./permissions";
+import { RemoveDialog } from "./Moderate";
+import { P, PERMISSIONS } from "./permissions";
 import { Notice } from "./ui/Notice";
-import type { Community } from "./Manage";
-import type { AuditKind, AuditLine, AuditPage, AuditPart } from "./protocol";
+import { can, type Community } from "./Manage";
+import type { AuditKind, AuditLine, AuditPage, AuditPart, Screen } from "./protocol";
 
 const PAGE = 50;
 
@@ -41,12 +42,14 @@ function permissionNames(bits: number): string {
   return names.length < 2 ? names.join() : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
-export function Audit({ client, community }: { client: Client; community: Community }) {
+export function Audit({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [page, setPage] = useState<AuditPage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [person, setPerson] = useState("");
   const [kind, setKind] = useState<AuditKind | "">("");
   const [limit, setLimit] = useState(PAGE);
+  const [cleaning, setCleaning] = useState<{ id: string; name: string } | null>(null);
+  const removes = can(community.permissions, P.kickMembers) || can(community.permissions, P.banMembers);
   // Read again whenever the community changes while the log is open.
   useEffect(() => {
     let current = true;
@@ -91,8 +94,18 @@ export function Audit({ client, community }: { client: Client; community: Commun
       <time className="muted" dateTime={new Date(e.time * 1000).toISOString()} title={full(e.time)}>
         {time(e.time)}
       </time>
+      {removes && e.removed && !community.members.some((m) => m.id === e.removed) && cleanUp(e.removed, e.parts)}
     </li>
   );
+  const cleanUp = (id: string, parts: AuditPart[]) => {
+    const named = parts.find((p) => typeof p !== "string" && "member" in p && p.member === id) as { name: string | null } | undefined;
+    const name = named?.name ?? id.slice(0, 8);
+    return (
+      <button type="button" className="link" aria-label={`Clean up after ${name}`} onClick={() => setCleaning({ id, name })}>
+        Clean up…
+      </button>
+    );
+  };
 
   return (
     <div className="stack">
@@ -133,6 +146,9 @@ export function Audit({ client, community }: { client: Client; community: Commun
           </select>
         </label>
       </div>
+      {cleaning && (
+        <RemoveDialog client={client} screen={screen} community={community} member={cleaning} name={cleaning.name} onClose={() => setCleaning(null)} />
+      )}
       {error && <Notice kind="error">{error}</Notice>}
       {!page ? (
         !error && <p className="muted">Loading…</p>

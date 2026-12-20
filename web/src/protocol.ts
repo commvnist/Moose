@@ -650,6 +650,8 @@ export interface AuditLine {
   time: number;
   kind: AuditKind;
   parts: AuditPart[];
+  /// Whom it removed, hex, without banning them.
+  removed: string | null;
   reason: string | null;
 }
 

@@ -496,7 +496,7 @@ export function CommunitySettings({
   add(P.banMembers, "bans", "Bans", <Bans {...part} />);
   add(P.manageServer, "bots", "Bots", <Bots {...part} />);
   add(P.manageChannels, "webhooks", "Webhooks", <Webhooks {...part} />);
-  add(P.viewAuditLog, "audit", "Audit log", <Audit client={client} community={community} />);
+  add(P.viewAuditLog, "audit", "Audit log", <Audit {...part} />);
   return <SettingsSurface title="Community settings" sections={sections} onClose={onClose} />;
 }
 

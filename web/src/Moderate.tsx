@@ -98,7 +98,7 @@ export function TimeoutDialog({
 
 /// Removes or bans `member`, and what they leave: invite links, webhooks
 /// and recent messages, each said and chosen here. `ban` starts it at a
-/// ban, where this member may. For someone banned already, what they left.
+/// ban, where this member may. For someone already out, what they left.
 export function RemoveDialog({
   client,
   screen,
@@ -130,15 +130,17 @@ export function RemoveDialog({
   const mayRemove = can(p, P.kickMembers);
   const mayCancel = can(p, P.manageServer);
   const mayDelete = can(p, P.manageChannels);
-  const [picksBan, setBan] = useState(mayBan && (startBan || !mayRemove));
   const [busy, setBusy] = useState(false);
   // Held still while what is asked for is being done.
   const inNow = community.members.some((m) => m.id === member.id);
+  const [picksBan, setBan] = useState(inNow && mayBan && (startBan || !mayRemove));
   const bannedNow = community.bans.some((b) => b.id === member.id);
   const [was, setWas] = useState({ here: inNow, banned: bannedNow });
   if (!busy && (was.here !== inNow || was.banned !== bannedNow)) setWas({ here: inNow, banned: bannedNow });
   const { here, banned } = was;
   const ban = banned || picksBan;
+  // Nothing but what they left is to be done, unless a ban was asked for.
+  const out = banned || (!here && !picksBan);
   const [reason, setReason] = useState(about);
   // What was picked against what each starts at: ticked for a ban, as
   // what could bring them back or go on for them.
@@ -207,7 +209,7 @@ export function RemoveDialog({
       }
       // What an earlier try deleted isn't in the count, so none is given.
       const count = deleted && !tries ? `, and ${messages(deleted)} deleted` : "";
-      say(banned ? `Cleaned up after ${name}${count}.` : `${name} was ${ban ? "banned" : "removed"}${count}.`);
+      say(out ? `Cleaned up after ${name}${count}.` : `${name} was ${ban ? "banned" : "removed"}${count}.`);
       if (closing) void report?.();
       onClose();
     } catch (e) {
@@ -218,7 +220,7 @@ export function RemoveDialog({
 
   return (
     <Dialog
-      title={banned ? `Clean up after ${name}` : mayBan && mayRemove ? `Remove or ban ${name}` : `${mayBan ? "Ban" : "Remove"} ${name}`}
+      title={out ? `Clean up after ${name}` : mayBan && mayRemove ? `Remove or ban ${name}` : `${mayBan ? "Ban" : "Remove"} ${name}`}
       onClose={onCancel}
       start="dialog"
     >
@@ -229,11 +231,11 @@ export function RemoveDialog({
           void go();
         }}
       >
-        {banned ? (
+        {out ? (
           <p>
             {leaves
-              ? `${name} is banned. This is what they left here.`
-              : `${name} is banned, and left no links or webhooks, and no messages from the last 7 days that this device has.`}
+              ? `${name} is ${banned ? "banned" : "no longer a member"}. This is what they left here.`
+              : `${name} is ${banned ? "banned" : "no longer a member"}, and left no links or webhooks, and no messages from the last 7 days that this device has.`}
           </p>
         ) : mayBan && mayRemove ? (
           <fieldset className="choice stack">
@@ -242,7 +244,7 @@ export function RemoveDialog({
               <input type="radio" name="removal" checked={!ban} onChange={() => setBan(false)} />
               <span>
                 <strong>Remove</strong>
-                <small className="muted">{here ? "" : "They are out already. "}They can come back with an invite.</small>
+                <small className="muted">They can come back with an invite.</small>
               </span>
             </label>
             <label>
@@ -256,10 +258,10 @@ export function RemoveDialog({
         ) : (
           <p>{mayBan ? "No invite lets this account in until someone unbans it. With a new account they could try again." : "They can come back with an invite."}</p>
         )}
-        {!banned && <ReasonField value={reason} onChange={setReason} />}
+        {!out && <ReasonField value={reason} onChange={setReason} />}
         {leaves && (
           <section className="stack" aria-labelledby="leaves-title">
-            <h3 id="leaves-title" className={banned ? "visually-hidden" : "dialog-section"}>
+            <h3 id="leaves-title" className={out ? "visually-hidden" : "dialog-section"}>
               What they leave behind
             </h3>
             {(made.length > 0 || cameBy.length > 0 || webhooks.length > 0) && (
@@ -343,7 +345,7 @@ export function RemoveDialog({
           </section>
         )}
         {brought.length > 0 && <Notice kind="info" still>{`${listed(brought)} joined by their links, and ${brought.length === 1 ? "stays" : "stay"}.`}</Notice>}
-        {report && (leaves || !banned) && (
+        {report && (leaves || !out) && (
           <fieldset className="choice stack">
             <legend className="visually-hidden">The report</legend>
             <label>
@@ -355,7 +357,7 @@ export function RemoveDialog({
           </fieldset>
         )}
         {error ? <Notice kind="error">{error}</Notice> : <Told fresh notice={screen.notice} />}
-        {banned ? (
+        {out ? (
           leaves && (
             <FormEnd
               action="Clean up"
