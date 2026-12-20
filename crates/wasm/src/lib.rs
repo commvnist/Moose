@@ -627,6 +627,26 @@ pub fn rotate_member(
     )
 }
 
+/// A member recovery key's seed, sealed to the identity's recovery key
+/// `recovery` (as shown or typed), sealed to the one `document` names
+/// instead: a change of recovery key does this for every member key, or
+/// none could be replaced afterwards. Fails when `recovery` doesn't open it.
+#[wasm_bindgen]
+pub fn reseal_member(
+    sealed_recovery: &str,
+    recovery: &str,
+    document: &str,
+) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let identity = verify_document(&signed(document)?).map_err(err)?;
+    let member_recovery = comvoip_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?)
+        .ok_or_else(|| JsError::new("That recovery key doesn't open this member key's."))?;
+    Ok(b64(&comvoip_core::member::seal_recovery(
+        &member_recovery,
+        &identity.recovery.seal_key,
+    )))
+}
+
 /// A new recovery key, in the form shown for saving.
 #[wasm_bindgen]
 pub fn new_recovery_key() -> String {
@@ -863,6 +883,24 @@ pub fn unwrap_for_password(wrapped: &str, export_key: &str) -> Result<String, Js
 pub fn wrap_for_password(vault_key: &str, export_key: &str) -> Result<String, JsError> {
     let key = VaultKey::from_bytes(key32(vault_key)?);
     Ok(b64(&key.wrap_for_password(&unb64(export_key)?)))
+}
+
+/// The vault key sealed to the recovery key `document` names, so whoever
+/// holds that recovery key, and nobody else, opens it.
+#[wasm_bindgen]
+pub fn wrap_for_recovery(vault_key: &str, document: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let identity = verify_document(&signed(document)?).map_err(err)?;
+    Ok(b64(&key.seal_to_recovery(&identity.recovery.seal_key)))
+}
+
+/// The vault key [`wrap_for_recovery`] sealed, opened with the recovery
+/// key `recovery` as shown or typed; fails for another one.
+#[wasm_bindgen]
+pub fn unwrap_for_recovery(wrapped: &str, recovery: &str) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let key = VaultKey::open_with_recovery(&recovery, &unb64(wrapped)?).map_err(err)?;
+    Ok(b64(key.as_bytes()))
 }
 
 /// `plaintext` sealed as vault item `item`.

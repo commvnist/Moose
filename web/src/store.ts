@@ -86,6 +86,10 @@ export interface MemberEntry {
   recovery: string;
   /// The member recovery key's seed, sealed to the identity's recovery key.
   sealedRecovery: string;
+  /// The recovery key it is sealed to (its public signing key), which apps
+  /// up to 0.6.1 don't say: an account whose document names another can't
+  /// replace this member key.
+  sealedTo?: string;
   addedAt: number;
   removedAt?: number;
 }
@@ -207,7 +211,7 @@ export interface Saved {
   /// server's account API; null for accounts made before the list synced.
   vaultKey: string | null;
   token: string | null;
-  /// The recovery key, until the user saves it or it is 7 days old.
+  /// The recovery key, until the user saves it or it is 30 days old.
   recovery: string | null;
   recoveryMadeAt: number;
   friends: FriendEntry[];
@@ -253,7 +257,13 @@ export interface Saved {
   profileKeys?: Record<string, string>;
   /// A new recovery key sent to the home and not yet seen there: shown
   /// once the home's document names it, dropped otherwise.
-  recoveryChange?: { fresh: string; at: number };
+  recoveryChange?: {
+    fresh: string;
+    at: number;
+    /// Each member recovery key's seed sealed to the new key, by its public
+    /// half, for the member keys to take once the home holds the change.
+    members?: Record<string, string>;
+  };
   /// Member keys, as the vault item `members` last merged here.
   members?: MemberEntry[];
   /// What this device has read, by server host or conversation key.

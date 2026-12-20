@@ -60,6 +60,9 @@ import init, {
   with_device,
   with_display_name,
   with_recovery,
+  wrap_for_recovery,
+  unwrap_for_recovery,
+  reseal_member,
   without_device,
   unwrap_for_passkey,
   unwrap_for_password,
@@ -149,7 +152,9 @@ import {
 } from "./store";
 import { passwordProblem } from "./password";
 
-const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
+/// How long this device keeps a recovery key nobody has saved yet. After
+/// it, the account can never have one: replacing it takes the old one.
+const RECOVERY_KEPT_MS = 30 * 24 * 3600 * 1000;
 const ready = init({ module_or_path: wasmUrl });
 
 // -- Small helpers ----------------------------------------------------------
@@ -441,6 +446,9 @@ function emptyScreen(host: string): Screen {
     inviteLink: null,
     callCheck: false,
     recovery: null,
+    recoveryUntil: 0,
+    vaultLocked: false,
+    stuckIn: [],
     warning: null,
     notice: null,
     halted: null,
@@ -947,7 +955,10 @@ function push() {
       uploads: uploadsFor(active),
       inviteLink: saved?.servers[active]?.inviteLink ?? null,
       callCheck: saved?.servers[active]?.callCheck === true,
-      recovery: saved?.recovery ?? null,
+      recovery: unsavedRecovery(),
+      recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,
+      vaultLocked: isLocked(),
+      stuckIn: stuckIn(),
       warning: listWarning,
       // With no community shown (none at home), Home is.
       atHome: atHome || !saved?.servers[active],
@@ -1429,6 +1440,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.member && c.restored && kept?.setup) c.session?.resume_setup(kept.setup);
         c.signedIn = true;
         c.signedInAt = Date.now();
+        // The start's own try failed, with the home out of reach.
+        if (c.host === saved?.home) void vaulting.then(() => isLocked() || lockToRecovery());
         if (saved?.unreachable?.[c.host]) {
           delete saved.unreachable[c.host];
           void persist();
@@ -6047,6 +6060,8 @@ async function adopt(document: string) {
   }
   await persist();
   push();
+  // An app up to 0.6.1 changes it without this.
+  if (next.recovery !== mine.recovery) void sealedAgain();
 }
 
 /// Another document of this identity at this device's own version: two
@@ -6187,6 +6202,7 @@ async function finishKeyChange(
       vault.push({ item: i.item, ciphertext: vault_seal(vaultKey, i.item, vault_open(oldKey, i.item, i.ciphertext)) });
     }
     const { statement, ...keys } = change.made;
+    vault.push({ item: "wrap/recovery", ciphertext: wrap_for_recovery(vaultKey, keys.document) });
     if (change.members.length > 0) vault.push({ item: "members", ciphertext: vault_seal(vaultKey, "members", encode(change.members)) });
     vault.push({
       item: "identity",
@@ -6311,14 +6327,15 @@ async function takeNewKeys(change: KeptKeyChange) {
   for (const [host, kept] of Object.entries(s.servers)) {
     const root = roots.get(host) ?? s.list.find((e) => e.server === host)?.root;
     const member = root ? memberRoots.get(root) : undefined;
-    if (member && !change.memberStatements?.[member.root]) continue;
+    const statement = member && change.memberStatements?.[member.root];
     kept.snapshot = null;
     kept.inherit = keys.get(host);
     // A join still under way goes on as the new identity's own.
     if (kept.intent === null) {
-      kept.intent = member
-        ? JSON.stringify({ rotate: { statement: change.memberStatements![member.root] }, root: member.root })
-        : rotate(root);
+      if (!member) kept.intent = rotate(root);
+      // One whose member key couldn't be replaced is signed in to under
+      // it, as a new device is.
+      else kept.intent = JSON.stringify({ ...(statement ? { rotate: { statement } } : {}), root: member.root });
     }
   }
   if (change.members) s.members = change.members;
@@ -6339,6 +6356,7 @@ async function takeNewKeys(change: KeptKeyChange) {
   for (const host of Object.keys(s.servers)) open(host);
   for (const key of Object.keys(s.spaces)) openSpace(key);
   push();
+  void lockToRecovery();
 }
 
 /// The account's name at its home, from this device's document.
@@ -6903,13 +6921,16 @@ function joinIntent(secret: string) {
 }
 
 /// Makes a member key for the community whose root is `root`, unless the
-/// account holds one: kept only once the vault holds it, so every device
-/// of the account takes part under the same key. Without the vault, the
-/// community is joined with the identity, as before member keys.
+/// account holds one that can be replaced: kept only once the vault holds
+/// it, so every device of the account takes part under the same key.
+/// Without the vault, the community is joined with the identity, as before
+/// member keys.
 async function makeMemberKey(root: string) {
-  if (!saved || present(saved.members ?? []).some((m) => m.root === root)) return;
+  // One the recovery key can't replace goes when joining again.
+  if (!saved || present(saved.members ?? []).some((m) => m.root === root && !isStuck(m))) return;
   const before = saved.members ?? [];
-  const made = JSON.parse(new_member_keys(keysOf(saved).document)) as Omit<MemberEntry, "root" | "addedAt">;
+  const { document } = keysOf(saved);
+  const made = { ...JSON.parse(new_member_keys(document)), sealedTo: info(document).recovery } as Omit<MemberEntry, "root" | "addedAt">;
   saved.members = JSON.parse(mark_entry(JSON.stringify(before), "root", root, true, Date.now(), JSON.stringify(made))) as MemberEntry[];
   if (!(await syncVault("members")) || !present(saved.members).some((m) => m.root === root)) {
     saved.members = before;
@@ -7307,6 +7328,164 @@ async function storeProfile(profile: Profile) {
 
 // -- Recovery key --------------------------------------------------------------
 
+/// The recovery key this device made and nobody has saved, while it is kept.
+function unsavedRecovery(): string | null {
+  return saved?.recovery && Date.now() - saved.recoveryMadeAt <= RECOVERY_KEPT_MS ? saved.recovery : null;
+}
+
+/// The recovery key (its public signing key) this device last saw the
+/// home's copy of the vault key sealed to, by its own write.
+let lockedTo: string | null = null;
+
+/// Whether the account's recovery key is known not to open `m`'s member
+/// recovery key, so a key change can't replace that member key.
+function isStuck(m: MemberEntry): boolean {
+  return !!saved && m.sealedTo !== undefined && m.sealedTo !== info(keysOf(saved).document).recovery;
+}
+
+/// The communities with such a member key, as the person knows them.
+function stuckIn(): string[] {
+  const roots = new Set(present(saved?.members ?? []).filter(isStuck).map((m) => m.root));
+  return present(saved?.list ?? [])
+    .filter((e) => e.root && roots.has(e.root))
+    .map((e) => conns.get(e.server)?.screen.view?.community?.name ?? serverName(e.server));
+}
+
+/// `list` with the member key of the community `root` changed by `change`,
+/// as the newest change to it.
+function withMember(list: MemberEntry[], root: string, change: Partial<MemberEntry>): MemberEntry[] {
+  const { root: _root, addedAt: _added, removedAt: _removed, ...kept } = list.find((m) => m.root === root)!;
+  return JSON.parse(
+    mark_entry(JSON.stringify(list), "root", root, true, Date.now(), JSON.stringify({ ...kept, ...change })),
+  ) as MemberEntry[];
+}
+
+/// What `sealedTo` says of one sealed to a recovery key nobody here knows.
+const SEALED_TO_ANOTHER = "another";
+
+/// Whether this device stored the vault key sealed to the recovery key the
+/// account has now.
+function isLocked(): boolean {
+  return !!saved && !movedTo() && lockedTo === info(keysOf(saved).document).recovery;
+}
+
+/// Stores the vault key sealed to the account's recovery key as the vault
+/// item `wrap/recovery`, so that key alone opens the vault. Written each
+/// time without looking at what is there: an app from before this change
+/// replaces the recovery key or the vault key without it, a device since
+/// removed may have written anything, and only the recovery key's holder
+/// could tell. Runs among the vault syncs, so a key change under way ends
+/// first. Resolves whether it is stored.
+function lockToRecovery(): Promise<boolean> {
+  const done = vaulting.then(() =>
+    lockOnce().catch((error: unknown) => {
+      console.warn("comvoip: the vault key wasn't sealed to the recovery key:", error);
+      return false;
+    }),
+  );
+  vaulting = done.then(() => undefined);
+  return done;
+}
+
+async function lockOnce(): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!saved?.vaultKey || !saved.token || movedTo()) return false;
+    // The item's version is read before the document, so a device that
+    // replaces the recovery key meanwhile, and then writes the item,
+    // is never written over with the old key's.
+    const listed = await account("GET", "/v1/account/vault");
+    if (!listed.ok) return false;
+    const { items } = (await listed.json()) as { items: { item: string; version: number }[] };
+    const newest = await homeDocument(homeName(saved));
+    if (!newest) return false;
+    await adopt(newest);
+    if (!saved?.vaultKey || movedTo()) return false;
+    const { document } = keysOf(saved);
+    const put = await account("PUT", "/v1/account/vault/wrap/recovery", {
+      ciphertext: wrap_for_recovery(saved.vaultKey, document),
+      version: items.find((i) => i.item === "wrap/recovery")?.version ?? 0,
+    });
+    if (put.ok) {
+      lockedTo = info(document).recovery;
+      push();
+      return true;
+    }
+    if (put.status !== 409) throw new Error(`saving it answered ${put.status}`);
+  }
+  return false;
+}
+
+/// Opens what the home keeps for the account with the recovery key
+/// `typed`, which fails unless it all opens, and notes the member keys it
+/// can't replace.
+async function checkRecovery(typed: string) {
+  if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to check your recovery key.");
+  const unreachable = "Can't reach your server. Check your connection and try again.";
+  const newest = await homeDocument(homeName(saved));
+  if (!newest) throw new Problem(unreachable);
+  await adopt(newest);
+  await syncVault("members");
+  if (!saved?.token) throw new Problem("Sign in again on this device to check your recovery key.");
+  const { document } = keysOf(saved);
+  let known: string | null = null;
+  try {
+    known = recovery_public(typed.trim());
+  } catch {
+    // Not a key at all.
+  }
+  if (known !== info(document).recovery) throw new Problem("That isn't your recovery key.");
+  const opens = async (token: string) => {
+    const items = await vaultItems(token);
+    const find = (name: string) => items.find((i) => i.item === name)?.ciphertext ?? "";
+    try {
+      vault_open(unwrap_for_recovery(find("wrap/recovery"), typed.trim()), "identity", find("identity"));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!(await opens(saved.token)) && !((await lockToRecovery()) && saved?.token && (await opens(saved.token)))) {
+    throw new Problem("This is your recovery key, but your server didn't store what it opens. Try again in a moment.");
+  }
+  const opened = resealedMembers(typed.trim(), document);
+  for (const m of present(saved?.members ?? [])) {
+    if (!saved || opened[m.recovery] || isStuck(m)) continue;
+    saved.members = withMember(saved.members!, m.root, { sealedTo: SEALED_TO_ANOTHER });
+  }
+  push();
+  await syncVault("members");
+}
+
+/// The member recovery keys that the recovery key `current` opens, sealed
+/// to the one `document` names, by their public halves. An app up to
+/// 0.6.1 replaced the recovery key without doing this, so one sealed to an
+/// earlier key is left out.
+function resealedMembers(current: string, document: string): Record<string, string> {
+  const sealed: Record<string, string> = {};
+  for (const m of present(saved?.members ?? [])) {
+    try {
+      sealed[m.recovery] = reseal_member(m.sealedRecovery, current, document);
+    } catch {
+      // Left out.
+    }
+  }
+  return sealed;
+}
+
+/// Takes the recovery key `change` made, once the home's document names
+/// it: what was sealed to the old one is sealed to it.
+function takeRecovery(change: NonNullable<Saved["recoveryChange"]>) {
+  if (!saved) return;
+  saved.recovery = change.fresh;
+  saved.recoveryMadeAt = change.at;
+  const sealedTo = recovery_public(change.fresh);
+  for (const m of present(saved.members ?? [])) {
+    const sealedRecovery = change.members?.[m.recovery];
+    const now = sealedRecovery ? { sealedRecovery, sealedTo } : { sealedTo: SEALED_TO_ANOTHER };
+    saved.members = withMember(saved.members!, m.root, now);
+  }
+}
+
 /// Settles a recovery-key change sent before this device last stopped, or
 /// whose answer was lost: shown for saving if the home holds it, else
 /// dropped, since it never took effect.
@@ -7315,14 +7494,20 @@ async function settleRecoveryChange(): Promise<void> {
   if (!saved || !change) return;
   const current = await homeDocument(homeName(saved));
   if (current === null) return;
-  if (info(current).recovery === recovery_public(change.fresh)) {
-    saved.recovery = change.fresh;
-    saved.recoveryMadeAt = change.at;
-  }
+  const taken = info(current).recovery === recovery_public(change.fresh);
+  if (taken) takeRecovery(change);
   delete saved.recoveryChange;
   await adopt(current);
   await persist();
   push();
+  if (taken) await sealedAgain();
+}
+
+/// Takes the member keys as another device left them, and stores what a new
+/// recovery key is to open.
+async function sealedAgain() {
+  await syncVault("members");
+  await lockToRecovery();
 }
 
 /// Replaces the account's recovery key: the current one, `typed` (or the
@@ -7333,7 +7518,8 @@ async function settleRecoveryChange(): Promise<void> {
 async function changeRecovery(typed: string) {
   if (!saved?.token) throw new Problem("Sign in again on this device to change your recovery key.");
   await settleRecoveryChange();
-  const current = typed.trim() || saved.recovery;
+  await syncVault("members");
+  const current = typed.trim() || unsavedRecovery();
   if (!current) throw new Problem("Enter your current recovery key.");
   const keys = keysOf(saved);
   const fresh = new_recovery_key();
@@ -7350,7 +7536,8 @@ async function changeRecovery(typed: string) {
   } catch (error) {
     throw new Problem((error as Error).message);
   }
-  saved.recoveryChange = { fresh, at: Date.now() };
+  const sent = { fresh, at: Date.now(), members: resealedMembers(current, first) };
+  saved.recoveryChange = sent;
   await persist();
   let stored: string;
   try {
@@ -7362,11 +7549,11 @@ async function changeRecovery(typed: string) {
     throw error;
   }
   delete saved.recoveryChange;
-  saved.recovery = fresh;
-  saved.recoveryMadeAt = Date.now();
+  takeRecovery(sent);
   await adopt(stored);
   await persist();
   push();
+  await sealedAgain();
 }
 
 // -- Open sign-up --------------------------------------------------------------
@@ -7539,6 +7726,7 @@ async function finishAccount(state: Saved, session: { token: string }) {
   saved = state;
   whoAmI(state);
   await persist();
+  void lockToRecovery();
   active = state.home;
   openHome();
   for (const key of Object.keys(state.servers)) {
@@ -7570,7 +7758,7 @@ async function openAccount(): Promise<{ account: boolean }> {
     return { account: false };
   }
   saved = upgrade(raw, location.host);
-  if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) saved.recovery = null;
+  saved.recovery = unsavedRecovery();
   // Shares a lock change left at the home go once it is reached.
   if (store.isRemote() || store.hasStale()) {
     void store
@@ -7596,7 +7784,9 @@ async function openAccount(): Promise<{ account: boolean }> {
   void flushOutbox();
   void homeDocument(homeName(saved)).then((d) => (d ? adopt(d) : undefined));
   void moveProfile();
-  void settleRecoveryChange().catch((e: unknown) => console.warn("comvoip: recovery key change unsettled:", e));
+  void settleRecoveryChange()
+    .catch((e: unknown) => console.warn("comvoip: recovery key change unsettled:", e))
+    .then(lockToRecovery);
   void ownProfileKey(false)
     .then(() => push())
     .catch((e: unknown) => console.warn("comvoip: profile key not read:", e));
@@ -8276,6 +8466,7 @@ async function serve(request: Request): Promise<unknown> {
       const first = remove(current);
       // Another device may change the account meanwhile: remove it from that.
       await adopt(first === null ? current : await storeDocument(saved.token, first, remove));
+      void lockToRecovery();
       return null;
     }
     case "settings": {
@@ -8466,26 +8657,29 @@ async function serve(request: Request): Promise<unknown> {
         if (await lookForKeyChange()) return null;
         throw new Problem("Your server holds other keys for this account than this device. Try again in a moment.");
       }
+      await syncVault("members");
       let made: Keys & { statement: string };
       // Each member key is replaced too, so a device that held the old
       // keys can no longer act in those communities either.
-      let members = saved.members ?? [];
       const memberStatements: Record<string, string> = {};
       try {
         made = JSON.parse(change_keys(current, request.recovery.trim(), deviceLabel(), Date.now())) as typeof made;
-        for (const m of present(saved.members ?? [])) {
-          const next = JSON.parse(rotate_member(m.seed, m.sealedRecovery, request.recovery.trim(), Date.now())) as {
-            seed: string;
-            statement: string;
-          };
-          const { root, addedAt: _added, removedAt: _removed, ...kept } = m;
-          members = JSON.parse(
-            mark_entry(JSON.stringify(members), "root", root, true, Date.now(), JSON.stringify({ ...kept, seed: next.seed })),
-          ) as MemberEntry[];
-          memberStatements[root] = next.statement;
-        }
       } catch (error) {
         throw new Problem(error instanceof Error ? error.message : String(error));
+      }
+      let members = saved?.members ?? [];
+      for (const m of present(members)) {
+        let next: { seed: string; statement: string };
+        try {
+          next = JSON.parse(rotate_member(m.seed, m.sealedRecovery, request.recovery.trim(), Date.now())) as typeof next;
+        } catch {
+          // Sealed to an earlier recovery key: this one stays, which the
+          // person is told.
+          members = withMember(members, m.root, { sealedTo: SEALED_TO_ANOTHER });
+          continue;
+        }
+        members = withMember(members, m.root, { seed: next.seed, sealedTo: info(current).recovery });
+        memberStatements[m.root] = next.statement;
       }
       const registration = request.password !== null ? new PasswordRegistration(request.password) : null;
       try {
@@ -8538,6 +8732,14 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return null;
     }
+    case "refreshRecovery":
+      await syncVault("members");
+      if (!isLocked()) await lockToRecovery();
+      push();
+      return null;
+    case "checkRecovery":
+      await checkRecovery(request.recovery);
+      return null;
     case "changeRecovery":
       await changeRecovery(request.recovery);
       return null;

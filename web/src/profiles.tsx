@@ -308,8 +308,12 @@ export function NewRecoveryKey({
     <Dialog title="New recovery key" onClose={onClose}>
       <form className="stack" onSubmit={submit}>
         <p>
-          Make a new recovery key if yours may have been seen by someone else. The old one stops working, and the new
-          one shows at the top of the app for you to save.
+          Make a new recovery key if you can't find yours everywhere you kept it, or if someone else may have seen it.
+          The old one stops working, and the new one shows at the top of the app for you to save.
+        </p>
+        <p>
+          If someone else may have seen it, also change your keys afterwards, under Friends › Your devices. Until you do,
+          the old key still opens any copy they have of what your server keeps for you.
         </p>
         <p className="muted">
           Servers that haven't updated to this version yet won't let this account sign in after the change, until they

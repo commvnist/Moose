@@ -89,6 +89,7 @@ import {
 } from "./icons";
 import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
+import { CheckRecoveryKey, RecoverySetting } from "./recovery";
 import { VoiceSettingsSection } from "./VoiceSettings";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { onlyEmoji, plain } from "./markdown";
@@ -1983,7 +1984,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             {screen.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
           </div>
         )}
-        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
+        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} until={screen.recoveryUntil} />}
         {screen.callCheck && screen.view?.member && <CallCheck host={screen.host} community={community} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {screen.warning && (
@@ -2624,7 +2625,7 @@ function Settings({ onClose }: { onClose: () => void }) {
   const sounds = useSoundSettings();
   const screen = useScreen();
   const home = screen?.home ?? null;
-  const [open, setOpen] = useState<"profile" | "recovery" | null>(null);
+  const [open, setOpen] = useState<"profile" | "recovery" | "check" | null>(null);
   const previews = usePreviewSetting();
   if (open === "profile" && home) {
     return (
@@ -2640,6 +2641,7 @@ function Settings({ onClose }: { onClose: () => void }) {
   if (open === "recovery") {
     return <NewRecoveryKey client={client} holdsCurrent={screen?.recovery != null} onClose={onClose} />;
   }
+  if (open === "check") return <CheckRecoveryKey client={client} onClose={onClose} />;
   return (
     <Dialog title="Settings" onClose={onClose}>
       <div className="stack">
@@ -2649,11 +2651,7 @@ function Settings({ onClose }: { onClose: () => void }) {
             Edit…
           </button>
         </Setting>
-        <Setting name="Recovery key" about="Locks out a lost device that someone else may be using.">
-          <button type="button" aria-label="Replace recovery key…" onClick={() => setOpen("recovery")}>
-            Replace…
-          </button>
-        </Setting>
+        <RecoverySetting client={client} screen={screen} onCheck={() => setOpen("check")} onReplace={() => setOpen("recovery")} />
         <VoiceSettingsSection />
         <h3 className="dialog-section">Sounds</h3>
         <label className="toggle">
@@ -3333,7 +3331,7 @@ function CallCheck({ host, community }: { host: string; community: View["communi
   );
 }
 
-function RecoveryBanner({ recovery }: { recovery: string }) {
+function RecoveryBanner({ recovery, until }: { recovery: string; until: number }) {
   const [open, setOpen] = useState(false);
   const [hidden, setHidden] = useState(false);
   if (hidden) return null;
@@ -3341,7 +3339,11 @@ function RecoveryBanner({ recovery }: { recovery: string }) {
     <div className="banner recovery" role="region" aria-label="Recovery key">
       {open ? (
         <>
-          <p>Keep this somewhere safe, like a password manager. You need it to lock out a lost device that someone else may be using.</p>
+          <p>
+            Keep this somewhere safe, like a password manager. You need it to lock out a lost device that someone else may be using.
+            Until you've saved it, anyone using this device can see it here, and on {new Date(until).toLocaleDateString()} it goes.
+            Nobody can give your account another one after that.
+          </p>
           <code className="recovery-key">{recovery}</code>
           <div className="row">
             <button onClick={() => navigator.clipboard?.writeText(recovery).catch(() => undefined)}>
@@ -5339,7 +5341,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             {open.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
           </div>
         )}
-        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
+        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} until={screen.recoveryUntil} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {open && (open.gone || outOf(open)) && (
           <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />

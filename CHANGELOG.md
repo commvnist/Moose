@@ -8,6 +8,27 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Changed
+
+- **Your recovery key opens what your server keeps for you.** The app stores
+  what it needs for that at your server, sealed so that only the key opens
+  it, at each start. "Check…" beside "Recovery key" in Settings tries the key
+  you saved.
+- **A recovery key you haven't saved stays for 30 days,** not 7, and the
+  banner says until when. Until you say you saved it, anyone using that
+  device can see it.
+- **If someone may have seen your recovery key, change your keys too,** after
+  making a new one: the old one opens older copies of what your server keeps.
+
+### Fixed
+
+- **A new recovery key keeps its power over every community.** Once you
+  replaced your recovery key, "Change keys" stopped with "That isn't your
+  recovery key." if you had joined a community on another server before. It
+  now works, and locks a lost device out there too. If you replaced the key
+  with 0.6.2 or older, the change goes through everywhere else, and Settings
+  names the communities to leave and join again.
+
 ## [0.6.2] - 2026-12-20
 
 This release only changes the server and how Caddy passes requests to it.

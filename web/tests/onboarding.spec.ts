@@ -5327,6 +5327,95 @@ test("someone makes an account by open sign-up with a password, a friend sees th
   }
 });
 
+test("a replaced recovery key opens the account's vault, and still changes keys in a community at another server", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
+  const [x, y] = [at(62, "r"), at(63, "v")];
+  freshDatabase(x.db);
+  freshDatabase(y.db);
+  const servers = [await startServer(x.db, x.domain, x.port), await startServer(y.db, y.domain, y.port)];
+  const contexts: BrowserContext[] = [];
+  try {
+    const found = async (s: typeof x, community: string, name: string) => {
+      const { context, page } = await person(browser);
+      contexts.push(context);
+      await page.goto(setupLink(s.db, s.domain, `http://${s.domain}:${s.port}`));
+      await page.getByLabel("Community name").fill(community);
+      await page.getByLabel("What should people call you?").fill(name);
+      await page.getByLabel("Choose a password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Create community" }).click();
+      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+      return page;
+    };
+    const rosa = await found(x, "Rowing", "Rosa");
+    const vera = await found(y, "Velo", "Vera");
+    await vera.getByRole("button", { name: "Invite people" }).click();
+    const invite = await vera.getByLabel("Community invite link").inputValue();
+    await vera.getByRole("button", { name: "Close" }).click();
+
+    // Away from her home, Rosa takes part under a key of its own, whose
+    // recovery key is sealed to her first one.
+    await rosa.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
+    const add = rosa.getByRole("dialog", { name: "Add a server" });
+    await add.getByLabel("Invite link").fill(invite);
+    await add.getByRole("button", { name: "Continue" }).click();
+    await rosa.getByRole("dialog", { name: "Join Velo" }).getByRole("button", { name: "Join Velo" }).click();
+    await expect(rosa.getByRole("heading", { name: "Velo" })).toBeVisible({ timeout: 30_000 });
+
+    const settings = async () => {
+      await rosa.locator("footer.me").getByRole("button", { name: "Settings" }).click();
+      return rosa.getByRole("dialog", { name: "Settings" });
+    };
+    await (await settings()).getByRole("button", { name: "Replace recovery key…" }).click();
+    const replace = rosa.getByRole("dialog", { name: "New recovery key" });
+    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await expect(replace).toHaveCount(0, { timeout: 30_000 });
+    const banner = rosa.getByRole("region", { name: "Recovery key" });
+    await banner.getByRole("button", { name: "Show key" }).click();
+    const recovery = (await banner.locator("code.recovery-key").textContent())!;
+    const opensVault = async () => {
+      await expect((await settings()).getByText("opens what your server keeps for you")).toBeVisible({ timeout: 30_000 });
+      await rosa.keyboard.press("Escape");
+    };
+    await opensVault();
+
+    await rosa.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await rosa.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await rosa.getByRole("region", { name: "Your devices" }).getByRole("button", { name: "Change keys…" }).click();
+    const change = rosa.getByRole("dialog", { name: "Change keys" });
+    await change.getByLabel("Recovery key").fill(recovery);
+    await change.getByLabel("New password").fill("staple horse battery");
+    // Who takes part at the other server, by key: Vera and Rosa.
+    const known = () => execFileSync("psql", [databaseUrl(y.db), "-tAc", "SELECT count(*) FROM identities"]).toString().trim();
+    expect(known()).toBe("2");
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(change).toHaveCount(0, { timeout: 60_000 });
+    await opensVault();
+    await rosa.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Velo/ }).click();
+    // The community's names come back with the first message.
+    await send(vera, "still here?");
+    await expect(log(rosa).getByText("still here?")).toBeVisible({ timeout: 60_000 });
+    await send(rosa, "under new keys");
+    await expect(log(vera).getByText("under new keys")).toBeVisible({ timeout: 60_000 });
+    expect(known()).toBe("3");
+
+    // The key as someone saved it, tried on what the home holds.
+    await (await settings()).getByRole("button", { name: "Check recovery key…" }).click();
+    const check = rosa.getByRole("dialog", { name: "Check your recovery key" });
+    await check.getByLabel("Recovery key").fill("not my recovery key");
+    await check.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(check.getByRole("alert")).toHaveText("That isn't your recovery key.");
+    await check.getByLabel("Recovery key").fill(recovery);
+    await check.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(check.getByRole("status")).toContainText("it opens what your server keeps for you", { timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    for (const server of servers) await stop(server);
+  }
+});
+
 test("a member searches the messages their device kept, finds files by name, never what was deleted, and jumps back to a match", async ({ browser }) => {
   // A server of its own, so its many messages leave the other tests' history as it was.
   const port = PORT + 70;

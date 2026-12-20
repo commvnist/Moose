@@ -53,12 +53,21 @@ impl MemberKeys {
     /// The member recovery key's seed, sealed to the identity's recovery
     /// key (its X25519 half): only the recovery key's holder opens it.
     pub fn seal_recovery(&self, identity_recovery_seal_key: &[u8; 32]) -> Vec<u8> {
-        sealed_box::seal(
-            RECOVERY_LABEL,
-            identity_recovery_seal_key,
-            self.recovery.seed().as_ref(),
-        )
+        seal_recovery(&self.recovery, identity_recovery_seal_key)
     }
+}
+
+/// [`MemberKeys::seal_recovery`] for a member recovery key at hand, as when
+/// the identity's recovery key is replaced.
+pub fn seal_recovery(
+    member_recovery: &RecoveryKey,
+    identity_recovery_seal_key: &[u8; 32],
+) -> Vec<u8> {
+    sealed_box::seal(
+        RECOVERY_LABEL,
+        identity_recovery_seal_key,
+        member_recovery.seed().as_ref(),
+    )
 }
 
 /// The member document of `member` for `identity`'s current document: the
