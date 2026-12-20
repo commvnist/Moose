@@ -11319,6 +11319,53 @@ async fn a_new_device_hears_of_the_deletion_of_an_older_message_it_fetches() {
     assert_eq!(heard.unwrap().from, text.id);
 }
 
+/// The app closes before it saves its whole state again: only what it keeps
+/// beside the last save tells of the text and of its deletion.
+#[tokio::test]
+async fn a_deletion_survives_closing_before_the_next_whole_save_and_is_sent_once() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    alongside(&mut owner_peer, bob_peer.send(general, "before")).await;
+    bob_peer.run_for(Duration::from_millis(300)).await;
+    let state = bob_peer.engine.snapshot();
+    bob_peer.engine.take_queued();
+    alongside(&mut owner_peer, bob_peer.send(general, "regretted")).await;
+    let text = owner_peer.text(general, "regretted").await;
+    bob_peer.engine.disconnected();
+    bob_peer.engine.delete_message(
+        general,
+        &[(text.id, text.reference)],
+        None,
+        Signing::IfNeeded,
+        bob_peer.clock(),
+    );
+    let mut beside = bob_peer.engine.take_queued();
+    drop(bob_peer);
+
+    let reopened = |beside: &[Vec<u8>]| {
+        let mut engine = Engine::restore(&state, DOMAIN).unwrap();
+        for text in beside {
+            engine.queue_again(text).unwrap();
+        }
+        engine
+    };
+    let engine = reopened(&beside);
+    assert_eq!(engine.deletions_queued(), [(general, text.id)]);
+    let mut bob_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut bob_peer, owner_peer.until(|e| deletes(e, &text))).await;
+    bob_peer.run_for(Duration::from_millis(300)).await;
+    beside.extend(bob_peer.engine.take_queued());
+    drop(bob_peer);
+    let left = rows(&server).await;
+    assert!(!left.contains(&(text.id as i64)));
+
+    let engine = reopened(&beside);
+    assert_eq!(engine.deletions_queued(), []);
+    let mut bob_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    alongside(&mut owner_peer, bob_peer.send(general, "after")).await;
+    assert_eq!(rows(&server).await.len(), left.len() + 1);
+}
+
 #[tokio::test]
 async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
