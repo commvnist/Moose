@@ -205,6 +205,13 @@ pub struct App {
     /// (`relay::RELAY_BODIES`), apart from `assembling`, one per network
     /// (`community::site`).
     pub relay_bodies: Arc<Places<String>>,
+    /// Relayed requests waiting for others' large replies to be sent, per
+    /// network they come from (`community::site`): each holds a place of
+    /// those under way (`requests::MOST`) meanwhile.
+    pub relay_waits: Arc<Places<String>>,
+    /// Moves whose new server is being asked whether its copy is ready, by
+    /// that server: it may take half a minute to answer.
+    pub move_checks: Arc<Places<comvoip_core::address::Host>>,
     /// The identities assembling a commit now: one each.
     pub assembling_by: std::sync::Mutex<std::collections::HashSet<comvoip_core::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
@@ -384,6 +391,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
         assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
         relay_bodies: Places::new(relay::RELAY_BODIES_PER_NETWORK, relay::RELAY_BODIES),
+        relay_waits: Places::new(relay::WAITING_OF_ONE, relay::WAITING),
+        move_checks: Places::new(moves::CHECKS_AT_ONE, moves::CHECKS),
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),

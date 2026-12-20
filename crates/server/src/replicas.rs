@@ -615,6 +615,8 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
         }
         if let Some(settled) = f.settled(now) {
             moves::fill_gaps(app, &f.source, &mut f.copied, &mut f.checked, settled).await?;
+            // The list ends before it where the newest was deleted there.
+            f.checked = settled;
             sqlx::query(
                 "UPDATE spaces SET replica_checked = $2 WHERE id = $1 AND NOT landed AND copier = $3",
             )

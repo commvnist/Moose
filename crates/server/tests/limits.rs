@@ -138,6 +138,35 @@ async fn an_account_takes_a_share_of_the_file_space_and_never_the_community_s() 
 }
 
 #[tokio::test]
+async fn uploads_that_are_refused_count_against_no_share() {
+    let (server, _, _community) = founded_with(|c| c.media_max_gb = 1).await;
+    // With files from elsewhere, so that shares are judged by who holds what.
+    sqlx::raw_sql(
+        "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                            read_hash, complete, created_at)
+         VALUES (decode(repeat('07', 16), 'hex'), 7, 1, '\\x02', 100000000, '\\x00', 0,
+                 decode(repeat('00', 32), 'hex'), true, extract(epoch FROM now())::bigint);
+         UPDATE media_usage SET bytes = 100000000",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let person = Person::new();
+    let (mut client, chat) = own_conversation(&server, &person, "person").await;
+    for _ in 0..comvoip_server::media::MAX_UNATTACHED {
+        create_upload(&mut client, upload(chat, 1_000))
+            .await
+            .unwrap();
+    }
+    // Of the 462 MB left, with one such upload they would hold their share.
+    server.app.media.shares.read(Duration::ZERO).await.unwrap();
+    for _ in 0..3 {
+        let e = create_upload(&mut client, upload(chat, 60_000_000)).await;
+        assert_eq!(code(&e.unwrap_err()), ErrorCode::RateLimited);
+    }
+}
+
+#[tokio::test]
 async fn copies_from_one_server_leave_room_for_another_s() {
     let server = TestServer::start_configured(fresh_database().await, |c| {
         c.media_max_gb = 1;
@@ -379,6 +408,8 @@ enum Bad {
     Slow,
     /// Lists one more message id for ever.
     Endless,
+    /// Nothing: how often it is asked for message ids is counted.
+    Counted(&'static AtomicUsize),
     /// Sends a relay stream all but the end of the largest frame.
     HalfFrame(&'static AtomicUsize),
 }
@@ -431,6 +462,9 @@ async fn passed_on(inbound: TcpStream, target: SocketAddr, bad: Bad) -> std::io:
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 to_client.lock().await.write_all(&answer).await?;
                 continue;
+            }
+            Bad::Counted(asked) if line.contains("/message-ids?after=") => {
+                asked.fetch_add(1, Ordering::SeqCst);
             }
             Bad::HalfFrame(written) if line.contains("/listen") => {
                 let mut out = to_client.lock().await;
@@ -833,7 +867,84 @@ async fn one_person_s_relays_hold_little_memory_and_no_unfinished_frame() {
     .await;
 }
 
+/// A copy checks a hub's list of message ids once for what it holds, also
+/// where the newest of them was deleted there since.
+#[tokio::test]
+async fn a_message_deleted_at_its_hub_is_not_asked_about_again_and_again() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let all = with_bad(&[Bad::Counted(&ASKED)]).await;
+    let (m, b) = (&all[1], &all[2]);
+    let chat = conversation(m, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let copy = until_kept(&mut bob, "m0.example", chat.space, &chat.root).await;
+    message(m, &chat).await;
+    let newest = message(m, &chat).await;
+    until("copying the messages", || async {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)")
+            .bind(copy as i64)
+            .bind(newest)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    sqlx::query("DELETE FROM messages WHERE space = $1 AND id = $2")
+        .bind(chat.space as i64)
+        .bind(newest)
+        .execute(&m.pool)
+        .await
+        .unwrap();
+    until("checking the list of ids", || async {
+        sqlx::query_scalar("SELECT coalesce(replica_checked, 0) >= $2 FROM spaces WHERE id = $1")
+            .bind(copy as i64)
+            .bind(newest)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let asked = ASKED.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(ASKED.load(Ordering::SeqCst), asked);
+}
+
 // -- Servers not known yet ----------------------------------------------------
+
+/// Requests that only say which server they are from wait for its card in
+/// limited number, so they never fill what may be under way.
+#[tokio::test]
+async fn one_network_has_few_requests_waiting_for_an_unknown_server() {
+    // Takes connections, and answers nothing.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.behind_proxy = true;
+        let name = Host::parse("slow.example").unwrap();
+        c.peer_origins
+            .insert(name, format!("http://{silent}").parse().unwrap());
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let ask = async |n: usize| {
+        http.post(url(&server, "/v1/peer/spaces/1/submit"))
+            .header("x-forwarded-for", format!("2a00:1450:4001:ab0{}::1", n % 8))
+            .header("comvoip-peer", format!("slow.example {} AAAA", now()))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let answers = futures_util::future::join_all((0..120).map(ask)).await;
+    let refused = answers.iter().filter(|s| **s == 429).count();
+    assert_eq!(refused, 20, "{answers:?}");
+}
 
 #[tokio::test]
 async fn one_network_has_few_unknown_servers_looked_up() {

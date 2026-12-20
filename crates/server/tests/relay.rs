@@ -726,3 +726,34 @@ async fn a_member_who_spent_what_they_may_write_gets_no_more_through_their_home(
         .expect_err("300 entries and one more were taken");
     assert_eq!(code(&refused), ErrorCode::RateLimited);
 }
+
+/// Relayed requests that wait for others' large replies are few from one
+/// network, so they never fill what the hub may have under way.
+#[tokio::test]
+async fn few_relayed_requests_of_one_network_wait_for_large_replies() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = id;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let commits = Request::GetCommits(pb::GetCommits {
+        channel: chat.channel,
+        ..Default::default()
+    });
+    let site = comvoip_server::community::site("127.0.0.1".parse().unwrap());
+    let mut waiting = Vec::new();
+    while let Some(one) = a.app.relay_waits.take(site.clone()) {
+        waiting.push(one);
+    }
+    let mut ask =
+        async || through_home(&mut at_b_bob, &chat.bob, chat.space, commits.clone()).await;
+    let e = ask().await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::RateLimited);
+    drop(waiting);
+    ask().await.unwrap();
+}

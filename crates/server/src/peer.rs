@@ -196,24 +196,24 @@ impl PeerHeader {
 
     /// The sender's key as its card gives it, read again with `again`.
     async fn key(&self, app: &App, again: bool) -> Result<PublicKey, Failure> {
-        let known = async || {
-            app.peers
-                .key(&self.from, again)
-                .await
-                .map_err(|e| unknown(&e.to_string()))
-        };
         // A server this one's network lists is no stranger.
-        if app.network.lists(&self.from) {
-            return known().await;
-        }
-        match app.peers.key_for(&self.from, again, self.ip).await {
-            Ok(key) => Ok(key),
-            Err(NoKey::Unread(e)) => Err(unknown(&e.to_string())),
-            // Nor is one that a space here has dealings with: names made up
-            // elsewhere never keep it waiting, not after a restart either.
-            Err(NoKey::Limited(_)) if app.spaces.deal_with(&self.from).await? => known().await,
-            Err(NoKey::Limited(wait)) => Err(Failure::limited(wait)),
-        }
+        let read = if app.network.lists(&self.from) {
+            app.peers.key_known(&self.from, again).await
+        } else {
+            match app.peers.key_for(&self.from, again, self.ip).await {
+                // Nor is one that a space here has dealings with: names made
+                // up elsewhere never keep it waiting, not after a restart
+                // either.
+                Err(NoKey::Limited(_)) if app.spaces.deal_with(&self.from).await? => {
+                    app.peers.key_known(&self.from, again).await
+                }
+                read => read,
+            }
+        };
+        read.map_err(|e| match e {
+            NoKey::Unread(e) => unknown(&e.to_string()),
+            NoKey::Limited(wait) => Failure::limited(wait),
+        })
     }
 
     /// The server that signed `method`, `path` and `body` with this

@@ -41,7 +41,7 @@ use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
 use crate::identity::Session;
 use crate::limits::Limiter;
-use crate::shares::{Holder, NoRoom, Shares};
+use crate::shares::{Holder, NoRoom, Shares, Taken};
 
 /// Files a message may carry.
 pub const MAX_ATTACHMENTS: usize = 10;
@@ -298,15 +298,15 @@ impl Media {
         self.shares.fit(&from, size).await
     }
 
-    /// As [`Media::takes_copies`], and counts them as held there.
+    /// As [`Media::takes_copies`], and counts them as held there, if they do.
     pub async fn take_copy(
         &self,
         from: &str,
         account: Option<&PublicKey>,
         size: u64,
-    ) -> Result<bool, ServerError> {
+    ) -> Result<Option<Taken>, ServerError> {
         let from = Holder::Server(from, account);
-        Ok(self.shares.take(&from, size).await?.is_ok())
+        Ok(self.shares.take(&from, size).await?.ok())
     }
 
     /// Tells the owner, once, that `used` bytes nearly fill the cap.
@@ -379,17 +379,21 @@ impl Media {
         if c.size > self.max_sealed {
             return Err(self.too_large().into());
         }
+        let mut share = None;
         if let Uploader::Signed(session) = who
             && community.space() != 0
         {
             let holder = Holder::Person(&session.identity, member);
-            if let Err(no) = self.shares.take(&holder, c.size).await? {
-                let why = match no {
-                    NoRoom::Full => OUT_OF_SPACE,
-                    NoRoom::Share => SHARE_USED,
-                };
-                return Err(ApiError::new(ErrorCode::Unavailable, why).into());
-            }
+            share = match self.shares.take(&holder, c.size).await? {
+                Ok(taken) => Some(taken),
+                Err(no) => {
+                    let why = match no {
+                        NoRoom::Full => OUT_OF_SPACE,
+                        NoRoom::Share => SHARE_USED,
+                    };
+                    return Err(ApiError::new(ErrorCode::Unavailable, why).into());
+                }
+            };
         }
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
@@ -476,6 +480,9 @@ impl Media {
             paid.spend(&mut tx).await?;
         }
         tx.commit().await.map_err(ServerError::from)?;
+        if let Some(taken) = share {
+            taken.keep();
+        }
         self.note_filled(used as u64 + c.size);
         Ok(pb::UploadReady {
             blob: blob.to_vec(),

@@ -137,6 +137,24 @@ async fn until_ready(client: &mut Client, from: &str, space: u64, root: &[u8]) -
     }
 }
 
+/// Waits until copy `id` landed at `b`, without opening it, which resumes a
+/// copy too.
+async fn landed(b: &TestServer, id: u64) {
+    let started = Instant::now();
+    while !sqlx::query_scalar::<_, bool>("SELECT landed FROM spaces WHERE id = $1")
+        .bind(id as i64)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the copy didn't land within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Opens `space` on `client`'s server once its move landed there.
 async fn open_once_landed(client: &mut Client, space: u64) -> pb::Ready {
     let started = Instant::now();
@@ -796,27 +814,21 @@ async fn the_sweep_resumes_a_copy_whose_copier_stopped() {
     let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
     chat.at_a_bob.submit(moved).await.unwrap();
 
-    // That copier ended too, and its lease lapsed.
+    // That copier ended too, and its lease lapsed. The copy was complete,
+    // so it waits for none of the others under way.
+    let _places = b
+        .app
+        .copies
+        .clone()
+        .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
+        .unwrap();
     sqlx::query("UPDATE spaces SET progress_at = now() - interval '2 hours' WHERE id = $1")
         .bind(id as i64)
         .execute(&b.pool)
         .await
         .unwrap();
     comvoip_server::moves::sweep(&b.app).await.unwrap();
-    // Not opened before it lands: opening a copy resumes it too.
-    let started = Instant::now();
-    while !sqlx::query_scalar::<_, bool>("SELECT landed FROM spaces WHERE id = $1")
-        .bind(id as i64)
-        .fetch_one(&b.pool)
-        .await
-        .unwrap()
-    {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the sweep didn't land the copy within 30 seconds"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    landed(b, id).await;
     assert!(at_b_bob.open_space(id).await.unwrap().member);
     assert_eq!(messages(b, id).await, messages(a, chat.space).await);
 }
@@ -1321,4 +1333,50 @@ async fn a_stopped_copy_of_someone_without_an_account_takes_no_members_turn() {
     // the answer would be to wait.
     let refused = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root).await;
     assert_eq!(code(&refused.unwrap_err()), ErrorCode::Unavailable);
+}
+
+/// A complete copy leaves its copy place to others who wait for one. Once
+/// its move names it, nobody can write in the conversation until it lands,
+/// so it lands without getting a place again.
+#[tokio::test]
+async fn a_conversation_lands_while_other_copies_take_every_place() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let mut places = vec![b.app.copies.clone().try_acquire_many_owned(3).unwrap()];
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let other = Person::new();
+    let (mut at_b_other, _) = Client::login(b, &other).await;
+    make_home_account(b, &other, "other").await;
+    ask_move(&mut at_b_other, "other.example", 5, &chat.root)
+        .await
+        .unwrap();
+    let place = tokio::time::timeout(
+        Duration::from_secs(30),
+        b.app.copies.clone().acquire_owned(),
+    );
+    places.push(place.await.expect("the copy left its place").unwrap());
+    // With a message and its file sent since.
+    stored_traffic(a, chat.space, 100, 7).await;
+
+    // Few moves wait at once for one server to say that it has the copy.
+    let mut asking = Vec::new();
+    while let Some(one) = a.app.move_checks.take(Host::parse(B).unwrap()) {
+        asking.push(one);
+    }
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
+    let e = chat.at_a_bob.submit(moved.clone()).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::SpaceMoving);
+    assert!(
+        e.message.starts_with("Other conversations"),
+        "{}",
+        e.message
+    );
+    drop(asking);
+    chat.at_a_bob.submit(moved).await.unwrap();
+
+    landed(b, id).await;
+    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(b.app.media.lacking(id).await.unwrap().0, 0);
 }

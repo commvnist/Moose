@@ -162,6 +162,19 @@ pub async fn redeem(
     if ticket.expires < now {
         return Err(expired("an expired ticket"));
     }
+    // Both checks to come need the card of the server it names as its
+    // issuer, so it is read here, within what may wait for one.
+    let issuers_key = async |again| {
+        let read = if again || app.network.lists(&issuer) {
+            app.peers.key_known(&issuer, again).await
+        } else {
+            app.peers.key_for(&issuer, false, ip).await
+        };
+        read.map_err(|e| match e {
+            NoKey::Limited(wait) => Failure::limited(wait),
+            NoKey::Unread(e) => unavailable(&e.to_string()),
+        })
+    };
     // 3. An identity this server serves, or an issuer in its network.
     let home: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
@@ -169,6 +182,11 @@ pub async fn redeem(
             .fetch_one(&app.pool)
             .await?;
     let known = app.community.member_identity(&identity).await;
+    if app.network.lists(&issuer)
+        && let Err(NoKey::Limited(wait)) = app.peers.key_known(&issuer, false).await
+    {
+        return Err(Failure::limited(wait));
+    }
     if !home
         && known.is_none()
         && app.network.shares(&app, &issuer).await != crate::network::Shared::Yes
@@ -178,22 +196,11 @@ pub async fn redeem(
         ));
     }
     // 4. Signed by the issuer, as its card says.
-    let key = app
-        .peers
-        .key_for(&issuer, false, ip)
-        .await
-        .map_err(|e| match e {
-            NoKey::Limited(wait) => Failure::limited(wait),
-            NoKey::Unread(e) => unavailable(&e.to_string()),
-        })?;
+    let key = issuers_key(false).await?;
     if key.verify(Purpose::CallTicket, &signed_ticket).is_err() {
         // Its key may have changed since its card was read.
-        let again = app
-            .peers
-            .key(&issuer, true)
-            .await
-            .map_err(|e| unavailable(&e.to_string()))?;
-        again
+        issuers_key(true)
+            .await?
             .verify(Purpose::CallTicket, &signed_ticket)
             .map_err(|_| forged("a ticket its issuer's key didn't sign"))?;
     }
