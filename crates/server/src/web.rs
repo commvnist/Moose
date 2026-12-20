@@ -57,7 +57,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(config: &Config) -> Option<Route
     Some(app)
 }
 
-/// Drops a request's "changed since?" questions, so the answer is whole.
+/// Drops a request's "changed since?" questions, and asks for a part: an
+/// undated part can't be told from one of another release's file, and a
+/// browser would join the two. So the answer is whole.
 async fn whole(mut request: axum::extract::Request) -> axum::extract::Request {
     let headers = request.headers_mut();
     for name in [
@@ -66,6 +68,7 @@ async fn whole(mut request: axum::extract::Request) -> axum::extract::Request {
         header::IF_UNMODIFIED_SINCE,
         header::IF_MATCH,
         header::IF_RANGE,
+        header::RANGE,
     ] {
         headers.remove(name);
     }
