@@ -334,6 +334,17 @@
   bottom: calc(-1 * var(--space-16));
 }
 
+/* Over the row after it, which comes later in the page. */
+.log-row:has(.message-actions) {
+  position: relative;
+  z-index: 1;
+}
+
+.message:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 /* Larger there, they would cover the words they are for. */
 @media (pointer: coarse) {
   .message .message-actions:not(.under) {
