@@ -11,6 +11,7 @@ import { Client } from "./client";
 import { Access } from "./Access";
 import { Audit } from "./Audit";
 import { CopyLink, Invites } from "./Invites";
+import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
@@ -897,7 +898,7 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
         </Add>
       </div>
       <div className="role-editor">
-        {role ? <RoleEditor key={role.id} client={client} screen={screen} role={role} /> : <p className="muted">Pick a role.</p>}
+        {role ? <RoleEditor key={role.id} client={client} screen={screen} community={community} role={role} /> : <p className="muted">Pick a role.</p>}
       </div>
     </div>
   );
@@ -908,7 +909,7 @@ function colorOf(color: number): string {
   return color ? `#${color.toString(16).padStart(6, "0")}` : "#99aab5";
 }
 
-function RoleEditor({ client, screen, role }: { client: Client; screen: Screen; role: Role }) {
+function RoleEditor({ client, screen, community, role }: { client: Client; screen: Screen; community: Community; role: Role }) {
   const [permissions, setPermissions] = useLocal(role.permissions, screen.failures);
   const [hoist, setHoist] = useLocal(role.hoist, screen.failures);
   const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
@@ -975,6 +976,7 @@ function RoleEditor({ client, screen, role }: { client: Client; screen: Screen; 
         </>
       )}
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
+      <RolePlace client={client} screen={screen} community={community} role={role} />
       <Told fresh notice={screen.notice} />
       <p className="muted">A permission applies as soon as it is switched.</p>
       {(["General", "Text", "Voice"] as const).map((group) => (

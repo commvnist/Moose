@@ -5,7 +5,8 @@
 import { useEffect, useState } from "react";
 import { client } from "./session";
 import { full, time } from "./dates";
-import { P, act, can, type Community } from "./Manage";
+import { act, can, type Community } from "./Manage";
+import { P } from "./permissions";
 import { RemoveDialog, TimeoutDialog, deleting } from "./Moderate";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";

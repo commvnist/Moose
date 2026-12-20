@@ -663,6 +663,13 @@ fn a_synced_channel_follows_its_category_until_its_own_overwrite_is_set() {
         log.state.channel_viewers(room),
         BTreeSet::from([owner.id(), alice.id()])
     );
+    // What a role is shown to do is what those who hold only it can do.
+    for (holder, held) in [(&alice, staff), (&bob, EVERYONE)] {
+        assert_eq!(
+            log.state.role_permissions(held, room),
+            log.state.channel_permissions(&holder.id(), room, 0)
+        );
+    }
 
     // Letting Bob in on the channel itself copies the category's overwrites
     // first, so Staff keeps its access and the channel stops following.

@@ -10,7 +10,7 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 
-type Step = "recovery" | "call";
+type Step = "recovery" | "call" | "invite";
 
 const WORDS: Record<Step, { about: string; open: string }> = {
   recovery: {
@@ -18,12 +18,16 @@ const WORDS: Record<Step, { about: string; open: string }> = {
     open: "Show key",
   },
   call: { about: "Check that people can call each other here.", open: "Test a call" },
+  invite: { about: "Nobody else is here yet. Send someone a link to join.", open: "Invite…" },
 };
 
 /// What this device remembers of the card: until when it is put off, and
 /// the steps it has shown, so it can say how many there are.
 const KEPT = "comvoip.setup";
 const LATER_MS = 7 * 24 * 60 * 60 * 1000;
+/// How long a community is new: one its owner keeps to themself isn't
+/// unfinished for ever.
+const NEW_MS = 30 * 24 * 60 * 60 * 1000;
 
 function kept(): { until: number; steps: Step[] } {
   try {
@@ -44,7 +48,10 @@ function keep(next: { until: number; steps: Step[] }) {
 
 /// "Later" puts the card off for a week on this device. The recovery key
 /// stays at hand under Settings › Account meanwhile.
-export function SetupCard({ screen }: { screen: Screen }) {
+///
+/// Inviting people is a step for an owner still alone in a new community;
+/// `onInvite` opens its dialog.
+export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () => void }) {
   const [open, setOpen] = useState<Step | null>(null);
   const [{ until, steps }, setKept] = useState(kept);
   const voice =
@@ -54,6 +61,9 @@ export function SetupCard({ screen }: { screen: Screen }) {
   const left: Step[] = [];
   if (screen.recovery) left.push("recovery");
   if (voice) left.push("call");
+  const people = screen.view?.member ? (screen.view.community?.members.filter((m) => !m.bot) ?? []) : [];
+  const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
+  if (alone) left.push("invite");
   const step = left[0];
   const all = new Set([...(left.length > 0 ? steps : []), ...left]).size;
   const known = steps.join();
@@ -66,7 +76,8 @@ export function SetupCard({ screen }: { screen: Screen }) {
     keep(next);
     setKept(next);
   }, [now, known]);
-  if (!step || (until > Date.now() && !open)) return null;
+  // Counted on every page, offered on the community's own.
+  if (!step || (step === "invite" && !onInvite) || (until > Date.now() && !open)) return null;
   const later = () => {
     const next = { until: Date.now() + LATER_MS, steps };
     keep(next);
@@ -83,7 +94,7 @@ export function SetupCard({ screen }: { screen: Screen }) {
         )}
       </p>
       <p className="muted">{WORDS[step].about}</p>
-      <FormEnd quiet action={WORDS[step].open} onAction={() => setOpen(step)} cancel="Later" onCancel={later} />
+      <FormEnd quiet action={WORDS[step].open} onAction={() => (step === "invite" ? onInvite?.() : setOpen(step))} cancel="Later" onCancel={later} />
       {open === "recovery" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} onClose={() => setOpen(null)} />}
       {open === "call" && voice && <CallCheck host={screen.host} voice={voice} onClose={() => setOpen(null)} />}
     </section>

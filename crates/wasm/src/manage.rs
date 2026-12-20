@@ -152,6 +152,7 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// `{kind: "createRole", name, color?, permissions?, hoist?,
 /// mentionable?}`, `{kind: "editRole", role, name?, color?, permissions?,
 /// hoist?, mentionable?}`, `{kind: "deleteRole", role}`,
+/// `{kind: "moveRole", role, position}` (1 is just above @everyone),
 /// `{kind: "setMemberRoles", member, roles}`, `{kind: "setOverwrite",
 /// channel, role? | member?, allow, deny}`, `{kind: "unban", member}`,
 /// `{kind: "kick" | "ban", member, reason?}`, `{kind: "timeout", member,
@@ -236,6 +237,10 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         }),
         "deleteRole" => Change::DeleteRole(pb::DeleteRole {
             role: number(action, "role")?,
+        }),
+        "moveRole" => Change::MoveRole(pb::MoveRole {
+            role: number(action, "role")?,
+            position: u32::try_from(number(action, "position")?).map_err(|_| bad("position"))?,
         }),
         "setMemberRoles" => Change::SetMemberRoles(pb::SetMemberRoles {
             member: member(action)?,

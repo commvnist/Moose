@@ -1950,7 +1950,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             </section>
           ))}
         </nav>
-        <SetupCard screen={screen} />
+        <SetupCard screen={screen} onInvite={can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined} />
         <CallBar />
         <Me screen={screen} members={members} />
       </aside>

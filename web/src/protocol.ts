@@ -210,6 +210,8 @@ export type Request =
     }
   /// The test call is done with on the server shown.
   | { op: "callChecked" }
+  /// What someone with `role` and no other may do in each channel: `RoleSees`.
+  | { op: "viewAs"; role: number }
   /** Signs this browser in to an existing account by passkey (the page
    * runs the passkey prompt between start and finish) or by password. */
   | { op: "signInPasskeyStart" }
@@ -412,6 +414,7 @@ export type Action =
       mentionable?: boolean;
     }
   | { kind: "deleteRole"; role: number }
+  | { kind: "moveRole"; role: number; position: number }
   | { kind: "setMemberRoles"; member: string; roles: number[] }
   | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
   | { kind: "kick"; member: string; reason?: string }
@@ -699,6 +702,8 @@ export type Former = Pick<Member, "identity" | "address" | "name" | "nickname">;
 export function conversationChannel(view: View | null): Channel | null {
   return view?.community?.channels.find((c) => c.kind === "text" && (c.canView || view.removed)) ?? null;
 }
+
+export type RoleSees = { channel: number; permissions: number }[];
 
 export interface View {
   me: string;

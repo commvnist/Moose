@@ -762,6 +762,27 @@ impl Community {
         })
     }
 
+    /// What a member holding `role` and no other could do in one channel,
+    /// with nothing set for them alone.
+    pub fn role_permissions(&self, role: Id, channel: Id) -> Permissions {
+        let (Some(r), Some(c)) = (self.roles.get(&role), self.channels.get(&channel)) else {
+            return Permissions::NONE;
+        };
+        let overwrites = self.overwrites_of(c);
+        let get = |id| overwrites.get(&Subject::Role(id)).copied();
+        let held = role != EVERYONE;
+        permissions::in_channel(&Evaluation {
+            is_owner: false,
+            everyone: self.roles[&EVERYONE].permissions,
+            roles: held.then_some(r.permissions).into_iter().collect(),
+            everyone_overwrite: get(EVERYONE).unwrap_or_default(),
+            role_overwrites: held.then(|| get(role)).flatten().into_iter().collect(),
+            member_overwrite: Overwrite::default(),
+            timed_out: false,
+            unverified: false,
+        })
+    }
+
     /// Whether the verification level still holds a member back at `now`:
     /// they may read but not send, speak or share video. The owner and
     /// members holding any role are exempt. Under [`Verification::Wait`]

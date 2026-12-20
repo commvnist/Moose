@@ -2008,6 +2008,19 @@ impl Session {
         Value::from(list.unwrap_or_default()).to_string()
     }
 
+    /// What someone with `role` and no other may do in each channel, as a
+    /// JSON list of `{channel, permissions}`.
+    pub fn view_as(&self, role: f64) -> String {
+        let seen: Vec<Value> = self.engine.community().map_or_else(Vec::new, |c| {
+            let may = |id| c.role_permissions(role as u64, id).0;
+            c.channels
+                .keys()
+                .map(|&id| json!({"channel": id, "permissions": may(id)}))
+                .collect()
+        });
+        Value::Array(seen).to_string()
+    }
+
     /// The audit log in sentences, newest first, as JSON (see
     /// [`audit::read`]): the newest `limit` entries, of one
     /// `kind`, and done by or to `person` (hex) where those are given.

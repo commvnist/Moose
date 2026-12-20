@@ -1476,6 +1476,28 @@ label.toggle > span:not(.role-tag) {
   padding-right: var(--space-16);
 }
 
+.view-as li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-12);
+  padding: var(--space-4) 0;
+}
+
+/* Its two buttons go under its words where those would be squeezed. */
+.role-order .setting:has(> .row) > span {
+  flex: 1 1 18rem;
+}
+
+.view-as span {
+  flex: 1 0 45%;
+  overflow-wrap: anywhere;
+}
+
+.view-as small {
+  text-align: end;
+}
+
 /* The roles' column is too narrow for a button beside anything. */
 .dialog .role-list .add :is(.row, .actions) > button {
   flex: 1 1 0;

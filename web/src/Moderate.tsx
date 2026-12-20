@@ -4,7 +4,8 @@
 import { useEffect, useState } from "react";
 import { time } from "./dates";
 import { Client } from "./client";
-import { P, act, can, type Community } from "./Manage";
+import { act, can, type Community } from "./Manage";
+import { P } from "./permissions";
 import { FormEnd } from "./ui/FormEnd";
 import { Dialog } from "./ui/Dialog";
 import { Notice, Told, say } from "./ui/Notice";

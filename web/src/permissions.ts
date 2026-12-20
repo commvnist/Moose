@@ -21,6 +21,9 @@ export const P = {
   viewChannel: 1n << 16n,
   sendMessages: 1n << 17n,
   readMessageHistory: 1n << 18n,
+  manageMessages: 1n << 22n,
+  connect: 1n << 32n,
+  speak: 1n << 33n,
 } as const;
 
 export interface Permission {

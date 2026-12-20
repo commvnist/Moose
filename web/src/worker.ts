@@ -78,6 +78,7 @@ import { recentOf, remove, type Hands } from "./removal";
 import type {
   AuditEntry,
   AuditPage,
+  RoleSees,
   Action,
   Invite,
   CommunityCopies,
@@ -10777,6 +10778,8 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return deleted;
     }
+    case "viewAs":
+      return JSON.parse(engineOf(shown())!.view_as(request.role)) as RoleSees;
     case "audit": {
       const engine = engineOf(shown())!;
       const page = JSON.parse(engine.audit_log(request.person, request.kind, request.limit)) as AuditPage;

@@ -741,7 +741,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // "Later" puts what is left to do off for a week, across visits.
     const setup = owner.getByRole("region", { name: "Finish setting up" });
-    await expect(setup).toContainText("1 of 2");
+    await expect(setup).toContainText("1 of 3");
     await setup.getByRole("button", { name: "Later" }).click();
     await expect(setup).toHaveCount(0);
     await owner.reload();
@@ -754,7 +754,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.reload();
     await setup.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
     await owner.getByRole("button", { name: "I've saved it" }).click();
-    await expect(setup).toContainText("2 of 2");
+    await expect(setup).toContainText("2 of 3");
 
     // The owner checks that calls reach the server, with no microphone.
     // Closing it part way tests nothing and leaves no call behind.
@@ -779,11 +779,12 @@ test.describe.serial("a community from its setup link", () => {
     await expect(check.getByRole("status")).toHaveText("Calls work on this server.", { timeout: 30_000 });
     await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
     await check.getByRole("button", { name: "Done" }).click();
-    await expect(setup).toHaveCount(0);
+    // What is left until someone joins.
+    await expect(setup).toContainText("Nobody else is here yet");
     await dialogGone(owner);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(setup).toHaveCount(0);
+    await expect(setup.getByRole("button")).toHaveText(["Later", "Invite…"]);
 
     await owner.getByRole("button", { name: "Invite people" }).click();
     invite = await owner.getByLabel("Community invite link").inputValue();
