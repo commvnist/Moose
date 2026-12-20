@@ -197,8 +197,9 @@ doesn't exist.
 - **Notifications on a locked phone name no place** where this device has an
   app lock and "Show message text" is off.
 - **An account's first device goes by its real name,** such as "Chrome on
-  Windows", in your list of devices, where it was called "Browser". Accounts
-  made before keep that name.
+  Windows", where it was called "Browser". Like your other devices' names,
+  it is part of your public identity, which anyone who knows your address
+  can read. Accounts made before keep that name.
 - **Names show at once.** Who joins by a link made from now on sees what the
   channels are called straight away, and a new group shows its own name
   before anyone writes in it. The servers still can't read either.

@@ -2396,7 +2396,9 @@ pub async fn session_for_device(
     Ok(Json(SessionBody { token, name }))
 }
 
-/// The most characters in the name of a device newly listed here.
+/// The most characters in the name of a device newly listed through
+/// `PUT /v1/account/identity`. A document that comes with a sign-in isn't
+/// checked, so apps cut the names they show.
 const MAX_DEVICE_NAME: usize = 64;
 
 fn nameable(name: &str) -> bool {

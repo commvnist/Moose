@@ -12,6 +12,7 @@ import { ShortcutsList } from "./Keyboard";
 import { originOf, serverName } from "./links";
 import { Setting } from "./Manage";
 import { CustomEmojiSettings } from "./MessageParts";
+import { claimedName } from "./names";
 import { NotificationSettings } from "./notify";
 import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
 import { passwordProblem } from "./password";
@@ -404,7 +405,7 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
         {home.devices.map((d) => (
           <li key={d.device}>
             <span className="who">
-              <strong>{d.label || "Unnamed device"}</strong>
+              <strong>{claimedName(d.label) || "Unnamed device"}</strong>
               <small className="muted">
                 Added {date(d.issuedAt)}
                 {d.current ? " · This device" : ""}
@@ -418,12 +419,12 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
             {!d.current && (
               <button
                 className="icon-button small"
-                aria-label={`Remove ${d.label || "Unnamed device"}`}
+                aria-label={`Remove ${claimedName(d.label) || "Unnamed device"}`}
                 title="Remove device"
                 disabled={busy}
                 onClick={async () => {
                   const yes = await ask({
-                    title: `Remove ${d.label || "Unnamed device"} from your account?`,
+                    title: `Remove ${claimedName(d.label) || "Unnamed device"} from your account?`,
                     about: "It's signed out everywhere and deletes what it kept.",
                     act: "Remove",
                   });

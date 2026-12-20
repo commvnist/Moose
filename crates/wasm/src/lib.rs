@@ -183,12 +183,8 @@ pub fn new_identity(
     let identity = SigningKey::generate();
     let device = SigningKey::generate();
     let recovery = RecoveryKey::generate();
-    let certificate = issue_device_certificate(
-        &identity,
-        device.public(),
-        label,
-        (now_ms / 1000.0) as u64,
-    );
+    let certificate =
+        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
     let document = sign_document(
         &identity,
         &DocumentContent {

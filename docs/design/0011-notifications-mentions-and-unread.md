@@ -98,6 +98,7 @@ When the community is on Erin's home itself (a self-hoster's own users), the hom
 - Inbox items (friend requests, conversation invites) wake the recipient's devices at the home directly, kind `message`.
 - A changed password wakes the account's other devices at the home directly, kind `account`, whatever was pushed before it. No request can ask for this kind. An app from before it shows "New message".
 - A message marked `quiet` (`SendMessage`) wakes no device: the one by which a new group's names key travels, which no app shows.
+- The page keeps each wake token's place name for the service worker. With an app lock set and message text off it keeps none, and the notification names no place.
 
 **Gateway: a device's wake at a server.** A new request (`ClientFrame` request 50), on any space (the community, 0, or a conversation hosted or relayed here):
 
