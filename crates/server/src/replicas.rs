@@ -635,6 +635,7 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             f.fetch_at = Instant::now()
                 + match lack {
                     Some(Lack::There(_)) => every,
+                    Some(Lack::Later(wait)) => wait.max(Duration::from_secs(1)).min(every),
                     // Many take long to go through, even for nothing.
                     _ => FETCH_EVERY.min(every).max(began.elapsed() * 20),
                 };

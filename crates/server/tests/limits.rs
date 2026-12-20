@@ -412,6 +412,9 @@ enum Bad {
     Counted(&'static AtomicUsize),
     /// Sends a relay stream all but the end of the largest frame.
     HalfFrame(&'static AtomicUsize),
+    /// Refuses the first five requests for files for now, naming a second to
+    /// wait.
+    Busy(&'static AtomicUsize),
     /// Never answers a request for a file.
     NoFile,
 }
@@ -469,6 +472,17 @@ async fn passed_on(inbound: TcpStream, target: SocketAddr, bad: Bad) -> std::io:
                 asked.fetch_add(1, Ordering::SeqCst);
             }
             Bad::NoFile if line.contains("/blobs/") => continue,
+            Bad::Busy(asked)
+                if line.contains("/blobs/") && asked.fetch_add(1, Ordering::SeqCst) < 5 =>
+            {
+                let body = r#"{"code":"RATE_LIMITED","message":"Slow down.","reference":""}"#;
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\ncontent-length: {length}\r\n\r\n{body}"
+                );
+                to_client.lock().await.write_all(answer.as_bytes()).await?;
+                continue;
+            }
             Bad::HalfFrame(written) if line.contains("/listen") => {
                 let mut out = to_client.lock().await;
                 out.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2000000000\r\n\r\n")
@@ -523,6 +537,26 @@ async fn with_bad_and(
         front(listener, server.addr, *bad);
     }
     all
+}
+
+/// A copy asks again for a file soon after its hub, asked for too much for
+/// now, says when.
+#[tokio::test]
+async fn a_file_its_hub_refuses_for_now_is_asked_for_again_when_it_says() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let all = with_bad(&[Bad::Busy(&ASKED)]).await;
+    let (m, b) = (&all[1], &all[2]);
+    let chat = conversation(m, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    until_kept(&mut bob, "m0.example", chat.space, &chat.root).await;
+    message_with_file(m, &chat).await;
+    until("the copy having the file", || async {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blobs WHERE complete)")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
 }
 
 /// A conversation lands where its move says though the old server never

@@ -1411,6 +1411,10 @@ impl From<PullError> for Copying {
     fn from(e: PullError) -> Self {
         match e {
             PullError::Unreachable(e) => Copying::Unreachable(e),
+            // Too much was asked of it for now: it gives the rest later.
+            PullError::Refused { ref code, .. } if code == "RATE_LIMITED" => {
+                Copying::Unreachable(e.to_string())
+            }
             refused @ PullError::Refused { .. } => Copying::Refused(refused.to_string()),
         }
     }
@@ -2537,7 +2541,18 @@ pub(crate) enum Lack {
     Here(&'static str),
     /// Its hub didn't give it, though it answers otherwise.
     There(String),
+    /// Too much was asked of its hub for now: what the copy lacks is asked
+    /// for again after this long.
+    Later(Duration),
 }
+
+/// How long a hub that was asked for too much is left alone where it names
+/// no time.
+const LATER: Duration = Duration::from_secs(10);
+/// The longest [`fetch_lacking`] waits for such hubs before it asks again,
+/// and how often it goes round in its hour.
+const MAX_LATER: Duration = Duration::from_secs(60);
+const FETCH_ROUNDS: usize = 10;
 
 impl Lack {
     /// What a copy comes to that its move doesn't name yet: its hub still
@@ -2547,6 +2562,9 @@ impl Lack {
         match self {
             Lack::Here(reason) => Copying::TooLarge(reason),
             Lack::There(why) => Copying::Unreachable(why),
+            Lack::Later(wait) => Copying::Unreachable(format!(
+                "too much was asked of it for now; it gives more in {wait:?}"
+            )),
         }
     }
 }
@@ -2586,6 +2604,9 @@ pub(crate) async fn fetch_missing(
             };
             if let Some(why) = fetched {
                 tracing::debug!(?why, from = %source.from, space = source.id, message = blob.message, "a copied message still lacks one of its files");
+                if let Lack::Later(_) = why {
+                    return Ok(Some(why));
+                }
                 lack = Some(why);
             }
         }
@@ -2646,6 +2667,12 @@ async fn fetch_file(
             app.media.not_missing(source.id, &blob.id).await?;
             return Ok(None);
         }
+        Err(PullError::Refused {
+            code, retry_after, ..
+        }) if code == "RATE_LIMITED" => {
+            let wait = retry_after.map_or(LATER, Duration::from_secs);
+            return Ok(Some(Lack::Later(wait)));
+        }
         Err(e @ PullError::Refused { .. }) => return Ok(Some(Lack::There(e.to_string()))),
         // A conversation whose move names this server isn't kept closed for
         // a file its hub takes too long over.
@@ -2695,46 +2722,73 @@ async fn given_way(
 /// the server they came from: one that failed over holds what its replica
 /// lacked, and one that moved what was sent just before it and found no
 /// room. Their old hub keeps them for a week after it learns of the move.
-/// Each space once an hour, by one process.
+/// Each space once an hour, by one process; where the old server was asked
+/// for too much for now, again once the others had their turn.
 pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
-    for id in app.media.hosted_lacking().await? {
-        let claimed: Option<(String, i64)> = sqlx::query_as(
-            "UPDATE spaces SET progress_at = now() WHERE id = $1 AND landed AND moved_from IS NOT NULL
-               AND (progress_at IS NULL OR progress_at < now() - interval '50 minutes')
-             RETURNING moved_from, moved_space",
-        )
-        .bind(id)
-        .fetch_optional(&app.pool)
-        .await?;
-        let Some((from, space)) = claimed else {
-            continue;
-        };
-        let from = Host::parse(&from)
-            .map_err(|_| ServerError::Corrupt(format!("space {id} came from a bad domain")))?;
-        let source = Source {
-            id: u(id),
-            from,
-            space: u(space),
-            copier: [0; 16],
-            replica: false,
-            grant: None,
-            // Another conversation's files never wait for a slow hub's.
-            visit: Some(Visit::new(Pace::Slow, Vec::new())),
-        };
-        match fetch_missing(app, &source, None, 0, u64::MAX).await {
-            Ok(None) => {
-                tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
-            }
-            Ok(Some(why)) => {
-                tracing::warn!(?why, from = %source.from, space = id, "a conversation hosted here still lacks files its old server has; trying again in an hour");
-            }
-            Err(Copying::Server(e)) => return Err(e),
-            Err(e) => {
-                tracing::warn!(error = %e, from = %source.from, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");
+    let mut ids = app.media.hosted_lacking().await?;
+    for _ in 0..FETCH_ROUNDS {
+        let (mut later, mut wait) = (Vec::new(), LATER);
+        for id in ids {
+            if let Some(named) = fetch_hosted(app, id).await? {
+                later.push(id);
+                wait = wait.max(named.min(MAX_LATER));
             }
         }
+        if later.is_empty() {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        ids = later;
     }
     Ok(())
+}
+
+/// [`fetch_lacking`] for space `id`; how long its old server wants to be
+/// left alone before it gives more, if it does.
+async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerError> {
+    let claimed: Option<(String, i64)> = sqlx::query_as(
+        "UPDATE spaces SET progress_at = now() WHERE id = $1 AND landed AND moved_from IS NOT NULL
+           AND (progress_at IS NULL OR progress_at < now() - interval '50 minutes')
+         RETURNING moved_from, moved_space",
+    )
+    .bind(id)
+    .fetch_optional(&app.pool)
+    .await?;
+    let Some((from, space)) = claimed else {
+        return Ok(None);
+    };
+    let from = Host::parse(&from)
+        .map_err(|_| ServerError::Corrupt(format!("space {id} came from a bad domain")))?;
+    let source = Source {
+        id: u(id),
+        from,
+        space: u(space),
+        copier: [0; 16],
+        replica: false,
+        grant: None,
+        // Another conversation's files never wait for a slow hub's.
+        visit: Some(Visit::new(Pace::Slow, Vec::new())),
+    };
+    match fetch_missing(app, &source, None, 0, u64::MAX).await {
+        Ok(None) => {
+            tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
+        }
+        Ok(Some(Lack::Later(wait))) => {
+            sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1")
+                .bind(id)
+                .execute(&app.pool)
+                .await?;
+            return Ok(Some(wait));
+        }
+        Ok(Some(why)) => {
+            tracing::warn!(?why, from = %source.from, space = id, "a conversation hosted here still lacks files its old server has; trying again in an hour");
+        }
+        Err(Copying::Server(e)) => return Err(e),
+        Err(e) => {
+            tracing::warn!(error = %e, from = %source.from, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");
+        }
+    }
+    Ok(None)
 }
 
 /// The member of this server's community copy `id` is charged to, if one is.

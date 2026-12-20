@@ -577,7 +577,7 @@ impl Peers {
     /// same fetch rules as cards: HTTPS to a public address (or the origin
     /// `COMVOIP_PEER_ORIGINS` names), no redirects. The whole
     /// call (connecting, the answer and its body) has `timeout`; a body
-    /// past `max_bytes` fails it. Answers the status and the body.
+    /// past `max_bytes` fails it.
     pub async fn get(
         &self,
         domain: &Host,
@@ -586,7 +586,7 @@ impl Peers {
         grant: Option<&str>,
         timeout: Duration,
         max_bytes: usize,
-    ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+    ) -> Result<Answer, String> {
         let (client, url) = self.locate(domain, path);
         let mut request = client.get(&url).header(crate::peer::HEADER, signature);
         if let Some(grant) = grant {
@@ -661,7 +661,7 @@ impl Peers {
         path: &str,
         timeout: Duration,
         max_bytes: usize,
-    ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+    ) -> Result<Answer, String> {
         let (client, url) = self.locate(domain, path);
         body_within(client.get(&url).timeout(timeout), &url, max_bytes).await
     }
@@ -669,7 +669,8 @@ impl Peers {
     async fn read(&self, domain: &Host) -> Result<Card, String> {
         let path = "/.well-known/comvoip/server";
         let (client, url) = self.locate(domain, path);
-        let (status, body) = body_within(client.get(&url), &url, CARD_MAX_BYTES).await?;
+        let Answer { status, body, .. } =
+            body_within(client.get(&url), &url, CARD_MAX_BYTES).await?;
         if status != reqwest::StatusCode::OK {
             return Err(format!("{url} answered {status}"));
         }
@@ -688,14 +689,34 @@ impl Peers {
     }
 }
 
-/// Sends `request` to `url`: the status and the body, failing past
-/// `max_bytes`.
+/// The most another server's refusal may take.
+const REFUSAL_BYTES: usize = 4096;
+
+/// What another server answered.
+pub struct Answer {
+    pub status: reqwest::StatusCode,
+    /// `Retry-After`, in seconds, if it named one.
+    pub retry_after: Option<u64>,
+    pub body: Vec<u8>,
+}
+
+/// Sends `request` to `url`, failing past `max_bytes` of body.
 async fn body_within(
     request: reqwest::RequestBuilder,
     url: &str,
     max_bytes: usize,
-) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+) -> Result<Answer, String> {
     let mut response = request.send().await.map_err(|e| e.to_string())?;
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|wait| wait.to_str().ok()?.parse().ok());
+    // Why it refuses may take more than the small file asked for.
+    let max_bytes = if response.status().is_success() {
+        max_bytes
+    } else {
+        max_bytes.max(REFUSAL_BYTES)
+    };
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
         if body.len() + chunk.len() > max_bytes {
@@ -703,7 +724,11 @@ async fn body_within(
         }
         body.extend_from_slice(&chunk);
     }
-    Ok((response.status(), body))
+    Ok(Answer {
+        status: response.status(),
+        retry_after,
+        body,
+    })
 }
 
 #[cfg(test)]
