@@ -604,6 +604,10 @@ const DRAFTS = ["drafts", "drafts@2"] as const;
 /// the mark of the account they go with: beside another (one an app saved
 /// that doesn't know them) they are out of date and are dropped.
 const UNKEPT = ["unkept", "unkept@2"] as const;
+/// Before the name a record had, and its mark: one that didn't open, kept as
+/// it was. Nothing takes its place, and only forgetting the account or
+/// erasing the device deletes it.
+const ASIDE = "unopened";
 /// One tab at a time changes the drafts, each only its own.
 const DRAFTS_LOCK = "comvoip-drafts";
 
@@ -769,7 +773,7 @@ export class Store {
     // device still opens.
     const seen = id
       ? ((
-          await this.read<Auths>(AUTHS).catch((error: unknown) => {
+          await this.read<Auths>([AUTHS]).catch((error: unknown) => {
             console.error("comvoip: the lock's kept proofs didn't open; wrong tries told again:", error);
             return null;
           })
@@ -828,7 +832,7 @@ export class Store {
     auths: { pin?: Uint8Array; passkey?: Uint8Array },
     seen?: { id: string; failures: number },
   ): Promise<void> {
-    const kept = (await this.read<Auths>(AUTHS)) ?? {};
+    const kept = (await this.read<Auths>([AUTHS])) ?? {};
     const next: Auths = { ...kept, ...(seen ? { seen } : {}) };
     for (const kind of ["pin", "passkey"] as const) {
       const auth = auths[kind];
@@ -862,12 +866,15 @@ export class Store {
       "encrypt",
       "decrypt",
     ]);
-    await this.exclusive(async () => {
-      // Only if no other tab set a lock meanwhile.
-      await this.guarded(null, (s) => s.put(lock, "lock"));
-      this.lock = lock;
-      this.key = key;
-    });
+    // Not between another tab's reading of the drafts and its writing.
+    await navigator.locks.request(DRAFTS_LOCK, () =>
+      this.exclusive(async () => {
+        // Only if no other tab set a lock meanwhile.
+        await this.guarded(null, (s) => s.put(lock, "lock"));
+        this.lock = lock;
+        this.key = key;
+      }),
+    );
     await this.rekey(key, history);
     await this.noteAuths(auths);
   }
@@ -932,7 +939,7 @@ export class Store {
       const device = lock.ways.find((w): w is DeviceWay => w.kind === "device")!;
       key = await unwrapUnder(device.key, device.wrap, true);
     }
-    const kept = await this.read<Auths>(AUTHS);
+    const kept = await this.read<Auths>([AUTHS]);
     const auths: { pin?: Uint8Array<ArrayBuffer>; passkey?: Uint8Array<ArrayBuffer> } = {};
     if (current) auths[current.kind] = await authOf(current.secret);
     let ways: Way[] = [];
@@ -1028,14 +1035,13 @@ export class Store {
     const lock = this.lock!;
     const old = lock.rekeying!;
     const queued = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(QUEUED.account));
-    const beside = queued && (await unseal<Beside>(old, queued).catch(() => undefined));
+    const beside = queued && (await unseal<Beside>(old, queued).catch(() => null));
     let account: { was: string; now: string } | null = null;
     for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS, UNKEPT]) {
       const sealed = await call<Sealed | Unkept | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch((error: unknown) => {
-          // Not readable under either key (not ours): nothing to carry over.
-          console.error(`comvoip: ${before} didn't open while re-keying; dropped:`, error);
+          console.error(`comvoip: ${before} didn't open while re-keying; set aside:`, error);
           return undefined;
         });
         const again: Sealed | Unkept | null = value === undefined ? null : await seal(key, value);
@@ -1049,15 +1055,21 @@ export class Store {
             ? await seal(key, { ...beside, after: mark(again) } satisfies Beside)
             : null;
         await this.guarded(lock.generation, (s) => {
+          const now = s.get(before);
           // A newer value written under the new key since stays.
           const kept = s.get(after);
           kept.onsuccess = () => {
-            if (kept.result === undefined && again) {
+            // Deleted since it was read: it isn't brought back.
+            if (!now.result || mark(now.result as Sealed) !== mark(sealed)) return;
+            if (!again) s.put(sealed, aside(before, sealed));
+            else if (kept.result === undefined) {
               s.put(again, after);
               if (texts) s.put(texts, QUEUED["account@2"]);
             }
             s.delete(before);
-            if (before === "account") s.delete(QUEUED.account);
+            if (before !== "account") return;
+            if (queued && beside === null) s.put(queued, aside(QUEUED.account, queued));
+            s.delete(QUEUED.account);
           };
           return kept;
         });
@@ -1074,26 +1086,17 @@ export class Store {
   }
 
   async load(): Promise<Saved | SavedV1 | null> {
-    return this.read<Saved | SavedV1>(this.account());
+    return this.read<Saved | SavedV1>(ACCOUNT);
   }
 
   /// The texts queued since what `load` reads was saved. None where another
   /// version of the app saved since: it knows nothing of them, and they are
   /// older than what it saved.
   async loadQueued(): Promise<QueuedText[]> {
-    const name = this.account();
-    const [saved, queued] = await Promise.all(
-      [name, QUEUED[name]].map((n) => call<Sealed | undefined>(this.db, "readonly", (s) => s.get(n))),
-    );
-    if (!saved || !queued) return [];
-    try {
-      const beside = await unseal<Beside>(this.key!, queued);
-      return beside.after === mark(saved) ? beside.texts : [];
-    } catch (error) {
-      // Better without these texts than without the account.
-      console.error("comvoip: the texts kept beside the account can't be read:", error);
-      return [];
-    }
+    const beside = await this.take<Beside>([QUEUED.account, QUEUED["account@2"]]);
+    if (!beside) return [];
+    const saved = await this.exclusive(() => this.peek([this.account()]));
+    return saved[0] && beside.value.after === mark(saved[0]) ? beside.value.texts : [];
   }
 
   /// Saves the account, and `texts` and what `by` changes beside it in the
@@ -1206,7 +1209,7 @@ export class Store {
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
       for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, ...UNKEPT, "lock"]) s.delete(name);
-      return s.count();
+      return s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
     });
     this.lock = null;
     this.history?.end();
@@ -1220,7 +1223,7 @@ export class Store {
   /// The device a sign-in in progress made, kept until one succeeds so a
   /// reload between attempts doesn't make another.
   async loadSigningIn<T>(): Promise<T | null> {
-    return this.read<T>(this.lock ? SIGNING_IN[1] : SIGNING_IN[0]);
+    return this.read<T>(SIGNING_IN);
   }
 
   async saveSigningIn(value: unknown | null): Promise<void> {
@@ -1232,21 +1235,12 @@ export class Store {
     }
   }
 
-  /// What `of` left written and unsent. What doesn't open is nothing: a
-  /// lock set by an app that doesn't know it leaves it under a key gone.
+  /// What `of` left written and unsent. Throws where that can't be told, so
+  /// that what is kept isn't taken for nothing and written over.
   async written(of: string): Promise<Written> {
-    const old = this.lock?.rekeying;
-    try {
-      let kept = await this.read<KeptDrafts>(DRAFTS[this.lock ? 1 : 0]);
-      if (!kept && old) {
-        const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(DRAFTS[0]));
-        kept = sealed ? await unseal<KeptDrafts>(old, sealed) : null;
-      }
-      if (kept?.of === of) return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {}, gone: kept.gone ?? {} };
-    } catch (error) {
-      console.error("comvoip: the drafts kept here didn't open:", error);
-    }
-    return { drafts: {}, unsent: {}, gone: {} };
+    const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
+    if (kept?.of !== of) return { drafts: {}, unsent: {}, gone: {} };
+    return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {}, gone: kept.gone ?? {} };
   }
 
   /// Keeps `changes`. The others stay as another tab may have left them.
@@ -1316,20 +1310,88 @@ export class Store {
   }
 
   private async unkept(): Promise<Unwritten[]> {
-    const at = this.lock ? 1 : 0;
-    const rest = await call<Unkept | undefined>(this.db, "readonly", (s) => s.get(UNKEPT[at]));
-    const account = rest && (await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(ACCOUNT[at])));
-    if (!rest || !account || mark(account) !== rest.of) return [];
-    this.carrying = rest.of;
-    return unseal<Unwritten[]>(this.key!, rest).catch((error: unknown) => {
-      console.error("comvoip: the messages saved with the account didn't open:", error);
-      return [];
+    const unkept = await this.take<Unwritten[]>(UNKEPT);
+    if (!unkept) return [];
+    const [account] = await this.exclusive(() => this.peek([this.account()]));
+    const { of } = unkept.sealed as Unkept;
+    if (!account || mark(account) !== of) return [];
+    this.carrying = of;
+    return unkept.value;
+  }
+
+  /// Opens what is kept under `names` (before a first lock, and after it),
+  /// null where there is nothing. Throws where the newest doesn't open.
+  private async read<T>(names: Names): Promise<T | null> {
+    const { value, failed } = await this.exclusive(() => this.opened<T>(names));
+    const lost = failed.find((f) => f.newest);
+    if (lost) throw lost.error;
+    return value?.value ?? null;
+  }
+
+  /// As `read`, for what the app goes on without: what doesn't open is set
+  /// aside as it is first, so that no write takes its place.
+  private take<T>(names: Names): Promise<Opened<T> | null> {
+    return this.exclusive(async () => {
+      const { value, failed } = await this.opened<T>(names);
+      if (failed.length > 0) {
+        await this.guarded(this.lock?.generation ?? null, (s) => {
+          for (const { name, sealed, error } of failed) {
+            console.error(`comvoip: ${name} didn't open; set aside:`, error);
+            s.put(sealed, aside(name, sealed));
+            const now = s.get(name);
+            now.onsuccess = () => {
+              if (now.result && mark(now.result as Sealed) === mark(sealed)) s.delete(name);
+            };
+          }
+          return s.count();
+        });
+      }
+      return value;
     });
   }
 
-  private async read<T>(name: string): Promise<T | null> {
-    const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(name));
-    return sealed ? unseal<T>(this.key!, sealed) : null;
+  /// What is kept under `names`, the newer first, and what there doesn't
+  /// open. Only in this tab's order (`exclusive`): the lock, which says the
+  /// name, and the key then change together, and neither meanwhile. Throws
+  /// `StaleKey` where another tab set a lock: it moved what was here.
+  private async opened<T>(names: Names): Promise<{ value: Opened<T> | null; failed: Unopened[] }> {
+    if (!this.key) throw new Error("This device is locked.");
+    const [first, second] = names;
+    const places: [string, CryptoKey | undefined][] = [[(this.lock && second) ?? first, this.key]];
+    // While what the old key sealed is being sealed again, both are used.
+    if (this.lock && second) places.push([first, this.lock.rekeying]);
+    const kept = await this.peek(places.map(([name]) => name));
+    let value: Opened<T> | null = null;
+    const failed: Unopened[] = [];
+    for (const [i, [name, key]] of places.entries()) {
+      const sealed = kept[i];
+      if (!sealed) continue;
+      try {
+        if (!key) throw new Error("The key it was sealed under is gone.");
+        const opened = await unseal<T>(key, sealed);
+        value ??= { value: opened, sealed };
+      } catch (error) {
+        failed.push({ name, sealed, error, newest: !value && failed.length === 0 });
+      }
+    }
+    return { value, failed };
+  }
+
+  /// The records of `names` as they are kept, read at once, only while the
+  /// lock is the one this tab knows.
+  private peek(names: readonly string[]): Promise<(Sealed | undefined)[]> {
+    const generation = this.lock?.generation ?? null;
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(STORE, "readonly");
+      const store = tx.objectStore(STORE);
+      const lock = store.get("lock") as IDBRequest<Lock | undefined>;
+      const kept = names.map((name) => store.get(name) as IDBRequest<Sealed | undefined>);
+      tx.oncomplete = () => {
+        if ((lock.result?.generation ?? null) !== generation) reject(new StaleKey());
+        else resolve(kept.map((k) => k.result));
+      };
+      tx.onabort = () => reject(tx.error ?? new Error("storage read aborted"));
+    });
   }
 
   private write(name: () => string, value: unknown): Promise<void> {
@@ -1339,6 +1401,11 @@ export class Store {
     });
   }
 
+  /// Runs `job` after those before it, in this tab's order. A job never
+  /// waits for the history: there a deletion waits for `carry`, which takes
+  /// its turn here, so each would wait for the other. That is why `rekey`
+  /// has the history sealed again outside this order. Nor does a job ask
+  /// for `DRAFTS_LOCK`, whose holder may be waiting for its turn.
   private exclusive<T>(job: () => Promise<T>): Promise<T> {
     const done = this.turn.then(job);
     this.turn = done.catch(() => undefined);
@@ -1384,6 +1451,28 @@ interface Beside {
 /// each time, by every version of the app.
 function mark(sealed: Sealed): string {
   return sealed.iv.join();
+}
+
+/// Where `sealed`, kept under `name`, goes when it doesn't open.
+function aside(name: string, sealed: Sealed): string {
+  return `${ASIDE}/${name}/${mark(sealed)}`;
+}
+
+/// The names of one record: before a first lock and after it, or its only
+/// one.
+type Names = readonly [string, string?];
+
+interface Opened<T> {
+  value: T;
+  sealed: Sealed;
+}
+
+interface Unopened {
+  name: string;
+  sealed: Sealed;
+  error: unknown;
+  /// Whether no newer one was kept.
+  newest: boolean;
 }
 
 /// What goes with the account whose mark is `of`.
@@ -1568,6 +1657,7 @@ export class History {
       }),
       db,
       key,
+      generation,
     );
     if (catchUp) index.catchUp();
     return new History(db, key, generation, onStale, limit, index);
@@ -1602,7 +1692,7 @@ export class History {
       });
       await this.resealAll(previous);
       // The index was sealed under the key before: it is made again.
-      await this.index.reset(key);
+      await this.index.reset(key, generation);
       if (this.live) this.index.catchUp();
     });
   }
@@ -2226,6 +2316,8 @@ class SearchIndex {
     private db: IDBDatabase,
     private history: IDBDatabase,
     private key: CryptoKey,
+    /// The lock's generation `key` goes with (null: no lock).
+    private generation: string | null,
   ) {}
 
   /// Messages kept or kept again under `k`; `replaced` where one was kept
@@ -2263,9 +2355,10 @@ class SearchIndex {
 
   /// Drops the whole index, to be made again under `key` from the kept
   /// messages (all sealed under it now) when `catchUp` next runs.
-  reset(key: CryptoKey): Promise<void> {
+  reset(key: CryptoKey, generation: string): Promise<void> {
     return navigator.locks.request(SEARCH_LOCK, async () => {
       this.key = key;
+      this.generation = generation;
       await transaction(this.db, "readwrite", async (tx) => {
         tx.objectStore(CHUNKS).clear();
         tx.objectStore(STATE).clear();
@@ -2283,6 +2376,7 @@ class SearchIndex {
   catchUp(starting = true) {
     void navigator.locks
       .request(SEARCH_LOCK, async () => {
+        if (await this.stale()) return true;
         let progress = await this.progress();
         if (progress && starting && (await this.seen()) !== (await this.bytes())) progress = undefined;
         if (!progress) {
@@ -2370,6 +2464,7 @@ class SearchIndex {
   private change(what: string, job: (progress: Progress) => Promise<void>): Promise<void> {
     return navigator.locks
       .request(SEARCH_LOCK, async () => {
+        if (await this.stale()) return;
         const progress = await this.progress();
         // Not yet begun (or failed): the next start makes it from scratch.
         if (!progress) return;
@@ -2380,6 +2475,13 @@ class SearchIndex {
         console.error(`comvoip: couldn't ${what} for search; the index is made again at the next start:`, error);
         await transaction(this.db, "readwrite", async (tx) => tx.objectStore(STATE).delete(PROGRESS)).catch(() => {});
       });
+  }
+
+  /// Whether another tab sealed the kept messages under a key this one
+  /// lacks. It would take them for none and index them as done.
+  private async stale(): Promise<boolean> {
+    const kept = await transaction(this.history, "readonly", (tx) => request<string | undefined>(tx.objectStore(META).get(GENERATION)));
+    return kept !== undefined && kept !== this.generation;
   }
 
   /// The bytes the kept messages take now.
