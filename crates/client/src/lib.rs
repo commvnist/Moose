@@ -6509,6 +6509,11 @@ impl Engine {
         let channel = m.channel;
         let slot = self.slot_of(channel);
         let newest = slot.map_or(0, |s| self.slot_newest(s));
+        let me = self.identity();
+        let may_read_history = self.community.as_ref().is_some_and(|c| {
+            c.channel_permissions(&me, channel, self.now)
+                .contains(Permissions::READ_MESSAGE_HISTORY)
+        });
         // A group that doesn't carry the channel yet (it moved in, and the
         // group's commit after the move hasn't come) opens nothing of it.
         let group = slot
@@ -6529,6 +6534,18 @@ impl Engine {
             // under a log head it hasn't replayed: wait for the group.
             Err(EncryptionError::BehindLog) => Err(true),
             Err(EncryptionError::NoEpochKey(e)) if e > group.epoch() => Err(true),
+            // Sealed before the group took this device in: left unseen for
+            // the history asked for then, which gets its key by keyring.
+            // That page leaves out replies in threads, so one is told as
+            // missed. A control message is shown to nobody: none is missed.
+            Err(EncryptionError::NoEpochKey(e))
+                if (m.control || (may_read_history && m.thread == 0))
+                    && group
+                        .oldest_key_epoch(channel)
+                        .is_some_and(|oldest| e < oldest) =>
+            {
+                return;
+            }
             // The server accepted it at the group's epoch then; a commit
             // ordered after it has since moved this device on.
             Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {

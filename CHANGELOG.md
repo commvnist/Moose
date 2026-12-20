@@ -42,6 +42,13 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   had, or took them for never having gone. Both the server and the members'
   apps need this version. Someone already stuck has to be removed and
   added again once they have it.
+- **A device just added reads what was said while it waited.** A message
+  sent in the second or so before a person's second device could read a
+  channel stayed missing there for good, with "A message couldn't be
+  opened". A channel's own messages are now read with its history, by
+  whoever may read that. A reply in a thread or under a forum post is
+  still missed, and the app still says so. Only the waiting device's app
+  needs this version.
 
 ## [0.5.1] - 2026-12-19
 

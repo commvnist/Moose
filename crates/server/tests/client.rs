@@ -135,6 +135,9 @@ struct Double {
     hold_claims: bool,
     /// The requests held back.
     held: Vec<Vec<u8>>,
+    /// Notices that a group is behind the log, or that a device can be
+    /// added to one, never reach it.
+    drop_group_behind: bool,
     /// New log entries are never announced.
     drop_entry_events: bool,
     /// The texts and log entries the home relays from the hub arrive
@@ -177,6 +180,7 @@ impl Double {
             Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
                 pb::event::Event::EntryAppended(entry) if hidden(entry) => return None,
                 pb::event::Event::EntryAppended(_) if self.drop_entry_events => return None,
+                pb::event::Event::GroupBehind(_) if self.drop_group_behind => return None,
                 pb::event::Event::Message(m) if self.drop_control && m.control => return None,
                 pb::event::Event::Message(m) => {
                     if !m.control {
@@ -3554,11 +3558,14 @@ async fn bobs_phone_comes_back(committed: bool, running: bool) {
         invite_code: b"again".to_vec(),
     };
     let mut laptop = Peer::connect(&server, laptop_keys(), again).await;
-    laptop.run_for(Duration::from_secs(1)).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
     let mut phone = phone;
     if let Some(phone) = &mut phone {
         // Its packages gone, it is added once it publishes others, for
-        // which the server has it connect again.
+        // which the server has it connect again. The owner, who hasn't
+        // heard that it can, says something first.
+        owner_peer.send(general, "laptop back").await;
+        owner_peer.double.drop_group_behind = true;
         phone.run_through_closes(Duration::from_secs(1)).await;
     }
     owner_peer.send(general, "bob again").await;
@@ -3567,11 +3574,81 @@ async fn bobs_phone_comes_back(committed: bool, running: bool) {
         Some(phone) => phone,
         None => Peer::connect(&server, phone_keys(), Intent::SignIn).await,
     };
-    alongside(&mut owner_peer, phone.run_for(Duration::from_secs(2))).await;
+    let got = alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.text(general, "bob again")),
+    )
+    .await;
+    assert!(got.history);
     owner_peer.send(general, "both").await;
     alongside(&mut owner_peer, laptop.text(general, "both")).await;
     alongside(&mut owner_peer, phone.text(general, "both")).await;
     alongside(&mut owner_peer, phone.send(general, "from the phone")).await;
+    assert!(!phone.heard("bob again"), "shown twice");
+    assert!(!told_unopened(&phone), "{:?}", phone.events);
+}
+
+/// Whether `peer` was told that a message couldn't be opened.
+fn told_unopened(peer: &Peer) -> bool {
+    let told = |e: &Event| matches!(e, Event::Failed { message, .. } if message.contains("couldn't be opened"));
+    peer.events.iter().any(told)
+}
+
+/// The owner says "meanwhile", in a thread if `reply`, while Bob's phone is
+/// connected and waits to be added, with Read Message History denied unless
+/// `history`. Whether the phone, once added, shows it, and whether it says
+/// that a message couldn't be opened.
+async fn said_while_a_phone_waits(history: bool, reply: bool) -> (bool, bool) {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    if !history {
+        let (mut admin, _) = Client::login(&server, &owner).await;
+        let deny = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(general)),
+            subject: Some(pb::set_overwrite::Subject::Role(
+                comvoip_core::community::EVERYONE,
+            )),
+            allow: 0,
+            deny: comvoip_core::permissions::Permissions::READ_MESSAGE_HISTORY.0,
+        });
+        let entry = admin.entry(&owner.identity, deny).await;
+        admin.submit(entry).await.unwrap();
+    }
+    let bob = Person::new();
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
+    let laptop_keys = keys_for(&bob, &bob.device, document.clone());
+    let mut laptop = Peer::connect(&server, laptop_keys, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    // The owner speaks before hearing that the phone can be added; the
+    // laptop then adds it.
+    let now = owner_peer.clock();
+    owner_peer.engine.send_text(general, "before", now);
+    let root = root_of(&owner_peer.text(general, "before").await);
+    owner_peer.double.drop_group_behind = true;
+    let phone_keys = keys_for(&bob, &phone_key, document);
+    let mut phone = Peer::connect(&server, phone_keys, Intent::SignIn).await;
+    phone.run_for(Duration::from_secs(1)).await;
+    let (now, thread) = (owner_peer.clock(), reply.then_some(root));
+    owner_peer
+        .engine
+        .send_placed(general, thread, "", "meanwhile", vec![], now);
+    owner_peer.text(general, "meanwhile").await;
+    alongside(&mut laptop, phone.ready(general)).await;
+    alongside(&mut laptop, phone.run_for(Duration::from_secs(2))).await;
+    (phone.heard("meanwhile"), told_unopened(&phone))
+}
+
+#[tokio::test]
+async fn what_is_said_while_a_new_device_waits_to_be_added_is_read_once_it_is() {
+    assert_eq!(said_while_a_phone_waits(true, false).await, (true, false));
+}
+
+#[tokio::test]
+async fn what_no_history_brings_to_a_device_that_waited_is_told_as_missed() {
+    for (history, reply) in [(true, true), (false, false)] {
+        let seen = said_while_a_phone_waits(history, reply).await;
+        assert_eq!(seen, (false, true), "history: {history}, reply: {reply}");
+    }
 }
 
 #[tokio::test]
