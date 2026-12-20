@@ -3164,6 +3164,57 @@ async fn a_device_whose_sign_in_ended_or_that_was_removed_gives_no_new_address()
     assert_eq!(sign_in(away(5)).await, here);
 }
 
+/// The log here knows Alice, but no document of hers is stored: as after
+/// her community moved here from another server.
+#[tokio::test]
+async fn an_invite_makes_no_account_for_an_identity_with_a_recovery_key_the_log_does_not_know() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let forget = async || {
+        sqlx::query("DELETE FROM identities WHERE identity_key = $1")
+            .bind(alice.id().to_vec())
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    };
+    forget().await;
+    let other = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::generate(),
+    };
+    let address = format!("alice@{DOMAIN}");
+    let sign_up = async |document: pb::Signed| {
+        password_register_with(
+            &http,
+            "alice",
+            "pw",
+            invite_admission(b"welcome"),
+            moved_account(&document, "keys/vault"),
+        )
+        .await
+    };
+    let refused = sign_up(document_listing(&other, &address, 9, &[], &other.recovery)).await;
+    assert_ne!(refused.status, 200, "{refused:?}");
+    // One older than the log's is no account's document either.
+    let stale = sign_up(document_listing(&alice, &address, 1, &[], &alice.recovery)).await;
+    assert_eq!(
+        (stale.status, stale.code()),
+        (400, "MALFORMED"),
+        "{stale:?}"
+    );
+    let stored: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identities WHERE identity_key = $1)")
+            .bind(alice.id().to_vec())
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert!(!stored);
+    let made = sign_up(document_listing(&alice, &address, 2, &[], &alice.recovery)).await;
+    assert_eq!(made.status, 200, "{made:?}");
+}
+
 async fn move_back_after_a_key_change(name: &str, changes: usize) {
     let alice = Person::new();
     let server = community_with(&alice).await;

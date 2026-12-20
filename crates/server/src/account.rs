@@ -1069,7 +1069,15 @@ async fn create_account(
         // account is then refused: the gateway stores the documents of
         // everyone who signs in. A move's is stored below, only once its
         // checks pass, since it names this server as the identity's home.
-        accept_document(&app.pool, &app.events, &signed, None, None).await?;
+        // What the community's log knows of the identity counts too: its
+        // member may have no document here, after a move of the community.
+        let known = app.community.member_identity(&document.identity_key).await;
+        let (newest, _) = accept_document(&app.pool, &app.events, &signed, known, None).await?;
+        if newest.digest != document.digest {
+            return Err(Failure::bad_request(
+                "This server knows a newer version of this identity. Sign in on the device that has it.",
+            ));
+        }
     }
     let mut tx = app.pool.begin().await?;
     // One account creation at a time, so the counts below cannot race.
