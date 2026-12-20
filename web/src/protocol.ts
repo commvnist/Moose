@@ -185,8 +185,8 @@ export type Request =
   /// RecentMessages.
   | { op: "recentOf"; member: string }
   /// Removes or bans someone, and what was picked of what they leave.
-  /// Answers how many messages it deleted; what couldn't be done after the
-  /// removal itself is said on the screen.
+  /// Answers with a `Removed`; what isn't done after the removal itself is
+  /// said on the screen too.
   | { op: "remove"; removal: Removal }
   /// Answers an `AuditPage`: the newest `limit` entries, of one kind and
   /// done by or to one person where those are given.
@@ -498,6 +498,14 @@ export interface Removal {
   webhooks: boolean;
   /// Deletes what they sent since then, Unix seconds.
   since: number | null;
+}
+
+/// What came of a `Removal` once they were out.
+export interface Removed {
+  /// Messages known to be deleted.
+  deleted: number;
+  /// What isn't done, or not known to be, and why; null once all is.
+  problem: string | null;
 }
 
 /// Why a message is reported.

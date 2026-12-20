@@ -174,7 +174,9 @@ function ReportItem({
   onMember: (id: string) => void;
 }) {
   const p = community.permissions;
-  const [open, setOpen] = useState<"timeout" | "remove" | null>(null);
+  const [timing, setTiming] = useState(false);
+  // Kept, as they leave the members before all of it is done.
+  const [removing, setRemoving] = useState<Member | null>(null);
   const other = sender && !sender.owner && sender.id !== screen.view?.me;
   const mayRemove = other && (can(p, P.kickMembers) || can(p, P.banMembers));
   const mayTimeout = other && can(p, P.timeoutMembers);
@@ -223,21 +225,21 @@ function ReportItem({
             Delete message
           </button>
         )}
-        {mayTimeout && !timedOut && <button onClick={() => setOpen("timeout")}>Time out…</button>}
-        {mayRemove && <button onClick={() => setOpen("remove")}>{can(p, P.kickMembers) ? "Remove…" : "Ban…"}</button>}
+        {mayTimeout && !timedOut && <button onClick={() => setTiming(true)}>Time out…</button>}
+        {mayRemove && <button onClick={() => setRemoving(sender)}>{can(p, P.kickMembers) ? "Remove…" : "Ban…"}</button>}
         <button onClick={() => void close()}>Close report</button>
       </div>
-      {open === "timeout" && sender && <TimeoutDialog client={client} member={sender} name={who} about={reasonOf(report)} onClose={() => setOpen(null)} />}
-      {open === "remove" && sender && (
+      {timing && sender && <TimeoutDialog client={client} member={sender} name={who} about={reasonOf(report)} onClose={() => setTiming(false)} />}
+      {removing && (
         <RemoveDialog
           client={client}
           screen={screen}
           community={community}
-          member={sender}
+          member={removing}
           name={who}
           about={reasonOf(report)}
           report={close}
-          onClose={() => setOpen(null)}
+          onClose={() => setRemoving(null)}
         />
       )}
     </li>

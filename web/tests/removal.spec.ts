@@ -1,0 +1,94 @@
+// Removing or banning someone with what they leave, on a stand-in for the
+// connection that can be cut halfway.
+
+import { test, expect } from "@playwright/test";
+import type { Action, Invite, Removal, View } from "../src/protocol";
+import { remove, type Hands } from "../src/removal";
+import { watchConsole } from "./console";
+
+watchConsole();
+
+/// A community with Zed ("z"), an invite link and a webhook Zed made and
+/// three messages, on a server that takes `takes` changes and then goes
+/// quiet.
+function community(takes: number) {
+  const server = { takes, refuses: "", log: [] as string[] };
+  const members = new Set(["me", "z"]);
+  const bans = new Set<string>();
+  const hooks = new Set([5]);
+  const messages = new Set([1, 2, 3]);
+  let cancelled = false;
+  let queue: Action[] = [];
+  function land(a: Action) {
+    server.log.push(a.kind);
+    if (a.kind === "ban" || a.kind === "kick") members.delete(a.member);
+    if (a.kind === "ban") bans.add(a.member);
+    if (a.kind === "revokeInvite") cancelled = true;
+    if (a.kind === "deleteWebhook") hooks.delete(a.webhook);
+    if (a.kind === "deleteMessage") messages.delete(a.id);
+  }
+  const hands: Hands = {
+    view: () =>
+      ({
+        community: {
+          members: [...members].map((id) => ({ id })),
+          bans: [...bans].map((id) => ({ id })),
+          webhooks: [...hooks].map((id) => ({ id, maker: "z" })),
+          channels: [{ id: 1, kind: "text", canView: true, canManageMessages: true }],
+        },
+      }) as unknown as View,
+    invites: () => [{ id: "i", maker: "z", joined: [], state: cancelled ? "cancelled" : bans.has("z") ? "banned" : "open" }] as unknown as Invite[],
+    act(a) {
+      if (a.kind === "kick" && !members.has(a.member)) throw new Error("not a member");
+      queue.push(a);
+    },
+    async settled() {
+      while (queue.length && server.takes > 0 && !server.refuses) {
+        land(queue.shift()!);
+        server.takes -= 1;
+      }
+      const refused = server.refuses || null;
+      // As the engine: what waits behind a refused change is dropped.
+      if (refused) queue = [];
+      return { refused: queue.length ? null : refused, waiting: queue.length > 0 };
+    },
+    page: async () => ({ messages: [...messages].map((id) => ({ id, channel: 1, sender: "z", serverTime: 100 })), more: false }),
+  };
+  return { server, hands };
+}
+
+const all = (ban: boolean): Removal => ({ member: "z", ban, invites: true, cameBy: true, webhooks: true, since: 0 });
+
+for (const ban of [true, false]) {
+  const first = ban ? "ban" : "kick";
+  test(`a connection lost during a ${first} is said, and trying again does the rest once`, async () => {
+    const { server, hands } = community(0);
+    // Nothing reached the server.
+    await expect(remove(hands, all(ban))).rejects.toThrow("may not be");
+    // While that still waits, nothing is sent behind it.
+    await expect(remove(hands, all(ban))).rejects.toThrow("your last change");
+    // It lands, then the link and a message go before the server is quiet.
+    server.takes = 1;
+    await hands.settled();
+    server.takes = 3;
+    const cut = await remove(hands, all(ban));
+    expect(cut.deleted).toBe(1);
+    expect(cut.problem).toContain("Not done yet: 2 messages.");
+    server.takes = 100;
+    await hands.settled();
+    expect(await remove(hands, all(ban))).toEqual({ deleted: 0, problem: null });
+    expect(server.log).toEqual([first, "revokeInvite", "deleteWebhook", "deleteMessage", "deleteMessage", "deleteMessage"]);
+  });
+}
+
+test("only messages known to be deleted are counted when the server refuses", async () => {
+  const { server, hands } = community(1);
+  const settled = hands.settled;
+  hands.settled = async () => {
+    if (server.log.length) server.refuses = "Too many changes today.";
+    return settled();
+  };
+  const { deleted, problem } = await remove(hands, all(true));
+  expect(deleted).toBe(0);
+  expect(problem).toBe("Too many changes today. Not done yet: 1 invite link, 1 webhook and 3 messages.");
+});

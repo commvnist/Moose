@@ -84,7 +84,7 @@ import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./S
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
 import { SetupCard } from "./Setup";
-import { deleting } from "./Moderate";
+import { RemoveDialog, deleting } from "./Moderate";
 import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
@@ -1622,6 +1622,7 @@ type Open =
   | { dialog: "category"; id: number }
   | { dialog: "channel"; id: number }
   | { dialog: "member"; id: string }
+  | { dialog: "remove"; id: string; name: string }
   | { dialog: "members" }
   | { dialog: "search" }
   | { dialog: "reports" }
@@ -2074,6 +2075,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               screen={screen}
               community={community}
               member={m}
+              onRemove={() => setOpen({ dialog: "remove", id: m.id, name: m.nickname || m.name })}
               onClose={close}
               profile={<MemberProfile member={m} />}
               first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
@@ -2081,6 +2083,17 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             />
           ) : null;
         })()}
+      {open?.dialog === "remove" && (
+        <RemoveDialog
+          client={client}
+          screen={screen}
+          community={community}
+          member={open}
+          name={open.name}
+          onClose={close}
+          onCancel={() => setOpen(members.has(open.id) ? { dialog: "member", id: open.id } : null)}
+        />
+      )}
     </div>
   );
 }

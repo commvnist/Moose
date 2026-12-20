@@ -9887,18 +9887,17 @@ function handsOn(c: Conn): Hands {
     },
     async settled() {
       // As long as answers come; a server gone quiet isn't waited for.
-      let waiting = Infinity;
-      for (let quiet = 0; quiet < 100; quiet += 1) {
-        const left = engineOf(c)?.changes_waiting() ?? 0;
-        if (left === 0) break;
-        if (left < waiting) quiet = 0;
-        waiting = left;
+      const left = () => engineOf(c)?.changes_waiting() ?? 0;
+      let before = Infinity;
+      for (let quiet = 0; quiet < 100 && left() > 0; quiet += 1) {
+        if (left() < before) quiet = 0;
+        before = left();
         await new Promise((done) => setTimeout(done, 100));
       }
       push();
-      if (c.screen.failures === failures) return null;
+      const refused = c.screen.failures === failures ? null : c.screen.notice;
       failures = c.screen.failures;
-      return c.screen.notice;
+      return { refused, waiting: left() > 0 };
     },
     async page(channel, before) {
       const place = placeOf(c.host, c);
@@ -10773,10 +10772,10 @@ async function serve(request: Request): Promise<unknown> {
     case "remove": {
       const c = shown();
       c.screen.notice = null;
-      const { deleted, problem } = await remove(handsOn(c), request.removal);
-      c.screen.notice = problem;
+      const removed = await remove(handsOn(c), request.removal);
+      c.screen.notice = removed.problem;
       push();
-      return deleted;
+      return removed;
     }
     case "viewAs":
       return JSON.parse(engineOf(shown())!.view_as(request.role)) as RoleSees;

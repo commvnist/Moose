@@ -1,7 +1,7 @@
 // Removing or banning someone, with what they leave behind: the steps, in
 // the order they are taken, and what each needs from the worker.
 
-import type { Action, ChatMessage, Invite, RecentMessages, Removal, View } from "./protocol";
+import type { Action, ChatMessage, Invite, RecentMessages, Removal, Removed, View } from "./protocol";
 
 type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reaction" | "edit" | "webhook">;
 
@@ -11,9 +11,10 @@ export interface Hands {
   invites(): Invite[];
   /// Signs `action` and queues it, or throws why it was refused here.
   act(action: Action): void;
-  /// Settles once the server answered for all that was queued: with why it
-  /// refused something, if it did.
-  settled(): Promise<string | null>;
+  /// Settles once the server answered for all that was queued, or has gone
+  /// quiet: with why it refused something, if it did, and whether anything
+  /// still waits.
+  settled(): Promise<{ refused: string | null; waiting: boolean }>;
   /// What this device has of `channel` before message `before`, newest
   /// first, and whether there is more.
   page(channel: number, before: number): Promise<{ messages: Kept[]; more: boolean }>;
@@ -55,60 +56,81 @@ export async function recentOf(hands: Hands, member: string, now: number): Promi
   return { hour: since(HOUR), day: since(DAY), week: messages.length };
 }
 
+const counted = (n: number, one: string, many: string) => (n === 0 ? [] : [`${n} ${n === 1 ? one : many}`]);
+
 /// Takes `removal.member` out, and then what was asked for of what they
-/// leave. Throws where they couldn't be taken out, with nothing else done;
-/// answers what couldn't be done after it.
-export async function remove(
-  hands: Hands,
-  removal: Removal,
-): Promise<{ deleted: number; problem: string | null }> {
+/// leave. Throws where they couldn't be taken out, with nothing else done.
+/// What counts as done is what the log shows afterwards, so doing it again
+/// does what is left.
+export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
   const { member, ban, reason } = removal;
-  // Looked up while they are still listed.
-  const invites = hands.invites().filter((i) => i.state === "open");
-  const cancelled = invites.filter(
-    (i) => (removal.invites && i.maker === member) || (removal.cameBy && i.joined.some((j) => j.member === member)),
-  );
-  const webhooks = removal.webhooks ? (hands.view()?.community?.webhooks ?? []).filter((w) => w.maker === member) : [];
+  // What an earlier try left on its way lands first: sent twice, the second
+  // would be refused, and what waits behind it dropped.
+  if ((await hands.settled()).waiting) {
+    throw new Error("The server hasn't answered for your last change. Try again once you're connected.");
+  }
+  const community = () => hands.view()?.community;
+  const out = () => {
+    const c = community();
+    return !!c && (ban ? c.bans.some((b) => b.id === member) : !c.members.some((m) => m.id === member));
+  };
+  // A link of someone banned lets nobody in until they are unbanned.
+  const works = (i: Invite) => i.state === "open" || (i.state === "banned" && i.maker === member);
+  const links = hands
+    .invites()
+    .filter(works)
+    .filter((i) => (removal.invites && i.maker === member) || (removal.cameBy && i.joined.some((j) => j.member === member)));
+  const webhooks = removal.webhooks ? (community()?.webhooks ?? []).filter((w) => w.maker === member) : [];
   const sent = removal.since === null ? [] : await sentBy(hands, member, removal.since);
 
-  hands.act(ban ? { kind: "ban", member, reason } : { kind: "kick", member, reason });
-  const refused = await hands.settled();
-  if (hands.view()?.community?.members.some((m) => m.id === member)) {
-    throw new Error(refused ?? "The server hasn't answered, so they may still be a member. Try again in a moment.");
+  if (!out()) {
+    hands.act(ban ? { kind: "ban", member, reason } : { kind: "kick", member, reason });
+    const { refused } = await hands.settled();
+    if (!out()) {
+      throw new Error(
+        refused ?? `The server hasn't answered, so they may not be ${ban ? "banned" : "removed"} yet. Try again once you're connected.`,
+      );
+    }
   }
 
-  const problems: string[] = [];
-  const attempt = (what: string, actions: Action[]) => {
-    let made = 0;
+  let refusedHere: string | null = null;
+  const attempt = (actions: Action[]) => {
     try {
-      for (const action of actions) {
-        hands.act(action);
-        made += 1;
-      }
+      for (const action of actions) hands.act(action);
     } catch (e) {
-      problems.push(`${what}: ${(e as Error).message}`);
+      refusedHere ??= (e as Error).message;
     }
-    return made;
   };
-  attempt(
-    "Their invite links couldn't all be cancelled",
-    cancelled.map((i) => ({ kind: "revokeInvite", invite: i.id })),
-  );
-  attempt(
-    "Their webhooks couldn't all be deleted",
-    webhooks.map((w) => ({ kind: "deleteWebhook", webhook: w.id })),
-  );
+  attempt(links.map((i) => ({ kind: "revokeInvite", invite: i.id })));
+  attempt(webhooks.map((w) => ({ kind: "deleteWebhook", webhook: w.id })));
   // Messages before the edits and reactions that only show with one.
   const messages = sent.filter((m) => !m.reaction && !m.edit);
   const others = sent.filter((m) => m.reaction || m.edit);
-  const gone = attempt(
-    "Their messages couldn't all be deleted",
-    [...messages, ...others].slice(0, MOST_DELETED).map((m) => ({ kind: "deleteMessage", channel: m.channel, id: m.id })),
-  );
-  if (messages.length > MOST_DELETED) {
-    problems.push(`Only their newest ${MOST_DELETED} messages were deleted.`);
-  }
-  const late = await hands.settled();
-  if (late) problems.push(late);
-  return { deleted: Math.min(gone, messages.length), problem: problems.join(" ") || null };
+  attempt([...messages, ...others].slice(0, MOST_DELETED).map((m) => ({ kind: "deleteMessage", channel: m.channel, id: m.id })));
+  const { refused, waiting } = await hands.settled();
+
+  const named = (m: Kept) => `${m.channel}:${m.id}`;
+  const kept = new Set(messages.length ? (await sentBy(hands, member, removal.since!)).map(named) : []);
+  const left = messages.filter((m) => kept.has(named(m))).length;
+  const working = new Set(hands.invites().filter(works).map((i) => i.id));
+  const hooks = new Set((community()?.webhooks ?? []).map((w) => w.id));
+  const undone = [
+    ...counted(links.filter((i) => working.has(i.id)).length, "invite link", "invite links"),
+    ...counted(webhooks.filter((w) => hooks.has(w.id)).length, "webhook", "webhooks"),
+    ...counted(left, "message", "messages"),
+  ];
+  const why =
+    refused ??
+    refusedHere ??
+    (waiting
+      ? "The server hasn't answered for all of it. Try again once you're connected."
+      : messages.length > MOST_DELETED
+        ? `At most ${MOST_DELETED} messages are deleted at a time. Do it again for the rest.`
+        : undone.length > 0
+          ? "Not all of it was done. Try again."
+          : null);
+  return {
+    deleted: messages.length - left,
+    problem: undone.length > 0 ? `${why} Not done yet: ${undone.join(", ").replace(/, ([^,]*)$/, " and $1")}.` : why,
+  };
 }

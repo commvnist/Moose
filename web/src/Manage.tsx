@@ -1024,6 +1024,8 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
 }
 
 function Bans({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
+  const [cleaning, setCleaning] = useState<{ id: string; name: string } | null>(null);
+  const named = (b: Community["bans"][number]) => b.name ?? b.id.slice(0, 8);
   return (
     <div className="stack">
       <Told fresh notice={screen.notice} />
@@ -1037,12 +1039,20 @@ function Bans({ client, screen, community }: { client: Client; screen: Screen; c
                 <strong>{b.name ?? "Someone"}</strong> <code className="muted" title={b.id}>{b.id.slice(0, 8)}</code>
                 {b.reason && <span className="muted"> — {b.reason}</span>}
               </span>
-              <button onClick={() => void act(client, { kind: "unban", member: b.id })} aria-label={`Unban ${b.name ?? b.id.slice(0, 8)}`}>
-                Unban
-              </button>
+              <span className="row">
+                <button onClick={() => setCleaning({ id: b.id, name: named(b) })} aria-label={`Clean up after ${named(b)}`}>
+                  Clean up…
+                </button>
+                <button onClick={() => void act(client, { kind: "unban", member: b.id })} aria-label={`Unban ${named(b)}`}>
+                  Unban
+                </button>
+              </span>
             </li>
           ))}
         </ul>
+      )}
+      {cleaning && (
+        <RemoveDialog client={client} screen={screen} community={community} member={cleaning} name={cleaning.name} onClose={() => setCleaning(null)} />
       )}
     </div>
   );
@@ -1268,6 +1278,9 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
                     <strong>{w.name}</strong> <span className="muted">in #{channelName(w.channel)}</span>
                     {bot && <span className="muted"> · encrypted by {bot.name}</span>}
                     {maker && <span className="muted"> · made by {maker.nickname || maker.name}</span>}
+                    {community.bans.some((b) => b.id === w.maker) && (
+                      <span className="muted"> · stopped: its maker is banned. A new URL starts it again.</span>
+                    )}
                   </span>
                   <span className="row">
                     <button
@@ -1365,6 +1378,7 @@ export function MemberCard({
   screen,
   community,
   member,
+  onRemove,
   onClose,
   profile,
   first,
@@ -1374,6 +1388,9 @@ export function MemberCard({
   screen: Screen;
   community: Community;
   member: Member;
+  /// Opens what removes or bans them, in this one's place: it outlasts
+  /// their membership.
+  onRemove: () => void;
   onClose: () => void;
   /// Their picture and what their profile says, shown first.
   profile?: ReactNode;
@@ -1386,7 +1403,7 @@ export function MemberCard({
   const me = screen.view?.me;
   const self = member.id === me;
   const [nickname, setNickname] = useState(member.nickname);
-  const [open, setOpen] = useState<"timeout" | "remove" | null>(null);
+  const [open, setOpen] = useState<"timeout" | null>(null);
   const now = Math.floor(Date.now() / 1000);
   const timedOut = member.timeoutUntil > now;
   const assignable = community.roles.filter((r) => !r.everyone);
@@ -1502,15 +1519,12 @@ export function MemberCard({
                 name={can(p, P.kickMembers) ? "Take them out" : "Keep them out"}
                 about={`${can(p, P.kickMembers) ? "Remove" : "Ban"}${can(p, P.kickMembers) && can(p, P.banMembers) ? " or ban" : ""} them, and choose what happens to their links and messages.`}
               >
-                <button type="button" onClick={() => setOpen("remove")}>
+                <button type="button" onClick={onRemove}>
                   {can(p, P.kickMembers) ? "Remove…" : "Ban…"}
                 </button>
               </Setting>
             )}
             {open === "timeout" && <TimeoutDialog client={client} member={member} name={name} onClose={() => setOpen(null)} />}
-            {open === "remove" && (
-              <RemoveDialog client={client} screen={screen} community={community} member={member} name={name} onClose={() => setOpen(null)} />
-            )}
           </section>
         )}
       </div>
