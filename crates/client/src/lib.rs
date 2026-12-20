@@ -490,6 +490,8 @@ pub struct Message {
     pub webhook: Option<Id>,
     /// A command for a bot, which only that bot opens; `text` is empty.
     pub command: Option<pb::Command>,
+    /// The call it stands for, if any; `text` says the same in words.
+    pub call: pb::CallNote,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -540,6 +542,7 @@ impl Message {
             emoji: shown.emoji,
             previews: shown.previews,
             profile_key: shown.profile_key,
+            call: shown.call,
             history,
             thread: None,
             title: String::new(),

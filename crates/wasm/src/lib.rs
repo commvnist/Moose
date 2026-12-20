@@ -1524,7 +1524,8 @@ impl Session {
     }
 
     /// Sends a person's message given as JSON: `{kind: "text", text,
-    /// attachments, replyTo?, emoji?, previews?, thread?, title?}`,
+    /// attachments, replyTo?, emoji?, previews?, thread?, title?, call?}`
+    /// (`call`: "missed" or "declined", for a text that stands for a call),
     /// `{kind: "reaction", target, emoji, custom?, remove}` or `{kind:
     /// "edit", target, text, emoji?, previews?}`; `targetRef` (base64url)
     /// is the `ref` of the message replied to, reacted to or edited.
@@ -1567,6 +1568,12 @@ impl Session {
                 // The engine puts the profile key on as it seals.
                 profile_key: Vec::new(),
                 title: m["title"].as_str().unwrap_or_default().to_owned(),
+                call: match m["call"].as_str() {
+                    Some("missed") => pb::CallNote::Missed,
+                    Some("declined") => pb::CallNote::Declined,
+                    _ => pb::CallNote::None,
+                }
+                .into(),
                 ..Default::default()
             }),
             Some("reaction") => pb::content::Kind::Reaction(pb::Reaction {
@@ -2235,6 +2242,11 @@ fn event_json(event: &Event) -> Value {
             // A relayed webhook post's webhook (shown under its name), or
             // null; a command's bot (hex identity), or null.
             "webhook": m.webhook,
+            "call": match m.call {
+                pb::CallNote::Missed => Some("missed"),
+                pb::CallNote::Declined => Some("declined"),
+                pb::CallNote::None => None,
+            },
             "commandFor": m.command.as_ref().and_then(|c| PublicKey::from_bytes(&c.bot).ok()).map(|b| hex(&b)),
         }),
         Event::Pins {
