@@ -25,7 +25,8 @@ function useClear() {
     const logs = [...document.querySelectorAll(".messages")];
     const controls = [...document.querySelectorAll(".stage-foot")];
     const place = () => {
-      const own = at.getBoundingClientRect();
+      at.removeAttribute("data-low");
+      let own = at.getBoundingClientRect();
       let top = innerHeight;
       const clear = (e: Element | undefined) => {
         const r = e?.getBoundingClientRect();
@@ -37,8 +38,14 @@ function useClear() {
         clear(below ?? undefined);
       }
       controls.forEach(clear);
-      // On a screen too low for both, the whole card shows.
-      const room = innerHeight - own.height - 2 * parseFloat(getComputedStyle(at).right);
+      const gap = parseFloat(getComputedStyle(at).right);
+      // The picture goes first where the card is too high to stand above.
+      if (own.height + 2 * gap > top) {
+        at.setAttribute("data-low", "");
+        own = at.getBoundingClientRect();
+      }
+      // On a screen still too low for both, the whole card shows.
+      const room = innerHeight - own.height - 2 * gap;
       at.style.setProperty("--clear", `${Math.max(0, Math.min(innerHeight - top, room))}px`);
     };
     place();

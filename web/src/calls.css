@@ -858,6 +858,10 @@ button.primary.accept {
   -webkit-line-clamp: 2;
 }
 
+.ringing[data-low] .avatar {
+  display: none;
+}
+
 .ringing .fine {
   margin: 0;
 }
