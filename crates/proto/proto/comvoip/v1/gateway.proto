@@ -918,8 +918,8 @@ message WebhookPost {
 // ask for posts (GetWebhookPosts).
 message WebhookPostsWaiting {}
 
-// Space 0, to the recipient's signed-in devices: their home inbox
-// changed; fetch it (GET /v1/inbox).
+// Space 0, to the account's signed-in devices: their home inbox or vault
+// changed; fetch both (GET /v1/inbox, GET /v1/account/vault).
 message InboxChanged {}
 
 // Members only: who has a device connected now. Presence events keep the

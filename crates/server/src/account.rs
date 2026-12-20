@@ -46,7 +46,7 @@ use crate::identity::{LoginError, accept_document};
 use crate::json::Json;
 use crate::limits::{Episodes, Limiter};
 use crate::spaces::Lookup;
-use crate::{App, community, db, random_bytes};
+use crate::{App, Outgoing, community, db, random_bytes};
 
 /// A session lasts this long from its last use...
 const SESSION_DAYS: i32 = 30;
@@ -2030,7 +2030,20 @@ pub async fn vault_put(
         .await?
     };
     if let Some(version) = written {
+        let identity: Vec<u8> =
+            sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+                .bind(&name)
+                .fetch_one(&mut *tx)
+                .await?;
         tx.commit().await?;
+        // The account's other devices read the vault again, so what one
+        // changes shows on all of them while they are open.
+        if let Ok(identity) = PublicKey::from_bytes(&identity) {
+            app.events.send(Outgoing::to_identity(
+                identity,
+                pb::event::Event::InboxChanged(pb::InboxChanged {}),
+            ));
+        }
         return Ok(Json(VaultPutResult { version }).into_response());
     }
     let current: Option<(Vec<u8>, i64)> =
