@@ -8,16 +8,16 @@ interface Text {
   channel: number;
 }
 
-/// What a test sends down a connection, as JSON in place of a frame. Each
-/// engine takes what is for its space; `breaks` is for every one.
-export interface Frame {
+/// What one engine takes of a frame. A test sends a list of these down a
+/// connection, as JSON in place of a frame.
+export interface Part {
   space: string;
   events?: unknown[];
   /// This text is refused: no longer queued, and told as failed.
   refuse?: string;
-  /// The engine breaks off inside the call, as at a Rust panic: it answers
-  /// nothing from then on.
-  breaks?: boolean;
+  /// The engine breaks off as it takes this, or as it is asked what to show
+  /// of it, as at a Rust panic: it answers nothing from then on.
+  breaks?: "taking" | "shown";
 }
 
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -59,14 +59,15 @@ class Engine {
     return made.ref;
   }
   receive(data: Uint8Array) {
-    const frame = read<Frame>(data);
-    if (frame.space !== this.space) return;
-    if (frame.breaks) {
-      this.broken = true;
-      throw new Error("unreachable");
+    const part = read<Part[]>(data).find((p) => p.space === this.space);
+    if (!part) return;
+    if (part.breaks === "taking") this.breakOff();
+    if (part.breaks === "shown") {
+      this.view = () => this.breakOff();
+      this.events.push({ type: "changed" });
     }
-    this.events.push(...(frame.events ?? []));
-    const refused = (JSON.parse(this.queued()) as Text[]).find((t) => t.text === frame.refuse);
+    this.events.push(...(part.events ?? []));
+    const refused = (JSON.parse(this.queued()) as Text[]).find((t) => t.text === part.refuse);
     if (refused) {
       this.texts = this.texts.filter((t) => t.ref !== refused.ref);
       this.events.push({ type: "failed", channel: refused.channel, message: "Refused.", unsent: refused });
@@ -77,6 +78,10 @@ class Engine {
     const taken = { frames: [], sealed: [], events: JSON.stringify(this.events), keep: this.keep, queued: this.fresh, logMoved: false };
     [this.events, this.fresh, this.keep] = [[], [], "nothing"];
     return taken;
+  }
+  breakOff(): never {
+    this.broken = true;
+    throw new Error("unreachable");
   }
   view() {
     return JSON.stringify({ member: true, community: null, me: "me", hiding: false });

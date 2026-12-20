@@ -6,7 +6,7 @@ import { test, expect, type BrowserContext, type Page, type Worker } from "@play
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
-import type { Frame } from "./fake/engine";
+import type { Part } from "./fake/engine";
 
 const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;
@@ -20,9 +20,9 @@ globalThis.fetch = () => Promise.reject(new TypeError("offline"));
 globalThis.WebSocket = class {
   static OPEN = 1;
   readyState = 0;
-  constructor() { sockets.push(this); }
+  constructor(url) { this.host = new URL(url).host; sockets.push(this); }
   send() {}
-  close() {}
+  close() { this.closed = true; }
 };
 `;
 /// Put after it: what a test asks of it and looks at.
@@ -71,24 +71,30 @@ test.afterAll(() => server.close());
 const HOME = "here.example";
 /// A conversation the home hosts, on the one connection there.
 const ROOM = `${HOME}/7`;
+/// Another there.
+const OTHER = `${HOME}/8`;
+/// Where the home's community is followed, in the tests that have one.
+const HUB = "hub.example";
 
-/// Keeps an account in one conversation in this browser.
-async function device(context: BrowserContext) {
+/// Keeps an account in two conversations in this browser; `followed`, also
+/// in its home's community, which has moved to `HUB`.
+async function device(context: BrowserContext, followed = false) {
   const page = await context.newPage();
   await page.goto(origin);
   await page.evaluate(
-    async ([home, room, store, engine]) => {
+    async ([home, rooms, hub, store, engine]) => {
       const { Store } = await import(store);
       const { snapshotOf } = await import(engine);
       const account = {
-        ...{ home, identity: JSON.stringify({ document: "" }), servers: {}, list: [], vaultKey: null, token: null },
+        ...{ home, identity: JSON.stringify({ document: "" }), list: [], vaultKey: null, token: null },
         ...{ recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [] },
         ...{ asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA" },
-        spaces: { [room]: { snapshot: snapshotOf("7"), intent: null, invites: [] } },
+        servers: !hub ? {} : { [home]: { snapshot: snapshotOf("9"), intent: null, inviteLink: null, at: { host: hub, space: "9" } } },
+        spaces: Object.fromEntries(rooms.map((r) => [r, { snapshot: snapshotOf(r.split("/")[1]), intent: null, invites: [] }])),
       };
       await (await Store.open()).save(account, []);
     },
-    [HOME, ROOM, "/src/store.ts", "/tests/fake/engine.ts"] as const,
+    [HOME, [ROOM, OTHER], followed ? HUB : "", "/src/store.ts", "/tests/fake/engine.ts"] as const,
   );
   await page.close();
 }
@@ -109,27 +115,41 @@ type Tab = Awaited<ReturnType<typeof tab>>;
 const ask = ({ worker }: Tab, request: Record<string, unknown>) =>
   worker.evaluate((r) => (globalThis as any).inside.serve(r), { conversation: ROOM, ...request });
 /// Writes a message, and waits until it is kept.
-async function write(tab: Tab, text: string) {
-  await ask(tab, { op: "send", key: text, channel: 1, text });
+async function write(tab: Tab, text: string, conversation: string | undefined = ROOM) {
+  await ask(tab, { op: "send", key: text, channel: 1, text, conversation });
   await tab.worker.evaluate(() => (globalThis as any).inside.saver.settled());
 }
 /// Has the tab save its account, over any other tab's.
 const save = (tab: Tab) => ask(tab, { op: "keepEmoji", used: [] });
 /// The messages shown on their way or not sent.
-const rows = ({ worker }: Tab): Promise<[string, string][]> =>
+const rows = ({ worker }: Tab, place = ROOM): Promise<[string, string][]> =>
   worker.evaluate(
     (room) => (globalThis as any).inside.sessionOf(room).screen.pending.map((p: any) => [p.text, p.failed ? "not sent" : "on its way"]),
-    ROOM,
+    place,
   );
 /// What the tab's engine is to send.
-const sends = ({ worker }: Tab): Promise<string[]> =>
-  worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => t.text), ROOM);
-/// Has the server say `frame` on the tab's newest connection.
-const says = ({ worker }: Tab, frame: Frame) =>
-  worker.evaluate((f) => {
-    const data = new TextEncoder().encode(JSON.stringify(f)).buffer;
-    (globalThis as any).sockets.at(-1).onmessage({ data });
-  }, frame);
+const sends = ({ worker }: Tab, place = ROOM): Promise<string[]> =>
+  worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => t.text), place);
+/// Has the server `host` send one frame that carries `parts`.
+const says = ({ worker }: Tab, host: string, ...parts: Part[]) =>
+  worker.evaluate(
+    ([from, frame]) => {
+      const data = new TextEncoder().encode(JSON.stringify(frame)).buffer;
+      (globalThis as any).sockets.findLast((s: any) => s.host === from).onmessage({ data });
+    },
+    [host, parts] as const,
+  );
+/// How often the app has connected to `host`.
+const connections = ({ worker }: Tab, host: string): Promise<number> =>
+  worker.evaluate((to) => (globalThis as any).sockets.filter((s: any) => s.host === to).length, host);
+/// What the conversation `ROOM` says, its engine gone or not.
+const said = ({ worker }: Tab): Promise<string | null> =>
+  worker.evaluate(([home, room]) => (globalThis as any).inside.conns.get(home).spaces.get(room).screen.notice, [HOME, ROOM] as const);
+/// How often the app has closed a connection itself.
+const closed = ({ worker }: Tab): Promise<number> => worker.evaluate(() => (globalThis as any).sockets.filter((s: any) => s.closed).length);
+/// What is said at `place`.
+const notice = ({ worker }: Tab, place: string): Promise<string | null> =>
+  worker.evaluate((at) => (globalThis as any).inside.sessionOf(at).screen.notice, place);
 
 test("a message removed in one tab isn't sent by another tab's account, opened after", async ({ context }) => {
   await device(context);
@@ -156,7 +176,7 @@ test("a message removed while another tab still sends it isn't sent once that ta
   const holds = await tab(context);
   expect(await sends(holds)).toEqual(["taken back"]);
   await save(two);
-  await says(one, { space: "7", refuse: "taken back" });
+  await says(one, HOME, { space: "7", refuse: "taken back" });
   const last = await tab(context);
   await expect.poll(() => rows(last)).toEqual([["taken back", "not sent"]]);
   await ask(last, { op: "discard", key: "taken back" });
@@ -182,25 +202,58 @@ test("an engine that breaks on a frame keeps what came in it from no other, and 
   await device(context);
   const app = await tab(context);
   await write(app, "refused");
-  const sockets = () => app.worker.evaluate(() => (globalThis as any).sockets.length as number);
-  const before = await sockets();
-  await app.worker.evaluate(
-    ([home, frames]) => {
-      const { inside, sockets } = globalThis as any;
-      const c = inside.conns.get(home);
-      // One frame for both: the connection's own engine breaks on it.
-      const receive = c.session.receive;
-      const [breaks, refuses] = frames.map((f) => new TextEncoder().encode(JSON.stringify(f)));
-      c.session = new Proxy(c.session, { get: (s, name) => (name === "receive" ? () => receive(breaks) : s[name]) });
-      sockets.at(-1).onmessage({ data: refuses.buffer });
-    },
-    [HOME, [{ space: "", breaks: true }, { space: "7", refuse: "refused" }]] as const,
-  );
+  const before = await connections(app, HOME);
+  // The connection's own engine, asked first, breaks.
+  await says(app, HOME, { space: "", breaks: "taking" }, { space: "7", refuse: "refused" });
   expect(await rows(app)).toEqual([["refused", "not sent"]]);
-  await expect.poll(sockets).toBe(before + 1);
+  await expect.poll(() => connections(app, HOME)).toBe(before + 1);
   await write(app, "after");
-  await says(app, { space: "7", refuse: "after" });
+  await says(app, HOME, { space: "7", refuse: "after" });
   expect(await rows(app)).toEqual([["refused", "not sent"], ["after", "not sent"]]);
+});
+
+test("a conversation whose engine breaks twice ends, says so, and loses nothing it kept", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await write(app, "kept");
+  await write(app, "first", OTHER);
+  // As what it gave is shown, with another's still to come.
+  await says(app, HOME, { space: "7", breaks: "shown" }, { space: "8", refuse: "first" });
+  expect(await rows(app, OTHER)).toEqual([["first", "not sent"]]);
+  await expect.poll(() => sends(app).catch(() => null)).toEqual(["kept"]);
+  expect(await notice(app, ROOM)).toBeNull();
+  await write(app, "kept too");
+  await write(app, "refused", OTHER);
+  await says(app, HOME, { space: "7", breaks: "taking" }, { space: "8", refuse: "refused" });
+  expect(await rows(app, OTHER)).toEqual([["first", "not sent"], ["refused", "not sent"]]);
+  await expect.poll(() => said(app)).toContain("Reload the app.");
+  // The others go on, and save over nothing of it.
+  const before = await closed(app);
+  await write(app, "after", OTHER);
+  await says(app, HOME, { space: "8", refuse: "after" });
+  expect(await rows(app, OTHER)).toEqual([["first", "not sent"], ["refused", "not sent"], ["after", "not sent"]]);
+  expect(await closed(app)).toBe(before);
+  await save(app);
+  await app.page.close();
+  const next = await tab(context);
+  expect(await sends(next)).toEqual(["kept", "kept too"]);
+  expect((await rows(next)).map(([text]) => text).sort()).toEqual(["kept", "kept too"]);
+});
+
+test("a community followed elsewhere starts again when its engine breaks, and goes on when the one signing in at home does", async ({ context }) => {
+  await device(context, true);
+  const app = await tab(context);
+  await write(app, "to the community", HOME);
+  await write(app, "to the room");
+  await says(app, HUB, { space: "9", breaks: "taking" });
+  await expect.poll(() => sends(app, HOME).catch(() => null)).toEqual(["to the community"]);
+  expect(await sends(app)).toEqual(["to the room"]);
+  expect(await notice(app, HOME)).toBeNull();
+  const [home, hub] = [await connections(app, HOME), await connections(app, HUB)];
+  await says(app, HOME, { space: "", breaks: "taking" }, { space: "7", refuse: "to the room" });
+  expect(await rows(app)).toEqual([["to the room", "not sent"]]);
+  await expect.poll(() => connections(app, HOME)).toBe(home + 1);
+  expect([await sends(app, HOME), await connections(app, HUB)]).toEqual([["to the community"], hub]);
 });
 
 test("a move still reaches the new server when the old one is signed in to again meanwhile", async ({ context }) => {
@@ -226,18 +279,10 @@ test("a move still reaches the new server when the old one is signed in to again
     },
     [HOME, NEW] as const,
   );
-  const tell = (host: string, event: unknown) =>
-    app.worker.evaluate(
-      ([at, e]) => {
-        const data = new TextEncoder().encode(JSON.stringify({ space: "", events: [e] })).buffer;
-        (globalThis as any).inside.conns.get(at)?.socket?.onmessage({ data });
-      },
-      [host, event] as const,
-    );
-  await tell(HOME, { type: "signedIn", member: true });
-  await tell(NEW, { type: "signedIn", member: false });
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await says(app, NEW, { space: "", events: [{ type: "signedIn", member: false }] });
   const moved = async () => {
-    await tell(NEW, { type: "replicaProgress", from: HOME, space: "0", stage: "ready", to: "5" });
+    await says(app, NEW, { space: "", events: [{ type: "replicaProgress", from: HOME, space: "0", stage: "ready", to: "5" }] });
     return app.worker.evaluate(() => (globalThis as any).moved);
   };
   await expect.poll(moved).toEqual([NEW, "5"]);

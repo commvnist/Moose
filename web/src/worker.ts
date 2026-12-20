@@ -1067,13 +1067,8 @@ function connect(c: Conn) {
     const wasSignedIn = c.signedIn;
     c.socket = null;
     c.signedIn = false;
-    for (const session of sessionsOf(c)) {
-      try {
-        session.disconnected();
-      } catch (error) {
-        console.warn(`comvoip: an engine on the connection to ${c.host} broke off:`, error);
-      }
-    }
+    if (c.session) apart(c.host, c.session, (session) => session.disconnected());
+    spacesOffline(c);
     if (c.joining && !c.reached) {
       // Never reached: nothing is kept of a join that didn't start.
       fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`);
@@ -1114,14 +1109,12 @@ function connect(c: Conn) {
 /// (the servers keeping copies, above all); then shows its events.
 function after(c: Conn) {
   if (!c.session) return;
-  afterOwn(c, c.session);
+  if (apart(c.host, c.session, (session) => afterOwn(c, session))) schedule(c);
   for (const s of [...c.spaces.values()]) afterSpace(c, s);
 }
 
 function afterOwn(c: Conn, session: Session) {
-  const taken = takeFrom(c.host, session);
-  if (!taken) return;
-  const { frames, sealed, events: json, keep, queued, logMoved } = taken;
+  const { frames, sealed, events: json, keep, queued, logMoved } = session.take() as Taken & { sealed: Sealed[] };
   const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
   saver.took(
@@ -1141,7 +1134,6 @@ function afterOwn(c: Conn, session: Session) {
     (error) => unsaved(ws, error),
   );
   handle(c, events);
-  schedule(c);
 }
 
 /// The engines on `c`: its own, and its conversations'.
@@ -1149,17 +1141,33 @@ function sessionsOf(c: Conn): Session[] {
   return [c.session, ...[...c.spaces.values()].map((s) => s.session)].filter((s) => s !== null);
 }
 
-/// What `session`, the engine at `place`, gives; null for one that broke
-/// off inside a call, whose place then starts again. That stops no other
-/// engine on the connection from being asked.
-function takeFrom(place: string, session: Session): (Taken & { sealed: Sealed[] }) | null {
+/// The place `s` is known by in what is saved: a community's is its host.
+const keptAs = (s: Space) => s.of ?? s.key;
+
+/// Does `act` with `session`, the engine at `place`, so that what goes
+/// wrong there stops nothing for the others on its connection. Answers
+/// whether the engine still answers; the place of one that broke off inside
+/// a call starts again.
+function apart(place: string, session: Session, act: (session: Session) => void): boolean {
   try {
-    return session.take() as Taken & { sealed: Sealed[] };
+    act(session);
+    return true;
   } catch (error) {
-    console.error(`comvoip: the engine of ${place} broke off:`, error);
-    setTimeout(() => readAgain(place, session, true));
-    return null;
+    console.error(`comvoip: something went wrong with ${place}:`, error);
   }
+  try {
+    // One that broke off in a call that only reads refuses this one still.
+    session.tick(Date.now());
+    return true;
+  } catch {
+    setTimeout(() => readAgain(place, session, true));
+    return false;
+  }
+}
+
+/// Tells the conversations' engines on `c` that the connection ended.
+function spacesOffline(c: Conn) {
+  for (const s of c.spaces.values()) if (s.session) apart(keptAs(s), s.session, (session) => session.disconnected());
 }
 
 /// What a session gives to send, save and show (`Session.take`).
@@ -1282,7 +1290,7 @@ function schedule(c: Conn) {
   if (at === undefined || at === null || c.closed) return;
   c.wakeTimer = setTimeout(
     () => {
-      c.session?.tick(Date.now());
+      if (c.session) apart(c.host, c.session, (session) => session.tick(Date.now()));
       after(c);
     },
     Math.max(0, at - Date.now()),
@@ -1623,7 +1631,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           delete saved.unreachable[c.host];
           void persist();
         }
-        for (const s of c.spaces.values()) s.session?.open_space(Date.now());
+        for (const s of c.spaces.values()) if (s.session) apart(keptAs(s), s.session, (session) => session.open_space(Date.now()));
         if (event.member) void wake(c.host, c, false);
         askForCopies(c);
         backToHub(c);
@@ -2386,7 +2394,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   if (saved?.profileKey) session.set_profile_key(saved.profileKey);
   if (c.member) session.set_member_profile(communityKeys(c.via ?? c.host).profile ?? "");
   c.signedIn = false;
-  for (const s of c.spaces.values()) s.session?.disconnected();
+  spacesOffline(c);
   c.restored = fromSnapshot;
   c.screen.messages = {};
   c.screen.loaded = {};
@@ -3932,11 +3940,24 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
 
 /// As `after`, for a conversation's session.
 function afterSpace(c: Conn, s: Space) {
-  const session = s.session;
-  if (!session) return;
-  const taken = takeFrom(s.of ?? s.key, session);
-  if (!taken) return;
-  const { frames, events: json, keep, queued, logMoved } = taken;
+  if (!s.session || !apart(keptAs(s), s.session, (session) => spaceGave(c, s, session))) return;
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  s.wakeTimer = null;
+  const at = s.session?.next_wakeup();
+  if (at !== undefined && at !== null && !c.closed) {
+    s.wakeTimer = setTimeout(
+      () => {
+        if (s.session) apart(keptAs(s), s.session, (session) => session.tick(Date.now()));
+        afterSpace(c, s);
+      },
+      Math.max(0, at - Date.now()),
+    );
+  }
+}
+
+/// Sends, saves and shows what `session`, the engine of `s`, gives.
+function spaceGave(c: Conn, s: Space, session: Session) {
+  const { frames, events: json, keep, queued, logMoved } = session.take() as Taken;
   const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
   saver.took(
@@ -3953,18 +3974,6 @@ function afterSpace(c: Conn, s: Space) {
     (error) => unsaved(ws, error),
   );
   handleSpace(c, s, events);
-  if (s.wakeTimer) clearTimeout(s.wakeTimer);
-  s.wakeTimer = null;
-  const at = s.session?.next_wakeup();
-  if (at !== undefined && at !== null && !c.closed) {
-    s.wakeTimer = setTimeout(
-      () => {
-        s.session?.tick(Date.now());
-        afterSpace(c, s);
-      },
-      Math.max(0, at - Date.now()),
-    );
-  }
 }
 
 function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
