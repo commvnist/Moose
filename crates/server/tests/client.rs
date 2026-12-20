@@ -4196,15 +4196,14 @@ async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection(
     }
 }
 
-#[tokio::test]
-async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
-    // A document has room for some 20 devices; most never connect here.
-    for _ in 0..4 {
+/// `members` join with 16 devices each, about as many as a document has room
+/// for, none of which connects again.
+async fn absent_members(server: &TestServer, members: usize) {
+    for _ in 0..members {
         let member = Person::new();
         let phones: Vec<SigningKey> = (0..15).map(|_| SigningKey::generate()).collect();
         let devices: Vec<&SigningKey> = [&member.device].into_iter().chain(&phones).collect();
-        let (mut raw, _) = Client::login(&server, &member).await;
+        let (mut raw, _) = Client::login(server, &member).await;
         let entry = raw.entry(&member.identity, join(&member, b"welcome")).await;
         raw.submit(entry).await.unwrap();
         let document = document_listing(&member, &devices, 2);
@@ -4214,6 +4213,12 @@ async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
         let entry = raw.entry(&member.identity, list).await;
         raw.submit(entry).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    absent_members(&server, 4).await;
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
@@ -4281,9 +4286,17 @@ async fn texts_and_replies_missed_in_gaps_all_day_are_read() {
 /// taken.
 #[tokio::test]
 async fn made_up_keys_for_other_steps_do_not_keep_a_missed_text_from_being_read() {
+    for absent in [0, 3] {
+        println!("{absent} members whose devices are closed");
+        misled_about_a_missed_text(absent).await;
+    }
+}
+
+async fn misled_about_a_missed_text(absent: usize) {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     let device = owner_peer.engine.device_key();
+    absent_members(&server, absent).await;
     let mut packages = vec![];
     for _ in 0..3 {
         packages.push(meddler.claim(device).await);
@@ -4299,6 +4312,11 @@ async fn made_up_keys_for_other_steps_do_not_keep_a_missed_text_from_being_read(
     for _ in 0..6 {
         pass(&mut owner_peer, &mut bob_peer, 0).await;
         meddler.mislead(general, silent, &mut misled).await;
+    }
+    if absent > 0 {
+        // The devices to answer at once are closed: Bob's does later.
+        pass(&mut owner_peer, &mut bob_peer, 61).await;
+        pass(&mut owner_peer, &mut bob_peer, 0).await;
     }
     assert!(!misled.is_empty(), "nothing was asked");
     assert!(owner_peer.heard("while out"), "{:?}", owner_peer.events);

@@ -1,12 +1,14 @@
 //! Messages sealed at steps of a channel's group that this device has no
 //! key of: what was sent before it joined, and while the group went on
 //! without it. Another member's keyring brings the keys, and the messages
-//! are fetched again then.
+//! are fetched again then. And the other side: answering a request that
+//! whoever took it on may have left without the right keys.
 
 use comvoip_core::encryption::{Group, KeyringTaken};
 use comvoip_core::permissions::Permissions;
 
-use crate::{BTreeMap, BTreeSet, Engine, Id, Outgoing, PublicKey};
+use crate::sealed::random_below;
+use crate::{BTreeMap, BTreeSet, Engine, Id, Opened, Outgoing, PublicKey, pb};
 
 /// Messages remembered per channel; past this the oldest are forgotten
 /// (reading back to them finds them again).
@@ -27,7 +29,7 @@ const EPOCH_AGAIN_MS: u64 = 60 * 60 * 1000;
 const MAX_DOUBLINGS: u8 = 5;
 
 /// Told once per epoch asked for that often.
-const IN_VAIN: &str = "Some messages sent while this device was away can't be read yet: nobody online has the keys to them. The app goes on asking.";
+const IN_VAIN: &str = "Some older messages here can't be read yet: nobody who answered had keys that open them. The app goes on asking.";
 
 /// What one channel lacks keys for.
 #[derive(Default)]
@@ -49,6 +51,23 @@ pub(crate) struct MissingKeys {
     back_at: u64,
     /// When to ask again for what is still lacking.
     ask_at: Option<u64>,
+}
+
+/// Why keys are asked for besides the messages that lack theirs.
+struct Reasons {
+    /// Keys older than any held.
+    missing_older: bool,
+    /// The newest epoch whose keys, from the members `failed_from`, opened
+    /// nothing.
+    wrong_key: Option<u64>,
+    failed_from: BTreeSet<PublicKey>,
+}
+
+/// A request for the keys below epoch `below` (all if `None`), from anyone
+/// but `not_from`.
+struct Ask {
+    below: Option<u64>,
+    not_from: BTreeSet<PublicKey>,
 }
 
 /// What came of asking for an epoch's key.
@@ -162,15 +181,93 @@ impl MissingKeys {
             .iter()
             .rev()
             .filter(|e| below.is_none_or(|b| **e < b));
-        for (i, epoch) in asked.enumerate() {
+        for epoch in asked {
             let asked = self.epochs.entry(*epoch).or_default();
-            // The newest asked for had room on any page.
-            if i == 0 || *epoch >= taken.reached {
+            // The epoch asked for from itself on has room on any page.
+            if below == Some(epoch + 1) || *epoch >= taken.reached {
                 asked.without.insert(by);
             } else if first {
                 asked.times = asked.times.saturating_sub(1);
             }
         }
+    }
+
+    /// What to ask for at `now`, if anything, and counts it as asked for.
+    /// `Err(true)`: nothing, and the person is to be told that some was
+    /// asked for in vain. `me` is this device's key.
+    fn ask(
+        &mut self,
+        now: u64,
+        group: &Group,
+        channel: Id,
+        reasons: Reasons,
+        me: PublicKey,
+    ) -> Result<Ask, bool> {
+        let silent = self.asked_at.is_some_and(|at| now >= at + SILENCE_MS);
+        if self.asked_at.is_some() && !silent {
+            return Err(false);
+        }
+        self.ask_at = None;
+        self.refill(now);
+        let lacking = self.lacking(group, channel);
+        // An epoch asked for before is asked for again only by itself, so
+        // a key nobody holds doesn't hold up the older ones.
+        let otherwise = reasons.missing_older || reasons.wrong_key.is_some();
+        let asked = |epoch: &u64| self.epochs.get(epoch).map_or((0, 0), |a| (a.times, a.at));
+        let due = |epoch: &u64| match asked(epoch) {
+            (0, _) => 0,
+            (n, _) if n < ASKS_FOR_EPOCH && !otherwise => 0,
+            (n, at) => at + (EPOCH_AGAIN_MS << n.saturating_sub(ASKS_FOR_EPOCH).min(MAX_DOUBLINGS)),
+        };
+        let newest_due = lacking.iter().rev().find(|e| due(e) <= now).copied();
+        if !otherwise && newest_due.is_none() {
+            self.ask_at = lacking.iter().map(due).min();
+            return Err(self.newly_in_vain(&lacking));
+        }
+        if self.spent >= SAVED_UP {
+            self.ask_at = Some(self.back_at);
+            return Err(self.newly_in_vain(&lacking));
+        }
+        // An answer holds so many keys, the newest first: a wanted epoch is
+        // asked for from itself on, so that it fits whatever the answer
+        // leaves out. Else the keys up to a wrong one, or below those held
+        // without a gap.
+        let below = match newest_due.or(reasons.wrong_key) {
+            Some(epoch) => Some(epoch + 1),
+            None => group.keys_unbroken_since(channel),
+        };
+        // Keys that failed came from the members who offered them, and who
+        // answered without a key lacks it: any other reader answers.
+        let mut not_from = reasons.failed_from;
+        let asked_for = |e: &&u64| below.is_none_or(|below| **e < below);
+        if let Some(newest) = lacking.iter().rev().find(asked_for) {
+            if let Some(asked) = self.epochs.get(newest) {
+                not_from.extend(asked.without.iter().copied());
+            }
+            if group.has_key_for(channel, *newest) {
+                not_from.extend(group.vouchers(channel, *newest));
+            }
+        }
+        if silent && not_from.is_empty() {
+            // Whoever took the request on never answered. A request that
+            // names somebody is answered by others too, whoever takes it
+            // on; this device's own key is no member's, so none is left out.
+            not_from.insert(me);
+        }
+        for epoch in lacking.iter().filter(asked_for) {
+            let asked = self.epochs.entry(*epoch).or_default();
+            asked.times = asked.times.saturating_add(1);
+            asked.at = now;
+        }
+        if self.spent == 0 {
+            self.back_at = now + ASK_BACK_MS;
+        }
+        self.spent += 1;
+        self.asked_at = Some(now);
+        self.asked_below = below;
+        self.named = not_from.clone();
+        self.ask_at = Some(now + SILENCE_MS);
+        Ok(Ask { below, not_from })
     }
 
     /// Takes back the requests that came back by `now`.
@@ -179,6 +276,77 @@ impl MissingKeys {
             self.spent -= 1;
             self.back_at += ASK_BACK_MS;
         }
+    }
+}
+
+/// A request that names somebody is answered by every reader within this
+/// long, at a random time, unless another's answer comes first: the devices
+/// that answer it at once may all be closed.
+const LATE_ANSWER_MS: u64 = 60_000;
+/// Requests kept so per channel: past this, new ones are left to others.
+const MAX_LATE_ANSWERS: usize = 16;
+
+/// Requests for keys that name somebody whose keys aren't wanted: that
+/// member's app may take them on all the same.
+#[derive(Default)]
+pub(crate) struct LateAnswers(Vec<LateAnswer>);
+
+struct LateAnswer {
+    /// The request's message.
+    message: u64,
+    request: Opened,
+    /// When it is answered; `None` until another is known to hold it.
+    at: Option<u64>,
+}
+
+impl LateAnswers {
+    /// This device asks the server for `request`, stored as `message`.
+    pub(crate) fn keep(&mut self, message: u64, request: &Opened) {
+        let names = matches!(
+            &request.content.kind,
+            Some(pb::content::Kind::KeyringRequest(ask)) if !ask.not_from.is_empty()
+        );
+        if names && self.0.len() < MAX_LATE_ANSWERS {
+            self.0.push(LateAnswer {
+                message,
+                request: request.clone(),
+                at: None,
+            });
+        }
+    }
+
+    /// Another device holds the request.
+    pub(crate) fn refused(&mut self, message: u64, now: u64) {
+        for late in self.0.iter_mut().filter(|l| l.message == message) {
+            late.at = Some(now + random_below(LATE_ANSWER_MS));
+        }
+    }
+
+    /// The request is answered by this device now, or gone.
+    pub(crate) fn drop_request(&mut self, message: u64) {
+        self.0.retain(|l| l.message != message);
+    }
+
+    /// Member `by` answered a request.
+    pub(crate) fn answered(&mut self, delivery: &pb::KeyringDelivery, by: &PublicKey) {
+        self.0.retain(|l| match &l.request.content.kind {
+            Some(pb::content::Kind::KeyringRequest(ask)) => {
+                ask.seal_key != delivery.request_seal_key || ask.not_from.contains(&by.to_vec())
+            }
+            _ => false,
+        });
+    }
+
+    fn next(&self) -> Option<u64> {
+        self.0.iter().filter_map(|l| l.at).min()
+    }
+
+    fn take_due(&mut self, now: u64) -> Vec<Opened> {
+        let due = |l: &LateAnswer| l.at.is_some_and(|at| now >= at);
+        let (due, rest) = std::mem::take(&mut self.0).into_iter().partition(due);
+        self.0 = rest;
+        let due: Vec<LateAnswer> = due;
+        due.into_iter().map(|l| l.request).collect()
     }
 }
 
@@ -218,85 +386,23 @@ impl Engine {
             return;
         };
         let ch = self.channels.entry(channel).or_default();
-        let missing = &mut ch.missing;
-        let silent = missing.asked_at.is_some_and(|at| now >= at + SILENCE_MS);
-        if missing.asked_at.is_some() && !silent {
-            return;
-        }
-        missing.ask_at = None;
-        missing.refill(now);
-        let lacking = missing.lacking(group, channel);
-        // An epoch asked for before is asked for again only by itself, so
-        // a key nobody holds doesn't hold up the older ones.
-        let otherwise = missing_older || wrong_key.is_some();
-        let asked = |epoch: &u64| {
-            missing
-                .epochs
-                .get(epoch)
-                .map_or((0, 0), |a| (a.times, a.at))
+        let reasons = Reasons {
+            missing_older,
+            wrong_key,
+            failed_from,
         };
-        let due = |epoch: &u64| match asked(epoch) {
-            (0, _) => 0,
-            (n, _) if n < ASKS_FOR_EPOCH && !otherwise => 0,
-            (n, at) => at + (EPOCH_AGAIN_MS << n.saturating_sub(ASKS_FOR_EPOCH).min(MAX_DOUBLINGS)),
+        let me = self.device.device_key();
+        let ask = match ch.missing.ask(now, group, channel, reasons, me) {
+            Ok(ask) => ask,
+            Err(told) => {
+                if told {
+                    self.fail(Some(channel), IN_VAIN);
+                }
+                return;
+            }
         };
-        let newest_due = lacking.iter().rev().find(|e| due(e) <= now).copied();
-        if !otherwise && newest_due.is_none() {
-            missing.ask_at = lacking.iter().map(due).min();
-            if missing.newly_in_vain(&lacking) {
-                self.fail(Some(channel), IN_VAIN);
-            }
-            return;
-        }
-        if missing.spent >= SAVED_UP {
-            missing.ask_at = Some(missing.back_at);
-            if missing.newly_in_vain(&lacking) {
-                self.fail(Some(channel), IN_VAIN);
-            }
-            return;
-        }
-        // Keys below those held without a gap, or up to the newest epoch a
-        // wrong key may hold or a message lacks, whichever reaches further.
-        let oldest = group.keys_unbroken_since(channel);
-        let below = if missing_older && oldest.is_none() {
-            None
-        } else {
-            oldest
-                .filter(|_| missing_older)
-                .max(wrong_key.max(newest_due).map(|e| e + 1))
-        };
-        // Keys that failed came from the members who offered them, and who
-        // answered without a key lacks it: any other reader answers.
-        let mut not_from = failed_from;
-        let asked_for = |e: &&u64| below.is_none_or(|below| **e < below);
-        if let Some(newest) = lacking.iter().rev().find(asked_for) {
-            if let Some(asked) = missing.epochs.get(newest) {
-                not_from.extend(asked.without.iter().copied());
-            }
-            if group.has_key_for(channel, *newest) {
-                not_from.extend(group.vouchers(channel, *newest));
-            }
-        }
-        if silent && not_from.is_empty() {
-            // Whoever took the request on never answered. A request that
-            // names somebody is answered by others too, whoever takes it
-            // on; this device's own key is no member's, so none is left out.
-            not_from.insert(self.device.device_key());
-        }
-        for epoch in lacking.iter().filter(asked_for) {
-            let asked = missing.epochs.entry(*epoch).or_default();
-            asked.times = asked.times.saturating_add(1);
-            asked.at = now;
-        }
-        if missing.spent == 0 {
-            missing.back_at = now + ASK_BACK_MS;
-        }
-        missing.spent += 1;
-        missing.asked_at = Some(now);
-        missing.asked_below = below;
-        missing.named = not_from.clone();
-        missing.ask_at = Some(now + SILENCE_MS);
-        let not_from: Vec<_> = not_from.into_iter().collect();
+        let not_from: Vec<_> = ask.not_from.into_iter().collect();
+        let below = ask.below;
         let (secret, request) = self.device.keyring_request_not_from(below, &not_from);
         if ch.keyring.len() == SAVED_UP {
             ch.keyring.remove(0);
@@ -308,10 +414,46 @@ impl Engine {
 
     pub(crate) fn missing_keys_wakeup(&self) -> Option<u64> {
         let all = self.channels.values().filter(|c| c.ready);
-        all.filter_map(|c| c.missing.ask_at).min()
+        all.flat_map(|c| [c.missing.ask_at, c.late_answers.next()])
+            .flatten()
+            .min()
+    }
+
+    /// Answers the requests nobody else answered in time, if this device
+    /// still may.
+    fn answer_late(&mut self) {
+        let now = self.now_ms;
+        let mut due = Vec::new();
+        for (&channel, ch) in self.channels.iter_mut().filter(|(_, c)| c.ready) {
+            due.extend(
+                ch.late_answers
+                    .take_due(now)
+                    .into_iter()
+                    .map(|r| (channel, r)),
+            );
+        }
+        for (channel, request) in due {
+            let Some(slot) = self.slot_of(channel) else {
+                continue;
+            };
+            let newest = self.slot_newest(slot);
+            let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
+            let (Some(group), Some(readers)) = (group, self.current_readers(channel)) else {
+                continue;
+            };
+            if let Ok(answer) = self
+                .device
+                .answer_keyring(group, &request, &readers, newest)
+            {
+                let ch = self.channels.entry(channel).or_default();
+                ch.outbox.push_back(Outgoing::Control(answer));
+                self.sync_channel(channel);
+            }
+        }
     }
 
     pub(crate) fn missing_keys_tick(&mut self) {
+        self.answer_late();
         let now = self.now_ms;
         let due: Vec<Id> = self
             .channels
@@ -332,7 +474,45 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::tests::engine;
-    use comvoip_core::encryption::{Head, HeldKey};
+    use comvoip_core::encryption::{Head, HeldKey, MAX_KEYRING_KEYS};
+
+    /// A message lies further back than one answer reaches from where this
+    /// device joined, and the member who answers holds every key.
+    #[test]
+    fn an_honest_member_whose_answer_had_no_room_for_a_key_is_not_passed_over() {
+        let e = engine();
+        let member = comvoip_core::keys::SigningKey::generate().public();
+        let head = Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let mut group = e.device.create_group(7, 2000, head).unwrap();
+        group.adopt_channel_keys(7, vec![HeldKey::confirmed(2000, [1; 32])]);
+        let mut missing = MissingKeys::default();
+        missing.note(1, 100, false);
+        for _ in 0..2 {
+            let reasons = Reasons {
+                missing_older: true,
+                wrong_key: None,
+                failed_from: BTreeSet::new(),
+            };
+            let Ok(ask) = missing.ask(1, &group, 7, reasons, e.device.device_key()) else {
+                break;
+            };
+            assert_eq!(ask.not_from, BTreeSet::new());
+            let below = ask.below.unwrap_or(2000);
+            let from = below.saturating_sub(MAX_KEYRING_KEYS as u64).max(1);
+            let keys = (from..below).map(|e| HeldKey::confirmed(e, [1; 32]));
+            group.adopt_channel_keys(7, keys.collect());
+            let taken = KeyringTaken {
+                added: (below - from) as usize,
+                epochs: (from..below).collect(),
+                reached: if from > 1 { from } else { 0 },
+            };
+            missing.answered(member, true, &taken, &group, 7);
+        }
+        assert_eq!(missing.lacking(&group, 7), BTreeSet::new());
+    }
 
     #[test]
     fn a_key_that_failed_to_open_a_message_leaves_it_lacking_until_one_is_confirmed() {
@@ -357,5 +537,48 @@ mod tests {
         assert_eq!(missing.may_open(&group, 7), Vec::<u64>::new());
         group.adopt_channel_keys(7, vec![HeldKey::confirmed(3, [2; 32])]);
         assert_eq!(missing.lacking(&group, 7), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_request_that_names_somebody_is_answered_late_unless_another_member_did() {
+        let mut e = engine();
+        let (named, other) = (
+            comvoip_core::keys::SigningKey::generate().public(),
+            comvoip_core::keys::SigningKey::generate().public(),
+        );
+        let head = Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let group = e.device.create_group(7, 0, head).unwrap();
+        let (_, ask) = e.device.keyring_request_not_from(None, &[named]);
+        let Some(pb::content::Kind::KeyringRequest(asked)) = &ask.kind else {
+            unreachable!()
+        };
+        let answer = pb::KeyringDelivery {
+            request_seal_key: asked.seal_key.clone(),
+            ..Default::default()
+        };
+        let request = e.device.seal(&group, ask, None, 1).unwrap();
+        let request = group.open(&request).unwrap();
+        e.signed_in = true;
+        let ch = e.channels.entry(7).or_default();
+        ch.ready = true;
+        let late = &mut ch.late_answers;
+        late.keep(3, &request);
+        assert_eq!(late.next(), None);
+        late.refused(3, 1_000);
+        late.answered(&answer, &named);
+        let at = late.next().expect("answered late");
+        assert!((1_000..1_000 + LATE_ANSWER_MS).contains(&at));
+        assert_eq!(e.missing_keys_wakeup(), Some(at));
+        let late = &mut e.channels.get_mut(&7).unwrap().late_answers;
+        late.answered(&answer, &other);
+        assert_eq!(late.next(), None);
+        // Another's answer may come before the server's word on the claim.
+        late.keep(3, &request);
+        late.answered(&answer, &other);
+        late.refused(3, 1_000);
+        assert_eq!(late.next(), None);
     }
 }

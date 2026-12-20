@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use catch_up::Gossip;
 pub use comvoip_core::gossip::Trust;
-use missing_keys::MissingKeys;
+use missing_keys::{LateAnswers, MissingKeys};
 pub use moderation::{Report, Reported};
 pub use place::Place;
 use place::{Outside, Restarts};
@@ -691,10 +691,13 @@ enum Pending {
         page: u8,
     },
     /// Claiming a keyring request this device can answer with `answer`;
-    /// `unclaimed`: answered even if another device holds the claim
-    /// ([`Device::answers_claimed_request`]).
+    /// `unclaimed`: answered at once even if another device holds the claim
+    /// ([`Device::answers_claimed_request`]); one kept in
+    /// [`Channel::late_answers`] is later, unless somebody else's answer
+    /// came.
     KeyringClaim {
         channel: Id,
+        message: u64,
         answer: pb::Content,
         unclaimed: bool,
     },
@@ -1037,6 +1040,8 @@ struct Channel {
     /// Keyring requests this device claimed on this connection, so one
     /// seen again in history isn't answered twice.
     keyring_claimed: BTreeSet<u64>,
+    /// Requests that name somebody, to answer if nobody else does.
+    late_answers: LateAnswers,
     /// Messages that arrived before the group could open them.
     early: Vec<pb::StoredMessage>,
     /// The group carrying the channel follows the log; its history was
@@ -2729,6 +2734,7 @@ impl Engine {
             channel.keyring.clear();
             channel.missing.reconnected();
             channel.keyring_claimed.clear();
+            channel.late_answers = LateAnswers::default();
         }
     }
 
@@ -3893,11 +3899,15 @@ impl Engine {
             }
             (
                 Pending::KeyringClaim {
-                    channel, answer, ..
+                    channel,
+                    message,
+                    answer,
+                    ..
                 },
                 Reply::Ok(_),
             ) => {
                 let ch = self.channels.entry(channel).or_default();
+                ch.late_answers.drop_request(message);
                 ch.outbox.push_back(Outgoing::Control(answer));
                 self.sync_channel(channel);
             }
@@ -4089,13 +4099,21 @@ impl Engine {
             // asked again and the claim may be held by a member it names.
             Pending::KeyringClaim {
                 channel,
+                message,
                 answer,
                 unclaimed,
             } => {
-                if unclaimed && code == ErrorCode::AlreadyDone {
-                    let ch = self.channels.entry(channel).or_default();
-                    ch.outbox.push_back(Outgoing::Control(answer));
-                    self.sync_channel(channel);
+                let ch = self.channels.entry(channel).or_default();
+                if unclaimed || code != ErrorCode::AlreadyDone {
+                    ch.late_answers.drop_request(message);
+                }
+                if code == ErrorCode::AlreadyDone {
+                    if unclaimed {
+                        ch.outbox.push_back(Outgoing::Control(answer));
+                        self.sync_channel(channel);
+                    } else {
+                        ch.late_answers.refused(message, self.now_ms);
+                    }
                 }
             }
             Pending::Claim { slot, device } => self.claimed(slot, device, None)?,
@@ -6815,6 +6833,9 @@ impl Engine {
         let (Some(group), Some(readers)) = (group, readers) else {
             return;
         };
+        if let Some(pb::content::Kind::KeyringDelivery(d)) = &opened.content.kind {
+            ch.late_answers.answered(d, &opened.identity);
+        }
         match &opened.content.kind {
             Some(pb::content::Kind::KeyringRequest(_))
                 if opened.device != mine && !ch.keyring_claimed.contains(&id) =>
@@ -6825,9 +6846,11 @@ impl Engine {
                 if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
                     ch.keyring_claimed.insert(id);
                     let unclaimed = self.device.answers_claimed_request(opened, &readers);
+                    ch.late_answers.keep(id, opened);
                     self.request(
                         Pending::KeyringClaim {
                             channel,
+                            message: id,
                             answer,
                             unclaimed,
                         },
@@ -6910,7 +6933,7 @@ impl Engine {
         // The members whose keyrings offered the keys that failed.
         let mut failed_from = BTreeSet::new();
         // Keyring requests in this page, and the requests already answered
-        // in it (by the seal key each answer names).
+        // in it (by the seal key each answer names), and by whom.
         let mut requests = Vec::new();
         let mut answered = BTreeSet::new();
         // Heads the texts gossiped, checked once the page is shown.
@@ -6931,11 +6954,11 @@ impl Engine {
                     match &o.content.kind {
                         Some(pb::content::Kind::KeyringRequest(r)) => {
                             if self.now.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH {
-                                requests.push((m.id, r.seal_key.clone(), o));
+                                requests.push((m.id, r.clone(), o));
                             }
                         }
                         Some(pb::content::Kind::KeyringDelivery(d)) => {
-                            answered.insert(d.request_seal_key.clone());
+                            answered.insert((d.request_seal_key.clone(), o.identity));
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
                             self.measured.take(o.device, r, m.server_time, self.now);
@@ -7036,8 +7059,12 @@ impl Engine {
             self.heard(channel, id, device, gossip, server_time);
         }
         let newest = slot.map_or(0, |s| self.slot_newest(s));
-        for (id, seal_key, request) in requests {
-            if !answered.contains(&seal_key) {
+        for (id, ask, request) in requests {
+            // Not by a member it names, whose keys aren't wanted.
+            let counts = |(seal_key, by): &(Vec<u8>, PublicKey)| {
+                *seal_key == ask.seal_key && !ask.not_from.contains(&by.to_vec())
+            };
+            if !answered.iter().any(counts) {
                 self.keyring_content(channel, id, &request, newest);
             }
         }

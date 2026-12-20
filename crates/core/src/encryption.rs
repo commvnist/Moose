@@ -1330,7 +1330,8 @@ impl Device {
     /// claim it first. Then the [`UNCLAIMED_ANSWERS`] devices ranked first
     /// by SHA-256(seal key ‖ device key), among the devices `readers` lets
     /// read history other than the requester's and those of the members
-    /// named, answer it anyway, rather than every reader.
+    /// named, answer it anyway, at once. They may be offline: the client
+    /// has every other reader answer later if none did.
     pub fn answers_claimed_request(&self, request: &Opened, readers: &Readers) -> bool {
         let Some(pb::content::Kind::KeyringRequest(ask)) = &request.content.kind else {
             return false;
@@ -2991,10 +2992,9 @@ impl ReaderTracker {
 /// entry and the sealing around it, a keyring always fits a sealed message.
 pub const MAX_KEYRING_KEYS: usize = 800;
 
-/// The most devices that answer a keyring request asked again whose claim
-/// another device holds ([`Device::answers_claimed_request`]): more than
-/// one, so a device offline doesn't leave it unanswered, and never every
-/// reader.
+/// The most devices that answer at once a keyring request asked again whose
+/// claim another device holds ([`Device::answers_claimed_request`]), and
+/// never every reader.
 pub const UNCLAIMED_ANSWERS: usize = 2;
 
 /// The keys of the newest epochs below `before` (none: no bound), at most
