@@ -649,6 +649,13 @@ impl CommunityService {
         c.hub_moved_at
     }
 
+    /// Whether `member` is timed out at `now`.
+    pub async fn timed_out(&self, member: &PublicKey, now: u64) -> bool {
+        self.inspect(|c| c.members.get(member).is_some_and(|m| m.timeout_until > now))
+            .await
+            .unwrap_or(false)
+    }
+
     /// Whether `member` is a bot here.
     pub async fn is_bot(&self, member: &PublicKey) -> bool {
         self.state

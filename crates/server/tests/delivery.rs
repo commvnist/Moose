@@ -4262,7 +4262,8 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
             }),
         )
         .await;
-    // Timed out: she reads (control tokens) but may not send, nor upload.
+    // Timed out: she may not send, nor upload, and her control messages go
+    // signed in, so they are counted.
     let asked = [
         (Class::Send, channel, 2),
         (Class::SendFiles, channel, 2),
@@ -4272,7 +4273,7 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
     let (_, tokens) = fetch_tokens(&mut carol_client, &asked).await;
     assert_eq!(
         tokens.iter().map(Vec::len).collect::<Vec<_>>(),
-        [0, 0, 2, 0]
+        [0, 0, 0, 0]
     );
     // Someone who isn't a member gets none.
     let (mut outsider_client, _) = Client::login(&server, &outsider).await;
@@ -4309,6 +4310,75 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
             .await
             .unwrap_err();
         assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+}
+
+#[tokio::test]
+async fn a_timed_out_member_stores_little_that_nobody_sees() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut owner_client).await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let carol = Person::new();
+    let (mut carol_client, _) = Client::login(&server, &carol).await;
+    let carol_join = carol_client
+        .entry(&carol.identity, join(&carol, b"welcome"))
+        .await;
+    carol_client.submit(carol_join).await.unwrap();
+    let head = owner_client
+        .submit_change(
+            &owner.identity,
+            Change::Timeout(pb::Timeout {
+                member: carol.id().to_vec(),
+                until: now() + 600,
+                ..Default::default()
+            }),
+        )
+        .await;
+    carol_client
+        .publish_packages(vec![device(&carol).key_package().unwrap()])
+        .await
+        .unwrap();
+    let package = owner_client
+        .claim_package(&carol.device.public())
+        .await
+        .unwrap();
+    let entries = owner_client.entries().await.unwrap();
+    commit_to(
+        &mut owner_client,
+        &me,
+        &mut group,
+        channel,
+        &readers_at(&entries, channel, head),
+        &[(carol.device.public(), package)].into_iter().collect(),
+    )
+    .await;
+    let epoch = group.epoch();
+    let control = |bytes: usize| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![5; bytes],
+            control: true,
+            ..Default::default()
+        })
+    };
+    // The keys her devices ask for and answer with still go,
+    for _ in 0..31 {
+        carol_client.request(control(64 * 1024)).await.unwrap();
+    }
+    // and not much more; the others are not held back.
+    let mut refused = None;
+    for _ in 0..20 {
+        refused = carol_client.request(control(4 * 1024)).await.err();
+        if refused.is_some() {
+            break;
+        }
+    }
+    assert_eq!(code(&refused.unwrap()), ErrorCode::RateLimited);
+    for _ in 0..40 {
+        owner_client.request(control(64 * 1024)).await.unwrap();
     }
 }
 

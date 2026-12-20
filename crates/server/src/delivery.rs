@@ -30,7 +30,7 @@ use crate::bus::Events;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
-use crate::limits::Limiter;
+use crate::limits::{Episodes, Limiter};
 
 /// An envelope's largest encoded size: 64 KiB of ciphertext and its header.
 pub const MAX_ENVELOPE_BYTES: usize = 66 * 1024;
@@ -59,6 +59,12 @@ pub const COMMIT_LEASE_SECONDS: u64 = 60;
 /// Bytes a member may submit for storing (commits and messages) at once,
 /// refilled at this much an hour.
 pub const STORE_BUDGET_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
+/// Bytes of control messages a member may store while timed out, at once
+/// and each hour: thirty of the largest, for the keys their devices still
+/// ask for and answer with, each message counting as at least
+/// `LEAST_COUNTED`.
+const TIMED_OUT_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
+const LEAST_COUNTED: usize = 4096;
 /// How long a device's claim to answer a keyring request stands.
 pub const KEYRING_CLAIM_MINUTES: i32 = 5;
 /// One-time key packages of one device that one identity may claim at
@@ -91,6 +97,9 @@ pub struct Delivery {
     one_time_by_device: Limiter<(PublicKey, bool)>,
     /// Messages each bot may still send.
     bot_sends: Limiter<PublicKey>,
+    /// Bytes of control messages members stored while timed out.
+    timed_out_bytes: Limiter<PublicKey>,
+    timed_out_refused: Episodes<PublicKey>,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -249,6 +258,8 @@ impl Delivery {
                 ONE_TIME_CLAIMS_PER_DEVICE,
             ),
             bot_sends: crate::webhooks::bot_send_limits(),
+            timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
+            timed_out_refused: Episodes::default(),
         }
     }
 
@@ -1036,6 +1047,29 @@ impl Delivery {
             .is_ok()
     }
 
+    /// Charges a control message of `bytes` to what a member may store
+    /// while timed out. Nobody sees one, so without this they could go on
+    /// filling a channel.
+    fn charge_timed_out(&self, session: &Session, bytes: usize) -> Result<(), Failure> {
+        let now = std::time::Instant::now();
+        let bytes = bytes.max(LEAST_COUNTED) as f64;
+        self.timed_out_bytes
+            .take_amount(&session.identity, now, bytes)
+            .map_err(|wait| {
+                if self.timed_out_refused.first(session.identity, now) {
+                    tracing::warn!(
+                        person = URL_SAFE_NO_PAD.encode(session.identity.as_bytes()),
+                        "a member who is timed out keeps storing messages nobody sees; more are refused for now"
+                    );
+                }
+                ApiError::new(
+                    ErrorCode::RateLimited,
+                    format!("Slow down. Try again in {wait} seconds."),
+                )
+                .into()
+            })
+    }
+
     fn charge(&self, session: &Session, bytes: usize) -> Result<(), Failure> {
         self.stored_bytes
             .take_amount(&session.identity, std::time::Instant::now(), bytes as f64)
@@ -1401,7 +1435,12 @@ impl Delivery {
             .await?;
         }
         match (sender, &paid) {
-            (Sender::Signed(session), _) => self.charge(session, m.envelope.len())?,
+            (Sender::Signed(session), _) => {
+                if m.control && community.timed_out(&session.identity, now).await {
+                    self.charge_timed_out(session, m.envelope.len())?;
+                }
+                self.charge(session, m.envelope.len())?;
+            }
             (Sender::Sealed(_), Some(paid)) => paid.spend(&mut tx).await?,
             (Sender::Sealed(_), None) => {
                 return Err(
