@@ -3293,6 +3293,7 @@ function Conversation({
       {picture && (
         <Viewer
           at={picture}
+          opened={shownAll.find((s) => s.message.id === picture.message)}
           messages={messages}
           nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
           where={where}

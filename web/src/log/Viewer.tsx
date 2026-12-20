@@ -26,21 +26,27 @@ interface Item {
 
 export function Viewer({
   at,
+  opened,
   messages,
   nameOf,
   where,
   onClose,
 }: {
   at: FileRef;
+  /// The message it was opened from, which need not be one of `messages` (a
+  /// pin from long ago) nor one shown without asking.
+  opened: Shown | undefined;
   messages: Shown[];
   nameOf: (m: ChatMessage) => string;
   where: string;
   onClose: () => void;
 }) {
+  // One from elsewhere has no place among the others, so is by itself.
+  const among = !opened || messages.some((m) => m.message.id === at.message);
   const items = useMemo<Item[]>(
     () =>
-      messages.flatMap(({ message, held }) =>
-        held
+      (among ? messages : [opened]).flatMap(({ message, held }) =>
+        held && message.id !== at.message
           ? []
           : message.attachments.flatMap((file, index) =>
               shownInline(file.type, file.size)
@@ -48,7 +54,7 @@ export function Viewer({
                 : [],
             ),
       ),
-    [messages, where],
+    [messages, opened, among, at.message, where],
   );
   const [shown, setShown] = useState(at);
   const i = items.findIndex((x) => x.at.message === shown.message && x.at.index === shown.index);
