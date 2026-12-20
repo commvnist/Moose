@@ -1174,18 +1174,25 @@ async fn a_stored_document_closes_only_the_devices_it_newly_revokes() {
     let alice = Person::new();
     let (lost, sold) = (Person::new().device.public(), Person::new().device.public());
     let mut revocations = events.revocations();
-    accept_document(&server.pool, events, &alice.document(1, vec![]), None)
+    accept_document(&server.pool, events, &alice.document(1, vec![]), None, None)
         .await
         .unwrap();
-    accept_document(&server.pool, events, &alice.document(2, vec![lost]), None)
-        .await
-        .unwrap();
+    accept_document(
+        &server.pool,
+        events,
+        &alice.document(2, vec![lost]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let revoked = revocations.try_recv().expect("no removal published");
     assert_eq!(revoked.devices, vec![lost]);
     accept_document(
         &server.pool,
         events,
         &alice.document(3, vec![lost, sold]),
+        None,
         None,
     )
     .await
@@ -1207,9 +1214,15 @@ async fn a_removal_stored_for_an_identity_with_no_stored_document_is_published()
     // the newest is the community's copy and nothing is stored.
     let v2 = alice.document(2, vec![]);
     let known = || Some(KnownIdentity::first_seen(&v2).unwrap());
-    let (_, stored) = accept_document(&server.pool, events, &alice.document(1, vec![]), known())
-        .await
-        .unwrap();
+    let (_, stored) = accept_document(
+        &server.pool,
+        events,
+        &alice.document(1, vec![]),
+        known(),
+        None,
+    )
+    .await
+    .unwrap();
     assert!(stored.is_none());
     // Another device stores v3, which removes the phone.
     let laptop = SigningKey::generate();
@@ -1229,7 +1242,7 @@ async fn a_removal_stored_for_an_identity_with_no_stored_document_is_published()
             version: 3,
         },
     );
-    accept_document(&server.pool, events, &v3, known())
+    accept_document(&server.pool, events, &v3, known(), None)
         .await
         .unwrap();
     let revoked = revocations.try_recv().expect("no removal published");

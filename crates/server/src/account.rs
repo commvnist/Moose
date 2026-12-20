@@ -1069,7 +1069,7 @@ async fn create_account(
         // account is then refused: the gateway stores the documents of
         // everyone who signs in. A move's is stored below, only once its
         // checks pass, since it names this server as the identity's home.
-        accept_document(&app.pool, &app.events, &signed, None).await?;
+        accept_document(&app.pool, &app.events, &signed, None, None).await?;
     }
     let mut tx = app.pool.begin().await?;
     // One account creation at a time, so the counts below cannot race.
@@ -1279,6 +1279,27 @@ pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<Stri
     .fetch_optional(pool)
     .await?;
     name.ok_or_else(Failure::not_signed_in)
+}
+
+/// Whether `device` holds a live session of the account here whose identity
+/// key is `identity_key`: its way in (a passkey, a password, or a link from
+/// a signed-in device) made that session.
+pub(crate) async fn device_signed_in(
+    pool: &PgPool,
+    identity_key: &PublicKey,
+    device: &PublicKey,
+) -> Result<bool, ServerError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM account_sessions s JOIN home_accounts a USING (name)
+             WHERE a.identity_key = $1 AND s.device_key = $2 AND s.expires_at > now()
+               AND s.created_at > now() - make_interval(days => $3))",
+    )
+    .bind(identity_key.as_bytes().as_slice())
+    .bind(device.as_bytes().as_slice())
+    .bind(SESSION_MAX_DAYS)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Locks the account's row for a write, and checks again under the lock

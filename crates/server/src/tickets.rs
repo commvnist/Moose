@@ -198,9 +198,10 @@ pub async fn redeem(
         .identity_document
         .as_ref()
         .ok_or_else(|| forged("no identity document"))?;
-    let (document, _) = crate::identity::accept_document(&app.pool, &app.events, document, known)
-        .await
-        .map_err(|_| forged("an identity document that doesn't verify"))?;
+    let (document, _) =
+        crate::identity::accept_document(&app.pool, &app.events, document, known, None)
+            .await
+            .map_err(|_| forged("an identity document that doesn't verify"))?;
     if document.identity_key != identity || document.device(&device).is_err() {
         return Err(forged("a device its identity's document doesn't list"));
     }
