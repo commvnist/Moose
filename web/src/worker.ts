@@ -7670,6 +7670,9 @@ async function serve(request: Request): Promise<unknown> {
       // As for any message: nothing goes to someone whose keys changed
       // until that is acknowledged.
       if (keyChangeIn(request.where)?.hold) return null;
+      // A decline is for the call that rings now: one sent once the
+      // connection is back could end another.
+      if (request.note === "declined" && connOf(s)?.screen.connection !== "online") return null;
       const text = NOTE_WORDS[request.note][0];
       s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note }), Date.now());
       afterSpace(spaceConn(hostOf(request.where))!, s);

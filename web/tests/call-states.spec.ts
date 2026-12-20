@@ -110,19 +110,38 @@ async function open(page: Page) {
   const bar = page.getByRole("region", { name: "Call", exact: true });
   return {
     bar,
+    tokens: 0,
     state: bar.getByRole("status"),
     mute: bar.getByRole("button", { name: "Mute" }),
     call: () => page.getByRole("button", { name: "Call", exact: true }).click(),
     engine: (event: CallEvent) => page.evaluate((message) => (window as any).say(message), { type: "call", where: PLACE, event }),
     asked: (op: string) => page.evaluate((op) => (window as any).requests.filter((r: any) => r.op === op), op),
     /// Runs `change` on the stand-in for LiveKit.
-    lk: (change: (lk: any) => unknown) => page.evaluate(`(${change})(lk)`),
+    lk: async (change: (lk: any) => unknown) => {
+      await expect.poll(() => page.evaluate("!!window.lk"), "the call library has loaded").toBe(true);
+      return page.evaluate(`(${change})(lk)`);
+    },
   };
 }
 
 type App = Awaited<ReturnType<typeof open>>;
 
-const token = (app: App) => app.engine({ type: "callToken", channel: CHANNEL, url: "ws://none", token: "", room: "" });
+/// This device's clock is fast by this much.
+const FAST_MS = 90_000;
+
+/// The server's time, in ms.
+const serverNow = (app: App) => app.bar.page().evaluate((fast) => Date.now() - fast, FAST_MS);
+
+/// The server's answer to the latest join.
+const token = async (app: App) => {
+  app.tokens += 1;
+  await expect.poll(async () => (await app.asked("joinCall")).length).toBeGreaterThanOrEqual(app.tokens);
+  const body = Buffer.from(JSON.stringify({ nbf: Math.floor((await serverNow(app)) / 1000) - 60 })).toString("base64url");
+  await app.engine({ type: "callToken", channel: CHANNEL, url: "ws://none", token: `e30.${body}.`, room: "" });
+};
+
+const declines = async (app: App, agoMs: number) =>
+  app.engine({ type: "callDeclined", channel: CHANNEL, mine: false, at: (await serverNow(app)) - agoMs });
 
 const keys = (app: App, ...people: [device: string, identity: string][]) =>
   app.engine({
@@ -229,12 +248,17 @@ test("a caller waits for someone who answers at the last moment, and no longer f
 
   await ringing(app);
   // Meant for a call before this one.
-  await app.engine({ type: "callDeclined", channel: CHANNEL, mine: false, at: await page.evaluate(() => Date.now() - 600_000) });
+  await declines(app, 600_000);
   await page.clock.runFor(70_000);
   await expect(app.state).toHaveText("Calling…");
   await page.clock.runFor(10_000);
   await expect(app.bar).toContainText("Ana didn't answer");
   expect(await app.asked("callNote")).toMatchObject([{ note: "missed" }]);
+  await app.bar.getByRole("button", { name: "Close" }).click();
+
+  await ringing(app);
+  await declines(app, 0);
+  await expect(app.bar).toContainText("Ana declined");
 });
 
 test("joining again says who is heard, and calls those who have left", async ({ page }) => {

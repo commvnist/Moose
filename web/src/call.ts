@@ -107,12 +107,17 @@ export const RING_MS = 60_000;
 const ANSWER_MS = 15_000;
 /// How often the caller looks again whether someone on their way in is in.
 const ARRIVE_MS = 1_000;
-/// A decline is another call's when it was sent this long before the ring
-/// began. The two times come from two clocks, which may differ by less.
-const EARLIER_MS = 60_000;
 
-/// Whether a decline sent at `at` answers the ring that began at `began`.
-export const declines = (at: number, began: number): boolean => !(at < began - EARLIER_MS);
+/// From when `token` is valid (Unix ms): a minute before the server made
+/// it, by the server's clock, which this device's may not agree with.
+function validFrom(token: string): number {
+  try {
+    const { nbf } = JSON.parse(atob(token.split(".")[1].replaceAll("-", "+").replaceAll("_", "/"))) as { nbf?: number };
+    return (nbf ?? 0) * 1000;
+  } catch {
+    return 0;
+  }
+}
 
 /// Why a call ended that the app couldn't keep or get back.
 const LOST = "The connection to the call server was lost.";
@@ -193,6 +198,7 @@ interface Rejoin {
   /// No one had answered yet, and when the ringing stops.
   calling: CallState["calling"];
   ringsUntil: number;
+  since: number | null;
   showing: Showing;
 }
 
@@ -251,6 +257,9 @@ interface Live {
   /// for it.
   ringsUntil: number;
   ringTimer: ReturnType<typeof setTimeout> | null;
+  /// About when this device first joined, by the server's clock (Unix ms):
+  /// a decline sent before is another call's.
+  since: number | null;
   /// Every device that has been in LiveKit's room since this one joined.
   met: Set<string>;
 }
@@ -473,6 +482,7 @@ export class Calls {
       noticeTimer: null,
       ringsUntil: rejoin?.ringsUntil ?? Infinity,
       ringTimer: null,
+      since: rejoin?.since ?? null,
       met: new Set(),
     };
     this.live = live;
@@ -549,7 +559,7 @@ export class Calls {
   /// The other person in a direct conversation declined its call, at `at`.
   private declined(live: Live, at: number) {
     if (live.state.calling !== "calling" || live.state.place.kind !== "direct") return;
-    if (declines(at, live.ringsUntil - RING_MS - ANSWER_MS)) void this.end({ how: "declined", text: "" });
+    if (at >= (live.since ?? 0)) void this.end({ how: "declined", text: "" });
   }
 
   // -- Staying in it ------------------------------------------------------------
@@ -573,13 +583,13 @@ export class Calls {
       return;
     }
     const { place, muted, deafened, mutedBeforeDeafen, calling, cameraStopped, sharingStopped } = live.state;
-    const { ringsUntil } = live;
+    const { ringsUntil, since } = live;
     // A try that never connected still has what the drop before it took.
     const showing = live.rejoin?.showing ?? {
       camera: live.showing.camera || cameraStopped,
       sharing: live.showing.sharing || sharingStopped,
     };
-    await this.join(place, { attempt, muted, deafened, mutedBeforeDeafen, calling, ringsUntil, showing });
+    await this.join(place, { attempt, muted, deafened, mutedBeforeDeafen, calling, ringsUntil, since, showing });
   }
 
   /// Shows `notice` on the call for a few seconds.
@@ -912,6 +922,7 @@ export class Calls {
   }
 
   private async connect(live: Live, url: string, token: string) {
+    live.since ??= validFrom(token);
     const { Room, RoomEvent, Track, DisconnectReason } = live.lk;
     const { camera, speaker, quality } = voiceSettings();
     const room = new Room({
