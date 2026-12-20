@@ -202,6 +202,9 @@ export type Request =
   | { op: "linkConfirm"; code: string }
   /// Joins the community on `host` with an invite; settles once a member.
   | { op: "join"; host: string; inviteCode: string }
+  /// Gives up a join still under way of a community this account was out
+  /// of; what was kept of it comes back. Any other join goes on.
+  | { op: "cancelJoin"; host: string; inviteCode: string }
   /// Shows another server's community.
   | { op: "switch"; host: string }
   /// Leaves the community shown; another server's is then forgotten.
@@ -717,11 +720,20 @@ export interface ServerTab {
   mentions: number;
   /// The account lives here.
   home: boolean;
-  /// This device has heard, on this connection, that the account is a
-  /// member of the community here (not while joining, nor where the app
-  /// halted on meeting another community).
+  /// The account is a member of the community here, as far as this device
+  /// knows: until the server answers, as it was when the app last ran (not
+  /// while joining, nor where the app halted on meeting another community).
   member: boolean;
+  /// It is, and the server has said so since the app was opened.
+  confirmed: boolean;
+  /// Why the account isn't in the community here, once that is known: it
+  /// left, someone removed or banned it, it never joined, or it is out and
+  /// this device can't tell why. Null while it is a member, is joining, or
+  /// the server hasn't said.
+  out: Out | null;
 }
+
+export type Out = "left" | "removed" | "banned" | "never" | "out";
 
 /// Everything the page shows, pushed by the worker after each change:
 /// the server rail, and the shown server's community.

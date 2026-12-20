@@ -67,6 +67,13 @@ export function parseInvite(text: string): { host: string; code: string } | null
   return host ? { host, code } : null;
 }
 
+/// The key the app keeps the community under that the invite `code` of the
+/// server at `host` is for.
+export function invitedTo(host: string, code: string): string {
+  const space = code.split(".")[2];
+  return communityKey(host, space !== undefined && /^[1-9]\d{0,18}$/.test(space) ? space : null);
+}
+
 /// Where an account homed on `domain` joins `host` with `code`: its own
 /// app, which holds its keys.
 export function joinLink(domain: string, host: string, code: string): string {

@@ -105,7 +105,7 @@ import {
   emojiMap,
   useEmojiLibrary,
 } from "./MessageParts";
-import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
+import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
 import { MentionText, mentionNames,
@@ -223,6 +223,9 @@ export function App() {
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
+  // The page was opened with an account here already: one made or signed in
+  // to on an invite page joins with that invite itself.
+  const [arrived, setArrived] = useState(false);
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
 
@@ -241,6 +244,7 @@ export function App() {
           return;
         }
         setAccount(r.account);
+        setArrived(r.account);
         if (!r.account) {
           void client
             .request<boolean>({ op: "signupOpen" })
@@ -286,6 +290,7 @@ export function App() {
         onOpen={(opened) => {
           setLocked(null);
           setAccount(opened);
+          setArrived(opened);
         }}
       />
     );
@@ -338,7 +343,8 @@ export function App() {
     return (
       <Shell
         screen={screen}
-        join={here.page === "join" ? here : null}
+        join={here.page === "join" ? here : here.page === "invite" && arrived ? { host: location.host, code: here.code } : null}
+        hosted={here.page === "invite"}
         link={here.page === "link" ? here.link : null}
       />
     );
@@ -1445,15 +1451,27 @@ function useCallSounds() {
 function Shell({
   screen,
   join,
+  hosted,
   link,
 }: {
   screen: Screen;
   join: { host: string; code: string } | null;
+  /// `join` is this server's own invite page, which an account already in
+  /// that community, or not yet known not to be, opens as its app.
+  hosted: boolean;
   link: string | null;
 }) {
   const [joining, setJoining] = useState(join);
+  // Join was pressed: the dialog stays until the join is answered.
+  const [taken, setTaken] = useState(false);
+  const invited = hosted && joining ? screen.servers.find((s) => s.host === invitedTo(joining.host, joining.code)) : undefined;
   const [adding, setAdding] = useState(false);
   const [linkingFrom, setLinkingFrom] = useState(link);
+  useEffect(() => {
+    // Not before the server says so: an account taken out while the app
+    // was closed still counts as a member here until then.
+    if (invited?.confirmed && !taken) setJoining(null);
+  }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
   const inCall = useCall().call !== null;
@@ -1471,12 +1489,13 @@ function Shell({
       {screen.atHome && screen.home ? (
         <Home home={screen.home} screen={screen} />
       ) : (
-        <Chat key={screen.host} screen={screen} />
+        <Chat key={screen.host} screen={screen} onJoin={() => setAdding(true)} />
       )}
-      {joining && (
+      {joining && (!invited || invited.out !== null || taken) && (
         <JoinDialog
           host={joining.host}
           code={joining.code}
+          onJoin={() => setTaken(true)}
           onClose={() => setJoining(null)}
         />
       )}
@@ -1596,7 +1615,7 @@ function AddServer({ onClose }: { onClose: () => void }) {
 }
 
 /// An invite's community, and joining it with this account.
-function JoinDialog({ host, code, onClose }: { host: string; code: string; onClose: () => void }) {
+function JoinDialog({ host, code, onJoin, onClose }: { host: string; code: string; onJoin?: () => void; onClose: () => void }) {
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
@@ -1607,6 +1626,7 @@ function JoinDialog({ host, code, onClose }: { host: string; code: string; onClo
       .catch((e: Error) => setError(e.message));
   }, [host, code]);
   async function join() {
+    onJoin?.();
     setWorking(true);
     setError(null);
     try {
@@ -1617,8 +1637,12 @@ function JoinDialog({ host, code, onClose }: { host: string; code: string; onClo
       setError((e as Error).message);
     }
   }
+  function cancel() {
+    if (working) void client.request({ op: "cancelJoin", host, inviteCode: code });
+    onClose();
+  }
   return (
-    <Dialog title={preview ? `Join ${preview.name}` : "Join a server"} onClose={onClose}>
+    <Dialog title={preview ? `Join ${preview.name}` : "Join a server"} onClose={cancel}>
       <div className="stack">
         {preview && (
           <p className="muted">
@@ -1634,7 +1658,7 @@ function JoinDialog({ host, code, onClose }: { host: string; code: string; onClo
           </p>
         )}
         <div className="actions">
-          <button onClick={onClose}>Cancel</button>
+          <button onClick={cancel}>Cancel</button>
           <button className="primary" onClick={() => void join()} disabled={!preview || working}>
             {working ? "Joining…" : preview ? `Join ${preview.name}` : "Join"}
           </button>
@@ -1678,7 +1702,64 @@ type Open =
   | { dialog: "report"; message: ChatMessage; name: string }
   | null;
 
-function Chat({ screen }: { screen: Screen }) {
+/// Why this account isn't in the community shown, and how to come back.
+function OutOfCommunity({
+  screen,
+  tab,
+  onJoin,
+}: {
+  screen: Screen;
+  tab: ServerTab;
+  onJoin: () => void;
+}) {
+  const name = screen.view?.community?.name;
+  const about = {
+    left: "You left this community. You can come back with an invite link.",
+    removed: "You were removed from this community. To come back, ask someone in it for an invite link.",
+    banned: "You were banned from this community. No invite link works until someone who manages it lifts the ban.",
+    out: "You're out of this community. To come back, ask someone in it for an invite link.",
+    never: "To join it, ask someone in it for an invite link.",
+  };
+  const title = tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
+  return (
+    <Centered>
+      <Logo />
+      <h1>{title}</h1>
+      <p className="muted">{about[tab.out!]}</p>
+      {screen.notice && (
+        <p className="error" role="alert">
+          {screen.notice}
+        </p>
+      )}
+      <div className="row">
+        {!tab.home && <RemoveServer host={screen.host} name={name ?? serverName(screen.host)} />}
+        {tab.out !== "banned" && (
+          <button className="primary" onClick={onJoin}>
+            Use an invite link…
+          </button>
+        )}
+      </div>
+    </Centered>
+  );
+}
+
+/// Takes a server that isn't the account's home off the list of every device.
+function RemoveServer({ host, name }: { host: string; name: string }) {
+  return (
+    <button
+      className="danger"
+      onClick={() => {
+        if (confirm(`Remove ${name} from your servers? The messages your devices kept of it are deleted.`)) {
+          void client.request({ op: "forget", host });
+        }
+      }}
+    >
+      Remove from your servers
+    </button>
+  );
+}
+
+function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const [open, setOpen] = useState<Open>(null);
   const community = screen.view?.community ?? null;
   const manageChannels = community ? can(community.permissions, P.manageChannels) : false;
@@ -1723,13 +1804,15 @@ function Chat({ screen }: { screen: Screen }) {
         <h1>This server can't be opened</h1>
         <p className="error">{screen.halted}</p>
         {!home && (
-          <button className="primary" onClick={() => void client.request({ op: "forget", host: screen.host })}>
-            Remove it from your servers
-          </button>
+          <div className="row">
+            <RemoveServer host={screen.host} name={serverName(screen.host)} />
+          </div>
         )}
       </Centered>
     );
   }
+  const tab = screen.servers.find((s) => s.host === screen.host);
+  if (tab?.out) return <OutOfCommunity screen={screen} tab={tab} onJoin={onJoin} />;
   if (!community) {
     return (
       <Centered>
@@ -1737,23 +1820,6 @@ function Chat({ screen }: { screen: Screen }) {
           {screen.connection === "online" ? "Loading your community…" : "Connecting…"}
         </p>
         {screen.notice && <p className="error">{screen.notice}</p>}
-      </Centered>
-    );
-  }
-  const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
-  if (screen.view?.removed) {
-    return (
-      <Centered>
-        <Logo />
-        <h1>You're no longer in {community.name}</h1>
-        <p className="muted">
-          You were removed from this community. To come back, ask someone in it for a new invite link.
-        </p>
-        {!home && (
-          <button className="primary" onClick={() => void client.request({ op: "forget", host: screen.host })}>
-            Remove it from your servers
-          </button>
-        )}
       </Centered>
     );
   }
@@ -1774,7 +1840,7 @@ function Chat({ screen }: { screen: Screen }) {
             <button
               className="icon-button"
               onClick={() => {
-                if (confirm(`Leave ${community.name}? You can come back with an invite.`)) void client.request({ op: "leave" });
+                if (confirm(`Leave ${community.name}? You can come back with an invite, but the messages your devices kept of it are deleted.`)) void client.request({ op: "leave" });
               }}
               aria-label={`Leave ${community.name}`}
               title="Leave community"

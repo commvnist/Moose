@@ -66,6 +66,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   whoever may read that. A reply in a thread or under a forum post is
   still missed, and the app still says so. Only the waiting device's app
   needs this version.
+- **Leaving your own server's community shows that you left.** The leave
+  went through, but the page stayed as it was, on every server. It now says
+  that you left, or that you were removed or banned. Leaving deletes the
+  messages your devices kept of it; being taken out deletes none. An invite
+  link lets you back in, on any of your devices; before, it did nothing for
+  an account whose own server's community it had left or been removed from.
 - **Everyone a group is started with gets in.** Several people invited or
   joining at the same moment could leave someone out, with nothing shown
   to whoever added them. The app now sends their invite or join again.

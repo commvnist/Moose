@@ -101,6 +101,7 @@ import type {
   ReplyEnvelope,
   Request,
   Screen,
+  Out,
   ServerTab,
   UploadChip,
   View,
@@ -476,6 +477,9 @@ interface Conn {
   /// Signed in at least once: the server may hold this device's join, so
   /// a lost connection no longer means the join never started.
   reached: boolean;
+  /// When its server last said that this account is in the community, at
+  /// sign-in or by letting it in; 0 before that, and once it says not.
+  inSince: number;
   /// Signed in on the current connection, so conversations can open.
   signedIn: boolean;
   /// When a connection last failed, and last signed in.
@@ -710,6 +714,42 @@ let passkeyCeremony: {
   communityName?: string;
 } | null = null;
 
+/// Why this account isn't in `c`'s community: as the newest entry about it
+/// in the log this device holds says, or the server by refusing a banned
+/// account, else as the device that left marked in the shared list, since a
+/// server tells someone who is out no more of the log. Null while in it,
+/// joining, or the server hasn't said.
+function outOf(c: Conn): Out | null {
+  const view = c.screen.view;
+  const kept = saved?.servers[c.host];
+  if (!view || !kept || c.halted || c.joining || view.member || kept.intent?.includes('"join"')) return null;
+  if (kept.banned) return "banned";
+  const signedIn = c.community ? c.community.session !== null && c.reached : c.signedIn;
+  const marked = listedLeft(c.host);
+  if (!view.community) {
+    if (!signedIn || /"(found|rotate)"/.test(kept.intent ?? "")) return null;
+    return marked ? "left" : "never";
+  }
+  // Signed in and not told out: the log is still being read, and an entry
+  // further on may tell of a return.
+  if (signedIn && !view.removed) return null;
+  const last = lastOwn(engineOf(c)!, view.me);
+  if (last === "banned" || last === "left") return last;
+  if (last === "kicked") return "removed";
+  // Until the server answers, the log alone may say so.
+  if (!view.removed) return null;
+  return marked ? "left" : "out";
+}
+
+/// What the newest entry of the log `session` holds about `own`'s place in
+/// it says. Only "left" is their own doing: messages are deleted for
+/// nothing less.
+function lastOwn(session: Session, own: string): string | null {
+  const log = JSON.parse(session.audit()) as AuditEntry[];
+  const last = log.find((e) => (e.author === own && /^(left|joined)$/.test(e.kind)) || (e.target === own && /^(kicked|banned)$/.test(e.kind)));
+  return last?.kind ?? null;
+}
+
 function tabs(): ServerTab[] {
   if (!saved) return [];
   const listed = new Map(saved.list.map((e, i) => [e.server, i]));
@@ -727,6 +767,8 @@ function tabs(): ServerTab[] {
       mentions: b.mentions,
       home: c.host === saved!.home,
       member: !c.halted && !c.joining && c.screen.view?.member === true,
+      confirmed: c.inSince > 0 && !c.joining && c.screen.view?.member === true,
+      out: outOf(c),
     };
     });
 }
@@ -1348,6 +1390,19 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
+        if (event.member) {
+          delete kept?.banned;
+          // A leave on its way when the connection was lost never landed, and
+          // one the list tells of was followed by a return.
+          if (c.leaving) {
+            c.leaving = false;
+            screen.notice = "You're still in this community: the connection dropped before you left it. Leave again to go.";
+          }
+          c.inSince = Date.now();
+          if (c.host === saved?.home) unmarkLeft(c);
+        } else {
+          c.inSince = 0;
+        }
         if (elsewhere) {
           const s = c.community!;
           screen.connection = "online";
@@ -1476,11 +1531,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           changed = true;
           break;
         }
-        if (c.host !== saved?.home && (c.joining || kept?.intent?.includes('"join"'))) {
-          // A join refused outright: nothing of this server is kept.
-          fail(c, event.message);
-          return;
-        }
+        if (joinRefused(c, kept, event.message)) return;
         if (c.host !== saved?.home) {
           // Opened from the saved list, and not the community it names:
           // say so here, and stop rather than reconnect to it.
@@ -1503,6 +1554,9 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           fail(c, event.message);
           return;
         }
+        // Signed in, but what the join asks for next was refused: a ban
+        // is told there.
+        if (event.channel === null && joinRefused(c, kept, event.message)) return;
         screen.notice = event.message;
         screen.failures += 1;
         if (event.channel !== null) sendFailed(screen, event.channel);
@@ -1517,7 +1571,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   }
   const engine = engineOf(c);
   if (!changed || !engine) return;
+  const wasOut = screen.view?.removed === true;
   screen.view = JSON.parse(engine.view(Date.now())) as View;
+  // The page says why this account is out, in place of the engine's words.
+  if (screen.view.removed && !wasOut && events.some((e) => e.type === "failed" && e.channel === null)) screen.notice = null;
+  // A leave the server refused: a later removal is someone else's doing.
+  if (!screen.view.removed && events.some((e) => e.type === "failed" && e.channel === null)) c.leaving = false;
   if (c.community) c.community.screen.view = screen.view;
   showKept(c.host, c);
   judgeHeld(c);
@@ -1526,7 +1585,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     // In: no session is made from the intent again, so neither are the
     // keys it would inherit needed.
     kept.intent = null;
+    if (screen.connection === "online") c.inSince = Date.now();
     delete kept.inherit;
+    // Back in after a reload, with no join left to clear the list's mark.
+    if (kept.before && !c.joining) addToList(c.host, screen.view.community?.root);
+    delete kept.before;
+    delete kept.banned;
     void persist();
   }
   if (kept?.setup && screen.view.member && engine.is_set_up(kept.setup)) {
@@ -1546,9 +1610,19 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     joined.resolve();
   }
   if (c.leaving && screen.view.removed) {
-    forget(c.host);
-    return;
+    c.leaving = false;
+    // Taken out meanwhile, or the server's answer was lost: not theirs to
+    // delete what was kept.
+    if (lastOwn(engine, screen.view.me) === "left") {
+      if (c.host !== saved?.home) {
+        forget(c.host);
+        return;
+      }
+      // The home server stays in the list: the account lives there.
+      markLeft(c.host, screen.view.community?.root);
+    }
   }
+  forgetLeft(c);
   push();
 }
 
@@ -1996,6 +2070,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     leaving: false,
     joining: null,
     reached: false,
+    inSince: 0,
     signedIn: false,
     failedAt: 0,
     signedInAt: 0,
@@ -2079,6 +2154,30 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   connect(c);
 }
 
+/// Joins with `intent` the community of `c` that this account is out of: a
+/// session made anew, as at a first join. What this device kept of it comes
+/// back if the server refuses.
+function rejoin(c: Conn, kept: SavedServer, intent: string): Promise<void> {
+  kept.before = { snapshot: kept.snapshot, intent: kept.intent };
+  kept.intent = intent;
+  c.screen.notice = null;
+  // A connection lost before the server answers ends the join, as at first.
+  c.reached = false;
+  if (c.retryTimer) clearTimeout(c.retryTimer);
+  c.retryTimer = null;
+  c.backoff = 1000;
+  const done = new Promise<void>((resolve, reject) => {
+    c.joining = { resolve, reject };
+  });
+  void persist();
+  const s = c.community;
+  const at = s && connOf(s);
+  if (s && at) startSpace(at, s, null, intent);
+  else restart(c, intent);
+  push();
+  return done;
+}
+
 function restart(c: Conn, intent: string) {
   if (!saved) return;
   c.session?.free();
@@ -2139,10 +2238,49 @@ function close(c: Conn) {
   if (active === c.host && saved) active = saved.home;
 }
 
-/// A join that won't happen: nothing of it is kept.
+/// A server's refusals that pass by themselves, and those of a banned
+/// account. The texts are matched, as a refusal carries nothing else.
+const PASSING = /^Slow down/;
+const BANNED = /^You're banned|: banned\.$/;
+
+/// Takes the refusal `message` as the end of the join under way at `c`, if
+/// one is; one that passes has it tried again on a new connection. Answers
+/// whether it did either. Joining at home for the first time isn't ended
+/// by this: the account lives there. Nor is a join that landed, where the
+/// engine, still reading the log, tells of leaving once before.
+function joinRefused(c: Conn, kept: SavedServer | undefined, message: string): boolean {
+  if (c.host === saved?.home && !kept?.before) return false;
+  if (!c.joining && !kept?.intent?.includes('"join"')) return false;
+  if (/^You're no longer a member/.test(message)) return false;
+  const engine = engineOf(c);
+  if (engine && (JSON.parse(engine.view(Date.now())) as View).member) return false;
+  if (PASSING.test(message)) (c.community ? connOf(c.community) : c)?.socket?.close();
+  else fail(c, message);
+  return true;
+}
+
+/// A join that won't happen: nothing of it is kept but what was before.
 function fail(c: Conn, message: string) {
   const joined = c.joining;
   c.joining = null;
+  const kept = saved?.servers[c.host];
+  if (kept?.before) {
+    // Joining again, refused: as it was before.
+    const { snapshot, intent } = kept.before;
+    Object.assign(kept, { snapshot, intent });
+    delete kept.before;
+    if (BANNED.test(message)) kept.banned = true;
+    c.backoff = 1000;
+    open(c.host);
+    void persist();
+    if (/: already a member\.$/.test(message)) {
+      // Another device of this account got in first: signing in finds so.
+      c.joining = joined;
+    } else if (joined) joined.reject(new Problem(message));
+    else if (!kept.banned) c.screen.notice = message;
+    push();
+    return;
+  }
   dropCommunity(c);
   if (saved) delete saved.servers[c.host];
   void persist();
@@ -2455,6 +2593,16 @@ function addToList(host: string, root?: string) {
   void syncList();
 }
 
+/// Marks in the list every device of the account shares that it left the
+/// community of `host`, its home. Joining again clears the mark.
+function markLeft(host: string, root?: string) {
+  if (!saved) return;
+  const extra = JSON.stringify({ ...(root ? { root } : {}), left: true });
+  saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
+  void persist();
+  void syncList();
+}
+
 async function persist() {
   saving = saving.then(async () => {
     if (saved && store) await store.save(saved);
@@ -2471,6 +2619,44 @@ function forgetKept(place: string) {
   history?.forget(place);
   if (saved?.read) delete saved.read[place];
   if (saved?.notify) delete saved.notify.tokens[place];
+}
+
+/// Whether the shared list says the account left the community of `host`.
+function listedLeft(host: string): boolean {
+  return saved?.list.find((e) => e.server === host)?.left === true;
+}
+
+/// Clears that mark at `c`'s server, which said the account is in. The new
+/// entry names the root, as one with no fields would keep the old one's.
+function unmarkLeft(c: Conn) {
+  const entry = saved?.list.find((e) => e.server === c.host);
+  const root = c.screen.view?.community?.root ?? entry?.root;
+  if (entry?.left && root) addToList(c.host, root);
+}
+
+/// Homes left whose kept messages this device forgot, until in them again.
+const leftForgotten = new Set<string>();
+
+/// Leaving a community deletes what every device kept of it. Away from home
+/// its removal from the list does so; the home stays listed, so each device
+/// does it once it knows.
+function forgetLeft(c: Conn) {
+  if (c.host !== saved?.home) return;
+  if (c.screen.view?.member) {
+    leftForgotten.delete(c.host);
+    // Told of a leave from before the server last said they are in: it
+    // was followed by a return. A mark is only ever made by leaving, so
+    // devices can't undo each other's in turn.
+    if ((saved.list.find((e) => e.server === c.host)?.addedAt ?? 0) < c.inSince) unmarkLeft(c);
+  } else if (!leftForgotten.has(c.host) && listedLeft(c.host) && outOf(c) === "left" && (c.screen.view?.removed || !c.screen.view?.community)) {
+    // The list's mark and the server agree with the log, which, read only
+    // in part, may end at a leave that a return follows.
+    leftForgotten.add(c.host);
+    forgetKept(c.host);
+    c.screen.messages = {};
+    c.screen.earlier = [];
+    void persist();
+  }
 }
 
 // -- Read and unread -------------------------------------------------------------
@@ -3265,7 +3451,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   if ((dropped || raced) && !screen.view.removed) s.leaving = false;
   if (s.leaving && screen.view.removed) {
     s.leaving = false;
-    if (!takenOut(s)) {
+    if (lastOwn(s.session, screen.view.me) === "left") {
       dropConversation(s.key);
       return;
     }
@@ -3361,15 +3547,6 @@ function groupWords(message: string, join: boolean): string | null {
   return /^(The server refused this change|That change can't be made)/.test(message)
     ? "This group didn't take that change. Try again in a moment."
     : message;
-}
-
-/// Whether the newest entry of group `s`'s log about this account's place
-/// in it is someone taking it out.
-function takenOut(s: Space): boolean {
-  const own = s.screen.view!.me;
-  const log = JSON.parse(s.session!.audit()) as AuditEntry[];
-  const last = log.find((e) => (e.author === own && e.kind === "left") || (e.target === own && /^(kicked|banned)$/.test(e.kind)));
-  return last?.target === own;
 }
 
 /// A server's answer to a change made after another that landed first, which
@@ -5718,6 +5895,8 @@ async function vaultOnce(item: VaultList): Promise<boolean> {
 function apply(list: ListEntry[]) {
   if (!saved) return;
   saved.list = list;
+  const home = conns.get(saved.home);
+  if (home) forgetLeft(home);
   for (const e of list) {
     const present = e.addedAt > (e.removedAt ?? 0);
     const named = parseCommunityKey(e.server);
@@ -7563,12 +7742,19 @@ async function serve(request: Request): Promise<unknown> {
       const hosted = hostedJoin(host, request.inviteCode);
       const key = hosted?.[0] ?? host;
       active = key;
-      if (saved.servers[key]) {
+      const intent = joinIntent(request.inviteCode);
+      const kept = saved.servers[key];
+      if (kept) {
+        const c = conns.get(key);
         // Already here, or already joining: show it.
-        push();
+        atHome = false;
+        if (!c || !outOf(c)) {
+          push();
+          return null;
+        }
+        await rejoin(c, kept, JSON.stringify(intent));
         return null;
       }
-      const intent = joinIntent(request.inviteCode);
       // Away from home, the community gets a member key of its own, once
       // the vault holds it for this account's other devices, wherever it
       // is hosted.
@@ -7583,6 +7769,12 @@ async function serve(request: Request): Promise<unknown> {
       await new Promise<void>((resolve, reject) => {
         c.joining = { resolve, reject };
       });
+      return null;
+    }
+    case "cancelJoin": {
+      const host = parseHost(request.host);
+      const c = host && conns.get(hostedJoin(host, request.inviteCode)?.[0] ?? host);
+      if (c && saved?.servers[c.host]?.before) fail(c, "");
       return null;
     }
     case "switch": {
