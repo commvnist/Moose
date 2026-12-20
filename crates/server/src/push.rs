@@ -98,6 +98,10 @@ pub enum Kind {
     Mention,
     /// Any message, where the device asked for every one.
     All,
+    /// The account's password was changed. Only this server says so, of its
+    /// own accounts: no request can ask for one.
+    #[serde(skip_deserializing)]
+    Account,
 }
 
 impl Kind {
@@ -111,6 +115,7 @@ impl Kind {
             Kind::Message => "message",
             Kind::Mention => "mention",
             Kind::All => "all",
+            Kind::Account => "account",
         }
     }
 }
@@ -242,7 +247,9 @@ impl Push {
     /// the last 30 seconds (an urgent one after a non-urgent one still
     /// goes). Never waits.
     fn wake(&self, account: &str, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
-        if !fresh(&self.recent, &session, kind) {
+        // One about the account always goes: a message sent just before
+        // must not be able to hold it back.
+        if kind != Kind::Account && !fresh(&self.recent, &session, kind) {
             return;
         }
         let job = Job {
@@ -257,12 +264,19 @@ impl Push {
 
     /// Wakes every device of the account `name` that has a subscription.
     pub async fn wake_account(&self, pool: &PgPool, name: &str, kind: Kind) {
+        self.wake_account_but(pool, name, kind, &[]).await;
+    }
+
+    /// As `wake_account`, leaving out the session whose token hashes to
+    /// `but`.
+    pub async fn wake_account_but(&self, pool: &PgPool, name: &str, kind: Kind, but: &[u8]) {
         let sessions: Result<Vec<Vec<u8>>, _> = sqlx::query_scalar(
             "SELECT p.session FROM push_subscriptions p
              JOIN account_sessions s ON s.token_hash = p.session
-             WHERE s.name = $1 AND s.expires_at > now()",
+             WHERE s.name = $1 AND s.expires_at > now() AND p.session <> $2",
         )
         .bind(name)
+        .bind(but)
         .fetch_all(pool)
         .await;
         match sessions {

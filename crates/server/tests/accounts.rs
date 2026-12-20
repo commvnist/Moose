@@ -3830,3 +3830,49 @@ async fn a_password_changes_only_with_the_current_one_and_its_wrapped_key_with_i
     assert_eq!(password_login(&http, "ada", "new").await.status, 200);
     assert_eq!(password_login(&http, "ada", "old").await.status, 401);
 }
+
+/// Whoever learned a password can change it: every other session hears of
+/// it until it answers for itself, however many others answered.
+#[tokio::test]
+async fn a_password_change_is_told_to_each_other_session_until_that_one_answers() {
+    let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    let invited = json!({ "invite_code": B64.encode(b"code") });
+    let ada = password_register(&http, "ada", "old", &Person::new(), invited).await;
+    let hers = ada.body["token"].as_str().unwrap();
+    let thief = password_login(&http, "ada", "old").await;
+    let thiefs = thief.body["token"].as_str().unwrap();
+    let told = async |token: &str| {
+        let reply = http.get_as("/v1/account/notices", token).await;
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        reply.body["notices"].as_array().unwrap().clone()
+    };
+    let seen = async |token: &str, id: &Value| {
+        let ids = json!({ "ids": [id] });
+        let reply = http
+            .post_json_as("/v1/account/notices/seen", token, ids)
+            .await;
+        assert_eq!(reply.status, 204, "{:?}", reply.body);
+    };
+
+    let refused = password_change(&http, thiefs, "ada", "guess", "new").await;
+    assert_eq!(refused.status, 401, "{:?}", refused.body);
+    assert!(told(hers).await.is_empty(), "nothing was changed");
+    let changed = password_change(&http, thiefs, "ada", "old", "new").await;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    let notice = told(hers).await;
+    assert_eq!(notice.len(), 1);
+    assert_eq!(notice[0]["kind"], "password");
+    assert!(told(thiefs).await.is_empty());
+
+    // The thief answers, from the session that did it and from another.
+    let again = password_login(&http, "ada", "new").await;
+    let second = again.body["token"].as_str().unwrap();
+    assert_eq!(told(second).await.len(), 1, "a later sign-in is told too");
+    seen(thiefs, &notice[0]["id"]).await;
+    seen(second, &notice[0]["id"]).await;
+    assert!(told(second).await.is_empty());
+    assert_eq!(told(hers).await.len(), 1);
+    seen(hers, &notice[0]["id"]).await;
+    assert!(told(hers).await.is_empty());
+}

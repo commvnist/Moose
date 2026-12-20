@@ -1899,8 +1899,8 @@ pub async fn password_change_start(
 /// `POST /v1/account/password/change/finish`: puts a new password in place
 /// of the account's current one, which the request proves, with the vault
 /// key wrapped under it, both or neither. A session alone isn't enough, so
-/// whoever holds one can't take the account over. Sessions stay: a device
-/// signs others out by taking them off the identity document.
+/// whoever holds one can't take the account over. Every other session stays
+/// and is told, since whoever learned the password can do this too.
 pub async fn password_change_finish(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1908,6 +1908,7 @@ pub async fn password_change_finish(
     Json(body): Json<PasswordChangeFinish>,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
+    let session = bearer_hash(&headers)?;
     let wrapped = decode_b64(&body.wrapped)?;
     if wrapped.is_empty() || wrapped.len() > MAX_WRAPPED_KEY_BYTES {
         return Err(Failure::malformed());
@@ -1945,10 +1946,133 @@ pub async fn password_change_finish(
         .bind(&wrapped)
         .execute(&mut *tx)
         .await?;
+        note_password_change(&mut tx, &name, &session).await?;
+        let identity: Vec<u8> =
+            sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+                .bind(&name)
+                .fetch_one(&mut *tx)
+                .await?;
         tx.commit().await?;
-        Ok(StatusCode::NO_CONTENT)
+        Ok(identity)
     };
-    limit_guesses(&app, peer, &headers, &name, changed).await
+    let identity = limit_guesses(&app, peer, &headers, &name, changed).await?;
+    if let Ok(identity) = PublicKey::from_bytes(&identity) {
+        account_changed(&app, identity);
+    }
+    app.push
+        .wake_account_but(&app.pool, &name, crate::push::Kind::Account, &session)
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// -- Notices ---------------------------------------------------------------
+
+/// Notices one answer lists, the newest first.
+const NOTICES_LISTED: i64 = 20;
+
+/// Something done to the account that its other sessions are told of.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct AccountNotice {
+    pub id: i64,
+    /// `password`: it was changed.
+    pub kind: String,
+    /// The device that did it, as its sign-in named itself: a claim, which
+    /// nothing proved.
+    pub device_key: Option<String>,
+    /// Seconds since 1970.
+    pub at: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct AccountNotices {
+    pub notices: Vec<AccountNotice>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct NoticesSeen {
+    pub ids: Vec<i64>,
+}
+
+/// Tells every other session of `name`, now and at later sign-ins, that
+/// `session` changed the password. Kept as long as a session that was open
+/// then can last.
+async fn note_password_change(
+    tx: &mut sqlx::PgConnection,
+    name: &str,
+    session: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM account_notices WHERE name = $1 AND at < now() - make_interval(days => $2)",
+    )
+    .bind(name)
+    .bind(SESSION_MAX_DAYS)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_notices (name, kind, session, device_key)
+         SELECT name, 'password', token_hash, device_key FROM account_sessions WHERE token_hash = $1",
+    )
+    .bind(session)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// `GET /v1/account/notices`: what this session has yet to answer.
+pub async fn notices(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<AccountNotices>, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let rows: Vec<(i64, String, Option<Vec<u8>>, i64)> = sqlx::query_as(
+        "SELECT n.id, n.kind, n.device_key, extract(epoch FROM n.at)::bigint
+         FROM account_notices n
+         WHERE n.name = $1 AND n.session <> $2 AND n.at > now() - make_interval(days => $3)
+           AND NOT EXISTS (SELECT 1 FROM account_notices_seen s
+                           WHERE s.notice = n.id AND s.session = $2)
+         ORDER BY n.id DESC LIMIT $4",
+    )
+    .bind(&name)
+    .bind(bearer_hash(&headers)?)
+    .bind(SESSION_MAX_DAYS)
+    .bind(NOTICES_LISTED)
+    .fetch_all(&app.pool)
+    .await?;
+    Ok(Json(AccountNotices {
+        notices: rows
+            .into_iter()
+            .map(|(id, kind, device, at)| AccountNotice {
+                id,
+                kind,
+                device_key: device.map(|d| B64.encode(d)),
+                at,
+            })
+            .collect(),
+    }))
+}
+
+/// `POST /v1/account/notices/seen`: this session answered `ids`; the
+/// account's others are still told.
+pub async fn notices_seen(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<NoticesSeen>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    if body.ids.len() > NOTICES_LISTED as usize {
+        return Err(Failure::malformed());
+    }
+    sqlx::query(
+        "INSERT INTO account_notices_seen (notice, session)
+         SELECT id, $2 FROM account_notices WHERE name = $1 AND id = ANY($3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&name)
+    .bind(bearer_hash(&headers)?)
+    .bind(&body.ids)
+    .execute(&app.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // -- Signed-in account -----------------------------------------------------
@@ -2618,6 +2742,11 @@ pub async fn rotate_finish(
     .bind(record)
     .execute(&mut *tx)
     .await?;
+    // New keys answer whatever was done with the old ones.
+    sqlx::query("DELETE FROM account_notices WHERE name = $1")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM passkeys WHERE name = $1")
         .bind(&name)
         .execute(&mut *tx)
