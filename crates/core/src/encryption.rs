@@ -2228,13 +2228,17 @@ impl Group {
             .collect()
     }
 
-    /// The oldest epoch of `channel` this device holds a key for or was
-    /// offered one for: where a request for older keys starts.
-    pub fn oldest_key_epoch(&self, channel: Id) -> Option<u64> {
+    /// The epoch of `channel` since which this device holds every key, or
+    /// was offered one: where a request for older keys starts. It may hold
+    /// older ones still, from before a time the group went on without it.
+    pub fn keys_unbroken_since(&self, channel: Id) -> Option<u64> {
         let c = self.channels.get(&channel)?;
-        let held = c.keys.keys().next();
-        let offered = c.candidates.keys().next();
-        held.into_iter().chain(offered).min().copied()
+        let held = |e: &u64| c.keys.contains_key(e) || c.candidates.contains_key(e);
+        let newest = c.epoch_at(self.epoch()).filter(held).or_else(|| {
+            let newest = [c.keys.keys().next_back(), c.candidates.keys().next_back()];
+            newest.into_iter().flatten().max().copied()
+        })?;
+        (0..=newest).rev().take_while(held).last()
     }
 
     /// Applies this device's own commit once the server has ordered it.

@@ -6544,7 +6544,7 @@ impl Engine {
             Err(EncryptionError::NoEpochKey(e))
                 if (m.control || (may_read_history && m.thread == 0))
                     && group
-                        .oldest_key_epoch(channel)
+                        .keys_unbroken_since(channel)
                         .is_some_and(|oldest| e < oldest) =>
             {
                 return;
@@ -6780,7 +6780,7 @@ impl Engine {
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
                     if group
-                        .oldest_key_epoch(channel)
+                        .keys_unbroken_since(channel)
                         .is_none_or(|oldest| epoch < oldest)
                     {
                         missing_older = true;
@@ -6871,9 +6871,9 @@ impl Engine {
             && ch.keyring.len() < MAX_KEYRING_ASKS
         {
             ch.asked_keyring = true;
-            // Keys below the oldest held, or up to the newest epoch a
+            // Keys below those held without a gap, or up to the newest epoch a
             // wrong key may hold, whichever reaches further.
-            let oldest = group.oldest_key_epoch(channel);
+            let oldest = group.keys_unbroken_since(channel);
             let below = match (missing_older, wrong_key) {
                 (true, _) if oldest.is_none() => None,
                 (true, wrong) => oldest.max(wrong.map(|e| e + 1)),
