@@ -2,9 +2,8 @@
 # processes and LiveKit share), LiveKit for calls, and Caddy for HTTPS.
 # install.sh writes .env beside this file; see it for the settings.
 #
-# More server processes, to spread the load, are configuration only: set
-# COMVOIP_PROCESSES=2 in .env, then run install.sh --update (or
-# docker compose up -d). Updates keep the count.
+# More server processes, to spread the load, are configuration only: run
+# moose set COMVOIP_PROCESSES=2. Updates keep the count.
 name: comvoip
 
 # Every container's log is kept by Docker's local driver and bounded, so

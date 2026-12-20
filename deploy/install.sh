@@ -1,494 +1,1106 @@
 #!/bin/sh
-# Installs a Moose server, or updates one.
+# Installs a Moose server, and looks after one.
 #
 #   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
-#   sudo sh /opt/comvoip/install.sh --update
-#   sudo sh /opt/comvoip/install.sh --rollback [<backup>]
 #
-# An update first backs up the database, members' files, the stack's files
-# and the server image running now, in /opt/comvoip/backups (the newest
-# three are kept, and the newest that holds an image); --rollback runs that
-# image again and says how to restore the rest. An update that brings the
-# image already running, and the same compose.yaml, Caddyfile and
-# livekit.yaml, keeps no image in its backup, so --rollback goes back past it.
+# That leaves this script in /opt/comvoip and the command `moose`, which
+# runs it: `sudo moose update`, say. `sudo sh /opt/comvoip/install.sh
+# --update` does the same. Without arguments it lists its commands.
 #
 # Needs Docker with Compose, DNS for the domain pointing at this machine,
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
-# Prints the link that makes whoever opens it the server's owner.
 #
-# Settings, all optional:
-#   COMVOIP_DIR     where the stack lives (default /opt/comvoip)
-#   COMVOIP_IMAGE   the server image (default ghcr.io/commvnist/comvoip:latest)
-#   COMVOIP_SOURCE  where compose.yaml, Caddyfile and livekit.yaml come from: a URL or a
-#                   folder (default this repository's deploy folder on GitHub)
-#   COMVOIP_TLS     public (default) or internal, Caddy's own CA, for tests
+# Settings for the script itself, all optional:
+#   COMVOIP_DIR     where the server's files live (default /opt/comvoip)
+#   COMVOIP_IMAGE   the server image (default ghcr.io/commvnist/comvoip:latest);
+#                   kept in .env
+#   COMVOIP_SOURCE  where the files of STACK below and this script come from:
+#                   a URL or a folder (default this repository's deploy
+#                   folder on GitHub)
+#   COMVOIP_TLS     public (default) or internal, Caddy's own CA, for tests;
+#                   kept in .env
 #   COMVOIP_PULL    never: use images already on this machine (for tests)
 #   COMVOIP_PUBLIC_IP  the address clients send call media to (default the
-#                   address the domain points at); kept in .env, where it
-#                   can be changed too
+#                   address the domain points at); kept in .env
+# The server's own settings are in .env: `moose set` lists and changes them.
 #
-# In .env after installing: COMVOIP_PROCESSES, how many server processes
-# share the load (default 1); run --update after changing it.
+# How a change is made safe: what's to run is put together in next/ and
+# checked while the server runs on. Only then does it replace the files in
+# use. good/ holds what last ran well, and a change that doesn't start goes
+# back to it. The file .changing is there from the first replaced file until
+# one of the two runs, so a run after a power cut knows to go back too.
 
 set -eu
 
 DIR="${COMVOIP_DIR:-/opt/comvoip}"
 SOURCE="${COMVOIP_SOURCE:-https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy}"
-TLS="${COMVOIP_TLS:-public}"
+NEXT="$DIR/next"
+GOOD="$DIR/good"
+LOG="$DIR/last.log"
+COMMAND=/usr/local/bin/moose
+# The files the server runs from, besides .env.
+STACK="compose.yaml Caddyfile livekit.yaml"
+# With these two they make a version. .held is there after a rollback: its
+# date, and the COMVOIP_IMAGE line to go back to following.
+STATE="$STACK .env .held"
+SKIP_DNS_CHECK=""
+# What a failure or Ctrl-C means for the server, until a command says more.
+SAFE="Nothing was changed."
 
-say() { printf '%s\n' "$*"; }
-fail() { printf 'Moose: %s\n' "$*" >&2; exit 1; }
+# ---- Saying what happens ----
+
+# Where no one is left to read (the connection dropped), the work goes on.
+say() { printf '%s\n' "$*" 2>/dev/null || :; }
+
+doing() { if [ -t 1 ]; then printf ' … %s' "$1" || :; fi; }
+clear_line() { if [ -t 1 ]; then printf '\r\033[K' 2>/dev/null || :; fi; }
+ok() { clear_line; say " ✓ $*"; }
+warn() { clear_line; say " ! $*"; }
+fail() { clear_line; printf '\n ✗ %s\n' "$*" >&2 || :; exit 1; }
+
+# The last line of what a command said, without colours.
+last_line() { sed 's/\x1b\[[0-9;]*m//g' | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c 1-300; }
+
+ask() { # ask <question>: the answer typed at the terminal, or fails without one
+    { printf '%s ' "$1" > /dev/tty; } 2>/dev/null || return 1
+    read -r answer < /dev/tty || return 1
+    printf '%s' "$answer"
+}
+
+# ---- Docker ----
 
 compose() { (cd "$DIR" && docker compose "$@"); }
 
-need_docker() {
+# As `compose`, for what next/ holds. Paths in it mean files in $DIR, as
+# they will once it is in use, so what Compose works out is the same.
+compose_next() {
+    files="$(setting COMPOSE_FILE "$NEXT/.env")"
+    # shellcheck disable=SC2046 # one -f for each name between the colons
+    docker compose --project-directory "$DIR" --env-file "$NEXT/.env" \
+        $(printf '%s\n' "${files:-compose.yaml}" | tr ':' '\n' | while read -r f; do
+            case "$f" in /*) printf -- '-f %s ' "$f" ;; *) printf -- '-f %s ' "$NEXT/$f" ;; esac
+        done) "$@"
+}
+
+# A service's containers, running or not, whatever .env and compose.yaml say.
+containers() {
+    docker ps -aq --filter label=com.docker.compose.project=comvoip \
+        --filter "label=com.docker.compose.service=$1" \
+        --filter label=com.docker.compose.oneoff=False
+}
+container() { containers "$1" | head -n 1; }
+
+is_healthy() { # is_healthy <container>
+    case "$(docker inspect -f '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$1" 2>/dev/null)" in
+        running/healthy | running/) return 0 ;;
+    esac
+    return 1
+}
+
+image_id() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null; }
+image_of() { docker inspect -f '{{.Image}}' "$(container "$1")" 2>/dev/null; } # image_of <service>
+
+version_of() { # version_of <image>: 0.6.1, say
+    v="$(docker run --rm --network none "$1" version 2>/dev/null | sed -n 's/^comvoipd //p')" || v=""
+    printf '%s' "${v:-an unknown version}"
+}
+
+# A setting's value in .env, or in the file named.
+setting() { sed -n "s/^$1=//p" "${2:-$DIR/.env}" 2>/dev/null | tail -n 1 | sed "s/^\(['\"]\)\(.*\)\1\$/\2/"; }
+
+# ---- Starting and stopping this script ----
+
+need_tools() {
+    [ "$(id -u)" = 0 ] || fail "This needs root. Run the same command with sudo in front."
     command -v docker >/dev/null 2>&1 \
         || fail "Docker isn't installed. Install it (https://docs.docker.com/engine/install/), then run this again."
     docker info >/dev/null 2>&1 \
-        || fail "Docker isn't running, or this user can't use it. Start Docker, or run this as root, then run this again."
+        || fail "Docker isn't running. Start it (sudo systemctl start docker), then run this again."
     docker compose version >/dev/null 2>&1 \
-        || fail "Docker Compose isn't installed. Install the Compose plugin, then run this again."
-    command -v curl >/dev/null 2>&1 || fail "curl isn't installed. Install it, then run this again."
-    existing="$DIR"
-    while [ ! -e "$existing" ]; do existing="$(dirname "$existing")"; done
-    [ -w "$existing" ] || fail "This user can't write to $DIR. Run this with sudo, or set COMVOIP_DIR to a folder you own."
+        || fail "Docker Compose isn't installed. Install its plugin (the package docker-compose-v2 on Ubuntu, docker-compose on Debian 13, docker-compose-plugin from Docker's own repository), then run this again."
+    for tool in curl flock; do
+        command -v "$tool" >/dev/null 2>&1 || fail "$tool isn't installed. Install it, then run this again."
+    done
 }
 
-# Adds any setting .env lacks (a first install, or one a newer version
-# needs), keeping the rest; the file is readable only by its owner.
-ensure_env() {
+# One change at a time: another run is told so. The lock ends with this
+# script, however it ends.
+lock() { # lock [<seconds to wait>]
+    mkdir -p "$DIR" 2>/dev/null || fail "Couldn't make the folder $DIR."
+    exec 9>"$DIR/.lock" || fail "Couldn't write in $DIR."
+    flock -w "${1:-0}" 9 || fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. Nothing was changed."
+}
+
+begin() { # begin [<seconds to wait for another run>]
+    need_tools
+    # A script this one handed over to holds its lock already.
+    if [ -z "${COMVOIP_HANDED_OVER:-}" ]; then
+        lock "$@"
+        (umask 077; : > "$LOG")
+    fi
+    trap tidy_up EXIT
+    let_interrupt
+    recover
+}
+
+let_interrupt() { trap 'clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP; }
+# From here it goes on to its end, also when the terminal goes away or
+# Ctrl-C is pressed.
+no_interrupt() { trap '' INT TERM HUP; }
+
+tidy_up() {
+    rm -rf "${NEXT:?}" "${DIR:?}/backups/"*.part
+    docker rm -f comvoip-dns-check comvoip-port-check >/dev/null 2>&1 || :
+    # Nothing is installed: leave no trace.
+    if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
+        for f in $STACK install.sh last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
+        rmdir "$DIR" 2>/dev/null || :
+    fi
+}
+
+need_server() {
+    [ -f "$DIR/.env" ] || fail "No server is installed in $DIR. To install one: sudo sh install.sh chat.example.org, with your own domain."
+}
+
+# ---- Settings (.env) ----
+
+random_hex() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
+
+# The settings an owner may change: name, value when not set, what it does.
+settings_list() {
+    cat <<'EOF'
+COMVOIP_OPEN_SIGNUP|false|Whether anyone may make an account here without an invite
+COMVOIP_BOTS|false|Whether admins may add bots and webhooks
+COMVOIP_MAX_FILE_MB|100|The largest file a member may attach, in MB
+COMVOIP_MEDIA_MAX_GB|20|All members' files together, in GB
+COMVOIP_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
+COMVOIP_PROCESSES|1|How many server processes share the load
+COMVOIP_PUBLIC_IP||The address apps send calls to: this machine's public one
+COMVOIP_HUB_MOVES|true|Whether conversations may move between this server and others
+COMVOIP_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
+COMVOIP_RELAY|true|Whether members' traffic to those conversations goes through this server
+COMVOIP_FAILOVER|true|Whether a conversation may go on here when its own server is gone
+COMVOIP_HOST_FOR_MEMBERS|false|Whether conversations between members without an account here may move here
+COMVOIP_ACCOUNTS_FOR_HOSTED|true|Whether people invited to a community that moved here may make an account
+COMVOIP_FEDERATED_CALLS|true|Whether calls may use another server's call service, and others this one's
+COMVOIP_NETWORK_SERVERS||The other servers of a network this server keeps, with commas between
+COMVOIP_NETWORK||The invite of a network this server joined
+COMVOIP_GROUP_MODE|shared|How channels are encrypted: shared, or per-channel if sharing must be off
+EOF
+}
+
+# Adds what .env lacks (a first install, or a setting a newer version
+# needs) and keeps the rest. Only root can read the file.
+ensure_env() { # ensure_env <domain> <file>
+    env="$2"
     # Kept once found, unless given again.
-    ip="$(sed -n 's/^COMVOIP_PUBLIC_IP=//p' "$DIR/.env" 2>/dev/null || true)"
-    if [ -n "${COMVOIP_PUBLIC_IP:-}" ] || [ -z "$ip" ]; then
+    ip=""
+    if [ -n "${COMVOIP_PUBLIC_IP:-}" ] || [ -z "$(setting COMVOIP_PUBLIC_IP "$env")" ]; then
         ip="$(public_ip "$1")" || exit 1
     fi
-    env_umask="$(umask)"
-    umask 077
-    touch "$DIR/.env"
-    has() { grep -q "^$1=" "$DIR/.env"; }
-    {
-        cat "$DIR/.env"
-        # A file edited without a final newline would join the next line.
-        [ -z "$(tail -c1 "$DIR/.env")" ] || echo
-        has COMVOIP_DOMAIN || printf 'COMVOIP_DOMAIN=%s\n' "$1"
-        has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
-        has COMVOIP_TLS || printf 'COMVOIP_TLS=%s\n' "$TLS"
-        has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
-        has COMVOIP_MEDIA_MAX_GB || printf 'COMVOIP_MEDIA_MAX_GB=%s\n' "$(media_cap)"
-        if [ -n "${COMVOIP_IMAGE:-}" ] && ! has COMVOIP_IMAGE; then
-            printf 'COMVOIP_IMAGE=%s\n' "$COMVOIP_IMAGE"
-        fi
-    } | grep -v '^COMVOIP_PUBLIC_IP=' > "$DIR/.env.new"
-    printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip" >> "$DIR/.env.new"
-    mv "$DIR/.env.new" "$DIR/.env"
-    umask "$env_umask"
+    has() { grep -q "^$1=" "$env"; }
+    (
+        umask 077
+        touch "$env"
+        {
+            # A value given again replaces the one kept.
+            sed -e '' ${ip:+-e '/^COMVOIP_PUBLIC_IP=/d'} ${COMVOIP_IMAGE:+-e '/^COMVOIP_IMAGE=/d'} "$env"
+            # A file edited without a final newline would join the next line.
+            [ -z "$(tail -c1 "$env")" ] || echo
+            has COMVOIP_DOMAIN || printf 'COMVOIP_DOMAIN=%s\n' "$1"
+            has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
+            has COMVOIP_TLS || printf 'COMVOIP_TLS=%s\n' "$TLS"
+            has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
+            has COMVOIP_MEDIA_MAX_GB || printf 'COMVOIP_MEDIA_MAX_GB=%s\n' "$(media_cap)"
+            [ -z "${COMVOIP_IMAGE:-}" ] || printf 'COMVOIP_IMAGE=%s\n' "$COMVOIP_IMAGE"
+            [ -z "$ip" ] || printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip"
+        } > "$env.new"
+        grep -q '^# Settings' "$env.new" || {
+            printf '\n# Settings. Change one with: sudo moose set NAME=value\n'
+            settings_list | while IFS='|' read -r name value what; do
+                ! grep -q "^$name=" "$env.new" || continue
+                printf '# %s\n#%s=%s\n' "$what" "$name" "$value"
+            done
+        } >> "$env.new"
+    ) && mv "$env.new" "$env" || fail "Couldn't write $env. $SAFE"
 }
 
 # How many gigabytes of files members may store: half the space free now
 # where Docker keeps its volumes (at least 1), so files never fill the disk
-# the database writes to. Raise COMVOIP_MEDIA_MAX_GB in .env to allow more.
+# the database writes to.
 media_cap() {
-    root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+    root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || :)"
     [ -d "$root" ] || root="$DIR"
-    free_kb="$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print $4 }')"
-    case "$free_kb" in
-        ''|*[!0-9]*) echo 20; return ;;
-    esac
-    gb=$((free_kb * 1024 / 2000000000))
+    free="$(free_kb "$root")"
+    [ -n "$free" ] || { echo 20; return; }
+    gb=$((free * 1024 / 2000000000))
     [ "$gb" -ge 1 ] || gb=1
     echo "$gb"
 }
 
+free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }'; }
+
+# Points out names in .env that aren't settings: a misspelt one does
+# nothing, and nothing else would say so.
+name_unknown_settings() {
+    known="$(grep -ho '\${COMVOIP_[A-Z_]*' "$NEXT"/*.yaml | cut -c 3- | sort -u)"
+    sed -n 's/^\(COMVOIP_[A-Za-z0-9_]*\)=.*/\1/p' "$NEXT/.env" | sort -u | while read -r name; do
+        ! printf '%s\n' "$known" | grep -qx "$name" || continue
+        plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
+        meant="$(printf '%s\n' "$known" | while read -r k; do
+            [ "$(printf '%s' "$k" | tr -d _)" != "$plain" ] || printf ' Did you mean %s?' "$k"
+        done)"
+        warn "$name in $DIR/.env isn't a setting, so it does nothing.$meant"
+    done
+}
+
+# Asks the image in next/ whether the settings there can work. Changes
+# nothing.
+check_settings() {
+    if said="$(compose_next run --rm --no-deps -T comvoipd check-config 2>&1)"; then return 0; fi
+    printf '%s\n' "$said" >> "$LOG"
+    # A server from before 0.6.1 reads its settings first and then doesn't
+    # know the command, which answers the question too.
+    case "$said" in *'unknown command'*) return 0 ;; esac
+    why="$(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)"
+    [ -z "$why" ] || fail "The settings can't work: $why. $SAFE"
+    fail "The server's program couldn't be run to check the settings. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
+}
+
+# ---- Addresses and ports ----
+
+is_private() {
+    case "$1" in
+        127.* | 10.* | 192.168.* | 169.254.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].* | ::1 | [fF][cCdD]* | [fF][eE]80:*) return 0 ;;
+    esac
+    return 1
+}
+
+resolve() { # resolve <domain>: its address, IPv4 if it has one
+    a="$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+    [ -n "$a" ] || a="$(getent hosts "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+    printf '%s' "$a"
+}
+
 # Where clients send call media: COMVOIP_PUBLIC_IP, else the address the
-# domain points at, IPv4 if it has one. A loopback or private address
-# (a hosts file naming this machine, say) would reach no one outside.
+# domain points at. A loopback or private address (a hosts file naming this
+# machine, say) would reach no one outside.
 public_ip() {
     ip="${COMVOIP_PUBLIC_IP:-}"
     why="COMVOIP_PUBLIC_IP is $ip"
     if [ -z "$ip" ]; then
-        ip="$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
-        [ -n "$ip" ] || ip="$(getent hosts "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
-        [ -n "$ip" ] || fail "$1 doesn't resolve. Point an A record for $1 at this machine, then run this again."
+        ip="$(resolve "$1")"
+        [ -n "$ip" ] || fail "$1 doesn't resolve. Point an A record for $1 at this machine, then run this again. $SAFE"
         why="$1 resolves to $ip here (this machine's hosts file may name it)"
     fi
-    if [ "$TLS" != internal ]; then
-        case "$ip" in
-            127.* | 10.* | 192.168.* | 169.254.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | ::1 | [fF][cCdD]* | [fF][eE]80:*)
-                fail "$why, which callers outside can't reach. Run this again with COMVOIP_PUBLIC_IP set to this machine's public address." ;;
-        esac
-    fi
+    [ "$TLS" = internal ] || ! is_private "$ip" \
+        || fail "$why, which callers outside can't reach. Run this again with COMVOIP_PUBLIC_IP set to this machine's public address: sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh … $SAFE"
     printf '%s' "$ip"
 }
 
-PORTS_NEEDED="Moose needs ports 80 and 443 for HTTPS, and 7881 and UDP 7882 for calls"
+# This machine's own address towards the internet.
+own_address() { ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1; }
+
+# "port 80 (nginx)" for each port something here holds already.
+ports_taken() { # ports_taken <tcp|udp>:<port>...
+    taken=""
+    for p in "$@"; do
+        proto="${p%%:*}" port="${p#*:}" flags=-Hltnp label="port ${p#*:}"
+        [ "$proto" = tcp ] || { flags=-Hlunp; label="UDP port $port"; }
+        held="$(ss "$flags" "sport = :$port" 2>/dev/null | head -n 1)"
+        [ -n "$held" ] || continue
+        who="$(docker ps --filter "publish=$port/$proto" --format '{{.Names}}' 2>/dev/null | head -n 1)"
+        who="${who:+the Docker container $who}"
+        [ -n "$who" ] || who="$(printf '%s' "$held" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')"
+        taken="${taken:+$taken, }$label${who:+ ($who)}"
+    done
+    printf '%s' "$taken"
+}
+
+ports_fail() { # ports_fail <what Docker said> <tcp|udp>:<port>...
+    said="$(printf '%s\n' "$1" | last_line)"
+    shift
+    taken="$(ports_taken "$@")"
+    if [ -n "$taken" ]; then
+        fail "Something on this machine already uses $taken. Moose needs ports 80 and 443 for HTTPS, and 7881 and UDP port 7882 for calls. Stop what uses it, then run this again. $SAFE"
+    fi
+    fail "Couldn't take ports 80, 443, 7881 and UDP port 7882, which Moose needs. Docker said: $said $SAFE"
+}
 
 # Calls need 7881 and UDP 7882 free: checked by holding them, as an
 # update that adds calls to a server installed without them does.
 check_call_ports() {
-    docker rm -f comvoip-port-check >/dev/null 2>&1 || true
-    if ! err="$(docker run -d --rm --name comvoip-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
-        caddy respond --listen :80 ok 2>&1 >/dev/null)"; then
-        docker rm -f comvoip-port-check >/dev/null 2>&1 || true
-        fail "Something on this machine already uses port 7881 or UDP port 7882. Stop it ($PORTS_NEEDED), then run this again. Docker said: $(printf '%s\n' "$err" | head -n 1)"
-    fi
-    docker rm -f comvoip-port-check >/dev/null 2>&1 || true
+    docker rm -f comvoip-port-check >/dev/null 2>&1 || :
+    err="$(docker run -d --rm --name comvoip-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
+        caddy respond --listen :80 ok 2>&1 >/dev/null)" || ports_fail "$err" tcp:7881 udp:7882
+    docker rm -f comvoip-port-check >/dev/null 2>&1 || :
 }
-
-fetch() { # fetch <name>: copies compose.yaml, Caddyfile, livekit.yaml or install.sh into $DIR
-    if [ -d "$SOURCE" ]; then
-        cp "$SOURCE/$1" "$DIR/$1.new"
-    else
-        curl -fsSL "$SOURCE/$1" -o "$DIR/$1.new" || fail "Couldn't download $1 from $SOURCE."
-    fi
-    mv "$DIR/$1.new" "$DIR/$1"
-}
-
-random_hex() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 
 # The domain must resolve, and reach this machine on port 80, before
 # anything starts: a temporary responder answers with a fresh token.
 check_dns() {
     domain="$1"
-    getent hosts "$domain" >/dev/null 2>&1 \
-        || fail "$domain doesn't resolve yet. Point an A record (and AAAA, if this machine has IPv6) for $domain at this machine, wait a few minutes, then run this again."
-    docker image inspect caddy:2 >/dev/null 2>&1 || docker pull -q caddy:2 >/dev/null 2>&1 \
-        || fail "Couldn't download Caddy from Docker Hub. Check this machine's internet connection, then run this again."
-    # Holding every port also shows they're free.
+    doing "Checking that $domain points at this machine"
+    address="$(resolve "$domain")"
+    [ -n "$address" ] \
+        || fail "$domain doesn't resolve yet. Point an A record (and AAAA, if this machine has IPv6) for $domain at this machine, wait a few minutes, then run this again. $SAFE"
+    image_id caddy:2 >/dev/null || err="$(docker pull -q caddy:2 2>&1)" \
+        || fail "Couldn't download Caddy from Docker Hub. Docker said: $(printf '%s\n' "$err" | last_line) $SAFE"
     token="$(random_hex)"
     # A responder left by an interrupted run would hold the ports.
-    docker rm -f comvoip-dns-check >/dev/null 2>&1 || true
-    # 7881 answers too, so the call address can be tried below.
-    if ! err="$(docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 \
+    docker rm -f comvoip-dns-check >/dev/null 2>&1 || :
+    # Holding every port also shows they're free. 7881 answers too, so the
+    # call address can be tried below.
+    err="$(docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 \
         -p 7881:80 -p 7882:7882/udp caddy:2 \
-        caddy respond --listen :80 "$token" 2>&1 >/dev/null)"; then
-        docker rm -f comvoip-dns-check >/dev/null 2>&1 || true
-        fail "Something on this machine already uses port 80, 443, 7881 or UDP port 7882. Stop it ($PORTS_NEEDED), then run this again. Docker said: $(printf '%s\n' "$err" | head -n 1)"
-    fi
+        caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:7881 udp:7882
     seen=""
     i=0
-    while [ "$i" -lt 10 ]; do
-        seen="$(curl -fsS --connect-timeout 3 --max-time 5 "http://$domain/" 2>/dev/null || true)"
-        [ "$seen" = "$token" ] && break
+    while [ "$i" -lt 10 ] && [ "$seen" != "$token" ]; do
+        [ "$i" = 0 ] || sleep 1
+        seen="$(curl -fsS --connect-timeout 3 --max-time 5 "http://$domain/" 2>/dev/null || :)"
+        i=$((i + 1))
+    done
+    if [ "$seen" = "$token" ]; then
+        ok "$domain points at this machine ($address)"
+    elif [ -n "$SKIP_DNS_CHECK" ]; then
+        warn "$domain ($address) didn't reach this machine from here; going on, as you asked"
+    else
+        dns_fail "$domain" "$address"
+    fi
+    ip="$(public_ip "$domain")" || exit 1
+    case "$ip" in *:*) url="http://[$ip]:7881/" ;; *) url="http://$ip:7881/" ;; esac
+    # Only a warning, since a router may not let a machine reach its own
+    # public address.
+    if [ -z "$SKIP_DNS_CHECK" ] && [ "$(curl -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null || :)" != "$token" ]; then
+        warn "Calls will be sent to $ip, and that didn't reach this machine on port 7881."
+        say "   If $domain goes through a proxy (such as Cloudflare's), calls won't work: run"
+        say "   this again with COMVOIP_PUBLIC_IP set to this machine's own public address."
+        say "   Otherwise check that a firewall allows TCP 7881 and UDP 7882."
+    fi
+    docker rm -f comvoip-dns-check >/dev/null 2>&1 || :
+}
+
+# Why the domain may not reach this machine, by the likeliest case.
+dns_fail() { # dns_fail <domain> <its address>
+    mine="$(own_address)"
+    anyway="If you're sure it reaches this machine from outside, run the same command with --skip-dns-check at the end. $SAFE"
+    to="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --connect-timeout 3 --max-time 5 "http://$1/" 2>/dev/null || :)"
+    case "$to" in
+        30?' https://'*)
+            fail "$1 ($2) sends visitors on to HTTPS before they reach this machine, as a proxy such as Cloudflare's does. Turn the proxy off for this name (\"DNS only\"), then run this again. $anyway" ;;
+    esac
+    if [ "$mine" = "$2" ]; then
+        fail "$1 points here ($2), but doesn't reach this machine on port 80. Check its firewall: ports 80 and 443 must be open, and 7881 and UDP 7882 for calls. $anyway"
+    elif [ -n "$mine" ] && is_private "$mine"; then
+        fail "$1 ($2) doesn't reach this machine from here. Its own address is $mine, so it's behind a router or a provider's network. Either that doesn't pass ports 80, 443, 7881 and UDP 7882 on to this machine, or it does, and only this machine can't use its own public name. $anyway"
+    fi
+    fail "$1 doesn't reach this machine on port 80: it points to $2, and this machine is ${mine:-elsewhere}. Change its DNS record to this machine, wait a few minutes, then run this again. $anyway"
+}
+
+# ---- HTTPS ----
+
+# Sets HTTPS to yes, here (it answers on this machine, but not under its
+# public address from here, as behind some routers) or no.
+https_now() { # https_now <domain>
+    insecure=""
+    [ "$TLS" != internal ] || insecure=-k
+    # shellcheck disable=SC2086 # $insecure is one option or none
+    if curl -fsS $insecure --max-time 5 "https://$1/healthz" >/dev/null 2>&1; then HTTPS=yes
+    elif HTTPS_SAID="$(curl -fsS $insecure --max-time 5 --resolve "$1:443:127.0.0.1" "https://$1/healthz" 2>&1 >/dev/null)"; then HTTPS=here
+    else HTTPS=no; fi
+}
+
+wait_https() { # wait_https <domain> <seconds>
+    until_then=$(($(date +%s) + $2))
+    while https_now "$1"; [ "$HTTPS" = no ]; do
+        [ "$(date +%s)" -lt "$until_then" ] || return 1
+        sleep 2
+    done
+}
+
+why_no_https() {
+    said="$(docker logs --tail 300 "$(container caddy)" 2>&1 | grep '"level":"error"' | grep -i 'certificate\|acme\|challenge' \
+        | sed -n 's/.*"error":"\(\([^"\\]\|\\.\)*\)".*/\1/p' | last_line)"
+    printf '%s' "${said:-$(printf '%s\n' "$HTTPS_SAID" | last_line)}"
+}
+
+say_https() { # say_https <domain>: what https_now or wait_https found
+    case "$HTTPS" in
+        yes) ok "HTTPS works: https://$1" ;;
+        here) warn "HTTPS works on this machine, but https://$1 couldn't be reached from here. Open it on a phone off your Wi-Fi." ;;
+        no) warn "https://$1 doesn't work: $(why_no_https)" ;;
+    esac
+}
+
+# ---- Getting the files and images ----
+
+fetch() { # fetch <name> <folder>
+    if [ -d "$SOURCE" ]; then
+        cp "$SOURCE/$1" "$2/$1.new" 2>/dev/null || fail "Couldn't copy $1 from $SOURCE to $2. $SAFE"
+    else
+        said="$(curl -fsSL "$SOURCE/$1" -o "$2/$1.new" 2>&1)" || fail "Couldn't download $1 from $SOURCE. $(printf '%s\n' "$said" | last_line) $SAFE"
+    fi
+    chmod 644 "$2/$1.new"
+    mv "$2/$1.new" "$2/$1"
+}
+
+pull() { # pull <compose|compose_next> [--policy missing]
+    [ "${COMVOIP_PULL:-}" != never ] || return 0
+    how="$1"
+    shift
+    said="$("$how" pull --quiet "$@" 2>&1)" && return 0
+    printf '%s\n' "$said" >> "$LOG"
+    fail "Couldn't download the server. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
+}
+
+# ---- Running it ----
+
+start_stack() {
+    compose up -d >> "$LOG" 2>&1 \
+        && wait_healthy \
+        && use_file caddy Caddyfile /etc/caddy/Caddyfile \
+        && use_file livekit livekit.yaml /etc/livekit.yaml
+}
+
+# Waits for each of the server's containers to be well: up to 10 minutes, for a version
+# that has much to change in a big database, but not for one that keeps
+# stopping.
+wait_healthy() {
+    until_then=$(($(date +%s) + 600)) restarts="$(count_restarts)"
+    while :; do
+        ill=""
+        for c in $(compose ps -aq); do is_healthy "$c" || ill=1; done
+        [ -n "$ill" ] || return 0
+        [ "$(count_restarts)" -lt $((restarts + 4)) ] && [ "$(date +%s)" -lt "$until_then" ] || return 1
+        sleep 2
+    done
+}
+
+# How often Docker started the containers again because they stopped.
+count_restarts() {
+    compose ps -aq 2>/dev/null | xargs -r docker inspect -f '{{.RestartCount}}' 2>/dev/null \
+        | awk '{ n += $1 } END { print n + 0 }'
+}
+
+# Compose starts a container again when compose.yaml changes, not when a
+# file it reads does, and that file was replaced, so the container still
+# holds the earlier one.
+use_file() { # use_file <service> <file in $DIR> <the file in the container>
+    compose exec -T "$1" cat "$3" 2>/dev/null | cmp -s - "$DIR/$2" && return 0
+    compose up -d --wait --wait-timeout 60 --no-deps --force-recreate "$1" >> "$LOG" 2>&1
+}
+
+# The likeliest reason the server doesn't run: the last error of the first
+# container that isn't well, else the last thing Docker said.
+why_not() {
+    silent=""
+    for s in postgres valkey livekit comvoipd caddy; do
+        c="$(container "$s")"
+        [ -n "$c" ] || continue
+        ! is_healthy "$c" || continue
+        said="$(docker logs --tail 60 "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' \
+            | grep -i 'error\|fatal\|panic\|comvoipd: ' | last_line | sed "s/^[0-9][0-9TZ:.-]* *//; s/^$s: //")"
+        [ -z "$said" ] || { printf '%s: %s' "$s" "$said"; return; }
+        code="$(docker inspect -f '{{.State.ExitCode}}' "$c" 2>/dev/null)"
+        [ "${code:-0}" = 0 ] || silent="${silent:-$s stops as it starts, with exit code $code, and gives no reason.}"
+    done
+    if [ -n "$silent" ]; then printf '%s' "$silent"; else last_line < "$LOG"; fi
+}
+
+# ---- What ran well last (good/) ----
+
+# Keeps what runs now as what to go back to. `ran` is there once it was
+# seen running well.
+save_good() {
+    c="$(container comvoipd)"
+    [ -n "$c" ] || return 0
+    id="$(image_of comvoipd)"
+    rm -rf "${GOOD:?}.part"
+    mkdir -m 700 "$GOOD.part"
+    for f in $STATE; do [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$GOOD.part/$f"; done
+    printf '%s\n' "$id" > "$GOOD.part/image"
+    version_of "$id" > "$GOOD.part/version"
+    ! is_healthy "$c" || date -u +%FT%TZ > "$GOOD.part/ran"
+    # A name of its own, so cleaning up old images doesn't take it.
+    docker tag "$id" comvoip-good:latest 2>> "$LOG" || :
+    rm -rf "${GOOD:?}.old"
+    [ ! -d "$GOOD" ] || mv "$GOOD" "$GOOD.old"
+    mv "$GOOD.part" "$GOOD"
+    rm -rf "${GOOD:?}.old"
+}
+
+# Puts next/ to work. Returns 1, with WHY set, when it didn't run and what
+# ran before is back; BACK says whether that runs.
+switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
+    no_interrupt
+    OWN_EDITS=""
+    if ! cmp -s "$DIR/.env" "$GOOD/.env"; then OWN_EDITS=1; cp -p "$DIR/.env" "$DIR/.env.failed"; fi
+    date -u +%FT%TZ > "$DIR/.changing"
+    for f in $STATE; do [ ! -f "$NEXT/$f" ] || mv -f "$NEXT/$f" "$DIR/$f"; done
+    [ ! -f "$NEXT/.newest" ] || rm -f "${DIR:?}/.held"
+    WHY=""
+    if start_stack; then
+        wait_https "$1" 120 || [ "$2" = no ] || WHY="https://$1 stopped answering: $(why_no_https)"
+    else
+        WHY="$(why_not)"
+        WHY="${WHY:-Docker gave no reason}"
+    fi
+    if [ -z "$WHY" ]; then
+        save_good
+        rm -f "${DIR:?}/.changing" "${DIR:?}/.env.failed"
+        return 0
+    fi
+    go_back "$1"
+    return 1
+}
+
+# Runs what good/ holds, with the database as it is now.
+go_back() { # go_back <domain>
+    rm -f "${DIR:?}/.held"
+    for f in $STATE; do
+        [ ! -f "$GOOD/$f" ] || { cp -p "$GOOD/$f" "$DIR/$f.new" && mv -f "$DIR/$f.new" "$DIR/$f"; }
+    done
+    # Its image's name may mean the new version by now.
+    want="$(image_name compose)"
+    if [ "$(image_id "$want")" != "$(cat "$GOOD/image")" ]; then
+        case "$want" in
+            *@*) ;; # names one version for good
+            *) docker tag comvoip-good:latest "$want" >> "$LOG" 2>&1 || : ;;
+        esac
+    fi
+    BACK=no
+    if start_stack; then BACK=yes; wait_https "$1" 30 || :; fi
+    rm -f "${DIR:?}/.changing"
+}
+
+image_name() { # image_name <compose|compose_next>: the server image it names
+    "$1" config comvoipd 2>/dev/null | sed -n '/^  comvoipd:$/,/^  [^ ]/s/^    image: //p' | head -n 1
+}
+
+# A change cut off half way (a power cut, a killed script) left files of
+# two versions, so what ran before is put back before anything else.
+recover() {
+    if [ ! -d "$GOOD" ] && [ -d "$GOOD.old" ]; then mv "$GOOD.old" "$GOOD"; fi
+    [ -f "$DIR/.changing" ] && [ -d "$GOOD" ] || return 0
+    cut="$(cat "$DIR/.changing")" good="$(cat "$GOOD/version")"
+    doing "Putting back $good, as a change was cut off half way"
+    no_interrupt
+    read_tls
+    go_back "$(setting COMVOIP_DOMAIN "$GOOD/.env")"
+    let_interrupt
+    [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. Why: $(why_not)"
+    ok "Back on $good, as a change was cut off half way ($cut)"
+}
+
+# ---- Backups: $DIR/backups/<UTC time> ----
+
+# Complete ones, oldest first. One being made is called <time>.part.
+backups() {
+    for b in "$DIR/backups/"*Z; do
+        [ ! -s "$b/postgres.dump" ] || basename "$b"
+    done | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort
+}
+
+# The image a backup holds to go back to: only one that ran well has any.
+backup_image() { sed -n 1p "$DIR/backups/$1/image" 2>/dev/null || :; }
+
+# 20 Dec 2026 at 10:15 UTC, for a backup's name.
+when() { date -u -d "$(printf '%s' "$1" | sed 's/^\(....\)\(..\)\(..\)T\(..\)\(..\)\(..\)Z$/\1-\2-\3 \4:\5:\6/')" '+%-d %b %Y at %H:%M UTC'; }
+
+ensure_postgres() {
+    c="$(container postgres)"
+    [ -n "$c" ] || return 1
+    ! is_healthy "$c" || return 0
+    docker start "$c" >> "$LOG" 2>&1 || return 1
+    i=0
+    until docker exec "$c" pg_isready -q -U comvoip -d comvoip 2>/dev/null; do
+        [ "$i" -lt 60 ] || return 1
         i=$((i + 1))
         sleep 1
     done
-    [ "$seen" = "$token" ] || {
-        docker rm -f comvoip-dns-check >/dev/null 2>&1 || true
-        fail "$domain doesn't reach this machine on port 80. Check that its DNS record points here and that a firewall allows ports 80 and 443 (and 7881 and UDP 7882 for calls), then run this again."
-    }
-    # The call address, tried from here: only a warning, since a router
-    # may not let a machine reach its own public address.
-    ip="$(public_ip "$domain")" || { docker rm -f comvoip-dns-check >/dev/null 2>&1 || true; exit 1; }
-    case "$ip" in *:*) url="http://[$ip]:7881/" ;; *) url="http://$ip:7881/" ;; esac
-    if [ "$(curl -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null || true)" != "$token" ]; then
-        say "Warning: $ip (where calls will be sent) didn't reach this machine on port 7881."
-        say "If $domain's DNS goes through a proxy (such as Cloudflare's), calls won't work:"
-        say "set COMVOIP_PUBLIC_IP to this machine's own public address. Otherwise check"
-        say "that a firewall allows TCP 7881 and UDP 7882."
-    fi
-    docker rm -f comvoip-dns-check >/dev/null 2>&1 || true
 }
 
-wait_https() {
-    insecure=""
-    [ "$TLS" = internal ] && insecure="-k"
-    i=0
-    while [ "$i" -lt 60 ]; do
-        # shellcheck disable=SC2086
-        curl -fsS $insecure --max-time 5 "https://$1/healthz" >/dev/null 2>&1 && return 0
-        i=$((i + 1))
-        sleep 2
+postgres() { docker exec -i "$(container postgres)" "$@"; }
+
+# Saves the database, the server's settings and files, and which version
+# ran, then reads the copy back. Sets BACKUP to its name. Fails, with
+# nothing changed, if any of it can't be done.
+take_backup() {
+    BACKUP="$(date -u +%Y%m%dT%H%M%SZ)"
+    part="$DIR/backups/$BACKUP.part"
+    old_umask="$(umask)"
+    umask 077
+    { mkdir -p "$DIR/backups" && chmod 700 "$DIR/backups" && mkdir "$part"; } 2>> "$LOG" \
+        || fail "Couldn't make a folder for the backup in $DIR/backups. $(last_line < "$LOG") $SAFE"
+    for f in $STATE; do
+        [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$part/$f" || fail "Couldn't copy $f into the backup. $SAFE"
     done
-    fail "The server started, but https://$1 didn't answer within 2 minutes. See 'cd $DIR && docker compose logs caddy'."
+    ensure_postgres || fail "The database doesn't run, so it couldn't be backed up. $(why_not) $SAFE"
+    need="$(postgres psql -U comvoip -d comvoip -Atc "SELECT pg_database_size('comvoip') / 1024" 2>> "$LOG")" \
+        || fail "The database didn't answer, so it couldn't be backed up. $(last_line < "$LOG") $SAFE"
+    free="$(free_kb "$part")"
+    # It must leave 1 GB free, for the database.
+    [ "${free:-0}" -gt $((need + 1048576)) ] \
+        || fail "The disk is nearly full: a backup needs up to $((need / 1024)) MB and must leave 1 GB free, and $DIR/backups has $((${free:-0} / 1024)) MB. Free some space, then run this again (older backups in $DIR/backups can go). $SAFE"
+    postgres pg_dump -U comvoip -d comvoip --format=custom > "$part/postgres.dump" 2>> "$LOG" \
+        || fail "Couldn't back up the database. $(last_line < "$LOG") $SAFE"
+    # Reads all of it, so a copy cut short or damaged is found now.
+    postgres pg_restore -f /dev/null < "$part/postgres.dump" 2>> "$LOG" \
+        || fail "The backup of the database can't be read back. $(last_line < "$LOG") $SAFE"
+    keep_image "$part"
+    (cd "$part" && sha256sum postgres.dump > SHA256SUMS) || fail "Couldn't finish the backup. $SAFE"
+    # On the disk itself before anything is changed: only these files, as
+    # flushing everything waits for other programs' writing too.
+    sync "$part"/* "$part/.env" "$part" 2>> "$LOG" || fail "Couldn't write the backup to the disk. $(last_line < "$LOG") $SAFE"
+    mv "$part" "$DIR/backups/$BACKUP"
+    umask "$old_umask"
 }
 
-show_claim_link() {
+# Notes in a backup the version that runs, if it ran well, so that going
+# back never lands on one that didn't.
+keep_image() { # keep_image <the backup's folder>
+    id="$(image_of comvoipd)" || return 0
+    [ -f "$GOOD/ran" ] && [ "$id" = "$(cat "$GOOD/image")" ] || return 0
+    cp "$GOOD/version" "$1/version"
+    # By its registry digest, which can be pulled again once gone here;
+    # else (an image built here) by a tag that keeps it.
+    digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null | grep -v '^comvoip-' | sed -n 1p)"
+    if [ -z "$digest" ]; then
+        digest="comvoip-backup:$BACKUP"
+        docker tag "$id" "$digest" >> "$LOG" 2>&1 || return 0
+    fi
+    printf '%s\n' "$digest" > "$1/image"
+}
+
+# The newest backup of a version that ran well, other than the one running.
+last_other_version() {
+    now="$(cat "$GOOD/image" 2>/dev/null || :)"
+    for b in $(backups | sort -r); do
+        image="$(backup_image "$b")"
+        [ -n "$image" ] && [ "$(image_id "$image")" != "$now" ] || continue
+        printf '%s' "$b"
+        return
+    done
+}
+
+# Deletes backups past their time. Kept are the newest of each of the last
+# 7 days and 4 weeks that have one, and the newest of an earlier version
+# that ran well, which `rollback` goes back to.
+drop_old_backups() {
+    other="$(last_other_version)"
+    days=0 weeks=0 last_day="" last_week=""
+    for b in $(backups | sort -r); do
+        day="${b%%T*}"
+        week="$(date -u -d "$day" +%G%V)"
+        wanted=""
+        if [ "$day" != "$last_day" ] && [ "$days" -lt 7 ]; then days=$((days + 1)) last_day="$day" wanted=1; fi
+        if [ "$week" != "$last_week" ] && [ "$weeks" -lt 4 ]; then weeks=$((weeks + 1)) last_week="$week" wanted=1; fi
+        [ "$b" != "$other" ] || wanted=1
+        [ -z "$wanted" ] || continue
+        rm -rf "${DIR:?}/backups/${b:?}"
+        docker rmi "comvoip-backup:$b" >/dev/null 2>&1 || :
+    done
+}
+
+# ---- Commands ----
+
+# The command `moose`, unless that name is another program's.
+add_command() {
+    if [ -e "$COMMAND" ] && ! grep -q "$DIR/install.sh" "$COMMAND" 2>/dev/null; then return 0; fi
+    mkdir -p "$(dirname "$COMMAND")"
+    cat > "$COMMAND.new" <<EOF
+#!/bin/sh
+# Runs the script that installed this server, so there is one to keep.
+COMVOIP_DIR='$DIR' exec sh '$DIR/install.sh' "\$@"
+EOF
+    chmod 755 "$COMMAND.new" && mv "$COMMAND.new" "$COMMAND"
+}
+
+# Another server here, or the data of one whose .env is gone, shares this
+# one's names, ports and volumes, and would be laid hands on.
+refuse_second_server() {
+    c="$(container comvoipd)"
+    if [ -n "$c" ]; then
+        theirs="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$c")"
+        name="$(running_domain)"
+        fail "This machine already has a server${name:+, for $name}, in $theirs. Two servers on one machine aren't supported: use another machine for the second. $SAFE"
+    fi
+    docker volume inspect comvoip_postgres >/dev/null 2>&1 || return 0
+    fail "This machine still holds a server's data (the Docker volume comvoip_postgres), but its settings aren't in $DIR. If its folder is elsewhere, run this with COMVOIP_DIR set to it. To delete that data for good instead: sudo docker volume rm comvoip_postgres comvoip_media. $SAFE"
+}
+
+# The domain the server runs under now, whatever .env says by now.
+running_domain() {
+    c="$(container comvoipd)"
+    [ -z "$c" ] || docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^COMVOIP_DOMAIN=//p'
+}
+
+# A server's name is in its members' accounts and links.
+keep_domain() { # keep_domain <the domain .env names>
+    runs="$(running_domain)"
+    [ -z "$runs" ] || [ "$runs" = "$1" ] || fail "This server is $runs, and its name can't change: members' accounts and invite links carry it. Put COMVOIP_DOMAIN=$runs back in $DIR/.env and keep that name pointing here. (A server no one has set up yet can start over: sudo moose uninstall --delete-data, then install.) $SAFE"
+}
+
+read_tls() { TLS="${COMVOIP_TLS:-$(setting COMVOIP_TLS)}"; TLS="${TLS:-public}"; }
+
+# From .env alone from here on: Compose would take these over it.
+forget_environment() {
+    unset COMVOIP_IMAGE COMVOIP_TLS COMVOIP_PUBLIC_IP COMVOIP_DOMAIN COMVOIP_PROCESSES COMPOSE_FILE COMPOSE_PROJECT_NAME
+}
+
+install() { # install <domain>
+    domain="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$domain" in
+        *[!a-z0-9.-]* | .* | *. | *..* | -* | "") fail "'$1' isn't a domain name or a command. Use the name people will reach the server at, like chat.example.org. For the commands: sh install.sh --help" ;;
+        *.*) ;;
+        *) fail "'$1' isn't a command, and a domain name has a dot in it, like chat.example.org. For the commands: sh install.sh --help" ;;
+    esac
+    begin
+    read_tls
+    if [ -f "$DIR/.env" ]; then finish_install "$domain"; return; fi
+    refuse_second_server
+    say "Installing a server at https://$domain. The name is for good: accounts and"
+    say "invite links carry it, so choose one you'll keep."
+    say ""
+    ok "Docker $(docker version -f '{{.Server.Version}}'), Compose $(docker compose version --short)"
+    check_dns "$domain"
+    doing "Downloading the server"
+    for f in $STACK install.sh; do fetch "$f" "$DIR"; done
+    # From here a run that stopped can be finished by running it again.
+    ensure_env "$domain" "$DIR/.env"
+    SAFE="Nothing is lost: run the same command again to finish."
+    forget_environment
+    pull compose
+    ok "Server downloaded"
+    run_installed "$domain"
+}
+
+# The same command again: finishes an install that stopped part way, or
+# makes a new setup link.
+finish_install() { # finish_install <domain>
+    installed="$(setting COMVOIP_DOMAIN)"
+    [ "$installed" = "$1" ] || fail "This machine already has a server, for $installed. Two servers on one machine aren't supported, and a server's name can't change: use another machine for $1. $SAFE"
+    keep_domain "$1"
+    SAFE="Nothing is lost: run the same command again to finish."
+    ensure_env "$1" "$DIR/.env"
+    forget_environment
+    # Only what's missing: a newer image may need a newer compose.yaml,
+    # which only an update brings.
+    pull compose --policy missing
+    run_installed "$1"
+}
+
+run_installed() { # run_installed <domain>
+    doing "Starting the server"
+    start_stack || fail "The server didn't start. $(why_not) $SAFE"
+    ok "Server $(version_of "$(image_of comvoipd)") runs"
+    doing "Waiting for its HTTPS certificate (up to 2 minutes)"
+    wait_https "$1" 120 || fail "The server runs, but https://$1 doesn't work yet: $(why_no_https) Check that ports 80 and 443 are open to the internet. $SAFE"
+    say_https "$1"
+    save_good
+    add_command
+    show_claim_link "$1"
+}
+
+show_claim_link() { # show_claim_link <domain>
     status=0
-    link="$(compose exec -T comvoipd comvoipd claim-link 2>/dev/null)" || status=$?
+    link="$(docker exec "$(container comvoipd)" comvoipd claim-link 2>> "$LOG")" || status=$?
+    say ""
     case "$status" in
         0)
-            say ""
             say "Your server is ready. Open this link to set it up and become its owner:"
             say ""
             say "    $link"
             say ""
             say "The link works once. For a new one, run the same install command again."
             say ""
-            say "Calls need TCP port 7881 and UDP port 7882 open to this machine. If a"
-            say "firewall sits in front of it (a cloud provider's security group, a"
-            say "router), allow both there."
+            say "Calls need TCP port 7881 and UDP port 7882 open to this machine, also in a"
+            say "firewall in front of it (your provider's, or a router). The app tests this"
+            say "when you set the server up."
             ;;
-        3) say "Your server is running at https://$1 and is already set up." ;;
-        *) fail "The server is running but couldn't make a setup link. See 'cd $DIR && docker compose logs comvoipd'." ;;
+        3) say "Your server runs at https://$1 and is already set up." ;;
+        *) fail "The server runs but couldn't make a setup link. $(last_line < "$LOG")" ;;
     esac
+    say ""
+    say "To look after it: sudo moose update | set | rollback | uninstall"
 }
 
-pull() { # pull [--policy missing]
-    [ "${COMVOIP_PULL:-}" = never ] && return 0
-    compose pull --quiet "$@" >/dev/null 2>&1
+# Copies what the server runs from now into next/, to be changed there.
+prepare_next() {
+    rm -rf "${NEXT:?}"
+    mkdir -m 700 "$NEXT"
+    for f in "$DIR"/*.yaml "$DIR/Caddyfile" "$DIR/.env"; do [ ! -f "$f" ] || cp -p "$f" "$NEXT/"; done
 }
 
-start() { # start [what to tell on failure]
-    compose up -d --wait --wait-timeout 180 >/dev/null \
-        || fail "The server didn't start. See 'cd $DIR && docker compose logs'.${1:+ $1}"
-    use_file caddy Caddyfile /etc/caddy/Caddyfile "$@"
-    use_file livekit livekit.yaml /etc/livekit.yaml "$@"
-}
-
-# Compose starts a container again when compose.yaml changes, not when a
-# file it reads does, and that file was replaced, so the container still
-# holds the earlier one.
-use_file() { # use_file <service> <file in $DIR> <the file in the container> [what to tell on failure]
-    compose exec -T "$1" cat "$3" </dev/null 2>/dev/null | cmp -s - "$DIR/$2" && return 0
-    compose up -d --wait --wait-timeout 60 --no-deps --force-recreate "$1" >/dev/null \
-        || fail "$1 didn't start with the new $2. See 'cd $DIR && docker compose logs $1'.${4:+ $4}"
-}
-
-# The backups updates take, oldest first: $DIR/backups/<UTC time>.
-backups() { ls -1 "$DIR/backups" 2>/dev/null | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort; }
-
-# Before an update changes anything: the database (pg_dump), members' files
-# (a tar of the media volume), compose.yaml, Caddyfile, livekit.yaml, .env,
-# and the server image running now, so --rollback can bring it back. Stops
-# the update, with nothing changed, if any part can't be saved.
-backup() {
-    # Readable only by root, as .env is; the files the update fetches
-    # afterwards keep the usual mode.
-    old_umask="$(umask)"
-    umask 077
-    mkdir -p "$DIR/backups" || { put_back_env; fail "Couldn't make $DIR/backups for the backup an update takes first. Nothing was changed."; }
-    chmod 700 "$DIR/backups"
-    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-    dest="$DIR/backups/$stamp"
-    mkdir "$dest" || { put_back_env; fail "Couldn't make $dest for the backup an update takes first. Nothing was changed."; }
-    say "Backing up the server before updating, to $dest..."
-    for f in compose.yaml Caddyfile livekit.yaml; do
-        [ -f "$DIR/$f" ] || continue
-        cp -p "$DIR/$f" "$dest/$f" || backup_fail "Couldn't copy $f into the backup."
+# Whether next/ differs from what runs: in its files, in how Compose would
+# start any container, or in any image.
+differs() {
+    for f in $STACK; do cmp -s "$NEXT/$f" "$DIR/$f" || return 0; done
+    hashes="$(compose_next config --hash '*' 2>> "$LOG")" || return 0
+    for line in $(printf '%s\n' "$hashes" | tr ' ' '='); do
+        c="$(container "${line%%=*}")"
+        [ -n "$c" ] && is_healthy "$c" || return 0
+        [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$c")" = "${line#*=}" ] || return 0
+        [ "$(docker inspect -f '{{.Image}}' "$c")" = "$(image_id "$(docker inspect -f '{{.Config.Image}}' "$c")")" ] || return 0
     done
-    # .env as it was before the update added any setting.
-    cp -p "$DIR/.env.before" "$dest/.env" || backup_fail "Couldn't copy .env into the backup."
-    # The image by its registry digest, which can be pulled again once
-    # pruned; else (an image built here) by a tag that keeps it.
-    running="$(compose ps -aq comvoipd 2>/dev/null | head -n 1)"
-    if [ -n "$running" ]; then
-        image="$(docker inspect -f '{{.Image}}' "$running")" \
-            || backup_fail "Couldn't read which image the server runs."
-        digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image" 2>/dev/null | sed -n 1p)"
-        if [ -z "$digest" ]; then
-            digest="comvoip-backup:$stamp"
-            docker tag "$image" "$digest" || backup_fail "Couldn't keep the image the server runs."
+    n="$(setting COMVOIP_PROCESSES "$NEXT/.env")"
+    [ "$(containers comvoipd | wc -l)" = "${n:-1}" ] || return 0
+    return 1
+}
+
+# Whether next/ brings other software than runs, so a way back needs a
+# backup first. Settings alone don't.
+brings_software() {
+    for f in $STACK; do cmp -s "$NEXT/$f" "$DIR/$f" || return 0; done
+    [ "$(image_id "$(image_name compose_next)")" != "$(image_of comvoipd)" ]
+}
+
+# Checks next/, backs up if it brings other software, and puts it to work.
+apply_next() { # apply_next <domain> <what to call the change: The update, say>
+    check_settings
+    https_now "$1"
+    before="$HTTPS" BACKUP=""
+    if brings_software; then
+        doing "Backing up the database"
+        take_backup
+        ok "Backup taken and read back: $DIR/backups/$BACKUP"
+    fi
+    doing "Starting the server"
+    ! switch "$1" "$before" || return 0
+    good="$(cat "$GOOD/version")"
+    [ "$BACK" = yes ] || fail "$2 didn't work, and $good doesn't start again either, so the server is DOWN. Messages and files are untouched.${BACKUP:+ The database from before is in $DIR/backups/$BACKUP.} Why: $WHY. Now: $(why_not)"
+    fail "$2 didn't work, so your server is back on $good and runs. Nothing was lost.${OWN_EDITS:+ What you had changed in .env is in $DIR/.env.failed; .env is as it last worked.} Why: $WHY"
+}
+
+# Whether a rollback holds this version, and this run doesn't end that.
+is_held() { [ -f "$DIR/.held" ] && [ ! -f "$NEXT/.newest" ]; }
+
+update() { # update [--newest]
+    SAFE="Nothing was changed, and your server runs on as it was."
+    begin
+    need_server
+    read_tls
+    domain="$(setting COMVOIP_DOMAIN)"
+    keep_domain "$domain"
+    [ -d "$GOOD" ] || save_good
+    if [ -z "${COMVOIP_HANDED_OVER:-}" ]; then
+        prepare_next
+        if [ "${1:-}" = --newest ] && [ -f "$DIR/.held" ]; then
+            # The rollback's COMVOIP_IMAGE names one version for good; this
+            # puts back what was there before it.
+            sed -i '/^COMVOIP_IMAGE=/d' "$NEXT/.env"
+            sed -n '2{/./p;}' "$DIR/.held" >> "$NEXT/.env"
+            : > "$NEXT/.newest"
         fi
-        printf '%s\n' "$digest" > "$dest/image"
-        replaced="$image"
+        if ! is_held; then
+            doing "Fetching the newest version"
+            for f in $STACK install.sh; do fetch "$f" "$NEXT"; done
+            # The new version's own script knows best what it needs. One
+            # from before 0.6.1 couldn't go on from here.
+            if grep -q COMVOIP_HANDED_OVER "$NEXT/install.sh" && ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
+                COMVOIP_HANDED_OVER=1 COMVOIP_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
+            fi
+        fi
+    fi
+    # A server installed before calls holds nothing on their ports yet.
+    docker ps --filter label=com.docker.compose.project=comvoip --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
+    ensure_env "$domain" "$NEXT/.env"
+    forget_environment
+    pull compose_next
+    was="$(cat "$GOOD/version" 2>/dev/null || :)"
+    new="$(version_of "$(image_name compose_next)")"
+    if is_held; then
+        warn "Held at $was since the rollback on $(sed -n 1p "$DIR/.held"), so no newer version was fetched. To follow new versions again: sudo moose update --newest"
     else
-        say "Warning: no server container was found, so --rollback won't have an image to go back to."
+        ok "Newest version: $new"
     fi
-    compose up -d --wait --wait-timeout 120 postgres >/dev/null 2>&1 \
-        || backup_fail "The database didn't start, so it couldn't be backed up. See 'cd $DIR && docker compose logs postgres'."
-    compose exec -T postgres pg_dump -U comvoip -d comvoip --format=custom > "$dest/postgres.dump" \
-        || backup_fail "Couldn't back up the database. See 'cd $DIR && docker compose logs postgres'."
-    if docker volume inspect comvoip_media >/dev/null 2>&1; then
-        tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)")" \
-            || backup_fail "Couldn't find the database's image, which backs up members' files."
-        # volume-nocopy: an empty volume would otherwise take the owner of
-        # the tools image's own /media (root), and the server, which runs
-        # as another user, could no longer write files there.
-        media=type=volume,src=comvoip_media,dst=/media,volume-nocopy
-        used_kb="$(docker run --rm --mount "$media,readonly" "$tools" du -sk /media | awk '{ print $1 }')"
-        free_kb="$(df -Pk "$dest" | awk 'NR == 2 { print $4 }')"
-        case "$used_kb$free_kb" in ''|*[!0-9]*) backup_fail "Couldn't measure members' files or the free space in $DIR/backups." ;; esac
-        # The archive must leave 1 GB free, for the database.
-        [ "$free_kb" -gt $((used_kb + 1048576)) ] \
-            || backup_fail "Members' files take $((used_kb / 1048576 + 1)) GB, and $DIR/backups has $((free_kb / 1048576)) GB free: not enough to back them up and leave 1 GB. Free some space (older backups in $DIR/backups can go), then run this again."
-        docker run --rm --mount "$media,readonly" "$tools" tar -cf - -C /media . > "$dest/media.tar" \
-            || backup_fail "Couldn't back up members' files."
+    name_unknown_settings
+    if differs; then
+        apply_next "$domain" "The update to $new"
+        done_text="Updated: $was → $new"
+        [ "$was" != "$new" ] || done_text="Updated. The version is still $new; its files, settings or other parts changed."
+    else
+        # .env may have gained a setting written as it was, or comments.
+        mv -f "$NEXT/.env" "$DIR/.env"
+        https_now "$domain"
+        save_good
+        done_text="Already on $new. Nothing changed."
     fi
-    rm -f "$DIR/.env.before"
-    # The newest three are kept, and the newest earlier one that holds an
-    # image, however old: --rollback's default, since this one may yet
-    # keep none (drop_unchanged_image).
-    keep=""
-    for b in $(backups); do
-        if [ "$b" != "$stamp" ] && [ -f "$DIR/backups/$b/image" ]; then keep="$b"; fi
-    done
-    set -- $(backups)
-    while [ "$#" -gt 3 ]; do
-        if [ "$1" != "$keep" ]; then
-            rm -rf "${DIR:?}/backups/$1"
-            docker rmi "comvoip-backup:$1" >/dev/null 2>&1 || true
-        fi
-        shift
-    done
-    umask "$old_umask"
+    say_https "$domain"
+    if [ -f "$NEXT/install.sh" ] && grep -q COMVOIP_HANDED_OVER "$NEXT/install.sh"; then mv -f "$NEXT/install.sh" "$DIR/install.sh"; fi
+    is_held || rm -f "${DIR:?}/.held"
+    drop_old_backups
+    add_command
+    say ""
+    say "$done_text"
+    [ "$was" = "$new" ] || say "If something is wrong with it, go back with: sudo moose rollback"
 }
 
-# .env as it was before the update, after a backup that failed.
-put_back_env() { mv "$DIR/.env.before" "$DIR/.env" 2>/dev/null || true; }
-
-backup_fail() {
-    put_back_env
-    rm -rf "$dest"
-    docker rmi "comvoip-backup:$stamp" >/dev/null 2>&1 || true
-    fail "$1 Nothing was changed."
-}
-
-# After pulling: a backup of the image the update runs again, with the
-# same stack files, holds no version to go back to, so it keeps none.
-drop_unchanged_image() {
-    for f in compose.yaml Caddyfile livekit.yaml; do cmp -s "$dest/$f" "$DIR/$f" || return 0; done
-    [ -f "$dest/image" ] || return 0
-    next="$(compose config comvoipd 2>/dev/null | sed -n '/^  comvoipd:$/,/^  [^ ]/s/^    image: //p' | head -n 1)"
-    [ -n "$next" ] && [ "$(docker image inspect -f '{{.Id}}' "$next" 2>/dev/null)" = "$replaced" ] || return 0
-    rm -f "$dest/image"
-    docker rmi "comvoip-backup:$stamp" >/dev/null 2>&1 || true
-}
-
-# Runs the server image (and the stack's files) a backup holds, keeping
-# .env's settings, and says how to restore its database and files: the
-# backup named (its folder's name in $DIR/backups), else the newest that
-# holds an image.
 rollback() { # rollback [<backup>]
-    need_docker
-    [ -f "$DIR/.env" ] || fail "No Moose server is installed in $DIR."
+    SAFE="Nothing was changed, and your server runs on as it was."
+    begin
+    need_server
+    read_tls
+    domain="$(setting COMVOIP_DOMAIN)"
+    keep_domain "$domain"
+    [ -d "$GOOD" ] || save_good
     if [ -n "${1:-}" ]; then
-        last="$(basename "$1")"
-        backups | grep -qxF "$last" \
-            || fail "There's no backup $1 in $DIR/backups. Its backups: $(backups | tr '\n' ' ')"
+        from="$(basename "$1")"
+        backups | grep -qxF "$from" \
+            || fail "There's no backup $1 in $DIR/backups. There are: $(backups | tr '\n' ' ')"
     else
-        last=""
-        for b in $(backups); do
-            if [ -f "$DIR/backups/$b/image" ]; then last="$b"; fi
-        done
-        [ -n "$last" ] || fail "There's no backup in $DIR/backups with an earlier server image to go back to. An update makes one before it changes anything."
+        from="$(last_other_version)"
+        [ -n "$from" ] || fail "There's no earlier version to go back to: no backup in $DIR/backups holds another one that ran well. An update makes one before it changes anything. $SAFE"
     fi
-    from="$DIR/backups/$last"
-    image="$(sed -n 1p "$from/image" 2>/dev/null)" || image=""
+    image="$(backup_image "$from")"
     case "$image" in
-        '' | *[!A-Za-z0-9./:@_-]*) fail "The backup in $from names no server image to go back to." ;;
+        '' | *[!A-Za-z0-9./:@_-]*) fail "The backup $from doesn't say which version ran, so there's nothing to go back to in it. $SAFE" ;;
     esac
-    for f in compose.yaml Caddyfile livekit.yaml; do
-        [ -f "$from/$f" ] || continue
-        cp "$from/$f" "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f" || fail "Couldn't put back $f."
-    done
-    (
-        umask 077
-        {
-            grep -v '^COMVOIP_IMAGE=' "$DIR/.env"
-            printf 'COMVOIP_IMAGE=%s\n' "$image"
-        } > "$DIR/.env.new"
-    ) && mv "$DIR/.env.new" "$DIR/.env" || fail "Couldn't set COMVOIP_IMAGE in $DIR/.env."
-    say "Going back to $image, from the backup taken $last."
-    domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-    # Before starting it: the image that ran before may not start on the
-    # database as the update left it, and these are then what's needed.
+    prepare_next
+    for f in $STACK; do [ ! -f "$DIR/backups/$from/$f" ] || cp -p "$DIR/backups/$from/$f" "$NEXT/$f"; done
+    followed="$(sed -n '/^COMVOIP_IMAGE=/p' "$DIR/.env" | tail -n 1)"
+    [ ! -f "$DIR/.held" ] || followed="$(sed -n 2p "$DIR/.held")"
+    sed -i '/^COMVOIP_IMAGE=/d' "$NEXT/.env"
+    printf 'COMVOIP_IMAGE=%s\n' "$image" >> "$NEXT/.env"
+    { date -u '+%-d %b %Y'; printf '%s\n' "$followed"; } > "$NEXT/.held"
+    forget_environment
+    image_id "$image" >/dev/null || { doing "Downloading the earlier version"; pull compose_next; }
+    was="$(cat "$GOOD/version")" to="$(version_of "$image")"
+    clear_line
+    say "Going back from $was to $to, which ran on $(when "$from")."
+    say "Messages, files and settings stay as they are now."
+    apply_next "$domain" "Going back to $to"
+    add_command
+    say_https "$domain"
     say ""
-    say "If it doesn't work with the database as the update left it, you can restore"
-    say "the database and files from the backup too. This loses everything written"
-    say "since, and isn't supported yet once members changed anything after the"
-    say "backup: people may then be unable to send. See \"Updating\" in"
-    say "docs/self-hosting.md. The commands:"
-    say ""
-    say "    cd $DIR"
-    say "    docker compose stop comvoipd"
-    # A fresh database, so tables the update added don't stay behind.
-    say "    docker compose exec -T postgres dropdb -U comvoip --force comvoip"
-    say "    docker compose exec -T postgres createdb -U comvoip comvoip"
-    say "    docker compose exec -T postgres pg_restore -U comvoip -d comvoip --single-transaction < $from/postgres.dump"
-    if [ -f "$from/media.tar" ]; then
-        tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)" 2>/dev/null)" || tools=postgres:18-alpine
-        say "    docker run --rm --mount type=volume,src=comvoip_media,dst=/media,volume-nocopy -v $from:/backup:ro $tools sh -c 'find /media -mindepth 1 -delete && tar -xf /backup/media.tar -C /media'"
+    say "Your server runs $to again, and stays on it until you run: sudo moose update --newest"
+}
+
+# set: lists the settings. set NAME=value ...: checks and applies them.
+change_settings() {
+    need_tools
+    need_server
+    if [ "$#" = 0 ]; then
+        say "Settings of $(setting COMVOIP_DOMAIN). Change one with: sudo moose set NAME=value"
+        settings_list | while IFS='|' read -r name value what; do
+            now="$(setting "$name")"
+            # An invite lets in whoever holds it, so it isn't shown.
+            if [ "$name" = COMVOIP_NETWORK ] && [ -n "$now" ]; then now="(set)"; fi
+            say ""
+            say "  $name=${now:-$value}$([ -n "$now" ] || printf '   (not set)')"
+            say "      $what"
+        done
+        return
     fi
-    say "    docker compose up -d"
+    SAFE="Nothing was changed, and your server runs on as it was."
+    begin
+    read_tls
+    domain="$(setting COMVOIP_DOMAIN)"
+    keep_domain "$domain"
+    [ -d "$GOOD" ] || save_good
+    prepare_next
+    changed=""
+    for pair in "$@"; do
+        name="${pair%%=*}" value="${pair#*=}"
+        case "$name" in COMVOIP_*) ;; *) name="COMVOIP_$name" ;; esac
+        settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo moose set. $SAFE"
+        case "$pair" in
+            COMVOIP_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo moose set COMVOIP_NETWORK, which asks for it. $SAFE" ;;
+            *=*) ;;
+            *) value="$(ask "The value for $name:")" || fail "'$pair' has no value. Use: sudo moose set $name=value. $SAFE" ;;
+        esac
+        changed="${changed:+$changed, }$name"
+        case "$value" in *[!A-Za-z0-9_.,:/#@+=-]*) fail "The value of $name holds a character that can't be in one. $SAFE" ;; esac
+        # In place of the line that has it, so the file keeps its order.
+        (umask 077; awk -v name="$name" -v line="$name=$value" '
+            index($0, name "=") == 1 { if (!set) print line; set = 1; next }
+            index($0, "#" name "=") == 1 && !set { print line; set = 1; next }
+            { print } END { if (!set) print line }' "$NEXT/.env" > "$NEXT/.env.new")
+        mv "$NEXT/.env.new" "$NEXT/.env"
+    done
+    ensure_env "$domain" "$NEXT/.env"
+    forget_environment
+    name_unknown_settings
+    if differs; then
+        apply_next "$domain" "The change"
+        ok "The server runs with the new value of $changed"
+    else
+        mv -f "$NEXT/.env" "$DIR/.env"
+        save_good
+        ok "The server runs with that value of $changed already"
+    fi
+    add_command
+}
+
+# Takes the server off this machine. Its data stays unless told otherwise
+# and the domain is typed in full.
+uninstall() { # uninstall [--delete-data]
+    begin
+    need_server
+    domain="$(setting COMVOIP_DOMAIN)"
+    if [ "${1:-}" = --delete-data ]; then
+        say "This deletes the server $domain for good: every account, message and file, its"
+        say "settings, and the backups in $DIR/backups. It can't be undone."
+        typed="$(ask "To go on, type $domain:")" || fail "This needs an answer typed at a terminal. Nothing was deleted."
+        [ "$typed" = "$domain" ] || fail "That isn't $domain. Nothing was deleted."
+    fi
+    SAFE="Run the same command again to finish."
+    doing "Stopping the server"
+    compose down --remove-orphans >> "$LOG" 2>&1 || fail "Couldn't stop the server. $(last_line < "$LOG")"
+    ! grep -qs "$DIR/install.sh" "$COMMAND" || rm -f "$COMMAND"
+    ok "The server is stopped and no longer starts by itself"
+    if [ "${1:-}" = --delete-data ]; then
+        for v in comvoip_postgres comvoip_media comvoip_caddy_data comvoip_caddy_config; do
+            docker volume inspect "$v" >/dev/null 2>&1 || continue
+            docker volume rm "$v" >> "$LOG" 2>&1 || fail "Docker didn't delete the volume $v. $(last_line < "$LOG") $SAFE"
+        done
+        docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^comvoip-backup:' -e '^comvoip-good:' \
+            | xargs -r docker rmi >/dev/null 2>&1 || :
+        # Only what this script made: the folder may hold other things.
+        for f in backups good .changing .held .env.failed .env; do rm -rf "${DIR:?}/${f:?}"; done
+        ok "Everything of $domain is deleted from this machine"
+        return
+    fi
     say ""
-    say "Starting the earlier image..."
-    start "If the earlier image can't run on the updated database, restore the database and files with the commands above."
-    say "The server is running the image it ran before the update, at https://$domain."
-    say "COMVOIP_IMAGE in $DIR/.env now pins it: updates keep it until you delete that line."
+    say "Its data is still here: $DIR and Docker's volumes comvoip_postgres and"
+    say "comvoip_media. To run it again: sudo sh $DIR/install.sh $domain"
+    say "To delete everything for good: sudo sh $DIR/install.sh --uninstall --delete-data"
+}
+
+usage() {
+    say "Usage: sudo sh install.sh chat.example.org    install a server at that domain"
+    say "           --skip-dns-check                   although this machine can't reach it there"
+    say ""
+    say "Once installed:"
+    say "  sudo moose update              back up, then update; goes back by itself if it fails"
+    say "  sudo moose update --newest     the same, after a rollback"
+    say "  sudo moose rollback [<backup>] go back to the version before"
+    say "  sudo moose set [NAME=value]    list or change settings"
+    say "  sudo moose uninstall           stop it and keep its data (--delete-data deletes it)"
 }
 
 # All in one function, called on the last line, so that a download cut
 # off part way (curl ... | sh) runs nothing.
 main() {
-    case "${1:-}" in
-        "" | -h | --help)
-            say "Usage: install.sh <domain>    install a Moose server at https://<domain>"
-            say "       install.sh --update    back up, then update an installed server"
-            say "       install.sh --rollback [<backup>]"
-            say "                              go back to the server image the last update replaced,"
-            say "                              or the one a backup in backups/ holds"
-            exit 0
-            ;;
-        --update)
-            need_docker
-            [ -f "$DIR/.env" ] || fail "No Moose server is installed in $DIR."
-            # A server installed before calls holds nothing on their ports yet.
-            [ -n "$(compose ps -q livekit 2>/dev/null)" ] || check_call_ports
-            # Compose needs every setting compose.yaml requires, also to
-            # back up, and a server installed before one was added lacks it
-            # until ensure_env adds it. A backup that fails puts .env back.
-            cp -p "$DIR/.env" "$DIR/.env.before" || fail "Couldn't copy $DIR/.env before updating. Nothing was changed."
-            domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-            # ensure_env exits on what it can't do, before changing .env.
-            trap 'rm -f "$DIR/.env.before"' EXIT
-            ensure_env "$domain"
-            trap - EXIT
-            backup
-            fetch compose.yaml
-            fetch Caddyfile
-            fetch livekit.yaml
-            fetch install.sh
-            pull || fail "Couldn't download the update. The server keeps running its current version; try again later."
-            drop_unchanged_image
-            start "To go back to the version before the update, run: sudo sh $DIR/install.sh --rollback"
-            say "Updated. The server is running at https://$domain"
-            say "If something is wrong with it, run: sudo sh $DIR/install.sh --rollback"
-            exit 0
-            ;;
-        --rollback)
-            rollback "${2:-}"
-            exit 0
+    # What runs this script may have more to read than this script.
+    exec < /dev/null
+    # Nor does it stop where no one reads what it says.
+    trap '' PIPE
+    command="${1:-help}"
+    [ "$#" = 0 ] || shift
+    case "${command#--}" in
+        help | -h) usage ;;
+        update) update "$@" ;;
+        rollback) rollback "$@" ;;
+        set) change_settings "$@" ;;
+        uninstall) uninstall "$@" ;;
+        *)
+            [ "${1:-}" != --skip-dns-check ] || SKIP_DNS_CHECK=1
+            install "$command"
             ;;
     esac
-
-    domain="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
-    case "$domain" in
-        *[!a-z0-9.-]* | .* | *. | *..* | "" ) fail "'$1' isn't a domain name. Use the name people will reach the server at, like chat.example.org." ;;
-    esac
-
-    need_docker
-    if [ -f "$DIR/.env" ]; then
-        installed="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-        [ "$installed" = "$domain" ] \
-            || fail "A server for $installed is already installed in $DIR. Use COMVOIP_DIR for another one."
-        # A run after an install that stopped part way finishes it.
-        ensure_env "$domain"
-        say "Starting the server..."
-        # Only what's missing: a newer image may need a newer compose.yaml,
-        # which only --update brings.
-        pull --policy missing || fail "Couldn't download the server. Check this machine's internet connection, then run this again."
-        start
-        wait_https "$domain"
-        show_claim_link "$domain"
-        exit 0
-    fi
-
-    say "Checking that $domain points at this machine..."
-    check_dns "$domain"
-
-    mkdir -p "$DIR"
-    fetch compose.yaml
-    fetch Caddyfile
-    fetch livekit.yaml
-    fetch install.sh
-    ensure_env "$domain"
-
-    say "Downloading and starting the server..."
-    pull || fail "Couldn't download the server. Check this machine's internet connection, then run this again."
-    start
-    say "Waiting for its HTTPS certificate..."
-    wait_https "$domain"
-    show_claim_link "$domain"
+    exit 0
 }
 
 main "$@"

@@ -8,6 +8,45 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Security
+
+- **It is much harder for one person or server to use up what a server
+  has for everyone.** There are limits now on space for files, requests,
+  sign-ups, notifications and copies from other servers. In normal use you
+  won't meet them. If you do, this is what happens:
+  - **Files in direct and group conversations.** Nobody takes more than a
+    share of the space there, and the share gets smaller as the space
+    fills up. Past it the app says "You've used your share of this
+    server's space for files. Delete some files you sent on it, or ask its
+    owner for more room." Part of the space is kept for the community's
+    channels, so a file refused in a conversation with "This server is out
+    of space for files. Ask its owner for more room." may still be taken
+    in a channel. Messages go on in both cases.
+  - **Many files at once.** You can start 1 GB of uploads an hour, as
+    before, and less when the space is nearly full. The app says when to
+    try again.
+  - **Uploads on a slow connection** may take as long as they need while
+    they keep moving. Any other request has a minute to arrive, and longer
+    if it is large. Then the app says "This took too long to arrive. Check
+    the connection and try again."
+  - **A very busy network.** One network may have 2,000 requests under way
+    on a server. Past that nobody new is turned away. The slowest request
+    ends instead, with "The server is busy. Try again in a
+    moment.", and can be tried again at once.
+  - **Making an account without an invite,** where a server allows it,
+    works three times an hour from one home network. After that the app
+    says when to try again. An invite always works.
+  - **Moving a conversation to another server** can take longer while that
+    server copies others. It is refused if its files don't fit there, and
+    nothing is lost: it stays where it was.
+- **An account stays signed in on at most 50 devices and browsers.** Past
+  that, the one unused longest is signed out, first among those that
+  aren't in your list of devices.
+- **Nobody can shut a member out of a channel for good.** A member with a
+  changed app could do so, and only leaving and joining again helped. The
+  app now finds its own way back in within seconds, in channels that at
+  most 64 devices read and where its owner may write.
+
 ### Added
 
 - **A new name and mark: Moose,** with the animal's head and antlers as
@@ -32,6 +71,13 @@ doesn't exist.
   changed from the call's own controls.** A new quality applies to the
   screen already being shared.
 - **A picture in a call can be made large, hidden, or fill the window.**
+- **`moose`, a command for whoever runs a server:** `sudo moose update`,
+  `rollback`, `set` and `uninstall`. It runs the script in `/opt/comvoip`,
+  whose own commands (`install.sh --update`) work as before.
+- **`moose set` lists a server's settings, says what each does, and
+  changes one.** A value that can't work is refused before anything changes.
+- **`moose uninstall`** stops a server and keeps its data.
+  `--delete-data` deletes it too, once you type the server's name.
 
 ### Changed
 
@@ -83,6 +129,25 @@ doesn't exist.
   is off**, and turns it on again with one press.
 - **Large calls are lighter.** Only the person who starts or stops speaking
   is drawn again, and cameras are received no larger than they are shown.
+- **A failed update goes back by itself.** If the new version doesn't start,
+  or HTTPS stops working, the version that ran before is started again and
+  you're told why. A change cut off half way, by a power cut say, is taken
+  back by the next command.
+- **Updates say what they did:** "Updated: 0.6.1 → 0.7.0", or "Already on
+  0.7.0. Nothing changed." The server keeps running while the new version is
+  downloaded and your settings are checked with it.
+- **After a rollback, updates stay on that version and say so,** until
+  `moose update --newest`. A rollback keeps the database as it is now.
+- **Backups made by updates are kept by day and week:** the newest of each
+  of the last 7 days and 4 weeks, and of an earlier version. They hold the
+  database and settings, not members' files, which updates don't change.
+- **A server's name can't change once it is set up.** It used to start under
+  a new name, with every account and invite link broken. Now it says so.
+- **Settings take `yes`, `no`, `on` and `off`** as well as `true` and
+  `false`, and a misspelt setting in `.env` is pointed out.
+- **The installer needs root from the start,** names the program that holds
+  a port it needs, tells the usual DNS mistakes apart, and refuses a second
+  server on the same machine.
 
 ### Fixed
 
@@ -136,45 +201,8 @@ doesn't exist.
   give it the changes it lost and set the encryption of channels and calls
   up again; before, channels stayed silent. Restoring a server isn't supported until
   it has its own part of this, which is still to come.
-
-### Security
-
-- **It is much harder for one person or server to use up what a server
-  has for everyone.** There are limits now on space for files, requests,
-  sign-ups, notifications and copies from other servers. In normal use you
-  won't meet them. If you do, this is what happens:
-  - **Files in direct and group conversations.** Nobody takes more than a
-    share of the space there, and the share gets smaller as the space
-    fills up. Past it the app says "You've used your share of this
-    server's space for files. Delete some files you sent on it, or ask its
-    owner for more room." Part of the space is kept for the community's
-    channels, so a file refused in a conversation with "This server is out
-    of space for files. Ask its owner for more room." may still be taken
-    in a channel. Messages go on in both cases.
-  - **Many files at once.** You can start 1 GB of uploads an hour, as
-    before, and less when the space is nearly full. The app says when to
-    try again.
-  - **Uploads on a slow connection** may take as long as they need while
-    they keep moving. Any other request has a minute to arrive, and longer
-    if it is large. Then the app says "This took too long to arrive. Check
-    the connection and try again."
-  - **A very busy network.** One network may have 2,000 requests under way
-    on a server. Past that nobody new is turned away. The slowest request
-    ends instead, with "The server is busy. Try again in a
-    moment.", and can be tried again at once.
-  - **Making an account without an invite,** where a server allows it,
-    works three times an hour from one home network. After that the app
-    says when to try again. An invite always works.
-  - **Moving a conversation to another server** can take longer while that
-    server copies others. It is refused if its files don't fit there, and
-    nothing is lost: it stays where it was.
-- **An account stays signed in on at most 50 devices and browsers.** Past
-  that, the one unused longest is signed out, first among those that
-  aren't in your list of devices.
-- **Nobody can shut a member out of a channel for good.** A member with a
-  changed app could do so, and only leaving and joining again helped. The
-  app now finds its own way back in within seconds, in channels that at
-  most 64 devices read and where its owner may write.
+- The installer no longer swallows the rest of a script that runs it.
+- An `.env` in use no longer loses to settings left in the shell.
 
 ### Upgrade and operation notes
 
@@ -206,6 +234,9 @@ doesn't exist.
   domain, it now gets 405: let it reach LiveKit inside the deployment.
 - These limits need no migration and no new setting.
 - "Files" and "Limits per network" in `docs/self-hosting.md` say more.
+- **Update twice this time.** The first update is made by the script of the
+  version you have, which can't go back by itself yet. The second, with
+  nothing new to fetch, adds the `moose` command.
 
 ## [0.6.2] - 2026-12-20
 

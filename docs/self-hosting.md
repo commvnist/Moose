@@ -13,6 +13,12 @@ with HTTPS, and prints a link. Open the link to become the server's owner.
 If something is missing (Docker, DNS, a free port), it says what and stops
 before starting anything.
 
+Choose a name you'll keep. Members' accounts and invite links carry it, so a
+server's name can't change once it is set up, and one machine runs one
+server. If this machine can't reach itself under its public name, as behind
+some home routers, the check fails though everything is right: run the
+command again with `--skip-dns-check` at the end.
+
 Calls go to the address the domain points at when the server is installed,
 kept as `COMVOIP_PUBLIC_IP` in `/opt/comvoip/.env`. If the domain's DNS goes
 through a proxy (such as Cloudflare's), or the server's address changes,
@@ -23,40 +29,55 @@ afterwards.
 The link works once. Until someone opens it, running the same command again
 prints a new one.
 
+## Looking after it
+
+The installer adds the command `moose`, which runs the script kept at
+`/opt/comvoip/install.sh`:
+
+| Type | To |
+|---|---|
+| `sudo moose update` | get the newest version |
+| `sudo moose rollback` | go back to the version before |
+| `sudo moose set` | see the settings, and `set NAME=value` to change one |
+| `sudo moose uninstall` | stop the server and keep its data |
+
+A server installed with 0.6.0 or earlier gets the command on its second
+update. Until then, `sudo sh /opt/comvoip/install.sh --update` does the same.
+
+Every command checks what it can before it changes anything, can be run
+again, and says whether your data is safe and what to type next. Only one
+runs at a time. What Docker said is in `/opt/comvoip/last.log`.
+
 ## Updating
 
 ```sh
-sudo sh /opt/comvoip/install.sh --update
+sudo moose update
 ```
 
-or run the `curl … | sudo sh -s -- --update` form of the command above.
+It downloads the new version and checks your settings with it while the
+server runs on. If there is something new, it backs up the database, reads
+that backup back, and starts the new version. If that doesn't start, or
+HTTPS stops working, it goes back by itself to the version that ran, and
+says why. Then nothing was lost.
 
-Before it changes anything, an update backs up the server to
-`/opt/comvoip/backups/<time>`: the database (`postgres.dump`, from
-`pg_dump`), members' files (`media.tar`), `compose.yaml`, `Caddyfile`,
-`livekit.yaml`, `.env`, and which server image was running (`image`; not
-kept when the update brings that same image and the same three files
-again). The three newest
-backups are kept, and also the newest that holds an image, so `--rollback`
-keeps one to go back to. If the database can't be dumped, or the disk
-hasn't room for the files and 1 GB more, the update stops with nothing
-changed.
+Each backup is a folder in `/opt/comvoip/backups`, readable only by root,
+named by its time (UTC). It holds the database (`postgres.dump`), `.env`,
+the server's other files, and which version ran. Members' files aren't in
+it, since an update doesn't change them. Kept are the newest backup of each
+of the last 7 days and 4 weeks that have one, and the newest of an earlier
+version. A backup that would leave less than 1 GB free isn't made, and the
+update stops with nothing changed.
 
-If the updated server doesn't start, or misbehaves, go back:
+If a new version runs but misbehaves:
 
 ```sh
-sudo sh /opt/comvoip/install.sh --rollback
+sudo moose rollback
 ```
 
-This puts back the `compose.yaml`, `Caddyfile` and `livekit.yaml` of the
-newest backup that holds an image, pins `COMVOIP_IMAGE` in `.env` to the
-image that ran before (updates then keep it, until you delete that line),
-and starts the server. To go back to another backup, name it:
-`install.sh --rollback 20261219T101500Z`.
-It leaves the database as the update left it, since restoring it loses
-everything written since the backup. Before starting the server, it
-prints the commands that restore the database and files from the backup
-too, for when the earlier version doesn't run on the updated database.
+This runs the version before again, with your messages, files and settings
+as they are now. Updates then stay on that version, and say so, until you
+run `sudo moose update --newest`. To go back to another version, name its
+backup: `sudo moose rollback 20261219T101500Z`.
 
 Restoring a database older than the members' last change isn't supported
 yet: people may be unable to send. Members' apps then give the server the
@@ -116,10 +137,7 @@ To follow `main` again, delete the `COMVOIP_IMAGE` line from `.env` and run
 the update command without `COMVOIP_SOURCE`. Read
 [CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
 A server updated past 0.1.0 can't move back to 0.1.0: its database no
-longer has a key 0.1.0 needs to store members' key requests. To go back,
-run `install.sh --rollback` and restore the database and files it names
-(see "Updating"), which loses everything written since and may leave people
-unable to send.
+longer has a key 0.1.0 needs to store members' key requests.
 
 ## Where things live
 
@@ -155,8 +173,8 @@ address it kept, the next time the server starts.
 
 ## Files
 
-Members can attach files of up to 100 MB. To change that, set
-`COMVOIP_MAX_FILE_MB` in `/opt/comvoip/.env` and run the update command.
+Members can attach files of up to 100 MB. To change that, run
+`sudo moose set COMVOIP_MAX_FILE_MB=200`, say.
 All files together are capped by `COMVOIP_MEDIA_MAX_GB`, which the installer
 sets to half the disk space free when it installs (or on the first update
 that brings attachments), so files never fill

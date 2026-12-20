@@ -14,7 +14,8 @@ cleanup() {
     docker compose -p comvoip down -v >/dev/null 2>&1 || true
     docker rm -f comvoip-dns-check comvoip-port-check comvoip-test-port >/dev/null 2>&1 || true
     docker images -q comvoip-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
-    docker rmi comvoip:test-next >/dev/null 2>&1 || true
+    docker rmi comvoip:test-next comvoip:test-broken comvoip-good:latest >/dev/null 2>&1 || true
+    ! grep -qs "$WORK/" /usr/local/bin/moose || rm -f /usr/local/bin/moose
     sed -i "/ $DOMAIN\$/d; / away.comvoip.test\$/d" /etc/hosts
     rm -rf "$WORK"
 }
@@ -56,7 +57,7 @@ if COMVOIP_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outp" 2>&1; 
     echo "FAIL a taken port accepted"; exit 1
 fi
 docker rm -f comvoip-test-port >/dev/null
-check "a taken port is explained" "grep -q 'already uses port 80, 443, 7881 or UDP port 7882' '$WORK/outp' && grep -q 'Docker said: ' '$WORK/outp'"
+check "a taken port is explained" "grep -q 'already uses port 443 (the Docker container comvoip-test-port)' '$WORK/outp'"
 check "nothing started for it either" "[ -z \"\$(docker ps -q --filter name=comvoip)\" ] && [ ! -e '$WORK/none/.env' ]"
 
 # The call port (UDP 7882) taken: told so too.
@@ -65,7 +66,7 @@ if COMVOIP_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outu" 2>&1; 
     echo "FAIL a taken call port accepted"; exit 1
 fi
 docker rm -f comvoip-test-port >/dev/null
-check "a taken call port is explained" "grep -q 'UDP port 7882' '$WORK/outu' && [ ! -e '$WORK/none/.env' ]"
+check "a taken call port is explained" "grep -q 'already uses UDP port 7882 (the' '$WORK/outu' && [ ! -e '$WORK/none/.env' ]"
 
 # A public install whose domain resolves to a loopback address here (as a
 # hosts file naming the machine makes it) would send calls nowhere.
@@ -124,13 +125,17 @@ check "a rerun after a stop shows a link" "grep -Eq 'https://$DOMAIN/claim#[a-z2
 if COMVOIP_DIR="$WORK/stack" sh deploy/install.sh other.comvoip.test > "$WORK/out4" 2>&1; then
     echo "FAIL second domain accepted"; exit 1
 fi
-check "a second domain is refused" "grep -q 'already installed' '$WORK/out4'"
+check "a second domain is refused" "grep -q 'already has a server, for $DOMAIN' '$WORK/out4'"
+if COMVOIP_DIR="$WORK/none" sh deploy/install.sh other.comvoip.test > "$WORK/out4b" 2>&1; then
+    echo "FAIL a second server accepted"; exit 1
+fi
+check "a second server on the machine is refused" "grep -q 'already has a server, for $DOMAIN' '$WORK/out4b' && [ ! -e '$WORK/none' ]"
 
 # An update that can't download says so, and the server keeps running.
 if COMVOIP_DIR="$WORK/stack" COMVOIP_PULL=always sh "$WORK/stack/install.sh" --update > "$WORK/out5a" 2>&1; then
     echo "FAIL an update without its download reported success"; exit 1
 fi
-check "a failed download is explained" "grep -q \"Couldn't download the update\" '$WORK/out5a'"
+check "a failed download is explained" "grep -q \"Couldn't download the server. Docker said: \" '$WORK/out5a'"
 check "healthz after a failed update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
 # A second server process is configuration only: both join the fan-out,
@@ -155,7 +160,7 @@ if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/outq"
     echo "FAIL an update onto taken call ports reported success"; exit 1
 fi
 docker rm -f comvoip-test-port >/dev/null
-check "taken call ports stop an update" "grep -q 'UDP port 7882' '$WORK/outq'"
+check "taken call ports stop an update" "grep -q 'already uses UDP port 7882 (the' '$WORK/outq'"
 check "healthz after the refused update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
 # Updating keeps the server running, and adds a missing setting to a
@@ -188,46 +193,76 @@ COMVOIP_DIR="$WORK/stack" COMVOIP_PUBLIC_IP=203.0.113.9 sh "$WORK/stack/install.
 check "a given call address replaces the kept one" "grep -qx 'COMVOIP_PUBLIC_IP=203.0.113.9' '$WORK/stack/.env'"
 check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
 
-# Each update first backs up the database, members' files and the image
-# it replaces; --rollback runs that image again. The updates above ran the
-# same image again, so their backups keep none.
-check "an update to the image running keeps no image to go back to" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/postgres.dump\" ] && [ ! -e \"\$b/image\" ]"
-check "the newest backup with an image outlives updates that keep none" "[ -s \"\$(ls -d '$WORK/stack/backups'/*Z | head -n 1)/image\" ]"
-# The same image with a changed Caddyfile keeps the image: the files it
-# ran with may be what --rollback needs to go back to.
+# An update backs up only when it brings something other than what runs.
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6c" 2>&1 || { cat "$WORK/out6c"; exit 1; }
+check "an update that brings nothing says so, and takes no backup" "grep -q 'Nothing changed' '$WORK/out6c' && ! grep -q 'Backup taken' '$WORK/out6c'"
+newest() { ls -d "$WORK/stack/backups"/*Z | tail -n 1; }
 cp -r deploy "$WORK/src"
 echo '# changed' >> "$WORK/src/Caddyfile"
-sleep 1 # a backup's name is its second
 COMVOIP_SOURCE="$WORK/src" COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6a" 2>&1 || { cat "$WORK/out6a"; exit 1; }
 check "caddy runs with the Caddyfile the update brought" "(cd '$WORK/stack' && docker compose exec -T caddy cat /etc/caddy/Caddyfile) | grep -qx '# changed'"
-check "an update to the image running with changed files keeps the image" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/image\" ]"
-# An update to another image (the test image, relabelled).
-printf 'FROM %s\nLABEL comvoip.test=next\n' "$IMAGE" | docker build --quiet -t comvoip:test-next - >/dev/null
-sed -i 's/^COMVOIP_IMAGE=.*/COMVOIP_IMAGE=comvoip:test-next/' "$WORK/stack/.env"
-sleep 1 # a backup's name is its second
-COMVOIP_IMAGE=comvoip:test-next COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6b" 2>&1 || { cat "$WORK/out6b"; exit 1; }
-check "an update backs up the database and the image first" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/postgres.dump\" ] && [ -f \"\$b/media.tar\" ] && [ -s \"\$b/image\" ]"
+check "an update backs up the database and which image ran" "[ -s '$(newest)/postgres.dump' ] && [ -s '$(newest)/image' ] && (cd '$(newest)' && sha256sum -c --quiet SHA256SUMS)"
 check "the stack's files stay readable to its containers" "[ \"\$(stat -c %a '$WORK/stack/Caddyfile' '$WORK/stack/livekit.yaml' '$WORK/stack/compose.yaml' | sort -u)\" = 644 ]"
 check "backups are readable only by root" "[ \"\$(stat -c %a '$WORK/stack/backups')\" = 700 ]"
-check "the three newest backups are kept" "[ \"\$(ls '$WORK/stack/backups' | wc -l)\" = 3 ]"
-before="$(cat "$(ls -d "$WORK/stack/backups"/*Z | tail -n 1)/image")"
-COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback > "$WORK/out7" 2>&1 || { cat "$WORK/out7"; exit 1; }
-check "rollback pins the image the update replaced" "grep -qx 'COMVOIP_IMAGE=$before' '$WORK/stack/.env'"
-check "rollback says how to restore the database" "grep -q 'pg_restore' '$WORK/out7'"
-check "healthz after rollback" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-# A backup whose image doesn't start (as an earlier image may not on the
-# updated database): the restore commands are printed all the same.
-broken="$WORK/stack/backups/29991231T000000Z"
-cp -a "$(ls -d "$WORK/stack/backups"/*Z | tail -n 1)" "$broken"
-echo comvoip-missing.invalid/comvoip:none > "$broken/image"
+# A setting that can't work is refused before anything changes. (Compose
+# would take COMVOIP_IMAGE from the environment; the script keeps to .env.)
+if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" set COMVOIP_BOTS=maybe > "$WORK/out6d" 2>&1; then
+    echo "FAIL a setting that can't work was accepted"; exit 1
+fi
+check "a setting that can't work is explained, and not kept" "grep -q 'COMVOIP_BOTS is invalid' '$WORK/out6d' && ! grep -q '^COMVOIP_BOTS=' '$WORK/stack/.env'"
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" set COMVOIP_BOTS=yes > "$WORK/out6e" 2>&1 || { cat "$WORK/out6e"; exit 1; }
+check "a setting changed reaches the server" "(cd '$WORK/stack' && docker compose exec -T comvoipd env) | grep -qx 'COMVOIP_BOTS=yes'"
+
+# An update to a version that passes every check and then doesn't start
+# goes back by itself to the one that ran.
+cat > "$WORK/comvoipd" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    version) echo "comvoipd 9.9.9" ;;
+    check-config) ;;
+    *) echo "comvoipd: error: broken on purpose" >&2; exit 1 ;;
+esac
+EOF
+printf 'FROM %s\nCOPY --chmod=0755 comvoipd /usr/local/bin/comvoipd\n' "$IMAGE" | docker build --quiet -t comvoip:test-broken -f - "$WORK" >/dev/null
+ran="$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+if COMVOIP_IMAGE=comvoip:test-broken COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6f" 2>&1; then
+    echo "FAIL an update that doesn't start reported success"; exit 1
+fi
+check "an update that doesn't start says why" "grep -q 'back on .* and runs' '$WORK/out6f' && grep -q 'broken on purpose' '$WORK/out6f'"
+runs() { docker inspect -f '{{.Image}}' "$(cd "$WORK/stack" && docker compose ps -q comvoipd | head -n 1)"; }
+check "what ran before runs again" "[ \"\$(runs)\" = '$ran' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+
+# A change cut off half way (a power cut) is taken back by the next run.
+cp deploy/Caddyfile "$WORK/stack/Caddyfile"
+date > "$WORK/stack/.changing"
+COMVOIP_IMAGE="$IMAGE" COMVOIP_SOURCE="$WORK/src" COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6g" 2>&1 || { cat "$WORK/out6g"; exit 1; }
+check "a change cut off half way is taken back" "grep -q 'cut off half way' '$WORK/out6g' && grep -qx '# changed' '$WORK/stack/Caddyfile' && [ ! -e '$WORK/stack/.changing' ]"
+
+# An update to another image (the test image, relabelled), and back.
+printf 'FROM %s\nLABEL comvoip.test=next\n' "$IMAGE" | docker build --quiet -t comvoip:test-next - >/dev/null
+COMVOIP_IMAGE=comvoip:test-next COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6b" 2>&1 || { cat "$WORK/out6b"; exit 1; }
+check "an update brings the new image" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' comvoip:test-next)\" ]"
 if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback nosuch > "$WORK/out7b" 2>&1; then
     echo "FAIL a rollback to a backup that isn't there reported success"; exit 1
 fi
 check "a rollback to a backup that isn't there is refused" "grep -q 'no backup nosuch' '$WORK/out7b'"
-# (Compose takes COMVOIP_IMAGE from the environment over .env.)
-if env -u COMVOIP_IMAGE COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback 29991231T000000Z > "$WORK/out8" 2>&1; then
-    echo "FAIL a rollback to an image that can't start reported success"; exit 1
+unset COMVOIP_IMAGE
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback > "$WORK/out7" 2>&1 || { cat "$WORK/out7"; exit 1; }
+check "a rollback runs the image from before" "[ \"\$(runs)\" = '$ran' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out8" 2>&1 || { cat "$WORK/out8"; exit 1; }
+check "an update after a rollback stays, and says how to go on" "[ \"\$(runs)\" = '$ran' ] && grep -q 'update --newest' '$WORK/out8'"
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update --newest > "$WORK/out8b" 2>&1 || { cat "$WORK/out8b"; exit 1; }
+check "update --newest follows new versions again" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' comvoip:test-next)\" ]"
+
+# Uninstalling keeps the data unless told otherwise at a terminal.
+if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" uninstall --delete-data > "$WORK/out9" 2>&1 < /dev/null; then
+    echo "FAIL data deleted without an answer"; exit 1
 fi
-check "a failed rollback still says how to restore the database" "grep -q \"didn't start\" '$WORK/out8' && grep -q 'pg_restore' '$WORK/out8'"
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" uninstall > "$WORK/out9b" 2>&1 || { cat "$WORK/out9b"; exit 1; }
+check "uninstall stops the server and keeps its data" "[ -z \"\$(docker ps -aq --filter label=com.docker.compose.project=comvoip)\" ] && docker volume inspect comvoip_postgres comvoip_media >/dev/null && [ -s '$WORK/stack/.env' ]"
+if COMVOIP_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; then
+    echo "FAIL an install over another server's data accepted"; exit 1
+fi
+check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 echo "install test passed"

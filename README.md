@@ -97,8 +97,11 @@ stops before starting anything.
 To update:
 
 ```sh
-sudo sh /opt/comvoip/install.sh --update
+sudo moose update
 ```
+
+(On a server installed with 0.6.0 or earlier, `moose` is there from its
+second update on; until then, `sudo sh /opt/comvoip/install.sh --update`.)
 
 The server runs the image `ghcr.io/commvnist/comvoip:latest` by default.
 To stay on one release instead, see
