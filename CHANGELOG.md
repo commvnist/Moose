@@ -109,6 +109,77 @@ doesn't exist.
 - A call says "Connected" only once people can hear each other.
 - People no longer stay shown in a call after the call server crashed. They
   go once their app has been closed for a few minutes.
+- **Everyone in a large community is notified.** In a community of
+  thousands, a message for everyone reached only some of those whose app
+  was closed.
+- **A copy of a conversation no longer waits for another server that is
+  slow.** Copies from servers that answer go on meanwhile.
+
+### Security
+
+- **It is much harder for one person or server to use up what a server
+  has for everyone.** There are limits now on space for files, requests,
+  sign-ups, notifications and copies from other servers. In normal use you
+  won't meet them. If you do, this is what happens:
+  - **Files in direct and group conversations.** Nobody takes more than a
+    share of the space there, and the share gets smaller as the space
+    fills up. Past it the app says "You've used your share of this
+    server's space for files. Delete some files you sent on it, or ask its
+    owner for more room." Part of the space is kept for the community's
+    channels, so a file refused in a conversation with "This server is out
+    of space for files." may still be taken in a channel. Messages go on
+    in both cases.
+  - **Many files at once.** You can start 1 GB of uploads an hour, as
+    before, and less when the space is nearly full. The app says when to
+    try again.
+  - **Uploads on a slow connection** may take as long as they need while
+    they keep moving. Any other request has a minute to arrive, and longer
+    if it is large. Then the app says "This took too long to arrive. Check
+    the connection and try again."
+  - **A very busy network.** One network may have 2,000 requests under way
+    on a server. Past that nobody new is turned away. The slowest request
+    ends instead, mostly with "The server is busy. Try again in a
+    moment.", and can be tried again at once.
+  - **Making an account without an invite,** where a server allows it,
+    works three times an hour from one home network. After that the app
+    says when to try again. An invite always works.
+  - **Moving a conversation to another server** can take longer while that
+    server copies others. It is refused if its files don't fit there, and
+    nothing is lost: it stays where it was.
+- **An account stays signed in on at most 50 devices and browsers.** Past
+  that, the one unused longest is signed out, first among those that
+  aren't in your list of devices.
+
+### Upgrade and operation notes
+
+- **Files are shared out by parts now.** Of `COMVOIP_MEDIA_MAX_GB`, a
+  quarter is kept for your community's channels, and a quarter of the rest
+  for your members' conversations. If your people mostly write each other
+  directly, raise the number in `/opt/comvoip/.env` and run the update
+  command.
+- **Look at the server's log after updating.** If direct and group
+  conversations already hold more than their part, their files are still
+  taken for 30 days, and the log says each day how many are left. Raise
+  the number before then, or they are refused new files. The log also says
+  when four fifths of the space are used, and when someone met their
+  share.
+- **Limits on requests.** Each server process works on 5,000 requests at
+  once, and 2,000 from one network (an IPv4 address or IPv6 /56). The log
+  says when requests start being ended. These numbers can't be set.
+- **Limits on open sign-ups,** with `COMVOIP_OPEN_SIGNUP` on: 3 an hour
+  from one network, and 500 at once and 250 an hour in all. If the log
+  says that more are asked to wait and you don't expect so many, turn it
+  off. Invites work either way.
+- **Less is kept about people who left.** What the server holds to check
+  the sign-in of someone without an account, whom no conversation here
+  lists, is deleted 90 days after they last signed in.
+- `deploy/Caddyfile` changed. The installer's `--update` puts it in place.
+  If you run Compose by hand, take the new file too and start Caddy anew:
+  `docker compose up -d --force-recreate caddy`. It only lets apps connect
+  to LiveKit. If a program of yours used LiveKit's API through your
+  domain, it now gets 405: let it reach LiveKit inside the deployment.
+- These limits need no migration and no new setting.
+- "Files" and "Limits per network" in `docs/self-hosting.md` say more.
 
 ## [0.6.2] - 2026-12-20
 
