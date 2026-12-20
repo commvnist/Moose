@@ -3,6 +3,11 @@
 // in the reader's own language. Loaded when the picker first opens. Those
 // newer than Unicode 15.1 (2023) are left out: many devices still draw them
 // as empty boxes.
+//
+// The characters and their names are those of the Unicode Character Database,
+// version 16.0, under the Unicode License v3 (emojiData.LICENSE). The
+// groups, the plainer names and the other words were written for this app and
+// are under its own licence.
 
 export interface EmojiGroup {
   name: string;
