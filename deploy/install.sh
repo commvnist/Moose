@@ -383,8 +383,11 @@ rollback() { # rollback [<backup>]
     # Before starting it: the image that ran before may not start on the
     # database as the update left it, and these are then what's needed.
     say ""
-    say "If it doesn't work with the database as the update left it, restore the"
-    say "database and files from the backup too. This loses everything written since:"
+    say "If it doesn't work with the database as the update left it, you can restore"
+    say "the database and files from the backup too. This loses everything written"
+    say "since, and isn't supported yet once members changed anything after the"
+    say "backup: people may then be unable to send. See \"Updating\" in"
+    say "docs/self-hosting.md. The commands:"
     say ""
     say "    cd $DIR"
     say "    docker compose stop comvoipd"
