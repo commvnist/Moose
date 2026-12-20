@@ -2348,7 +2348,7 @@ function deletionEvent(
     return;
   }
   if (event.type === "deletionRefused") {
-    const m = k.screen.messages[event.channel]?.find((x) => x.id === event.id);
+    const m = withEdits(k, event.channel, event.id)[0];
     if (event.ask && m?.ref) tellsServer.add(deletionKey(m.sender, m.ref));
     k.screen.notice = `Your message wasn't deleted. ${event.message}`;
     k.screen.failures += 1;
