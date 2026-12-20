@@ -51,8 +51,10 @@ self.addEventListener("activate", (event) => {
 });
 
 /// Tells a page this release's assets, so it can tell whether the
-/// release it runs is still current.
+/// release it runs is still current; and asks again to be let in, for a
+/// page that finds this worker waiting (src/offline.ts).
 self.addEventListener("message", (event) => {
+  if (event.data === "enter") self.skipWaiting();
   if (event.data === "assets" && event.ports[0]) event.ports[0].postMessage(ASSETS);
 });
 

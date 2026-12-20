@@ -4,6 +4,28 @@
 /// serve their own files, so they have none.
 let started = false;
 
+/// Has a new worker that still waits ask again to be let in. It asks once
+/// as it installs, but Chromium forgets that when a request reaches the
+/// worker before it in the same moment, and the new one would wait minutes.
+function letIn(registration: ServiceWorkerRegistration) {
+  let next = 0;
+  const ask = () => {
+    if (!registration.waiting) return;
+    registration.waiting.postMessage("enter");
+    clearTimeout(next);
+    next = window.setTimeout(ask, 5000);
+  };
+  const follow = () => {
+    const worker = registration.installing;
+    worker?.addEventListener("statechange", () => {
+      if (worker.state === "installed") next = window.setTimeout(ask, 1000);
+    });
+  };
+  registration.addEventListener("updatefound", follow);
+  follow();
+  ask();
+}
+
 export function startOffline(onUpdate: () => void) {
   if (started || import.meta.env.VITE_COMVOIP_PACKAGED === "1" || !("serviceWorker" in navigator)) return;
   started = true;
@@ -20,6 +42,7 @@ export function startOffline(onUpdate: () => void) {
   });
   const registered = navigator.serviceWorker.register("/sw.js", { scope: "/" });
   registered.catch((e: unknown) => console.warn("the app won't open offline: its service worker wasn't registered", e));
+  void registered.then(letIn, () => undefined);
   // Browsers look for a new release on each visit; a tab left open looks
   // hourly, when back online and when shown again, from the start, so a
   // tab shown again while still registering looks too.
