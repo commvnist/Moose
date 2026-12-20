@@ -569,7 +569,9 @@ pub struct Message {
     pub command: Option<pb::Command>,
     /// The call it stands for, if any; `text` says the same in words.
     pub call: pb::CallNote,
-    /// The server knows its sender: it was sent signed in.
+    /// The server knows its sender: this device sent it signed in. Not set
+    /// on what comes from the server, whose word on it would have a later
+    /// deletion tell what the server didn't know.
     pub server_knows: bool,
 }
 
@@ -662,10 +664,11 @@ impl Message {
 }
 
 impl Message {
-    /// Whether slow mode counts it: a text (sent signed in where slow mode
-    /// is on), or a deletion the server knows the sender of.
-    fn counts_for_slow_mode(&self) -> bool {
-        self.server_knows || !matches!(self.kind, rich::Kind::Deletion { .. })
+    /// Whether slow mode counts it, stored as `m`: a text (sent signed in
+    /// where slow mode is on), or a deletion the server says it knows the
+    /// sender of.
+    fn counts_for_slow_mode(&self, m: &pb::StoredMessage) -> bool {
+        !m.sender_device.is_empty() || !matches!(self.kind, rich::Kind::Deletion { .. })
     }
 }
 
@@ -7601,7 +7604,7 @@ impl Engine {
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
                 } else if let Some(mut message) = self.opened_content(&m, &opened, false) {
-                    if message.sender == self.identity() && message.counts_for_slow_mode() {
+                    if message.sender == self.identity() && message.counts_for_slow_mode(&m) {
                         self.sent_at(channel, m.server_time);
                     }
                     message.held = self.automod_hold_post(
@@ -7914,7 +7917,7 @@ impl Engine {
             if let Some(pb::content::Kind::Pins(list)) = &o.content.kind {
                 pins_counted |= self.pins_seen(channel, m.id, o.identity, list);
             } else if let Some(mut message) = self.opened_content(&m, &o, true) {
-                if message.sender == me && message.counts_for_slow_mode() {
+                if message.sender == me && message.counts_for_slow_mode(&m) {
                     self.sent_at(channel, m.server_time);
                 }
                 message.held =
@@ -7978,7 +7981,6 @@ impl Engine {
             hash: o.id,
         };
         let mut message = Message::new(at, shown, history);
-        message.server_knows = m.sender_device == o.device.as_bytes();
         message.replies = m.replies;
         message.last_reply_at = m.last_reply_at;
         if let Some(pb::content::Kind::Text(t)) = &o.content.kind {

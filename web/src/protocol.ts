@@ -678,7 +678,7 @@ export interface ChatMessage {
   hidden?: boolean;
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
-  /// The server knows who sent it: it was sent signed in.
+  /// The server knows who sent it: this device sent it signed in.
   known?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.
   webhook?: number | null;

@@ -11236,6 +11236,47 @@ async fn a_device_that_was_away_hears_of_every_deletion_however_far_back_or_deep
 }
 
 #[tokio::test]
+async fn a_server_that_claims_to_know_who_wrote_a_message_isnt_told_by_its_deletion() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    // Sent signed in: the device that did so knows that the server knows.
+    laptop.engine.set_sealed_sending(false);
+    let now = laptop.clock();
+    laptop.engine.send_text(general, "signed", now);
+    assert!(laptop.text(general, "signed").await.server_knows);
+    laptop.engine.set_sealed_sending(true);
+    let now = laptop.clock();
+    laptop.engine.send_text(general, "whistle", now);
+    assert!(!laptop.text(general, "whistle").await.server_knows);
+    // It guesses the sender, and names the guess to Alice's other device.
+    sqlx::query("UPDATE messages SET sender_device = $1 WHERE sender_device = '' AND NOT control")
+        .bind(alice.device.public().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let before = signed_texts(&server).await;
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let keys = keys_for(&alice, &phone_key, document);
+    let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
+    phone.engine.set_sealed_sending(true);
+    let others = alongside(&mut laptop, phone.text(general, "whistle"));
+    let text = alongside(&mut owner_peer, others).await;
+    assert!(!text.server_knows);
+    let now = phone.clock();
+    let named = [(text.id, text.reference)];
+    phone
+        .engine
+        .delete_message(general, &named, None, Signing::Never, now);
+    phone
+        .until(|e| matches!(e, Event::DeletionRefused { id, ask: true, .. } if *id == text.id))
+        .await;
+    assert_eq!(signed_texts(&server).await, before);
+}
+
+#[tokio::test]
 async fn a_text_deleted_on_one_device_is_not_kept_to_send_again_on_another() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
