@@ -1007,7 +1007,7 @@ function pushNow() {
     inviteLink: saved?.servers[active]?.inviteLink ?? null,
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: saved?.recovery ?? null,
-    warning: listWarning,
+    warning: keepWarning ?? listWarning,
     // With no community shown (none at home), Home is.
     atHome: atHome || !saved?.servers[active],
     home,
@@ -2214,16 +2214,22 @@ function showKept(where: string, k: Keeper) {
   const place = placeOf(where, k);
   if (!place) return;
   k.keptFor = session;
-  void history.newest(place, KEPT_FIRST).then(({ messages, earlier }) => {
-    if (k.session !== session) return;
-    for (const m of messages) {
-      if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where);
-    }
-    k.screen.earlier = earlier;
-    judgeHeld(k);
-    push();
-    countViewed();
-  });
+  void history.newest(place, KEPT_FIRST).then(
+    ({ messages, earlier }) => {
+      if (k.session !== session) return;
+      for (const m of messages) {
+        if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where);
+      }
+      k.screen.earlier = earlier;
+      judgeHeld(k);
+      push();
+      countViewed();
+    },
+    () => {
+      // Read again when the session next has something to show.
+      if (k.keptFor === session) k.keptFor = null;
+    },
+  );
 }
 
 /// Counts what is kept before the messages of the channel shown, which is
@@ -6464,6 +6470,9 @@ let syncing: Promise<void> = Promise.resolve();
 /// for the account API, or it lapsed. Signing in on a device (S11's
 /// device sign-in) gives a new one.
 let listWarning: string | null = null;
+/// Why messages received aren't in the kept history.
+let keepWarning: string | null = null;
+const KEEP_FAILS = "New messages can't be stored on this device right now. Free some space on it, then open the app again.";
 const LIST_UNSAVED =
   "You're signed out on this device. Sign in again, so your other devices see changes to your server list.";
 
@@ -8293,7 +8302,12 @@ async function openAccount(): Promise<{ account: boolean }> {
   // Messages kept without an account here, or while the app flag is
   // off, go.
   if (!raw || !KEEP_HISTORY) await History.erase();
-  if (KEEP_HISTORY) history = await store.openHistory(stale);
+  if (KEEP_HISTORY) {
+    history = await store.openHistory(stale, (failing) => {
+      keepWarning = failing ? KEEP_FAILS : null;
+      push();
+    });
+  }
   if (!raw || !KEEP_HISTORY) await store.eraseDrafts();
   if (!raw) {
     push();

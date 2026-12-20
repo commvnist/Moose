@@ -599,6 +599,11 @@ const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
 /// What is written and not sent, under names of its own: an app from before
 /// drafts were kept neither reads nor writes them.
 const DRAFTS = ["drafts", "drafts@2"] as const;
+/// The messages received, and those deleted, that were not in the kept
+/// history yet when the account was saved, sealed as the account is, with
+/// the mark of the account they go with: beside another (one an app saved
+/// that doesn't know them) they are out of date and are dropped.
+const UNKEPT = ["unkept", "unkept@2"] as const;
 /// One tab at a time changes the drafts, each only its own.
 const DRAFTS_LOCK = "comvoip-drafts";
 
@@ -662,6 +667,11 @@ export class Store {
     /// The lock record as last read or written; null before any lock.
     private lock: Lock | null,
   ) {}
+
+  /// The kept history opened with this store.
+  private history: History | null = null;
+  /// The mark of the account saved last while `UNKEPT` goes with it.
+  private carrying: string | null = null;
 
   /// Opens this browser's store, locked when a lock was set.
   static async open(): Promise<Store> {
@@ -1019,15 +1029,20 @@ export class Store {
     const old = lock.rekeying!;
     const queued = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(QUEUED.account));
     const beside = queued && (await unseal<Beside>(old, queued).catch(() => undefined));
-    for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS]) {
-      const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
+    let account: { was: string; now: string } | null = null;
+    for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS, UNKEPT]) {
+      const sealed = await call<Sealed | Unkept | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch((error: unknown) => {
           // Not readable under either key (not ours): nothing to carry over.
           console.error(`comvoip: ${before} didn't open while re-keying; dropped:`, error);
           return undefined;
         });
-        const again = value === undefined ? null : await seal(key, value);
+        const again: Sealed | Unkept | null = value === undefined ? null : await seal(key, value);
+        if (before === "account" && again) account = { was: mark(sealed), now: mark(again) };
+        if (again && "of" in sealed) {
+          (again as Unkept).of = account && sealed.of === account.was ? account.now : sealed.of;
+        }
         // The texts beside the account move with it.
         const texts =
           again && before === "account" && beside?.after === mark(sealed)
@@ -1084,18 +1099,60 @@ export class Store {
   /// Saves the account, and `texts` and what `by` changes beside it in the
   /// same transaction. The name is chosen when the write's turn comes,
   /// after any switch.
-  save(saved: Saved, texts: QueuedText[], by?: WrittenBy): Promise<void> {
-    return this.beside(by, async (written) => {
+  ///
+  /// With it goes what the history hasn't written yet. `saved` counts those
+  /// messages as received, and the server that could give them again may be
+  /// gone: the app may end at any moment, or the history fail, and they are
+  /// still here.
+  async save(saved: Saved, texts: QueuedText[], by?: WrittenBy): Promise<void> {
+    await this.history?.room();
+    await this.beside(by, async (written) => {
       const name = this.account();
-      const sealed = await seal(this.key!, saved);
+      const at = ACCOUNT.indexOf(name);
+      // Both read before anything is awaited, so that they agree.
+      const unkept = this.history?.unwritten() ?? [];
+      const [sealed, rest] = await Promise.all([
+        seal(this.key!, saved),
+        unkept.length > 0 ? seal(this.key!, unkept) : null,
+      ]);
       const queued = texts.length > 0 ? await seal(this.key!, { after: mark(sealed), texts } satisfies Beside) : null;
       await this.guarded(this.lock?.generation ?? null, (s) => {
         if (queued) s.put(queued, QUEUED[name]);
         else s.delete(QUEUED[name]);
+        if (rest) s.put({ ...rest, of: mark(sealed) } satisfies Unkept, UNKEPT[at]);
+        else s.delete(UNKEPT[at]);
         written(s);
         return s.put(sealed, name);
       });
       this.saved = mark(sealed);
+      this.carrying = rest && this.saved;
+      // Written meanwhile: nothing else would bring it up to date.
+      if (rest && this.history?.unwritten().length === 0) void this.history.follow();
+    });
+  }
+
+  /// Brings what goes with the account saved last up to what the history
+  /// has still to write. Otherwise a message deleted since would come back
+  /// at the next start.
+  private async carry(): Promise<void> {
+    await this.exclusive(async () => {
+      const of = this.carrying;
+      if (!of) return;
+      const name = this.account();
+      const at = ACCOUNT.indexOf(name);
+      const unkept = this.history?.unwritten() ?? [];
+      const rest = unkept.length > 0 ? await seal(this.key!, unkept) : null;
+      await this.guarded(this.lock?.generation ?? null, (s) => {
+        const account = s.get(name);
+        account.onsuccess = () => {
+          // Another tab's save brought its own.
+          if (!account.result || mark(account.result as Sealed) !== of) return;
+          if (rest) s.put({ ...rest, of } satisfies Unkept, UNKEPT[at]);
+          else s.delete(UNKEPT[at]);
+        };
+        return account;
+      });
+      if (!rest) this.carrying = null;
     });
   }
 
@@ -1148,10 +1205,13 @@ export class Store {
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, "lock"]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, ...UNKEPT, "lock"]) s.delete(name);
       return s.count();
     });
     this.lock = null;
+    this.history?.end();
+    this.history = null;
+    this.carrying = null;
     await History.erase();
     // The places push notifications name (worker.ts, nameToken).
     indexedDB.deleteDatabase("comvoip-push");
@@ -1241,12 +1301,30 @@ export class Store {
   }
 
   /// The messages this browser keeps, sealed under the same key.
-  async openHistory(onStale: () => void, limit = HISTORY_LIMIT): Promise<History> {
+  /// `failing` hears that messages can't be written, and once they can.
+  async openHistory(onStale: () => void, failing: (failing: boolean) => void = () => {}, limit = HISTORY_LIMIT): Promise<History> {
     const history = await History.open(this.key!, this.lock?.generation ?? null, onStale, limit);
     // A history database made after the lock (kept history was off, or it
     // was lost) records no generation yet: it takes this one's.
     if (this.lock) await history.claimGeneration();
+    history.failing = failing;
+    history.carry = () => this.carry();
+    this.history = history;
+    // What the app ended before writing.
+    history.hand(await this.unkept());
     return history;
+  }
+
+  private async unkept(): Promise<Unwritten[]> {
+    const at = this.lock ? 1 : 0;
+    const rest = await call<Unkept | undefined>(this.db, "readonly", (s) => s.get(UNKEPT[at]));
+    const account = rest && (await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(ACCOUNT[at])));
+    if (!rest || !account || mark(account) !== rest.of) return [];
+    this.carrying = rest.of;
+    return unseal<Unwritten[]>(this.key!, rest).catch((error: unknown) => {
+      console.error("comvoip: the messages saved with the account didn't open:", error);
+      return [];
+    });
   }
 
   private async read<T>(name: string): Promise<T | null> {
@@ -1308,6 +1386,11 @@ function mark(sealed: Sealed): string {
   return sealed.iv.join();
 }
 
+/// What goes with the account whose mark is `of`.
+interface Unkept extends Sealed {
+  of: string;
+}
+
 /// Seals `value`, bound to `place` when given (what it is stored under),
 /// so a sealed value moved to another place no longer opens.
 async function seal(key: CryptoKey, value: unknown, place?: unknown): Promise<Sealed> {
@@ -1359,6 +1442,23 @@ export interface Place {
   where: string;
   root: string;
 }
+
+/// What the kept history is still to write: a message to keep, or the id
+/// of one to drop, with what names it where `answers` says so.
+type Keeping = { place: Place; keep: KeptMessage };
+type Dropping = { place: Place; channel: number; drop: number; answers: boolean };
+export type Unwritten = Keeping | Dropping;
+/// About how many characters of those go with a save of the account: past
+/// it a save waits for the history to write some, as while a device reads
+/// many pages at once. A history that can't be written isn't waited for;
+/// once it has failed `FAILING` times over, only the newest go.
+const UNWRITTEN_MAX = 4_000_000;
+const ROOM_WAIT_MS = 10_000;
+const FAILING = 3;
+const weight = (each: Unwritten) => ("keep" in each ? JSON.stringify(each.keep).length : 0) + 200;
+/// How long until what couldn't be written is tried again; doubled each
+/// time up to the second.
+const KEEP_AGAIN_MS = [2_000, 60_000] as const;
 
 /// A place to search, and the channels of it whose messages may be shown
 /// (those still there that this member may view).
@@ -1420,7 +1520,22 @@ function transaction<T>(db: IDBDatabase, mode: IDBTransactionMode, body: (tx: ID
 /// server reachable. Calls run one after another, in the order made.
 export class History {
   private work: Promise<unknown> = Promise.resolve();
-  private waiting: { row: Omit<Row, "iv" | "data" | "n">; message: KeptMessage }[] = [];
+  /// Messages the next write takes.
+  private waiting: Keeping[] = [];
+  /// All that is handed over and not written, in order.
+  private unkept = new Map<Unwritten, number>();
+  /// Told when some of it was written, or couldn't be.
+  private moved: (() => void)[] = [];
+  /// Those of them that couldn't be written. What is handed over later
+  /// waits behind them: a deletion must not come before its message.
+  private failed: Unwritten[] = [];
+  private failures = 0;
+  private again: ReturnType<typeof setTimeout> | null = null;
+  private ended = false;
+  /// Hears that writing fails again and again, and once it works.
+  failing: (failing: boolean) => void = () => {};
+  /// Has what was saved with the account follow (`Store.carry`).
+  carry: () => Promise<void> = () => Promise.resolve();
 
   /// Whether the search index is kept up here (not in `adoptAll`'s copy).
   private live = true;
@@ -1570,78 +1685,186 @@ export class History {
   /// Keeps `message` (replacing any kept under its id), with the others
   /// kept in the same task, in one write.
   keep(place: Place, message: KeptMessage) {
-    const row = { k: [place.where, place.root, message.channel, message.id] as Key, t: message.serverTime };
-    if (this.waiting.push({ row, message }) > 1) return;
-    void this.run("keep messages", async () => {
-      const batch = this.waiting.splice(0);
-      // An edit is kept on the message it edits too, as the text it now
-      // shows, so search finds the message by what it says now.
-      for (const { row, message } of [...batch]) {
-        if (!message.edit) continue;
-        const k: Key = [row.k[0], row.k[1], row.k[2], message.edit.target];
-        const same = batch.find((b) => b.row.k[2] === k[2] && b.row.k[3] === k[3] && b.row.k[0] === k[0] && b.row.k[1] === k[1]);
-        // One that doesn't open (sealed under a key being replaced) is
-        // skipped by openRows and left as kept.
-        const stored = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k));
-        const target = same?.message ?? (await openRows(this.key, stored))[0];
-        if (!target || !edits(message, target)) continue;
-        const shown = { text: message.text, by: message.id };
-        if (same) same.message = { ...same.message, shown };
-        else batch.push({ row: { k, t: target.serverTime }, message: { ...target, shown } });
+    this.hand([{ place, keep: message }]);
+  }
+
+  /// What is handed over and not written yet, to be saved with the account
+  /// that counts it as received.
+  unwritten(): Unwritten[] {
+    const all = [...this.unkept.keys()];
+    if (this.failures < FAILING) return all;
+    let left = UNWRITTEN_MAX;
+    const first = all.findLastIndex((each) => (left -= this.unkept.get(each)!) < 0);
+    return all.slice(first + 1);
+  }
+
+  /// Resolves once what is not written yet is little enough to be saved
+  /// with the account, or won't soon be less.
+  async room(): Promise<void> {
+    const until = Date.now() + ROOM_WAIT_MS;
+    const size = () => [...this.unkept.values()].reduce((sum, n) => sum + n, 0);
+    while (this.failures === 0 && Date.now() < until && size() > UNWRITTEN_MAX) {
+      await new Promise<void>((resolve) => {
+        this.moved.push(resolve);
+        setTimeout(resolve, until - Date.now());
+      });
+    }
+  }
+
+  hand(all: Unwritten[]) {
+    for (const each of all) {
+      this.unkept.set(each, weight(each));
+      this.queue(each);
+    }
+  }
+
+  /// Stops trying: the history is deleted.
+  end() {
+    this.ended = true;
+    if (this.again) clearTimeout(this.again);
+  }
+
+  private queue(each: Unwritten) {
+    if (this.failed.length > 0) this.failed.push(each);
+    else if ("drop" in each) this.write("drop a message", () => [each], () => this.dropNow(each));
+    else if (this.waiting.push(each) === 1) {
+      this.write("keep messages", () => this.waiting.splice(0), (all) => this.keepNow(all));
+    }
+  }
+
+  /// Has `act` write what `take` gives, in its turn; `act` answers what is
+  /// left to do once that is written.
+  private write<T extends Unwritten>(what: string, take: () => T[], act: (all: T[]) => Promise<() => Promise<void>>) {
+    this.run(what, async () => {
+      const all = take();
+      if (this.failed.length > 0) {
+        this.failed.push(...all.filter((each) => this.unkept.has(each)));
+        return;
       }
-      const rows: Row[] = await Promise.all(
-        batch.map(async ({ row, message }) => {
-          const sealed = await seal(this.key, message, row.k);
-          // The sealed text, and about what its key and fields take.
-          return { ...row, ...sealed, n: sealed.data.byteLength + 64 };
-        }),
-      );
-      const { replaced, dropped } = await this.write(rows);
+      let rest: () => Promise<void>;
+      try {
+        rest = await act(all);
+      } catch (error) {
+        // Another tab set a lock: this one starts again, from what was
+        // saved with the account.
+        if (!(error instanceof StaleKey)) this.tryAgain(all);
+        throw error;
+      }
+      for (const each of all) this.unkept.delete(each);
+      for (const resolve of this.moved.splice(0)) resolve();
+      if (this.failures > 0) {
+        this.failures = 0;
+        this.failing(false);
+      }
+      if (this.unkept.size === 0) void this.follow();
+      await rest();
+    }).catch(() => undefined);
+  }
+
+  private tryAgain(all: Unwritten[]) {
+    // Less what `forget` took out meanwhile.
+    this.failed.push(...all.filter((each) => this.unkept.has(each)));
+    if (this.ended || this.failed.length === 0) return;
+    const [first, most] = KEEP_AGAIN_MS;
+    this.again = setTimeout(
+      () => {
+        for (const each of this.failed.splice(0)) this.queue(each);
+      },
+      Math.min(first * 2 ** this.failures, most),
+    );
+    this.failures += 1;
+    for (const resolve of this.moved.splice(0)) resolve();
+    if (this.failures === FAILING) this.failing(true);
+  }
+
+  async follow() {
+    await this.carry().catch((error: unknown) => {
+      console.error("comvoip: what was saved with the account didn't follow what is kept:", error);
+    });
+  }
+
+  private async keepNow(all: Keeping[]): Promise<() => Promise<void>> {
+    const batch = all.map(({ place, keep: message }) => ({
+      row: { k: [place.where, place.root, message.channel, message.id] as Key, t: message.serverTime },
+      message,
+    }));
+    // An edit is kept on the message it edits too, as the text it now
+    // shows, so search finds the message by what it says now.
+    for (const { row, message } of [...batch]) {
+      if (!message.edit) continue;
+      const k: Key = [row.k[0], row.k[1], row.k[2], message.edit.target];
+      const same = batch.find((b) => b.row.k[2] === k[2] && b.row.k[3] === k[3] && b.row.k[0] === k[0] && b.row.k[1] === k[1]);
+      // One that doesn't open (sealed under a key being replaced) is
+      // skipped by openRows and left as kept.
+      const stored = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k));
+      const target = same?.message ?? (await openRows(this.key, stored))[0];
+      if (!target || !edits(message, target)) continue;
+      const shown = { text: message.text, by: message.id };
+      if (same) same.message = { ...same.message, shown };
+      else batch.push({ row: { k, t: target.serverTime }, message: { ...target, shown } });
+    }
+    const rows: Row[] = await Promise.all(
+      batch.map(async ({ row, message }) => {
+        const sealed = await seal(this.key, message, row.k);
+        // The sealed text, and about what its key and fields take.
+        return { ...row, ...sealed, n: sealed.data.byteLength + 64 };
+      }),
+    );
+    const { replaced, dropped } = await this.put(rows);
+    return async () => {
       await this.index.added(batch.map(({ row, message }) => ({ k: row.k, message, replaced: replaced.has(JSON.stringify(row.k)) })));
       await this.index.removed(dropped);
-    });
+    };
   }
 
   /// Drops the kept message `id` of `channel`: one deleted for everyone.
   drop(place: Place, channel: number, id: number) {
-    const k: Key = [place.where, place.root, channel, id];
-    void this.run("drop a message", async () => {
-      await this.remove(IDBKeyRange.only(k));
-      await this.index.removed([k]);
-    });
+    this.hand([{ place, channel, drop: id, answers: false }]);
   }
 
   /// Drops the kept message `id` of `channel` and the kept edits and
   /// reactions naming it (by id and ref): its edits hold its newer text.
   dropAnswered(place: Place, channel: number, id: number) {
-    void this.run("drop a message and its edits", async () => {
-      // Edits and reactions come after the message they name.
-      const range = IDBKeyRange.bound([place.where, place.root, channel, id], [place.where, place.root, channel, Infinity]);
-      const rows: Row[] = [];
-      await transaction(this.db, "readonly", async (tx) => {
-        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
-        while (cursor) {
-          rows.push(cursor.value as Row);
-          cursor.continue();
-          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
-        }
-      });
-      const kept = await this.open(rows);
-      const ref = kept.find((m) => m.id === id)?.ref;
-      const naming = kept.filter(
-        // Where the message itself has aged out, anything naming its id
-        // goes: a row whose ref matches no kept message is never shown.
-        (m) => (m.edit?.target === id || m.reaction?.target === id) && (ref === undefined || m.targetRef === ref),
-      );
-      for (const each of [id, ...naming.map((m) => m.id)]) {
-        await this.remove(IDBKeyRange.only([place.where, place.root, channel, each]));
+    this.hand([{ place, channel, drop: id, answers: true }]);
+  }
+
+  private async dropNow({ place, channel, drop: id, answers }: Dropping): Promise<() => Promise<void>> {
+    await this.follow();
+    if (!answers) {
+      const k: Key = [place.where, place.root, channel, id];
+      await this.remove(IDBKeyRange.only(k));
+      return () => this.index.removed([k]);
+    }
+    // Edits and reactions come after the message they name.
+    const range = IDBKeyRange.bound([place.where, place.root, channel, id], [place.where, place.root, channel, Infinity]);
+    const rows: Row[] = [];
+    await transaction(this.db, "readonly", async (tx) => {
+      let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
+      while (cursor) {
+        rows.push(cursor.value as Row);
+        cursor.continue();
+        cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
       }
     });
+    const kept = await this.open(rows);
+    const ref = kept.find((m) => m.id === id)?.ref;
+    const naming = kept.filter(
+      // Where the message itself has aged out, anything naming its id
+      // goes: a row whose ref matches no kept message is never shown.
+      (m) => (m.edit?.target === id || m.reaction?.target === id) && (ref === undefined || m.targetRef === ref),
+    );
+    for (const each of [id, ...naming.map((m) => m.id)]) {
+      await this.remove(IDBKeyRange.only([place.where, place.root, channel, each]));
+    }
+    return () => Promise.resolve();
   }
 
   /// Drops every message kept for `where`, under any root.
   forget(where: string) {
+    for (const each of this.unkept.keys()) if (each.place.where === where) this.unkept.delete(each);
+    this.failed = this.failed.filter((each) => this.unkept.has(each));
     void this.run("forget messages", async () => {
+      await this.follow();
       await this.remove(IDBKeyRange.bound([where], [where, []]));
       await this.index.forget(where);
     });
@@ -1787,7 +2010,7 @@ export class History {
   /// Where the browser's own quota is reached first, the oldest tenth goes
   /// and the write is tried once more. Answers the rows that replaced one
   /// kept under their key (as JSON) and the keys of those dropped.
-  private async write(rows: Row[], retried = false): Promise<{ replaced: Set<string>; dropped: Key[] }> {
+  private async put(rows: Row[], retried = false): Promise<{ replaced: Set<string>; dropped: Key[] }> {
     const replaced = new Set<string>();
     const dropped: Key[] = [];
     try {
@@ -1807,9 +2030,12 @@ export class History {
       });
       return { replaced, dropped };
     } catch (error) {
-      if (retried || !(error instanceof DOMException && error.name === "QuotaExceededError")) throw error;
+      // Once for what is tried again and again: where something else fills
+      // the disk, each time would cost another tenth.
+      const full = error instanceof DOMException && error.name === "QuotaExceededError";
+      if (retried || !full || this.failures > 0) throw error;
       const freed = await this.dropOldestTenth();
-      const again = await this.write(rows, true);
+      const again = await this.put(rows, true);
       return { replaced: again.replaced, dropped: [...freed, ...again.dropped] };
     }
   }
