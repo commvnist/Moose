@@ -1851,7 +1851,9 @@ async fn copy(
     let mut copied = load(app, source.id).await?;
     if place.is_some() {
         pass(app, source, &mut copied).await?;
-        fetch_lacked(app, source, &mut copied).await?;
+        if !copied.named() {
+            fetch_lacked(app, source, &mut copied).await?;
+        }
         if source
             .visit
             .as_ref()
@@ -2424,10 +2426,15 @@ async fn store_messages(
     if page.blobs.is_empty() {
         return Ok(());
     }
+    if copied.named() {
+        // The conversation is closed until it lands: its files come last
+        // (`finish`), once everything else is here.
+        copied.lacks = true;
+        return Ok(());
+    }
     match fetch_missing(app, source, Some(copied), after, page.through).await? {
-        // A replica's later messages are worth keeping without a file, and a
-        // copy its move names is the conversation now.
-        Some(why) if source.replica || copied.named() => {
+        // A replica's later messages are worth keeping without a file.
+        Some(why) if source.replica => {
             if !copied.lacks {
                 tracing::warn!(?why, from = %source.from, space = source.id, "a copy goes on without some of its files; they are tried again until it has them");
             }
@@ -2640,6 +2647,11 @@ async fn fetch_file(
             return Ok(None);
         }
         Err(e @ PullError::Refused { .. }) => return Ok(Some(Lack::There(e.to_string()))),
+        // A conversation whose move names this server isn't kept closed for
+        // a file its hub takes too long over.
+        Err(e) if named && source.visit.as_ref().is_some_and(|v| v.over()) => {
+            return Ok(Some(Lack::There(e.to_string())));
+        }
         Err(e) => {
             // Unless it is the hub that doesn't answer, not the file.
             let _: pb::PeerGroups = pull(app, source, &source.path("groups")).await?;
