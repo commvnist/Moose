@@ -1247,6 +1247,10 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   const [error, setError] = useState<string | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
   const [from] = useState(address);
+  const [canTell, setCanTell] = useState(true);
+  useEffect(() => {
+    client.request<boolean>({ op: "canTellHome" }).then(setCanTell, () => undefined);
+  }, []);
   // The identity goes only to a server whose community this account is
   // known to be in: that server checks membership only once it holds it.
   const others = servers.filter((s) => s.host !== location.host && s.member);
@@ -1278,6 +1282,12 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
             Your account moves to a server whose community you're a member of. Your friends, servers and conversations
             come along, and your devices follow.
           </p>
+          {!canTell && (
+            <p role="note">
+              This device's sign-in at {serverName(location.host)} has ended, so that server won't learn where you went and
+              goes on giving people your old address. Move from a device that is signed in, if you have one.
+            </p>
+          )}
           {others.length === 0 ? (
             <p>Join the community of the server you want as your home first, from its invite link.</p>
           ) : (
@@ -1987,7 +1997,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         {screen.renamed && <RenamedBanner {...screen.renamed} />}
         {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} until={screen.recoveryUntil} />}
         {screen.callCheck && screen.view?.member && <CallCheck host={screen.host} community={community} />}
-        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+        <MoveNotices home={screen.home} />
         {screen.warning && (
           <div className="banner" role="status">
             {screen.warning}
@@ -2560,7 +2570,9 @@ function CallBar() {
 
 function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
   const me = screen.view ? members.get(screen.view.me) : undefined;
-  return me ? <Account name={label(me)} address={me.address} /> : null;
+  // The address this device goes by: a log can name another, which the
+  // person is asked about first.
+  return me ? <Account name={label(me)} address={screen.home?.address ?? me.address} /> : null;
 }
 
 /// A member's picture, status line and description, atop their card.
@@ -3197,16 +3209,115 @@ function MoveConversation({
 
 /// On a device whose account moved to another server: it keeps nothing
 /// new here, and signing in at the new home goes on with the account.
-function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
+/// Whoever didn't move it can take it back.
+function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved"]>; onRefuse: () => void }) {
+  const here = serverName(location.host);
   return (
     <div className="banner" role="region" aria-label="Your account moved">
-      <p>Your account moved to {moved.address}. Sign in there to keep using it on this device.</p>
+      <p>
+        Your account moved to {moved.address}. Sign in there to keep using it on this device: here it only shows what it
+        has, and sends nothing to {here}.
+        {moved.untold &&
+          ` ${here} doesn't know, because this device's sign-in there has ended. It still gives people your old address, so tell them the new one.`}
+      </p>
       <div className="row">
         <button className="primary" onClick={() => location.assign(originOf(moved.host))}>
           Sign in at {moved.address.slice(moved.address.lastIndexOf("@") + 1)}
         </button>
+        <button onClick={onRefuse}>I didn't move it</button>
       </div>
     </div>
+  );
+}
+
+/// A move this device heard of and its home didn't, so whoever holds a
+/// copy of the account's key could have made it up.
+function HeardMoveBanner({ address, onRefuse }: { address: string; onRefuse: () => void }) {
+  const here = serverName(location.host);
+  return (
+    <div className="banner" role="region" aria-label="Did you move your account?">
+      <p>
+        <strong>Did you move your account to {address}?</strong> Something signed with your account's keys says so, but
+        your server, {here}, hasn't heard of it. Nothing has changed on this device. If it wasn't you, someone else has
+        your keys.
+      </p>
+      <div className="row">
+        <button onClick={() => client.request({ op: "followMove" })}>I moved it</button>
+        <button onClick={onRefuse}>I didn't move it</button>
+      </div>
+    </div>
+  );
+}
+
+/// What this device knows of the account moving away, and the way back,
+/// which stays open once there is nothing left to say.
+function MoveNotices({ home }: { home: HomeScreen | null }) {
+  const [refusing, setRefusing] = useState(false);
+  const refuse = () => setRefusing(true);
+  return (
+    <>
+      {home?.moved && <MovedBanner moved={home.moved} onRefuse={refuse} />}
+      {home?.heardMove && <HeardMoveBanner address={home.heardMove} onRefuse={refuse} />}
+      {refusing && <RefuseMove onClose={() => setRefusing(false)} />}
+    </>
+  );
+}
+
+/// Takes the account back from a move its person didn't make, then offers
+/// new keys, without which whoever made it can do it again.
+function RefuseMove({ onClose }: { onClose: () => void }) {
+  const [stage, setStage] = useState<"ask" | "working" | "kept" | "keys">("ask");
+  const [error, setError] = useState<string | null>(null);
+  async function keep() {
+    setStage("working");
+    setError(null);
+    try {
+      await client.request({ op: "refuseMove" });
+      setStage("kept");
+    } catch (e) {
+      setError((e as Error).message);
+      setStage("ask");
+    }
+  }
+  if (stage === "keys") return <ChangeKeys onClose={onClose} />;
+  if (stage === "kept") {
+    return (
+      <Dialog title="Your account stays" onClose={onClose}>
+        <div className="stack">
+          <p role="status">
+            People find you at the address you had. Now change your keys: until you do, whoever has a copy of them can do
+            this again and act as you.
+          </p>
+          <div className="actions">
+            <button onClick={onClose}>Later</button>
+            <button className="primary" onClick={() => setStage("keys")}>
+              Change keys…
+            </button>
+          </div>
+        </div>
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog title="Keep your account where it was" onClose={onClose}>
+      <div className="stack">
+        <p>
+          Your account keeps the address it had, and your devices go on there. If you did move it yourself, close this
+          instead.
+        </p>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <div className="actions">
+          <button onClick={onClose}>Cancel</button>
+          <button className="primary" disabled={stage === "working"} onClick={() => void keep()}>
+            Keep it where it was
+          </button>
+        </div>
+      </div>
+    </Dialog>
   );
 }
 
@@ -5362,7 +5473,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         )}
         {screen.renamed && <RenamedBanner {...screen.renamed} />}
         {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} until={screen.recoveryUntil} />}
-        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+        <MoveNotices home={screen.home} />
         {open && (open.gone || outOf(open)) && (
           <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
         )}

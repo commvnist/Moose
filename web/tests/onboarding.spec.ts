@@ -2975,6 +2975,12 @@ test.describe.serial("a community from its setup link", () => {
       await laptop.unroute(ENGINE_WORKER);
       await laptop.reload();
       await friends(laptop);
+      // Only a device that is signed in tells her home of a move, so the
+      // laptop asks before it follows what a log says.
+      const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+      await expect(asked).toContainText("Did you move your account to eve@localhost?", { timeout: 60_000 });
+      await expect(laptop.getByRole("region", { name: "Your home" })).toContainText("eve@e.localhost");
+      await asked.getByRole("button", { name: "I moved it" }).click();
       await expect(laptop.getByRole("region", { name: "Your home" })).toContainText("eve@localhost", { timeout: 60_000 });
       await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
       await expect.poll(() => served(atE), { timeout: 30_000 }).not.toBe(removal);
@@ -5413,6 +5419,177 @@ test("a replaced recovery key opens the account's vault, and still changes keys 
   } finally {
     for (const context of contexts) await context.close();
     for (const server of servers) await stop(server);
+  }
+});
+
+/// Quinn, at home on one server with two browsers signed in, starts to move
+/// their home to another whose community they are in: `page` and `laptop`
+/// are the browsers, `moving` the new home's window, open on its form.
+/// With `ended`, the browsers' sign-ins at the first server end before.
+async function startedMove(browser: Browser, ports: number, names: [string, string], ended = false) {
+  const [x, y] = names.map((name, i) => ({ port: PORT + ports + i, domain: `${name}.localhost`, db: `${DB}_${name}` }));
+  const servers: Awaited<ReturnType<typeof startServer>>[] = [];
+  const contexts: BrowserContext[] = [];
+  const end = async () => {
+    for (const context of contexts) await context.close();
+    for (const server of servers) await stop(server);
+  };
+  const originOf = (s: typeof x) => `http://${s.domain}:${s.port}`;
+  try {
+    for (const s of [x, y]) {
+      freshDatabase(s.db);
+      servers.push(await startServer(s.db, s.domain, s.port));
+    }
+    const found = async (s: typeof x, community: string, name: string) => {
+      const { context, page } = await person(browser);
+      contexts.push(context);
+      await page.goto(setupLink(s.db, s.domain, originOf(s)));
+      await page.getByLabel("Community name").fill(community);
+      await page.getByLabel("What should people call you?").fill(name);
+      await page.getByLabel("Choose a password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Create community" }).click();
+      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+      return page;
+    };
+    const page = await found(x, "Quilting", "Quinn");
+    const other = await found(y, "Yarn", "Yves");
+    await other.getByRole("button", { name: "Invite people" }).click();
+    const invite = await other.getByLabel("Community invite link").inputValue();
+    await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
+    const add = page.getByRole("dialog", { name: "Add a server" });
+    await add.getByLabel("Invite link").fill(invite);
+    await add.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("dialog", { name: "Join Yarn" }).getByRole("button", { name: "Join Yarn" }).click();
+    await expect(page.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+
+    const { context, page: laptop } = await person(browser);
+    contexts.push(context);
+    await laptop.goto(originOf(x));
+    await expect(laptop.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+    await laptop.getByLabel("Your name here").fill("quinn");
+    await laptop.getByLabel("Password").fill("correct horse battery");
+    await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+
+    const friends = async (p: Page) => {
+      await p.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+      await p.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    };
+    await friends(page);
+    await expect(page.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    if (ended) execFileSync("psql", [databaseUrl(x.db), "-qc", "UPDATE account_sessions SET expires_at = now() - interval '1 minute'"]);
+    await page.getByRole("button", { name: "Move home…" }).click();
+    await expect(page.getByRole("dialog", { name: "Move home" }).getByRole("note")).toHaveCount(ended ? 1 : 0, { timeout: 30_000 });
+    if (ended) await screen(page, "48-move-untold");
+    const [moving] = await Promise.all([
+      page.context().waitForEvent("page"),
+      page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).click(),
+    ]);
+    await expect(moving.getByRole("heading", { name: `Make ${y.domain} your home` })).toBeVisible({ timeout: 30_000 });
+    await moving.getByLabel("Choose a password").fill("correct horse battery staple");
+    /// The address the first server serves for Quinn.
+    const serves = async () =>
+      /quinn@[a-z.]+localhost/.exec(
+        Buffer.from(await servedDocument(`http://127.0.0.1:${x.port}`, "quinn"), "base64").toString("latin1"),
+      )?.[0];
+    return { page, laptop, moving, serves, friends, here: `quinn@${x.domain}`, there: `quinn@${y.domain}`, end };
+  } catch (error) {
+    await end();
+    throw error;
+  }
+}
+
+test("a move no signed-in device made changes nothing at home, is asked about, and is refused for good", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, laptop, moving, serves, friends, here, there, end } = await startedMove(browser, 72, ["qa", "qb"]);
+  try {
+    // The window holds the account's keys, and the page that could tell
+    // its home is gone: as with keys someone copied.
+    await page.close();
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+
+    const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+    await expect(asked).toContainText(`Did you move your account to ${there}?`, { timeout: 60_000 });
+    await screen(laptop, "46-did-you-move");
+    expect(await serves()).toBe(here);
+    await expect(laptop.locator("footer.me")).toContainText(here);
+    // The account goes on meanwhile.
+    await send(laptop, "still at home");
+    await expect(log(laptop).getByText("still at home")).toBeVisible({ timeout: 30_000 });
+    await laptop.reload();
+    await expect(asked).toBeVisible({ timeout: 30_000 });
+
+    await asked.getByRole("button", { name: "I didn't move it" }).click();
+    await laptop.getByRole("button", { name: "Keep it where it was" }).click();
+    const stays = laptop.getByRole("dialog", { name: "Your account stays" });
+    await expect(stays).toBeVisible({ timeout: 30_000 });
+    await screen(laptop, "47-account-stays");
+    await expect(asked).toHaveCount(0);
+    // The device that came with the move is removed, and keeps nothing.
+    await expect(moving.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({
+      timeout: 60_000,
+    });
+    await stays.getByRole("button", { name: "Change keys…" }).click();
+    await laptop.getByRole("dialog", { name: "Change keys" }).getByRole("button", { name: "Cancel" }).click();
+    expect(await serves()).toBe(here);
+    await laptop.reload();
+    await friends(laptop);
+    await expect(laptop.getByRole("region", { name: "Your home" })).toContainText(here);
+    await laptop.waitForTimeout(15_000);
+    await expect(asked).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
+test("a move from a device whose sign-in ended says that the old home doesn't know", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, moving, serves, here, there, end } = await startedMove(browser, 76, ["qe", "qf"], true);
+  try {
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click({ timeout: 30_000 });
+    const moved = page.getByRole("region", { name: "Your account moved" });
+    await expect(moved).toContainText(`Your account moved to ${there}.`);
+    await expect(moved).toContainText("qe.localhost doesn't know", { timeout: 30_000 });
+    await screen(page, "49-moved-untold");
+    expect(await serves()).toBe(here);
+  } finally {
+    await end();
+  }
+});
+
+test("an account moved away can be taken back on a device left at its old home", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, laptop, moving, serves, friends, here, there, end } = await startedMove(browser, 74, ["qc", "qd"]);
+  try {
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    // The page that moved it tells the old home, so no device is asked.
+    await expect.poll(serves, { timeout: 30_000 }).toBe(there);
+    await page.close();
+    const moved = laptop.getByRole("region", { name: "Your account moved" });
+    await expect(moved).toContainText(`Your account moved to ${there}.`, { timeout: 60_000 });
+    await expect(moved).not.toContainText("doesn't know");
+    await expect(laptop.getByRole("region", { name: "Did you move your account?" })).toHaveCount(0);
+
+    await moved.getByRole("button", { name: "I didn't move it" }).click();
+    await laptop.getByRole("button", { name: "Keep it where it was" }).click();
+    await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect(moved).toHaveCount(0);
+    expect(await serves()).toBe(here);
+    await send(laptop, "back at home");
+    await expect(log(laptop).getByText("back at home")).toBeVisible({ timeout: 30_000 });
+
+    // The other home's device asks in turn, and follows once told.
+    const asked = moving.getByRole("region", { name: "Did you move your account?" });
+    await asked.getByRole("button", { name: "I moved it" }).click({ timeout: 60_000 });
+    await expect(moving.getByRole("region", { name: "Your account moved" })).toContainText(`Your account moved to ${here}.`);
+    await friends(laptop);
+    await expect(laptop.getByRole("region", { name: "Your home" })).toContainText(here);
+  } finally {
+    await end();
   }
 });
 

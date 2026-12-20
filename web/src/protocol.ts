@@ -146,6 +146,13 @@ export type Request =
   | { op: "recoverySaved" }
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
+  /// The person moved their account, as this device heard: it follows.
+  | { op: "followMove" }
+  /// They didn't: the account keeps the address it had.
+  | { op: "refuseMove" }
+  /// Whether this device can tell its home of a move: false once its
+  /// sign-in there has ended.
+  | { op: "canTellHome" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
   /// one this device made and still shows.
@@ -996,7 +1003,12 @@ export interface HomeScreen {
   /// Where the account moved, when its address names another server than
   /// this device's home: the device stops writing there and shows how to
   /// sign in at the new home.
-  moved: { address: string; host: string } | null;
+  /// Where the account moved. `untold`: its old home, this device's,
+  /// still names the old address and can't be told from here.
+  moved: { address: string; host: string; untold: boolean } | null;
+  /// Where the account moved as this device heard, though its home didn't:
+  /// the person is asked.
+  heardMove: string | null;
   notice: string | null;
 }
 

@@ -22,6 +22,17 @@ doesn't exist.
 - **If someone may have seen your recovery key, change your keys too,** after
   making a new one: the old one opens older copies of what your server keeps.
 
+### Security
+
+- **Moving your account to another server takes a device that is signed in
+  to it.** If your app hears of a move that your server doesn't know of, it
+  asks "Did you move your account?" and changes nothing until you answer. If
+  it wasn't you, it keeps your account where it is and offers to change your
+  keys.
+- **If your account was moved without you,** "Your account moved" now has
+  "I didn't move it", which brings it back.
+- **Accounts are better protected when someone signs up with an invite.**
+
 ### Fixed
 
 - **A new recovery key keeps its power over every community.** Once you

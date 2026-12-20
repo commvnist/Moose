@@ -87,7 +87,7 @@ export interface MemberEntry {
   /// The member recovery key's seed, sealed to the identity's recovery key.
   sealedRecovery: string;
   /// The recovery key it is sealed to (its public signing key), which apps
-  /// up to 0.6.1 don't say: an account whose document names another can't
+  /// up to 0.6.2 don't say: an account whose document names another can't
   /// replace this member key.
   sealedTo?: string;
   addedAt: number;
@@ -230,6 +230,12 @@ export interface Saved {
   /// friend may reach this account here and each direct conversation the
   /// old home hosted is started again here.
   movedFrom?: string;
+  /// A document of this identity naming another address, heard of from a
+  /// log or a server, which this account's home doesn't serve: followed
+  /// only once the home does, or the person says they moved.
+  heardMove?: string;
+  /// Once the account moved away: the name it has at this device's home.
+  nameHere?: string;
   /// On a move's new home's device: the name the account had, where it was
   /// taken there, until the person has read that.
   renamedFrom?: string;
