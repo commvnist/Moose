@@ -278,6 +278,18 @@ async fn a_conversation_moves_with_its_file_where_another_copy_holds_the_id() {
         } else {
             let mut other = conversation(c, pb::SpaceKind::Group).await;
             let client = &mut other.at_a_alice;
+            // The stored file's channel, 5, is in the log: each server's
+            // sweep at start deletes the messages of one that isn't, once
+            // the log is past it.
+            for name in ["more", "files"] {
+                let text = Change::CreateChannel(pb::CreateChannel {
+                    kind: pb::ChannelKind::Text.into(),
+                    name: name.into(),
+                    ..Default::default()
+                });
+                let entry = client.entry(&other.alice.identity, text).await;
+                assert!(client.submit(entry).await.unwrap().sequence <= 5);
+            }
             join_by_invite(c, client, &other.alice, &chat.bob, "bob@b.example").await;
             stored_file(c, other.space).await;
             (other.space, other.root)
