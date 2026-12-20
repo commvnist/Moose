@@ -81,8 +81,9 @@ const KIND_WHERE_MEMBER: u8 = 6;
 /// (32 bytes each).
 const KIND_REVOKED: u8 = 7;
 /// Devices a space dropped the key packages of, as their member joined it
-/// again: space (8 bytes), identity (32 bytes), then each device key (32
-/// bytes each). A process that doesn't know it keeps their connections.
+/// again or after it left: space (8 bytes), identity (32 bytes), then each
+/// device key (32 bytes each). A process that doesn't know it keeps their
+/// connections.
 const KIND_REJOINED: u8 = 8;
 /// Removals a connection may fall behind on before it checks its own
 /// device against the stored document instead; or returns it may fall
@@ -150,8 +151,9 @@ impl Revoked {
 }
 
 /// Devices whose key packages a space dropped, as their member joined it
-/// again from another device. An app publishes its packages once a
-/// connection, so each connects again to be added to the space's groups.
+/// again from another device, or in the hourly sweep after it left. An app
+/// publishes its packages once a connection, so each connects again to be
+/// added to the space's groups.
 #[derive(Debug)]
 pub struct Rejoined {
     pub space: u64,
@@ -342,8 +344,8 @@ impl Events {
     }
 
     /// Closes the connections that have `space` open of `devices`, whose
-    /// key packages there were dropped as `identity` joined it again, in
-    /// every process.
+    /// key packages there were dropped as `identity` joined it again or after
+    /// it left, in every process.
     pub fn devices_rejoined(&self, space: u64, identity: PublicKey, devices: Vec<PublicKey>) {
         if devices.is_empty() {
             return;

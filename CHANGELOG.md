@@ -35,6 +35,16 @@ doesn't exist.
   The server now goes by what the device itself says. A device that has
   never connected to the community isn't covered yet.
 
+
+
+
+### Fixed
+
+- **Someone back in a community reads on all their devices again.** A
+  device left running while its owner was out for over an hour got no
+  messages after they joined again from another one, until it was
+  restarted.
+
 ### Upgrade and operation notes
 
 - **Old Caddy logs are deleted by the update,** which starts Caddy in a new

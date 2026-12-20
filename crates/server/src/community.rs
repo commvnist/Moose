@@ -2505,9 +2505,9 @@ impl CommunityService {
         // ([`store_key_packages`]). A joining device's come with the entry;
         // the others publish theirs when they connect again, so the caller
         // closes the connections of those that had any here. One whose
-        // packages the hourly sweep deleted while its member was out isn't
-        // closed, and stays out until it next connects. A relayed entry (a
-        // restored log given back) is old: it drops none published since.
+        // packages the hourly sweep deleted while its member was out was
+        // closed then. A relayed entry (a restored log given back) is old:
+        // it drops none published since.
         let mut dropped = std::collections::BTreeSet::new();
         if let (Some((device, _)), Effect::MemberJoined(member)) = (submitted, &applied.effect) {
             let rows: Vec<Vec<u8>> = sqlx::query_scalar(

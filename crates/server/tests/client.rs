@@ -3705,6 +3705,38 @@ async fn a_member_back_by_one_device_reads_again_on_the_other_running_throughout
 }
 
 #[tokio::test]
+async fn a_device_whose_packages_the_sweep_deleted_reads_again_once_its_member_is_back() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
+    let laptop_keys = || keys_for(&bob, &bob.device, document.clone());
+    let mut laptop = Peer::connect(&server, laptop_keys(), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_keys = keys_for(&bob, &phone_key, document.clone());
+    let mut phone = Peer::connect(&server, phone_keys, Intent::SignIn).await;
+    alongside(&mut owner_peer, phone.ready(general)).await;
+    drop(laptop);
+
+    take_out(&server, &owner, &bob, 0, Gone::Kicked).await;
+    phone.run_for(Duration::from_millis(500)).await;
+    assert!(phone.engine.is_removed());
+    let sweep = server.app.delivery.expire(&server.app.community);
+    sweep.await.unwrap();
+    phone.run_through_closes(Duration::from_secs(1)).await;
+
+    let again = Intent::Join {
+        invite_code: b"again".to_vec(),
+    };
+    let mut laptop = Peer::connect(&server, laptop_keys(), again).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    alongside(&mut owner_peer, phone.ready(general)).await;
+    owner_peer.send(general, "both again").await;
+    alongside(&mut owner_peer, phone.text(general, "both again")).await;
+    alongside(&mut owner_peer, phone.send(general, "from the phone")).await;
+}
+
+#[tokio::test]
 async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
     use comvoip_core::encryption::{Device, Readers};
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
