@@ -1,5 +1,5 @@
-//! What each key (a person, another server) and all of them together may
-//! still take of something, in things and in their bytes.
+//! What each key (a person, another server, a group of them) may still take
+//! of something, in things and in their bytes.
 //!
 //! Where a [`crate::limits::Limiter`] counts one amount at one rate, a
 //! [`Budget`] keeps what was spent as a share of an [`Allowance`], which the
@@ -73,11 +73,10 @@ impl Spent {
     }
 }
 
-/// What each key spent, and all of them together.
+/// What each key spent.
 #[derive(Debug)]
 pub struct Budget<K> {
     each: HashMap<K, Spent>,
-    pub total: Spent,
     /// Keys held when the last of those with nothing spent were dropped.
     swept: usize,
 }
@@ -86,7 +85,6 @@ impl<K> Default for Budget<K> {
     fn default() -> Self {
         Self {
             each: HashMap::new(),
-            total: Spent::default(),
             swept: 0,
         }
     }

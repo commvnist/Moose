@@ -8,6 +8,7 @@
 mod common;
 
 use common::*;
+use comvoip_core::identity::sign_rotation;
 use comvoip_core::names::{self, Field};
 use comvoip_core::permissions::Permissions;
 use comvoip_server::community::Failure;
@@ -432,6 +433,266 @@ async fn a_thousand_newcomers_in_an_hour_meet_no_limit() {
     }
 }
 
+/// The move of who held `old`, whose recovery key is `recovery`, to a new
+/// key, its document's name `name_bytes` long; who holds the new key.
+fn new_key(
+    recovery: &RecoveryKey,
+    old: PublicKey,
+    version: u64,
+    name_bytes: usize,
+    at: u64,
+) -> (Person, Change) {
+    let next = Person::new();
+    let document = DocumentContent {
+        recovery: recovery.public(),
+        address: Address::parse("someone@home.example").unwrap(),
+        display_name: "x".repeat(name_bytes),
+        devices: vec![],
+        revoked: vec![],
+        version,
+    };
+    let change = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(sign_rotation(recovery, old, next.id(), at)),
+        new_document: Some(sign_document(&next.identity, &document)),
+    });
+    (next, change)
+}
+
+/// A community with an established member, a moderator of one channel and
+/// whoever else `prepared` of them is, all joined two days ago.
+async fn established(prepared: usize) -> (TestServer, Person, Vec<Person>, u64) {
+    let (server, owner, _client) = founded().await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    writer.write(&owner, invite(b"all")).await.unwrap();
+    let create = Change::CreateChannel(pb::CreateChannel {
+        name: "general".into(),
+        ..Default::default()
+    });
+    let channel = writer.write(&owner, create).await.unwrap();
+    let mut people = Vec::new();
+    for _ in 0..2 + prepared {
+        let person = Person::new();
+        writer.write(&person, join(&person, b"all")).await.unwrap();
+        people.push(person);
+    }
+    let moderates = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(channel)),
+        subject: Some(pb::set_overwrite::Subject::Member(people[1].id().to_vec())),
+        allow: Permissions::MANAGE_MESSAGES.0,
+        deny: 0,
+    });
+    writer.write(&owner, moderates).await.unwrap();
+    sqlx::query("UPDATE governance_log SET appended_at = now() - interval '2 days'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    (server.restart().await, owner, people, channel)
+}
+
+/// Writes as each of `people` in turn until nothing more of theirs is
+/// taken: long documents, short names, then moves to new keys. Who holds the
+/// last key of each.
+async fn spend_all(writer: &Writer<'_>, people: &[Person]) -> Vec<Person> {
+    let mut left = Vec::new();
+    for person in people {
+        for version in 2..60 {
+            let change = Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(long_document(person, version)),
+            });
+            if writer.write(person, change).await.is_err() {
+                break;
+            }
+        }
+        for n in 0..40 {
+            if writer.write(person, nickname(person, n)).await.is_err() {
+                break;
+            }
+        }
+    }
+    for person in people {
+        let (mut holder, mut version) = (None, 100);
+        for name_bytes in [7_500, 1] {
+            loop {
+                let old = holder.as_ref().unwrap_or(person).id();
+                let (next, change) =
+                    new_key(&person.recovery, old, version, name_bytes, writer.now);
+                version += 1;
+                if writer.write(&next, change).await.is_err() {
+                    break;
+                }
+                holder = Some(next);
+            }
+        }
+        left.extend(holder);
+    }
+    left
+}
+
+/// A flood of new identities, moving to new keys too, holds up nobody but
+/// other newcomers.
+#[tokio::test]
+async fn new_identities_hold_up_only_other_newcomers() {
+    let (server, owner, mut people, channel) = established(0).await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    let joins_at_length = |person: &Person| {
+        Change::Join(pb::Join {
+            invite_code: b"all".to_vec(),
+            identity_document: Some(long_document(person, 1)),
+            ..Default::default()
+        })
+    };
+    let (mut flood, mut refused) = (0, false);
+    while !refused {
+        assert!(flood < 200, "200 of them were taken");
+        let person = Person::new();
+        let joins = joins_at_length(&person);
+        refused = writer.write(&person, joins).await.is_err();
+        if !refused {
+            spend_all(&writer, &[person]).await;
+            flood += 1;
+        }
+    }
+    let mut newcomer = Person::new();
+    for left in (0..100).rev() {
+        let joins = join(&newcomer, b"all");
+        if writer.write(&newcomer, joins).await.is_err() {
+            break;
+        }
+        assert_ne!(left, 0, "the flood left room");
+        newcomer = Person::new();
+    }
+
+    let (moderator, member) = (people.pop().unwrap(), people.pop().unwrap());
+    writer.write(&member, nickname(&member, 0)).await.unwrap();
+    let (next, change) = new_key(&member.recovery, member.id(), 2, 1, writer.now);
+    writer.write(&next, change).await.unwrap();
+    // Whose old key was taken too disputes the move.
+    let (next, change) = new_key(&member.recovery, member.id(), 3, 1, writer.now);
+    writer.write(&next, change).await.unwrap();
+    let delete = Change::DeleteMessage(pb::DeleteMessage {
+        channel,
+        message_id: 7u64.to_be_bytes().to_vec(),
+    });
+    writer.write(&moderator, delete).await.unwrap();
+    let (next, change) = new_key(&owner.recovery, owner.id(), 2, 1, writer.now);
+    writer.write(&next, change).await.unwrap();
+
+    // A restart reads who is new back.
+    let at = writer.now;
+    let server = server.restart().await;
+    let writer = Writer {
+        server: &server,
+        now: at,
+    };
+    let waits = writer.write(&newcomer, joins_at_length(&newcomer)).await;
+    assert!(waits.is_err(), "a restart left room");
+    writer.write(&next, nickname(&next, 1)).await.unwrap();
+
+    // Room comes back from then on, for few at a time: no one new is shut
+    // out for the day.
+    let writer = Writer {
+        server: &server,
+        now: writer.now + 600,
+    };
+    let joins = join(&newcomer, b"all");
+    writer.write(&newcomer, joins).await.unwrap();
+}
+
+/// Identities made days ahead are bounded together, and can't keep those
+/// who manage or moderate, or who come new, from writing.
+#[tokio::test]
+async fn identities_prepared_ahead_are_bounded_together() {
+    let (server, owner, mut people, channel) = established(90).await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    let prepared = people.split_off(2);
+    let before = size(&server).await;
+    spend_all(&writer, &prepared).await;
+    let wrote = size(&server).await.1 - before.1;
+    assert!(
+        (8 << 20..=(9 << 20) + 100_000).contains(&wrote),
+        "{wrote} bytes by 90 prepared identities"
+    );
+    let delete = Change::DeleteMessage(pb::DeleteMessage {
+        channel,
+        message_id: 7u64.to_be_bytes().to_vec(),
+    });
+    writer.write(&people[1], delete).await.unwrap();
+    writer.joined(&owner).await;
+    let (next, change) = new_key(&owner.recovery, owner.id(), 2, 1, writer.now);
+    writer.write(&next, change).await.unwrap();
+}
+
+/// A role given to someone who spent all of a member's allowance is of use
+/// to them at once.
+#[tokio::test]
+async fn someone_made_admin_may_write_as_one_at_once() {
+    let (server, owner, _client) = founded().await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    let bob = writer.joined(&owner).await;
+    let mut n = 0;
+    while writer.write(&bob, nickname(&bob, n)).await.is_ok() {
+        n += 1;
+    }
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "admin".into(),
+        permissions: Permissions::ADMINISTRATOR.0,
+        ..Default::default()
+    });
+    let role = writer.write(&owner, role).await.unwrap();
+    let give = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: bob.id().to_vec(),
+        roles: vec![role],
+    });
+    writer.write(&owner, give).await.unwrap();
+    for n in 0..100 {
+        writer.write(&bob, nickname(&bob, 1000 + n)).await.unwrap();
+    }
+}
+
+/// Who holds a stolen device can't keep it from being removed by writing
+/// all its owner may.
+#[tokio::test]
+async fn a_stolen_device_is_removed_though_it_spent_all_its_owner_may() {
+    let (server, owner, _client) = founded().await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    let bob = writer.joined(&owner).await;
+    for version in 2..60 {
+        let change = Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(bob.document(version, vec![])),
+        });
+        writer.write(&bob, change).await.unwrap();
+    }
+    let mut n = 0;
+    while writer.write(&bob, nickname(&bob, n)).await.is_ok() {
+        n += 1;
+    }
+    let document = |revoked| {
+        Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(bob.document(100, vec![revoked])),
+        })
+    };
+    let other = document(SigningKey::generate().public());
+    let refused = writer.write(&bob, other).await;
+    assert_eq!(refused, Err(ErrorCode::RateLimited), "it was never listed");
+    let removed = document(bob.device.public());
+    writer.write(&bob, removed).await.unwrap();
+}
+
 /// Dating an entry back and vouching for it oneself gets round no length.
 #[tokio::test]
 async fn an_author_s_own_entry_dated_back_is_held_to_the_lengths() {
@@ -454,4 +715,76 @@ async fn an_author_s_own_entry_dated_back_is_held_to_the_lengths() {
         let done = later.submit(&bob, &bob.device, &entry, Some(&relay)).await;
         assert_eq!(done.is_ok(), taken, "{done:?}");
     }
+}
+
+/// Several processes may serve one log: what one of them took counts at
+/// the others, from when it was stored.
+#[tokio::test]
+async fn what_one_process_took_counts_at_another() {
+    let (server, owner, _client) = founded().await;
+    let began = now();
+    let writer = Writer {
+        server: &server,
+        now: began,
+    };
+    let bob = writer.joined(&owner).await;
+    let stored = async |hours: i32| {
+        sqlx::query(
+            "UPDATE governance_log SET appended_at = now() - make_interval(hours => $1)
+             WHERE appended_at > now() - interval '1 hour'",
+        )
+        .bind(hours)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    };
+    stored(14).await;
+    let other = TestServer::start_on(server.pool.clone()).await;
+    let late = TestServer::start_on(server.pool.clone()).await;
+    let mut n = 0;
+    while n < 300 && writer.write(&bob, nickname(&bob, n)).await.is_ok() {
+        n += 1;
+    }
+    other.app.community.sync().await.unwrap();
+    let writer = Writer {
+        server: &other,
+        now: began,
+    };
+    let mut more = 0;
+    while writer.write(&bob, nickname(&bob, 900 + more)).await.is_ok() {
+        more += 1;
+        assert!(more < 5, "he writes on at another process");
+    }
+
+    stored(13).await;
+    late.app.community.sync().await.unwrap();
+    let writer = Writer {
+        server: &late,
+        now: began,
+    };
+    for n in 1000..1100 {
+        writer.write(&bob, nickname(&bob, n)).await.unwrap();
+    }
+}
+
+/// A thief who took someone's keys and moved them to one of the thief's
+/// can't keep them from disputing it by spending all they may.
+#[tokio::test]
+async fn a_move_by_a_thief_is_disputed_though_the_thief_spent_everything() {
+    let (server, _owner, mut people, _channel) = established(0).await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    let bob = people.remove(0);
+    let thief = spend_all(&writer, std::slice::from_ref(&bob))
+        .await
+        .remove(0);
+    let refused = writer.write(&thief, nickname(&thief, 900)).await;
+    assert!(refused.is_err(), "the thief may write on");
+
+    let (next, change) = new_key(&bob.recovery, bob.id(), 200, 1, writer.now);
+    writer.write(&next, change).await.unwrap();
+    let members = server.app.community.state().await.unwrap().members;
+    assert!(!members.contains_key(&thief.id()), "the thief stays");
 }

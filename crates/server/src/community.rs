@@ -29,7 +29,7 @@ use crate::db;
 use crate::delivery::{check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
-use crate::log_allowance::{LogAllowance, Over};
+use crate::log_allowance::{LogAllowance, Over, Whose};
 
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
@@ -1011,15 +1011,15 @@ impl CommunityService {
     /// As [`Self::sync`], under the state's write lock.
     async fn sync_locked(&self, guard: &mut Option<Community>) -> Result<(), ServerError> {
         let after = guard.as_ref().map_or(-1, |c| c.head_sequence as i64);
-        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT sequence, entry FROM governance_log WHERE space = $2 AND sequence > $1
-             ORDER BY sequence",
+        let rows: Vec<(i64, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT sequence, entry, extract(epoch FROM appended_at)::bigint
+             FROM governance_log WHERE space = $2 AND sequence > $1 ORDER BY sequence",
         )
         .bind(after)
         .bind(self.sql_space())
         .fetch_all(&self.pool)
         .await?;
-        for (sequence, row) in rows {
+        for (sequence, row, stored_at) in rows {
             let corrupt = |e: EntryError| {
                 ServerError::Corrupt(format!(
                     "stored entry {sequence} of space {} does not replay: {e}",
@@ -1043,7 +1043,11 @@ impl CommunityService {
                 Some(c) => {
                     let mut next = c.clone();
                     let applied = next.apply(&signed).map_err(corrupt)?;
-                    self.count(c, &signed, None, &applied.effect, now_seconds());
+                    let stored_at = u64::try_from(stored_at).unwrap_or(0);
+                    let mut allowance = self.allowance.lock().expect("allowance lock");
+                    allowance.count_stored(c, &signed, stored_at, now_seconds());
+                    allowance.follow(&applied.effect, stored_at);
+                    drop(allowance);
                     let event = Outgoing::to_members(
                         self.space,
                         [&*c, &next],
@@ -2184,7 +2188,7 @@ impl CommunityService {
         if tell {
             let space = self.space;
             match who {
-                Some(who) => {
+                Whose::Person(who) => {
                     let member: String =
                         who.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
                     tracing::warn!(
@@ -2193,10 +2197,16 @@ impl CommunityService {
                         "a member wrote as much to this log as one person may for now; their further changes wait. Remove them if they mean to fill it"
                     );
                 }
-                None => {
+                Whose::Newcomers => {
                     tracing::warn!(
                         space,
-                        "members without a role that manages wrote as much to this log as they may together for now; their further changes and new joins wait. Close the invites they came by if they mean to fill it"
+                        "people who joined within the last day wrote as much to this log as newcomers may together for now; their further changes and new joins wait, nobody else's. Close the invites they came by if they mean to fill it"
+                    );
+                }
+                Whose::Members => {
+                    tracing::warn!(
+                        space,
+                        "members without a role that manages wrote as much to this log as they may together for now; their further changes wait. Remove those who mean to fill it"
                     );
                 }
             }
@@ -2215,10 +2225,9 @@ impl CommunityService {
             )
         } else {
             let minutes = wait.div_ceil(60);
-            let whose = if who.is_some() {
-                "You've"
-            } else {
-                "Members have"
+            let whose = match who {
+                Whose::Person(_) => "You've",
+                Whose::Newcomers | Whose::Members => "Members have",
             };
             ApiError::new(
                 ErrorCode::EntryRefused,
@@ -2239,7 +2248,7 @@ impl CommunityService {
     ) {
         let mut allowance = self.allowance.lock().expect("allowance lock");
         allowance.count(state, signed, voucher, now);
-        allowance.follow(effect);
+        allowance.follow(effect, now);
     }
 
     /// Takes the superseding side another process stored, if this one
@@ -2768,7 +2777,7 @@ async fn replay(
     .fetch_all(pool)
     .await?;
     let mut views = Views::new(mode);
-    let mut allowance = LogAllowance::new(now_seconds());
+    let mut allowance = LogAllowance::default();
     let Some(((first, _), rest)) = rows.split_first() else {
         return Ok((None, views, allowance));
     };
@@ -2781,11 +2790,12 @@ async fn replay(
     views.observe(&community, &applied.effect, false);
     for (index, (row, stored_at)) in rest.iter().enumerate() {
         let signed = decode(row)?;
-        allowance.count_stored(&community, &signed, u64::try_from(*stored_at).unwrap_or(0));
+        let stored_at = u64::try_from(*stored_at).unwrap_or(0);
+        allowance.count_stored(&community, &signed, stored_at, now_seconds());
         let applied = community
             .apply(&signed)
             .map_err(|e| corrupt(index + 1, e))?;
-        allowance.follow(&applied.effect);
+        allowance.follow(&applied.effect, stored_at);
         views.observe(&community, &applied.effect, false);
     }
     Ok((Some(community), views, allowance))
