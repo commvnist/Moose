@@ -544,15 +544,18 @@ async fn a_replica_copied_again_keeps_its_files() {
     assert!(b.app.config.media_dir.join("07".repeat(16)).exists());
 }
 
-/// b's way to a, which the test cuts; counts what b asked meanwhile.
+/// b's way to a, which the test cuts; counts what b asked meanwhile, and
+/// when.
 #[derive(Clone, Default)]
 struct Way {
     down: Arc<AtomicBool>,
     missed: Arc<AtomicUsize>,
+    asked_at: Arc<std::sync::Mutex<Vec<Instant>>>,
 }
 
 /// a.example, b.example, and Bob's replica at b of their conversation on a,
-/// which b couldn't reach until it waits 16 seconds before it asks again.
+/// which b couldn't reach until it waits at least 16 seconds before it asks
+/// again.
 async fn down_for_long() -> (Vec<TestServer>, Conversation, Client, u64, Way) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
@@ -564,11 +567,19 @@ async fn down_for_long() -> (Vec<TestServer>, Conversation, Client, u64, Way) {
     })
     .await;
     let way = Way::default();
-    let (Way { down, missed }, to) = (way.clone(), all[0].addr);
+    let (
+        Way {
+            down,
+            missed,
+            asked_at,
+        },
+        to,
+    ) = (way.clone(), all[0].addr);
     tokio::spawn(async move {
         while let Ok((mut inbound, _)) = listener.accept().await {
             if down.load(Ordering::SeqCst) {
                 missed.fetch_add(1, Ordering::SeqCst);
+                asked_at.lock().unwrap().push(Instant::now());
                 continue;
             }
             let down = down.clone();
@@ -591,11 +602,24 @@ async fn down_for_long() -> (Vec<TestServer>, Conversation, Client, u64, Way) {
     let mut at_b_bob = at_home(&all[1], &chat.bob, "bob@b.example").await;
     let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
     way.down.store(true, Ordering::SeqCst);
-    // Asked after 2, 4 and 8 seconds, and not again for 16.
-    until("the fourth question", || async {
-        way.missed.load(Ordering::SeqCst) >= 4
-    })
-    .await;
+    // Asked after 2, 4 and 8 seconds, and not again for 16; one question
+    // cut on its way failed too, uncounted, where it was under way.
+    let began = Instant::now();
+    loop {
+        let asked = way.asked_at.lock().unwrap().clone();
+        if asked
+            .windows(2)
+            .any(|w| w[1] - w[0] >= Duration::from_secs(7))
+        {
+            break;
+        }
+        let waited = began.elapsed();
+        assert!(
+            waited < Duration::from_secs(45),
+            "not waiting 8 seconds after {waited:?}: {asked:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     (all, chat, at_b_bob, id, way)
 }
 
