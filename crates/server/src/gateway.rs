@@ -820,6 +820,7 @@ async fn run(
         &nonce,
         &auth,
         known,
+        || app.newcomers.keeps(ip),
     )
     .await
     {

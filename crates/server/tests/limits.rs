@@ -672,3 +672,90 @@ async fn one_network_has_few_unknown_servers_looked_up() {
     assert_ne!(ask(from, 56).await, 429);
     assert_eq!(asked.load(Ordering::SeqCst), fetched + 2);
 }
+
+// -- People and devices nobody lists ------------------------------------------
+
+async fn held(server: &TestServer, person: &Person) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identities WHERE identity_key = $1)")
+        .bind(person.id().as_bytes().as_slice())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
+    let (server, owner, _community) = founded().await;
+    let (homed, alice, bob) = (Person::new(), Person::new(), Person::new());
+    let (stranger, returning, recent) = (Person::new(), Person::new(), Person::new());
+    let people = [&homed, &alice, &bob, &stranger, &returning, &recent];
+    for person in people {
+        Client::login(&server, person).await;
+    }
+    make_home_account(&server, &homed, "homed").await;
+    // Bob, at home elsewhere, is in a conversation of Alice's here.
+    let (mut alices, _) = own_conversation(&server, &alice, "alice").await;
+    join_by_invite(&server, &mut alices, &alice, &bob, "bob@elsewhere.example").await;
+    for person in people.into_iter().chain([&owner]) {
+        sqlx::query(
+            "INSERT INTO report_keys (device, signed, updated_at)
+             VALUES ($1, '\\x01', now() - interval '2 days')",
+        )
+        .bind(person.device.public().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    let age = async |person: &Person, days: i32| {
+        sqlx::query(
+            "UPDATE identities SET updated_at = now() - make_interval(days => $2)
+             WHERE identity_key = $1",
+        )
+        .bind(person.id().as_bytes().as_slice())
+        .bind(days)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    };
+    for person in people.into_iter().chain([&owner]) {
+        age(person, 100).await;
+    }
+    age(&recent, 80).await;
+    Client::login(&server, &returning).await;
+
+    let app = &server.app;
+    let spaces = app.spaces.all().await;
+    let mut listing: Vec<&comvoip_server::community::CommunityService> =
+        spaces.iter().map(|s| &**s).collect();
+    listing.push(&app.community);
+    comvoip_server::identity::expire(&server.pool, &listing)
+        .await
+        .unwrap();
+    comvoip_server::reports::expire_keys(&server.pool, &listing)
+        .await
+        .unwrap();
+    for person in [&owner, &homed, &alice, &bob, &returning, &recent] {
+        assert!(held(&server, person).await);
+    }
+    assert!(!held(&server, &stranger).await);
+    let keys: Vec<Vec<u8>> = sqlx::query_scalar("SELECT device FROM report_keys")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    let keys: std::collections::BTreeSet<_> = keys.into_iter().collect();
+    let listed = [&owner, &alice, &bob].map(|p| p.device.public().to_vec());
+    assert_eq!(keys, listed.into_iter().collect());
+}
+
+#[tokio::test]
+async fn invented_people_sign_in_but_few_of_their_documents_are_kept() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    for _ in 0..120 {
+        Client::login(&server, &Person::new()).await;
+    }
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM identities")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!((100..=102).contains(&kept), "{kept} are kept");
+}

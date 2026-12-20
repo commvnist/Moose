@@ -242,6 +242,8 @@ pub struct App {
     /// Posts to each incoming webhook.
     pub webhook_posts: Limiter<u64>,
 
+    /// The documents kept of people new here.
+    pub newcomers: identity::Newcomers,
     /// The bytes held of what this server relays for its own people.
     pub relay_room: relay::Room,
     /// Streams of conversations hosted here that members' homes hold open
@@ -385,6 +387,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
         webhook_posts: webhooks::post_limits(),
 
+        newcomers: identity::Newcomers::default(),
         relay_room: relay::Room::default(),
         relay_streams: std::sync::Mutex::new(relay::Streams::default()),
         stopping: tokio::sync::watch::channel(false).0,
@@ -708,6 +711,18 @@ pub async fn serve(
             }
             if let Err(e) = expiring.spaces.sweep().await {
                 tracing::warn!(error = %e, "deleting emptied conversations failed; retrying in an hour");
+            }
+            let spaces = expiring.spaces.all().await;
+            let listing: Vec<&CommunityService> = spaces
+                .iter()
+                .map(|space| &**space)
+                .chain([&expiring.community])
+                .collect();
+            if let Err(e) = identity::expire(&expiring.pool, &listing).await {
+                tracing::warn!(error = %e, "deleting identity documents nobody here lists failed; retrying in an hour");
+            }
+            if let Err(e) = reports::expire_keys(&expiring.pool, &listing).await {
+                tracing::warn!(error = %e, "deleting report keys nobody here lists failed; retrying in an hour");
             }
             for space in expiring.spaces.all().await {
                 if let Err(e) = expiring.delivery.expire(&space).await {

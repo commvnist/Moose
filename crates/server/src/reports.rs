@@ -327,6 +327,38 @@ impl Reports {
     }
 }
 
+/// Deletes the report keys of devices in none of `spaces`, a day after the
+/// device gave its key: one that joins gives it again when it next connects.
+pub async fn expire_keys(pool: &PgPool, spaces: &[&CommunityService]) -> Result<(), sqlx::Error> {
+    const OLD: &str = "updated_at < now() - interval '1 day'";
+    let old: Vec<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT device FROM report_keys WHERE {OLD}"
+    )))
+    .fetch_all(pool)
+    .await?;
+    let mut old: HashSet<Vec<u8>> = old.into_iter().collect();
+    for space in spaces {
+        if old.is_empty() {
+            return Ok(());
+        }
+        let old = &mut old;
+        space
+            .with_member_devices(|devices| async move {
+                for device in devices {
+                    old.remove(&device);
+                }
+            })
+            .await;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM report_keys WHERE {OLD} AND device = ANY($1)"
+    )))
+    .bind(old.into_iter().collect::<Vec<_>>())
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Removes open reports filed more than 30 days ago, in every space.
 pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM reports WHERE created_at < $1")

@@ -1,5 +1,9 @@
 //! Device login and the identity documents this server holds.
 
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::time::Instant;
+
 use comvoip_core::identity::{self, Document, IdentityError, KnownIdentity};
 use comvoip_core::keys::{PublicKey, Purpose};
 use comvoip_proto::Message;
@@ -7,7 +11,89 @@ use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
 use sqlx::PgPool;
 
 use crate::bus::Events;
+use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
+use crate::limits::{Episodes, Limiter};
+
+/// How many documents of people not seen here before are kept, per site
+/// (an IPv6 /56, else the IPv4 address) and in all: of one past either,
+/// nothing is kept and nobody is refused, so its person signs in as before
+/// and only their later documents go unchecked against this one here. It
+/// bounds what invented identities can store in [`UNLISTED_DAYS`] days: at
+/// 8 KiB each, about 1 GB from one site.
+pub struct Newcomers {
+    by_site: Limiter<String>,
+    all: Limiter<()>,
+    unkept: Episodes<()>,
+}
+
+impl Default for Newcomers {
+    fn default() -> Self {
+        Self {
+            by_site: Limiter::new(60.0 / 3600.0, 100.0),
+            all: Limiter::new(500.0 / 3600.0, 2000.0),
+            unkept: Episodes::default(),
+        }
+    }
+}
+
+impl Newcomers {
+    /// Whether the document of someone new here, from `ip`, is kept.
+    pub fn keeps(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let site = crate::community::site(ip);
+        let kept = self.by_site.take(&site, now).is_ok() && self.all.take(&(), now).is_ok();
+        if !kept && self.unkept.first((), now) {
+            tracing::warn!(
+                from = site,
+                "more new people sign in than documents are kept for; they sign in all the same"
+            );
+        }
+        kept
+    }
+}
+
+/// How long the document of someone without an account here, whom no space
+/// here lists, is kept after they last signed in. It holds their keys and
+/// removed devices to what this server saw: once gone, a device they
+/// removed could sign in with a document from before, until one of their
+/// own does, but to nothing, since nothing here is theirs any more.
+const UNLISTED_DAYS: i32 = 90;
+
+/// Deletes the documents of people not seen for [`UNLISTED_DAYS`] days who
+/// have no account here and are in none of `spaces`.
+pub async fn expire(pool: &PgPool, spaces: &[&CommunityService]) -> Result<(), sqlx::Error> {
+    const OLD: &str = "updated_at < now() - make_interval(days => $1)
+        AND NOT EXISTS (SELECT 1 FROM home_accounts a WHERE a.identity_key = identities.identity_key)";
+    let old: Vec<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT identity_key FROM identities WHERE {OLD}"
+    )))
+    .bind(UNLISTED_DAYS)
+    .fetch_all(pool)
+    .await?;
+    let mut old: HashSet<Vec<u8>> = old.into_iter().collect();
+    for space in spaces {
+        if old.is_empty() {
+            return Ok(());
+        }
+        space
+            .inspect(|c| {
+                for member in c.members.keys() {
+                    old.remove(member.as_bytes().as_slice());
+                }
+            })
+            .await;
+    }
+    // Someone who signed in or made an account since is kept.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM identities WHERE {OLD} AND identity_key = ANY($2)"
+    )))
+    .bind(UNLISTED_DAYS)
+    .bind(old.into_iter().collect::<Vec<_>>())
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
 
 /// A device that proved it holds a key certified by an identity.
 #[derive(Clone, Debug)]
@@ -26,7 +112,8 @@ fn bad_signature() -> ApiError {
 /// Checks a login: the document verifies, the device signed this server's
 /// challenge, and the newest document this server knows still lists the
 /// device. `known` is what the community log knows of the identity, if it
-/// is a member, since its log can carry newer recovery changes.
+/// is a member, since its log can carry newer recovery changes; `keeps`,
+/// whether the document of someone new here is stored.
 pub async fn login(
     pool: &PgPool,
     events: &Events,
@@ -34,6 +121,7 @@ pub async fn login(
     nonce: &[u8],
     auth: &pb::Auth,
     known: Option<KnownIdentity>,
+    keeps: impl FnOnce() -> bool,
 ) -> Result<Session, LoginError> {
     let presented = auth
         .identity_document
@@ -53,12 +141,32 @@ pub async fn login(
     if challenge.nonce != nonce || challenge.server_name != server_name {
         return Err(LoginError::Api(bad_signature()));
     }
-    let (document, _) = accept_document(pool, events, presented, known).await?;
+    let claimed =
+        identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    let new = known.is_none()
+        && stored_document(pool, &claimed.identity_key)
+            .await?
+            .is_none();
+    let document = if new && !keeps() {
+        claimed
+    } else {
+        accept_document(pool, events, presented, known).await?.0
+    };
     match document.device(&device) {
-        Ok(_) => Ok(Session {
-            identity: document.identity_key,
-            device,
-        }),
+        Ok(_) => {
+            // Seen today, for [`expire`].
+            sqlx::query(
+                "UPDATE identities SET updated_at = now()
+                 WHERE identity_key = $1 AND updated_at < now() - interval '1 day'",
+            )
+            .bind(document.identity_key.as_bytes().as_slice())
+            .execute(pool)
+            .await?;
+            Ok(Session {
+                identity: document.identity_key,
+                device,
+            })
+        }
         Err(_) => Err(LoginError::Api(ApiError::new(
             ErrorCode::DeviceRevoked,
             "This device was removed from your account. Sign in again to add it back.",
