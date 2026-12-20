@@ -1264,15 +1264,26 @@ textarea:focus-visible {
   .server::before {
     display: none;
   }
+}
 
+/* Your own picture, at the end of the rail: your settings. It is there
+   where the list and a conversation take turns, so from both. */
+.server.own {
+  display: none;
+}
+
+@media (max-width: 37.5em), (max-height: 31.25em) and (max-width: 62.5em) {
   .me {
     display: none;
   }
-}
 
-/* Your own picture, at the end of a phone's top bar: your settings. */
-.server.own {
-  display: none;
+  .server.own {
+    display: grid;
+    place-items: center;
+    margin-top: auto;
+    background: none;
+    box-shadow: none;
+  }
 }
 
 @media (max-width: 37.5em) {
@@ -1285,11 +1296,7 @@ textarea:focus-visible {
   }
 
   .server.own {
-    display: grid;
-    place-items: center;
-    margin-left: auto;
-    background: none;
-    box-shadow: none;
+    margin: 0 0 0 auto;
   }
 }
 

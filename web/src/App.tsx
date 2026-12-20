@@ -1450,7 +1450,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
       <button className="server add" onClick={onAdd} aria-label="Add a server" title="Add a server">
         <PlusIcon size={20} />
       </button>
-      {/* On a phone, which has no room for the sidebar's foot: from every page. */}
+      {/* Where the sidebar, with its foot, gives way to a conversation. */}
       <button className="server own" onClick={() => openSettings()} aria-label="Settings" title="Settings">
         {screen.home ? <Avatar name={screen.home.displayName} of={screen.home.address} /> : <SettingsIcon size={20} />}
       </button>
