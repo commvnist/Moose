@@ -117,6 +117,12 @@ doesn't exist.
 - **When a server can't do something, the app says what to do next.** In a
   few places it showed only a number, such as "The server answered 429",
   and waits were given in seconds even where they took hours.
+- **An app that lost its place in a channel gets back in by itself** after
+  about a minute, even with nobody else online: after its data was lost,
+  say, or a long time away. The limits are the same.
+- **What was said while an app was out of a channel is read once it is
+  back,** where its owner may read older messages and someone who has them
+  is online.
 
 ### Security
 
@@ -152,6 +158,10 @@ doesn't exist.
 - **An account stays signed in on at most 50 devices and browsers.** Past
   that, the one unused longest is signed out, first among those that
   aren't in your list of devices.
+- **Nobody can shut a member out of a channel for good.** A member with a
+  changed app could do so, and only leaving and joining again helped. The
+  app now finds its own way back in within seconds, in channels that at
+  most 64 devices read and where its owner may write.
 
 ### Upgrade and operation notes
 

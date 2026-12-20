@@ -14,6 +14,7 @@ mod call;
 mod catch_up;
 pub mod mentions;
 mod moderation;
+mod place;
 mod placement;
 pub mod rich;
 mod sealed;
@@ -27,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use catch_up::Gossip;
 pub use comvoip_core::gossip::Trust;
 pub use moderation::{Report, Reported};
+use place::Restarts;
 use trust::Attestations;
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
@@ -946,6 +948,11 @@ struct Slot {
     waiting: Option<(u64, u64)>,
     /// When this device next looks whether it is its turn to commit.
     turn_at: Option<u64>,
+    /// No group holds this device: when it starts the group again unless it
+    /// is added first.
+    restart_at: Option<u64>,
+    /// How often this device started the group again lately.
+    restarts: Restarts,
     /// The log head whose change this device holds the server's claim on.
     lease: Option<u64>,
     /// Another device holds the claim: not tried for again before then.
@@ -963,11 +970,12 @@ struct Channel {
     /// replaced it, or the channel moved out of it), kept until a group
     /// carrying the channel holds this device; or, when `inherited`, the
     /// keys this browser held under the account's keys before a key
-    /// change, kept until a group holds this device.
+    /// change, or those of a group too large for this device to start
+    /// again ([`Engine::taken_out`]), kept until a group holds this device.
     kept_keys: Vec<HeldKey>,
-    /// `kept_keys` came from before a key change: they open history, but
-    /// don't make this device start a group of its own, since the members
-    /// add it as they would any new device.
+    /// `kept_keys` came from before a key change or from a large group: they
+    /// open history, but don't make this device start a group of its own,
+    /// since the members add it as they would any new device.
     inherited: bool,
     /// `kept_keys` came from a group that went on without this device (a
     /// replacement that left it out, or groups left when the server
@@ -2653,6 +2661,7 @@ impl Engine {
             slot.claims.clear();
             slot.segments_asked = None;
         }
+        self.wait_anew();
         for channel in self.channels.values_mut() {
             // Keyring requests and answers belong to this connection's
             // view; history is asked for again on the next one, which
@@ -4722,7 +4731,7 @@ impl Engine {
         let unnamed = c.names_key_id.is_none() && c.acts_as_owner(&me);
         self.member = c.is_member(&me);
         if !self.member {
-            return;
+            return self.wait_anew();
         }
         self.removed = false;
         self.carry_lost_branch();
@@ -5090,6 +5099,7 @@ impl Engine {
             self.member = false;
             self.removed = true;
             self.changes.clear();
+            self.wait_anew();
             for ch in self.channels.values_mut() {
                 ch.outbox.clear();
             }
@@ -5334,6 +5344,9 @@ impl Engine {
         if !channels.iter().any(|&c| self.can_read(c)) {
             // Its group is kept: a later entry may give the view back
             // before any member's commit removes this device.
+            if let Some(s) = self.slots.get_mut(&slot) {
+                s.restart_at = None;
+            }
             return;
         }
         let s = self.slots.entry(slot).or_default();
@@ -5518,13 +5531,18 @@ impl Engine {
             }
             last = Some(commit.epoch);
             s.beyond = None;
-            if !s.group.as_ref().is_some_and(Group::is_active) {
+            if let Some(group) = s.group.take_if(|g| !g.is_active()) {
                 // Removed from the group: it can't be read until re-added,
                 // and a welcome back to the same group id needs the old
                 // one gone from the store.
-                if let Some(group) = s.group.take() {
-                    group.delete(&self.device)?;
+                let readers = group
+                    .head()
+                    .and_then(|h| self.slot_readers_at(slot, h.sequence))
+                    .filter(|r| self.holds_me(r));
+                if let Some(readers) = readers {
+                    self.taken_out(&group, &readers);
                 }
+                group.delete(&self.device)?;
                 self.unready(slot);
                 break;
             }
@@ -5687,7 +5705,8 @@ impl Engine {
     /// the old group's keys, and each channel goes on in it from its epoch
     /// after the old group's epoch `at`, so history still opens.
     fn replace_group(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
-        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+        let readers = self.readers_with_me(self.lead(slot));
+        let Some(readers) = readers.filter(|_| !self.contested()) else {
             self.idle(slot);
             return Ok(());
         };
@@ -5708,11 +5727,15 @@ impl Engine {
         self.follow_log(slot)
     }
 
-    /// Starts a group at the slot's epoch `at` for a device that a
-    /// replacing group left out, or that held the channels of a group
+    /// Starts a group at the slot's epoch `at` for a device that no group
+    /// holds ([`Engine::outside`]), or that held the channels of a group
     /// formed again under a name the server keeps at an epoch past 0,
     /// keeping the keys it held.
     fn restart_group(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        if !self.may_restart(slot) {
+            self.idle(slot);
+            return Ok(());
+        }
         let Some(readers) = self.readers_with_me(self.lead(slot)) else {
             self.idle(slot);
             return Ok(());
@@ -5747,7 +5770,7 @@ impl Engine {
     /// Starts the slot's group here, committed under the log's first entry
     /// so the server orders it; another device starting it first wins.
     fn start_group(&mut self, slot: Id) -> Result<(), ClientError> {
-        if self.log.is_empty() {
+        if self.log.is_empty() || self.contested() {
             self.idle(slot);
             return Ok(());
         }
@@ -5773,32 +5796,7 @@ impl Engine {
 
     fn try_welcomes(&mut self, slot: Id, mut candidates: Vec<Candidate>) {
         let Some(candidate) = candidates.pop() else {
-            let channels = self.slot_channels(slot);
-            let has_group = self.slots.get(&slot).is_some_and(|s| s.group.is_some());
-            let left_out = !has_group
-                && channels.iter().any(|c| {
-                    self.channels.get(c).is_some_and(|ch| {
-                        !ch.kept_keys.is_empty() && !ch.inherited && (ch.left_out || !self.shared())
-                    })
-                });
-            // No other device may read here, so none will ever add this
-            // one: an identity that was the channel's only reader moved
-            // to new keys, say.
-            let alone = !has_group
-                && self
-                    .readers_with_me(self.lead(slot))
-                    .is_some_and(|r| r.devices.len() == 1);
-            if (left_out || alone) && self.may_commit(slot) {
-                // A group replaced this device's yet admits it nowhere, and
-                // perhaps no one, or no other device could ever add it:
-                // this device starts one, at the epoch the next page gives.
-                self.slots.entry(slot).or_default().orphan = true;
-                self.get_commits(slot, 0, 1, false);
-                return;
-            }
-            // Not added yet: a member adds this device when it next brings
-            // the group in step.
-            return self.idle(slot);
+            return self.outside(slot);
         };
         let epoch = candidate.epoch;
         let (channel, group) = (self.lead(slot), self.request_group(slot));
@@ -5861,6 +5859,7 @@ impl Engine {
                 s.group = Some(group);
                 s.unordered = false;
                 s.busy = false;
+                s.restart_at = None;
                 // Catch up with the commits after the one that added it.
                 self.sync_slot(slot);
             }

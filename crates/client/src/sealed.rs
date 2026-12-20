@@ -89,7 +89,7 @@ impl std::fmt::Debug for Sealing {
     }
 }
 
-fn random_below(bound: u64) -> u64 {
+pub(crate) fn random_below(bound: u64) -> u64 {
     if bound == 0 {
         0
     } else {

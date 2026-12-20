@@ -3736,6 +3736,344 @@ async fn a_device_whose_packages_the_sweep_deleted_reads_again_once_its_member_i
     alongside(&mut owner_peer, phone.send(general, "from the phone")).await;
 }
 
+// -- A device no group holds ---------------------------------------------------
+
+/// A member whose app does with the groups as it likes: raw requests, and
+/// the core's MLS.
+struct Meddler {
+    raw: Client,
+    device: comvoip_core::encryption::Device,
+    group: Option<comvoip_core::encryption::Group>,
+}
+
+impl Meddler {
+    /// Joins by the invite, and is added by `beside`.
+    async fn join(server: &TestServer, beside: &mut Peer, channel: u64) -> Self {
+        let who = Person::new();
+        let (mut raw, _) = Client::login(server, &who).await;
+        let device = device(&who);
+        let entry = raw.entry(&who.identity, join(&who, b"welcome")).await;
+        let packages = pb::PublishKeyPackages {
+            packages: vec![device.key_package().unwrap()],
+            last_resort: device.last_resort_key_package().unwrap(),
+            call: false,
+        };
+        raw.request(Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(entry),
+            key_packages: Some(packages),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        beside.at_head(raw.head().await.sequence).await;
+        beside.send(channel, "hello").await;
+        let mut this = Self {
+            raw,
+            device,
+            group: None,
+        };
+        this.follow(channel).await;
+        this
+    }
+
+    async fn commits(&mut self, channel: u64, from_epoch: u64) -> pb::Commits {
+        let ask = pb::GetCommits {
+            channel,
+            from_epoch,
+            ..Default::default()
+        };
+        let Ok(Reply::Commits(page)) = self.raw.request(Request::GetCommits(ask)).await else {
+            panic!("no commits");
+        };
+        page
+    }
+
+    /// Brings its group to the server's epoch, joining it first if it is in
+    /// none.
+    async fn follow(&mut self, channel: u64) {
+        let entries = self.raw.entries().await.unwrap();
+        let readers =
+            |h: comvoip_core::encryption::Head| Ok(readers_at(&entries, channel, h.sequence));
+        for c in self.commits(channel, 0).await.commits {
+            if let Some(group) = &mut self.group {
+                if c.epoch == group.epoch() {
+                    self.device
+                        .process_commit(group, &c.commit, readers)
+                        .unwrap();
+                }
+                continue;
+            }
+            let ask = pb::GetWelcome {
+                channel,
+                epoch: c.epoch,
+                ..Default::default()
+            };
+            let Ok(Reply::Welcome(w)) = self.raw.request(Request::GetWelcome(ask)).await else {
+                continue;
+            };
+            let hint = comvoip_core::encryption::commit_head_hint(&c.commit);
+            let shared = self
+                .device
+                .join_shared_at(&w.welcome, &w.tree, hint, readers);
+            self.group = shared.ok();
+        }
+        assert!(self.group.is_some(), "never added");
+    }
+
+    async fn claim(&mut self, device: PublicKey) -> Vec<u8> {
+        let ask = pb::ClaimKeyPackage {
+            device_key: device.to_vec(),
+            call: false,
+        };
+        let Ok(Reply::KeyPackage(p)) = self.raw.request(Request::ClaimKeyPackage(ask)).await else {
+            panic!("no package");
+        };
+        p.package
+    }
+
+    /// Takes `victim` out of the group and adds it again by `package`, in
+    /// one commit, leaving the welcome out unless `welcome`.
+    async fn renew(&mut self, channel: u64, victim: PublicKey, package: &[u8], welcome: bool) {
+        self.follow(channel).await;
+        let entries = self.raw.entries().await.unwrap();
+        let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
+        let group = self.group.as_mut().unwrap();
+        let epoch = group.epoch();
+        let packages = |d: &PublicKey| (*d == victim).then(|| package.to_vec());
+        let renewed = [victim].into();
+        let commit = self
+            .device
+            .reconcile_renewing(group, &readers, &renewed, &packages, false)
+            .unwrap()
+            .unwrap();
+        group.merge_own_commit(&self.device).unwrap();
+        let (sealed, tree) = match welcome {
+            true => (commit.welcome.unwrap(), commit.tree.unwrap()),
+            false => (vec![], vec![]),
+        };
+        let submit = pb::SubmitCommit {
+            channel,
+            epoch,
+            commit: commit.commit,
+            welcome: sealed,
+            tree,
+            head_sequence: readers.head.sequence,
+            ..Default::default()
+        };
+        self.raw
+            .request(Request::SubmitCommit(submit))
+            .await
+            .unwrap();
+    }
+
+    /// Replaces the group by one that no device can join.
+    async fn replace_by_nothing(&mut self, channel: u64) {
+        let epoch = self.commits(channel, 0).await.epoch;
+        // The frame of a group's first commit, up to its empty content.
+        let mut commit = vec![0, 1, 0, 2, 16];
+        commit.extend(comvoip_core::encryption::group_id(channel, epoch));
+        commit.extend(0u64.to_be_bytes());
+        commit.extend([3, 0, 0, 0]);
+        let submit = pb::SubmitCommit {
+            channel,
+            epoch,
+            commit,
+            head_sequence: self.raw.head().await.sequence,
+            ..Default::default()
+        };
+        self.raw
+            .request(Request::SubmitCommit(submit))
+            .await
+            .unwrap();
+    }
+}
+
+/// Lets `secs` pass on each peer's clock, as both run on.
+async fn pass(a: &mut Peer, b: &mut Peer, secs: u64) {
+    a.clock_ahead_ms += secs * 1000;
+    b.clock_ahead_ms += secs * 1000;
+    let on = Duration::from_millis(1500);
+    futures_util::future::join(a.run_for(on), b.run_for(on)).await;
+}
+
+#[tokio::test]
+async fn a_device_a_member_took_out_is_back_within_seconds_and_is_heard() {
+    for (shared, welcome) in [(true, true), (true, false), (false, true), (false, false)] {
+        println!("shared: {shared}, welcome: {welcome}");
+        let (server, _owner, mut owner_peer, mut bob_peer, general) = match shared {
+            true => with_bob().await,
+            false => with_bob_per_channel().await,
+        };
+        owner_peer.send(general, "before").await;
+        let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+        let device = owner_peer.engine.device_key();
+        // A package opens one welcome: the first renewal spends it.
+        let package = meddler.claim(device).await;
+        let before = owner_peer.double.commits;
+        meddler.renew(general, device, &package, true).await;
+        pass(&mut owner_peer, &mut bob_peer, 0).await;
+        assert_eq!(
+            owner_peer.double.commits, before,
+            "a renewal it can read by"
+        );
+        meddler.renew(general, device, &package, welcome).await;
+        pass(&mut owner_peer, &mut bob_peer, 1).await;
+        bob_peer.send(general, "while out").await;
+
+        pass(&mut owner_peer, &mut bob_peer, 6).await;
+        bob_peer.send(general, "after").await;
+        alongside(&mut bob_peer, owner_peer.text(general, "after")).await;
+        let missed = alongside(&mut bob_peer, owner_peer.text(general, "while out")).await;
+        assert!(missed.history);
+        alongside(&mut bob_peer, owner_peer.send(general, "back")).await;
+        alongside(&mut owner_peer, bob_peer.text(general, "back")).await;
+        for peer in [&owner_peer, &bob_peer] {
+            assert!(!told_unopened(peer), "{:?}", peer.events);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() {
+    for shared in [true, false] {
+        println!("shared: {shared}");
+        let (server, _owner, mut owner_peer, general) = match shared {
+            true => set_up().await,
+            false => set_up_per_channel().await,
+        };
+        let bob = Person::new();
+        let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+        alongside(&mut owner_peer, bob_peer.ready(general)).await;
+        owner_peer.send(general, "before").await;
+        owner_peer.socket.close(None).await.unwrap();
+        owner_peer.engine.disconnected();
+        drop(bob_peer);
+
+        // Bob's app state is gone; the group still lists his device.
+        let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+        bob_peer.run_for(Duration::from_secs(1)).await;
+        bob_peer.clock_ahead_ms = 40_000;
+        bob_peer.run_for(Duration::from_secs(1)).await;
+        assert_eq!(bob_peer.double.commits, 0, "a member has its turn first");
+        bob_peer.clock_ahead_ms = 60_000;
+        bob_peer.ready(general).await;
+        bob_peer.send(general, "alone").await;
+
+        let engine = owner_peer.engine;
+        let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        alongside(&mut bob_peer, owner_peer.text(general, "alone")).await;
+        owner_peer.send(general, "both").await;
+        alongside(&mut owner_peer, bob_peer.text(general, "both")).await;
+        assert_eq!(owner_peer.double.commits, 0, "the owner is in by Bob's");
+    }
+}
+
+#[tokio::test]
+async fn a_member_replacing_the_group_by_nothing_silences_it_a_minute_at_most_each_time() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    for round in 0..8 {
+        meddler.replace_by_nothing(general).await;
+        let text = format!("round {round}");
+        let now = owner_peer.clock();
+        owner_peer.engine.send_text(general, &text, now);
+        let mut secs = 0;
+        while !bob_peer.heard(&text) {
+            assert!(secs < 75, "round {round}: silent after {secs} s");
+            pass(&mut owner_peer, &mut bob_peer, 5).await;
+            secs += 5;
+        }
+        println!("round {round}: {secs} s");
+    }
+}
+
+#[tokio::test]
+async fn a_device_another_member_lists_starts_no_group_and_keeps_its_connection() {
+    for shared in [true, false] {
+        println!("shared: {shared}");
+        let (server, owner, mut owner_peer, general) = match shared {
+            true => set_up().await,
+            false => set_up_per_channel().await,
+        };
+        // Someone lists Bob's device before he joins.
+        let (lister, bob) = (Person::new(), Person::new());
+        let (mut raw, _) = Client::login(&server, &lister).await;
+        let entry = raw.entry(&lister.identity, join(&lister, b"welcome")).await;
+        raw.submit(entry).await.unwrap();
+        let document = document_listing(&lister, &[&lister.device, &bob.device], 2);
+        let list = Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document),
+        });
+        let entry = raw.entry(&lister.identity, list).await;
+        raw.submit(entry).await.unwrap();
+        let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+        for secs in [1, 5, 60, 60, 600, 3600] {
+            pass(&mut owner_peer, &mut bob_peer, secs).await;
+        }
+        assert_eq!(bob_peer.double.commits, 0);
+
+        // Its listing gone, he is in by coming back.
+        let entry = raw
+            .entry(&lister.identity, Change::Leave(pb::Leave {}))
+            .await;
+        raw.submit(entry).await.unwrap();
+        take_out(&server, &owner, &bob, 0, Gone::Left).await;
+        let again = Intent::Join {
+            invite_code: b"again".to_vec(),
+        };
+        let mut bob_peer = Peer::of(&server, &bob, again).await;
+        alongside(&mut owner_peer, bob_peer.ready(general)).await;
+        owner_peer.send(general, "welcome").await;
+        alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    // A document has room for some 20 devices; most never connect here.
+    for _ in 0..4 {
+        let member = Person::new();
+        let phones: Vec<SigningKey> = (0..15).map(|_| SigningKey::generate()).collect();
+        let devices: Vec<&SigningKey> = [&member.device].into_iter().chain(&phones).collect();
+        let (mut raw, _) = Client::login(&server, &member).await;
+        let entry = raw.entry(&member.identity, join(&member, b"welcome")).await;
+        raw.submit(entry).await.unwrap();
+        let document = document_listing(&member, &devices, 2);
+        let list = Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document),
+        });
+        let entry = raw.entry(&member.identity, list).await;
+        raw.submit(entry).await.unwrap();
+    }
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let device = owner_peer.engine.device_key();
+    let package = meddler.claim(device).await;
+    for _ in 0..2 {
+        meddler.renew(general, device, &package, true).await;
+        pass(&mut owner_peer, &mut bob_peer, 1).await;
+    }
+    let before = owner_peer.double.commits;
+    for secs in [6, 60, 600, 3600] {
+        // Only the owner's clock: Bob would claim for the others again.
+        owner_peer.clock_ahead_ms += secs * 1000;
+        pass(&mut owner_peer, &mut bob_peer, 0).await;
+        bob_peer.send(general, "going on").await;
+    }
+    assert_eq!(owner_peer.double.commits, before);
+    assert!(!owner_peer.heard("going on"));
+
+    // What it held still opens what was said before, once it is in again.
+    let package = meddler.claim(device).await;
+    meddler.renew(general, device, &package, true).await;
+    pass(&mut owner_peer, &mut bob_peer, 1).await;
+    bob_peer.send(general, "in again").await;
+    alongside(&mut bob_peer, owner_peer.text(general, "in again")).await;
+}
+
 #[tokio::test]
 async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
     use comvoip_core::encryption::{Device, Readers};
