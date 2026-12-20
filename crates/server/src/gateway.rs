@@ -678,6 +678,58 @@ impl To {
 
 const COMMUNITY: To = To(0);
 
+/// Whether `response` to request `id` says that a copy waits for a place
+/// to start in.
+fn waits_for_place(id: u64, response: &WsMessage) -> bool {
+    let moving = pb::MoveState {
+        state: pb::move_state::State::Copying as i32,
+        space: 0,
+    };
+    let kept = pb::ReplicaState {
+        state: pb::replica_state::State::Copying as i32,
+        space: 0,
+    };
+    [Reply::MoveState(moving), Reply::ReplicaState(kept)]
+        .into_iter()
+        .any(|reply| To(0).reply(id, reply) == *response)
+}
+
+/// Answers that a copy waits, held back: apps ask again 2 seconds after
+/// each, for every conversation, so a person with hundreds would be asking
+/// all the time. Each waits `HELD_FOR`, and they go out `HELD_APART`.
+#[derive(Default)]
+struct HeldAnswers(std::collections::VecDeque<(tokio::time::Instant, WsMessage)>);
+
+const HELD_FOR: Duration = Duration::from_secs(4);
+const HELD_APART: Duration = Duration::from_millis(100);
+/// As many conversations as an account may have kept.
+const MAX_HELD: usize = 500;
+
+impl HeldAnswers {
+    /// Holds `answer` back, or returns it if too many are held.
+    fn hold(&mut self, answer: WsMessage) -> Option<WsMessage> {
+        if self.0.len() >= MAX_HELD {
+            return Some(answer);
+        }
+        let soonest = tokio::time::Instant::now() + HELD_FOR;
+        let due = self
+            .0
+            .back()
+            .map_or(soonest, |(last, _)| soonest.max(*last + HELD_APART));
+        self.0.push_back((due, answer));
+        None
+    }
+
+    /// The next answer, once it is due.
+    async fn due(&mut self) -> WsMessage {
+        let Some((due, _)) = self.0.front() else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(*due).await;
+        self.0.pop_front().expect("just seen").1
+    }
+}
+
 /// The `Ready` answering `identity`'s opening of the conversation
 /// `community`, on a connection or through a relay. A failover's split
 /// (the side that superseded this copy, or the losing side to carry)
@@ -907,6 +959,7 @@ async fn run(
     // back here.
     let (relayed, mut from_relays) = tokio::sync::mpsc::channel(crate::relay::QUEUE);
     let mut relays = crate::relay::Relays::new(app.clone(), session.clone(), relayed);
+    let mut held = HeldAnswers::default();
     loop {
         let due = assembly.as_ref().map(|a| a.due);
         tokio::select! {
@@ -1035,7 +1088,20 @@ async fn run(
                     }
                     _ => None,
                 };
+                let asks_for_copy = matches!(
+                    request.request,
+                    Some(Request::MoveSpace(_) | Request::KeepReplica(_))
+                );
+                let request_id = request.request_id;
                 let response = respond(&app, community, &session, ip, request).await;
+                let response = if asks_for_copy && waits_for_place(request_id, &response) {
+                    match held.hold(response) {
+                        Some(response) => response,
+                        None => continue,
+                    }
+                } else {
+                    response
+                };
                 if large.is_some() {
                     // A connection that stops reading gives back its share
                     // of the allowance by being closed.
@@ -1117,6 +1183,9 @@ async fn run(
             _ = resets.changed() => {
                 let _ = tx.send(WsMessage::Close(None)).await;
                 return Err("fan-out interrupted");
+            }
+            response = held.due() => {
+                tx.send(response).await.map_err(|_| "send failed")?;
             }
             // An upload in parts not finished in time lapses.
             () = async {

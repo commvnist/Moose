@@ -41,7 +41,7 @@ use tokio::task::{JoinError, JoinSet};
 use crate::community::Failure;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
-use crate::moves::{self, Copied, Copying, Source, Stage, Visit};
+use crate::moves::{self, Copied, Copying, Pace, Source, Stage, Visit};
 use crate::peer::{self, PullError};
 use crate::{App, failover};
 
@@ -53,7 +53,17 @@ const SETTLE: Duration = Duration::from_secs(10);
 /// Replicas one process pulls at once from one hub, and from a slow one.
 const FROM_ONE: usize = 4;
 const FROM_SLOW: usize = 1;
-/// How long a hub that answered slowly counts as slow.
+/// Replicas one process pulls at once of those charged to one account (a
+/// member's, or a network peer's), by how their hubs answered: so one
+/// person's many names for one slow server hold few places. Those of hubs
+/// not proven yet and of the slow are counted apart, and share the slow
+/// places.
+fn of_one(pace: Pace) -> usize {
+    if pace == Pace::Quick { 2 } else { 1 }
+}
+
+/// How long a hub that answered slowly counts as slow; it is proven quick
+/// again by its next visit after.
 const SLOW_FOR: Duration = Duration::from_secs(600);
 /// Spaces in one question to a hub.
 const HEADS_PAGE: usize = 100;
@@ -97,6 +107,8 @@ type Landing = Arc<std::sync::Mutex<HashSet<u64>>>;
 struct Followed {
     source: Source,
     copied: Copied,
+    /// The account it is charged to, or the network peer whose key that is.
+    account: Vec<u8>,
     /// When a pass took messages up to an id: ids up to the newest one
     /// older than `SETTLE` are checked against the hub's list.
     marks: VecDeque<(Instant, u64)>,
@@ -179,8 +191,8 @@ impl Hub {
         self.slow_since.is_some_and(|at| at.elapsed() < SLOW_FOR)
     }
 
-    /// Notes that the hub kept this server waiting for `waited`.
-    fn waited(&mut self, name: &Host, waited: Duration) {
+    /// Notes that hub `name` kept this server waiting for `waited`.
+    fn waited(&mut self, app: &App, name: &Host, waited: Duration) {
         if waited < moves::SLOW_AFTER {
             return;
         }
@@ -188,7 +200,18 @@ impl Hub {
             tracing::warn!(hub = %name, "a server whose conversations are copied here answers slowly; its copies wait for their own places, and the others go on");
         }
         self.slow_since = Some(Instant::now());
+        app.pulls.prove(name, false);
     }
+}
+
+/// What is pulled for one account.
+#[derive(Default)]
+struct Account {
+    pulling: HashMap<Pace, usize>,
+    /// The one file of theirs fetched at a time.
+    files: Option<Arc<Semaphore>>,
+    /// The hubs where one of theirs waits for another to end.
+    held_up: HashSet<Host>,
 }
 
 /// What a task of the follower's came to.
@@ -200,6 +223,13 @@ enum Done {
     Step(Option<Box<Followed>>, Duration),
 }
 
+/// What a task of the follower's is for.
+struct Task {
+    hub: Host,
+    /// The replica it pulls, the account that is charged to, and its pace.
+    pulls: Option<(u64, Vec<u8>, Pace)>,
+}
+
 /// What this process follows, and what it is doing for it.
 struct Follower {
     app: Arc<App>,
@@ -207,9 +237,9 @@ struct Follower {
     landing: Landing,
     followed: HashMap<u64, Followed>,
     hubs: HashMap<Host, Hub>,
+    accounts: HashMap<Vec<u8>, Account>,
     work: JoinSet<Done>,
-    /// The hub each task is for, and the replica it pulls.
-    tasks: HashMap<tokio::task::Id, (Host, Option<u64>)>,
+    tasks: HashMap<tokio::task::Id, Task>,
 }
 
 /// Follows every complete replica whose lease lapsed or is this process's,
@@ -221,6 +251,7 @@ pub async fn follow(app: Arc<App>) {
         landing: Landing::default(),
         followed: HashMap::new(),
         hubs: HashMap::new(),
+        accounts: HashMap::new(),
         work: JoinSet::new(),
         tasks: HashMap::new(),
     };
@@ -245,21 +276,25 @@ impl Follower {
         let app = self.app.clone();
         let app = &app;
         let token = self.token;
-        let pulled: HashSet<u64> = self.tasks.values().filter_map(|(_, id)| *id).collect();
+        let pulled: HashSet<u64> = self
+            .tasks
+            .values()
+            .filter_map(|t| t.pulls.as_ref().map(|(id, ..)| *id))
+            .collect();
         let followed = &mut self.followed;
         // Takes those whose lease lapsed, renews its own once a third of the
         // lease has passed, and reads the rest of its own as they are.
-        let claimed: Vec<(i64, String, i64, i64)> = sqlx::query_as(
+        let claimed: Vec<(i64, String, i64, i64, Vec<u8>)> = sqlx::query_as(
             "WITH taken AS (
                  UPDATE spaces SET copier = $1, progress_at = now()
                  WHERE replica AND NOT landed AND copied_at IS NOT NULL
                    AND (progress_at IS NULL
                         OR progress_at < now() - make_interval(
                                secs => CASE WHEN copier = $1 THEN $2 / 3 ELSE $2 END))
-                 RETURNING id, moved_from, moved_space, replica_checked)
-             SELECT id, moved_from, moved_space, replica_checked FROM taken
+                 RETURNING id, moved_from, moved_space, replica_checked, creator)
+             SELECT id, moved_from, moved_space, replica_checked, creator FROM taken
              UNION
-             SELECT id, moved_from, moved_space, replica_checked FROM spaces
+             SELECT id, moved_from, moved_space, replica_checked, creator FROM spaces
              WHERE replica AND NOT landed AND copied_at IS NOT NULL AND copier = $1",
         )
         .bind(token.as_slice())
@@ -277,7 +312,7 @@ impl Follower {
         let ids: BTreeSet<u64> = claimed.iter().map(|c| c.0 as u64).collect();
         // Another process took over one whose lease lapsed here.
         followed.retain(|id, _| ids.contains(id));
-        for (id, from, space, checked) in claimed {
+        for (id, from, space, checked, account) in claimed {
             let id = id as u64;
             let Ok(from) = Host::parse(&from) else {
                 tracing::error!(space = id, "a replica follows a bad domain; left alone");
@@ -319,6 +354,7 @@ impl Follower {
                     marks: VecDeque::from([(now, copied.messages_after)]),
                     source,
                     copied,
+                    account,
                     checked: checked as u64,
                     counted_at: now,
                     fetched_at: now,
@@ -374,7 +410,8 @@ impl Follower {
                     let heads = peer::pull(&app, &to, &path, PULL_TIMEOUT, 1 << 20).await;
                     Done::Heads(page, heads, asked.elapsed())
                 });
-                self.tasks.insert(task.id(), (name.clone(), None));
+                let hub = name.clone();
+                self.tasks.insert(task.id(), Task { hub, pulls: None });
             }
         }
         Ok(())
@@ -386,31 +423,59 @@ impl Follower {
             Ok((id, _)) => *id,
             Err(e) => e.id(),
         };
-        let Some((name, pulled)) = self.tasks.remove(&id) else {
+        let Some(Task { hub: name, pulls }) = self.tasks.remove(&id) else {
             return;
         };
+        let app = self.app.clone();
         let hub = self.hubs.entry(name.clone()).or_default();
-        match pulled {
-            Some(_) => hub.pulling -= 1,
+        // The hubs where something may be due now.
+        let mut next = HashSet::from([name.clone()]);
+        match &pulls {
+            Some((_, account, pace)) => {
+                hub.pulling -= 1;
+                next.extend(self.ended(account, *pace));
+            }
             None => hub.asking -= 1,
         }
+        let hub = self.hubs.entry(name.clone()).or_default();
         match done {
             Ok((_, Done::Heads(page, heads, waited))) => {
-                hub.waited(&name, waited);
+                hub.waited(&app, &name, waited);
                 self.heads(&name, &page, heads).await;
             }
             Ok((_, Done::Step(kept, waited))) => {
-                hub.waited(&name, waited);
+                hub.waited(&app, &name, waited);
                 if let Some(f) = kept {
+                    if waited < moves::SLOW_AFTER && f.failures == 0 && !hub.slow() {
+                        app.pulls.prove(&name, true);
+                    }
                     self.followed.insert(f.source.id, *f);
                 }
             }
             // Read back from what is stored, at the next claim.
             Err(e) => {
-                tracing::error!(error = %e, hub = %name, space = pulled, "following a replica stopped; taken up again in a second");
+                tracing::error!(error = %e, hub = %name, space = pulls.map(|(id, ..)| id), "following a replica stopped; taken up again in a second");
             }
         }
-        self.pull(&name);
+        for name in next {
+            self.pull(&name);
+        }
+    }
+
+    /// Notes that a pull for `account` at `pace` ended: the hubs where
+    /// another of theirs waited for one to.
+    fn ended(&mut self, account: &[u8], pace: Pace) -> HashSet<Host> {
+        let Some(theirs) = self.accounts.get_mut(account) else {
+            return HashSet::new();
+        };
+        if let Some(n) = theirs.pulling.get_mut(&pace) {
+            *n -= 1;
+        }
+        let held_up = std::mem::take(&mut theirs.held_up);
+        if held_up.is_empty() && theirs.pulling.values().all(|n| *n == 0) {
+            self.accounts.remove(account);
+        }
+        held_up
     }
 
     /// Notes what hub `name` answered about the heads of `ids`, and which
@@ -454,33 +519,55 @@ impl Follower {
         }
     }
 
-    /// Starts pulling what is due from hub `name`, within its places.
+    /// Starts pulling what is due from hub `name`, within its places and
+    /// those of the accounts it is charged to.
     fn pull(&mut self, name: &Host) {
         let Some(hub) = self.hubs.get_mut(name) else {
             return;
         };
-        let slow = hub.slow();
-        while hub.pulling < if slow { FROM_SLOW } else { FROM_ONE } {
+        let (pace, places) = if hub.slow() {
+            (Pace::Slow, FROM_SLOW)
+        } else if self.app.pulls.proven(name) {
+            (Pace::Quick, FROM_ONE)
+        } else {
+            (Pace::New, FROM_SLOW)
+        };
+        for _ in 0..hub.due.len() {
+            if hub.pulling >= places {
+                return;
+            }
             let Some(id) = hub.due.pop_front() else {
                 return;
             };
-            let Some(mut f) = self.followed.remove(&id) else {
+            let Some(f) = self.followed.get(&id) else {
                 continue;
             };
+            let account = self.accounts.entry(f.account.clone()).or_default();
+            let pulling = account.pulling.entry(pace).or_default();
+            if *pulling >= of_one(pace) {
+                account.held_up.insert(name.clone());
+                hub.due.push_back(id);
+                continue;
+            }
+            *pulling += 1;
+            let one = |files: &mut Option<Arc<Semaphore>>| {
+                files
+                    .get_or_insert_with(|| Arc::new(Semaphore::new(1)))
+                    .clone()
+            };
+            let visit = Visit::new(pace, vec![one(&mut hub.files), one(&mut account.files)]);
+            let mut f = self.followed.remove(&id).expect("just found");
             f.due = false;
-            let files = hub
-                .files
-                .get_or_insert_with(|| Arc::new(Semaphore::new(1)))
-                .clone();
-            let visit = Visit::new(slow, files);
             f.source.visit = Some(visit.clone());
+            let pulls = Some((id, f.account.clone(), pace));
             let (app, landing) = (self.app.clone(), self.landing.clone());
             let task = self.work.spawn(async move {
                 let kept = step(&app, &landing, f).await;
                 Done::Step(kept.map(Box::new), visit.waited())
             });
             hub.pulling += 1;
-            self.tasks.insert(task.id(), (name.clone(), Some(id)));
+            let hub = name.clone();
+            self.tasks.insert(task.id(), Task { hub, pulls });
         }
     }
 }

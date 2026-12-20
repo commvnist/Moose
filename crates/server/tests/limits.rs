@@ -532,6 +532,151 @@ async fn slow_and_endless_servers_never_hold_up_copies_from_another() {
     }
 }
 
+/// A machine that answers for any name: how far its conversations got at
+/// once, and nothing else in time. Its address.
+async fn silent() -> SocketAddr {
+    use axum::extract::Query;
+    use comvoip_proto::Message as _;
+    let heads = |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+        let head = |s: &str| pb::PeerHead {
+            space: s.parse().unwrap(),
+            log_head: 1_000,
+            messages_through: 1_000,
+            ..Default::default()
+        };
+        let heads = q["spaces"].split(',').map(head).collect();
+        pb::PeerHeads { heads }.encode_to_vec()
+    };
+    let app = axum::Router::new()
+        .route("/v1/peer/heads", axum::routing::get(heads))
+        .fallback(|| tokio::time::sleep(Duration::from_secs(120)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    at
+}
+
+/// a.example, c.example, and b.example, which finds `names` names (w0.example and so
+/// on) at [`silent`]; and a conversation on a.example, which b.example keeps
+/// a copy of, with its id there.
+async fn with_silent(names: usize) -> (Vec<TestServer>, Conversation, u64) {
+    let at = silent().await;
+    let all = servers_each(&["a.example", "b.example", "c.example"], |n, _, c| {
+        for k in (0..names).filter(|_| n == 1) {
+            let name = Host::parse(&format!("w{k}.example")).unwrap();
+            let url = format!("http://{at}").parse().unwrap();
+            c.peer_origins.insert(name, url);
+        }
+    })
+    .await;
+    let good = conversation(&all[0], pb::SpaceKind::Group).await;
+    let mut bob = at_home(&all[1], &good.bob, "bob@b.example").await;
+    let copy = until_kept(&mut bob, "a.example", good.space, &good.root).await;
+    (all, good, copy)
+}
+
+/// Has `server` keep conversation `id` from w`name`.example as it keeps
+/// `like`, charged to `creator` if given, its copy complete or not.
+async fn copied_from(
+    server: &TestServer,
+    name: usize,
+    id: i64,
+    like: u64,
+    creator: Option<&Person>,
+    complete: bool,
+) {
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, replica, moved_from, moved_space,
+                             moved_root, copied_at)
+         SELECT $1, coalesce($4, creator), kind, false, true, $2, $1, moved_root,
+                CASE WHEN $5 THEN now() END
+         FROM spaces WHERE id = $3",
+    )
+    .bind(id)
+    .bind(format!("w{name}.example"))
+    .bind(like as i64)
+    .bind(creator.map(|c| c.id().as_bytes().to_vec()))
+    .bind(complete)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT $1, sequence, hash, entry FROM governance_log WHERE space = $2",
+    )
+    .bind(id)
+    .bind(like as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn many_names_of_one_machine_never_hold_up_copies_from_another() {
+    let (all, good, copy) = with_silent(40).await;
+    let (a, b) = (&all[0], &all[1]);
+    for name in 0..40 {
+        for n in 0..4 {
+            copied_from(b, name, (1_000 + name * 10 + n) as i64, copy, None, true).await;
+        }
+    }
+    // As they are found, and as they prove slow.
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let id = message(a, &good).await;
+        let stored = Instant::now();
+        until("the message reaching its copy", || async {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
+            )
+            .bind(copy as i64)
+            .bind(id)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+        })
+        .await;
+        let took = stored.elapsed();
+        assert!(took < Duration::from_secs(4), "a message took {took:?}");
+    }
+}
+
+#[tokio::test]
+async fn first_copies_from_silent_servers_leave_their_places_to_others() {
+    let (all, _, copy) = with_silent(4).await;
+    let (b, c) = (&all[1], &all[2]);
+    let people: Vec<Person> = (0..4).map(|_| Person::new()).collect();
+    for (name, person) in people.iter().enumerate() {
+        copied_from(b, name, 1_000 + name as i64, copy, Some(person), false).await;
+    }
+    comvoip_server::moves::sweep(&b.app).await.unwrap();
+    assert_eq!(b.app.copies.available_permits(), 0);
+    let other = conversation(c, pb::SpaceKind::Group).await;
+    let mut carol = at_home(b, &other.bob, "carol@b.example").await;
+    let waits = Request::KeepReplica(pb::KeepReplica {
+        from: "c.example".into(),
+        space: other.space,
+        root_hash: other.root.clone(),
+    });
+    let asked = Instant::now();
+    loop {
+        carol.space = 0;
+        let sent = Instant::now();
+        let Reply::ReplicaState(s) = carol.request(waits.clone()).await.unwrap() else {
+            panic!("not how far the copy got");
+        };
+        if s.state == pb::replica_state::State::Ready as i32 {
+            break;
+        }
+        // While it waits for a place, its app asks every few seconds only.
+        if s.space == 0 {
+            assert!(sent.elapsed() > Duration::from_secs(3));
+        }
+        assert!(asked.elapsed() < Duration::from_secs(60), "still waiting");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 async fn strangers_never_hold_the_copy_places_of_people_here() {
     use axum::extract::{Query, State};

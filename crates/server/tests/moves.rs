@@ -651,6 +651,35 @@ async fn a_copy_whose_log_is_too_many_bytes_is_refused() {
     assert_eq!(copies, 0);
 }
 
+/// An old hub that answers everything but one file doesn't hold its copy
+/// open here, and with it a copy place, for longer than one that is silent.
+#[tokio::test]
+async fn a_copy_whose_old_hub_never_gives_a_file_is_given_up() {
+    let all = servers_with(&[A, B], |c| c.move_wait = Duration::from_secs(3)).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let file = a.app.config.media_dir.join("07".repeat(16));
+    std::fs::write(file, [7]).unwrap();
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM spaces WHERE moved_from IS NOT NULL")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+        > 0
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the copy wasn't given up within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// A copy answered for as complete whose old hub then stops answering is
 /// kept, in case the move it let through names it, and is dropped once
 /// the old hub, which deletes its own copy a week after a move, has had a
