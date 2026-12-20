@@ -4668,3 +4668,68 @@ async fn a_sealed_deletion_pays_as_a_reader_and_only_for_a_message_it_takes_back
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::SendSignedIn);
 }
+
+/// Its row stays only under a report, which a repeat that pays nothing must
+/// not tell.
+#[tokio::test]
+async fn a_repeat_without_tokens_doesnt_tell_that_a_deleted_message_is_reported() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let wanted = [(Class::Send, channel, 3), (Class::Control, channel, 2)];
+    let (answer, mut tokens) = fetch_tokens(&mut client, &wanted).await;
+    let (send, control) = (tokens.remove(0), tokens.remove(0));
+    let base = pb::SendMessage {
+        channel,
+        epoch: group.epoch(),
+        envelope: vec![1; 100],
+        ..Default::default()
+    };
+    let text = |n: u8, payment| {
+        Request::SendMessage(pb::SendMessage {
+            send_id: vec![n; 16],
+            delete_tag: comvoip_core::deletion::tag(&[n; 32]).to_vec(),
+            payment,
+            ..base.clone()
+        })
+    };
+    let mut refused = Vec::new();
+    let mut reported = 0;
+    for n in [1u8, 2] {
+        let at = usize::from(n) - 1;
+        let paid = text(n, Some(payment(&answer, &send[at..=at])));
+        let Reply::MessageAccepted(stored) = sealed(&server, paid).await.unwrap() else {
+            panic!("not accepted");
+        };
+        if n == 1 {
+            reported = stored.id;
+            sqlx::query(
+                "INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)",
+            )
+            .bind(channel as i64)
+            .bind(stored.id as i64)
+            .bind(comvoip_server::gateway::now_seconds() as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        }
+        let deletion = pb::SendMessage {
+            deletes: vec![pb::Deletion {
+                id: stored.id,
+                secret: vec![n; 32],
+            }],
+            payment: Some(payment(&answer, &control[at..=at])),
+            ..base.clone()
+        };
+        sealed(&server, Request::SendMessage(deletion))
+            .await
+            .unwrap();
+        let err = sealed(&server, text(n, None)).await.unwrap_err();
+        refused.push((code(&err), err.message));
+    }
+    assert_eq!(refused[0], refused[1]);
+    let paid = text(1, Some(payment(&answer, &send[2..3])));
+    let Reply::MessageAccepted(again) = sealed(&server, paid).await.unwrap() else {
+        panic!("not accepted");
+    };
+    assert_eq!((again.id, again.deleted), (reported, vec![reported]));
+}

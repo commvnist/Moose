@@ -1423,8 +1423,12 @@ impl Delivery {
         community.catch_up().await?;
         // A retry of a message stored before is answered before its tokens
         // and its sender's rights are looked at, which may have changed
-        // since: it is stored once, and not called refused.
-        if let Some(accepted) = self.sent_before(community, &sender_device, m).await? {
+        // since: it is stored once, and not called refused. Not a sealed one
+        // deleted since: its row stays only under a report or a thread,
+        // which whoever hasn't paid isn't told.
+        if let Some(accepted) = self.sent_before(community, &sender_device, m).await?
+            && (matches!(sender, Sender::Signed(_)) || !accepted.deleted.contains(&accepted.id))
+        {
             return Ok(accepted);
         }
         let paid = match sender {
@@ -1432,9 +1436,6 @@ impl Delivery {
             // Any reader may take back their own, also while timed out or in
             // slow mode: CONTROL tokens say no more than that.
             Sender::Sealed(tokens) if !m.deletes.is_empty() => {
-                if let Some(accepted) = self.sent_before(community, &sender_device, m).await? {
-                    return Ok(accepted);
-                }
                 Some(self.paid_deletion(tokens, community, m, now).await?)
             }
             Sender::Sealed(tokens) => {
