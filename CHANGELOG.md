@@ -117,6 +117,10 @@ doesn't exist.
 - **When a server can't do something, the app says what to do next.** In a
   few places it showed only a number, such as "The server answered 429",
   and waits were given in seconds even where they took hours.
+- **A conversation copied to another server no longer loses files** when
+  the copy is interrupted or the server is short of room. Missing files are
+  fetched later, and a conversation doesn't move to a copy that still lacks
+  some.
 
 ### Security
 
@@ -152,6 +156,10 @@ doesn't exist.
 - **An account stays signed in on at most 50 devices and browsers.** Past
   that, the one unused longest is signed out, first among those that
   aren't in your list of devices.
+- **Someone without an account on a server can no longer use up another
+  member's allowance for copies there.** The app also gets a file from the
+  conversation it belongs to now, even when another one lists the same
+  file.
 
 ### Upgrade and operation notes
 
