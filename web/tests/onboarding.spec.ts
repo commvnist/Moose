@@ -503,6 +503,27 @@ function kept(page: Page) {
   );
 }
 
+/// The size of the sealed record of what was written in the page's browser
+/// and not sent, 0 for none: it grows as a message is added.
+function writtenBytes(page: Page) {
+  return page.evaluate(
+    () =>
+      new Promise<number>((done, fail) => {
+        const request = indexedDB.open("comvoip");
+        request.onerror = () => fail(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const record = db.transaction("kv").objectStore("kv").get("drafts");
+          record.onsuccess = () => {
+            db.close();
+            done((record.result as { data: ArrayBuffer } | undefined)?.data.byteLength ?? 0);
+          };
+          record.onerror = () => fail(record.error);
+        };
+      }),
+  );
+}
+
 /// How many messages the page's browser keeps (sealed) for `where`: a
 /// community's host, or a conversation's key; for every place without it.
 function keptMessages(page: Page, where?: string) {
@@ -3485,8 +3506,11 @@ test.describe.serial("a community from its setup link", () => {
     // goes once: the same words twice are two messages.
     const going = log(page).locator(".message.pending", { hasText: "back on Monday" });
     for (const n of [1, 2]) {
+      const before = await writtenBytes(page);
       await send(page, "back on Monday");
       await expect(going).toHaveCount(n);
+      // Shown before it is stored, which a reload must wait for.
+      await expect.poll(() => writtenBytes(page)).toBeGreaterThan(before);
     }
     await page.reload();
     await expect(going).toHaveCount(2, { timeout: 30_000 });
@@ -3503,9 +3527,11 @@ test.describe.serial("a community from its setup link", () => {
     await context.setOffline(true);
     await page.reload(); // a connection already open stays so
     await expect(page.getByText("You're offline. Messages go when you're back.")).toBeVisible({ timeout: 30_000 });
+    const before = await writtenBytes(page);
     await send(page, "the hall is booked");
     const booked = log(page).locator(".message", { hasText: "the hall is booked" });
     await expect(booked).toHaveCount(1);
+    await expect.poll(() => writtenBytes(page)).toBeGreaterThan(before);
     await other.getByRole("button", { name: "Add emoji" }).click();
     await other.getByRole("button", { name: "thumbs up", exact: true }).first().click();
     await page.reload();
