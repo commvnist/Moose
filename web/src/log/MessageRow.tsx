@@ -60,8 +60,9 @@ export interface RowProps {
   name: string;
   /// The sender's address, whose profile picture shows.
   address?: string;
-  /// Marks a message a webhook posted, or one a bot sent.
-  mark?: "webhook" | "bot";
+  /// Marks a message a webhook posted, one a bot sent, or one from someone
+  /// no longer here.
+  mark?: "webhook" | "bot" | "former";
   /// The member who relayed a webhook's post.
   relayedBy?: string;
   /// The bot a slash command went to, by name.
@@ -203,6 +204,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
               </>
             )}
             {mark === "bot" && <span className="badge">Bot</span>}
+            {mark === "former" && <small className="muted">no longer here</small>}
             {when}
           </div>
         )}

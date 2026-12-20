@@ -223,6 +223,15 @@ pub fn show(key: Option<&NamesKey>, field: Field, plain: &str, sealed: &[u8]) ->
         .unwrap_or_else(|| PLACEHOLDER.to_owned())
 }
 
+/// A nickname as last set, plain or sealed; empty when it can't be read.
+pub fn open_nickname(key: Option<&NamesKey>, plain: &str, sealed: &[u8]) -> String {
+    if sealed.is_empty() {
+        return plain.to_owned();
+    }
+    key.and_then(|key| open_text(key, Field::Nickname, sealed))
+        .unwrap_or_default()
+}
+
 /// `community` with every name as [`show`] gives it, opened with `key`
 /// where the log names that key.
 pub fn shown(community: &Community, key: Option<&NamesKey>) -> Community {

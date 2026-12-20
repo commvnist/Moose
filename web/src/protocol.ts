@@ -563,6 +563,9 @@ export interface Member {
   bot: { commands: BotCommand[]; grants: ChannelGrant[]; reads: number[] } | null;
 }
 
+/// What is known of someone who left a community.
+export type Former = Pick<Member, "identity" | "address" | "name" | "nickname">;
+
 /// A conversation's text channel, as far as this account reads it: one
 /// taken out of it may view no channel, but reads what its devices kept.
 export function conversationChannel(view: View | null): Channel | null {
@@ -830,6 +833,9 @@ export interface Screen {
   connection: Connection;
   view: View | null;
   messages: Record<number, ChatMessage[]>;
+  /// Those who wrote or are named in the messages and are no longer
+  /// members, as last known, by id.
+  former: Record<string, Former>;
   /// Each channel's unread messages, for channels that have any.
   badges: Record<number, Badge>;
   /// Messages fetched by id for a channel's pins, beside its pages.

@@ -465,35 +465,63 @@ fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
     Some(document.identity_key)
 }
 
-/// Adds to `names` the display name each identity has in `entries`,
-/// later entries winning, so members who left are still named. The log
-/// was verified as it was applied, so entries are only decoded here.
-pub fn add_names(names: &mut HashMap<Vec<u8>, String>, entries: &[Signed]) {
+/// What the log last called someone.
+#[derive(Default)]
+pub struct Named {
+    pub name: String,
+    pub address: String,
+    /// The address is a member key's: the name says nothing.
+    pub member_key: bool,
+    /// The nickname they had, plain or sealed under the names key.
+    pub nickname: String,
+    pub sealed_nickname: Vec<u8>,
+}
+
+/// By identity key.
+pub type Names = HashMap<Vec<u8>, Named>;
+
+/// Adds to `names` what each identity is called in `entries`, later
+/// entries winning, so members who left are still named. The log was
+/// verified as it was applied, so entries are only decoded here.
+pub fn add_names(names: &mut Names, entries: &[Signed]) {
     for signed in entries {
         let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
             continue;
         };
-        if let Some(Change::AddBot(pb::AddBot {
-            card: Some(card), ..
-        })) = &entry.change
-            && let Ok(card) = pb::BotCard::decode(card.body.as_slice())
-            && let Some(d) = card
-                .identity_document
-                .and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok())
-        {
-            names.insert(d.identity_key, card.name);
-            continue;
-        }
-        let document = match entry.change {
-            Some(Change::Found(f)) => f.owner_document,
-            Some(Change::Join(j)) => j.identity_document,
-            Some(Change::UpdateIdentity(u)) => u.document,
-            Some(Change::RotateIdentity(r)) => r.new_document,
-            _ => None,
+        let (document, card) = match entry.change {
+            Some(Change::SetNickname(n)) => {
+                if let Some(named) = names.get_mut(&n.member) {
+                    named.nickname = n.nickname;
+                    named.sealed_nickname = n.sealed_nickname;
+                }
+                continue;
+            }
+            Some(Change::AddBot(b)) => {
+                let Some(card) = b
+                    .card
+                    .and_then(|c| pb::BotCard::decode(c.body.as_slice()).ok())
+                else {
+                    continue;
+                };
+                (card.identity_document, Some(card.name))
+            }
+            // Nobody keeps a nickname over leaving and joining again.
+            Some(Change::Join(j)) => {
+                names.remove(&entry.author);
+                (j.identity_document, None)
+            }
+            Some(Change::Found(f)) => (f.owner_document, None),
+            Some(Change::UpdateIdentity(u)) => (u.document, None),
+            Some(Change::RotateIdentity(r)) => (r.new_document, None),
+            _ => continue,
         };
         if let Some(d) = document.and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok())
         {
-            names.insert(d.identity_key, d.display_name);
+            let named = names.entry(d.identity_key).or_default();
+            named.name = card.unwrap_or(d.display_name);
+            named.member_key = comvoip_core::address::Address::parse(&d.address)
+                .is_ok_and(|a| comvoip_core::member::is_member_address(&a));
+            named.address = d.address;
         }
     }
 }
@@ -502,7 +530,7 @@ pub fn add_names(names: &mut HashMap<Vec<u8>, String>, entries: &[Signed]) {
 /// time, kind, target?, targetName?}]`, `kind` the change's name and
 /// `target` the member it acts on, named by `names` (see [`names`]).
 /// The log was verified as it was applied, so entries are only decoded.
-pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
+pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
     log.iter()
         .rev()
         .take(AUDIT_ENTRIES)
@@ -553,15 +581,73 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
             let mut v = json!({
                 "sequence": entry.sequence,
                 "author": hex(&author),
-                "authorName": names.get(author.as_bytes().as_slice()),
+                "authorName": names.get(author.as_bytes().as_slice()).map(|n| &n.name),
                 "time": entry.created_at,
                 "kind": kind,
             });
             if let Some(target) = target.and_then(|t| PublicKey::from_bytes(&t).ok()) {
                 v["target"] = json!(hex(&target));
-                v["targetName"] = json!(names.get(target.as_bytes().as_slice()));
+                v["targetName"] = json!(names.get(target.as_bytes().as_slice()).map(|n| &n.name));
             }
             Some(v)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn someone_banned_keeps_the_name_and_nickname_the_log_last_gave_them() {
+        let document = |name: &str| {
+            Some(Signed {
+                body: pb::IdentityDocument {
+                    identity_key: vec![7; 32],
+                    display_name: name.into(),
+                    address: "bo@a.example".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+                ..Default::default()
+            })
+        };
+        let entry = |change| Signed {
+            body: CommunityEntry {
+                author: vec![7; 32],
+                change: Some(change),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        let join = || {
+            entry(Change::Join(pb::Join {
+                identity_document: document("Bo"),
+                ..Default::default()
+            }))
+        };
+        let mut names = Names::new();
+        let log = [
+            join(),
+            entry(Change::SetNickname(pb::SetNickname {
+                member: vec![7; 32],
+                nickname: "Captain".into(),
+                ..Default::default()
+            })),
+            entry(Change::UpdateIdentity(pb::UpdateIdentity {
+                document: document("Bob"),
+            })),
+            entry(Change::Ban(pb::Ban {
+                member: vec![7; 32],
+                ..Default::default()
+            })),
+        ];
+        add_names(&mut names, &log);
+        let bo = &names[[7; 32].as_slice()];
+        assert_eq!((bo.name.as_str(), bo.nickname.as_str()), ("Bob", "Captain"));
+
+        add_names(&mut names, &[join()]);
+        assert_eq!(names[[7; 32].as_slice()].nickname, "");
+    }
 }

@@ -115,6 +115,7 @@ import type {
   KeyChange,
   LinkPreview,
   LockState,
+  Former,
   Member,
   PendingMessage,
   Role,
@@ -1690,6 +1691,12 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const channel =
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  // With those no longer here, whose messages keep their names.
+  const left = JSON.stringify(screen.former);
+  const everyone = useMemo(() => {
+    const people = Object.entries(JSON.parse(left) as Screen["former"]);
+    return new Map([...people.map(([id, p]) => [id, former(id, p)] as const), ...members]);
+  }, [members, left]);
   useIncomingSound(screen.messages, screen.view?.me, channel?.id ?? null);
   useViewing(screen.host, channel?.id ?? null);
   const showChannel = (id: number) => {
@@ -1890,7 +1897,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             channel={channel}
             screen={screen}
             where={screen.host}
-            members={members}
+            members={everyone}
             roles={community.roles}
             me={screen.view?.me}
             reportAs={screen.view?.me}
@@ -2108,15 +2115,15 @@ function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
 }
 
-/// Someone who was in a conversation, by what this device last knew.
-function former(id: string, p: { name: string; address?: string }): Member {
+/// Someone who was here, by what this device last knew.
+function former(id: string, p: Partial<Former> & { name: string }): Member {
   return {
     id,
-    identity: id,
+    identity: p.identity ?? id,
     memberKey: false,
     name: p.name,
     address: p.address ?? "",
-    nickname: "",
+    nickname: p.nickname ?? "",
     owner: false,
     roles: [],
     timeoutUntil: 0,

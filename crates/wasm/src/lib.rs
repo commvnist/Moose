@@ -148,6 +148,12 @@ fn err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
+/// What a member key is called until its profile arrives: "Member" and its
+/// key's first characters, from its address.
+fn member_name(address: &str) -> String {
+    format!("Member {}", address.get(2..8).unwrap_or_default())
+}
+
 fn hex(key: &PublicKey) -> String {
     key.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1048,9 +1054,9 @@ impl PasswordRegistration {
 #[wasm_bindgen]
 pub struct Session {
     engine: Engine,
-    /// Display names from the log (see [`manage::add_names`]), and how
-    /// many entries they cover, read on from there as the log grows.
-    names: std::cell::RefCell<(usize, std::collections::HashMap<Vec<u8>, String>)>,
+    /// Names from the log (see [`manage::add_names`]), and how many
+    /// entries they cover, read on from there as the log grows.
+    names: std::cell::RefCell<(usize, manage::Names)>,
 }
 
 #[wasm_bindgen]
@@ -1379,9 +1385,54 @@ impl Session {
         Ok(self.engine.is_set_up(&intent_of(intent)?.0))
     }
 
-    /// Display names from the log, read on from where the last call
-    /// stopped.
-    fn names(&self) -> std::cell::Ref<'_, std::collections::HashMap<Vec<u8>, String>> {
+    /// What the log last called each of `ids` (a JSON list of hex
+    /// identities) that isn't a member now: `{id: {identity, address, name,
+    /// nickname}}`, without those it never named. A member key's name is in
+    /// the profile its messages carry, so someone who joined later has it
+    /// from those; until then it is named as [`Session::view`] names it.
+    pub fn former(&self, ids: &str) -> Result<String, JsError> {
+        let ids: Vec<String> =
+            serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON list"))?;
+        let names = self.names();
+        let mut people = serde_json::Map::new();
+        for id in ids {
+            let Some(key) = manage::key_hex(&id)
+                .ok()
+                .and_then(|b| PublicKey::from_bytes(&b).ok())
+            else {
+                continue;
+            };
+            let Some(named) = names.get(key.as_bytes().as_slice()) else {
+                continue;
+            };
+            let nickname = comvoip_core::names::open_nickname(
+                self.engine.names_key().as_ref(),
+                &named.nickname,
+                &named.sealed_nickname,
+            );
+            let (identity, address, name) = match self.engine.member_profile(&key) {
+                Some(d) => (
+                    hex(&d.identity_key),
+                    d.address.to_string(),
+                    d.display_name.clone(),
+                ),
+                None if named.member_key => (
+                    id.clone(),
+                    named.address.clone(),
+                    member_name(&named.address),
+                ),
+                None => (id.clone(), named.address.clone(), named.name.clone()),
+            };
+            people.insert(
+                id,
+                json!({"identity": identity, "address": address, "name": name, "nickname": nickname}),
+            );
+        }
+        Ok(Value::Object(people).to_string())
+    }
+
+    /// Names from the log, read on from where the last call stopped.
+    fn names(&self) -> std::cell::Ref<'_, manage::Names> {
         {
             let log = self.engine.log();
             let mut names = self.names.borrow_mut();
@@ -2056,8 +2107,7 @@ impl Session {
                     let member_key = comvoip_core::member::is_member_address(&own.address);
                     let document = behind.unwrap_or(own);
                     let name = if member_key && behind.is_none() {
-                        let key = own.address.name();
-                        format!("Member {}", &key[2..key.len().min(8)])
+                        member_name(own.address.name())
                     } else {
                         document.display_name.clone()
                     };
@@ -2085,7 +2135,7 @@ impl Session {
                 .map(|(id, reason)| {
                     json!({
                         "id": hex(id),
-                        "name": names.get(id.as_bytes().as_slice()),
+                        "name": names.get(id.as_bytes().as_slice()).map(|n| &n.name),
                         "reason": reason,
                     })
                 })

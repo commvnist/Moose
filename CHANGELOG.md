@@ -224,6 +224,9 @@ doesn't exist.
   downloaded and your settings are checked with it.
 - **People notice less of an update.** Caddy gets its new file first and then
   holds requests for the moment the server is away, instead of failing them.
+- **People who left or were removed keep their names** on the messages they
+  wrote, marked "no longer here", also for those who join later. They were
+  shown as "Someone".
 
 ### Fixed
 

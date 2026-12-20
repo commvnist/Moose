@@ -89,6 +89,7 @@ import type {
   CustomEmoji,
   LinkPreview,
   ConversationScreen,
+  Former,
   Envelope,
   FileInfo,
   FriendRequest,
@@ -483,6 +484,7 @@ function emptyScreen(host: string): Screen {
     connection: "connecting",
     view: null,
     messages: {},
+    former: {},
     badges: {},
     loaded: {},
     pins: {},
@@ -1814,6 +1816,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   if (c.community) c.community.screen.view = screen.view;
   showKept(c.host, c);
   judgeHeld(c);
+  nameFormer(c);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept?.intent) {
     // In: no session is made from the intent again, so neither are the
@@ -3238,6 +3241,38 @@ function notifySettings(): SavedNotify | null {
   return (saved.notify ??= { on: false, text: true, levels: {}, push: null, tokens: {} });
 }
 
+/// The session `k`'s messages go through: a community's may be at another
+/// server.
+function sessionIn(k: Keeper): Session | null {
+  return "community" in k ? engineOf(k as Conn) : k.session;
+}
+
+/// Who `id` was in `k`, as last known, where they aren't a member now.
+function formerOf(k: Keeper, id: string): Former | undefined {
+  const session = sessionIn(k);
+  if (!session) return undefined;
+  return (JSON.parse(session.former(JSON.stringify([id]))) as Record<string, Former>)[id];
+}
+
+/// Names on `c`'s screen those its messages are from or name who are no
+/// longer members, as its log and their own messages last named them.
+/// Nothing is asked of the server for it.
+function nameFormer(c: Conn) {
+  const community = c.screen.view?.community;
+  const engine = engineOf(c);
+  if (!community || !engine) return;
+  const here = new Set(community.members.map((m) => m.id));
+  const missing = new Set<string>();
+  const add = (id: string) => id && !here.has(id) && missing.add(id);
+  for (const lists of [c.screen.messages, c.screen.loaded]) {
+    for (const m of Object.values(lists).flat()) {
+      add(m.sender);
+      if (m.text.includes("<@")) for (const [, id] of m.text.matchAll(/<@([0-9a-f]{64})>/g)) add(id);
+    }
+  }
+  c.screen.former = missing.size > 0 ? (JSON.parse(engine.former(JSON.stringify([...missing]))) as Screen["former"]) : {};
+}
+
 /// Asks the page to show a notification for message `m` at `place`, when
 /// notifications are on, the message is new and from someone else, and
 /// the place's level asks for it: every message of a conversation, and in
@@ -3255,7 +3290,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   if (level === "mentions" && !mention) return;
   const community = view.community;
   const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
-  const who = members.get(m.sender);
+  const who = members.get(m.sender) ?? formerOf(k, m.sender);
   const sender = who ? who.nickname || who.name : "Someone";
   let heading: string;
   if (conversation) {
@@ -3271,7 +3306,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   const text = plain(m.text, true)
     .replace(/<@&(\d+)>/g, (_, id: string) => `@${roles.get(Number(id))?.name ?? "role"}`)
     .replace(/<@([0-9a-f]{64})>/g, (_, id: string) => {
-      const x = members.get(id);
+      const x = members.get(id) ?? formerOf(k, id);
       return `@${x ? x.nickname || x.name : "someone"}`;
     });
   const files = m.attachments.length;
