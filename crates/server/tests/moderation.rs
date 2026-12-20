@@ -667,3 +667,201 @@ async fn a_reported_message_its_sender_deletes_is_hidden_and_kept_until_the_repo
     owner_client.ok(close).await.unwrap();
     assert!(!ids(&server).await.contains(&message));
 }
+
+#[tokio::test]
+async fn one_who_may_not_send_gets_a_deletion_stored_only_for_a_message_of_theirs_it_takes_back() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, alice, mut alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let mut placed = Vec::new();
+    for m in [tagged([1; 32]), tagged([2; 32]), Default::default()] {
+        placed.push(alice_client.place(channel, epoch, m).await.unwrap().id);
+    }
+    let [first, second, sealed_old] = placed[..] else {
+        unreachable!()
+    };
+    // Sent sealed by an app from before 0.7: no one can show it is theirs.
+    sqlx::query("UPDATE messages SET sender_device = '' WHERE id = $1")
+        .bind(sealed_old as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let timeout = Change::Timeout(pb::Timeout {
+        member: alice.identity.public().to_vec(),
+        until: comvoip_server::gateway::now_seconds() + 3600,
+        ..Default::default()
+    });
+    owner_client.submit_change(&owner.identity, timeout).await;
+    let before = ids(&server).await;
+    for id in [4_000_000, sealed_old] {
+        let err = alice_client
+            .delete(channel, epoch, id, [1; 32])
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), ErrorCode::NotPermitted);
+    }
+    assert_eq!(ids(&server).await, before);
+
+    let gone = alice_client
+        .delete(channel, epoch, first, [1; 32])
+        .await
+        .unwrap();
+    assert_eq!(gone.deleted, [first]);
+    let err = alice_client
+        .delete(channel, epoch, first, [1; 32])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+
+    // Two at once for one message: one deletion, not two texts.
+    let (mut beside, _) = Client::login(&server, &alice).await;
+    let stored = ids(&server).await.len();
+    let (a, b) = tokio::join!(
+        alice_client.delete(channel, epoch, second, [2; 32]),
+        beside.delete(channel, epoch, second, [2; 32])
+    );
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    assert_eq!(ids(&server).await.len(), stored);
+}
+
+#[tokio::test]
+async fn a_secret_deletes_no_message_another_members_device_sent() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let message = owner_client
+        .place(channel, epoch, tagged([1; 32]))
+        .await
+        .unwrap()
+        .id;
+    let err = alice
+        .delete(channel, epoch, message, [1; 32])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert!(ids(&server).await.contains(&message));
+}
+
+#[tokio::test]
+async fn deleting_a_text_doesnt_end_the_wait_of_slow_mode() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 3600).await;
+    let text = alice
+        .place(channel, epoch, tagged([1; 32]))
+        .await
+        .unwrap()
+        .id;
+    alice.delete(channel, epoch, text, [1; 32]).await.unwrap();
+    let err = alice
+        .place(channel, epoch, tagged([2; 32]))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::RateLimited);
+    // Nor does a deletion that takes nothing back get past it.
+    let err = alice
+        .delete(channel, epoch, text, [1; 32])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::RateLimited);
+}
+
+#[tokio::test]
+async fn a_report_and_a_deletion_at_once_leave_the_evidence_or_no_report() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, alice, mut alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    for (person, client) in [(&owner, &mut owner_client), (&alice, &mut alice_client)] {
+        client.ok(set_key(person, &person.device)).await.unwrap();
+    }
+    // As many reports as one member files in an hour.
+    for round in 0..10u8 {
+        let secret = [round; 32];
+        let message = alice_client
+            .place(channel, epoch, tagged(secret))
+            .await
+            .unwrap()
+            .id;
+        let report = async {
+            tokio::time::sleep(std::time::Duration::from_micros(u64::from(round) * 300)).await;
+            owner_client.report(channel, message, &[&owner]).await
+        };
+        let (deleted, reported) =
+            tokio::join!(alice_client.delete(channel, epoch, message, secret), report);
+        deleted.unwrap();
+        let left: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT envelope FROM messages WHERE id = $1")
+                .bind(message as i64)
+                .fetch_optional(&server.pool)
+                .await
+                .unwrap();
+        match reported {
+            Ok(()) => assert_eq!(left.expect("the evidence"), [7; 32]),
+            Err(e) => {
+                assert_eq!(code(&e), ErrorCode::NotFound);
+                assert_eq!(left, None);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_messages_files_leave_the_disk_unless_it_is_reported_and_no_others_do() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let now = comvoip_server::gateway::now_seconds();
+    let dir = server.app.config.media_dir.clone();
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let file = |n: u8| dir.join(format!("{n:02x}").repeat(16));
+    sqlx::query("UPDATE media_usage SET bytes = 1000")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let mut messages = vec![];
+    for n in 1..=4u8 {
+        let id = owner_client
+            .place(channel, epoch, tagged([n; 32]))
+            .await
+            .unwrap()
+            .id;
+        messages.push(id);
+        sqlx::query(
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                                read_hash, complete, message, attached_at, created_at)
+             VALUES ($1, 0, $2, $3, 10, $3, 0, $3, true, $4, $5, $5)",
+        )
+        .bind(vec![n; 16])
+        .bind(channel as i64)
+        .bind(vec![n; 32])
+        .bind(id as i64)
+        .bind(now as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        tokio::fs::write(file(n), b"0123456789").await.unwrap();
+    }
+    // The second roots a thread with a reply, the third is reported, and
+    // the fourth stays.
+    let reply = pb::SendMessage {
+        thread: messages[1],
+        ..tagged([50; 32])
+    };
+    alice.place(channel, epoch, reply).await.unwrap();
+    sqlx::query("INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)")
+        .bind(channel as i64)
+        .bind(messages[2] as i64)
+        .bind(now as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for n in 1..=3u8 {
+        owner_client
+            .delete(channel, epoch, messages[usize::from(n) - 1], [n; 32])
+            .await
+            .unwrap();
+    }
+    server.app.media.sweep(now).await.unwrap();
+    let there = [1, 2, 3, 4].map(|n| file(n).exists());
+    assert_eq!(there, [false, false, true, true]);
+}

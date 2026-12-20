@@ -6799,6 +6799,7 @@ impl Engine {
                         before: 0,
                         limit: HISTORY_PAGE,
                         deleted_roots: true,
+                        ..Default::default()
                     }),
                 );
                 self.ask_pins(channel, 0, 1);
@@ -7544,6 +7545,7 @@ impl Engine {
                             before: 0,
                             limit: HISTORY_PAGE,
                             deleted_roots: true,
+                            ..Default::default()
                         }),
                     );
                     // Pin lists sealed before this device's keys open now too.

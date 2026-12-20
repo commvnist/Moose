@@ -4562,3 +4562,109 @@ async fn a_sealed_upload_is_attached_and_removed_only_with_its_attach_secret() {
         .unwrap();
     assert!(removed);
 }
+
+#[tokio::test]
+async fn a_sealed_deletion_pays_as_a_reader_and_only_for_a_message_it_takes_back() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let tagged = |secret: [u8; 32]| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 100],
+        delete_tag: comvoip_core::deletion::tag(&secret).to_vec(),
+        ..Default::default()
+    };
+    let deletion = |id: u64, secret: [u8; 32], payment| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![2; 100],
+            deletes: vec![pb::Deletion {
+                id,
+                secret: secret.to_vec(),
+            }],
+            payment: Some(payment),
+            ..Default::default()
+        })
+    };
+    let Reply::MessageAccepted(signed) = client
+        .request(Request::SendMessage(tagged([9; 32])))
+        .await
+        .unwrap()
+    else {
+        panic!("not accepted");
+    };
+    let (answer, mut tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 3)]).await;
+    let send = tokens.remove(0);
+    let mut hidden = Vec::new();
+    for (n, token) in [1u8, 2].into_iter().zip(&send) {
+        let m = pb::SendMessage {
+            payment: Some(payment(&answer, std::slice::from_ref(token))),
+            ..tagged([n; 32])
+        };
+        let Reply::MessageAccepted(a) = sealed(&server, Request::SendMessage(m)).await.unwrap()
+        else {
+            panic!("not accepted");
+        };
+        hidden.push(a.id);
+    }
+
+    // Slow mode, where a sealed text is refused, lets one that takes a
+    // message back through.
+    client
+        .submit_change(
+            &owner.identity,
+            Change::EditChannel(pb::EditChannel {
+                channel,
+                slowmode_seconds: Some(3600),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let (answer, mut tokens) = fetch_tokens(
+        &mut client,
+        &[(Class::Control, channel, 4), (Class::Send, channel, 1)],
+    )
+    .await;
+    let (control, send) = (tokens.remove(0), tokens.remove(0));
+    let pay = |n: usize| payment(&answer, &control[n..=n]);
+    let Reply::MessageAccepted(gone) = sealed(&server, deletion(hidden[0], [1; 32], pay(0)))
+        .await
+        .unwrap()
+    else {
+        panic!("not accepted");
+    };
+    assert_eq!(gone.deleted, [hidden[0]]);
+    let devices: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT sender_device FROM messages WHERE deletes IS NOT NULL")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(devices, [Vec::<u8>::new()]);
+
+    // One that takes nothing back is a text, which the tokens of a reader
+    // don't pay for, nor those of a sender in slow mode.
+    let err = sealed(&server, deletion(hidden[0], [1; 32], pay(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+    let err = sealed(
+        &server,
+        deletion(hidden[0], [1; 32], payment(&answer, &send)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let (a, b) = tokio::join!(
+        sealed(&server, deletion(hidden[1], [2; 32], pay(1))),
+        sealed(&server, deletion(hidden[1], [2; 32], pay(2)))
+    );
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+
+    // Whose device the server knows, only that member deletes.
+    let err = sealed(&server, deletion(signed.id, [9; 32], pay(3)))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+}

@@ -494,6 +494,13 @@ message SendMessage {
   // shown to be the sender's. Such a message may come from any reader,
   // passes slow mode, wakes nobody, and shows nothing but the deletion.
   // MALFORMED with `control`, `pins`, `webhook_post` or attachments.
+  //
+  // One that takes back nothing of its sender's that was still here is a
+  // text like any other: its sender must be allowed to send, and slow mode
+  // holds it. Sealed, CONTROL tokens pay for a deletion that takes
+  // something back; ALREADY_DONE when it would take back nothing, which
+  // SEND tokens pay for. SEND_SIGNED_IN when the server knows which device
+  // sent one named: only that device's member deletes it, signed in.
   repeated Deletion deletes = 61;
 }
 
@@ -585,6 +592,12 @@ message GetHistory {
   // Also the roots their senders deleted whose threads have replies
   // (StoredMessage.deleted_hash). Apps before 0.7 can't show them.
   bool deleted_roots = 60;
+  // Only deletions (StoredMessage.deletion) of the channel and all its
+  // threads, with ids above `after`, oldest first; `before` and the other
+  // filters are ignored. A server from before 0.7 ignores this and answers
+  // the channel's newest page.
+  bool deletions = 61;
+  uint64 after = 62;
 }
 
 message Messages {

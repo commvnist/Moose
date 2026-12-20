@@ -32,6 +32,11 @@ const MAX_LISTED_ENVELOPES: usize = 4 << 20;
 /// Days an open report is kept before it is removed unclosed.
 const KEPT_DAYS: i64 = 30;
 
+/// In SQL: the message row `m` is held for a report, whose evidence it is,
+/// though its sender deleted it ([`crate::delivery::clear_deleted`]).
+pub(crate) const HELD: &str =
+    "EXISTS (SELECT 1 FROM reports r WHERE r.space = m.space AND r.message = m.id)";
+
 pub struct Reports {
     pool: PgPool,
     events: Arc<Events>,
