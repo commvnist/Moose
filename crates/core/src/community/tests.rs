@@ -2543,6 +2543,83 @@ fn a_conversation_takes_no_verification_level() {
     assert_eq!(log.state.verification, Verification::None);
 }
 
+/// All of a group's members may hold Manage Server, to name it. What else
+/// that right sets in a community is refused in a conversation where an
+/// entry is made, and still replays from a log that holds it.
+#[test]
+fn a_conversation_takes_a_name_and_no_other_setting() {
+    let rule = pb::AutomodRule {
+        name: "r".into(),
+        trigger: Some(pb::automod_rule::Trigger::Keywords(pb::Keywords {
+            terms: vec!["spam".into()],
+            allow: vec![],
+        })),
+        ..Default::default()
+    };
+    let settings = [
+        pb::SetCommunity {
+            retention_days: Some(1),
+            ..Default::default()
+        },
+        pb::SetCommunity {
+            join_policy: Some(pb::JoinPolicy::Open as i32),
+            ..Default::default()
+        },
+        pb::SetCommunity {
+            icon: Some(vec![1; 32]),
+            ..Default::default()
+        },
+        pb::SetCommunity {
+            automod: Some(pb::AutomodRules { rules: vec![rule] }),
+            ..Default::default()
+        },
+        // One beside a name too.
+        pb::SetCommunity {
+            name: Some("Hike".into()),
+            retention_days: Some(1),
+            ..Default::default()
+        },
+    ];
+    for kind in [pb::SpaceKind::Group, pb::SpaceKind::Direct] {
+        let owner = Person::new();
+        let mut log = Log::found_kind(&owner, kind);
+        for names in [
+            pb::SetCommunity {
+                name: Some("Hike".into()),
+                ..Default::default()
+            },
+            pb::SetCommunity {
+                name: Some("…".into()),
+                sealed_name: Some(vec![1; 40]),
+                ..Default::default()
+            },
+            pb::SetCommunity {
+                names_key_id: Some(vec![1; 16]),
+                ..Default::default()
+            },
+        ] {
+            let signed = log.next(&owner.key, PbChange::SetCommunity(names));
+            assert_eq!(log.state.check_new(&signed), Ok(()));
+        }
+        for setting in &settings {
+            let signed = log.next(&owner.key, PbChange::SetCommunity(setting.clone()));
+            assert!(log.state.check_new(&signed).is_err(), "{setting:?}");
+            log.state.apply(&signed).unwrap();
+            log.entries.push(signed);
+        }
+        let replayed = Community::replay(&log.entries).unwrap();
+        assert_eq!(replayed.head_hash, log.state.head_hash);
+        assert_eq!(replayed.retention_days, 1);
+    }
+    // A community's settings are taken as before.
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    for setting in settings {
+        let signed = log.next(&owner.key, PbChange::SetCommunity(setting));
+        assert_eq!(log.state.check_new(&signed), Ok(()));
+    }
+}
+
 // -- Bots -------------------------------------------------------------------
 
 const SEND: Permissions = Permissions::SEND_MESSAGES;

@@ -261,7 +261,7 @@ export function EditProfile({
             {error}
           </p>
         )}
-        <div className="row">
+        <div className="actions">
           <button type="button" onClick={onClose} disabled={busy}>
             Cancel
           </button>
@@ -338,7 +338,7 @@ export function NewRecoveryKey({
             {error}
           </p>
         )}
-        <div className="row">
+        <div className="actions">
           <button type="button" onClick={onClose} disabled={busy}>
             Cancel
           </button>

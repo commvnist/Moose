@@ -938,9 +938,26 @@ async fn an_entry_signed_by_another_or_long_ago_is_added_only_with_a_members_vou
     let sequence = dave_client.head().await.sequence + 1;
     let relay = vouch(&carol, &root, sequence, &entry_hash(&joining));
     assert_eq!(
-        code(&dave_client.relay(joining, relay).await.unwrap_err()),
+        code(&dave_client.relay(joining.clone(), relay).await.unwrap_err()),
         ErrorCode::NotPermitted
     );
+
+    // A member's vouch adds it. It is old, so the key packages carol's
+    // device has here, published since, stay.
+    sqlx::query("INSERT INTO key_packages (space, device_key, package) VALUES (0, $1, $2)")
+        .bind(carol.device.public().to_vec())
+        .bind(vec![1u8])
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let relay = vouch(&alice, &root, sequence, &entry_hash(&joining));
+    alice_client.relay(joining, relay).await.unwrap();
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM key_packages WHERE device_key = $1")
+        .bind(carol.device.public().to_vec())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
 }
 
 #[tokio::test]

@@ -1100,6 +1100,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Create channel" }).last().click();
     await owner.getByRole("button", { name: "Edit #chess" }).click();
     await owner.getByRole("combobox", { name: "Category" }).selectOption({ label: "Projects" });
+    await owner.getByRole("button", { name: "Save changes" }).click();
     await screen(owner, "4c-channel");
     await owner.getByRole("button", { name: "Close" }).click();
     const projects = (page: Page) =>
@@ -1491,7 +1492,7 @@ test.describe.serial("a community from its setup link", () => {
     const join = owner.getByRole("dialog", { name: "Join a server" });
     await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
-    await join.getByRole("button", { name: "Not now" }).click();
+    await join.getByRole("button", { name: "Cancel" }).click();
     await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
   });
 
@@ -1506,7 +1507,7 @@ test.describe.serial("a community from its setup link", () => {
     const join = owner.getByRole("dialog", { name: "Join Go club" });
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
-    await join.getByRole("button", { name: "Not now" }).click();
+    await join.getByRole("button", { name: "Cancel" }).click();
     await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
   });
 
@@ -1523,7 +1524,7 @@ test.describe.serial("a community from its setup link", () => {
     const join = owner.getByRole("dialog", { name: "Join a server" });
     await expect(join.getByRole("alert")).toContainText("That invite link is incomplete");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
-    await join.getByRole("button", { name: "Not now" }).click();
+    await join.getByRole("button", { name: "Cancel" }).click();
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
@@ -1539,7 +1540,7 @@ test.describe.serial("a community from its setup link", () => {
     await exhaustSignIns();
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("Slow down", { timeout: 30_000 });
-    await join.getByRole("button", { name: "Not now" }).click();
+    await join.getByRole("button", { name: "Cancel" }).click();
     await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
   });
 
@@ -1695,7 +1696,7 @@ test.describe.serial("a community from its setup link", () => {
     const join = erin.getByRole("dialog", { name: "Join Go club" });
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
-    await join.getByRole("button", { name: "Not now" }).click();
+    await join.getByRole("button", { name: "Cancel" }).click();
     await beaChats.getByRole("button", { name: /^Erin/ }).click();
     await beaBox.fill("still talking after your refused join");
     await beaBox.press("Enter");
@@ -3949,7 +3950,7 @@ test("a device keeps showing what it received after the server that hosted it is
     await expect(gone.getByRole("button")).toHaveCount(0);
     const box = bob.getByRole("textbox", { name: "Message Alice" });
     await expect(box).toBeDisabled();
-    await expect(box).toHaveAttribute("placeholder", "Read-only: its server is gone");
+    await expect(box).toHaveAttribute("placeholder", "Its server is gone");
     await screen(bob, "13-conversation-gone");
     // Her community shows what he saw there: what was taken back while he
     // was online is gone, and what was taken back after is as he saw it.
@@ -5292,7 +5293,7 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     const recoveryOf = () => sql(`SELECT encode(i.recovery_key, 'hex') FROM identities i JOIN home_accounts a USING (identity_key) WHERE a.name = 'bob'`);
     const pinned = recoveryOf();
     let bobSettings = await settings(bob);
-    await bobSettings.getByRole("button", { name: "New recovery key…" }).click();
+    await bobSettings.getByRole("button", { name: "Replace recovery key…" }).click();
     let replace = bob.getByRole("dialog", { name: "New recovery key" });
     await expect(replace.getByText("This device still has your current recovery key")).toBeVisible();
     await replace.getByRole("button", { name: "Make a new recovery key" }).click();
@@ -5305,7 +5306,7 @@ test("someone makes an account by open sign-up with a password, a friend sees th
 
     // Now it asks for the current key, and the replaced one opens nothing.
     bobSettings = await settings(bob);
-    await bobSettings.getByRole("button", { name: "New recovery key…" }).click();
+    await bobSettings.getByRole("button", { name: "Replace recovery key…" }).click();
     replace = bob.getByRole("dialog", { name: "New recovery key" });
     await replace.getByLabel("Your current recovery key").fill(firstRecovery);
     await replace.getByRole("button", { name: "Make a new recovery key" }).click();
@@ -6077,6 +6078,7 @@ test("moderators set automod and slow mode, members report a message, and modera
     await ada.getByRole("button", { name: "Close" }).click();
     await ada.getByRole("button", { name: "Edit #general" }).click();
     await ada.getByLabel("Slow mode").selectOption({ label: "1 minute" });
+    await ada.getByRole("button", { name: "Save changes" }).click();
     await ada.getByRole("button", { name: "Close" }).click();
 
     // Ben's app refuses the text the rule matches, then holds him to slow mode.

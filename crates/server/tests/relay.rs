@@ -506,6 +506,19 @@ async fn a_newer_stream_for_a_device_and_conversation_ends_the_older() {
         }
     }
     assert_eq!(connections(), Some(1));
+    // It ends once its key packages are dropped, its member having joined
+    // again from another device: the device opens it anew and publishes.
+    let events = &a.app.events;
+    events.devices_rejoined(space + 1, bob, vec![chat.bob.device.public()]);
+    events.devices_rejoined(space, chat.alice.id(), vec![chat.bob.device.public()]);
+    let quiet = tokio::time::timeout(Duration::from_secs(1), newest.chunk()).await;
+    assert!(quiet.is_err(), "ended by another space's or person's");
+    events.devices_rejoined(space, bob, vec![chat.bob.device.public()]);
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_)) = newest.chunk().await {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream still open after 5 s");
 }
 
 /// A home relays a conversation only for its members: another of its

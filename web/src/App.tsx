@@ -52,6 +52,7 @@ import {
   mayManage,
   slowmodeText,
   type Community,
+  Setting,
 } from "./Manage";
 import {
   ChevronLeftIcon,
@@ -104,13 +105,13 @@ import {
   emojiMap,
   useEmojiLibrary,
 } from "./MessageParts";
-import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
+import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
 import { MentionText, mentionNames,
   mentionsShown, mentionOptions, useMentions } from "./mentions";
 import { NotificationSettings, useNotifications, useOpenedFor } from "./notify";
-import { MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
+import { conversationChannel, GROUP_SIZE, MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, topLevel } from "./threads";
 import type {
   Admission,
@@ -222,6 +223,9 @@ export function App() {
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
+  // The page was opened with an account here already: one made or signed in
+  // to on an invite page joins with that invite itself.
+  const [arrived, setArrived] = useState(false);
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
 
@@ -240,6 +244,7 @@ export function App() {
           return;
         }
         setAccount(r.account);
+        setArrived(r.account);
         if (!r.account) {
           void client
             .request<boolean>({ op: "signupOpen" })
@@ -285,6 +290,7 @@ export function App() {
         onOpen={(opened) => {
           setLocked(null);
           setAccount(opened);
+          setArrived(opened);
         }}
       />
     );
@@ -337,7 +343,8 @@ export function App() {
     return (
       <Shell
         screen={screen}
-        join={here.page === "join" ? here : null}
+        join={here.page === "join" ? here : here.page === "invite" && arrived ? { host: location.host, code: here.code } : null}
+        hosted={here.page === "invite"}
         link={here.page === "link" ? here.link : null}
       />
     );
@@ -404,15 +411,16 @@ export function App() {
         </p>
       )}
       <h2>Already have an account here?</h2>
-      <SignIn onDone={() => setAccount(true)} />
+      <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
     </Centered>
   );
 }
 
 /// Signs this browser in to an account whose home is this server, by
 /// passkey or by name and password. From an invite page, `inviteCode`
-/// joins that invite's community once signed in.
-function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: string }) {
+/// joins that invite's community once signed in. `second` when the screen
+/// has another main button.
+function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode?: string; second?: boolean }) {
   const [linkingHere, setLinkingHere] = useState(false);
   // The password form first, as accounts are made with a password first;
   // a passkey where this browser likely has one.
@@ -477,7 +485,7 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
   if (!password) {
     return (
       <div className="stack sign-in">
-        <button className="primary" onClick={() => void withPasskey()} disabled={busy !== null}>
+        <button className={second ? "wide" : "primary"} onClick={() => void withPasskey()} disabled={busy !== null}>
           {busy ?? "Sign in with your passkey"}
         </button>
         {error && (
@@ -521,7 +529,7 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
           {error}
         </p>
       )}
-      <button className="primary" type="submit" disabled={busy !== null || !name.trim() || !secret}>
+      <button className={second ? "wide" : "primary"} type="submit" disabled={busy !== null || !name.trim() || !secret}>
         {busy ?? "Sign in"}
       </button>
       {passkeyOffered && busy === null && (
@@ -1222,6 +1230,17 @@ function startMove(host: string): boolean {
   return true;
 }
 
+/// How a dialog ends once it has nothing left to ask.
+function Done({ onClose }: { onClose: () => void }) {
+  return (
+    <div className="actions">
+      <button type="button" className="primary" onClick={onClose}>
+        Done
+      </button>
+    </div>
+  );
+}
+
 /// Moving this account to another server whose community it belongs to.
 function MoveHome({ address, servers, onClose }: { address: string; servers: ServerTab[]; onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
@@ -1242,9 +1261,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
     return (
       <Dialog title="Move home" onClose={onClose}>
         <p role="status">Your account moved. It's {address} now.</p>
-        <button className="primary" onClick={onClose}>
-          Done
-        </button>
+        <Done onClose={onClose} />
       </Dialog>
     );
   }
@@ -1434,15 +1451,27 @@ function useCallSounds() {
 function Shell({
   screen,
   join,
+  hosted,
   link,
 }: {
   screen: Screen;
   join: { host: string; code: string } | null;
+  /// `join` is this server's own invite page, which an account already in
+  /// that community, or not yet known not to be, opens as its app.
+  hosted: boolean;
   link: string | null;
 }) {
   const [joining, setJoining] = useState(join);
+  // Join was pressed: the dialog stays until the join is answered.
+  const [taken, setTaken] = useState(false);
+  const invited = hosted && joining ? screen.servers.find((s) => s.host === invitedTo(joining.host, joining.code)) : undefined;
   const [adding, setAdding] = useState(false);
   const [linkingFrom, setLinkingFrom] = useState(link);
+  useEffect(() => {
+    // Not before the server says so: an account taken out while the app
+    // was closed still counts as a member here until then.
+    if (invited?.confirmed && !taken) setJoining(null);
+  }, [invited?.confirmed, taken]);
   useUnreadSound(screen);
   useCallSounds();
   const inCall = useCall().call !== null;
@@ -1460,12 +1489,13 @@ function Shell({
       {screen.atHome && screen.home ? (
         <Home home={screen.home} screen={screen} />
       ) : (
-        <Chat key={screen.host} screen={screen} />
+        <Chat key={screen.host} screen={screen} onJoin={() => setAdding(true)} />
       )}
-      {joining && (
+      {joining && (!invited || invited.out !== null || taken) && (
         <JoinDialog
           host={joining.host}
           code={joining.code}
+          onJoin={() => setTaken(true)}
           onClose={() => setJoining(null)}
         />
       )}
@@ -1571,16 +1601,21 @@ function AddServer({ onClose }: { onClose: () => void }) {
             {error}
           </p>
         )}
-        <button className="primary" type="submit" disabled={!link.trim()}>
-          Continue
-        </button>
+        <div className="actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={!link.trim()}>
+            Continue
+          </button>
+        </div>
       </form>
     </Dialog>
   );
 }
 
 /// An invite's community, and joining it with this account.
-function JoinDialog({ host, code, onClose }: { host: string; code: string; onClose: () => void }) {
+function JoinDialog({ host, code, onJoin, onClose }: { host: string; code: string; onJoin?: () => void; onClose: () => void }) {
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
@@ -1591,6 +1626,7 @@ function JoinDialog({ host, code, onClose }: { host: string; code: string; onClo
       .catch((e: Error) => setError(e.message));
   }, [host, code]);
   async function join() {
+    onJoin?.();
     setWorking(true);
     setError(null);
     try {
@@ -1601,8 +1637,12 @@ function JoinDialog({ host, code, onClose }: { host: string; code: string; onClo
       setError((e as Error).message);
     }
   }
+  function cancel() {
+    if (working) void client.request({ op: "cancelJoin", host, inviteCode: code });
+    onClose();
+  }
   return (
-    <Dialog title={preview ? `Join ${preview.name}` : "Join a server"} onClose={onClose}>
+    <Dialog title={preview ? `Join ${preview.name}` : "Join a server"} onClose={cancel}>
       <div className="stack">
         {preview && (
           <p className="muted">
@@ -1617,8 +1657,8 @@ function JoinDialog({ host, code, onClose }: { host: string; code: string; onClo
             {error}
           </p>
         )}
-        <div className="row end">
-          <button onClick={onClose}>Not now</button>
+        <div className="actions">
+          <button onClick={cancel}>Cancel</button>
           <button className="primary" onClick={() => void join()} disabled={!preview || working}>
             {working ? "Joining…" : preview ? `Join ${preview.name}` : "Join"}
           </button>
@@ -1662,7 +1702,64 @@ type Open =
   | { dialog: "report"; message: ChatMessage; name: string }
   | null;
 
-function Chat({ screen }: { screen: Screen }) {
+/// Why this account isn't in the community shown, and how to come back.
+function OutOfCommunity({
+  screen,
+  tab,
+  onJoin,
+}: {
+  screen: Screen;
+  tab: ServerTab;
+  onJoin: () => void;
+}) {
+  const name = screen.view?.community?.name;
+  const about = {
+    left: "You left this community. You can come back with an invite link.",
+    removed: "You were removed from this community. To come back, ask someone in it for an invite link.",
+    banned: "You were banned from this community. No invite link works until someone who manages it lifts the ban.",
+    out: "You're out of this community. To come back, ask someone in it for an invite link.",
+    never: "To join it, ask someone in it for an invite link.",
+  };
+  const title = tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
+  return (
+    <Centered>
+      <Logo />
+      <h1>{title}</h1>
+      <p className="muted">{about[tab.out!]}</p>
+      {screen.notice && (
+        <p className="error" role="alert">
+          {screen.notice}
+        </p>
+      )}
+      <div className="row">
+        {!tab.home && <RemoveServer host={screen.host} name={name ?? serverName(screen.host)} />}
+        {tab.out !== "banned" && (
+          <button className="primary" onClick={onJoin}>
+            Use an invite link…
+          </button>
+        )}
+      </div>
+    </Centered>
+  );
+}
+
+/// Takes a server that isn't the account's home off the list of every device.
+function RemoveServer({ host, name }: { host: string; name: string }) {
+  return (
+    <button
+      className="danger"
+      onClick={() => {
+        if (confirm(`Remove ${name} from your servers? The messages your devices kept of it are deleted.`)) {
+          void client.request({ op: "forget", host });
+        }
+      }}
+    >
+      Remove from your servers
+    </button>
+  );
+}
+
+function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const [open, setOpen] = useState<Open>(null);
   const community = screen.view?.community ?? null;
   const manageChannels = community ? can(community.permissions, P.manageChannels) : false;
@@ -1707,13 +1804,15 @@ function Chat({ screen }: { screen: Screen }) {
         <h1>This server can't be opened</h1>
         <p className="error">{screen.halted}</p>
         {!home && (
-          <button className="primary" onClick={() => void client.request({ op: "forget", host: screen.host })}>
-            Remove it from your servers
-          </button>
+          <div className="row">
+            <RemoveServer host={screen.host} name={serverName(screen.host)} />
+          </div>
         )}
       </Centered>
     );
   }
+  const tab = screen.servers.find((s) => s.host === screen.host);
+  if (tab?.out) return <OutOfCommunity screen={screen} tab={tab} onJoin={onJoin} />;
   if (!community) {
     return (
       <Centered>
@@ -1721,23 +1820,6 @@ function Chat({ screen }: { screen: Screen }) {
           {screen.connection === "online" ? "Loading your community…" : "Connecting…"}
         </p>
         {screen.notice && <p className="error">{screen.notice}</p>}
-      </Centered>
-    );
-  }
-  const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
-  if (screen.view?.removed) {
-    return (
-      <Centered>
-        <Logo />
-        <h1>You're no longer in {community.name}</h1>
-        <p className="muted">
-          You were removed from this community. To come back, ask someone in it for a new invite link.
-        </p>
-        {!home && (
-          <button className="primary" onClick={() => void client.request({ op: "forget", host: screen.host })}>
-            Remove it from your servers
-          </button>
-        )}
       </Centered>
     );
   }
@@ -1758,7 +1840,7 @@ function Chat({ screen }: { screen: Screen }) {
             <button
               className="icon-button"
               onClick={() => {
-                if (confirm(`Leave ${community.name}? You can come back with an invite.`)) void client.request({ op: "leave" });
+                if (confirm(`Leave ${community.name}? You can come back with an invite, but the messages your devices kept of it are deleted.`)) void client.request({ op: "leave" });
               }}
               aria-label={`Leave ${community.name}`}
               title="Leave community"
@@ -1767,35 +1849,62 @@ function Chat({ screen }: { screen: Screen }) {
             </button>
           )}
         </header>
-        {community.moderates && (
-          <div className="sidebar-actions">
-            <button className="invite" onClick={() => setOpen({ dialog: "reports" })}>
-              <FlagIcon size={16} />
-              Reports{screen.reports?.length ? ` (${screen.reports.length})` : ""}
-            </button>
-          </div>
-        )}
-        {(can(community.permissions, P.createInvite) || manageChannels) && (
-          <div className="sidebar-actions">
+        {(can(community.permissions, P.createInvite) || community.moderates) && (
+          <ul className="sidebar-actions">
             {can(community.permissions, P.createInvite) && (
-              <button className="invite" onClick={() => setOpen({ dialog: "invite" })}>
-                <UsersIcon size={16} />
-                Invite people
-              </button>
-            )}
-            {manageChannels && (
-              <>
-                <button className="icon-button" onClick={() => setOpen({ dialog: "createChannel", category: null })} aria-label="Create channel" title="Create channel">
-                  <PlusIcon size={16} />
+              <li className="channel-row">
+                <button className="channel" onClick={() => setOpen({ dialog: "invite" })}>
+                  <span className="sigil" aria-hidden="true">
+                    <UsersIcon size={16} />
+                  </span>
+                  <span className="channel-name">Invite people</span>
                 </button>
-                <button className="icon-button" onClick={() => setOpen({ dialog: "createCategory" })} aria-label="Create category" title="Create category">
-                  <FolderPlusIcon size={16} />
-                </button>
-              </>
+              </li>
             )}
-          </div>
+            {community.moderates && (
+              <li className="channel-row">
+                <button className={screen.reports?.length ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "reports" })}>
+                  <span className="sigil" aria-hidden="true">
+                    <FlagIcon size={16} />
+                  </span>
+                  <span className="channel-name">Reports</span>
+                  {!!screen.reports?.length && (
+                    <>
+                      <span className="visually-hidden">{` (${screen.reports.length})`}</span>
+                      <Count n={screen.reports.length} />
+                    </>
+                  )}
+                </button>
+              </li>
+            )}
+          </ul>
         )}
         <nav aria-label="Channels">
+          {(manageChannels || groups[0]?.id === null) && (
+            <h3 className="category">
+              <span>Channels</span>
+              {manageChannels && (
+                <span className="row-actions">
+                  <button
+                    className="icon-button small"
+                    onClick={() => setOpen({ dialog: "createChannel", category: null })}
+                    aria-label="Create channel"
+                    title="Create channel"
+                  >
+                    <PlusIcon size={16} />
+                  </button>
+                  <button
+                    className="icon-button small"
+                    onClick={() => setOpen({ dialog: "createCategory" })}
+                    aria-label="Create category"
+                    title="Create category"
+                  >
+                    <FolderPlusIcon size={16} />
+                  </button>
+                </span>
+              )}
+            </h3>
+          )}
           {groups.map((g) => (
             <section key={g.id ?? "loose"}>
               {g.name && g.id !== null && (
@@ -1809,7 +1918,7 @@ function Chat({ screen }: { screen: Screen }) {
                         aria-label={`Create channel in ${g.name}`}
                         title="Create channel"
                       >
-                        <PlusIcon size={14} />
+                        <PlusIcon size={16} />
                       </button>
                       <button
                         className="icon-button small"
@@ -2060,12 +2169,12 @@ function MemberList({
                     <Avatar name={label(m)} address={m.address} />
                     <MemberName member={m} />
                     <VerifiedBadge identity={m.id} contacts={contacts} />
-                    {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
                     {m.owner && (
                       <span className="badge" title="Owner">
                         owner
                       </span>
                     )}
+                    {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
                   </button>
                 </li>
               );
@@ -2099,6 +2208,26 @@ function MemberName({ member }: { member: Member }) {
 
 function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
+}
+
+/// Someone who was in a conversation, by what this device last knew.
+function former(id: string, p: { name: string; address?: string }): Member {
+  return {
+    id,
+    identity: id,
+    memberKey: false,
+    name: p.name,
+    address: p.address ?? "",
+    nickname: "",
+    owner: false,
+    roles: [],
+    timeoutUntil: 0,
+    online: false,
+    joinedAt: 0,
+    unverified: false,
+    former: true,
+    bot: null,
+  };
 }
 
 /// A person's picture where their profile has one, else their initial on
@@ -2194,13 +2323,14 @@ function CallButton({
     <span className="call-start">
       {joining && !call.mine && <span className="call-status">Call in progress</span>}
       <button
+        className={joining ? undefined : "icon-button"}
         disabled={!channel.canConnect}
-        title={channel.canConnect ? undefined : "You can't call in this conversation"}
-        aria-label={joining ? "Join the call" : undefined}
+        title={channel.canConnect ? (joining ? undefined : "Call") : "You can't call in this conversation"}
+        aria-label={joining ? "Join the call" : "Call"}
         onClick={() => void calls.join(conversation, channel.id, title, channel)}
       >
-        <PhoneIcon size={16} />
-        {joining ? "Join" : "Call"}
+        <PhoneIcon size={joining ? 16 : 18} />
+        {joining && "Join"}
       </button>
     </span>
   );
@@ -2442,10 +2572,18 @@ function MemberProfile({ member }: { member: Member }) {
   );
 }
 
-/// A friend's name and address, with their status line where their
-/// profile has one.
-/// A friend's name and address; `children` (a verified mark, say) follow the name.
-function FriendName({ friend, children }: { friend: { name: string; address: string }; children?: React.ReactNode }) {
+/// A friend's name and address, with their status line where their profile
+/// has one, and what is still waited for; `children` (a verified mark, say)
+/// follow the name.
+function FriendName({
+  friend,
+  waiting,
+  children,
+}: {
+  friend: { name: string; address: string };
+  waiting?: string;
+  children?: React.ReactNode;
+}) {
   const status = useProfile(profiles, friend.address)?.profile.status;
   return (
     <span className="who">
@@ -2455,6 +2593,7 @@ function FriendName({ friend, children }: { friend: { name: string; address: str
       </strong>
       <small className="muted">{friend.address}</small>
       {status && <small className="member-status">{status}</small>}
+      {waiting && <small className="muted">{waiting}</small>}
     </span>
   );
 }
@@ -2505,14 +2644,16 @@ function Settings({ onClose }: { onClose: () => void }) {
     <Dialog title="Settings" onClose={onClose}>
       <div className="stack">
         <h3 className="dialog-section">Your account</h3>
-        <div className="row">
-          <button type="button" disabled={!home} onClick={() => setOpen("profile")}>
-            Edit profile…
+        <Setting name="Profile" about="Your picture, name, status and description.">
+          <button type="button" aria-label="Edit profile…" disabled={!home} onClick={() => setOpen("profile")}>
+            Edit…
           </button>
-          <button type="button" onClick={() => setOpen("recovery")}>
-            New recovery key…
+        </Setting>
+        <Setting name="Recovery key" about="Locks out a lost device that someone else may be using.">
+          <button type="button" aria-label="Replace recovery key…" onClick={() => setOpen("recovery")}>
+            Replace…
           </button>
-        </div>
+        </Setting>
         <VoiceSettingsSection />
         <h3 className="dialog-section">Sounds</h3>
         <label className="toggle">
@@ -2535,11 +2676,11 @@ function Settings({ onClose }: { onClose: () => void }) {
             <small className="muted">Plays while a friend or a group is calling you.</small>
           </span>
         </label>
-        <div className="row">
-          <button type="button" disabled={!sounds.effects} onClick={() => play("messageIn")}>
-            Play a sample
+        <Setting name="Sample" about="A new message, as it sounds on this device.">
+          <button type="button" aria-label="Play a sample" disabled={!sounds.effects} onClick={() => play("messageIn")}>
+            Play
           </button>
-        </div>
+        </Setting>
         <NotificationSettings client={client} />
         {canPreview && (
           <>
@@ -2717,7 +2858,7 @@ function DeviceLock() {
           {error}
         </p>
       )}
-      <div className="row">
+      <div className="actions">
         <button type="button" onClick={close} disabled={busy}>
           Cancel
         </button>
@@ -2792,29 +2933,37 @@ function DeviceLock() {
                 {error}
               </p>
             )}
-            <div className="row">
-              <button type="button" onClick={() => setMode("pin")}>
-                {state.pin ? "Change PIN or passphrase…" : "Add a PIN or passphrase…"}
+            <Setting name="PIN or passphrase" about={state.pin ? "Opens the app." : "Another way in, beside your passkey."}>
+              <button type="button" aria-label={state.pin ? "Change PIN or passphrase…" : "Add a PIN or passphrase…"} onClick={() => setMode("pin")}>
+                {state.pin ? "Change…" : "Add…"}
               </button>
-              {state.passkey && state.pin && (
-                <button type="button" onClick={() => setMode("removePasskey")}>
-                  Remove the passkey…
+            </Setting>
+            {state.passkey && state.pin && (
+              <Setting name="Passkey" about="Opens the app, with your PIN or passphrase as the other way in.">
+                <button type="button" aria-label="Remove the passkey…" onClick={() => setMode("removePasskey")}>
+                  Remove…
                 </button>
-              )}
-              {!state.passkey && offered && (
-                <button type="button" onClick={() => setMode("passkey")}>
-                  Add a passkey…
+              </Setting>
+            )}
+            {!state.passkey && offered && (
+              <Setting name="Passkey" about="Your fingerprint, face or security key, as another way in.">
+                <button type="button" aria-label="Add a passkey…" onClick={() => setMode("passkey")}>
+                  Add…
                 </button>
-              )}
-              {(state.remote || state.remoteOffered) && (
-                <button type="button" onClick={() => setMode("remote")}>
-                  {state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"}
+              </Setting>
+            )}
+            {(state.remote || state.remoteOffered) && (
+              <Setting name="Remote wipe" about="Once this device is removed from your account, it can't be unlocked.">
+                <button type="button" aria-label={state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"} onClick={() => setMode("remote")}>
+                  {state.remote ? "Turn off…" : "Turn on…"}
                 </button>
-              )}
-              <button type="button" onClick={() => setMode("off")}>
-                Turn off the lock…
+              </Setting>
+            )}
+            <Setting name="Lock" about="The app opens without asking once it's off.">
+              <button type="button" aria-label="Turn off the lock…" onClick={() => setMode("off")}>
+                Turn off…
               </button>
-            </div>
+            </Setting>
           </>
         ) : (
           <>
@@ -2822,16 +2971,18 @@ function DeviceLock() {
               Ask for a PIN, a passphrase or a passkey each time the app opens, so a copy of this device's files opens
               nothing without it.
             </p>
-            <div className="row">
-              {offered && (
-                <button type="button" onClick={() => setMode("passkey")}>
-                  Lock with a passkey…
+            {offered && (
+              <Setting name="Passkey" about="Your fingerprint, face or security key.">
+                <button type="button" aria-label="Lock with a passkey…" onClick={() => setMode("passkey")}>
+                  Lock…
                 </button>
-              )}
-              <button type="button" onClick={() => setMode("pin")}>
-                Lock with a PIN or passphrase…
+              </Setting>
+            )}
+            <Setting name="PIN or passphrase" about="Typed each time the app opens.">
+              <button type="button" aria-label="Lock with a PIN or passphrase…" onClick={() => setMode("pin")}>
+                Lock…
               </button>
-            </div>
+            </Setting>
           </>
         ))}
     </>
@@ -2845,11 +2996,17 @@ function DeviceLock() {
 function GoneBanner({
   conversation,
   kind,
+  gone,
   replaced,
+  out,
 }: {
   conversation: string;
   kind: "direct" | "group";
+  gone: boolean;
   replaced: boolean;
+  /// A group this account isn't in: taken out of it, or its join is yet to
+  /// be taken or was refused.
+  out: "removed" | "waiting" | "refused" | null;
 }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -2861,25 +3018,36 @@ function GoneBanner({
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   };
+  const [label, about] = replaced
+    ? [
+        "This conversation was replaced",
+        "A new conversation took this one's place. You can still read the messages this device received.",
+      ]
+    : out === "removed"
+      ? [
+          "You're no longer in this group",
+          "You're no longer in this group. You can still read the messages this device received.",
+        ]
+      : out === "refused"
+        ? [
+            "You couldn't join this group",
+            "You couldn't join this group. It may be full, its owner may have taken you out, or others were changing it at the same moment. Someone in it can add you again.",
+          ]
+        : out === "waiting"
+          ? ["You haven't joined this group yet", "You haven't joined this group yet. It opens here by itself once you have."]
+          : [
+              "This conversation's server is gone",
+              "This conversation's server is gone: it hasn't been reachable for a week. You can still read the messages this device received.",
+            ];
   return (
-    <div
-      className="banner"
-      role="region"
-      aria-label={replaced ? "This conversation was replaced" : "This conversation's server is gone"}
-    >
-      <p>
-        {replaced
-          ? "A new conversation took this one's place. You can still read the messages this device received."
-          : "This conversation's server is gone: it hasn't been reachable for a week. You can still read the messages this device received."}
-      </p>
-      {(replaced || kind === "group") && (
+    <div className="banner" role="region" aria-label={label}>
+      <p>{about}</p>
+      {/* Until its server answers, this account may be in it already, through
+          another device. */}
+      {(replaced || (kind === "group" && (gone || out !== "waiting"))) && (
         <div className="row">
-          {!replaced && (
-            <button className="primary" disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
-              Start a new group
-            </button>
-          )}
           <button
+            className="danger"
             disabled={busy}
             onClick={() => {
               if (confirm("Remove this conversation from your list? The messages your devices kept of it are deleted.")) {
@@ -2889,6 +3057,11 @@ function GoneBanner({
           >
             Remove from list
           </button>
+          {!replaced && !out && (
+            <button className="primary" disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
+              Start a new group
+            </button>
+          )}
         </div>
       )}
       {error && (
@@ -3003,14 +3176,14 @@ function MoveConversation({
             unreliable.
           </p>
           <div className="row">
+            <button disabled={busy !== null} onClick={() => setOpen(false)}>
+              Cancel
+            </button>
             {moveTo.map((to) => (
               <button key={to} disabled={busy !== null} onClick={() => move(to)}>
                 {busy === to ? `Moving to ${to}…` : `Move this conversation to ${to}`}
               </button>
             ))}
-            <button disabled={busy !== null} onClick={() => setOpen(false)}>
-              Cancel
-            </button>
           </div>
         </>
       )}
@@ -3136,10 +3309,10 @@ function CallCheck({ host, community }: { host: string; community: View["communi
           </div>
           {busy && <p className="muted">Leave your call first to test.</p>}
           <div className="row">
+            <button onClick={done}>Skip</button>
             <button className="primary" onClick={start} disabled={busy}>
               Try again
             </button>
-            <button onClick={done}>Skip</button>
           </div>
         </>
       ) : (
@@ -3147,11 +3320,11 @@ function CallCheck({ host, community }: { host: string; community: View["communi
           <p>Check that people can call each other here: a short test call, with no one else and no microphone.</p>
           {busy && <p className="muted">Leave your call first to test.</p>}
           <div className="row">
-            <button className="primary" onClick={start} disabled={testing || busy}>
-              {testing ? "Testing…" : "Test a call"}
-            </button>
             <button onClick={() => setHidden(true)} disabled={testing}>
               Later
+            </button>
+            <button className="primary" onClick={start} disabled={testing || busy}>
+              {testing ? "Testing…" : "Test a call"}
             </button>
           </div>
         </>
@@ -3184,10 +3357,10 @@ function RecoveryBanner({ recovery }: { recovery: string }) {
         <>
           <p>Save your recovery key, so you can lock out a lost device that someone else may be using.</p>
           <div className="row">
+            <button onClick={() => setHidden(true)}>Later</button>
             <button className="primary" onClick={() => setOpen(true)}>
               Show key
             </button>
-            <button onClick={() => setHidden(true)}>Later</button>
           </div>
         </>
       )}
@@ -3262,6 +3435,7 @@ function Conversation({
   onBack,
   backLabel,
   onSearch,
+  onDetails,
   focus = null,
   peer = null,
   community,
@@ -3289,13 +3463,16 @@ function Conversation({
   /// A conversation's call under way.
   call?: ConversationCall | null;
   /// Its server is gone, or can't be reached (its history is read from a
-  /// copy), or another conversation replaced it: nothing can be sent.
-  readOnly?: "gone" | "reading" | "replaced" | null;
+  /// copy), another conversation replaced it, or this account is no longer
+  /// or not yet in it: nothing can be sent.
+  readOnly?: "gone" | "reading" | "replaced" | "removed" | "waiting" | "refused" | null;
   /// Goes back to the list of channels or conversations, named `backLabel`.
   onBack: () => void;
   backLabel: string;
   /// Opens the search of its messages.
   onSearch?: () => void;
+  /// Opens a group's name and members.
+  onDetails?: () => void;
   /// A message of this channel to show and scroll to: a search's match.
   focus?: Focus | null;
   /// In a direct conversation: the other person (hex identity key), whom
@@ -3411,7 +3588,7 @@ function Conversation({
   const hints = typed === null || draft.includes(" ") ? [] : commands.filter((c) => c.name.startsWith(typed));
   const mayAttach = maySend && channel.canAttach;
   const options = useMemo(
-    () => mentionOptions([...members.values()], roles, me, conversation !== undefined || channel.canMentionEveryone),
+    () => mentionOptions([...members.values()].filter((m) => !m.former), roles, me, conversation !== undefined || channel.canMentionEveryone),
     [members, roles, me, conversation, channel.canMentionEveryone],
   );
   const mentions = useMentions(draft, setDraft, options);
@@ -3717,35 +3894,45 @@ function Conversation({
             >
               <ChevronLeftIcon size={20} />
             </button>
-            <h2>
-              <span className="sigil" aria-hidden="true">
-                <ThreadIcon size={18} />
-              </span>
-              {rootOnly?.[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
-            </h2>
-            <p className="muted">in #{channel.name}</p>
+            <div className="channel-title">
+              <h2>
+                <span className="sigil" aria-hidden="true">
+                  <ThreadIcon size={18} />
+                </span>
+                <span className="channel-name">
+                  {rootOnly?.[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
+                </span>
+              </h2>
+              <p className="muted">in #{channel.name}</p>
+            </div>
           </>
         ) : (
           <>
             <BackButton label={backLabel} onClick={onBack} />
-            <h2>
-              {!title && (
-                <span className="sigil" aria-hidden="true">
-                  {channel.forum ? <ForumIcon size={18} /> : <HashIcon size={18} />}
+            <div className="channel-title">
+              <h2>
+                {!title && (
+                  <span className="sigil" aria-hidden="true">
+                    {channel.forum ? <ForumIcon size={18} /> : <HashIcon size={18} />}
+                  </span>
+                )}
+                <span className="channel-name">{title ?? channel.name}</span>
+                {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
+              </h2>
+              {channel.topic && <p className="muted">{channel.topic}</p>}
+              {bots.length > 0 && (
+                <span className="channel-bots" title="Bots that can read this channel">
+                  <span className="badge">Bot</span>
+                  {bots.map((b) => label(b)).join(", ")}
                 </span>
               )}
-              {title ?? channel.name}
-              {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
-            </h2>
-            {channel.topic && <p className="muted">{channel.topic}</p>}
-            {bots.length > 0 && (
-              <span className="channel-bots" title="Bots that can read this channel">
-                <span className="badge">Bot</span>
-                {bots.map((b) => label(b)).join(", ")}
-              </span>
-            )}
+            </div>
           </>
         )}
+        <span className="lock" title="End-to-end encrypted">
+          <LockIcon size={12} />
+          <span className="header-word">Encrypted</span>
+        </span>
         {community && !root && (
           <button
             type="button"
@@ -3753,31 +3940,36 @@ function Conversation({
             onClick={() => setShowPins(true)}
             title="Pinned messages"
           >
-            <PinIcon size={16} />
+            <PinIcon size={18} />
             <span className="visually-hidden">Pinned messages </span>
             {pins.length > 0 && <span className="count">{pins.length}</span>}
           </button>
         )}
-        <span className="lock" title="End-to-end encrypted">
-          <LockIcon size={12} />
-          <span className="header-word">Encrypted</span>
-        </span>
         {onSearch && (
           <button className="icon-button" onClick={onSearch} aria-label="Search messages" title="Search messages">
             <SearchIcon size={18} />
           </button>
         )}
         {peer && (
-          <button type="button" onClick={() => setVerifying(true)} title={`Check that this is really ${peer.name}`}>
-            <ShieldCheckIcon size={16} />
-            Verify
+          <button
+            type="button"
+            className="icon-button"
+            onClick={() => setVerifying(true)}
+            aria-label="Verify"
+            title={`Check that this is really ${peer.name}`}
+          >
+            <ShieldCheckIcon size={18} />
           </button>
         )}
-        {conversation && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
+        {onDetails && (
+          <button className="icon-button" onClick={onDetails} aria-label="Group details" title="Group details">
+            <UsersIcon size={18} />
+          </button>
+        )}
+        {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
         {onMembers && (
-          <button className="narrow-only" onClick={onMembers}>
-            <UsersIcon size={16} />
-            <span className="header-word">Members</span>
+          <button className="icon-button narrow-only" onClick={onMembers} aria-label="Members" title="Members">
+            <UsersIcon size={18} />
           </button>
         )}
       </header>
@@ -4081,17 +4273,21 @@ function Conversation({
               : forum && maySend
                 ? "Write a new post"
                 : readOnly === "replaced"
-              ? "Read-only: a new conversation replaced it"
+              ? "A new conversation replaced it"
+              : readOnly === "removed"
+                ? "You're no longer in this group"
+              : readOnly === "waiting" || readOnly === "refused"
+                ? "You haven't joined this group"
               : readOnly === "gone"
-                ? "Read-only: its server is gone"
+                ? "Its server is gone"
                 : readOnly === "reading"
-                  ? "Read-only: its server can't be reached"
+                  ? "Its server can't be reached"
                   : held
                     ? "Paused: read the notice above"
                     : channel.canSend
                       ? `Message ${title ?? `#${channel.name}`}`
                       : heldBack === "approval"
-                        ? "A moderator must approve you before you can send here."
+                        ? "A moderator must approve you"
                         : heldBack === "wait" && verifyWait > 0
                           ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
                           : "You can't send messages here"
@@ -4261,9 +4457,14 @@ function ReportDialog({ message, name, onClose }: { message: ChatMessage; name: 
           <span>Anything moderators should know (optional)</span>
           <textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={3} maxLength={1000} />
         </label>
-        <button className="primary" type="submit">
-          Send report
-        </button>
+        <div className="actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit">
+            Send report
+          </button>
+        </div>
       </form>
     </Dialog>
   );
@@ -4371,7 +4572,23 @@ function ReportItem({
         </p>
       )}
       {report.comment && <p>“{report.comment}”</p>}
-      <div className="row">
+      <div className="actions">
+        {sender && (
+          <button aria-label={`Open profile of ${who}`} onClick={() => onMember(sender.id)}>
+            Open profile
+          </button>
+        )}
+        {sender && mayTimeout && !sender.owner && (
+          <button
+            className="danger"
+            onClick={() => {
+              if (!confirm(`Time ${who} out for 1 hour? They can read but not send or speak.`)) return;
+              void act(client, { kind: "timeout", member: sender.id, until: Math.floor(Date.now() / 1000) + 3600 });
+            }}
+          >
+            Time out 1 hour
+          </button>
+        )}
         {!report.problem && (
           <button
             className="danger"
@@ -4384,17 +4601,6 @@ function ReportItem({
             Delete message
           </button>
         )}
-        {sender && mayTimeout && !sender.owner && (
-          <button
-            onClick={() => {
-              if (!confirm(`Time ${who} out for 1 hour? They can read but not send or speak.`)) return;
-              void act(client, { kind: "timeout", member: sender.id, until: Math.floor(Date.now() / 1000) + 3600 });
-            }}
-          >
-            Time out for 1 hour
-          </button>
-        )}
-        {sender && <button onClick={() => onMember(sender.id)}>Open {who}</button>}
         <button onClick={() => void client.request({ op: "closeReport", id: report.id })}>Close report</button>
       </div>
     </li>
@@ -4665,6 +4871,10 @@ interface MessageRowProps {
   actions: RowActions;
 }
 
+/// Without a pointer to hover with, a tap on a message gives it focus, and
+/// what has focus shows its actions.
+const TAP_FOCUS = matchMedia("(hover: none)").matches ? -1 : undefined;
+
 const MessageRow = memo(function MessageRow({
   shown,
   name,
@@ -4707,6 +4917,7 @@ const MessageRow = memo(function MessageRow({
       className={["message", grouped && "grouped", message.mention && "mentioned", focused && "focused"].filter(Boolean).join(" ")}
       data-message={message.id}
       id={`message-${message.id}`}
+      tabIndex={TAP_FOCUS}
     >
       {grouped ? (
         <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
@@ -5054,25 +5265,31 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 aria-current={open ? undefined : "page"}
                 onClick={() => show("")}
               >
-                Friends
-                {home.requests.length > 0 && <span className="badge">{home.requests.length}</span>}
+                <span className="sigil" aria-hidden="true">
+                  <UsersIcon size={18} />
+                </span>
+                <span className="channel-name">Friends</span>
+                {home.requests.length > 0 && (
+                  <>
+                    <span className="visually-hidden">{`, ${plural(home.requests.length, "request")}`}</span>
+                    <Count n={home.requests.length} />
+                  </>
+                )}
               </button>
             </li>
           </ul>
           <h3 className="category">
             <span>Conversations</span>
-            {home.friends.length > 0 && (
-              <span className="row-actions">
-                <button
-                  className="icon-button small"
-                  onClick={() => setGrouping(true)}
-                  aria-label="Start a group"
-                  title="Start a group"
-                >
-                  <PlusIcon size={14} />
-                </button>
-              </span>
-            )}
+            <span className="row-actions">
+              <button
+                className="icon-button small"
+                onClick={() => setGrouping(true)}
+                aria-label="Start a group"
+                title="Start a group"
+              >
+                <PlusIcon size={16} />
+              </button>
+            </span>
           </h3>
           <ul>
             {home.conversations.map((c) => (
@@ -5124,7 +5341,9 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         )}
         {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-        {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
+        {open && (open.gone || outOf(open)) && (
+          <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
+        )}
         {open?.reading && !open.gone && (
           <div className="banner" role="status">
             {open.reading} can't be reached, so this is the history{" "}
@@ -5134,6 +5353,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         )}
         {open &&
           !open.gone &&
+          !open.view?.removed &&
+          !open.joining &&
           (open.moveTo.length > 0 ||
             open.homes.length > 0 ||
             open.network.length > 0 ||
@@ -5156,6 +5377,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
             onBack={() => setPane("list")}
             contacts={screen.contacts}
+            friends={home.friends}
           />
         ) : (
           <Friends home={home} servers={screen.servers} onBack={() => setPane("list")} contacts={screen.contacts} />
@@ -5166,31 +5388,51 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   );
 }
 
+/// Why this account isn't in group `c`, or null: it is, or `c` is no group.
+function outOf(c: NonNullable<HomeScreen["conversation"]>): "removed" | "waiting" | "refused" | null {
+  return c.kind === "group" && c.view?.removed ? "removed" : c.joining;
+}
+
 function ConversationPane({
   conversation,
   call,
   unread,
   onBack,
   contacts,
+  friends,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
   call: ConversationCall | null;
   unread: number;
   onBack: () => void;
   contacts: Contacts;
+  friends: HomeScreen["friends"];
 }) {
   const community = conversation.view?.community ?? null;
-  const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
-  const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  const channel = conversationChannel(conversation.view);
+  // With those no longer in it, whose messages keep their names.
+  const members = useMemo(
+    () =>
+      new Map([
+        ...Object.entries(conversation.people).map(([id, p]) => [id, former(id, p)] as const),
+        ...(community?.members ?? []).map((m) => [m.id, m] as const),
+      ]),
+    [community, conversation.people],
+  );
   useIncomingSound(conversation.messages, conversation.view?.me, channel?.id ?? null);
   const [searching, setSearching] = useState(false);
+  const [details, setDetails] = useState(false);
   const [focus, setFocus] = useState<Focus | null>(null);
   useViewing(conversation.key, channel?.id ?? null);
   if (!community || !channel) {
     return (
       <Centered>
         <BackButton label="Conversations" onClick={onBack} />
-        <p className="muted">{conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}</p>
+        {conversation.joining !== "refused" && (
+          <p className="muted">
+            {conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}
+          </p>
+        )}
         {conversation.notice && <p className="error">{conversation.notice}</p>}
       </Centered>
     );
@@ -5199,13 +5441,22 @@ function ConversationPane({
   const plain = { ...channel, canManageMessages: false };
   const other =
     conversation.kind === "direct" ? community.members.find((m) => m.id !== conversation.view?.me) : undefined;
+  const out = outOf(conversation);
   return (
     <>
     <Conversation
       key={conversation.key}
       channel={plain}
       readOnly={
-        conversation.replaced ? "replaced" : conversation.gone ? "gone" : conversation.reading ? "reading" : null
+        conversation.replaced
+          ? "replaced"
+          : out
+            ? out
+            : conversation.gone
+              ? "gone"
+              : conversation.reading
+                ? "reading"
+                : null
       }
       screen={conversation}
       where={conversation.key}
@@ -5217,6 +5468,7 @@ function ConversationPane({
       onBack={onBack}
       backLabel="Conversations"
       onSearch={() => setSearching(true)}
+      onDetails={conversation.kind === "group" ? () => setDetails(true) : undefined}
       focus={focus}
       unread={unread}
       peer={
@@ -5237,7 +5489,293 @@ function ConversationPane({
         onClose={() => setSearching(false)}
       />
     )}
+    {details && (
+      <GroupDetails
+        key={conversation.key}
+        group={conversation}
+        community={community}
+        friends={friends}
+        onClose={() => setDetails(false)}
+      />
+    )}
     </>
+  );
+}
+
+/// A group's name and the people in it: anyone in it may rename it, add
+/// friends and leave; its owner may take people out.
+function GroupDetails({
+  group,
+  community,
+  friends,
+  onClose,
+}: {
+  group: NonNullable<HomeScreen["conversation"]>;
+  community: Community;
+  friends: HomeScreen["friends"];
+  onClose: () => void;
+}) {
+  // What was typed and not yet saved; the field follows the name otherwise.
+  const [draft, setDraft] = useState<string | null>(null);
+  const name = draft ?? group.name;
+  const [adding, setAdding] = useState(false);
+  const [added, setAdded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { call } = useCall();
+  const me = community.members.find((m) => m.id === group.view?.me);
+  const fixed = group.gone || group.replaced || group.reading !== null || !group.view?.member;
+  const run = (request: Parameters<typeof client.request>[0], then?: () => void) => {
+    setBusy(true);
+    setError(null);
+    setAdded(false);
+    client
+      .request(request)
+      .then(then, (e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  };
+  const invited = friends.filter((f) => group.invited.includes(f.hex));
+  // By members who are their friends: their names come once they join.
+  const strangers = group.invited.filter((id) => !friends.some((f) => f.hex === id));
+  const others = friends.filter((f) => !community.members.some((m) => m.id === f.hex) && !invited.includes(f));
+  const room = GROUP_SIZE - community.members.length - group.invited.length;
+  const remove = (id: string, name: string, about = `Remove ${name} from ${group.name}? You can add them again later.`) => (
+    <button
+      type="button"
+      className="danger"
+      disabled={busy}
+      aria-label={`Remove ${name}`}
+      onClick={() => {
+        if (confirm(about)) {
+          run({ op: "removeFromGroup", key: group.key, member: id });
+        }
+      }}
+    >
+      Remove
+    </button>
+  );
+  if (adding) {
+    return (
+      <AddToGroup
+        group={group}
+        friends={others}
+        room={room}
+        onClose={() => setAdding(false)}
+        onAdded={() => {
+          setAdding(false);
+          setAdded(true);
+        }}
+      />
+    );
+  }
+  const full = room <= 0;
+  return (
+    <Dialog title="Group details" onClose={onClose}>
+      <div className="stack">
+        {can(community.permissions, P.manageServer) && !fixed ? (
+          <form
+            className="field-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              run({ op: "renameGroup", key: group.key, name }, () => setDraft(null));
+            }}
+          >
+            <label>
+              Group name
+              <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
+            </label>
+            <button type="submit" disabled={busy || !name.trim() || name.trim() === group.name}>
+              Save
+            </button>
+          </form>
+        ) : (
+          <h3>{group.name}</h3>
+        )}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <section className="stack" aria-labelledby="group-people">
+          <h3 className="dialog-section" id="group-people">{plural(community.members.length, "member")}</h3>
+          <ul className="group-people">
+            {community.members.map((m) => (
+              <li key={m.id}>
+                <Avatar name={label(m)} />
+                <span>
+                  <strong>{label(m)}</strong>
+                  <small className="muted">
+                    {m.address}
+                    {m.id === me?.id ? " · You" : ""}
+                    {m.owner ? " · Owner" : ""}
+                  </small>
+                </span>
+                {me?.owner && m !== me && !fixed && remove(m.id, label(m))}
+              </li>
+            ))}
+            {invited.map((f) => (
+              <li key={f.hex} className="invited">
+                <Avatar name={f.name} />
+                <span>
+                  <strong>{f.name}</strong>
+                  <small className="muted">Invited · {f.address}</small>
+                </span>
+                {me?.owner && !fixed && remove(f.hex, f.name)}
+              </li>
+            ))}
+            {me?.owner &&
+              !fixed &&
+              strangers.map((id, i) => {
+                const name = strangers.length > 1 ? `Someone invited (${i + 1})` : "Someone invited";
+                return (
+                  <li key={id} className="invited">
+                    <Avatar name="?" />
+                    <span>
+                      <strong>{name}</strong>
+                      <small className="muted">Not your friend</small>
+                    </span>
+                    {remove(
+                      id,
+                      name.toLowerCase(),
+                      `Take back this invite to ${group.name}? They can't join then. To add them later, be their friend first.`,
+                    )}
+                  </li>
+                );
+              })}
+          </ul>
+          {strangers.length > 0 && (!me?.owner || fixed) && (
+            <p className="fine">
+              {plural(strangers.length, "person", "people")} who {strangers.length === 1 ? "isn't" : "aren't"} among your friends{" "}
+              {strangers.length === 1 ? "is" : "are"} invited too.
+            </p>
+          )}
+          {!fixed && (
+            <Setting
+              name="Add friends"
+              about={
+                full
+                  ? `A group holds up to ${GROUP_SIZE} people, those invited included.`
+                  : others.length === 0
+                    ? "All your friends are in this group or invited."
+                    : "They can read the messages already here."
+              }
+            >
+              <button type="button" disabled={busy || full || others.length === 0} onClick={() => setAdding(true)}>
+                Add…
+              </button>
+            </Setting>
+          )}
+          <p className="fine" role="status">
+            {added ? "Invited. They join once their app opens." : ""}
+          </p>
+        </section>
+        {!fixed && (
+          <div className="stack apart">
+            <Setting name="Leave group" about="It comes off your list, and the messages your devices kept are deleted.">
+              <button
+                type="button"
+                className="danger"
+                disabled={busy}
+                aria-label="Leave group"
+                onClick={() => {
+                  if (!confirm(`Leave ${group.name}? The messages your devices kept of it are deleted.`)) return;
+                  // A call goes on if leaving is refused.
+                  run({ op: "leaveGroup", key: group.key }, () => {
+                    if (call?.where === group.key) void calls.leave();
+                  });
+                }}
+              >
+                Leave
+              </button>
+            </Setting>
+          </div>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+/// Chooses friends to add to `group`, which has room for `room` more.
+function AddToGroup({
+  group,
+  friends,
+  room,
+  onClose,
+  onAdded,
+}: {
+  group: NonNullable<HomeScreen["conversation"]>;
+  friends: HomeScreen["friends"];
+  room: number;
+  onClose: () => void;
+  onAdded: () => void;
+}) {
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title={`Add to ${group.name}`} onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setBusy(true);
+          setError(null);
+          client
+            .request({ op: "addToGroup", key: group.key, identities: chosen })
+            .then(onAdded, (e: Error) => {
+              setError(e.message);
+              setBusy(false);
+            });
+        }}
+      >
+        <PickFriends friends={friends} room={room} chosen={chosen} onChange={setChosen} />
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={busy || chosen.length === 0}>
+            Add to group
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+/// Tick boxes for the friends to add to a group with room for `room` more.
+function PickFriends({
+  friends,
+  room,
+  chosen,
+  onChange,
+}: {
+  friends: HomeScreen["friends"];
+  room: number;
+  chosen: string[];
+  onChange: (chosen: string[]) => void;
+}) {
+  return (
+    <fieldset className="stack">
+      <legend>Friends to add (up to {room})</legend>
+      {friends.map((f) => (
+        <label key={f.identity}>
+          <input
+            type="checkbox"
+            checked={chosen.includes(f.identity)}
+            disabled={!chosen.includes(f.identity) && chosen.length >= room}
+            onChange={(e) =>
+              onChange(e.target.checked ? [...chosen, f.identity] : chosen.filter((x) => x !== f.identity))
+            }
+          />
+          <span>{f.name}</span>
+        </label>
+      ))}
+    </fieldset>
   );
 }
 
@@ -5473,17 +6011,16 @@ function Friends({
                     <small className="muted">{r.address}</small>
                   </span>
                   <button
-                    className="primary"
-                    disabled={busy}
-                    onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: true }))}
-                  >
-                    Accept
-                  </button>
-                  <button
                     disabled={busy}
                     onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: false }))}
                   >
                     Decline
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: true }))}
+                  >
+                    Accept
                   </button>
                 </li>
               ))}
@@ -5500,8 +6037,8 @@ function Friends({
                   <span className="who">
                     <strong>{a.name}</strong>
                     <small className="muted">{a.address}</small>
+                    <small className="muted">{a.waiting ? "Waiting to deliver" : "Waiting for them to accept"}</small>
                   </span>
-                  <small className="muted">{a.waiting ? "Waiting to deliver" : "Waiting for them to accept"}</small>
                   <button
                     disabled={busy}
                     aria-label={`Cancel the request to ${a.name}`}
@@ -5523,18 +6060,16 @@ function Friends({
               {home.friends.map((f) => (
                 <li key={f.identity}>
                   <Avatar name={f.name} address={f.address} />
-                  <FriendName friend={f}>
+                  <FriendName
+                    friend={f}
+                    waiting={f.conversation ? undefined : f.waiting ? "Waiting to deliver" : "Setting up messages…"}
+                  >
                     <VerifiedBadge identity={f.hex} contacts={contacts} />
                   </FriendName>
-                  {f.conversation ? (
-                    <button
-                      className="primary"
-                      onClick={() => void client.request({ op: "home", conversation: f.conversation! })}
-                    >
+                  {f.conversation && (
+                    <button onClick={() => void client.request({ op: "home", conversation: f.conversation! })}>
                       Message
                     </button>
-                  ) : (
-                    <small className="muted">{f.waiting ? "Waiting to deliver" : "Setting up messages…"}</small>
                   )}
                   <button
                     className="icon-button small"
@@ -5707,15 +6242,14 @@ function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
       {stage === "done" ? (
         <>
           <p role="status">The new device is signed in as {address}.</p>
-          <button className="primary" onClick={onClose}>
-            Done
-          </button>
+          <Done onClose={onClose} />
         </>
       ) : stage === "ended" ? (
         <>
           <p role="alert" className="error">
             {error}
           </p>
+          <Done onClose={onClose} />
         </>
       ) : address === null ? (
         <form
@@ -5738,9 +6272,14 @@ function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
               {error}
             </p>
           )}
-          <button className="primary" type="submit" disabled={busy || !text.trim()}>
-            {busy ? "Opening…" : "Continue"}
-          </button>
+          <div className="actions">
+            <button type="button" onClick={onClose}>
+              Cancel
+            </button>
+            <button className="primary" type="submit" disabled={busy || !text.trim()}>
+              {busy ? "Opening…" : "Continue"}
+            </button>
+          </div>
         </form>
       ) : (
         <form className="stack" onSubmit={confirmCode}>
@@ -5764,9 +6303,14 @@ function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
               {error}
             </p>
           )}
-          <button className="primary" type="submit" disabled={busy || code.length !== 4}>
-            {busy ? "Linking…" : "Link device"}
-          </button>
+          <div className="actions">
+            <button type="button" onClick={onClose}>
+              Cancel
+            </button>
+            <button className="primary" type="submit" disabled={busy || code.length !== 4}>
+              {busy ? "Linking…" : "Link device"}
+            </button>
+          </div>
         </form>
       )}
     </Dialog>
@@ -5875,9 +6419,14 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
             {error}
           </p>
         )}
-        <button className="primary" type="submit" disabled={!needs || !recovery.trim() || busy}>
-          {stage === "passkey" ? "Waiting for your passkey…" : stage === "working" ? "Changing keys…" : "Change keys"}
-        </button>
+        <div className="actions">
+          <button type="button" onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={!needs || !recovery.trim() || busy}>
+            {stage === "passkey" ? "Waiting for your passkey…" : stage === "working" ? "Changing keys…" : "Change keys"}
+          </button>
+        </div>
       </form>
     </Dialog>
   );
@@ -5906,28 +6455,17 @@ function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }
           Group name
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="Weekend plans" />
         </label>
-        <fieldset className="stack">
-          <legend>Friends to add (up to 9)</legend>
-          {home.friends.map((f) => (
-            <label key={f.identity} className="toggle">
-              <input
-                type="checkbox"
-                checked={chosen.includes(f.identity)}
-                disabled={!chosen.includes(f.identity) && chosen.length >= 9}
-                onChange={(e) =>
-                  setChosen(e.target.checked ? [...chosen, f.identity] : chosen.filter((x) => x !== f.identity))
-                }
-              />
-              <span>{f.name}</span>
-            </label>
-          ))}
-        </fieldset>
+        {home.friends.length > 0 ? (
+          <PickFriends friends={home.friends} room={GROUP_SIZE - 1} chosen={chosen} onChange={setChosen} />
+        ) : (
+          <p className="muted">A group is made of friends. Add one by their address under Friends first.</p>
+        )}
         {error && (
           <p className="error" role="alert">
             {error}
           </p>
         )}
-        <div className="row end">
+        <div className="actions">
           <button type="button" onClick={onClose}>
             Cancel
           </button>

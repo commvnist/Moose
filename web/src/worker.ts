@@ -71,6 +71,8 @@ import { UNOPENABLE, cutToSize, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { plain } from "./markdown";
 import type {
+  AuditEntry,
+  Action,
   CommunityCopies,
   ConversationCall,
   Admission,
@@ -99,11 +101,14 @@ import type {
   ReplyEnvelope,
   Request,
   Screen,
+  Out,
   ServerTab,
   UploadChip,
   View,
 } from "./protocol";
 import {
+  conversationChannel,
+  GROUP_SIZE,
   PROFILE_ABOUT_MAX,
   PROFILE_PICTURE_MAX,
   PROFILE_PICTURE_TYPES,
@@ -472,6 +477,9 @@ interface Conn {
   /// Signed in at least once: the server may hold this device's join, so
   /// a lost connection no longer means the join never started.
   reached: boolean;
+  /// When its server last said that this account is in the community, at
+  /// sign-in or by letting it in; 0 before that, and once it says not.
+  inSince: number;
   /// Signed in on the current connection, so conversations can open.
   signedIn: boolean;
   /// When a connection last failed, and last signed in.
@@ -531,9 +539,44 @@ interface Space {
     | "reading"
     | "keyChange"
     | "readFrom"
+    | "joining"
+    | "invited"
+    | "people"
   > & { failures: number };
   keptFor: Session | null;
   dropped: Set<string>;
+  /// The intent its session began with: null for one restored, which only
+  /// signs in.
+  began: string | null;
+  /// Whether this account is in it, as its server last said or its log
+  /// since showed; null until it says so after its session began or an
+  /// invite to it came. The view tells only once the log is read.
+  inIt: boolean | null;
+  /// The connection its session last signed in on.
+  signedInOn: WebSocket | null;
+  /// Codes of the invites its session was last given to add to the log, and
+  /// of those refused since: one here twice waits for the next sign-in or
+  /// the next person added.
+  inviting: string[];
+  uninvited: string[];
+  /// Something was refused while it was adding invites, perhaps one of them
+  /// (`checkInvites`): this account's newest entry then, the answers still
+  /// needed to tell, and whether more was refused since. Null otherwise.
+  doubt: { own: number; left: number; more: boolean } | null;
+  /// Openings of the space that the server has yet to answer.
+  opens: number;
+  /// How often in a row its changes met others' and were made again, and
+  /// whether a change the person made may be among them.
+  races: number;
+  acted: boolean;
+  /// The members `notePeople` last took in, as JSON.
+  noted: string;
+  /// Its server refused this account's join.
+  refused: boolean;
+  /// This account is leaving: it comes off the list once the log says so.
+  leaving: boolean;
+  /// This device saw to it that every member of the group may rename it.
+  renamable: boolean;
   /// A move of this conversation signed and not yet landed or refused.
   moving: ((refused: { message: string; again: boolean } | null) => void) | null;
   /// For a community's session hosted at another server than its key's
@@ -671,6 +714,42 @@ let passkeyCeremony: {
   communityName?: string;
 } | null = null;
 
+/// Why this account isn't in `c`'s community: as the newest entry about it
+/// in the log this device holds says, or the server by refusing a banned
+/// account, else as the device that left marked in the shared list, since a
+/// server tells someone who is out no more of the log. Null while in it,
+/// joining, or the server hasn't said.
+function outOf(c: Conn): Out | null {
+  const view = c.screen.view;
+  const kept = saved?.servers[c.host];
+  if (!view || !kept || c.halted || c.joining || view.member || kept.intent?.includes('"join"')) return null;
+  if (kept.banned) return "banned";
+  const signedIn = c.community ? c.community.session !== null && c.reached : c.signedIn;
+  const marked = listedLeft(c.host);
+  if (!view.community) {
+    if (!signedIn || /"(found|rotate)"/.test(kept.intent ?? "")) return null;
+    return marked ? "left" : "never";
+  }
+  // Signed in and not told out: the log is still being read, and an entry
+  // further on may tell of a return.
+  if (signedIn && !view.removed) return null;
+  const last = lastOwn(engineOf(c)!, view.me);
+  if (last === "banned" || last === "left") return last;
+  if (last === "kicked") return "removed";
+  // Until the server answers, the log alone may say so.
+  if (!view.removed) return null;
+  return marked ? "left" : "out";
+}
+
+/// What the newest entry of the log `session` holds about `own`'s place in
+/// it says. Only "left" is their own doing: messages are deleted for
+/// nothing less.
+function lastOwn(session: Session, own: string): string | null {
+  const log = JSON.parse(session.audit()) as AuditEntry[];
+  const last = log.find((e) => (e.author === own && /^(left|joined)$/.test(e.kind)) || (e.target === own && /^(kicked|banned)$/.test(e.kind)));
+  return last?.kind ?? null;
+}
+
 function tabs(): ServerTab[] {
   if (!saved) return [];
   const listed = new Map(saved.list.map((e, i) => [e.server, i]));
@@ -688,6 +767,8 @@ function tabs(): ServerTab[] {
       mentions: b.mentions,
       home: c.host === saved!.home,
       member: !c.halted && !c.joining && c.screen.view?.member === true,
+      confirmed: c.inSince > 0 && !c.joining && c.screen.view?.member === true,
+      out: outOf(c),
     };
     });
 }
@@ -1309,6 +1390,19 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
+        if (event.member) {
+          delete kept?.banned;
+          // A leave on its way when the connection was lost never landed, and
+          // one the list tells of was followed by a return.
+          if (c.leaving) {
+            c.leaving = false;
+            screen.notice = "You're still in this community: the connection dropped before you left it. Leave again to go.";
+          }
+          c.inSince = Date.now();
+          if (c.host === saved?.home) unmarkLeft(c);
+        } else {
+          c.inSince = 0;
+        }
         if (elsewhere) {
           const s = c.community!;
           screen.connection = "online";
@@ -1437,11 +1531,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           changed = true;
           break;
         }
-        if (c.host !== saved?.home && (c.joining || kept?.intent?.includes('"join"'))) {
-          // A join refused outright: nothing of this server is kept.
-          fail(c, event.message);
-          return;
-        }
+        if (joinRefused(c, kept, event.message)) return;
         if (c.host !== saved?.home) {
           // Opened from the saved list, and not the community it names:
           // say so here, and stop rather than reconnect to it.
@@ -1464,6 +1554,9 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           fail(c, event.message);
           return;
         }
+        // Signed in, but what the join asks for next was refused: a ban
+        // is told there.
+        if (event.channel === null && joinRefused(c, kept, event.message)) return;
         screen.notice = event.message;
         screen.failures += 1;
         if (event.channel !== null) sendFailed(screen, event.channel);
@@ -1478,7 +1571,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   }
   const engine = engineOf(c);
   if (!changed || !engine) return;
+  const wasOut = screen.view?.removed === true;
   screen.view = JSON.parse(engine.view(Date.now())) as View;
+  // The page says why this account is out, in place of the engine's words.
+  if (screen.view.removed && !wasOut && events.some((e) => e.type === "failed" && e.channel === null)) screen.notice = null;
+  // A leave the server refused: a later removal is someone else's doing.
+  if (!screen.view.removed && events.some((e) => e.type === "failed" && e.channel === null)) c.leaving = false;
   if (c.community) c.community.screen.view = screen.view;
   showKept(c.host, c);
   judgeHeld(c);
@@ -1487,7 +1585,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     // In: no session is made from the intent again, so neither are the
     // keys it would inherit needed.
     kept.intent = null;
+    if (screen.connection === "online") c.inSince = Date.now();
     delete kept.inherit;
+    // Back in after a reload, with no join left to clear the list's mark.
+    if (kept.before && !c.joining) addToList(c.host, screen.view.community?.root);
+    delete kept.before;
+    delete kept.banned;
     void persist();
   }
   if (kept?.setup && screen.view.member && engine.is_set_up(kept.setup)) {
@@ -1507,9 +1610,19 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     joined.resolve();
   }
   if (c.leaving && screen.view.removed) {
-    forget(c.host);
-    return;
+    c.leaving = false;
+    // Taken out meanwhile, or the server's answer was lost: not theirs to
+    // delete what was kept.
+    if (lastOwn(engine, screen.view.me) === "left") {
+      if (c.host !== saved?.home) {
+        forget(c.host);
+        return;
+      }
+      // The home server stays in the list: the account lives there.
+      markLeft(c.host, screen.view.community?.root);
+    }
   }
+  forgetLeft(c);
   push();
 }
 
@@ -1895,11 +2008,16 @@ const SEARCH_LIMIT = 50;
 /// The most kept messages shown at once to reach a search's match.
 const JUMP_MAX = 5_000;
 
-/// Searches what this device kept of `where`'s current session.
-async function search(where: string, k: Keeper | null | undefined, query: string): Promise<SearchResult | null> {
+/// Searches what this device kept of `where`'s current session: a
+/// community's, or a conversation's.
+async function search(where: string, conversation: boolean, k: Keeper | null | undefined, query: string): Promise<SearchResult | null> {
   const place = k ? placeOf(where, k) : null;
   if (!history) return null;
-  const shown = (k?.screen.view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView);
+  const view = k?.screen.view ?? null;
+  const kept = conversation ? conversationChannel(view) : null;
+  const shown = conversation
+    ? kept ? [kept] : []
+    : (view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView);
   const channels = shown.map((c) => c.id);
   if (!place || channels.length === 0) return { hits: [], capped: false, partial: false };
   // What automod hides is found only by those who may show it.
@@ -1952,6 +2070,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     leaving: false,
     joining: null,
     reached: false,
+    inSince: 0,
     signedIn: false,
     failedAt: 0,
     signedInAt: 0,
@@ -2035,6 +2154,30 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   connect(c);
 }
 
+/// Joins with `intent` the community of `c` that this account is out of: a
+/// session made anew, as at a first join. What this device kept of it comes
+/// back if the server refuses.
+function rejoin(c: Conn, kept: SavedServer, intent: string): Promise<void> {
+  kept.before = { snapshot: kept.snapshot, intent: kept.intent };
+  kept.intent = intent;
+  c.screen.notice = null;
+  // A connection lost before the server answers ends the join, as at first.
+  c.reached = false;
+  if (c.retryTimer) clearTimeout(c.retryTimer);
+  c.retryTimer = null;
+  c.backoff = 1000;
+  const done = new Promise<void>((resolve, reject) => {
+    c.joining = { resolve, reject };
+  });
+  void persist();
+  const s = c.community;
+  const at = s && connOf(s);
+  if (s && at) startSpace(at, s, null, intent);
+  else restart(c, intent);
+  push();
+  return done;
+}
+
 function restart(c: Conn, intent: string) {
   if (!saved) return;
   c.session?.free();
@@ -2095,10 +2238,49 @@ function close(c: Conn) {
   if (active === c.host && saved) active = saved.home;
 }
 
-/// A join that won't happen: nothing of it is kept.
+/// A server's refusals that pass by themselves, and those of a banned
+/// account. The texts are matched, as a refusal carries nothing else.
+const PASSING = /^Slow down/;
+const BANNED = /^You're banned|: banned\.$/;
+
+/// Takes the refusal `message` as the end of the join under way at `c`, if
+/// one is; one that passes has it tried again on a new connection. Answers
+/// whether it did either. Joining at home for the first time isn't ended
+/// by this: the account lives there. Nor is a join that landed, where the
+/// engine, still reading the log, tells of leaving once before.
+function joinRefused(c: Conn, kept: SavedServer | undefined, message: string): boolean {
+  if (c.host === saved?.home && !kept?.before) return false;
+  if (!c.joining && !kept?.intent?.includes('"join"')) return false;
+  if (/^You're no longer a member/.test(message)) return false;
+  const engine = engineOf(c);
+  if (engine && (JSON.parse(engine.view(Date.now())) as View).member) return false;
+  if (PASSING.test(message)) (c.community ? connOf(c.community) : c)?.socket?.close();
+  else fail(c, message);
+  return true;
+}
+
+/// A join that won't happen: nothing of it is kept but what was before.
 function fail(c: Conn, message: string) {
   const joined = c.joining;
   c.joining = null;
+  const kept = saved?.servers[c.host];
+  if (kept?.before) {
+    // Joining again, refused: as it was before.
+    const { snapshot, intent } = kept.before;
+    Object.assign(kept, { snapshot, intent });
+    delete kept.before;
+    if (BANNED.test(message)) kept.banned = true;
+    c.backoff = 1000;
+    open(c.host);
+    void persist();
+    if (/: already a member\.$/.test(message)) {
+      // Another device of this account got in first: signing in finds so.
+      c.joining = joined;
+    } else if (joined) joined.reject(new Problem(message));
+    else if (!kept.banned) c.screen.notice = message;
+    push();
+    return;
+  }
   dropCommunity(c);
   if (saved) delete saved.servers[c.host];
   void persist();
@@ -2204,6 +2386,19 @@ function hostCommunity(
     },
     keptFor: null,
     dropped: new Set(),
+    began: null,
+    inIt: null,
+    signedInOn: null,
+    inviting: [],
+    uninvited: [],
+    doubt: null,
+    opens: 0,
+    races: 0,
+    acted: false,
+    noted: "",
+    refused: false,
+    leaving: false,
+    renamable: false,
     moving: null,
     of: c.host,
     reading: null,
@@ -2398,6 +2593,16 @@ function addToList(host: string, root?: string) {
   void syncList();
 }
 
+/// Marks in the list every device of the account shares that it left the
+/// community of `host`, its home. Joining again clears the mark.
+function markLeft(host: string, root?: string) {
+  if (!saved) return;
+  const extra = JSON.stringify({ ...(root ? { root } : {}), left: true });
+  saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
+  void persist();
+  void syncList();
+}
+
 async function persist() {
   saving = saving.then(async () => {
     if (saved && store) await store.save(saved);
@@ -2414,6 +2619,44 @@ function forgetKept(place: string) {
   history?.forget(place);
   if (saved?.read) delete saved.read[place];
   if (saved?.notify) delete saved.notify.tokens[place];
+}
+
+/// Whether the shared list says the account left the community of `host`.
+function listedLeft(host: string): boolean {
+  return saved?.list.find((e) => e.server === host)?.left === true;
+}
+
+/// Clears that mark at `c`'s server, which said the account is in. The new
+/// entry names the root, as one with no fields would keep the old one's.
+function unmarkLeft(c: Conn) {
+  const entry = saved?.list.find((e) => e.server === c.host);
+  const root = c.screen.view?.community?.root ?? entry?.root;
+  if (entry?.left && root) addToList(c.host, root);
+}
+
+/// Homes left whose kept messages this device forgot, until in them again.
+const leftForgotten = new Set<string>();
+
+/// Leaving a community deletes what every device kept of it. Away from home
+/// its removal from the list does so; the home stays listed, so each device
+/// does it once it knows.
+function forgetLeft(c: Conn) {
+  if (c.host !== saved?.home) return;
+  if (c.screen.view?.member) {
+    leftForgotten.delete(c.host);
+    // Told of a leave from before the server last said they are in: it
+    // was followed by a return. A mark is only ever made by leaving, so
+    // devices can't undo each other's in turn.
+    if ((saved.list.find((e) => e.server === c.host)?.addedAt ?? 0) < c.inSince) unmarkLeft(c);
+  } else if (!leftForgotten.has(c.host) && listedLeft(c.host) && outOf(c) === "left" && (c.screen.view?.removed || !c.screen.view?.community)) {
+    // The list's mark and the server agree with the log, which, read only
+    // in part, may end at a leave that a return follows.
+    leftForgotten.add(c.host);
+    forgetKept(c.host);
+    c.screen.messages = {};
+    c.screen.earlier = [];
+    void persist();
+  }
 }
 
 // -- Read and unread -------------------------------------------------------------
@@ -2909,6 +3152,19 @@ function openSpace(key: string) {
     },
     keptFor: null,
     dropped: new Set(),
+    began: null,
+    inIt: null,
+    signedInOn: null,
+    inviting: [],
+    uninvited: [],
+    doubt: null,
+    opens: 0,
+    races: 0,
+    acted: false,
+    noted: "",
+    refused: false,
+    leaving: false,
+    renamable: false,
     moving: null,
     of: null,
     reading: null,
@@ -2945,10 +3201,21 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
   if (keyed !== null) s.session.set_member_profile(communityKeys(keyed).profile ?? "");
   s.restored = restored !== null;
+  s.began = restored ? null : intent;
+  s.inIt = null;
+  s.signedInOn = null;
+  // A founding adds the invites its intent names.
+  s.inviting = !restored && intent?.includes('"start"') ? (saved!.spaces[s.key]?.invites ?? []).map((i) => i.code) : [];
+  s.uninvited = [];
+  s.doubt = null;
+  s.opens = 0;
+  s.noted = "";
+  s.refused = false;
   s.screen.messages = {};
   s.screen.ready = [];
   s.screen.earlier = [];
   s.screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  notePeople(s);
   showKept(s.key, s);
   if (c.signedIn) {
     s.session.open_space(Date.now());
@@ -3013,6 +3280,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   const screen = s.screen;
   const kept = saved?.spaces[s.key];
   let changed = false;
+  // Its server refused something of the space's own: perhaps a change, with
+  // which the session dropped those behind it, `raced` for certain so.
+  let dropped = false;
+  let raced = false;
   for (const event of events) {
     if (callEvent(s.key, event)) continue;
     switch (event.type) {
@@ -3029,12 +3300,60 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         follow(event.old, event.new, memberName(s.screen.view, event.old, event.new));
         break;
       case "signedIn":
-        if (!event.member && s.restored && kept?.intent) {
-          // Saved before the join landed: join again.
-          startSpace(c, s, null, kept.intent);
-          return;
+        // A copy may be behind: only its own server's word counts.
+        if (!readOnly(s)) {
+          if (!event.member && kept?.intent && kept.intent !== s.began) {
+            // Saved before the join landed, or invited again since this
+            // session began: join with the intent kept, at the group's own
+            // server, as the home relays only for members.
+            if (s.relayed) {
+              unrelay(c, s, true);
+              return;
+            }
+            // Invites a member had still to send ended with that membership.
+            if (kept.intent.includes('"join"')) kept.invites = [];
+            startSpace(c, s, null, kept.intent);
+            return;
+          }
+          s.inIt = event.member;
+          if (event.member) {
+            // Another device's join landed, whatever became of this one's.
+            s.refused = false;
+            if (s.leaving) {
+              // The connection dropped with the leave: were it kept, being
+              // taken out later would delete the messages kept here.
+              s.leaving = false;
+              screen.notice = "You're still in this group: the connection dropped before you left it. Leave again to go.";
+            }
+          }
         }
-        if (event.member && s.restored && kept && kept.invites.length > 0) resumeSetup(s, kept.invites);
+        if (event.member && kept && kept.invites.length > 0 && !readOnly(s)) {
+          if (s.signedInOn !== null && s.signedInOn !== c.socket) {
+            // The invite sent when the connection dropped is lost, and the
+            // others may wait in the session still, where resuming would
+            // add them twice. One restored from what it saves holds none.
+            if (s.relayed) {
+              unrelay(c, s, true);
+              return;
+            }
+            startSpace(c, s, restore(b64(s.session!.snapshot()), c.host), kept.intent);
+            return;
+          }
+          if (s.restored && s.inviting.length === 0) resumeSetup(s, kept.invites);
+        }
+        // What it sent last may be lost with the connection before this one.
+        if (s.signedInOn !== c.socket) {
+          if (!event.member && s.races >= RACES) {
+            // Given up on the last connection, and tried again on this one.
+            s.refused = false;
+            screen.notice = null;
+          }
+          s.renamable = false;
+          s.opens = 0;
+          s.races = 0;
+        }
+        s.opens = Math.max(0, s.opens - 1);
+        s.signedInOn = c.socket;
         if (event.member) void wake(s.key, s, true);
         changed = true;
         break;
@@ -3076,9 +3395,15 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "failed":
       case "admissionRefused":
-        screen.notice = event.message;
+        if (event.type === "admissionRefused" && JOIN_AGAIN.test(event.message) && joinAgain(c, s)) break;
+        screen.notice = isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
         screen.failures += 1;
+        if (event.type === "admissionRefused") s.refused = true;
         if (event.type === "failed" && event.channel !== null) sendFailed(screen, event.channel);
+        if (event.type === "failed" && event.channel === null && !acting) {
+          if (RACED.test(event.message)) raced = true;
+          else dropped = true;
+        }
         changed = true;
         break;
       case "notice":
@@ -3094,18 +3419,49 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     }
   }
   if (!changed || !s.session || !saved || !kept) return;
+  const wasOut = screen.view?.removed === true;
   screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  if (screen.view.removed && !wasOut) s.inIt = false;
+  notePeople(s);
   showKept(s.key, s);
   judgeHeld(s);
   askReplica(s);
   learnAddresses(screen.view.community?.members ?? []);
-  if (screen.view.member && kept.intent) {
+  // Kept until the server has answered: an invite that came while it
+  // couldn't be reached may follow a removal this device hasn't seen.
+  if (screen.view.member && kept.intent && s.inIt !== null) {
     kept.intent = null;
     delete kept.inherit;
     void persist();
   }
+  if (raced && !screen.view.removed) {
+    // Others' changes landed first, twice over. What the app sends by
+    // itself is sent again; what the person did is theirs to do again.
+    if (s.races < RACES) {
+      s.races += 1;
+      if (!s.leaving && !s.acted) screen.notice = null;
+      s.inviting = [];
+      s.doubt = null;
+      s.renamable = false;
+    } else {
+      dropped = true;
+    }
+    s.acted = false;
+  }
+  if ((dropped || raced) && !screen.view.removed) s.leaving = false;
+  if (s.leaving && screen.view.removed) {
+    s.leaving = false;
+    if (lastOwn(s.session, screen.view.me) === "left") {
+      dropConversation(s.key);
+      return;
+    }
+  }
   const root = screen.view.community?.root;
   const entry = present(saved.conversations).find((e) => e.conversation === s.key);
+  if (entry?.kind === "group") {
+    // The page says so itself, in a group's words.
+    if (screen.view.removed) screen.notice = null;
+  }
   if (screen.view.member && root && entry && !entry.root) {
     // Kept with the account, so its other devices join only this one.
     const { addedAt: _a, removedAt: _r, ...listed } = entry;
@@ -3118,13 +3474,17 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     const { addedAt: _a, removedAt: _r, ...listed } = entry;
     listConversation({ ...listed, root: listed.root ?? root, name: shownName });
   }
-  const invited = screen.view.community?.invited ?? [];
-  const ready = kept.invites.filter((i) => invited.includes(hexOf(i.identity)));
+  // Judged by its code: someone added again has an older invite there too.
+  const landed = (i: SavedSpace["invites"][number]) =>
+    s.session!.is_set_up(JSON.stringify(startWith(entry?.kind ?? "direct", "", [i])));
+  const ready = kept.invites.filter(landed);
   if (screen.view.member && root && ready.length > 0) {
     // Founded, and the log holds their invites: invite each person it was
     // started with, through their home inboxes. Told sooner, they could
     // try to join before their invite is there, which the server refuses.
     for (const invite of ready) {
+      // Taken out again before this landed: it wouldn't let them in.
+      if (screen.view.community?.bans.some((b) => b.id === hexOf(invite.identity))) continue;
       enqueue(invite.address, invite.identity, {
         type: "conversationInvite",
         host: hubOf(s).host,
@@ -3140,19 +3500,320 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       });
     }
     kept.invites = kept.invites.filter((i) => !ready.includes(i));
+    s.races = 0;
     void persist();
   }
+  checkInvites(s, dropped);
+  sendInvites(s);
+  if (entry?.kind === "group" && screen.view) letMembersRename(s, screen.view);
   push();
 }
 
-/// Started here, and restored before its log held every invite: what a
-/// restart cut off after the founding landed (its channel, the invites)
-/// is added, as the start that founded it asked.
+function isGroup(s: Space): boolean {
+  return saved?.conversations.find((e) => e.conversation === s.key)?.kind === "group";
+}
+
+/// What a group says where its server or the engine refuses something in a
+/// community's words. The server's and the engine's own texts are matched,
+/// as a refusal carries nothing else that tells one from another.
+const GROUP_WORDS: [RegExp, string][] = [
+  [/^Someone on your network was banned/, "Someone on your network was taken out of this group. Ask to be added again."],
+  [/^You're banned|: banned\.$/, "Its owner took you out of this group."],
+  [/limit was reached: members/, "This group is full."],
+  [/^You're not a member|the author is not a member|^Join the community first|no longer a member/, "You're not in this group."],
+  [/^You don't have permission|lacks the permission/, "You don't have permission to do that in this group."],
+  [/^Your highest role|highest role is not above/, "Only this group's owner can do that."],
+  [/server can't be reached/, "This group can't be reached right now. Try again in a moment."],
+  [/^Something went wrong on this server/, "Something went wrong. Try again in a moment."],
+  [
+    /^Many changes reached this server.*joining/,
+    "Others were changing this group at the same moment. The app tries again when it next connects.",
+  ],
+  [/^Many changes reached this server/, "Others changed this group at the same moment. Try again."],
+  [/^The server has newer changes/, "Others changed this group at the same moment. Try again."],
+  [/^This server isn't serving/, "This isn't the group your invite is for. Ask to be added again."],
+];
+
+/// `message`, a refusal, in a group's words. Null for a join refused for a
+/// reason only a community has: the page says the group wasn't joined, and
+/// what to do. A text that matches none and refuses no change passes as it
+/// is: it may warn of what the server did.
+function groupWords(message: string, join: boolean): string | null {
+  if (/^The server sent a change that doesn't follow/.test(message)) return message;
+  const said = GROUP_WORDS.find(([theirs]) => theirs.test(message))?.[1];
+  if (said) return said;
+  if (join && /\binvite\b/i.test(message)) return "Your invite to this group no longer works.";
+  if (join) return /server|banned|community/i.test(message) ? null : message;
+  return /^(The server refused this change|That change can't be made)/.test(message)
+    ? "This group didn't take that change. Try again in a moment."
+    : message;
+}
+
+/// A server's answer to a change made after another that landed first, which
+/// the engine passes on once it met a second.
+const RACED = /^The server has newer changes/;
+/// How often in a row the app makes such a change or join again by itself.
+const RACES = 8;
+
+/// As `RACED`, for a join, in the engine's words; or another device of this
+/// account got it in, which signing in again finds.
+const JOIN_AGAIN = /^Many changes reached this server|: already a member\.$/;
+
+/// Tries the join of `s` again after a wait, random so that those who join
+/// as a group starts don't keep meeting. Answers whether it will. The space
+/// is opened again by a fresh session, so the refused join's keys aren't
+/// kept, and it joins only if its server says this account isn't in.
+function joinAgain(c: Conn, s: Space): boolean {
+  const { session } = s;
+  const { socket } = c;
+  if (!saved?.spaces[s.key]?.intent?.includes('"join"') || s.races >= RACES) return false;
+  s.races += 1;
+  setTimeout(
+    () => {
+      // A new connection or a newer invite joins by itself.
+      if (s.session !== session || c.socket !== socket || !c.signedIn || s.signedInOn !== socket) return;
+      if (c.spaces.get(s.key) !== s || s.screen.view?.member) return;
+      startSpace(c, s, null, saved?.spaces[s.key]?.intent ?? null);
+      s.signedInOn = socket;
+    },
+    200 + Math.random() * 800,
+  );
+  return true;
+}
+
+/// Finds out, after a refusal (`dropped`), whether it was an invite's, as
+/// the refusal doesn't say what was refused. A server answers in order: an
+/// entry on its way is taken or refused before a later opening is answered,
+/// and the engine fetches the log and sends a refused one once more, so it
+/// is settled by the third. With none of this account's in the log by then,
+/// the session dropped them all.
+function checkInvites(s: Space, dropped: boolean) {
+  const c = connOf(s);
+  const refused = saved?.spaces[s.key]?.invites.find((i) => s.inviting.includes(i.code));
+  if (!refused || !s.session || !c?.signedIn || s.signedInOn !== c.socket) {
+    s.doubt = null;
+    return;
+  }
+  // A refused opening is never answered by a sign-in.
+  if (dropped) s.opens = 0;
+  if (s.doubt && dropped) s.doubt.more = true;
+  if (s.doubt ? s.opens > 0 : !dropped) return;
+  const own = (JSON.parse(s.session.audit()) as AuditEntry[]).find((e) => e.author === s.screen.view?.me)?.sequence ?? -1;
+  if (!s.doubt) {
+    s.doubt = { own, left: 3, more: false };
+  } else if (--s.doubt.left === 0) {
+    if (own === s.doubt.own) {
+      // They go in order, so the refused one is the first not landed, or
+      // was a change made before it. Left out the second time, it can't
+      // hold up the others.
+      s.uninvited.push(refused.code);
+      s.inviting = [];
+      s.doubt = null;
+      return;
+    }
+    s.doubt = s.doubt.more ? { own, left: 3, more: false } : null;
+  }
+  if (s.doubt) openAgain(c, s);
+}
+
+/// Opens `s`'s space again, which reads its log to the end and adds what is
+/// missing (`resumeSetup`).
+function openAgain(c: Conn, s: Space) {
+  s.opens += 1;
+  s.session!.open_space(Date.now());
+  afterSpace(c, s);
+}
+
+/// Gives conversation `s`'s session the invites its log still lacks, once
+/// those it was last given are settled: given one still on its way, it would
+/// send it twice, and the refusal drops whatever waits behind it.
+function sendInvites(s: Space) {
+  const c = connOf(s);
+  const kept = saved?.spaces[s.key];
+  if (!c?.signedIn || s.signedInOn !== c.socket || !s.session || !kept || readOnly(s) || !s.screen.view?.member) return;
+  if (kept.invites.some((i) => s.inviting.includes(i.code))) return;
+  const next = kept.invites.filter((i) => s.uninvited.filter((code) => code === i.code).length < 2);
+  if (next.length === 0) return;
+  resumeSetup(s, next);
+  openAgain(c, s);
+}
+
+/// Started or added to here, and its session restored before its log held
+/// every invite: what a restart or a dropped connection cut off after the
+/// founding landed (its channel, the invites) is added, as the start that
+/// founded it asked.
 function resumeSetup(s: Space, invites: SavedSpace["invites"]) {
   const entry = saved?.conversations.find((e) => e.conversation === s.key);
   if (!entry) return;
-  const invitees = invites.map((i) => ({ identity: i.identity, inviteCode: i.code }));
-  s.session?.resume_setup(JSON.stringify({ start: { kind: entry.kind, name: entry.name, invitees } }));
+  s.inviting = invites.map((i) => i.code);
+  s.session?.resume_setup(JSON.stringify(startWith(entry.kind, entry.name, invites)));
+}
+
+/// The intent that founds a conversation and invites people to it.
+function startWith(kind: "direct" | "group", name: string, invites: SavedSpace["invites"]) {
+  return { start: { kind, name, invitees: invites.map((i) => ({ identity: i.identity, inviteCode: i.code })) } };
+}
+
+/// An invite to a conversation for friend `f` alone.
+function inviteFor(f: FriendEntry): SavedSpace["invites"][number] {
+  return { identity: f.identity, address: f.address, code: b64(crypto.getRandomValues(new Uint8Array(16))) };
+}
+
+// -- Changing a group ---------------------------------------------------------
+
+/// Group `key`'s session, to change the group in while its server can take
+/// the change: one made offline would be told done, and lost.
+function groupOf(key: string): Space {
+  const entry = present(saved?.conversations ?? []).find((e) => e.conversation === key);
+  const s = findSpace(key);
+  if (entry?.kind !== "group" || !s?.session || readOnly(s) || isGone(entry) || !s.screen.view?.member) {
+    throw new Problem("This group can't be changed right now.");
+  }
+  if (!connOf(s)?.signedIn) throw new Problem("This group can't be reached right now. Try again in a moment.");
+  return s;
+}
+
+/// While `actIn` runs: a change refused then was refused by this device's
+/// engine, which keeps those it already holds.
+let acting = false;
+
+/// Makes `action` in conversation `s`, or says why it was refused here.
+function actIn(s: Space, action: Action | { kind: "leave" }) {
+  const before = s.screen.failures;
+  s.screen.notice = null;
+  acting = true;
+  // `letMembersRename` is the app's own.
+  if (action.kind !== "editRole") s.acted = true;
+  try {
+    s.session!.act(JSON.stringify(action), Date.now());
+    afterSpace(connOf(s)!, s);
+  } finally {
+    acting = false;
+  }
+  if (s.screen.failures === before) return;
+  const why = s.screen.notice;
+  s.screen.notice = null;
+  throw new Problem(why ?? "The change couldn't be made.");
+}
+
+/// A log lets only its owner name it, unless @everyone holds Manage server.
+/// In a conversation that right covers its name and revoking invites to it,
+/// not roles nor who is in it, so a group's owner gives it to all: here once
+/// the owner's device sees a group without it, new or old. A server from
+/// before its check_new refused them also takes how long messages are kept,
+/// who may join, an icon and automod rules from whoever holds it.
+function letMembersRename(s: Space, view: View) {
+  const everyone = view.community?.roles.find((r) => r.everyone);
+  const mine = view.community?.members.find((m) => m.id === view.me);
+  if (s.renamable || readOnly(s) || !view.member || !mine?.owner || !everyone) return;
+  if (!connOf(s)?.signedIn || saved?.spaces[s.key]?.invites.length) return;
+  s.renamable = true;
+  if ((BigInt(everyone.permissions) & MANAGE_SERVER) !== 0n) return;
+  const permissions = Number(BigInt(everyone.permissions) | MANAGE_SERVER);
+  try {
+    actIn(s, { kind: "editRole", role: everyone.id, permissions });
+  } catch (e) {
+    console.warn("comvoip: a group's members couldn't be let rename it:", e);
+  }
+}
+
+/// Keeps who is in conversation `s` with it, and whom its log's newest
+/// entries name, so those who leave are still named by their messages.
+function notePeople(s: Space) {
+  const kept = saved?.spaces[s.key];
+  const members = s.screen.view?.community?.members.map(({ id, name, address }) => ({ id, name, address })) ?? [];
+  const noted = JSON.stringify(members);
+  if (!kept || !s.session || members.length === 0 || s.noted === noted) return;
+  s.noted = noted;
+  const people = { ...kept.people };
+  const log = JSON.parse(s.session.audit()) as AuditEntry[];
+  for (const e of log) {
+    if (e.authorName) people[e.author] = { ...people[e.author], name: e.authorName };
+    if (e.target && e.targetName) people[e.target] = { ...people[e.target], name: e.targetName };
+  }
+  for (const { id, name, address } of members) people[id] = { name, address };
+  if (JSON.stringify(people) === JSON.stringify(kept.people)) return;
+  kept.people = people;
+  void persist();
+}
+
+/// Names for whoever wrote in conversation `key`, as this device knows them
+/// now: those it keeps, every friend of this account by their name, in it
+/// or not, and this account. So it doesn't tell who was in it.
+function peopleOf(key: string): ConversationScreen["people"] {
+  const own = info(keysOf(saved!).document);
+  return {
+    ...saved!.spaces[key]?.people,
+    ...Object.fromEntries(present(saved!.friends).map((f) => [hexOf(f.identity), { name: f.name, address: f.address }])),
+    ...(me ? { [me.hex]: { name: own.displayName, address: own.address } } : {}),
+  };
+}
+
+/// Who was invited to group `s` and isn't in it yet, by hex identity. Its
+/// log holds an invite still after the person joined, so someone counts only
+/// while the log shows no join of theirs since they were last let in: the
+/// group's start, their ban's end, or this device adding them. Left out where
+/// the entries read don't reach back that far.
+function invitedTo(s: Space): string[] {
+  const community = s.screen.view?.community;
+  if (!community || !s.session) return [];
+  const { invites = [], added = {} } = saved?.spaces[s.key] ?? {};
+  const waiting = new Set(invites.map((i) => hexOf(i.identity)));
+  const settled = new Set([...community.members, ...community.bans].map((m) => m.id));
+  const named = [...new Set(community.invited)].filter((id) => !waiting.has(id) && !settled.has(id));
+  if (named.length > 0) {
+    // Newest first, its kinds as comvoip-wasm's `manage::audit` words them.
+    const log = JSON.parse(s.session.audit()) as { sequence: number; author: string; kind: string; target?: string }[];
+    const oldest = log.at(-1)?.sequence ?? 0;
+    for (const id of named) {
+      const unbanned = log.find((e) => e.kind === "unbanned" && e.target === id)?.sequence ?? -1;
+      const since = Math.max(unbanned, added[id] ?? -1);
+      const joined = log.some((e) => e.kind === "joined" && e.author === id && e.sequence > since);
+      if (oldest <= since + 1 && !joined) waiting.add(id);
+    }
+  }
+  return [...waiting].filter((id) => !settled.has(id));
+}
+
+/// Where this account's join of `s` stands, for a group it was added to and
+/// isn't in: null once it is, which its server says before the log is read
+/// here, for one it was taken out of, and while it is founded or its
+/// membership moves to new keys.
+function joiningOf(s: Space): "waiting" | "refused" | null {
+  const view = s.screen.view;
+  const intent = saved?.spaces[s.key]?.intent ?? "";
+  if (!view || view.member || s.inIt || view.removed || /"(start|rotate)"/.test(intent)) return null;
+  if (intent.includes('"join"')) return s.refused ? "refused" : "waiting";
+  // Listed by another device, with no invite here to join by.
+  return s.inIt === false ? "refused" : null;
+}
+
+/// Invites `friends` to group `s`. Their invites are added to its log as
+/// those it was founded with are, after any still on their way, and each is
+/// told once theirs is there.
+async function addToGroup(s: Space, friends: FriendEntry[]) {
+  const community = s.screen.view!.community!;
+  const adding = friends.map((f) => hexOf(f.identity));
+  const waiting = invitedTo(s).filter((id) => !adding.includes(id));
+  if (community.members.length + waiting.length + friends.length > GROUP_SIZE) {
+    throw new Problem(`A group holds up to ${GROUP_SIZE} people, with you and those invited included.`);
+  }
+  const owner = community.members.find((m) => m.owner);
+  for (const f of friends) {
+    if (!community.bans.some((b) => b.id === hexOf(f.identity))) continue;
+    if (owner?.id !== me?.hex) {
+      throw new Problem(`${f.name} was removed from this group. Only ${owner?.name ?? "its owner"} can add them again.`);
+    }
+    actIn(s, { kind: "unban", member: hexOf(f.identity) });
+  }
+  const kept = saved!.spaces[s.key];
+  kept.invites = [...kept.invites.filter((i) => !friends.some((f) => f.identity === i.identity)), ...friends.map(inviteFor)];
+  const head = (JSON.parse(s.session!.audit()) as { sequence: number }[])[0]?.sequence ?? -1;
+  kept.added = { ...kept.added, ...Object.fromEntries(adding.map((id) => [id, head])) };
+  await persist();
+  s.uninvited = [];
+  s.races = 0;
+  sendInvites(s);
 }
 
 /// An identity's key as hex, as views name members.
@@ -3198,16 +3859,21 @@ async function startConversation(kind: "direct" | "group", friends: FriendEntry[
     }, 30_000);
   });
   const key = spaceKey(saved.home, space);
-  const invites = friends.map((f) => ({ identity: f.identity, address: f.address, code: b64(crypto.getRandomValues(new Uint8Array(16))) }));
-  const intent = {
-    start: { kind, name, invitees: invites.map((i) => ({ identity: i.identity, inviteCode: i.code })) },
-  };
+  const invites = friends.map(inviteFor);
+  const intent = startWith(kind, name, invites);
   saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites };
   listConversation({ conversation: key, host: saved.home, space, kind, name });
   if (kind === "direct") setFriend(friends[0].identity, { dm: key });
   await persist();
   openSpace(key);
   return key;
+}
+
+/// This account's friends among `identities`, at least one.
+function chosenFriends(identities: string[]): FriendEntry[] {
+  const chosen = present(saved?.friends ?? []).filter((f) => identities.includes(f.identity));
+  if (chosen.length === 0) throw new Problem("Choose at least one friend.");
+  return chosen;
 }
 
 /// Joins a conversation a friend invited this account to.
@@ -3218,9 +3884,27 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>) {
   if (!host || !/^\d+$/.test(space)) return;
   const key = spaceKey(host, space);
   const kind = invite.kind === "group" ? "group" : "direct";
-  if (!saved.spaces[key]) {
-    const intent = { join: { inviteCode: invite.inviteCode }, root: invite.root };
-    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites: [] };
+  const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root });
+  const kept = saved.spaces[key];
+  // One being founded here, or whose membership moves to new keys, goes on
+  // with that: the invite would take the place of what only it can finish.
+  if (kept && kept.intent !== intent && !/"(start|rotate)"/.test(kept.intent ?? "")) {
+    // Added again to a group this device knows, perhaps before it learnt of
+    // being taken out. The group's server settles it: it is joined anew,
+    // keeping the messages this device has, unless it answers that this
+    // account is in it, which ends the intent.
+    kept.intent = intent;
+    const there = findSpace(key);
+    // An answer already asked for comes after the invite, and will do.
+    const ask = there?.session && there.inIt !== null && connOf(there)?.signedIn;
+    if (there) there.inIt = null;
+    if (ask) {
+      there.session!.open_space(Date.now());
+      afterSpace(connOf(there)!, there);
+    }
+  }
+  if (!kept) {
+    saved.spaces[key] = { snapshot: null, intent, invites: [] };
     listConversation({ conversation: key, host, space, kind, name: listedName(invite.name), root: String(invite.root) });
   }
   if (kind === "direct") setFriend(from.identity, { dm: key });
@@ -3248,7 +3932,8 @@ function title(entry: ConversationEntry, s: Space | null): string {
   }
   if (entry.name) return entry.name;
   const others = (s?.screen.view?.community?.members ?? []).filter((m) => m.id !== me?.hex).map((m) => m.name);
-  return others.length > 0 ? others.join(", ") : "Conversation";
+  if (others.length > 0) return others.join(", ");
+  return entry.kind === "group" ? "New group" : "Conversation";
 }
 
 /// A conversation's call, from its view: the server's word on who is in
@@ -3296,6 +3981,9 @@ function homeScreen(): HomeScreen | null {
       reading: readOnly(s) ? serverName(hubOf(s).host) : null,
       keyChange: keyChangeIn(shown.conversation),
       readFrom: readOnly(s) && s.host !== saved.home ? serverName(s.host) : null,
+      joining: shown.kind === "group" ? joiningOf(s) : null,
+      invited: shown.kind === "group" ? invitedTo(s) : [],
+      people: peopleOf(s.key),
     };
   }
   return {
@@ -4738,6 +5426,7 @@ function stopConversation(key: string) {
   if (s) {
     if (s.wakeTimer) clearTimeout(s.wakeTimer);
     s.session?.free();
+    s.session = null;
     connOf(s)?.spaces.delete(key);
   }
   if (selected === key) selected = null;
@@ -5206,6 +5895,8 @@ async function vaultOnce(item: VaultList): Promise<boolean> {
 function apply(list: ListEntry[]) {
   if (!saved) return;
   saved.list = list;
+  const home = conns.get(saved.home);
+  if (home) forgetLeft(home);
   for (const e of list) {
     const present = e.addedAt > (e.removedAt ?? 0);
     const named = parseCommunityKey(e.server);
@@ -7051,12 +7742,19 @@ async function serve(request: Request): Promise<unknown> {
       const hosted = hostedJoin(host, request.inviteCode);
       const key = hosted?.[0] ?? host;
       active = key;
-      if (saved.servers[key]) {
+      const intent = joinIntent(request.inviteCode);
+      const kept = saved.servers[key];
+      if (kept) {
+        const c = conns.get(key);
         // Already here, or already joining: show it.
-        push();
+        atHome = false;
+        if (!c || !outOf(c)) {
+          push();
+          return null;
+        }
+        await rejoin(c, kept, JSON.stringify(intent));
         return null;
       }
-      const intent = joinIntent(request.inviteCode);
       // Away from home, the community gets a member key of its own, once
       // the vault holds it for this account's other devices, wherever it
       // is hosted.
@@ -7071,6 +7769,12 @@ async function serve(request: Request): Promise<unknown> {
       await new Promise<void>((resolve, reject) => {
         c.joining = { resolve, reject };
       });
+      return null;
+    }
+    case "cancelJoin": {
+      const host = parseHost(request.host);
+      const c = host && conns.get(hostedJoin(host, request.inviteCode)?.[0] ?? host);
+      if (c && saved?.servers[c.host]?.before) fail(c, "");
       return null;
     }
     case "switch": {
@@ -7323,7 +8027,7 @@ async function serve(request: Request): Promise<unknown> {
       return fetchFile(request.where, request.channel, request.message, request.index);
     case "search": {
       const where = request.conversation ?? active;
-      return search(where, request.conversation ? findSpace(request.conversation) : conns.get(active), request.query);
+      return search(where, !!request.conversation, request.conversation ? findSpace(request.conversation) : conns.get(active), request.query);
     }
     case "showFrom": {
       const k = request.conversation ? findSpace(request.conversation) : conns.get(active);
@@ -7455,14 +8159,42 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "startGroup": {
       if (!saved) throw new Problem("Make an account first.");
-      const chosen = present(saved.friends).filter((f) => request.identities.includes(f.identity));
-      if (chosen.length === 0) throw new Problem("Choose at least one friend.");
-      if (chosen.length > 9) throw new Problem("A group holds up to 10 people, you included.");
+      const chosen = chosenFriends(request.identities);
+      if (chosen.length >= GROUP_SIZE) throw new Problem(`A group holds up to ${GROUP_SIZE} people, you included.`);
       const key = await startConversation("group", chosen, request.name.trim());
       atHome = true;
       selected = key;
       push();
       return key;
+    }
+    case "renameGroup":
+      actIn(groupOf(request.key), { kind: "rename", name: request.name.trim() });
+      push();
+      return null;
+    case "addToGroup":
+      await addToGroup(groupOf(request.key), chosenFriends(request.identities));
+      push();
+      return null;
+    case "removeFromGroup": {
+      // A ban, as their invite would let them back in after a kick.
+      actIn(groupOf(request.key), { kind: "ban", member: request.member });
+      const kept = saved?.spaces[request.key];
+      if (kept) kept.invites = kept.invites.filter((i) => hexOf(i.identity) !== request.member);
+      await persist();
+      push();
+      return null;
+    }
+    case "leaveGroup": {
+      const s = groupOf(request.key);
+      s.leaving = true;
+      try {
+        actIn(s, { kind: "leave" });
+      } catch (e) {
+        s.leaving = false;
+        throw e;
+      }
+      push();
+      return null;
     }
     case "restartGroup": {
       if (!saved || !me) throw new Problem("Make an account first.");
@@ -7474,7 +8206,7 @@ async function serve(request: Request): Promise<unknown> {
         members.some((m) => m.id === hexOf(f.identity) && m.id !== me!.hex),
       );
       if (chosen.length === 0) throw new Problem("No one else in this group is your friend, so there's no one to invite.");
-      const key = await startConversation("group", chosen.slice(0, 9), entry.name || title(entry, findSpace(request.key)));
+      const key = await startConversation("group", chosen.slice(0, GROUP_SIZE - 1), entry.name || title(entry, findSpace(request.key)));
       replaceConversation(request.key);
       atHome = true;
       selected = key;
@@ -7520,8 +8252,13 @@ async function serve(request: Request): Promise<unknown> {
       const entry = present(saved.conversations).find((e) => e.conversation === request.key);
       if (!entry) return null;
       // A direct conversation still a friend's is theirs to keep reading.
-      if (!entry.replaced && !(entry.kind === "group" && isGone(entry))) {
-        throw new Problem("Only a conversation that was replaced, or a group whose server is gone, can be removed.");
+      // A group goes once its server, or its log, says this account isn't in
+      // it: it goes on every device, and one that hasn't read the log, or
+      // hasn't reached the server, can't tell.
+      const s = findSpace(request.key);
+      const out = s !== null && ((s.screen.view?.removed === true && !s.inIt) || joiningOf(s) === "refused");
+      if (!entry.replaced && !(entry.kind === "group" && (out || isGone(entry)))) {
+        throw new Problem("Only a conversation that was replaced, or a group whose server is gone or that you aren't in, can be removed.");
       }
       dropConversation(request.key);
       return null;

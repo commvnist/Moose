@@ -1923,8 +1923,10 @@ impl CommunityService {
         }
         // Limits on moderation settings bind entries made now; a relayed
         // entry was taken by its rules when made, and replay skips what
-        // breaks them.
-        if own {
+        // breaks them. Replay takes a conversation's settings, though, and
+        // an author may vouch for a backdated entry of their own, so there
+        // a relayed entry is checked too.
+        if own || c.is_conversation() {
             c.check_new(signed)
                 .map_err(|e| Failure::from(refused(&e)))?;
         }
@@ -1941,22 +1943,13 @@ impl CommunityService {
                 .into());
             }
         }
-        let packages = packages
-            .filter(|_| own && next.is_member(author))
-            .map(|p| (device, p));
+        let submitted = own.then(|| (device, packages.filter(|_| next.is_member(author))));
         match self
-            .store_entry(
-                signed,
-                &applied,
-                &next.replica_servers,
-                author,
-                packages,
-                ip,
-            )
+            .store_entry(signed, &applied, &next, author, submitted, ip)
             .await
         {
             Err(Failure::Refused(e)) => Err(e.into()),
-            Ok(()) => {
+            Ok(dropped) => {
                 // Sent under the lock, so members receive entries in order.
                 let event = Outgoing::to_members(
                     self.space,
@@ -1967,6 +1960,10 @@ impl CommunityService {
                 self.track(c, &applied.effect);
                 self.events.send_here(event);
                 self.events.log_advanced(self.space);
+                // Who joined, not who wrote it: an admin adds a bot.
+                if let Effect::MemberJoined(member) = &applied.effect {
+                    self.events.devices_rejoined(self.space, *member, dropped);
+                }
                 Ok(accepted)
             }
             Err(Failure::Server(e)) => {
@@ -1987,6 +1984,12 @@ impl CommunityService {
                 match stored {
                     Ok(Some(h)) if h == applied.hash => {
                         self.events.log_advanced(self.space);
+                        // Which packages it dropped is lost with the answer.
+                        if let (true, Effect::MemberJoined(member)) = (own, &applied.effect) {
+                            let mut devices = own_devices(&next, member);
+                            devices.retain(|d| d != device);
+                            self.events.devices_rejoined(self.space, *member, devices);
+                        }
                         Ok(accepted)
                     }
                     Ok(Some(_)) => Err(refused(&EntryError::WrongPrevious).into()),
@@ -2115,15 +2118,8 @@ impl CommunityService {
         let Ok(applied) = next.apply(signed) else {
             return Ok(false);
         };
-        self.store_entry(
-            signed,
-            &applied,
-            &next.replica_servers,
-            &applied.author,
-            None,
-            None,
-        )
-        .await?;
+        self.store_entry(signed, &applied, &next, &applied.author, None, None)
+            .await?;
         let event = Outgoing::to_members(
             self.space,
             [&*c, &next],
@@ -2146,17 +2142,21 @@ impl CommunityService {
     }
 
     /// Stores an applied entry and what it implies (ban prefixes, the
-    /// removed member's attestation, a joiner's network, the submitting
-    /// device's key packages) in one transaction.
+    /// removed member's attestation, a joiner's network and key packages of
+    /// an earlier membership, the submitting device's key packages) in one
+    /// transaction. `next` is the state after the entry; `submitted`, of an
+    /// entry its author's device submitted, that device and the packages it
+    /// sent. Returns the joined member's other devices whose packages it
+    /// dropped.
     async fn store_entry(
         &self,
         signed: &Signed,
         applied: &community::Applied,
-        replica_servers: &std::collections::BTreeSet<Host>,
+        next: &Community,
         author: &PublicKey,
-        packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
+        submitted: Option<(&PublicKey, Option<&pb::PublishKeyPackages>)>,
         ip: Option<IpAddr>,
-    ) -> Result<(), Failure> {
+    ) -> Result<Vec<PublicKey>, Failure> {
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
         sqlx::query(
@@ -2234,7 +2234,7 @@ impl CommunityService {
                     .execute(&mut *tx)
                     .await?;
                 if matches!(applied.effect, Effect::ReplicasChanged) {
-                    store_replica_servers(&mut tx, self.space, replica_servers).await?;
+                    store_replica_servers(&mut tx, self.space, &next.replica_servers).await?;
                 }
             }
             Effect::MessageDeleted {
@@ -2255,7 +2255,33 @@ impl CommunityService {
             }
             _ => {}
         }
-        if let Some((device, p)) = packages {
+        // Only a member publishes packages, so any a joiner's devices have
+        // here are from an earlier membership, whose app state may be gone
+        // ([`store_key_packages`]). A joining device's come with the entry;
+        // the others publish theirs when they connect again, so the caller
+        // closes the connections of those that had any here. One whose
+        // packages the hourly sweep deleted while its member was out isn't
+        // closed, and stays out until it next connects. A relayed entry (a
+        // restored log given back) is old: it drops none published since.
+        let mut dropped = std::collections::BTreeSet::new();
+        if let (Some((device, _)), Effect::MemberJoined(member)) = (submitted, &applied.effect) {
+            let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+                "DELETE FROM key_packages WHERE space = $2 AND device_key = ANY($1) AND NOT call \
+                 RETURNING device_key",
+            )
+            .bind(
+                own_devices(next, member)
+                    .iter()
+                    .map(|d| d.to_vec())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(self.sql_space())
+            .fetch_all(&mut *tx)
+            .await?;
+            dropped.extend(rows.iter().filter_map(|k| PublicKey::from_bytes(k).ok()));
+            dropped.remove(device);
+        }
+        if let Some((device, Some(p))) = submitted {
             store_key_packages(
                 &mut tx,
                 self.space,
@@ -2267,7 +2293,7 @@ impl CommunityService {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(dropped.into_iter().collect())
     }
 
     /// Stores key packages sent with a repeat of an entry already stored,
@@ -2577,6 +2603,24 @@ impl CommunityService {
             .await?;
         Ok(())
     }
+}
+
+/// The devices `member`'s document lists that no other member's does: a
+/// document lists devices without their say.
+fn own_devices(c: &Community, member: &PublicKey) -> Vec<PublicKey> {
+    let devices = |m: &community::Member| -> Vec<PublicKey> {
+        let document = m.identity.document();
+        document.devices.iter().map(|d| d.device_key).collect()
+    };
+    let Some(m) = c.members.get(member) else {
+        return Vec::new();
+    };
+    let mut own = devices(m);
+    for (_, m) in c.members.iter().filter(|(other, _)| *other != member) {
+        let theirs = devices(m);
+        own.retain(|d| !theirs.contains(d));
+    }
+    own
 }
 
 fn not_founded() -> ApiError {

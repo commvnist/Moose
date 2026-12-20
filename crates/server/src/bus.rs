@@ -80,8 +80,13 @@ const KIND_WHERE_MEMBER: u8 = 6;
 /// Devices an identity removed: identity (32 bytes), then each device key
 /// (32 bytes each).
 const KIND_REVOKED: u8 = 7;
+/// Devices a space dropped the key packages of, as their member joined it
+/// again: space (8 bytes), identity (32 bytes), then each device key (32
+/// bytes each). A process that doesn't know it keeps their connections.
+const KIND_REJOINED: u8 = 8;
 /// Removals a connection may fall behind on before it checks its own
-/// device against the stored document instead.
+/// device against the stored document instead; or returns it may fall
+/// behind on before it closes to catch up.
 const REVOKED_QUEUE: usize = 256;
 const HEADER: usize = 1 + 16 + 8;
 
@@ -100,6 +105,8 @@ pub struct Events {
     resets: watch::Sender<u64>,
     /// Devices removed from their identities, whose connections close.
     revoked: broadcast::Sender<Arc<Revoked>>,
+    /// Devices whose connections close so that they publish key packages.
+    rejoined: broadcast::Sender<Arc<Rejoined>>,
     shared: Option<Shared>,
 }
 
@@ -142,6 +149,48 @@ impl Revoked {
     }
 }
 
+/// Devices whose key packages a space dropped, as their member joined it
+/// again from another device. An app publishes its packages once a
+/// connection, so each connects again to be added to the space's groups.
+#[derive(Debug)]
+pub struct Rejoined {
+    pub space: u64,
+    pub identity: PublicKey,
+    pub devices: Vec<PublicKey>,
+}
+
+impl Rejoined {
+    /// Whether this names `device` of `identity`, in any space `opened`
+    /// takes.
+    pub fn names(
+        &self,
+        opened: impl Fn(&u64) -> bool,
+        identity: &PublicKey,
+        device: &PublicKey,
+    ) -> bool {
+        opened(&self.space) && self.identity == *identity && self.devices.contains(device)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut body = self.space.to_be_bytes().to_vec();
+        body.extend_from_slice(self.identity.as_bytes());
+        for device in &self.devices {
+            body.extend_from_slice(device.as_bytes());
+        }
+        body
+    }
+
+    fn decode(body: &[u8]) -> Option<Self> {
+        let (space, keys) = body.split_at_checked(8)?;
+        let Revoked { identity, devices } = Revoked::decode(keys)?;
+        Some(Self {
+            space: u64::from_be_bytes(space.try_into().ok()?),
+            identity,
+            devices,
+        })
+    }
+}
+
 struct Shared {
     process: [u8; 16],
     /// The next number, and the queue it is sent on: numbered and queued
@@ -159,12 +208,14 @@ impl Events {
         let (local, _) = broadcast::channel(capacity);
         let (resets, _) = watch::channel(0);
         let (revoked, _) = broadcast::channel(REVOKED_QUEUE);
+        let (rejoined, _) = broadcast::channel(REVOKED_QUEUE);
         Self {
             local,
             group_mode: std::sync::OnceLock::new(),
             connected: std::sync::Mutex::new(std::collections::HashMap::new()),
             resets,
             revoked,
+            rejoined,
             shared,
         }
     }
@@ -288,6 +339,34 @@ impl Events {
     /// Removals from now on, for a connection to close itself on.
     pub fn revocations(&self) -> broadcast::Receiver<Arc<Revoked>> {
         self.revoked.subscribe()
+    }
+
+    /// Closes the connections that have `space` open of `devices`, whose
+    /// key packages there were dropped as `identity` joined it again, in
+    /// every process.
+    pub fn devices_rejoined(&self, space: u64, identity: PublicKey, devices: Vec<PublicKey>) {
+        if devices.is_empty() {
+            return;
+        }
+        let rejoined = Arc::new(Rejoined {
+            space,
+            identity,
+            devices,
+        });
+        if let Some(shared) = &self.shared {
+            shared.publish(KIND_REJOINED, &rejoined.encode());
+        }
+        self.rejoined_here(rejoined);
+    }
+
+    fn rejoined_here(&self, rejoined: Arc<Rejoined>) {
+        // No receiver is no connection to close.
+        let _ = self.rejoined.send(rejoined);
+    }
+
+    /// Returns from now on, for a connection to close itself on.
+    pub fn returns(&self) -> broadcast::Receiver<Arc<Rejoined>> {
+        self.rejoined.subscribe()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Outgoing>> {
@@ -964,6 +1043,10 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
         KIND_REVOKED => match Revoked::decode(received.body) {
             Some(revoked) => app.events.revoked_here(Arc::new(revoked)),
             None => tracing::warn!("unreadable device removal from another process ignored"),
+        },
+        KIND_REJOINED => match Rejoined::decode(received.body) {
+            Some(rejoined) => app.events.rejoined_here(Arc::new(rejoined)),
+            None => tracing::warn!("unreadable return from another process ignored"),
         },
         KIND_LEAVE => {
             publishers.remove(&received.publisher);

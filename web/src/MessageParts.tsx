@@ -369,28 +369,34 @@ export function CustomEmojiSettings() {
           ))}
         </ul>
       )}
-      <form className="row emoji-add" onSubmit={(e) => void add(e)}>
-        <input
-          value={name}
-          onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ""))}
-          placeholder="party_parrot"
-          aria-label="Emoji name"
-          maxLength={32}
-        />
-        <label className="button-like">
-          <span>{file ? file.name : "Choose image…"}</span>
-          <input
-            ref={picker}
-            type="file"
-            accept="image/png,image/jpeg,image/gif,image/webp"
-            className="visually-hidden"
-            aria-label="Emoji image"
-            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-          />
-        </label>
-        <button type="submit" disabled={busy}>
-          Add emoji
-        </button>
+      <form className="stack emoji-add" onSubmit={(e) => void add(e)}>
+        <div className="field-row">
+          <label>
+            <span>Emoji name</span>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ""))}
+              placeholder="party_parrot"
+              maxLength={32}
+            />
+          </label>
+          <label className="button-like">
+            <span>{file ? file.name : "Image…"}</span>
+            <input
+              ref={picker}
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              className="visually-hidden"
+              aria-label="Emoji image"
+              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+            />
+          </label>
+        </div>
+        <div className="actions">
+          <button type="submit" disabled={busy}>
+            Add emoji
+          </button>
+        </div>
       </form>
       {problem && (
         <p className="error" role="alert">

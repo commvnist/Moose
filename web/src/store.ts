@@ -38,6 +38,12 @@ export interface SavedServer {
   /// `Session.epoch_keys`), for every session made from `intent`, until
   /// that intent is done with.
   inherit?: string;
+  /// While joining again a community this account left or was removed
+  /// from: what was kept of it before, put back if the join is refused.
+  before?: { snapshot: string | null; intent: string | null };
+  /// The server refused this account as banned from the community, and it
+  /// hasn't been in it since.
+  banned?: boolean;
   /// The community was founded from this device and its owner hasn't yet
   /// checked that calls reach the server.
   callCheck?: boolean;
@@ -63,6 +69,9 @@ export interface ListEntry {
   /// The community's root (founding entry's hash), base64url: a device
   /// opening the server takes only that community.
   root?: string;
+  /// The account left this community, its home server's, which stays
+  /// listed: its other devices, not told why they are out, can say so.
+  left?: boolean;
 }
 
 /// A member key the account takes part in one community under (decision
@@ -152,6 +161,14 @@ export interface SavedSpace {
   intent: string | null;
   /// Invites still to send once the conversation is founded.
   invites: { identity: string; address: string; code: string }[];
+  /// People this device added to the group after it began, by hex
+  /// identity: how far its log went then, so an earlier join of theirs
+  /// isn't taken for the one this invite waits for.
+  added?: Record<string, number>;
+  /// Who was ever seen in it, by hex identity, by their last name and
+  /// address (none where only its log named them): the messages of those
+  /// no longer in it go on showing who wrote them.
+  people?: Record<string, { name: string; address?: string }>;
   /// As `SavedServer.inherit`.
   inherit?: string;
   /// Where the conversation is hosted now, once its log moved it from the

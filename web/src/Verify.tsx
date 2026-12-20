@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Client } from "./client";
-import { Dialog } from "./Manage";
+import { Dialog, Setting } from "./Manage";
 import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons";
 import type { Contacts, KeyChange } from "./protocol";
 
@@ -138,44 +138,53 @@ export function VerifyDialog({
             {error}
           </p>
         )}
-        <div className="row">
-          {canScan && !scanning && (
-            <button type="button" disabled={!shown} onClick={() => {
-                setResult(null);
-                setScanning(true);
-              }}>
-              <ScanQrCodeIcon size={16} />
-              Scan their code
-            </button>
-          )}
-          {scanning && (
-            <button type="button" onClick={() => setScanning(false)}>
-              Stop scanning
-            </button>
-          )}
-          {verified ? (
+        {canScan && (
+          <Setting name={`${name}'s code`} about="This device's camera compares it for you.">
             <button
               type="button"
+              disabled={!shown}
+              onClick={() => {
+                setResult(null);
+                setScanning(!scanning);
+              }}
+            >
+              {!scanning && <ScanQrCodeIcon size={16} />}
+              {scanning ? "Stop scanning" : "Scan their code"}
+            </button>
+          </Setting>
+        )}
+        {verified && (
+          <Setting name="Verified" about={`You verified ${name}.`}>
+            <button
+              type="button"
+              aria-label="Clear verification"
               onClick={() => void act(() => client.request({ op: "setVerified", identity, verified: false }))}
             >
-              Clear verification
+              Clear
+            </button>
+          </Setting>
+        )}
+        <div className="actions">
+          {verified ? (
+            <button type="button" className="primary" onClick={onClose}>
+              Done
             </button>
           ) : (
-            <button
-              type="button"
-              className="primary"
-              disabled={!shown}
-              onClick={() => void act(() => client.request({ op: "setVerified", identity, verified: true }))}
-            >
-              Mark as verified
-            </button>
+            <>
+              <button type="button" onClick={onClose}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={!shown}
+                onClick={() => void act(() => client.request({ op: "setVerified", identity, verified: true }))}
+              >
+                Mark as verified
+              </button>
+            </>
           )}
         </div>
-        {verified && (
-          <p className="muted">
-            <ShieldCheckIcon size={14} /> You verified {name}.
-          </p>
-        )}
       </div>
     </Dialog>
   );

@@ -873,6 +873,7 @@ async fn run(
     // entry seen both in the head and as an event is harmless.
     let mut events = app.events.subscribe();
     let mut resets = app.events.resets();
+    let mut returns = app.events.returns();
     let _connected = Connected::new(&app, session.identity).await;
     let member = app.community.is_member(&session.identity).await;
     let ready = pb::Ready {
@@ -1082,6 +1083,20 @@ async fn run(
                     };
                     let _ = tx.send(WsMessage::Close(Some(close))).await;
                     return Err("device removed");
+                }
+            }
+            // This device's member joined a space it has open again from
+            // another device, which dropped its key packages there: it
+            // reconnects and publishes new ones.
+            returned = returns.recv() => {
+                let named = match returned {
+                    Ok(r) => r.names(|space| opened.contains(space), &session.identity, &session.device),
+                    Err(broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(broadcast::error::RecvError::Closed) => return Err("server stopping"),
+                };
+                if named {
+                    let _ = tx.send(WsMessage::Close(None)).await;
+                    return Err("joined again from another device");
                 }
             }
             // Events from other processes were lost: the client reconnects

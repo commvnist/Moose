@@ -292,8 +292,22 @@ textarea:focus-visible {
   font-weight: 400;
 }
 
-.card .primary {
+.card p + .primary {
+  margin-top: 0.75rem;
+}
+
+.card :is(.primary, .wide) {
   padding: 0.75rem;
+}
+
+/* The buttons a card ends with share its width. */
+.card .row {
+  align-items: stretch;
+  margin-top: 0.75rem;
+}
+
+.card .row > button {
+  flex: 1 1 9rem;
 }
 
 .eyebrow {
@@ -456,8 +470,20 @@ textarea:focus-visible {
   border: 2px solid var(--bg-sunken);
 }
 
-.row.end {
+/* What a dialog or form ends with, at the right, the main button last. On
+   a phone they share the width. docs/design/interface.md has the rules. */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+@media (max-width: 600px) {
+  .actions > button {
+    flex: 1 1 calc(50% - 0.25rem);
+    padding-inline: 0.5rem;
+  }
 }
 
 .elsewhere {
@@ -465,7 +491,12 @@ textarea:focus-visible {
   text-align: left;
 }
 
+/* One grid for every part of the sidebar: what leads a row is centred
+   --edge from the left, and what ends one, a button or a count, --edge
+   from the right. A button there is --slot wide. */
 .sidebar {
+  --edge: 1.65rem;
+  --slot: 1.6rem;
   background: var(--bg-soft);
   border-right: 1px solid var(--line);
   display: flex;
@@ -476,10 +507,19 @@ textarea:focus-visible {
 /* As tall as the channel header beside it, so their names line up. */
 .community {
   min-height: 3.5rem;
-  padding: 0.6rem 1rem;
+  padding: 0.3rem calc(var(--edge) - var(--slot) / 2) 0.3rem 1.1rem;
+  border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.1rem;
+}
+
+.sidebar .icon-button {
+  flex: none;
+  min-width: var(--slot);
+  width: var(--slot);
+  height: var(--slot);
+  padding: 0;
 }
 
 .community h2 {
@@ -488,19 +528,6 @@ textarea:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.invite {
-  font-size: 0.85rem;
-  padding: 0.4rem 0.7rem;
-  background: var(--accent-soft);
-  border-color: transparent;
-  color: var(--accent-strong);
-  font-weight: 600;
-}
-
-.invite:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 18%, var(--bg));
 }
 
 .sidebar nav {
@@ -527,10 +554,11 @@ textarea:focus-visible {
 
 .channel {
   width: 100%;
+  min-height: 2.2rem;
   text-align: left;
   border: none;
   background: none;
-  padding: 0.4rem 0.6rem;
+  padding: 0.3rem 0.55rem 0.3rem 0.6rem;
   margin: 1px 0;
   border-radius: var(--radius-sm);
   color: var(--muted);
@@ -645,7 +673,7 @@ textarea:focus-visible {
 
 .me {
   border-top: 1px solid var(--line);
-  padding: 0.65rem 0.75rem 0.65rem 1rem;
+  padding: 0.65rem calc(var(--edge) - var(--slot) / 2) 0.65rem 1.1rem;
   display: flex;
   gap: 0.6rem;
   align-items: center;
@@ -674,7 +702,7 @@ textarea:focus-visible {
 
 .banner {
   background: var(--accent-soft);
-  padding: 0.6rem 1rem;
+  padding: 0.6rem 1.25rem;
   font-size: 0.9rem;
   display: flex;
   gap: 0.75rem;
@@ -689,6 +717,17 @@ textarea:focus-visible {
   flex: 1 1 260px;
 }
 
+/* Each as wide as the widest. */
+.banner .row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+}
+
+.banner .row button {
+  min-width: 6.5rem;
+}
+
 .recovery-key {
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   background: var(--bg);
@@ -701,35 +740,32 @@ textarea:focus-visible {
 
 .channel-header {
   min-height: 3.5rem;
-  padding: 0.6rem 1.25rem;
+  /* Its last icon, not that button's edge, ends where the messages do. */
+  padding: 0.3rem 0.8rem 0.3rem 1.25rem;
   border-bottom: 1px solid var(--line);
   display: flex;
-  gap: 0.75rem;
+  gap: 0.25rem;
   align-items: center;
   box-shadow: 0 1px 0 rgb(20 20 40 / 0.02);
 }
 
+/* The name and the topic, in the room the buttons leave. */
+.channel-title {
+  flex: 1;
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  min-width: 0;
+  margin-right: 0.5rem;
+}
+
 .channel-header h2 {
+  min-width: 0;
   font-size: 1.05rem;
   display: flex;
   gap: 0.35rem;
   align-items: center;
   white-space: nowrap;
-}
-
-/* With no topic to fill the space, the buttons still go to the right. */
-.channel-header h2 + .icon-button {
-  margin-left: auto;
-}
-
-.channel-header h2 + .icon-button ~ .lock {
-  margin-left: 0;
-}
-
-/* Low enough to keep every header the same height. */
-.channel-header > button:not(.icon-button),
-.channel-header .call-start button {
-  padding: 0.3rem 0.8rem;
 }
 
 .channel-header .muted {
@@ -740,7 +776,7 @@ textarea:focus-visible {
 }
 
 .lock {
-  margin-left: auto;
+  margin-right: 0.35rem;
   font-size: 0.75rem;
   font-weight: 600;
   color: var(--success);
@@ -1056,6 +1092,13 @@ textarea:focus-visible {
   field-sizing: content;
 }
 
+/* A long name in the hint is cut short, not a second line. */
+.composer textarea:placeholder-shown {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .composer textarea:disabled {
   cursor: not-allowed;
 }
@@ -1121,7 +1164,7 @@ textarea:focus-visible {
   margin-left: auto;
 }
 
-.member .swatch + .badge {
+.member .badge + .swatch {
   margin-left: 0;
 }
 
@@ -1167,7 +1210,7 @@ textarea:focus-visible {
     flex-direction: row;
   }
   .rail {
-    padding: 0.4rem 0.75rem;
+    padding: 0.4rem 0.5rem;
     border-right: none;
     border-bottom: 1px solid var(--line);
     overflow-x: auto;
@@ -1219,7 +1262,7 @@ select {
   /* Its own arrow, as far from the edge as the text is. */
   appearance: none;
   background:
-    linear-gradient(45deg, transparent 50%, var(--muted) 50%) calc(100% - 1.05rem) 55% / 0.3rem 0.3rem no-repeat,
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%) calc(100% - 1.05rem + 0.5px) 55% / 0.3rem 0.3rem no-repeat,
     linear-gradient(135deg, var(--muted) 50%, transparent 50%) calc(100% - 0.75rem) 55% / 0.3rem 0.3rem no-repeat,
     var(--bg);
 }
@@ -1244,24 +1287,13 @@ input[type="radio"]:focus-visible {
   outline-offset: 2px;
 }
 
-.sidebar-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0 1rem 0.75rem;
-  border-bottom: 1px solid var(--line);
+/* What can be done here, as rows like the channels below. */
+.sidebar .sidebar-actions {
+  padding: 0.5rem 0.5rem 0;
 }
 
-/* Two rows of actions read as one block, with one line under both. */
-.sidebar-actions:has(+ .sidebar-actions) {
-  padding-bottom: 0.5rem;
-  border-bottom: none;
-}
-
-.sidebar-actions .invite {
-  flex: 1;
-  padding-inline: 0.5rem;
-  white-space: nowrap;
+.sidebar .sidebar-actions + nav {
+  padding-top: 0;
 }
 
 .icon-button {
@@ -1296,7 +1328,14 @@ input[type="radio"]:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-right: 0.5rem;
+  min-height: var(--slot);
+  box-sizing: content-box;
+  margin-right: calc(var(--edge) - 0.5rem - var(--slot) / 2);
+  padding: 0.5rem 0 0.15rem 0.6rem;
+}
+
+.channel-header .back {
+  margin-left: -0.4rem;
 }
 
 .channel-header .icon-button {
@@ -1337,32 +1376,118 @@ button.danger:hover:not(:disabled) {
    opened from there. */
 .dialog .dialog-section {
   padding: 0;
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
+  font-size: 1rem;
+  font-weight: 650;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--text);
 }
 
 /* Space between the parts of a dialog, so its controls don't touch, and
-   more above each new section. */
+   a line above each new section. */
 .dialog .stack > * + * {
-  margin-top: 0.75rem;
+  margin-top: 1rem;
 }
 
-.dialog .stack > * + .dialog-section {
+.dialog .stack > * + .dialog-section,
+.dialog .stack > * + :is(section, form):has(> .dialog-section:first-child) {
   margin-top: 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
 }
 
 .dialog .stack > legend + * {
   margin-top: 0;
 }
 
+/* Every field and group of choices is named the same way, above it. */
+.dialog .stack > label:not(.toggle, .button-like, .setting, :has(> input[type="radio"], > input[type="checkbox"])),
+.dialog :is(.field-row, .field-pair) > label:not(.button-like),
+.dialog legend,
+.setting strong,
+.toggle strong,
+.add-friend > label {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.dialog label :is(input, select, textarea, small) {
+  font-weight: 400;
+}
+
+.dialog label :is(input, select, textarea) {
+  font-size: 1rem;
+}
+
 /* A field's name above its control. */
-.dialog .stack > label:not(.toggle, .button-like, .setting, :has(> input[type="radio"])),
+.dialog .stack > label:not(.toggle, .button-like, .setting, :has(> input[type="radio"], > input[type="checkbox"])),
+.dialog :is(.field-row, .field-pair) > label:not(.button-like),
 .add-friend > label {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
+  gap: 0.4rem;
+}
+
+/* A field and the button that applies it, in one line. */
+.field-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
+
+.field-row > label:not(.button-like) {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The buttons at the right of a dialog are one column: as wide as each
+   other, whatever their words. */
+.dialog {
+  --action: 9.5rem;
+}
+
+.dialog .actions > button,
+.dialog .field-row > :is(button, .button-like),
+.dialog .setting > :is(button, select),
+.dialog :is(.setting, .spread) > .row > button,
+.dialog .spread > button,
+.dialog .row:has(> input, > select) > button {
+  min-width: var(--action);
+}
+
+.field-row > :is(button, .button-like) {
+  min-height: 2.75rem;
+}
+
+.field-row > input[type="color"] {
+  flex: 0 0 2.75rem;
+  width: 2.75rem;
+  height: 2.75rem;
+  padding: 0.25rem;
+}
+
+@media (max-width: 600px) {
+  .dialog {
+    --action: 7rem;
+  }
+
+  .dialog :is(.setting, .spread) button {
+    padding-inline: 0.5rem;
+  }
+}
+
+/* What applies at once, below a form's own button. */
+.dialog .apart {
+  margin-top: 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+/* Two short fields side by side, equally wide. */
+.field-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
 }
 
 .dialog-header {
@@ -1376,18 +1501,9 @@ button.danger:hover:not(:disabled) {
   font-size: 1.1rem;
 }
 
-.close {
-  border: none;
-  background: none;
-  line-height: 1;
-  padding: 0.35rem;
-  border-radius: var(--radius-sm);
-  color: var(--muted);
-}
-
-.close:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--bg-hover);
+/* Its cross, not the button's edge, ends where the dialog's content does. */
+.dialog-header .close {
+  margin: -0.4rem -0.45rem -0.4rem 0;
 }
 
 .row {
@@ -1397,7 +1513,8 @@ button.danger:hover:not(:disabled) {
   flex-wrap: wrap;
 }
 
-.row > input {
+.row > input,
+.row > select {
   flex: 1;
   width: auto;
   min-width: 8rem;
@@ -1417,8 +1534,17 @@ button.danger:hover:not(:disabled) {
   align-self: stretch;
 }
 
+.row:has(> input) > .button-like {
+  display: flex;
+  align-items: center;
+}
+
 .row.spread {
   justify-content: space-between;
+}
+
+.row.spread > :is(.row, button) {
+  margin-left: auto;
 }
 
 .plain {
@@ -1461,18 +1587,15 @@ button.danger:hover:not(:disabled) {
 }
 
 fieldset {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 0.6rem 0.8rem;
+  min-width: 0;
+  border: none;
+  padding: 0;
   margin: 0;
 }
 
 legend {
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
-  padding: 0 0.3rem;
+  padding: 0;
+  margin-bottom: 0.5rem;
 }
 
 fieldset.choice {
@@ -1494,14 +1617,34 @@ fieldset.choice.stack {
 /* A tick box or radio and its word, side by side. */
 .dialog fieldset > label:not(.toggle):has(> input[type="checkbox"], > input[type="radio"]) {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.5rem;
+}
+
+.dialog fieldset > label:not(.toggle) > :is(input[type="checkbox"], input[type="radio"]) {
+  flex: none;
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0.2rem 0 0;
+  accent-color: var(--accent);
+}
+
+/* One switch to a line, in the column the buttons are in. */
+fieldset.switches {
+  display: grid;
+  gap: 0.75rem;
+}
+
+label.toggle:has(> input[type="checkbox"]) {
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  gap: 0.75rem;
 }
 
 fieldset.permissions {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
-  gap: 0.3rem 1rem;
+  gap: 0.6rem 1rem;
 }
 
 label.toggle {
@@ -1623,6 +1766,10 @@ label.toggle span {
   padding-right: 1rem;
 }
 
+.role-list .row > * {
+  flex: 1 1 100%;
+}
+
 .subjects {
   list-style: none;
   margin: 0;
@@ -1660,7 +1807,28 @@ label.toggle span {
   overflow: hidden;
 }
 
+/* A setting's choices take the line under its name, each as wide. */
+.setting > .segmented {
+  flex: 1 1 100%;
+}
+
+.setting > .segmented label {
+  flex: 1;
+  padding: 0.55rem 0.4rem;
+  font-size: 0.85rem;
+  text-align: center;
+}
+
+.segmented label small {
+  display: block;
+}
+
+.segmented label + label {
+  border-left: 1px solid var(--line);
+}
+
 .segmented label {
+  position: relative;
   padding: 0.2rem 0.6rem;
   font-size: 0.8rem;
   cursor: pointer;
@@ -1694,19 +1862,6 @@ label.toggle span {
 
 .segmented label.on.inherit {
   background: var(--bg-sunken);
-}
-
-.moderation {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  border-top: 1px solid var(--line);
-  padding-top: 0.8rem;
-}
-
-/* Kick and End timeout as wide as their words, like Time out and Ban. */
-.moderation > button {
-  align-self: flex-start;
 }
 
 .audit li {
@@ -1748,17 +1903,24 @@ label.toggle span {
   min-width: 0;
 }
 
-/* The gear sits within the row, which keeps room for it, so the row's
-   highlight reaches the same edge as everywhere else. It stays beside the
-   name: a voice channel lists who is in it below. */
-.channel-row:has(.edit) .channel {
+/* The gear sits within the row, so the row's highlight reaches the same
+   edge as everywhere else. It stays beside the name: a voice channel lists
+   who is in it below. */
+.channel-row .edit {
+  position: absolute;
+  top: calc((2.2rem - var(--slot)) / 2 + 1px);
+  right: calc(var(--edge) - 0.5rem - var(--slot) / 2);
+}
+
+.channel-row:has(.edit):hover .channel,
+.channel-row:has(.edit):focus-within .channel {
   padding-right: 2.25rem;
 }
 
-.channel-row .edit {
-  position: absolute;
-  top: 0.35rem;
-  right: 0.5rem;
+/* The gear takes the count's place while it shows. */
+.channel-row:has(.edit):hover .count,
+.channel-row:has(.edit):focus-within .count {
+  display: none;
 }
 
 .channel-row .edit,
@@ -1773,10 +1935,32 @@ label.toggle span {
   opacity: 1;
 }
 
+/* With nothing to hover, gears always show, beside any count; a message
+   shows its actions once tapped, and until then a tap falls through them. */
 @media (hover: none) {
-  .channel-row .edit,
-  .message .message-action {
+  .channel-row .edit {
     opacity: 1;
+  }
+  .channel-row:has(.edit) .channel,
+  .channel-row:has(.edit):hover .channel,
+  .channel-row:has(.edit):focus-within .channel {
+    padding-right: 2.75rem;
+  }
+  .channel-row:has(.edit):hover .count,
+  .channel-row:has(.edit):focus-within .count {
+    display: block;
+  }
+  .message:not(:focus-within) .message-action {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .message:not(:focus-within) .message-actions {
+    border-color: transparent;
+    background: none;
+    box-shadow: none;
+  }
+  .message:focus {
+    outline: none;
   }
 }
 
@@ -1791,15 +1975,17 @@ label.toggle span {
 
 .message .message-actions {
   position: absolute;
-  top: -0.6rem;
+  top: -0.75rem;
   right: 0.5rem;
   display: flex;
   gap: 0.1rem;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
 }
 
 .message:hover .message-actions,
 .message:focus-within .message-actions {
+  border-color: var(--line);
   background: var(--bg);
   box-shadow: var(--shadow-sm);
 }
@@ -2051,7 +2237,14 @@ div.replied {
 
 /* Shows the chosen file's name, cut short when long. */
 .emoji-add .button-like {
-  max-width: 12rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--action);
+  align-self: flex-end;
+}
+
+.emoji-add .button-like > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2095,22 +2288,19 @@ ul.reports {
 .report {
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
+  gap: 1rem;
+}
+
+/* Four buttons: two by two where they don't fit one line. */
+@media (max-width: 700px) {
+  .report .actions > button {
+    flex: 1 1 calc(50% - 0.25rem);
+  }
 }
 
 .report + .report {
   padding-top: 1rem;
   border-top: 1px solid var(--line);
-}
-
-ul.reports .row {
-  flex-wrap: wrap;
-}
-
-label.inline {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
 }
 
 .narrow-only {
@@ -2119,9 +2309,10 @@ label.inline {
   padding: 0.3rem 0.7rem;
 }
 
+/* Rows reach past the title by their own padding, so pictures line up. */
 .members-dialog ul {
   list-style: none;
-  margin: 0;
+  margin: 0 -0.4rem;
   padding: 0;
 }
 
@@ -2130,7 +2321,7 @@ label.inline {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--muted);
-  padding: 0.6rem 0.2rem 0.3rem;
+  padding: 0.6rem 0 0.3rem;
 }
 
 .members-dialog .member {
@@ -2160,6 +2351,11 @@ label.inline {
 
 .app.home-view {
   grid-template-columns: 240px 1fr;
+}
+
+/* As wide as the pictures below it, so the names line up. */
+.home-view .channel .sigil {
+  width: 24px;
 }
 
 .server.home {
@@ -2251,6 +2447,24 @@ label.inline {
   background: var(--bg-soft);
 }
 
+.people li > button:not(.icon-button) {
+  min-width: 6rem;
+}
+
+/* Rows reach past the headings by their own padding, so their pictures
+   and buttons line up with what is above and below. */
+.friends-body .people {
+  margin-inline: -0.5rem;
+}
+
+.people .icon-button + .icon-button {
+  margin-left: -0.4rem;
+}
+
+.people .icon-button:last-child {
+  margin-right: -0.3rem;
+}
+
 .people .who strong {
   font-weight: 600;
 }
@@ -2281,7 +2495,7 @@ label.inline {
 .voice-people,
 .sidebar .voice-people {
   list-style: none;
-  margin: 0 0 0.25rem 1.95rem;
+  margin: 0 0 0.25rem 1.9rem;
   padding: 0;
 }
 
@@ -2324,7 +2538,7 @@ label.inline {
 
 .call-bar {
   border-top: 1px solid var(--line);
-  padding: 0.7rem 0.75rem 0.75rem 1rem;
+  padding: 0.7rem 0.85rem 0.75rem 1.1rem;
   display: flex;
   flex-direction: column;
   gap: 0.55rem;
@@ -2409,14 +2623,14 @@ label.inline {
   white-space: nowrap;
 }
 
-/* After the header's lock, which already holds the controls to the right. */
 .call-start {
   display: inline-flex;
   align-items: center;
   gap: 0.6rem;
 }
 
-.call-start button {
+.call-start button:not(.icon-button) {
+  padding: 0.3rem 0.8rem;
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
@@ -2730,6 +2944,10 @@ label.inline {
   min-width: 0;
 }
 
+.attachment.file small {
+  white-space: nowrap;
+}
+
 .attachment.file .file-icon {
   color: var(--accent);
 }
@@ -2996,8 +3214,22 @@ label.inline {
     border-top: none;
     border-bottom: 1px solid var(--line);
   }
-  .channel-header .back {
-    margin-left: -0.6rem;
+  .channel-title {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+  .channel-title .muted {
+    font-size: 0.8rem;
+  }
+  .lock {
+    margin-right: 0;
+    padding: 0 0.5rem;
+    background: none;
+  }
+  .lock .icon {
+    width: 16px;
+    height: 16px;
   }
   /* The header's icons go without their words, so its buttons fit a
      phone's width beside the name; screen readers still read the words. */
@@ -3024,14 +3256,43 @@ label.inline {
     height: 2.75rem;
   }
   .icon-button.small {
-    min-width: 2rem;
-    height: 2rem;
+    min-width: 2.5rem;
+    height: 2.5rem;
   }
-  .channel-row:has(.edit) .channel {
-    padding-right: 2.75rem;
+  .sidebar {
+    --slot: 2.5rem;
+  }
+  .sidebar h3.category {
+    padding-top: 0.35rem;
+    padding-bottom: 0;
+  }
+  .channel {
+    min-height: 2.75rem;
   }
   .channel-row .edit {
-    top: 0.15rem;
+    top: calc((2.75rem - var(--slot)) / 2 + 1px);
+  }
+  .channel-header {
+    gap: 0;
+    padding-right: 0.45rem;
+  }
+  .channel-header .back {
+    margin-left: -0.75rem;
+  }
+  .dialog-header .close {
+    margin: -0.8rem -0.8rem -0.8rem 0;
+  }
+  .segmented label {
+    padding: 0.55rem 0.75rem;
+  }
+  .people .icon-button + .icon-button {
+    margin-left: -0.6rem;
+  }
+  .people .icon-button:last-child {
+    margin-right: -0.75rem;
+  }
+  .message .message-actions {
+    top: -1.75rem;
   }
 }
 
@@ -3067,6 +3328,20 @@ img.avatar {
   display: flex;
   align-items: center;
   gap: 1rem;
+}
+
+/* Its buttons are in the column the dialog's others are in. */
+.profile-picture-row > .stack {
+  display: flex;
+  flex-direction: column;
+  width: var(--action);
+  margin-left: auto;
+  text-align: center;
+}
+
+.profile-picture-row .button-like {
+  align-self: stretch;
+  padding-inline: 0.5rem;
 }
 
 .profile-details {
@@ -3113,14 +3388,65 @@ label.button-like:focus-within {
   flex-wrap: wrap;
 }
 
+.setting > .row {
+  flex-wrap: nowrap;
+  margin-left: auto;
+}
+
+.group-people {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.group-people li {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.group-people li > span:not(.avatar) {
+  flex: 1;
+  min-width: 0;
+}
+
+.group-people :is(strong, small) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-people strong {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.group-people .invited strong {
+  color: var(--muted);
+}
+
+.group-people button {
+  flex: none;
+  width: var(--action);
+}
+
+/* Beside two buttons there is room for a name only. */
+.setting:has(> .row) > span {
+  flex-basis: 4rem;
+}
+
 .setting > span {
   display: flex;
   flex-direction: column;
-  min-width: 12rem;
-  flex: 1;
+  min-width: 0;
+  flex: 1 1 8rem;
 }
 
-/* Short names in a box keep their control beside them on a phone too. */
+/* Short names in a list keep their control beside them on a phone too. */
 fieldset > .setting > span {
   min-width: 6rem;
   overflow-wrap: anywhere;
@@ -3231,11 +3557,11 @@ kbd {
     margin: 0;
   }
   .banner .row {
-    gap: 0.4rem;
+    flex: 1 1 100%;
   }
   .banner .row button {
-    padding: 0.3rem 0.75rem;
-    font-size: 0.82rem;
+    padding: 0.4rem 0.75rem;
+    font-size: 0.85rem;
   }
   .banner.recovery ~ .banner.call-check {
     display: none;

@@ -280,7 +280,13 @@ message InvitePreview {
 // are kept per device; older ones go first. `last_resort`, when set,
 // replaces the device's one package marked last resort (MLS last-resort
 // extension), which a claim returns once the others are gone, so claiming
-// every package never stops the device from being added.
+// every package never stops the device from being added. It also replaces
+// every package of the same kind (`call`) published before it: an app that
+// lost its state can't open a welcome to those. A member who joins again
+// starts with none from before; their other connected devices that had
+// some are disconnected, and publish as they connect again. One whose
+// packages the hourly sweep deleted while its member was out isn't, and
+// publishes when it next connects.
 message PublishKeyPackages {
   repeated bytes packages = 1; // each an MLS KeyPackage message, ≤ 16 KiB
   bytes last_resort = 2;

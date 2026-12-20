@@ -1,9 +1,41 @@
+/* This window's own page: the web app's design (docs/design/interface.md),
+   with the colours, sizes and focus of web/src/styles.css. */
 :root {
   color-scheme: light dark;
-  font: 14px/1.4 system-ui, sans-serif;
-  --line: color-mix(in srgb, currentColor 18%, transparent);
-  /* The web app's accent (styles.css). */
   --accent: #5b5bd6;
+  --accent-strong: #4646c0;
+  --accent-soft: #ececfd;
+  --bg: #ffffff;
+  --bg-soft: #f7f7fa;
+  --text: #1c1c24;
+  --muted: #6b6b7b;
+  --line: #e4e4eb;
+  --on-accent: #ffffff;
+  --radius: 10px;
+  /* Every button is this wide, whatever its word. */
+  --action: 9.5rem;
+  font: 15px/1.45 Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #8080f0;
+    --accent-strong: #9a9af5;
+    --accent-soft: #2a2a4a;
+    --bg: #16161b;
+    --bg-soft: #1c1c23;
+    --text: #ececf1;
+    --muted: #9a9aab;
+    --line: #2b2b35;
+    /* White falls short of 4.5:1 on the dark theme's accent. */
+    --on-accent: #16161b;
+  }
+}
+
+* {
+  box-sizing: border-box;
 }
 
 body {
@@ -16,7 +48,7 @@ body {
 main {
   flex: 1;
   overflow: auto;
-  padding: 1rem 1.25rem;
+  padding: 1.25rem 1.4rem;
 }
 
 h1 {
@@ -24,12 +56,17 @@ h1 {
   margin: 0 0 0.25rem;
 }
 
+#status {
+  margin: 0;
+  color: var(--muted);
+}
+
 h2 {
-  font-size: 0.85rem;
+  font-size: 0.75rem;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  opacity: 0.75;
-  margin: 1rem 0 0.5rem;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  margin: 1.25rem 0 0.5rem;
 }
 
 .sources {
@@ -41,23 +78,57 @@ h2 {
   gap: 0.75rem;
 }
 
+button {
+  font: inherit;
+  font-weight: 500;
+  color: inherit;
+  padding: 0.55rem 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: var(--bg-soft);
+}
+
+button.primary {
+  font-weight: 600;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .sources button {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  padding: 0.4rem;
-  border: 2px solid var(--line);
-  border-radius: 10px;
-  background: none;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
+  gap: 0.4rem;
+  padding: 0.5rem;
   text-align: left;
 }
 
+/* What is chosen carries the accent as a tint. */
 .sources button[aria-pressed="true"] {
   border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .sources img {
@@ -69,59 +140,62 @@ h2 {
 }
 
 .sources span {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* What the window ends with, at the right, the main button last. */
 footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 0.5rem;
-  padding: 0.75rem 1.25rem;
+  padding: 1rem 1.4rem;
   border-top: 1px solid var(--line);
 }
 
 footer label {
-  margin-right: auto;
+  flex: 1 1 14rem;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+}
+
+footer label[hidden] {
+  display: none;
+}
+
+footer label strong {
+  display: block;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+footer label small {
+  color: var(--muted);
+}
+
+footer input {
+  flex: none;
+  margin: 0.25rem 0 0;
+  accent-color: var(--accent);
 }
 
 footer button {
-  font: inherit;
-  padding: 0.4rem 1rem;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: none;
-  color: inherit;
-  cursor: pointer;
+  min-width: var(--action);
 }
 
-footer button:first-of-type {
-  margin-left: auto;
-}
-
-footer label:not([hidden]) + button {
-  margin-left: 0;
-}
-
-footer button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-
-footer button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --accent: #8080f0;
+/* Narrow: the buttons share the full width. */
+@media (max-width: 600px) {
+  footer label {
+    flex-basis: 100%;
   }
 
-  /* White falls short of 4.5:1 on the dark theme's accent. */
-  footer button.primary {
-    color: #16161b;
+  footer button {
+    flex: 1;
+    min-width: 0;
   }
 }

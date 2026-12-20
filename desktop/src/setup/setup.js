@@ -32,7 +32,6 @@ if (servers.length) {
   for (const origin of servers) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "secondary";
     button.textContent = `Open ${new URL(origin).host}`;
     button.addEventListener("click", () => location.assign(`${origin}/`));
     const item = document.createElement("li");

@@ -905,6 +905,22 @@ impl Device {
         key_package: &dyn Fn(&PublicKey) -> Option<Vec<u8>>,
         always: bool,
     ) -> Result<Option<Commit>, EncryptionError> {
+        self.reconcile_renewing(group, readers, &BTreeSet::new(), key_package, always)
+    }
+
+    /// [`Device::reconcile`], which also takes each of `renew` out of its
+    /// place in the group and, where `key_package` supplies a package for
+    /// it, adds it again in the same commit: an entitled device that may no
+    /// longer hold the group's state, so can't read by the place it has.
+    /// Never this device, which can't remove itself.
+    pub fn reconcile_renewing(
+        &self,
+        group: &mut Group,
+        readers: &Readers,
+        renew: &BTreeSet<PublicKey>,
+        key_package: &dyn Fn(&PublicKey) -> Option<Vec<u8>>,
+        always: bool,
+    ) -> Result<Option<Commit>, EncryptionError> {
         let mut present = BTreeSet::new();
         let mut removals = Vec::new();
         for member in group.mls.members() {
@@ -912,7 +928,10 @@ impl Device {
                 .verified
                 .leaf_owner(&member.credential, &member.signature_key)
             {
-                Ok((identity, device)) if readers.devices.get(&device) == Some(&identity) => {
+                Ok((identity, device))
+                    if readers.devices.get(&device) == Some(&identity)
+                        && (device == self.device_key() || !renew.contains(&device)) =>
+                {
                     present.insert(device);
                 }
                 _ => removals.push(member.index),

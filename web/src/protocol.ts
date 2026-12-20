@@ -4,6 +4,9 @@
 
 import type { ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
 
+/// How many people a group holds, as its log counts them.
+export const GROUP_SIZE = 10;
+
 /// What lets this browser make an account here: the setup link's token, an
 /// invite, or, for a move, the identity another page of this account
 /// handed over (`moveTake`).
@@ -199,6 +202,9 @@ export type Request =
   | { op: "linkConfirm"; code: string }
   /// Joins the community on `host` with an invite; settles once a member.
   | { op: "join"; host: string; inviteCode: string }
+  /// Gives up a join still under way of a community this account was out
+  /// of; what was kept of it comes back. Any other join goes on.
+  | { op: "cancelJoin"; host: string; inviteCode: string }
   /// Shows another server's community.
   | { op: "switch"; host: string }
   /// Leaves the community shown; another server's is then forgotten.
@@ -228,11 +234,21 @@ export type Request =
   | { op: "cancelRequest"; identity: string }
   /// Starts a group conversation with up to 9 friends.
   | { op: "startGroup"; identities: string[]; name: string }
+  /// Changes group `key`'s name, for everyone in it.
+  | { op: "renameGroup"; key: string; name: string }
+  /// Invites friends to group `key`: each joins once their app opens.
+  | { op: "addToGroup"; key: string; identities: string[] }
+  /// Takes `member` (hex), in group `key` or invited to it, out of it and
+  /// keeps them out, which its owner may do.
+  | { op: "removeFromGroup"; key: string; member: string }
+  /// Leaves group `key`, and takes it off this account's list.
+  | { op: "leaveGroup"; key: string }
   /// Starts a group again with the same friends, on this account's home,
   /// in place of `key`, whose server is gone.
   | { op: "restartGroup"; key: string }
   /// Takes `key` off the list, deleting what each device kept of it: a
-  /// conversation that was replaced, or a group whose server is gone.
+  /// conversation that was replaced, or a group whose server is gone or
+  /// that this account is no longer in or hasn't got into.
   | { op: "removeConversation"; key: string }
   /// Moves conversation `key` to `to`, a server one of its members calls
   /// home: copied there, then followed by every member's app.
@@ -501,9 +517,18 @@ export interface Member {
   joinedAt: number;
   /// Held back by the verification level: they may read but not send.
   unverified: boolean;
+  /// No longer in a conversation, and known only by name and address, to
+  /// name what they wrote.
+  former?: boolean;
   /// Set for a bot: its commands, and what it may do in each channel.
   /// `reads`: the channels it may view.
   bot: { commands: BotCommand[]; grants: ChannelGrant[]; reads: number[] } | null;
+}
+
+/// A conversation's text channel, as far as this account reads it: one
+/// taken out of it may view no channel, but reads what its devices kept.
+export function conversationChannel(view: View | null): Channel | null {
+  return view?.community?.channels.find((c) => c.kind === "text" && (c.canView || view.removed)) ?? null;
 }
 
 export interface View {
@@ -695,11 +720,20 @@ export interface ServerTab {
   mentions: number;
   /// The account lives here.
   home: boolean;
-  /// This device has heard, on this connection, that the account is a
-  /// member of the community here (not while joining, nor where the app
-  /// halted on meeting another community).
+  /// The account is a member of the community here, as far as this device
+  /// knows: until the server answers, as it was when the app last ran (not
+  /// while joining, nor where the app halted on meeting another community).
   member: boolean;
+  /// It is, and the server has said so since the app was opened.
+  confirmed: boolean;
+  /// Why the account isn't in the community here, once that is known: it
+  /// left, someone removed or banned it, it never joined, or it is out and
+  /// this device can't tell why. Null while it is a member, is joining, or
+  /// the server hasn't said.
+  out: Out | null;
 }
+
+export type Out = "left" | "removed" | "banned" | "never" | "out";
 
 /// Everything the page shows, pushed by the worker after each change:
 /// the server rail, and the shown server's community.
@@ -876,6 +910,15 @@ export interface ConversationScreen {
   gone: boolean;
   /// Another conversation took its place: kept listed until removed.
   replaced: boolean;
+  /// A group this account was added to and isn't in: "waiting" until its
+  /// server takes the join, "refused" once it didn't. Null otherwise.
+  joining: "waiting" | "refused" | null;
+  /// In a group: hex identities invited and not yet in it.
+  invited: string[];
+  /// Names for whoever wrote here, by hex identity, as this device last
+  /// knew them: who it saw in it, this account, and every friend of this
+  /// account, who may never have been in it.
+  people: Record<string, { name: string; address?: string }>;
   /// The server it is on now, by name, and the others it may move to:
   /// its members' homes.
   host: string;

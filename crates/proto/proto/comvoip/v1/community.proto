@@ -86,6 +86,9 @@ message Found {
   bytes sealed_name = 31;
 }
 
+// A conversation's entry sets only its name (`name`, `names_key_id`,
+// `sealed_name`): `Community::check_new` refuses one made with any other
+// field, as all of a group's members may hold the right to name it.
 message SetCommunity {
   optional string name = 1;
   optional bytes icon = 2; // SHA-256 of an icon blob, or empty for none

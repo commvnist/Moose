@@ -1,10 +1,138 @@
 # Changelog
 
 Notable changes to ComVOIP, newest first. Versions follow
-[Semantic Versioning](https://semver.org/); each release is published as
-the server image `ghcr.io/commvnist/comvoip:v<version>`.
+[Semantic Versioning](https://semver.org/). A published release has the tag
+`v<version>` and the server image `ghcr.io/commvnist/comvoip:v<version>`.
+Not every version below was published, so a heading may link to a page that
+doesn't exist.
 
 ## [Unreleased]
+
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- **Groups can be changed after they start.** "Group details", in a
+  group's header, lists who is in it and who was invited and hasn't joined
+  yet. Anyone in a group can rename it, add their friends, up to 10 people
+  in all with those invited, and leave it. Someone added can read the
+  messages already there. Leaving deletes the messages your devices kept
+  of the group. A group started before this release can be renamed by
+  everyone once its owner has opened this version.
+- **A group's owner can remove people** and take invites back. The owner
+  is whoever started the group; when they leave, whoever has been in it
+  longest takes over. Only the owner can add someone they removed again.
+- **A removed person keeps what they had.** They can still read and search
+  the messages their device received, until they take the group off their
+  list. A group you were added to and couldn't join can be taken off too.
+- **Messages from people who left a group keep their names.**
+
+### Changed
+
+- **One design throughout, on phones and desktops.** What a thing is
+  stands at the left and what can be done about it at the right, deleting
+  included. A filled button is the main thing to do. Fields and groups of
+  choices are named alike, without boxes, and pills, tick boxes, switches
+  and lists are each used for one kind of choice. A dialog that asks for
+  something ends in Cancel, then its main button. Some buttons have
+  changed places: Decline, for one, is now before Accept. The rules are in
+  `docs/design/interface.md`.
+- **The apps' own windows look like the rest:** the desktop app's window
+  that asks what to share in a call, and the desktop and Android apps'
+  first page, which asks for an invite or setup link.
+- **The channel list lines up.** "Invite people" and "Reports" are rows
+  like the channels, and every icon, name, count and button is on the same
+  lines. Creating a channel or category is in the heading "Channels".
+- **A channel's or category's settings are saved together.** A channel's
+  name, topic, slow mode, category and position, and a category's name and
+  position, change when you press the save button; before, some changed at
+  once. Position is picked from a list instead of moving one step at a
+  time.
+- **Settings say what each button does.** Your profile, your recovery key
+  and each choice of the device lock have a row with a line of
+  explanation. "New recovery key…" is now "Replace…" beside Recovery key.
+- **Smaller buttons in a conversation's header.** Call and Verify are
+  icons, as is Members on a phone, and the header fits a phone's screen.
+- **On a touch screen, tapping a message shows its actions** instead of
+  every message showing all of them.
+- **"Start a group" always shows,** and says to add a friend first if you
+  have none.
+- **Deleting an automod rule asks first,** as does removing a server from
+  your list, which deletes the messages your devices kept of it.
+- **Only a conversation's name can be changed.** Servers and apps refuse
+  any other setting for one, such as how long its messages are kept. The
+  app never offered these, but a modified one could set them.
+
+### Fixed
+
+- **Someone back in a group or community reads and writes again.** A
+  person who was removed or left, and joined again soon after, was listed
+  as a member but got no new messages and couldn't send.
+- **A device just let in reads what was written while it waited.** What
+  others wrote in the moment before a returning or new device was let in
+  stayed missing on it. Only that device's app needs this release.
+  Messages it missed before stay missing.
+- **Leaving your own server's community works.** Before, the page stayed
+  as it was after you left, and an invite link didn't let you back in. Now
+  it says that you left, were removed or were banned, or only that you're
+  out where the app can't know which, and an invite link lets you back in.
+  Someone banned is told that no invite link works until the ban is
+  lifted.
+- **Being removed or banned deletes none of the messages your devices
+  kept,** in groups and in communities on any server. Leaving does. If the
+  connection drops before a leave reaches the server, the app says that
+  you're still in.
+- **A join the server refuses ends with the reason** instead of waiting
+  without end.
+- **Everyone a group is started with gets in.** When several people were
+  invited or joined at the same moment, someone could be left out with
+  nothing shown to whoever started the group.
+- **Saving a channel or category keeps what others changed.** If someone
+  changed its name or topic while you had its settings open, saving could
+  put the old one back. Now only what you edited is saved.
+
+### Upgrade and operation notes
+
+- **Not published yet.** When this release was merged, v0.6.0 had no tag,
+  release page or server image. Until it has, the link on its heading and
+  the commands in
+  [Pinning a release](docs/self-hosting.md#pinning-a-release) fail.
+- **No database changes.** This release adds no migrations, so going back
+  to 0.5.1 needs no restore. Use the 0.5.1 image your server ran before;
+  if you built it yourself, that is the one you built.
+- **Update the server, then the desktop and Android apps.** The web app
+  updates with the server; the other two need new versions to get these
+  changes. Someone removed from a group and added again gets back in only
+  with an app of this release.
+- **People who came back and can't read or write.** Updating the server
+  fixes most cases from then on. A rarer one, where someone is back before
+  any other member's app noticed they had gone, also needs the members'
+  apps on this release. Someone already stuck after coming back stays
+  stuck: once the server is updated, remove them and have them join again.
+- **People left out when a group was started** need nothing of the kind.
+  They get in by themselves once they and whoever started the group have
+  this release.
+- **Going back to 0.5.1 leaves groups less protected.** Once a group's
+  owner has opened 0.6.0, every member holds the right to rename it, and
+  keeps it. A 0.5.1 server lets a member with a modified app use that
+  right to change the group's other settings too, such as how long its
+  messages are kept before the server deletes them. People who come back
+  soon after leaving can get stuck again as well. Both go for groups on
+  other people's servers until those are updated.
+
+### Known limits
+
+- **A reply can be missed while a device is being let in.** A reply in a
+  thread or under a forum post, sent in the moment before a returning or
+  new device is let in, stays missing on that device. So does any message
+  of that moment in a channel whose history you may not read. The app says
+  that a message couldn't be opened.
+- **A leave can go unrecognised.** If the connection drops while you
+  leave a community, a device may say only "You're out of this community"
+  and keep its messages.
+- **Your other devices' server list lags.** After you join or leave a
+  server on one device, the list on another follows once you reload or
+  reopen the app there.
 
 ## [0.5.1] - 2026-12-19
 
@@ -838,6 +966,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.6.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.0
 [0.5.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.5.1
 [0.5.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.5.0
 [0.4.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.4.0

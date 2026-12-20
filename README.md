@@ -37,8 +37,9 @@ and Caddy (for HTTPS).
   bot encrypts each post. See [docs/bots.md](docs/bots.md).
 - **Friends.** Add a friend on any server by their address
   (`name@chat.example`), then message them and call them. Group
-  conversations hold up to 10 people. Verify a contact by a safety number
-  you both see the same.
+  conversations hold up to 10 people, who can each rename the group, add
+  friends and leave; a friend added can read what was written before.
+  Verify a contact by a safety number you both see the same.
 - **Calls.** Voice and camera calls in voice channels and in conversations,
   with a ring for people not yet in the call. Share your screen, with its
   sound where the system allows, from the website and the desktop app.
@@ -225,9 +226,10 @@ needs root and free ports 80, 443, 7881 and UDP 7882.
   sealed with a key of their own that travels inside the encrypted message.
   Servers store and forward ciphertext only. Each device keeps the
   messages it received, sealed under a key the browser won't export, so
-  it still shows them when their server is gone. Leaving a community,
-  removing a replaced conversation or a gone group from the list, or
-  removing the device deletes them.
+  it still shows them when their server is gone. Leaving a community
+  or a group, removing a replaced conversation, or a group that is gone
+  or that you aren't in, from the list, or removing the device deletes
+  them.
 - **Who can read** is decided by a log of community changes that members
   sign, which the server and every app replay with the same code. A server
   can't make itself or anyone else a reader, and apps detect a server that

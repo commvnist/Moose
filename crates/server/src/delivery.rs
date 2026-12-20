@@ -252,7 +252,7 @@ impl Delivery {
         }
     }
 
-    /// Stores this device's key packages, keeping its newest 100. Call
+    /// Stores this device's key packages ([`store_key_packages`]). Call
     /// packages (`call`) replace all the device's earlier call packages:
     /// their secrets live only as long as the app that made them.
     pub async fn publish_key_packages(
@@ -1791,8 +1791,12 @@ pub fn check_key_packages(packages: &[Vec<u8>], last_resort: &[u8]) -> Result<()
 }
 
 /// Stores `device`'s key packages, checked by [`check_key_packages`], in
-/// `tx`: keeps its newest 100, and replaces its last-resort package when
-/// one is given.
+/// `tx`, keeping its newest 100. A last-resort package starts a new set: it
+/// replaces the one before, and the packages kept beside that one go. An
+/// app sends one with the set it publishes on each connection, and may be
+/// running without the state that holds the earlier sets' secrets. A
+/// device added by one of those can't open its welcome, and since the
+/// group then holds it, no member adds it again.
 pub async fn store_key_packages(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     space: u64,
@@ -1803,6 +1807,16 @@ pub async fn store_key_packages(
 ) -> Result<(), sqlx::Error> {
     let device = device.as_bytes().as_slice();
     let space = i(space);
+    if !last_resort.is_empty() {
+        sqlx::query(
+            "DELETE FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort AND call = $3",
+        )
+        .bind(device)
+        .bind(space)
+        .bind(call)
+        .execute(&mut **tx)
+        .await?;
+    }
     for package in packages {
         sqlx::query(
             "INSERT INTO key_packages (space, device_key, package, call) VALUES ($3, $1, $2, $4)",

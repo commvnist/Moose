@@ -26,10 +26,12 @@
       <h1>Welcome to ComVOIP</h1>
       <p class="muted">Paste the invite link someone sent you, or the setup link of your own server.</p>
       <form>
-        <label for="link">Invite or setup link</label>
-        <input id="link" name="link" placeholder="https://chat.example/invite#…" autocomplete="off" spellcheck="false" autofocus />
+        <label>
+          <span>Invite or setup link</span>
+          <input id="link" name="link" placeholder="https://chat.example/invite#…" autocomplete="off" spellcheck="false" autofocus />
+        </label>
         <p id="error" role="alert" hidden></p>
-        <button type="submit">Continue</button>
+        <button class="primary" type="submit">Continue</button>
       </form>
       <section id="servers" hidden>
         <h2>Your servers</h2>
