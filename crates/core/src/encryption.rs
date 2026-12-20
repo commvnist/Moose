@@ -1505,6 +1505,18 @@ pub fn key_package_ref(package: &[u8]) -> Option<Vec<u8>> {
     Some(reference.as_slice().to_vec())
 }
 
+/// The identity and the device a key package names, each having signed for
+/// the other: the identity the device's certificate, the device the
+/// package that holds it. `None` for bytes that are no valid key package.
+pub fn key_package_owner(package: &[u8]) -> Option<(PublicKey, PublicKey)> {
+    let provider = Provider::new().ok()?;
+    let package = verify_key_package(&provider, package).ok()?;
+    let leaf = package.leaf_node();
+    Verified::default()
+        .leaf_owner(leaf.credential(), leaf.signature_key().as_slice())
+        .ok()
+}
+
 /// The welcome cut down to the entries sealed to the key packages
 /// `references` names, each sealed to one device: a device then fetches
 /// its own few bytes, not every new member's. `None` when the bytes are no

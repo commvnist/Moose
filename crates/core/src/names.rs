@@ -144,12 +144,24 @@ impl Field {
             Field::Profile => None,
         }
     }
+
+    /// The most bytes [`seal`] makes of a value this field allows (four to
+    /// a character at most); none for profiles.
+    pub fn max_sealed(self) -> Option<usize> {
+        self.max_chars()
+            .map(|chars| CHECK + NONCE + padded(4 * chars) + TAG)
+    }
+}
+
+/// The bytes a value of `len` bytes is padded to, its length before it.
+fn padded(len: usize) -> usize {
+    (4 + len).next_power_of_two().max(MIN_PLAIN)
 }
 
 /// Seals `value` for `field` under `key`.
 pub fn seal(key: &NamesKey, field: Field, value: &[u8]) -> Vec<u8> {
     let len = u32::try_from(value.len()).expect("a name is far below 4 GiB");
-    let padded = (4 + value.len()).next_power_of_two().max(MIN_PLAIN);
+    let padded = padded(value.len());
     let mut plain = Vec::with_capacity(padded);
     plain.extend_from_slice(&len.to_be_bytes());
     plain.extend_from_slice(value);

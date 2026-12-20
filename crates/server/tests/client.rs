@@ -2527,6 +2527,45 @@ async fn a_sender_whose_chain_does_not_replay_is_asked_once_and_marked() {
     assert_eq!(bob_peer.double.sent_control, 1);
 }
 
+/// A member names an entry of theirs that lists the owner's device, so that
+/// Bob's app, hearing of it, gives it to the server, which must refuse it
+/// without seeming to hide changes: Bob would stop sending.
+#[tokio::test]
+async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mallory = Person::new();
+    let mut mallory_peer = Peer::of(&server, &mallory, joining()).await;
+    alongside(&mut owner_peer, mallory_peer.ready(general)).await;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let c = mallory_peer.engine.community().unwrap().clone();
+    let document = document_listing(&mallory, &[&mallory.device, &owner.device], 2);
+    let listing = sign_entry(
+        &mallory.identity,
+        c.head_sequence + 1,
+        Some(c.head_hash),
+        now_ms() / 1000,
+        Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document),
+        }),
+    );
+    announce(&mut mallory_peer, &listing);
+    let now = mallory_peer.clock();
+    mallory_peer.engine.send_text(general, "hello", now);
+    alongside(&mut mallory_peer, bob_peer.text(general, "hello")).await;
+    alongside(&mut mallory_peer, bob_peer.run_for(Duration::from_secs(20))).await;
+    assert!(bob_peer.double.relays >= 1, "never offered it");
+    assert_eq!(notices(&bob_peer), Vec::<&Notice>::new());
+    let mut admin = Client::login(&server, &owner).await.0;
+    assert_eq!(admin.head().await.sequence, c.head_sequence);
+
+    bob_peer.send(general, "still here").await;
+    // The log goes on, and Bob's app with it.
+    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
+    bob_peer.send(general, "and here").await;
+}
+
 #[tokio::test]
 async fn a_failed_fetch_still_asks_the_sender() {
     let (_server, _bob, mut owner_peer, mut bob_peer, general) = hidden_from_bob().await;
@@ -3663,6 +3702,38 @@ async fn a_member_back_by_one_device_reads_again_on_the_other_running_throughout
     for committed in [true, false] {
         bobs_phone_comes_back(committed, true).await;
     }
+}
+
+#[tokio::test]
+async fn a_device_whose_packages_the_sweep_deleted_reads_again_once_its_member_is_back() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&bob, &[&bob.device, &phone_key], 1);
+    let laptop_keys = || keys_for(&bob, &bob.device, document.clone());
+    let mut laptop = Peer::connect(&server, laptop_keys(), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_keys = keys_for(&bob, &phone_key, document.clone());
+    let mut phone = Peer::connect(&server, phone_keys, Intent::SignIn).await;
+    alongside(&mut owner_peer, phone.ready(general)).await;
+    drop(laptop);
+
+    take_out(&server, &owner, &bob, 0, Gone::Kicked).await;
+    phone.run_for(Duration::from_millis(500)).await;
+    assert!(phone.engine.is_removed());
+    let sweep = server.app.delivery.expire(&server.app.community);
+    sweep.await.unwrap();
+    phone.run_through_closes(Duration::from_secs(1)).await;
+
+    let again = Intent::Join {
+        invite_code: b"again".to_vec(),
+    };
+    let mut laptop = Peer::connect(&server, laptop_keys(), again).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    alongside(&mut owner_peer, phone.ready(general)).await;
+    owner_peer.send(general, "both again").await;
+    alongside(&mut owner_peer, phone.text(general, "both again")).await;
+    alongside(&mut owner_peer, phone.send(general, "from the phone")).await;
 }
 
 #[tokio::test]
@@ -8632,4 +8703,64 @@ async fn a_head_too_far_past_the_servers_is_marked_without_asking_the_sender() {
         bob_peer.engine.community().unwrap().head_sequence,
         server_head
     );
+}
+
+/// A member whose changes the server slows down: the app offers the next
+/// one again until it is taken, saying nothing, and their messages go
+/// meanwhile.
+#[tokio::test]
+async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let code = b"bob";
+    let mut admin = Client::login(&server, &owner).await.0;
+    let invited = admin.entry(&owner.identity, invite(code)).await;
+    admin.submit(invited).await.unwrap();
+    let nickname = |n: usize| {
+        Change::SetNickname(pb::SetNickname {
+            member: bob.id().to_vec(),
+            nickname: format!("n{n}"),
+            ..Default::default()
+        })
+    };
+    // Spent so long ago, by the server's clock, that room for one entry
+    // more (after 216 s) comes in a few seconds.
+    let made = now();
+    let then = made - 206;
+    let log = &server.app.community;
+    let mut changes = std::iter::once(join(&bob, code)).chain((0..300).map(nickname));
+    loop {
+        let change = changes.next().expect("300 entries at once were taken");
+        let head = log.head().await.unwrap();
+        let previous = Some(head.hash.try_into().unwrap());
+        let entry = sign_entry(&bob.identity, head.sequence + 1, previous, made, change);
+        let (id, device) = (bob.id(), bob.device.public());
+        let submitted = log.submit(&id, &device, &entry, "", None, None, None, then);
+        match submitted.await {
+            Ok(_) => {}
+            Err(comvoip_server::community::Failure::Refused(e))
+                if e.code == ErrorCode::RateLimited =>
+            {
+                break;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    owner_peer.send(general, "welcome").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
+    let head = log.head().await.unwrap().sequence;
+    bob_peer.at_head(head).await;
+    assert!(bob_peer.engine.change(nickname(999), now_ms()));
+    bob_peer.send(general, "still here").await;
+    alongside(&mut bob_peer, owner_peer.text(general, "still here")).await;
+    assert_eq!(
+        log.head().await.unwrap().sequence,
+        head,
+        "precondition: the change had to wait"
+    );
+    bob_peer.at_head(head + 1).await;
+    let failed = |e: &Event| matches!(e, Event::Failed { .. });
+    assert!(!bob_peer.events.iter().any(failed));
 }

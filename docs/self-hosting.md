@@ -58,6 +58,15 @@ everything written since the backup. Before starting the server, it
 prints the commands that restore the database and files from the backup
 too, for when the earlier version doesn't run on the updated database.
 
+Restoring a database older than the members' last change isn't supported
+yet: people may be unable to send. Members' apps then give the server the
+changes it lost, in order. The server refuses one that lists a device
+belonging to another member, and no later change comes back past it. Its
+log then says "refused a change that lists another member's device" with
+`given_back=true`, the member who made the change and the member the
+device belongs to. Outside a restore, that line is someone trying to stop
+another member reading: remove the member it names.
+
 Not yet: an update checks no signature. It runs, as root, the
 `install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
 `main` when it runs, and the images their tags name then:
@@ -77,12 +86,12 @@ rebuild it yourself, and compare the server in your image with it.
 
 By default the server runs `ghcr.io/commvnist/comvoip:latest`, the newest
 build of `main`, and each update moves to it. A published release also has
-an image under its version, such as `ghcr.io/commvnist/comvoip:v0.6.0`.
+an image under its version, such as `ghcr.io/commvnist/comvoip:v0.6.1`.
 
-**Check first that the release is published.** This page names v0.6.0 ahead
-of that: when 0.6.0 was merged it had no tag and no image, and the commands
+**Check first that the release is published.** This page names v0.6.1 ahead
+of that: when 0.6.1 was merged it had no tag and no image, and the commands
 below fail until it has both. It is published once
-`docker pull ghcr.io/commvnist/comvoip:v0.6.0` works and `v0.6.0` is among
+`docker pull ghcr.io/commvnist/comvoip:v0.6.1` works and `v0.6.1` is among
 the repository's tags.
 
 A release's image expects the `compose.yaml` of the same release, so pin
@@ -90,7 +99,7 @@ both: `COMVOIP_IMAGE` names the image, and `COMVOIP_SOURCE` the release's
 `deploy` folder to take the stack's files from. To install a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.0/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.6.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.0/deploy sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.1/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.6.1 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.1/deploy sh -s chat.example.org
 ```
 
 The installer keeps `COMVOIP_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
@@ -100,7 +109,7 @@ already installed, or to move to a later release, set `COMVOIP_IMAGE` in
 `.env` already has), then update from that release:
 
 ```sh
-sudo COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.0/deploy sh /opt/comvoip/install.sh --update
+sudo COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.1/deploy sh /opt/comvoip/install.sh --update
 ```
 
 To follow `main` again, delete the `COMVOIP_IMAGE` line from `.env` and run
@@ -109,7 +118,8 @@ the update command without `COMVOIP_SOURCE`. Read
 A server updated past 0.1.0 can't move back to 0.1.0: its database no
 longer has a key 0.1.0 needs to store members' key requests. To go back,
 run `install.sh --rollback` and restore the database and files it names
-(see "Updating"), which loses everything written since.
+(see "Updating"), which loses everything written since and may leave people
+unable to send.
 
 ## Where things live
 
@@ -126,9 +136,12 @@ end-to-end encrypted: the server can't read them.
 ## What the server keeps about people
 
 By default the server keeps as little as it can about who uses it. It writes
-no client's network address to its logs or its database (Caddy writes no
-access log either), and when someone deletes a friend request or invite
-from their inbox, it forgets who sent it. Its rate limits by network address
+no client's network address to its logs or its database, and when someone
+deletes a friend request or invite from their inbox, it forgets who sent it.
+Caddy keeps no log of visits. It notes a request only when it fails on the
+way, as while the server restarts: when, which method, and what went wrong,
+never who asked or the address asked for. Servers before 0.6.1 noted those
+too; see the [changelog](../CHANGELOG.md) for clearing them. Its rate limits by network address
 live in memory only and reset when it restarts. Your database backups hold
 what the database held when they were taken, so rotate them.
 
@@ -426,11 +439,62 @@ IPv6 /56, and 8 and 16 for people who aren't members. A larger crowd
 behind one address, such as a big school on one carrier NAT, sees some
 devices refused with "too many requests" until others close.
 
+## Limits on a community's log
+
+Changes to a community or group (who is in it, its channels, roles and
+invites, names, deleted messages) go in a log every member's app reads and
+which is never pruned. Past 64 MiB or 100,000 changes it can't move to
+another server. Limits make filling it take days, not minutes:
+
+- A member may write 200 changes or 128 KiB at once, which come back over
+  12 hours; someone who manages the community, 5,000 or 4 MiB.
+- People who joined within the last day may write 10,000 changes or 8 MiB
+  a day together, joining included. Members who joined earlier and manage
+  nothing have as much together, apart from that.
+- Removing a device, and moving to a new key after a theft, have room of
+  their own: 10 changes or 24 KiB each per person and 12 hours, and 1,000
+  or 1 MiB a day for each of those two groups together. The first move in
+  30 days has another 2,000 or 2 MiB, so holding those up takes over 100
+  accounts, and as many new ones each day. A new recovery key counts as
+  any other change.
+
+People who manage the community share no limit with others, so a flood
+can't keep them from ending it.
+
+What doesn't fit waits and goes through later, or the app says when to try
+again. The server's log has one warning for each spell in which a limit is
+met. For a limit people share, `most` names the keys that wrote the most.
+If it is about people who joined within the last day, close the invites
+they came by and remove them: until then other newcomers may have to wait,
+but nobody else does. If it is about members without a role that manages,
+look at those it names, and remove the ones that mean to fill the log.
+
+Act on these warnings. The limits slow a flood down; they don't end it.
+Accounts made a day ahead can still hold up what members who manage nothing
+change, such as a nickname, an invite or a new or removed device, until you
+remove them and the room comes back. A flood that goes on without pause
+from both groups fills the log in about two days.
+
+"Joined" is when this server stored it. A community that moves to another
+server starts there with nothing spent and no newcomers; after restoring
+an old backup, people whose joining the backup didn't hold count as
+newcomers for a day.
+
 ## More capacity
 
 To spread the load over several server processes, set `COMVOIP_PROCESSES=2`
 (or more) in `/opt/comvoip/.env` and run the update command. They share
 events through Valkey, and updates keep the count.
+
+Each open app or browser tab keeps a connection, and each connection holds
+an open file in the server process. As it starts, the server raises its
+limit to the most Docker allows and logs it ("open files"). Where that is
+low, the log warns "nearly out of open files" at four fifths of it; beyond
+it nobody else can connect. Where it is high, as Docker usually has it,
+other limits come first and the log doesn't warn of them: one process takes
+about 28,000 connections through Caddy, and a machine with little memory
+fewer. More processes raise the first; only more memory helps with the
+second.
 
 Channels whose readers are the same people share one encryption group, so
 someone joining is added once rather than once per channel. Should that
@@ -459,8 +523,8 @@ stranding the ones that exist.
 Posts to a webhook reach the server unencrypted and wait in its database
 for a member's app, or the webhook's bot, to encrypt them into the
 channel: at most 100 per webhook, for at most a day. The server never logs
-a webhook URL, whose last part is its secret. A reverse proxy in front of
-the server may log request paths: the bundled Caddy doesn't, but if you
-put another proxy in front, keep it from logging `/v1/hooks/` paths. The
+a webhook URL, whose last part is its secret, and from 0.6.1 on neither does
+the bundled Caddy. If you put another proxy in front, keep it from logging
+`/v1/hooks/` paths, and the `access_token` in `/livekit/` ones. The
 limits on webhook posts (30 a minute each, bursts of 10) and bot messages
 (1 a second, bursts of 10) are counted per server process.

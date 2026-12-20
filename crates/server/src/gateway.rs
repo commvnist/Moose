@@ -1085,9 +1085,9 @@ async fn run(
                     return Err("device removed");
                 }
             }
-            // This device's member joined a space it has open again from
-            // another device, which dropped its key packages there: it
-            // reconnects and publishes new ones.
+            // A space this device has open dropped its key packages, as its
+            // member joined again from another device or after it left: it
+            // reconnects and, as a member, publishes new ones.
             returned = returns.recv() => {
                 let named = match returned {
                     Ok(r) => r.names(|space| opened.contains(space), &session.identity, &session.device),
@@ -1096,7 +1096,7 @@ async fn run(
                 };
                 if named {
                     let _ = tx.send(WsMessage::Close(None)).await;
-                    return Err("joined again from another device");
+                    return Err("its key packages here were dropped");
                 }
             }
             // Events from other processes were lost: the client reconnects

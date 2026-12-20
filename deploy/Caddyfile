@@ -2,6 +2,34 @@
 # for COMVOIP_DOMAIN itself. COMVOIP_TLS=internal uses Caddy's own CA
 # instead, for tests without public DNS.
 
+# Caddy writes down each request it couldn't hand on, as whenever the
+# server restarts. Those lines keep what failed and why, and leave out who
+# asked and for what: an address here can end in a webhook's secret or
+# carry a call's token.
+{
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>remote_ip delete
+				request>remote_port delete
+				request>client_ip delete
+				request>headers delete
+				request>uri delete
+				# Checks of the certificate, which anyone can ask for.
+				remote delete
+				remote_addr delete
+				remote_ip delete
+				remote_port delete
+				uri delete
+				user_agent delete
+				# "write tcp <this machine>-><who asked>: broken pipe"
+				error regexp `->\S+` `->(left out):`
+			}
+		}
+	}
+}
+
 (tls_public) {
 }
 

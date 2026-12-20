@@ -137,6 +137,10 @@ services:
     image: caddy:2
     restart: unless-stopped
     logging: *logging
+    # An install.sh before 0.6.1 starts Caddy again, with the Caddyfile an
+    # update brings, only if this service changed too: this label did.
+    labels:
+      comvoip.log: filtered
     depends_on:
       - comvoipd
       - livekit

@@ -645,11 +645,13 @@ pub async fn messages(
     let ids: Vec<i64> = messages.iter().map(|m| i(m.id)).collect();
     type BlobRow = (Vec<u8>, i64, Vec<u8>, i64, Vec<u8>, i64, i64, i64);
     let blobs: Vec<BlobRow> = sqlx::query_as(
-        "SELECT id, channel, uploader, size, read_hash, message, attached_at, created_at FROM blobs
+        "SELECT CASE WHEN substr(token_hash, 17) = $3 THEN substr(token_hash, 1, 16) ELSE id END,
+           channel, uploader, size, read_hash, message, attached_at, created_at FROM blobs
          WHERE space = $1 AND message = ANY($2) AND complete AND NOT doomed ORDER BY message, id",
     )
     .bind(space)
     .bind(&ids)
+    .bind(crate::media::BROUGHT.as_slice())
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;

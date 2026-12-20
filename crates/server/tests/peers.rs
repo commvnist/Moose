@@ -158,7 +158,8 @@ async fn a_request_signed_by_another_key_late_or_for_another_server_is_refused()
     // Signed more than 5 minutes ago, or ahead.
     let late = peer::sign(&b.app, &to_a, "GET", &path, &[], time - 301);
     assert_eq!(ask(a, &path, &late).await, (401, "PEER_CLOCK".into()));
-    let early = peer::sign(&b.app, &to_a, "GET", &path, &[], time + 301);
+    let now = comvoip_server::gateway::now_seconds();
+    let early = peer::sign(&b.app, &to_a, "GET", &path, &[], now + 310);
     assert_eq!(ask(a, &path, &early).await, (401, "PEER_CLOCK".into()));
     // A server whose card can't be read is unknown.
     let stranger = peer::sign(&b.app, &to_a, "GET", &path, &[], time).replacen(B, "d.example", 1);
