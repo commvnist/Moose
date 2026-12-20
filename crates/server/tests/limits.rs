@@ -832,6 +832,42 @@ async fn one_person_s_relays_hold_little_memory_and_no_unfinished_frame() {
 
 // -- Servers not known yet ----------------------------------------------------
 
+/// Requests that only say which server they are from wait for its card in
+/// limited number, so they never fill what may be under way.
+#[tokio::test]
+async fn one_network_has_few_requests_waiting_for_an_unknown_server() {
+    // Takes connections, and answers nothing.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.behind_proxy = true;
+        let name = Host::parse("slow.example").unwrap();
+        c.peer_origins
+            .insert(name, format!("http://{silent}").parse().unwrap());
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let ask = async |n: usize| {
+        http.post(url(&server, "/v1/peer/spaces/1/submit"))
+            .header("x-forwarded-for", format!("2a00:1450:4001:ab0{}::1", n % 8))
+            .header("comvoip-peer", format!("slow.example {} AAAA", now()))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let answers = futures_util::future::join_all((0..120).map(ask)).await;
+    let refused = answers.iter().filter(|s| **s == 429).count();
+    assert_eq!(refused, 20, "{answers:?}");
+}
+
 #[tokio::test]
 async fn one_network_has_few_unknown_servers_looked_up() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

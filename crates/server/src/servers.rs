@@ -28,7 +28,7 @@ use crate::account::Failure;
 use crate::config::Config;
 use crate::error::ServerError;
 use crate::gateway::client_ip;
-use crate::limits::{Episodes, Limiter};
+use crate::limits::{Episodes, Limiter, Places};
 use crate::{App, community};
 
 /// How long a card read from another server is used before it is read
@@ -342,8 +342,23 @@ pub struct Peers {
     cards: Mutex<HashMap<Host, (Card, Instant)>>,
     /// Domains whose card read failed, and when.
     failed: Mutex<HashMap<Host, Instant>>,
+    /// The names whose cards are being read for requests now.
+    reading: Mutex<HashMap<Host, Weak<tokio::sync::Mutex<()>>>>,
+    /// Requests waiting for the card of a server known here, by its name:
+    /// who sent one shows only once the card is read, so one that answers
+    /// slowly keeps no more than these waiting.
+    waiting: Arc<Places<Host>>,
     strangers: Strangers,
 }
+
+/// Requests that may wait at once for other servers' cards, where they give
+/// way to none of those under way (`requests::MOST`): for one known
+/// server's card; of one network (`community::site`) naming strangers; and
+/// of either kind in all. A wait is at most `CARD_TIMEOUT`, and for a minute
+/// after it the name is answered for without reading.
+const WAITING_FOR_ONE: usize = 50;
+const WAITING_OF_ONE: usize = 100;
+const WAITING: usize = 1000;
 
 /// What requests that nothing yet shows to be from a server may make this
 /// one read: cards of names it never read one from. The wide network keeps
@@ -353,22 +368,8 @@ struct Strangers {
     by_wide_network: Limiter<String>,
     all: Limiter<()>,
     refused: Episodes<()>,
-    /// The names being read now.
-    reading: Mutex<HashMap<Host, Weak<tokio::sync::Mutex<()>>>>,
-}
-
-impl Strangers {
-    /// Held while `domain`'s card is read for a stranger.
-    fn reading(&self, domain: &Host) -> Arc<tokio::sync::Mutex<()>> {
-        let mut reading = self.reading.lock().expect("reading lock");
-        if let Some(one) = reading.get(domain).and_then(Weak::upgrade) {
-            return one;
-        }
-        reading.retain(|_, one| one.strong_count() > 0);
-        let one = Arc::default();
-        reading.insert(domain.clone(), Arc::downgrade(&one));
-        one
-    }
+    /// Their requests waiting for a card, by `community::site`.
+    waiting: Arc<Places<String>>,
 }
 
 impl Default for Strangers {
@@ -381,9 +382,15 @@ impl Default for Strangers {
             // After a restart every home is new: 500 at once.
             all: Limiter::new(5.0, 500.0),
             refused: Episodes::default(),
-            reading: Mutex::default(),
+            waiting: Places::new(WAITING_OF_ONE, WAITING),
         }
     }
+}
+
+/// Whether a card read `at` still serves; `again` wants a newer one.
+fn serves(at: Instant, again: bool) -> bool {
+    let age = at.elapsed();
+    age < CARD_KEPT && !(again && age > CARD_RECHECK)
 }
 
 /// Why another server's key can't be had for a request.
@@ -412,6 +419,8 @@ impl Peers {
             origins,
             cards: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
+            reading: Mutex::default(),
+            waiting: Places::new(WAITING_FOR_ONE, WAITING),
             strangers: Strangers::default(),
         }
     }
@@ -430,11 +439,14 @@ impl Peers {
                 || self.failed_lately(domain)
         };
         if known() {
-            return self.key(domain, again).await.map_err(NoKey::Unread);
+            return self.key_known(domain, again).await;
         }
+        let Some(_waits) = self.strangers.waiting.take(crate::community::site(ip)) else {
+            return Err(NoKey::Limited(1));
+        };
         // Read once for all who ask meanwhile: a server's first requests
         // often come together.
-        let reading = self.strangers.reading(domain);
+        let reading = self.reading(domain);
         let _one = reading.lock().await;
         if !known() {
             let now = Instant::now();
@@ -456,6 +468,41 @@ impl Peers {
         self.key(domain, again).await.map_err(NoKey::Unread)
     }
 
+    /// As [`Peers::key`], for a request that says it is from `domain`, a
+    /// server known here, or names it: within the requests that may wait
+    /// for that server's card, which is read once for them all.
+    pub async fn key_known(&self, domain: &Host, again: bool) -> Result<PublicKey, NoKey> {
+        let mut _turn = None;
+        if !self.answers_at_once(domain, again) {
+            let Some(waits) = self.waiting.take(domain.clone()) else {
+                return Err(NoKey::Limited(1));
+            };
+            _turn = Some((self.reading(domain).lock_owned().await, waits));
+        }
+        self.key(domain, again).await.map_err(NoKey::Unread)
+    }
+
+    /// Whether [`Peers::card`] answers without reading the card.
+    fn answers_at_once(&self, domain: &Host, again: bool) -> bool {
+        let held = {
+            let cards = self.cards.lock().expect("cards lock");
+            cards.get(domain).is_some_and(|(_, at)| serves(*at, again))
+        };
+        held || self.failed_lately(domain)
+    }
+
+    /// Held while `domain`'s card is read for a request.
+    fn reading(&self, domain: &Host) -> Arc<tokio::sync::Mutex<()>> {
+        let mut reading = self.reading.lock().expect("reading lock");
+        if let Some(one) = reading.get(domain).and_then(Weak::upgrade) {
+            return one;
+        }
+        reading.retain(|_, one| one.strong_count() > 0);
+        let one = Arc::default();
+        reading.insert(domain.clone(), Arc::downgrade(&one));
+        one
+    }
+
     /// Whether reading `domain`'s card failed in the last minute.
     fn failed_lately(&self, domain: &Host) -> bool {
         let failed = self.failed.lock().expect("failed lock");
@@ -474,11 +521,10 @@ impl Peers {
 
     /// `domain`'s card, read as [`Peers::key`] reads it.
     pub async fn card(&self, domain: &Host, again: bool) -> Result<Card, PeerError> {
-        if let Some((card, at)) = self.cards.lock().expect("cards lock").get(domain).cloned() {
-            let age = at.elapsed();
-            if age < CARD_KEPT && !(again && age > CARD_RECHECK) {
-                return Ok(card);
-            }
+        if let Some((card, at)) = self.cards.lock().expect("cards lock").get(domain).cloned()
+            && serves(at, again)
+        {
+            return Ok(card);
         }
         if self.failed_lately(domain) {
             return Err(PeerError {
@@ -689,6 +735,24 @@ mod tests {
         assert!(peers.key(&domain, false).await.is_err());
         assert!(peers.key(&domain, true).await.is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn few_requests_wait_for_one_known_server_whose_card_is_read_once_for_them() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let domain = Host::parse("slow.example").unwrap();
+        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]));
+        let asks = (0..WAITING_FOR_ONE + 5).map(|_| peers.key_known(&domain, false));
+        let answers = futures_util::future::join_all(asks).await;
+        let refused = answers
+            .iter()
+            .filter(|a| matches!(a, Err(NoKey::Limited(_))));
+        assert_eq!(refused.count(), 5);
+        // One connection, to which nothing was answered.
+        listener.accept().await.unwrap();
+        let more = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(more.is_err(), "its card was read more than once");
     }
 
     #[test]

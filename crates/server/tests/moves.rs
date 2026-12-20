@@ -1324,7 +1324,21 @@ async fn a_conversation_lands_while_other_copies_take_every_place() {
     places.push(place.await.expect("the copy left its place").unwrap());
     // With a message and its file sent since.
     stored_traffic(a, chat.space, 100, 7).await;
+
+    // Few moves wait at once for one server to say that it has the copy.
+    let mut asking = Vec::new();
+    while let Some(one) = a.app.move_checks.take(Host::parse(B).unwrap()) {
+        asking.push(one);
+    }
     let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
+    let e = chat.at_a_bob.submit(moved.clone()).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::SpaceMoving);
+    assert!(
+        e.message.starts_with("Other conversations"),
+        "{}",
+        e.message
+    );
+    drop(asking);
     chat.at_a_bob.submit(moved).await.unwrap();
 
     landed(b, id).await;

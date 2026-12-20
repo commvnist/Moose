@@ -450,11 +450,15 @@ behind one address, such as a big school on one carrier NAT, sees some
 devices refused with "too many requests" until others close.
 
 Each server process works on at most 5,000 requests at once, and 2,000 from
-one IPv4 address or IPv6 /56, uploads included. Past that nobody new is
-refused: the request that has been moving the fewest bytes lately ends
-instead, so unfinished requests kept open on purpose make room for the
-rest. A request other than an upload has a minute to arrive, and longer if
-it is large. The log says when requests start being ended.
+one IPv4 address or IPv6 /56, uploads included. Past that the request that
+has been moving the fewest bytes lately ends, so unfinished requests kept
+open on purpose make room for new ones. Requests the server itself is still
+working on don't end, so those that can wait for long have limits of their
+own: at most 100 from one IPv4 address or IPv6 /56, and 1,000 in all, wait
+for the card of a server not known here yet; more are told to try again in
+a moment. `/healthz` and people's connections are answered in any case. A
+request other than an upload has a minute to arrive, and longer if it is
+large. The log says when requests start being ended.
 
 ## Limits on a community's log
 

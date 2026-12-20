@@ -244,6 +244,10 @@ const LANDING_FILES: usize = 4;
 /// one, whoever had them made.
 const LANDING_PULLS_FROM_ONE: usize = 2;
 const LANDING_FILES_FROM_ONE: usize = 1;
+/// Moves whose new server is asked at once whether its copy is ready: of
+/// one such server, and in all.
+pub const CHECKS_AT_ONE: usize = 4;
+pub const CHECKS: usize = 200;
 /// How far a hub may fall behind the slowest link during one visit before
 /// it counts as slow, and before the visit ends.
 pub(crate) const SLOW_AFTER: Duration = Duration::from_secs(5);
@@ -3082,6 +3086,12 @@ pub async fn check_ready(
     }
     // Checked before anything is fetched from the server the move names.
     once_a_week(app, conversation, crate::gateway::now_seconds()).await?;
+    let Some(_asks) = app.move_checks.take(to.clone()) else {
+        return Err(refused(
+            ErrorCode::SpaceMoving,
+            "Other conversations are moving to that server right now. The app will try again.",
+        ));
+    };
     let path = format!("/v1/peer/moves/{}?from={space}", m.space);
     let ready = peer::pull::<pb::PeerMoveReady>(app, &to, &path, PULL_TIMEOUT, 4096).await;
     if state.is_conversation() && !conversation.is_member_home(&to).await {

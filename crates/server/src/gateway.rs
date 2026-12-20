@@ -1283,9 +1283,10 @@ pub(crate) async fn answer_relayed(
             {
                 let open =
                     matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
+                let waits = app.relay_waits.take(crate::community::site(ip));
                 match LargeReply::reserve(app, session.identity) {
-                    Some(slot) => slot.acquire(open).await.ok(),
-                    None => None,
+                    Some(slot) if waits.is_some() => slot.acquire(open).await.ok(),
+                    _ => None,
                 }
                 .ok_or(())
                 .map(Some)

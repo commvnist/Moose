@@ -64,7 +64,11 @@ const SLOWEST: u64 = 32 * 1024;
 const PIECE: usize = 64 * 1024;
 
 /// Where a request is: only those that wait for the client can end early.
-/// One being worked on ends by itself soon.
+/// One being worked on ends by itself soon, and where it may wait for long,
+/// how many do at once has a limit of its own, all of them together below
+/// `Most::of_all`: for another server's card (`servers`), for large replies
+/// (`App::relay_waits`), for a move's new server (`App::move_checks`) and
+/// for a device being linked (`link`).
 const ARRIVING: u8 = 0;
 const WORKED_ON: u8 = 1;
 const ANSWERED: u8 = 2;
@@ -452,6 +456,13 @@ fn is_stream(path: &str) -> bool {
     path.starts_with("/v1/peer/spaces/") && path.ends_with("/listen")
 }
 
+/// Whether `path` is answered at once whatever else is under way: whether
+/// this server runs, and a device's connection, which has limits of its own
+/// and holds no place once open (`gateway::upgrade`).
+fn is_brief(path: &str) -> bool {
+    matches!(path, "/healthz" | "/v1/gateway")
+}
+
 /// Runs a request within what may be under way.
 pub async fn limited(underway: Arc<Underway>, request: Request, next: Next) -> Response {
     let peer = request
@@ -464,6 +475,9 @@ pub async fn limited(underway: Arc<Underway>, request: Request, next: Next) -> R
     };
     let ip = client_ip(underway.behind_proxy, peer, request.headers());
     let Some(place) = underway.begin(site(ip), underway.allowances.of(&peer)) else {
+        if is_brief(request.uri().path()) {
+            return next.run(request).await;
+        }
         return busy().into_response();
     };
     let (parts, body) = request.into_parts();
@@ -543,7 +557,7 @@ fn too_slow() -> Failure {
 mod tests {
     use super::*;
     use axum::Router;
-    use axum::routing::post;
+    use axum::routing::{get, post};
     use axum::serve::ListenerExt as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
@@ -570,6 +584,8 @@ mod tests {
                 post(|body: Bytes| async move { body.len().to_string() })
                     .get(|| async { vec![b'x'; 64 << 20] }),
             )
+            .route("/healthz", get(|| async {}))
+            .route("/waits", get(std::future::pending::<()>))
             .layer(axum::middleware::from_fn(move |request, next| {
                 limited(underway.clone(), request, next)
             }));
@@ -643,6 +659,32 @@ mod tests {
         }
         for c in &mut more {
             assert_eq!(finish(c, 99).await.as_deref(), Some("200"));
+        }
+    }
+
+    #[tokio::test]
+    async fn whether_the_server_runs_is_answered_whatever_is_under_way() {
+        let at = server(FEW).await;
+        let get = async |path: &str, network: u8| {
+            let mut c = TcpStream::connect(at).await.unwrap();
+            let head = format!(
+                "GET {path} HTTP/1.1\r\nhost: x\r\nx-forwarded-for: 192.0.2.{network}\r\n\r\n"
+            );
+            c.write_all(head.as_bytes()).await.unwrap();
+            let status = status(&mut c).await;
+            (status, c)
+        };
+        let mut waiting = Vec::new();
+        for network in [1, 1, 1, 2, 2] {
+            let (answer, c) = get("/waits", network).await;
+            assert_eq!(answer, None);
+            waiting.push(c);
+        }
+        // All being worked on, none of them gives way.
+        assert_eq!(get("/", 3).await.0.as_deref(), Some("429"));
+        for network in [1, 3] {
+            let (answer, _) = get("/healthz", network).await;
+            assert_eq!(answer.as_deref(), Some("200"));
         }
     }
 
