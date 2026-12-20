@@ -1241,8 +1241,12 @@ enum WayIn<'a> {
     Password(Vec<u8>),
 }
 
+/// Sessions an account keeps: far more than anyone's browsers and devices.
+const MAX_SESSIONS: i64 = 50;
+
 /// Makes a session for `name`, naming the device that signed in when the
-/// client said which.
+/// client said which. Past `MAX_SESSIONS` the ones that would lapse first,
+/// which went unused longest, end.
 async fn new_session(
     conn: &mut sqlx::PgConnection,
     name: &str,
@@ -1257,8 +1261,28 @@ async fn new_session(
     .bind(name)
     .bind(SESSION_DAYS)
     .bind(device.map(|d| d.to_vec()))
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    let ended = sqlx::query(
+        "DELETE FROM account_sessions WHERE token_hash IN (
+             SELECT token_hash FROM account_sessions WHERE name = $1
+             ORDER BY expires_at DESC, created_at DESC OFFSET $2)",
+    )
+    .bind(name)
+    .bind(MAX_SESSIONS)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    if ended > 0 {
+        static TOLD: std::sync::LazyLock<crate::limits::Episodes<String>> =
+            std::sync::LazyLock::new(Default::default);
+        if TOLD.first(name.to_owned(), Instant::now()) {
+            tracing::warn!(
+                account = name,
+                "an account signed in on more than 50 devices and browsers; those unused longest are signed out"
+            );
+        }
+    }
     Ok(B64.encode(token))
 }
 

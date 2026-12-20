@@ -8,11 +8,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::kept::*;
 use common::*;
 use comvoip_core::address::Host;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+
+fn url(server: &TestServer, path: &str) -> String {
+    format!("http://{}{path}", server.addr)
+}
 
 /// A channel `person` may post in, in the space `client` has open.
 async fn channel(person: &Person, client: &mut Client) -> u64 {
@@ -146,6 +154,135 @@ async fn copies_from_one_server_leave_room_for_another_s() {
     .unwrap();
     assert!(!server.app.media.takes_copies("b.test", 0).await.unwrap());
     assert!(server.app.media.takes_copies("c.test", 0).await.unwrap());
+}
+
+// -- Pushes -----------------------------------------------------------------
+
+/// A push service that answers after `delay` and tells when it was asked.
+async fn push_service(delay: Duration) -> (String, tokio::sync::mpsc::UnboundedReceiver<Instant>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(move || {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(Instant::now());
+            tokio::time::sleep(delay).await;
+            axum::http::StatusCode::CREATED
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/push"), rx)
+}
+
+/// A session of `name`'s on the server, for `device` if given.
+async fn session(server: &TestServer, name: &str, device: Option<&Person>) -> String {
+    let token: [u8; 32] = comvoip_server::random_bytes();
+    sqlx::query(
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
+         VALUES ($1, $2, now() + interval '30 days', $3)",
+    )
+    .bind(Sha256::digest(token).as_slice())
+    .bind(name)
+    .bind(device.map(|p| p.device.public().to_vec()))
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    B64.encode(token)
+}
+
+/// Has `session`'s device pushed at `endpoint`.
+async fn subscribe(server: &TestServer, session: &str, endpoint: &str) {
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    let key = p256::SecretKey::random(&mut rand_core::OsRng).public_key();
+    let body = json!({
+        "endpoint": endpoint,
+        "p256dh": B64.encode(key.to_encoded_point(false).as_bytes()),
+        "auth": B64.encode([1u8; 16]),
+    });
+    let answer = reqwest::Client::new()
+        .put(url(server, "/v1/push/subscription"))
+        .bearer_auth(session)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 204);
+}
+
+#[tokio::test]
+async fn one_account_s_devices_never_hold_up_another_s_pushes() {
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.push_any_endpoint = true).await;
+    let http = reqwest::Client::new();
+    let (many, one) = (Person::new(), Person::new());
+    for (person, name) in [(&many, "many"), (&one, "one")] {
+        Client::login(&server, person).await;
+        make_home_account(&server, person, name).await;
+    }
+    // An account links 64 devices, each pushed through a service that
+    // never answers in time.
+    let first = session(&server, "many", Some(&many)).await;
+    let (slow, mut slow_asked) = push_service(Duration::from_secs(60)).await;
+    let mut wakes = Vec::new();
+    for _ in 0..64 {
+        let device = B64.encode(Person::new().device.public().to_vec());
+        let made: Value = http
+            .post(url(&server, "/v1/account/sessions"))
+            .bearer_auth(&first)
+            .json(&json!({ "device_key": device }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let made = made["token"].as_str().unwrap();
+        subscribe(&server, made, &slow).await;
+        let wake: Value = http
+            .post(url(&server, "/v1/push/tokens"))
+            .bearer_auth(made)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        wakes.push(json!({ "token": wake["token"], "kind": "message" }));
+    }
+    let (kept, asks_still): (i64, bool) = sqlx::query_as(
+        "SELECT count(*), bool_or(token_hash = $1) FROM account_sessions WHERE name = 'many'",
+    )
+    .bind(Sha256::digest(B64.decode(&first).unwrap()).as_slice())
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!((kept, asks_still), (50, true), "the one in use is kept");
+
+    let (fast, mut asked) = push_service(Duration::ZERO).await;
+    subscribe(&server, &session(&server, "one", None).await, &fast).await;
+    let answer = http
+        .post(url(&server, "/v1/push/wake"))
+        .json(&json!({ "wakes": wakes }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    tokio::time::timeout(Duration::from_secs(5), slow_asked.recv())
+        .await
+        .expect("the slow service is asked too");
+    let pushed = Instant::now();
+    server
+        .app
+        .push
+        .wake_account(&server.pool, "one", comvoip_server::push::Kind::Message)
+        .await;
+    let at = tokio::time::timeout(Duration::from_secs(30), asked.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let waited = at.duration_since(pushed);
+    assert!(waited < Duration::from_secs(3), "it waited {waited:?}");
 }
 
 // -- Other servers ----------------------------------------------------------

@@ -1,0 +1,228 @@
+//! Work for many others (accounts, homes) sent by a few senders at once, so
+//! that none of them keeps the rest waiting: each takes its turn, holds few
+//! senders, and once slow shares a few with the other slow ones.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::hash::Hash;
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+/// Senders at once for those that answer, and beside them for the slow.
+const SENDERS: usize = 16;
+const SLOW_SENDERS: usize = 4;
+/// Senders one of them holds at once.
+const EACH: usize = 2;
+/// One that took this long to be sent something is slow, until it is sent
+/// something sooner or this long has passed.
+const SLOW: Duration = Duration::from_secs(2);
+const SLOW_FOR: Duration = Duration::from_secs(600);
+/// What may wait for one of them; more is dropped. Once this much waits for
+/// all of them, only a few for each are taken.
+const WAITING_EACH: usize = 1000;
+const WAITING: usize = 10_000;
+const WAITING_EACH_THEN: usize = 10;
+/// What waited this long is dropped: it was a hint for then.
+const STALE: Duration = Duration::from_secs(120);
+
+struct Turns<K, T> {
+    waiting: HashMap<K, VecDeque<(Instant, T)>>,
+    /// How much waits for all of them.
+    queued: usize,
+    /// Those something waits for, the next to be served first.
+    order: VecDeque<K>,
+    /// Senders held by each, and whether they are the slow ones'.
+    running: HashMap<K, usize>,
+    slow: HashMap<K, Instant>,
+    /// Senders held in all: by the quick, by the slow.
+    held: [usize; 2],
+}
+
+/// Something sent: to whom, whether by a sender of the slow, since when.
+struct Sending<K> {
+    to: K,
+    slow: bool,
+    since: Instant,
+}
+
+impl<K: Eq + Hash + Clone, T> Turns<K, T> {
+    fn new() -> Self {
+        Self {
+            waiting: HashMap::new(),
+            queued: 0,
+            order: VecDeque::new(),
+            running: HashMap::new(),
+            slow: HashMap::new(),
+            held: [0; 2],
+        }
+    }
+
+    /// Adds `what` for `to`; whether there was room.
+    fn add(&mut self, to: K, what: T, now: Instant) -> bool {
+        let waiting = self.waiting.entry(to.clone()).or_default();
+        if waiting.is_empty() {
+            self.order.push_back(to);
+        }
+        let room = if self.queued >= WAITING {
+            WAITING_EACH_THEN
+        } else {
+            WAITING_EACH
+        };
+        if waiting.len() >= room {
+            return false;
+        }
+        self.queued += 1;
+        waiting.push_back((now, what));
+        true
+    }
+
+    /// The next to be sent something, with at most `most` of what waits.
+    fn next(&mut self, most: usize, now: Instant) -> Option<(Sending<K>, Vec<T>)> {
+        for _ in 0..self.order.len() {
+            let to = self.order.pop_front()?;
+            let slow = self
+                .slow
+                .get(&to)
+                .is_some_and(|at| now.saturating_duration_since(*at) < SLOW_FOR);
+            let of = if slow { SLOW_SENDERS } else { SENDERS };
+            if self.held[usize::from(slow)] >= of
+                || self.running.get(&to).is_some_and(|n| *n >= EACH)
+            {
+                self.order.push_back(to);
+                continue;
+            }
+            let Some(waiting) = self.waiting.get_mut(&to) else {
+                continue;
+            };
+            let waited = waiting.len();
+            waiting.retain(|(at, _)| now.saturating_duration_since(*at) < STALE);
+            let batch: Vec<T> = (0..most)
+                .map_while(|_| waiting.pop_front().map(|(_, what)| what))
+                .collect();
+            self.queued -= waited - waiting.len();
+            if waiting.is_empty() {
+                self.waiting.remove(&to);
+            } else {
+                self.order.push_back(to.clone());
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            self.held[usize::from(slow)] += 1;
+            *self.running.entry(to.clone()).or_default() += 1;
+            let since = now;
+            return Some((Sending { to, slow, since }, batch));
+        }
+        None
+    }
+
+    /// Notes that `sent` ended at `now`.
+    fn done(&mut self, sent: Sending<K>, now: Instant) {
+        self.held[usize::from(sent.slow)] -= 1;
+        if let Some(n) = self.running.get_mut(&sent.to) {
+            *n -= 1;
+            if *n == 0 {
+                self.running.remove(&sent.to);
+            }
+        }
+        if now.saturating_duration_since(sent.since) >= SLOW {
+            if self.slow.len() >= 10_000 {
+                self.slow
+                    .retain(|_, at| now.saturating_duration_since(*at) < SLOW_FOR);
+            }
+            self.slow.insert(sent.to, now);
+        } else {
+            self.slow.remove(&sent.to);
+        }
+    }
+}
+
+/// Sends what arrives on `jobs`, each for the one it names, by `send`, at
+/// most `most` at once to one, until `jobs` closes. `what` names it in
+/// logs.
+pub async fn run<K, T, F>(
+    mut jobs: mpsc::Receiver<(K, T)>,
+    most: usize,
+    what: &'static str,
+    send: impl Fn(K, Vec<T>) -> F,
+) where
+    K: Eq + Hash + Clone + Send + 'static,
+    T: Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut turns = Turns::new();
+    let mut sending = JoinSet::new();
+    let told = crate::limits::Episodes::default();
+    let add = |turns: &mut Turns<K, T>, (to, job): (K, T)| {
+        let now = Instant::now();
+        if !turns.add(to, job, now) && told.first((), now) {
+            tracing::warn!(
+                what,
+                "too many wait for one destination; more for it are dropped (devices catch up when opened)"
+            );
+        }
+    };
+    loop {
+        tokio::select! {
+            job = jobs.recv() => {
+                let Some(job) = job else { return };
+                add(&mut turns, job);
+                while let Ok(job) = jobs.try_recv() {
+                    add(&mut turns, job);
+                }
+            }
+            Some(sent) = sending.join_next() => match sent {
+                Ok(sent) => turns.done(sent, Instant::now()),
+                Err(e) => tracing::error!(error = %e, what, "a sender stopped"),
+            },
+        }
+        while let Some((to, batch)) = turns.next(most, Instant::now()) {
+            let sent = tokio::spawn(send(to.to.clone(), batch));
+            sending.spawn(async move {
+                if let Err(e) = sent.await {
+                    tracing::error!(error = %e, what, "sending failed");
+                }
+                to
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_ones_never_take_the_senders_of_the_rest() {
+        let start = Instant::now();
+        let mut turns = Turns::new();
+        for who in 0..40 {
+            for _ in 0..5 {
+                assert!(turns.add(who, (), start));
+            }
+        }
+        // Everyone takes a turn before anyone's second, none holding more
+        // than two senders.
+        let first: Vec<_> = std::iter::from_fn(|| turns.next(1, start)).collect();
+        let who: Vec<i32> = first.iter().map(|(s, _)| s.to).collect();
+        assert_eq!(who, (0..16).collect::<Vec<_>>());
+        // They all prove slow: those next are served at once, and of the
+        // slow only as many as their own senders.
+        let later = start + Duration::from_secs(5);
+        for (sent, _) in first {
+            turns.done(sent, later);
+        }
+        let next: Vec<_> = std::iter::from_fn(|| turns.next(1, later)).collect();
+        assert_eq!(next.iter().filter(|(s, _)| s.to >= 16).count(), SENDERS);
+        assert_eq!(next.iter().filter(|(s, _)| s.to < 16).count(), SLOW_SENDERS);
+        // What waited too long isn't sent any more.
+        for (sent, _) in next {
+            turns.done(sent, later);
+        }
+        assert!(turns.next(1, start + STALE).is_none());
+        assert!(turns.waiting.is_empty());
+        assert_eq!(turns.queued, 0);
+    }
+}

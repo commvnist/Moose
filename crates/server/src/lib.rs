@@ -38,6 +38,7 @@ pub mod sealed;
 pub mod servers;
 pub mod spaces;
 pub mod tickets;
+mod turns;
 pub mod web;
 pub mod webhooks;
 

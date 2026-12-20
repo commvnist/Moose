@@ -19,8 +19,10 @@
 //!
 //! A device is pushed at most once each 30 seconds; a mention or direct
 //! message after a wake for "all messages" still goes. Pushes are sent
-//! from a queue off the request path; a full queue drops them, logged,
-//! since a wake is only a hint: the device catches up when opened.
+//! from a queue off the request path, accounts in turn and the slow ones
+//! apart ([`crate::turns`]), as wakes are to homes; a full queue drops
+//! them, logged, since a wake is only a hint: the device catches up when
+//! opened.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -55,8 +57,6 @@ use crate::{App, random_bytes};
 pub const PUSH_EVERY: Duration = Duration::from_secs(30);
 /// Pushes waiting to be sent; past it they are dropped.
 const QUEUE: usize = 10_000;
-/// Pushes sent at once.
-const SENDERS: usize = 16;
 /// One push's whole request: connecting, the answer and its body.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest subscription endpoint taken.
@@ -84,8 +84,6 @@ const VAPID_FOR: u64 = 12 * 3600;
 pub const WAKE_ROWS_KEPT_DAYS: i32 = 30;
 /// Wakes waiting to be posted to homes; past it they are dropped.
 const WAKE_QUEUE: usize = 10_000;
-/// Wake requests to homes at once.
-const WAKE_POSTS: usize = 16;
 /// One wake request to a home: connecting, the answer and its body.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `SetWake` levels as stored.
@@ -144,23 +142,21 @@ pub struct Push {
     any_endpoint: bool,
     /// When each session was last pushed, and whether that push was urgent.
     recent: Mutex<HashMap<Vec<u8>, (Instant, bool)>>,
-    queue: mpsc::Sender<Job>,
-    jobs: Mutex<Option<mpsc::Receiver<Job>>>,
+    /// Pushes waiting, each with its account.
+    queue: mpsc::Sender<(String, Job)>,
+    jobs: Mutex<Option<mpsc::Receiver<(String, Job)>>>,
     /// `POST /v1/push/wake` per sending network.
     pub wake_limits: Limiter<String>,
     /// When each device was last woken from each space here, and whether
     /// that wake was urgent.
     woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
-    outbound: mpsc::Sender<Outbound>,
-    outbound_jobs: Mutex<Option<mpsc::Receiver<Outbound>>>,
+    /// Wakes to post, each with its device's home.
+    outbound: mpsc::Sender<(String, Outbound)>,
+    outbound_jobs: Mutex<Option<mpsc::Receiver<(String, Outbound)>>>,
 }
 
-/// A wake to post to a device's home.
-struct Outbound {
-    home: String,
-    token: Vec<u8>,
-    kind: Kind,
-}
+/// A wake to post to a device's home: its token and kind.
+type Outbound = (Vec<u8>, Kind);
 
 /// Whether a wake of `kind` for `key` goes now: none went within 30
 /// seconds, or the last was not urgent and this one is. Records it if so.
@@ -244,18 +240,19 @@ impl Push {
         })
     }
 
-    /// Queues a push to `session`'s subscription, unless one went within
+    /// Queues a push to `account`'s `session`'s subscription, unless one went within
     /// the last 30 seconds (an urgent one after a non-urgent one still
     /// goes). Never waits.
-    fn wake(&self, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
+    fn wake(&self, account: &str, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
         if !fresh(&self.recent, &session, kind) {
             return;
         }
-        if let Err(e) = self.queue.try_send(Job {
+        let job = Job {
             session,
             kind,
             token_id,
-        }) {
+        };
+        if let Err(e) = self.queue.try_send((account.to_owned(), job)) {
             tracing::warn!(error = %e, "push queue full; push dropped (the device catches up when opened)");
         }
     }
@@ -273,7 +270,7 @@ impl Push {
         match sessions {
             Ok(sessions) => {
                 for session in sessions {
-                    self.wake(session, kind, None);
+                    self.wake(name, session, kind, None);
                 }
             }
             Err(e) => tracing::warn!(error = %e, "reading subscriptions to wake failed"),
@@ -402,22 +399,20 @@ fn hex_prefix(bytes: &[u8]) -> String {
     bytes.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Sends queued pushes, `SENDERS` at once, until the server stops.
+/// Sends queued pushes until the server stops.
 pub async fn run(app: Arc<App>) {
-    let Some(mut jobs) = app.push.jobs.lock().expect("jobs lock").take() else {
+    let Some(jobs) = app.push.jobs.lock().expect("jobs lock").take() else {
         return;
     };
-    let senders = Arc::new(tokio::sync::Semaphore::new(SENDERS));
-    while let Some(job) = jobs.recv().await {
-        let Ok(place) = senders.clone().acquire_owned().await else {
-            return;
-        };
+    crate::turns::run(jobs, 1, "pushes", |_, batch| {
         let app = app.clone();
-        tokio::spawn(async move {
-            app.push.send(&app.pool, job).await;
-            drop(place);
-        });
-    }
+        async move {
+            for job in batch {
+                app.push.send(&app.pool, job).await;
+            }
+        }
+    })
+    .await;
 }
 
 // -- HTTP: the device's subscription and tokens --------------------------------
@@ -606,24 +601,28 @@ async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Vec<usize>
         .iter()
         .map(|(t, _)| t[..TOKEN_ID_LEN].to_vec())
         .collect();
-    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
-        "SELECT t.id, t.hash, t.session FROM push_tokens t
+    type Row = (Vec<u8>, Vec<u8>, Vec<u8>, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT t.id, t.hash, t.session, s.name FROM push_tokens t
          JOIN account_sessions s ON s.token_hash = t.session
          WHERE t.id = ANY($1) AND s.expires_at > now()",
     )
     .bind(&ids)
     .fetch_all(&app.pool)
     .await?;
-    let known: HashMap<Vec<u8>, (Vec<u8>, Vec<u8>)> = rows
+    let known: HashMap<Vec<u8>, (Vec<u8>, Vec<u8>, String)> = rows
         .into_iter()
-        .map(|(id, hash, session)| (id, (hash, session)))
+        .map(|(id, hash, session, account)| (id, (hash, session, account)))
         .collect();
     let mut gone = Vec::new();
     for (index, (token, kind)) in tokens.iter().enumerate() {
         let id = &token[..TOKEN_ID_LEN];
         match known.get(id) {
-            Some((hash, session)) if hash.as_slice() == Sha256::digest(token).as_slice() => {
-                app.push.wake(session.clone(), *kind, Some(id.to_vec()));
+            Some((hash, session, account))
+                if hash.as_slice() == Sha256::digest(token).as_slice() =>
+            {
+                app.push
+                    .wake(account, session.clone(), *kind, Some(id.to_vec()));
             }
             _ => gone.push(index),
         }
@@ -749,7 +748,7 @@ pub async fn after_message(
         if !fresh(&app.push.woken, &(space, device), kind) {
             continue;
         }
-        if let Err(e) = app.push.outbound.try_send(Outbound { home, token, kind }) {
+        if let Err(e) = app.push.outbound.try_send((home, (token, kind))) {
             tracing::warn!(error = %e, "wake queue full; wake dropped (the device catches up when opened)");
         }
     }
@@ -757,38 +756,14 @@ pub async fn after_message(
 
 /// Posts queued wakes to homes, batched per home, until the server stops.
 pub async fn run_wakes(app: Arc<App>) {
-    let Some(mut jobs) = app.push.outbound_jobs.lock().expect("jobs lock").take() else {
+    let Some(jobs) = app.push.outbound_jobs.lock().expect("jobs lock").take() else {
         return;
     };
-    let posts = Arc::new(tokio::sync::Semaphore::new(WAKE_POSTS));
-    while let Some(first) = jobs.recv().await {
-        let mut by_home: HashMap<String, Vec<(Vec<u8>, Kind)>> = HashMap::new();
-        by_home
-            .entry(first.home)
-            .or_default()
-            .push((first.token, first.kind));
-        while let Ok(next) = jobs.try_recv() {
-            by_home
-                .entry(next.home)
-                .or_default()
-                .push((next.token, next.kind));
-            if by_home.values().map(Vec::len).sum::<usize>() >= 1000 {
-                break;
-            }
-        }
-        for (home, wakes) in by_home {
-            for batch in wakes.chunks(WAKES_PER_REQUEST) {
-                let Ok(place) = posts.clone().acquire_owned().await else {
-                    return;
-                };
-                let (app, home, batch) = (app.clone(), home.clone(), batch.to_vec());
-                tokio::spawn(async move {
-                    post_wakes(&app, &home, &batch).await;
-                    drop(place);
-                });
-            }
-        }
-    }
+    crate::turns::run(jobs, WAKES_PER_REQUEST, "wakes", |home, batch| {
+        let app = app.clone();
+        async move { post_wakes(&app, &home, &batch).await }
+    })
+    .await;
 }
 
 /// Wakes `batch`'s tokens at `home` (this server's own without a
