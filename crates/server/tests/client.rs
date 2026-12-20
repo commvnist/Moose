@@ -40,6 +40,8 @@ struct Peer {
     addr: SocketAddr,
     /// Their events not yet looked for, oldest first, by space.
     space_events: Vec<(u64, Event)>,
+    /// What its engine asked to have saved, since a test last took it.
+    asked: Keep,
 }
 
 /// A server that hides log entries from one device: it stands between
@@ -300,6 +302,23 @@ fn document_listing(person: &Person, devices: &[&SigningKey], version: u64) -> S
     )
 }
 
+/// Takes what `engine` asks to have saved, as the app does before it sends
+/// `frames`: a device that forgot a log entry, a commit or key packages it
+/// sent could never read the channel again, so those wait for all of it.
+fn saved_first(engine: &mut Engine, frames: &[Vec<u8>]) -> Keep {
+    let keep = engine.take_keep();
+    for frame in frames {
+        let request = pb::ClientFrame::decode(frame.as_slice()).unwrap().request;
+        if let Some(
+            Request::SubmitCommit(_) | Request::SubmitEntry(_) | Request::PublishKeyPackages(_),
+        ) = request
+        {
+            assert_eq!(keep, Keep::State, "sent before the whole state was saved");
+        }
+    }
+    keep
+}
+
 impl Peer {
     async fn connect(server: &TestServer, keys: Keys, intent: Intent) -> Self {
         Self::connect_with(server, keys, intent, Double::default()).await
@@ -327,6 +346,7 @@ impl Peer {
             clock_ahead_ms: 0,
             spaces: Vec::new(),
             space_events: Vec::new(),
+            asked: Keep::Nothing,
             addr: server.addr,
         };
         peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
@@ -343,9 +363,11 @@ impl Peer {
     async fn flush(&mut self) {
         loop {
             let (mut frames, events) = self.engine.take();
+            self.asked = self.asked.max(saved_first(&mut self.engine, &frames));
             self.events.extend(events);
             for engine in &mut self.spaces {
                 let (more, events) = engine.take();
+                saved_first(engine, &more);
                 frames.extend(more);
                 let space = engine.space();
                 self.space_events
@@ -825,10 +847,19 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     owner_peer
         .engine
         .send_text(general, "hello alice", now_ms());
-    let got = tokio::join!(
-        owner_peer.text(general, "hello alice"),
-        alice_peer.text(general, "hello alice")
-    );
+    // She joined by an invite carrying no names key, and takes it from the
+    // owner's messages, which carry it. No server tells it again, so the
+    // app is told to save it at once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let got = tokio::join!(owner_peer.text(general, "hello alice"), async {
+        while alice_peer.engine.names_key().is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "no names key came");
+            alice_peer.flush().await;
+            alice_peer.step(deadline).await;
+        }
+        assert_eq!(alice_peer.engine.take_keep(), Keep::State);
+        alice_peer.text(general, "hello alice").await
+    });
     assert_eq!(got.1.sender, owner.id());
     // A reply and a reaction travel sealed like a text, naming the message
     // by its server id.
@@ -883,13 +914,7 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     let first = alongside(&mut owner_peer, alice_peer.text(general, "first")).await;
     assert!(first.history);
     assert_eq!(first.sender, owner.id());
-    // She joined by an invite carrying no names key, and took it from the
-    // owner's messages, which carry it.
-    assert!(alice_peer.engine.names_key().is_some());
     assert_eq!(alice_peer.engine.shown_community().unwrap().name, "Friends");
-    // Taking it sent nothing, so the app is told to save it.
-    assert_ne!(alice_peer.engine.take_keep(), Keep::Nothing);
-    assert_eq!(alice_peer.engine.take_keep(), Keep::Nothing);
     assert_eq!(alice_peer.channel("general"), general);
 }
 
@@ -2094,6 +2119,7 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     assert!(alice_peer.engine.is_member());
@@ -2151,6 +2177,7 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     alongside(&mut owner_peer, alice_peer.ready(second)).await;
@@ -2221,6 +2248,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     owner_peer.send(general, "in general").await;
@@ -2289,6 +2317,7 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
@@ -2817,6 +2846,7 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     owner_peer.send(general, "second").await;
@@ -2857,6 +2887,7 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
         clock_ahead_ms: 25 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     alongside(
@@ -2885,6 +2916,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         clock_ahead_ms: 25 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     // Bob hears it before his own clock moves on.
@@ -2913,6 +2945,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         clock_ahead_ms: 26 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -3029,6 +3062,7 @@ async fn reconnect(server: &TestServer, peer: Peer, ahead_ms: u64, double: Doubl
         clock_ahead_ms: ahead_ms,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     }
 }
@@ -3399,6 +3433,7 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
@@ -4154,7 +4189,7 @@ async fn a_device_alone_gets_back_in_though_its_app_is_never_open_for_long() {
         for _ in 0..10 {
             bob_peer.clock_ahead_ms += 2_000;
             bob_peer.run_for(Duration::from_millis(50)).await;
-            if bob_peer.engine.take_keep() > Keep::Nothing {
+            if std::mem::take(&mut bob_peer.asked) > Keep::Nothing {
                 state = bob_peer.engine.snapshot();
             }
         }
@@ -4757,6 +4792,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
         addr: server.addr,
     };
     bob_peer
@@ -5926,6 +5962,7 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
                 clock_ahead_ms: 0,
                 spaces: Vec::new(),
                 space_events: Vec::new(),
+                asked: Keep::Nothing,
                 addr,
             }
         }
