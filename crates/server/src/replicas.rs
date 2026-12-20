@@ -23,7 +23,8 @@
 //! (`COMVOIP_REPLICAS`).
 //!
 //! A hub that refuses or doesn't answer is tried again with a growing
-//! wait, up to 5 minutes; the copy is kept, since keeping it through its
+//! wait, or the one it names where too much was asked of it, up to 5
+//! minutes; the copy is kept, since keeping it through its
 //! hub's loss is what it is for. Hubs are asked and read each on their
 //! own, and the slow ones share a few places apart (`moves::Visit`), so
 //! none holds up the copies from the rest.
@@ -214,8 +215,20 @@ impl Followed {
         self.retry_at = Some(now + wait);
     }
 
-    /// Its hub may be back: asked again soon, whatever the wait was.
+    /// Its hub gives no more for now: left alone for as long as it says.
+    fn later(&mut self, wait: Duration) {
+        self.failures = self.failures.max(1);
+        let wait = wait.clamp(FOLLOW_EVERY, MOST_BACKOFF);
+        self.retry_at = Some(Instant::now() + wait);
+    }
+
+    /// Its hub may be back: asked again soon, whatever the wait was, if it
+    /// is waited for because it couldn't be reached. One that answered is
+    /// not back, and may have too much to do.
     fn again(&mut self) {
+        if self.reached != Some(false) {
+            return;
+        }
         self.retry_at = self.retry_at.map(|at| at.min(self.failed_at + AGAIN));
     }
 }
@@ -561,6 +574,10 @@ impl Follower {
             if f.reached != Some(reached) {
                 failover::note_reachable(&self.app, *id, reached).await;
                 f.reached = Some(reached);
+                if reached {
+                    // The wait grows anew for what may fail from now on.
+                    f.failures = 0;
+                }
             }
             let behind = match &heads {
                 Ok(h) => {
@@ -573,7 +590,10 @@ impl Follower {
                     if f.failures == 0 {
                         tracing::info!(error = %e, hub = %name, space = id, "a replica's hub didn't answer; trying again later");
                     }
-                    f.failed(now);
+                    match moves::later(e) {
+                        Some(wait) => f.later(wait),
+                        None => f.failed(now),
+                    }
                     continue;
                 }
             };
@@ -742,6 +762,12 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
                 tracing::warn!(error = %e, hub = %f.source.from, space = id, "a replica couldn't be brought up to date; kept, and tried again later");
             }
             f.failed(now);
+        }
+        Err(Copying::Later(wait)) => {
+            if f.failures == 0 {
+                tracing::info!(?wait, hub = %f.source.from, space = id, "a replica's hub gives no more for now; trying again when it says");
+            }
+            f.later(wait);
         }
         Err(Copying::Server(e)) => {
             tracing::error!(error = %e, space = id, "a replica couldn't be stored; trying again in a second");

@@ -963,7 +963,7 @@ async fn refused_lately(app: &App, from: &Host, space: u64, seconds: i32) -> Res
 /// be read or judged.
 fn unread(e: Copying, source: &Source) -> Failure {
     match e {
-        Copying::Unreachable(e) => {
+        e @ (Copying::Unreachable(_) | Copying::Later(_)) => {
             tracing::warn!(error = %e, from = %source.from, "a conversation's hub couldn't be read for a copy");
             refused(
                 ErrorCode::Unavailable,
@@ -1380,6 +1380,10 @@ pub(crate) enum Copying {
     /// The old hub didn't answer: tried again.
     #[error("{0}")]
     Unreachable(String),
+    /// Too much was asked of the old hub for now: it gives the rest after
+    /// this long.
+    #[error("too much was asked of it for now; it gives more in {0:?}")]
+    Later(Duration),
     /// The old hub refused, or what it sent doesn't replay: the copy is
     /// dropped.
     #[error("{0}")]
@@ -1408,14 +1412,24 @@ pub(crate) enum Copying {
     Server(#[from] ServerError),
 }
 
+/// How long a hub that refused with `e` wants to be left alone, if all it
+/// says is that too much was asked of it for now.
+pub(crate) fn later(e: &PullError) -> Option<Duration> {
+    match e {
+        PullError::Refused {
+            code, retry_after, ..
+        } if code == "RATE_LIMITED" => Some(retry_after.map_or(LATER, Duration::from_secs)),
+        _ => None,
+    }
+}
+
 impl From<PullError> for Copying {
     fn from(e: PullError) -> Self {
+        if let Some(wait) = later(&e) {
+            return Copying::Later(wait);
+        }
         match e {
             PullError::Unreachable(e) => Copying::Unreachable(e),
-            // Too much was asked of it for now: it gives the rest later.
-            PullError::Refused { ref code, .. } if code == "RATE_LIMITED" => {
-                Copying::Unreachable(e.to_string())
-            }
             refused @ PullError::Refused { .. } => Copying::Refused(refused.to_string()),
         }
     }
@@ -1592,7 +1606,7 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
         let source = source.again();
         let refusal = match copy(&app, &source, &mut place, &mut complete).await {
             Ok(()) => return,
-            Err(Copying::Unreachable(e)) => {
+            Err(e @ (Copying::Unreachable(_) | Copying::Later(_))) => {
                 let visit = source.visit.as_ref().expect("set above");
                 let slow = visit.answered() && visit.over();
                 if slow {
@@ -1600,6 +1614,13 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
                 }
                 let since = *unreachable_since.get_or_insert_with(Instant::now);
                 if since.elapsed() <= app.config.move_wait {
+                    if let Copying::Later(wait) = e {
+                        let wait = wait.clamp(Duration::from_secs(5), MAX_LATER);
+                        tracing::info!(error = %e, from = %source.from, space = source.id, ?wait, "a conversation's hub gives no more for now; trying again after the wait");
+                        place = None;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
                     tracing::info!(error = %e, from = %source.from, space = source.id, "a conversation's hub couldn't be read; trying again in 5 seconds");
                     let gives_up = others_wait(&app);
                     if gives_up {
@@ -2583,9 +2604,11 @@ pub(crate) enum Lack {
 /// How long a hub that was asked for too much is left alone where it names
 /// no time.
 const LATER: Duration = Duration::from_secs(10);
-/// The longest [`fetch_lacking`] waits for such hubs before it asks again,
-/// and how often it goes round in its hour.
+/// The longest a copier, whose lease has to outlast it, and
+/// [`fetch_lacking`] wait for such hubs before they ask again.
 const MAX_LATER: Duration = Duration::from_secs(60);
+const _: () = assert!(MAX_LATER.as_secs() < LEASE_SECONDS as u64);
+/// How often [`fetch_lacking`] goes round in its hour.
 const FETCH_ROUNDS: usize = 10;
 
 impl Lack {
@@ -2596,9 +2619,7 @@ impl Lack {
         match self {
             Lack::Here(reason) => Copying::TooLarge(reason),
             Lack::There(why) => Copying::Unreachable(why),
-            Lack::Later(wait) => Copying::Unreachable(format!(
-                "too much was asked of it for now; it gives more in {wait:?}"
-            )),
+            Lack::Later(wait) => Copying::Later(wait),
         }
     }
 }
@@ -2701,13 +2722,12 @@ async fn fetch_file(
             app.media.not_missing(source.id, &blob.id).await?;
             return Ok(None);
         }
-        Err(PullError::Refused {
-            code, retry_after, ..
-        }) if code == "RATE_LIMITED" => {
-            let wait = retry_after.map_or(LATER, Duration::from_secs);
-            return Ok(Some(Lack::Later(wait)));
+        Err(e @ PullError::Refused { .. }) => {
+            return Ok(Some(match later(&e) {
+                Some(wait) => Lack::Later(wait),
+                None => Lack::There(e.to_string()),
+            }));
         }
-        Err(e @ PullError::Refused { .. }) => return Ok(Some(Lack::There(e.to_string()))),
         // A conversation whose move names this server isn't kept closed for
         // a file its hub takes too long over.
         Err(e) if named && source.visit.as_ref().is_some_and(|v| v.over()) => {
@@ -2807,7 +2827,7 @@ async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerErro
         Ok(None) => {
             tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
         }
-        Ok(Some(Lack::Later(wait))) => {
+        Ok(Some(Lack::Later(wait))) | Err(Copying::Later(wait)) => {
             sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1")
                 .bind(id)
                 .execute(&app.pool)

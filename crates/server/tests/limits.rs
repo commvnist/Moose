@@ -4,8 +4,8 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -418,6 +418,37 @@ enum Bad {
     Busy(&'static AtomicUsize),
     /// Never answers a request for a file.
     NoFile,
+    /// Refuses some requests for now, naming `WAIT_NAMED`.
+    Later(&'static Refusing),
+}
+
+/// Which requests a server refuses, whether it does now, and when it did.
+struct Refusing {
+    path: &'static str,
+    now: AtomicBool,
+    refused: Mutex<Vec<Instant>>,
+}
+
+impl Refusing {
+    const fn new(path: &'static str, now: bool) -> Self {
+        Refusing {
+            path,
+            now: AtomicBool::new(now),
+            refused: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+/// Longer than a server waits before it asks again one that names no time:
+/// 2 seconds after its first failure to follow it, 5 while it copies.
+const WAIT_NAMED: Duration = Duration::from_secs(8);
+
+fn refused_for_now(wait: Duration) -> String {
+    let body = r#"{"code":"RATE_LIMITED","message":"Slow down.","reference":""}"#;
+    let (wait, length) = (wait.as_secs(), body.len());
+    format!(
+        "HTTP/1.1 429 Too Many Requests\r\nretry-after: {wait}\r\ncontent-length: {length}\r\n\r\n{body}"
+    )
 }
 
 /// Passes requests from `listener` on to `target`, but for what is `bad`.
@@ -476,11 +507,13 @@ async fn passed_on(inbound: TcpStream, target: SocketAddr, bad: Bad) -> std::io:
             Bad::Busy(asked)
                 if line.contains("/blobs/") && asked.fetch_add(1, Ordering::SeqCst) < 5 =>
             {
-                let body = r#"{"code":"RATE_LIMITED","message":"Slow down.","reference":""}"#;
-                let length = body.len();
-                let answer = format!(
-                    "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\ncontent-length: {length}\r\n\r\n{body}"
-                );
+                let answer = refused_for_now(Duration::from_secs(1));
+                to_client.lock().await.write_all(answer.as_bytes()).await?;
+                continue;
+            }
+            Bad::Later(some) if line.contains(some.path) && some.now.load(Ordering::SeqCst) => {
+                some.refused.lock().unwrap().push(Instant::now());
+                let answer = refused_for_now(WAIT_NAMED);
                 to_client.lock().await.write_all(answer.as_bytes()).await?;
                 continue;
             }
@@ -560,6 +593,47 @@ async fn a_file_its_hub_refuses_for_now_is_asked_for_again_when_it_says() {
     .await;
 }
 
+/// A server asked for too much for now isn't asked again before the time it
+/// names, whatever it refused and whoever says that it is back.
+#[tokio::test]
+async fn a_busy_hub_is_left_alone_for_as_long_as_it_says() {
+    static HEADS: Refusing = Refusing::new("/v1/peer/heads", false);
+    static FOLLOWED: Refusing = Refusing::new("/messages?after=", false);
+    static COPIED: Refusing = Refusing::new("/messages?after=", true);
+    let busy = [&HEADS, &FOLLOWED, &COPIED];
+    let all = with_bad(&busy.map(Bad::Later)).await;
+    let b = &all[4];
+    let mut members = Vec::new();
+    for (n, refusing) in busy.into_iter().enumerate() {
+        let chat = conversation(&all[n + 1], pb::SpaceKind::Group).await;
+        let mut bob = at_home(b, &chat.bob, &format!("bob{n}@b.example")).await;
+        let from = format!("m{n}.example");
+        if !refusing.now.load(Ordering::SeqCst) {
+            until_kept(&mut bob, &from, chat.space, &chat.root).await;
+            refusing.now.store(true, Ordering::SeqCst);
+            message(&all[n + 1], &chat).await;
+        }
+        members.push((chat, bob, from));
+    }
+    let twice = |r: &Refusing| r.refused.lock().unwrap().len() >= 2;
+    let began = Instant::now();
+    while !busy.iter().all(|r| twice(r)) {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "a busy server wasn't asked again"
+        );
+        for (chat, bob, from) in &mut members {
+            let _ = keep(bob, from, chat.space, &chat.root).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for refusing in busy {
+        let refused = refusing.refused.lock().unwrap();
+        let waited = refused[1] - refused[0];
+        assert!(waited >= WAIT_NAMED, "{}: {waited:?}", refusing.path);
+    }
+}
+
 /// A conversation lands where its move says though the old server never
 /// sends a file that came just before it.
 #[tokio::test]
@@ -603,7 +677,7 @@ async fn a_moved_conversation_lands_without_a_file_its_old_server_never_sends() 
     {
         let waited = moved.elapsed();
         assert!(
-            waited < Duration::from_secs(90),
+            waited < Duration::from_secs(110),
             "still closed after {waited:?}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
