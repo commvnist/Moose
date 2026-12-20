@@ -14,7 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_client::{
-    Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Trust, Unsent, rich,
+    Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Signing, Trust, Unsent,
+    rich,
 };
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
@@ -1706,12 +1707,15 @@ impl Session {
 
     /// Deletes this member's own message for everyone
     /// ([`Engine::delete_message`]). `named` is JSON: `[{id, ref}]`, the
-    /// message and then its edits; `thread` as `{id, hash}`, or empty.
+    /// message and then its edits; `thread` as `{id, hash}`, or empty;
+    /// `signing` is `known` when the server knows who sent them, `agreed`
+    /// when the person agreed that it may learn it, or empty.
     pub fn delete_message(
         &mut self,
         channel: f64,
         named: &str,
         thread: &str,
+        signing: &str,
         now_ms: f64,
     ) -> Result<(), JsError> {
         let named: Vec<Value> =
@@ -1731,9 +1735,20 @@ impl Session {
                 &serde_json::from_str(t).map_err(|_| JsError::new("a thread is a JSON object"))?,
             )?),
         };
+        let signing = match signing {
+            "known" => Signing::Known,
+            "agreed" => Signing::IfNeeded,
+            _ => Signing::Never,
+        };
         self.engine
-            .delete_message(channel as Id, &named, thread, now_ms as u64);
+            .delete_message(channel as Id, &named, thread, signing, now_ms as u64);
         Ok(())
+    }
+
+    /// Whether a deletion in `channel` may go without telling the server
+    /// who sends it ([`Engine::seals_deletions`]).
+    pub fn seals_deletions(&self, channel: f64) -> bool {
+        self.engine.seals_deletions(channel as Id)
     }
 
     /// The deletions still to be sent: JSON `[[channel, id]]`.
@@ -2451,6 +2466,7 @@ fn event_json(event: &Event) -> Value {
             "title": m.title,
             "hash": b64(&m.hash),
             "replies": m.replies,
+            "serverKnows": m.server_knows,
             "lastReplyAt": m.last_reply_at,
             // A relayed webhook post's webhook (shown under its name), or
             // null; a command's bot (hex identity), or null.
@@ -2542,9 +2558,14 @@ fn event_json(event: &Event) -> Value {
             channel,
             id,
             message,
-        } => {
-            json!({"type": "deletionRefused", "channel": channel, "id": id, "message": message})
-        }
+            ask,
+        } => json!({
+            "type": "deletionRefused",
+            "channel": channel,
+            "id": id,
+            "message": message,
+            "ask": ask,
+        }),
         Event::DeletionKept { channel, id } => {
             json!({"type": "deletionKept", "channel": channel, "id": id})
         }

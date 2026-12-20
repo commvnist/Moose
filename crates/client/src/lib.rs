@@ -24,6 +24,8 @@ mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
+pub use sealed::Signing;
+use sealed::{DeletionPlan, Pay};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -48,6 +50,7 @@ use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
 use comvoip_core::member;
 use comvoip_core::names::{self, NamesKey};
 use comvoip_core::permissions::Permissions;
+use comvoip_core::tokens::Class;
 use comvoip_proto::COMMIT_PART_BYTES;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{
@@ -146,6 +149,8 @@ const KEYRING_REQUEST_FRESH: u64 = 3_600;
 /// Why nothing is sent in a restricted channel after a week without a
 /// moderator's attestation.
 const PAUSED: &str = "Sending is paused here until a moderator is online.";
+/// What a person is told before a deletion goes signed in.
+const TELLS_SERVER: &str = "Deleting it now tells the server that you wrote it, which it may not know. Delete it again if that's all right.";
 /// What a person is told when a server's community isn't the one their
 /// invite named.
 const WRONG_COMMUNITY: &str = "This server isn't serving the community your invite is for, so nothing was joined. Ask for a new invite.";
@@ -391,6 +396,9 @@ pub enum Event {
         channel: Id,
         id: u64,
         message: String,
+        /// It could only go signed in, which tells the server who sent the
+        /// message: asked for again with [`Signing::IfNeeded`], it goes.
+        ask: bool,
     },
     /// The deletion of message `id` went out and every app drops it, but
     /// the server still stores it, sealed: it can't tell it is this
@@ -561,6 +569,8 @@ pub struct Message {
     pub command: Option<pb::Command>,
     /// The call it stands for, if any; `text` says the same in words.
     pub call: pb::CallNote,
+    /// The server knows its sender: it was sent signed in.
+    pub server_knows: bool,
 }
 
 /// A text a person wrote here that its server hasn't taken: one queued
@@ -594,6 +604,15 @@ pub const MAX_TITLE: usize = 100;
 /// Pages of pin lists read back for one that counts.
 const PIN_PAGES: u8 = 5;
 const PIN_PAGE: u32 = 20;
+/// Deletions asked for at once: the server's most.
+const DELETIONS_PAGE: u32 = 100;
+/// Message ids before the last deletion heard of that are asked for again:
+/// the processes of a server may store messages a moment out of order.
+const DELETIONS_OVERLAP: u64 = 1_000;
+/// Pages of deletions read past one this device can't open before it is
+/// given up: a member who stores one nobody can open doesn't have every
+/// device read all later ones again each time it connects.
+const DELETIONS_STUCK_PAGES: u8 = 10;
 
 /// Where and when a message was sent, and by whom.
 struct Sent {
@@ -637,14 +656,16 @@ impl Message {
             held: None,
             webhook: None,
             command: None,
+            server_knows: false,
         }
     }
 }
 
 impl Message {
-    /// Whether it deletes a message rather than saying anything.
-    fn deletes(&self) -> bool {
-        matches!(self.kind, rich::Kind::Deletion { .. })
+    /// Whether slow mode counts it: a text (sent signed in where slow mode
+    /// is on), or a deletion the server knows the sender of.
+    fn counts_for_slow_mode(&self) -> bool {
+        self.server_knows || !matches!(self.kind, rich::Kind::Deletion { .. })
     }
 }
 
@@ -814,6 +835,12 @@ enum Pending {
     },
     /// Webhook posts this device may relay.
     WebhookPosts,
+    /// Deletions in a channel; `stuck`: pages read from the first that held
+    /// one this device couldn't open, 0 for none.
+    Deletions {
+        channel: Id,
+        stuck: u8,
+    },
     /// Send tokens (decision record 0006); the blinded inputs wait in
     /// [`sealed::Sealing`].
     Tokens,
@@ -878,6 +905,11 @@ struct Queued {
     /// The messages a deletion deletes, by id and ref, the one its content
     /// names first; none for anything else.
     deletes: Vec<(u64, [u8; 16])>,
+    /// For a deletion: what it may tell the server, and what it is paid
+    /// with next (not kept over a restart, which tries again from the
+    /// start).
+    signing: Signing,
+    pay: Pay,
 }
 
 impl Queued {
@@ -895,6 +927,8 @@ impl Queued {
             tried: false,
             signed: false,
             deletes: Vec::new(),
+            signing: Signing::Never,
+            pay: Pay::Control,
         }
     }
 
@@ -922,6 +956,8 @@ impl Queued {
             tried: false,
             signed: false,
             deletes: Vec::new(),
+            signing: Signing::Never,
+            pay: Pay::Control,
         }
     }
 
@@ -991,6 +1027,7 @@ impl Queued {
                     message_ref: reference.to_vec(),
                 })
                 .collect(),
+            signing: self.signing.saved(),
         }
     }
 
@@ -1011,10 +1048,13 @@ impl Queued {
                 ..Default::default()
             })),
         });
+        let signing = Signing::restored(q.signing);
         Self {
             content,
             send_id,
             thread,
+            signing,
+            pay: Pay::first(signing),
             relay: (q.webhook_post != 0).then_some((q.webhook, q.webhook_post)),
             queued_at: q.queued_at,
             tried: q.tried,
@@ -1229,6 +1269,12 @@ struct Channel {
     opened: BTreeMap<[u8; 32], u64>,
     /// The pin list shown: its message id and its pins.
     pins: Option<(u64, Vec<ThreadRef>)>,
+    /// Up to which message this device heard of every deletion here, in
+    /// any thread; None while it has read nothing here that one could name.
+    heard_deletions: Option<u64>,
+    /// It heard of them all on this connection, so each that arrives moves
+    /// `heard_deletions` on.
+    deletions_caught_up: bool,
 }
 
 pub struct Engine {
@@ -1277,6 +1323,10 @@ pub struct Engine {
     keep: Keep,
     /// The texts queued, and those done with, since [`Engine::take_queued`].
     queued: Vec<pb::QueuedSince>,
+    /// Messages this device keeps may be older than its record of the
+    /// deletions it heard of: it asks for all of them in each channel it
+    /// has no record for.
+    deletions_missed: bool,
     /// This member's own profile (comvoip-core `member::profile`), when it
     /// takes part under a member key: plain, sealed under the names key
     /// when sent.
@@ -1437,6 +1487,7 @@ impl Engine {
             naming_sent: false,
             keep: Keep::default(),
             queued: Vec::new(),
+            deletions_missed: false,
             own_profile: Vec::new(),
             profile_sent: BTreeMap::new(),
             member_profiles: BTreeMap::new(),
@@ -2128,6 +2179,8 @@ impl Engine {
             let ch = self.channels.entry(channel).or_default();
             if ch.kept_keys.is_empty() {
                 ch.inherited = true;
+                // So may the messages kept under them be.
+                self.deletions_missed = true;
             }
             ch.kept_keys.extend(keys);
         }
@@ -2288,6 +2341,15 @@ impl Engine {
             names_at: if names.is_empty() { 0 } else { replay_from },
             names,
             measurements: self.measured.saved(),
+            deletions: self
+                .channels
+                .iter()
+                .filter_map(|(&channel, ch)| {
+                    let up_to = ch.heard_deletions?;
+                    Some(pb::HeardDeletions { channel, up_to })
+                })
+                .collect(),
+            deletions_kept: !self.deletions_missed,
             sent: self
                 .sent
                 .iter()
@@ -2422,6 +2484,11 @@ impl Engine {
             .collect();
         engine.requests.clear();
         engine.queue.clear();
+        engine.deletions_missed = !state.deletions_kept;
+        for heard in state.deletions {
+            let ch = engine.channels.entry(heard.channel).or_default();
+            ch.heard_deletions = Some(heard.up_to);
+        }
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         engine.carry_names_key();
@@ -2962,6 +3029,7 @@ impl Engine {
             // brings what was sent while this device was away. A pin
             // change goes as made: the whole list, sent again.
             channel.ready = false;
+            channel.deletions_caught_up = false;
             channel
                 .outbox
                 .retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
@@ -3172,12 +3240,14 @@ impl Engine {
     /// every device, and the server deletes what is named as it stores that
     /// one. `thread` is the message's thread. Waits its turn in the
     /// channel's queue as a text does; answered by the deletion as an
-    /// [`Event::Message`], or [`Event::DeletionRefused`].
+    /// [`Event::Message`], or [`Event::DeletionRefused`]. `signing` is
+    /// whether the server may learn by it that they are this member's.
     pub fn delete_message(
         &mut self,
         channel: Id,
         named: &[(u64, [u8; 16])],
         thread: Option<ThreadRef>,
+        signing: Signing,
         now_ms: u64,
     ) {
         self.set_time(now_ms);
@@ -3201,6 +3271,8 @@ impl Engine {
         queued.deletes = std::iter::once(named[0])
             .chain(edits[newest..].iter().copied())
             .collect();
+        queued.signing = signing;
+        queued.pay = Pay::first(signing);
         self.queue_text(channel, queued);
     }
 
@@ -3429,6 +3501,64 @@ impl Engine {
         );
     }
 
+    /// Asks for the deletions in `channel`, in any thread, since the last
+    /// this device heard of: what it keeps of older messages, or of a
+    /// thread it hasn't opened, is deleted too.
+    fn ask_deletions(&mut self, channel: Id) {
+        let ch = self.channels.entry(channel).or_default();
+        ch.deletions_caught_up = false;
+        if self.deletions_missed {
+            ch.heard_deletions.get_or_insert(0);
+        }
+        if let Some(heard) = ch.heard_deletions {
+            let after = heard.saturating_sub(DELETIONS_OVERLAP);
+            self.ask_deletions_after(channel, after, 0);
+        }
+    }
+
+    fn ask_deletions_after(&mut self, channel: Id, after: u64, stuck: u8) {
+        self.request(
+            Pending::Deletions { channel, stuck },
+            Request::GetHistory(pb::GetHistory {
+                channel,
+                after,
+                deletions: true,
+                limit: DELETIONS_PAGE,
+                ..Default::default()
+            }),
+        );
+    }
+
+    /// Takes in a page of deletions, and asks for the next after a full
+    /// one. From one that can't be opened yet (`stuck`), they are asked for
+    /// again once a keyring comes, or on the next connection.
+    fn deletions(&mut self, channel: Id, mut page: Vec<pb::StoredMessage>, stuck: u8) {
+        // A server from before 0.7 deletes nothing for its members, and
+        // answers with the newest messages instead.
+        let known = page.iter().all(|m| m.deletion);
+        page.retain(|m| m.deletion);
+        let full = known && page.len() >= DELETIONS_PAGE as usize;
+        let last = page.iter().map(|m| m.id).max();
+        let unopened = self.read_page(channel, page).1;
+        let stuck = match stuck {
+            0 => u8::from(unopened),
+            DELETIONS_STUCK_PAGES => 0,
+            pages => pages + 1,
+        };
+        let ch = self.channels.entry(channel).or_default();
+        if stuck == 0 {
+            ch.heard_deletions = ch.heard_deletions.max(last);
+            if last.is_some() {
+                self.keep(Keep::Soon);
+            }
+        }
+        let ch = self.channels.entry(channel).or_default();
+        match last {
+            Some(last) if full => self.ask_deletions_after(channel, last, stuck),
+            _ => ch.deletions_caught_up = stuck == 0,
+        }
+    }
+
     /// Asks for a page of `channel`'s pin lists before message `before`
     /// (0 for the newest).
     fn ask_pins(&mut self, channel: Id, before: u64, page: u8) {
@@ -3563,6 +3693,7 @@ impl Engine {
                 channel,
                 id,
                 message: why.into(),
+                ask: false,
             });
         }
         let unsent = self.as_unsent(channel, text).map(Box::new);
@@ -4228,8 +4359,10 @@ impl Engine {
                     let send_id = text.send_id;
                     self.sealed_accepted(&send_id);
                 }
+                // Slow mode counts what the server knows this member sent:
+                // texts, which go signed in where it is on, and deletions.
                 if self.channels.get(&channel).is_some_and(
-                    |ch| matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.deletes.is_empty()),
+                    |ch| matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.deletes.is_empty() || !sealed),
                 ) {
                     self.sent_at(channel, a.server_time);
                 }
@@ -4291,6 +4424,7 @@ impl Engine {
                             hash,
                         };
                         let mut message = Message::new(at, shown, false);
+                        message.server_knows = !sealed;
                         if matches!(message.kind, rich::Kind::Text) {
                             message.profile_key = self.profile_key.clone();
                             message.thread = queued.thread();
@@ -4359,6 +4493,9 @@ impl Engine {
             }),
             (Pending::History { channel }, Reply::Messages(m)) => {
                 self.history(channel, m.messages);
+            }
+            (Pending::Deletions { channel, stuck }, Reply::Messages(m)) => {
+                self.deletions(channel, m.messages, stuck);
             }
             (Pending::PinLists { channel, page }, Reply::Messages(m)) => {
                 // A full page with none that counts: read further back.
@@ -4569,8 +4706,8 @@ impl Engine {
                 }
                 self.fail(Some(channel), e.message);
             }
-            // Pins show again on the next connection.
-            Pending::PinLists { .. } => {}
+            // Asked for again on the next connection.
+            Pending::PinLists { .. } | Pending::Deletions { .. } => {}
             Pending::Welcome { slot, rest, .. } => self.try_welcomes(slot, rest),
             Pending::Relay(entry) => self.relay_refused(&entry, code),
             Pending::GiveBack => self.give_back_refused(code),
@@ -4663,7 +4800,16 @@ impl Engine {
                 }
                 // Tokens that went stale, or a message the server takes
                 // only signed in: the text stays queued and goes again.
-                let again = sealed && self.sealed_refused(channel, code);
+                let deletion = matches!(
+                    self.channels.get(&channel).and_then(|ch| ch.outbox.front()),
+                    Some(Outgoing::Text(t)) if !t.deletes.is_empty()
+                );
+                let again = sealed
+                    && if deletion {
+                        self.sealed_deletion_refused(channel, code)
+                    } else {
+                        self.sealed_refused(channel, code)
+                    };
                 let s = self.slots.entry(slot).or_default();
                 s.busy = false;
                 match code {
@@ -6804,6 +6950,7 @@ impl Engine {
                 );
                 self.ask_pins(channel, 0, 1);
                 self.forget_old_packages();
+                self.ask_deletions(channel);
             }
             let early = std::mem::take(&mut self.channels.entry(channel).or_default().early);
             for m in early {
@@ -7005,16 +7152,52 @@ impl Engine {
                 && t.relay.is_none()
                 && !t.signed
                 && !self.mentions_need_sender(t));
-        let seal = if plain && !self.gossip.hiding {
+        let deletion = match self.channels[&channel].outbox.front() {
+            // One that went signed in stays so, as a text does.
+            Some(Outgoing::Text(t)) if !t.deletes.is_empty() && t.signed => {
+                Some((Pay::Signed, Signing::IfNeeded))
+            }
+            Some(Outgoing::Text(t)) if !t.deletes.is_empty() => Some((t.pay, t.signing)),
+            _ => None,
+        };
+        let seal = if self.gossip.hiding {
+            None
+        } else if let Some((mut pay, signing)) = deletion {
+            let plan = self.deletion_plan(channel, &mut pay, signing);
+            let outbox = &mut self.channels.get_mut(&channel).expect("as above").outbox;
+            if let Some(Outgoing::Text(t)) = outbox.front_mut() {
+                t.pay = pay;
+            }
+            match plan {
+                DeletionPlan::Sealed(class) => Some(class),
+                DeletionPlan::Signed => None,
+                DeletionPlan::Wait => {
+                    self.idle(slot);
+                    return Ok(());
+                }
+                DeletionPlan::Ask => {
+                    if let Some(Outgoing::Text(t)) = outbox.pop_front() {
+                        self.events.push(Event::DeletionRefused {
+                            channel,
+                            id: t.deletes[0].0,
+                            message: TELLS_SERVER.into(),
+                            ask: true,
+                        });
+                        self.done_with(channel, &t);
+                    }
+                    return self.send_next(slot);
+                }
+            }
+        } else if plain {
             match self.sealed_plan(channel) {
-                Some(seal) => seal,
+                Some(seal) => seal.then_some(Class::Send),
                 None => {
                     self.idle(slot);
                     return Ok(());
                 }
             }
         } else {
-            false
+            None
         };
         let gossip = self.log.last().cloned();
         let held = self.sending_held();
@@ -7093,8 +7276,9 @@ impl Engine {
         // each epoch, sealed under the names key.
         let epoch = group.channel_epoch(channel).expect("checked above");
         let profile = match (next, names_key) {
-            (Outgoing::Text(_), Some(key))
-                if !self.own_profile.is_empty()
+            (Outgoing::Text(t), Some(key))
+                if t.deletes.is_empty()
+                    && !self.own_profile.is_empty()
                     && self.profile_sent.get(&channel) != Some(&epoch) =>
             {
                 names::seal(&key, names::Field::Profile, &self.own_profile)
@@ -7133,11 +7317,18 @@ impl Engine {
         };
         let hash = comvoip_core::encryption::envelope_hash(&envelope);
         // One too long for the tokens held goes signed in.
-        let payment = if seal {
-            self.pay(channel, envelope.len())
-        } else {
-            None
-        };
+        let payment = seal.and_then(|class| self.pay(channel, class, envelope.len()));
+        if deletion.is_some() && seal.is_some() && payment.is_none() {
+            // Not one that deletes: it would tell who sent the messages.
+            if let Some(Outgoing::Text(t)) = self
+                .channels
+                .get_mut(&channel)
+                .and_then(|ch| ch.outbox.front_mut())
+            {
+                t.pay = t.pay.next();
+            }
+            return self.send_next(slot);
+        }
         let sealed = payment.is_some();
         let mut repeat = false;
         if let Some(Outgoing::Text(text)) = self
@@ -7388,6 +7579,9 @@ impl Engine {
         match opened {
             Ok(opened) => {
                 ch.seen.insert(m.id);
+                if m.deletion && ch.deletions_caught_up {
+                    ch.heard_deletions = ch.heard_deletions.max(Some(m.id));
+                }
                 if !first_opening(ch, &mut self.opened_recent, channel, opened.body_id, m.id) {
                     return;
                 }
@@ -7407,7 +7601,7 @@ impl Engine {
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
                 } else if let Some(mut message) = self.opened_content(&m, &opened, false) {
-                    if message.sender == self.identity() && !message.deletes() {
+                    if message.sender == self.identity() && message.counts_for_slow_mode() {
                         self.sent_at(channel, m.server_time);
                     }
                     message.held = self.automod_hold_post(
@@ -7427,6 +7621,7 @@ impl Engine {
             Err(true) if again => keep_early(&mut ch.early, m),
             Err(_) => {
                 ch.seen.insert(m.id);
+                ch.deletions_caught_up &= !m.deletion;
                 self.fail(
                     Some(channel),
                     "A message couldn't be opened, so it isn't shown.",
@@ -7548,8 +7743,10 @@ impl Engine {
                             ..Default::default()
                         }),
                     );
-                    // Pin lists sealed before this device's keys open now too.
+                    // Pin lists and deletions sealed before this device's
+                    // keys open now too.
                     self.ask_pins(channel, 0, 1);
+                    self.ask_deletions(channel);
                 }
             }
             _ => {}
@@ -7560,6 +7757,19 @@ impl Engine {
     /// asked for) and shows what it holds. Answers whether a pin list in
     /// it counted, and whether any message in it couldn't be opened.
     fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> (bool, bool) {
+        let newest = messages.iter().map(|m| m.id).max();
+        let read = self.read_page(channel, messages);
+        // What this device reads from here on, it hears the deletion of.
+        let ch = self.channels.entry(channel).or_default();
+        if ch.heard_deletions.is_none() {
+            ch.heard_deletions = Some(newest.unwrap_or(0));
+            ch.deletions_caught_up = true;
+        }
+        self.events.push(Event::HistoryRead { channel, newest });
+        read
+    }
+
+    fn read_page(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> (bool, bool) {
         let slot = self.slot_of(channel);
         let Some(group) = slot
             .and_then(|slot| self.slots.get_mut(&slot))
@@ -7568,7 +7778,6 @@ impl Engine {
             return (false, !messages.is_empty());
         };
         let community = self.community.as_ref();
-        let newest_stored = messages.iter().map(|m| m.id).max();
         let now_epoch = group.channel_epoch(channel);
         let ch = self.channels.entry(channel).or_default();
         let mut unopened = false;
@@ -7705,7 +7914,7 @@ impl Engine {
             if let Some(pb::content::Kind::Pins(list)) = &o.content.kind {
                 pins_counted |= self.pins_seen(channel, m.id, o.identity, list);
             } else if let Some(mut message) = self.opened_content(&m, &o, true) {
-                if message.sender == me && !message.deletes() {
+                if message.sender == me && message.counts_for_slow_mode() {
                     self.sent_at(channel, m.server_time);
                 }
                 message.held =
@@ -7719,10 +7928,6 @@ impl Engine {
         for (member, sealed) in profiles {
             self.offer_profile(&member, &sealed);
         }
-        self.events.push(Event::HistoryRead {
-            channel,
-            newest: newest_stored,
-        });
         for (id, device, gossip, server_time) in heads {
             self.heard(channel, id, device, gossip, server_time);
         }
@@ -7773,6 +7978,7 @@ impl Engine {
             hash: o.id,
         };
         let mut message = Message::new(at, shown, history);
+        message.server_knows = m.sender_device == o.device.as_bytes();
         message.replies = m.replies;
         message.last_reply_at = m.last_reply_at;
         if let Some(pb::content::Kind::Text(t)) = &o.content.kind {
@@ -7809,9 +8015,19 @@ impl Engine {
             .is_some_and(|s| s.busy);
         if let Some(ch) = self.channels.get_mut(&channel) {
             let mut first = sending;
-            ch.outbox.retain(|o| {
-                std::mem::take(&mut first) || !matches!(o, Outgoing::Text(t) if named(&t.send_id))
+            let mut gone = Vec::new();
+            ch.outbox.retain(|o| match o {
+                _ if std::mem::take(&mut first) => true,
+                Outgoing::Text(t) if named(&t.send_id) => {
+                    gone.push(no_longer_queued(channel, &t.send_id));
+                    false
+                }
+                _ => true,
             });
+            if !gone.is_empty() {
+                self.queued.append(&mut gone);
+                self.keep(Keep::Queued);
+            }
         }
     }
 

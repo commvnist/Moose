@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::*;
 use comvoip_client::{
     Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place,
-    Restored, ThreadRef, Trust, rich,
+    Restored, Signing, ThreadRef, Trust, rich,
 };
 use tokio::sync::mpsc;
 
@@ -3116,15 +3116,24 @@ async fn a_text_sent_again_from_a_state_saved_before_its_answer_is_stored_once()
 /// `peer` reconnects from its snapshot with its clock `ahead_ms` ahead and
 /// the server double `double`.
 async fn reconnect(server: &TestServer, peer: Peer, ahead_ms: u64, double: Double) -> Peer {
-    let mut peer = peer;
+    let state = away(peer).await;
+    opened_from(server, &state, ahead_ms, double).await
+}
+
+/// Closes `peer`'s connection, keeping what its device saved.
+async fn away(mut peer: Peer) -> Vec<u8> {
     let state = peer.engine.snapshot();
     peer.socket.close(None).await.unwrap();
-    drop(peer);
+    state
+}
+
+/// The device that saved `state`, connected again.
+async fn opened_from(server: &TestServer, state: &[u8], ahead_ms: u64, double: Double) -> Peer {
     let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
         .await
         .unwrap();
     Peer {
-        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        engine: Engine::restore(state, DOMAIN).unwrap(),
         socket,
         events: Vec::new(),
         claims: 0,
@@ -10981,7 +10990,7 @@ async fn a_sealed_message_is_deleted_by_its_sender_for_everyone_and_by_nobody_el
     let named = [(text.id, text.reference)];
     bob_peer
         .engine
-        .delete_message(general, &named, None, bob_peer.clock());
+        .delete_message(general, &named, None, Signing::Never, bob_peer.clock());
     bob_peer
         .until(|e| matches!(e, Event::DeletionRefused { id, .. } if *id == text.id))
         .await;
@@ -10990,7 +10999,7 @@ async fn a_sealed_message_is_deleted_by_its_sender_for_everyone_and_by_nobody_el
     // Hers goes, deleted over the connection that names nobody too.
     owner_peer
         .engine
-        .delete_message(general, &named, None, owner_peer.clock());
+        .delete_message(general, &named, None, Signing::Never, owner_peer.clock());
     owner_peer.until(|e| deletes(e, &text)).await;
     alongside(&mut owner_peer, bob_peer.until(|e| deletes(e, &text))).await;
     assert!(!rows(&server).await.contains(&(text.id as i64)));
@@ -11014,16 +11023,17 @@ async fn a_sealed_message_is_deleted_by_its_sender_for_everyone_and_by_nobody_el
     );
 }
 
-#[tokio::test]
-async fn someone_who_may_no_longer_send_still_deletes_their_own_and_says_nothing_else_by_it() {
-    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
-    owner_peer.engine.set_sealed_sending(true);
-    bob_peer.engine.set_sealed_sending(true);
-    bob_peer.send(general, "hasty").await;
-    let text = alongside(&mut bob_peer, owner_peer.text(general, "hasty")).await;
-    let (mut owner_client, _) = Client::login(&server, &owner).await;
+/// Takes the right to send in `channel` from everyone but the owner.
+async fn read_only(
+    server: &TestServer,
+    owner: &Person,
+    owner_peer: &mut Peer,
+    bob_peer: &mut Peer,
+    channel: u64,
+) {
+    let (mut owner_client, _) = Client::login(server, owner).await;
     let read_only = Change::SetOverwrite(pb::SetOverwrite {
-        target: Some(pb::set_overwrite::Target::Channel(general)),
+        target: Some(pb::set_overwrite::Target::Channel(channel)),
         subject: Some(pb::set_overwrite::Subject::Role(
             comvoip_core::community::EVERYONE,
         )),
@@ -11032,7 +11042,17 @@ async fn someone_who_may_no_longer_send_still_deletes_their_own_and_says_nothing
     });
     let entry = owner_client.entry(&owner.identity, read_only).await;
     let sequence = owner_client.submit(entry).await.unwrap().sequence;
-    alongside(&mut owner_peer, bob_peer.at_head(sequence)).await;
+    alongside(owner_peer, bob_peer.at_head(sequence)).await;
+}
+
+#[tokio::test]
+async fn someone_who_may_no_longer_send_still_deletes_their_own_and_says_nothing_else_by_it() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.engine.set_sealed_sending(true);
+    bob_peer.engine.set_sealed_sending(true);
+    bob_peer.send(general, "hasty").await;
+    let text = alongside(&mut bob_peer, owner_peer.text(general, "hasty")).await;
+    read_only(&server, &owner, &mut owner_peer, &mut bob_peer, general).await;
 
     // Asked for while offline, and kept over a restart of the app.
     bob_peer.engine.disconnected();
@@ -11040,14 +11060,18 @@ async fn someone_who_may_no_longer_send_still_deletes_their_own_and_says_nothing
         general,
         &[(text.id, text.reference)],
         None,
+        Signing::Never,
         bob_peer.clock(),
     );
     assert_eq!(bob_peer.engine.deletions_queued(), [(general, text.id)]);
     let mut bob_peer = reconnect(&server, bob_peer, 0, Double::default()).await;
+    bob_peer.engine.set_sealed_sending(true);
     assert_eq!(bob_peer.engine.deletions_queued(), [(general, text.id)]);
     alongside(&mut bob_peer, owner_peer.until(|e| deletes(e, &text))).await;
     let left = rows(&server).await;
     assert!(!left.contains(&(text.id as i64)));
+    // Nor did the server learn from it whose the message was.
+    assert_eq!(signed_texts(&server).await, 0);
 
     // A text marked as a deletion gets past the server, which can't read
     // it: no app shows it.
@@ -11070,4 +11094,182 @@ async fn someone_who_may_no_longer_send_still_deletes_their_own_and_says_nothing
             .any(|e| matches!(e, Event::Message(m) if m.text == "smuggled")),
         "{deletion}"
     );
+}
+
+#[tokio::test]
+async fn a_deletion_that_would_tell_who_wrote_a_message_asks_first_and_counts_for_slow_mode() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.engine.set_sealed_sending(true);
+    bob_peer.send(general, "whistle").await;
+    let text = alongside(&mut bob_peer, owner_peer.text(general, "whistle")).await;
+    assert!(!text.server_knows);
+    // One an app from before 0.7 sent, which the server can't tell to be
+    // his: every app drops it, the server keeps it, and learns nothing.
+    bob_peer.send(general, "old").await;
+    let old = alongside(&mut bob_peer, owner_peer.text(general, "old")).await;
+    sqlx::query("UPDATE messages SET delete_tag = NULL WHERE id = $1")
+        .bind(old.id as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let now = bob_peer.clock();
+    bob_peer.engine.delete_message(
+        general,
+        &[(old.id, old.reference)],
+        None,
+        Signing::Never,
+        now,
+    );
+    alongside(&mut bob_peer, owner_peer.until(|e| deletes(e, &old))).await;
+    bob_peer
+        .until(|e| matches!(e, Event::DeletionKept { id, .. } if *id == old.id))
+        .await;
+    assert_eq!(signed_texts(&server).await, 0);
+    // His app stops sending sealed, so his deletion can only go signed in.
+    bob_peer.engine.set_sealed_sending(false);
+    assert!(!bob_peer.engine.seals_deletions(general));
+    let named = [(text.id, text.reference)];
+    let delete = |peer: &mut Peer, signing| {
+        let now = peer.clock();
+        peer.engine
+            .delete_message(general, &named, None, signing, now);
+    };
+    delete(&mut bob_peer, Signing::Never);
+    bob_peer
+        .until(|e| matches!(e, Event::DeletionRefused { id, ask: true, .. } if *id == text.id))
+        .await;
+    assert_eq!(signed_texts(&server).await, 0);
+    assert!(rows(&server).await.contains(&(text.id as i64)));
+    // Slow mode starts; he agrees.
+    let (mut owner_client, _) = Client::login(&server, &owner).await;
+    let slow = Change::EditChannel(pb::EditChannel {
+        channel: general,
+        slowmode_seconds: Some(3600),
+        ..Default::default()
+    });
+    let entry = owner_client.entry(&owner.identity, slow).await;
+    let sequence = owner_client.submit(entry).await.unwrap().sequence;
+    alongside(&mut owner_peer, bob_peer.at_head(sequence)).await;
+    // His texts are two seconds old by now, so the wait is shorter than it
+    // is once his deletion counts.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    bob_peer.engine.tick(bob_peer.clock());
+    let before = bob_peer.engine.slowmode_wait(general);
+    delete(&mut bob_peer, Signing::IfNeeded);
+    alongside(&mut bob_peer, owner_peer.until(|e| deletes(e, &text))).await;
+    bob_peer.until(|e| deletes(e, &text)).await;
+    assert!(!rows(&server).await.contains(&(text.id as i64)));
+    let after = bob_peer.engine.slowmode_wait(general);
+    assert!(after > before, "{before} then {after}");
+}
+
+#[tokio::test]
+async fn a_device_that_was_away_hears_of_every_deletion_however_far_back_or_deep_in_a_thread() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.send(general, "root").await;
+    let root = alongside(&mut owner_peer, bob_peer.text(general, "root")).await;
+    owner_peer.send(general, "regretted").await;
+    let text = alongside(&mut owner_peer, bob_peer.text(general, "regretted")).await;
+    let thread = comvoip_client::ThreadRef {
+        id: root.id,
+        hash: root.hash,
+    };
+    let reply = pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: "reply".into(),
+            thread: root.id,
+            thread_hash: root.hash.to_vec(),
+            ..Default::default()
+        })),
+    };
+    let now = owner_peer.clock();
+    owner_peer
+        .engine
+        .send_content(general, reply, Some(thread), now);
+    let reply = alongside(&mut owner_peer, bob_peer.text(general, "reply")).await;
+
+    let state = away(bob_peer).await;
+    for (message, thread) in [(&text, None), (&reply, Some(thread))] {
+        let now = owner_peer.clock();
+        let named = [(message.id, message.reference)];
+        owner_peer
+            .engine
+            .delete_message(general, &named, thread, Signing::Known, now);
+        owner_peer.until(|e| deletes(e, message)).await;
+    }
+    // More deletions than one page holds, as of many members.
+    for n in 0..60 {
+        owner_peer.send(general, &format!("busy {n}")).await;
+    }
+    sqlx::query(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, thread, pins, deletes)
+         SELECT space, channel, sender_device, epoch, '', server_time, false, 0, false, deletes
+         FROM messages, generate_series(1, 120) WHERE deletes IS NOT NULL AND thread = 0",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let now = owner_peer.clock();
+    owner_peer.engine.send_text(general, "last regret", now);
+    let last = owner_peer.text(general, "last regret").await;
+    let now = owner_peer.clock();
+    let named = [(last.id, last.reference)];
+    owner_peer
+        .engine
+        .delete_message(general, &named, None, Signing::Known, now);
+    owner_peer.until(|e| deletes(e, &last)).await;
+    for n in 0..60 {
+        owner_peer.send(general, &format!("busier {n}")).await;
+    }
+
+    let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+    for message in [&text, &reply, &last] {
+        alongside(&mut owner_peer, bob_peer.until(|e| deletes(e, message))).await;
+    }
+    // A state an earlier version saved, which may have missed any, asks for
+    // all of them.
+    let mut old = pb::ClientState::decode(state.as_slice()).unwrap();
+    old.deletions.clear();
+    old.deletions_kept = false;
+    let mut bob_peer = opened_from(&server, &old.encode_to_vec(), 0, Double::default()).await;
+    alongside(&mut owner_peer, bob_peer.until(|e| deletes(e, &text))).await;
+}
+
+#[tokio::test]
+async fn a_text_deleted_on_one_device_is_not_kept_to_send_again_on_another() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let keys = keys_for(&alice, &phone_key, document);
+    let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.ready(general)),
+    )
+    .await;
+
+    let now = laptop.clock();
+    laptop.engine.send_text(general, "regretted", now);
+    let text = alongside(&mut laptop, phone.text(general, "regretted")).await;
+    // What a failover that drops messages has the laptop send again.
+    let kept = |peer: &Peer| {
+        let state = pb::ClientState::decode(peer.engine.snapshot().as_slice()).unwrap();
+        let texts = state.sent.into_iter().filter_map(|t| t.text);
+        texts.filter(|t| t.body == "regretted").count()
+    };
+    laptop.text(general, "regretted").await;
+    assert_eq!(kept(&laptop), 1);
+    let now = phone.clock();
+    phone.engine.delete_message(
+        general,
+        &[(text.id, text.reference)],
+        None,
+        Signing::Known,
+        now,
+    );
+    alongside(&mut phone, laptop.until(|e| deletes(e, &text))).await;
+    assert_eq!(kept(&laptop), 0);
 }

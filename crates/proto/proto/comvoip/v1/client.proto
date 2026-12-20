@@ -54,6 +54,16 @@ message ClientState {
   // server sends again under another id after a reload is still shown
   // once.
   repeated OpenedBody opened = 90;
+  // Up to which message this device has heard of every deletion in each
+  // channel. `deletions_kept` is unset in a state saved before: it may
+  // have missed any.
+  repeated HeardDeletions deletions = 60;
+  bool deletions_kept = 61;
+}
+
+message HeardDeletions {
+  uint64 channel = 1;
+  uint64 up_to = 2;
 }
 
 // A message opened: the SHA-256 of its signed body, which only its sender
@@ -225,6 +235,9 @@ message QueuedText {
   uint64 webhook_post = 41;
   // The messages a deletion deletes, the one it names first.
   repeated QueuedDeletion deletes = 60;
+  // Who a deletion may tell the server its messages are from: nobody (0),
+  // the server when there is no way round it (1), or it knows (2).
+  uint32 signing = 61;
 }
 
 message QueuedDeletion {
