@@ -11338,11 +11338,11 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
         let before = texts().await;
         let now = laptop.clock();
         laptop.engine.send_text(general, "spam", now);
-        // It closes before it hears that the server has it.
+        // What it keeps if it closes before it hears that the server has it.
         let state = laptop.engine.snapshot();
-        laptop.flush().await;
+        let spam = alongside(&mut laptop, phone.text(general, "spam"));
+        let spam = alongside(&mut owner_peer, spam).await;
         laptop.socket.close(None).await.unwrap();
-        let spam = alongside(&mut owner_peer, phone.text(general, "spam")).await;
         assert_eq!(texts().await, before + 1);
         let now = phone.clock();
         if by_moderator {
@@ -11368,7 +11368,9 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
         laptop = opened_from(&server, &state, 0, Double::default()).await;
         let after = async {
             laptop.ready(general).await;
-            laptop.send(general, "after").await;
+            laptop
+                .send(general, &format!("after, {by_moderator}"))
+                .await;
         };
         alongside(&mut owner_peer, alongside(&mut phone, after)).await;
         assert_eq!(texts().await, before + 1, "by a moderator: {by_moderator}");
