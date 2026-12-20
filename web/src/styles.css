@@ -777,10 +777,8 @@ textarea:focus-visible {
   margin-right: var(--space-4);
   font-size: var(--text-xs);
   line-height: var(--line-xs);
-  font-weight: var(--strong);
-  color: var(--success);
-  background: var(--success-soft);
-  border-radius: var(--corner-full);
+  font-weight: var(--medium);
+  color: var(--muted);
   padding: var(--space-4) var(--space-8);
   display: inline-flex;
   align-items: center;
@@ -3065,9 +3063,13 @@ ul.reports {
 }
 
 /* Threads, pins and forum channels. */
+/* Plain: nothing waits there. */
 .channel-header .count {
-  font-size: var(--text-xs);
-  line-height: var(--line-xs);
+  min-width: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-weight: var(--medium);
   margin-left: var(--space-2);
 }
 

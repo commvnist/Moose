@@ -91,6 +91,7 @@ import {
 import { play, startRing } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
 import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings } from "./Settings";
+import { clock, day, full, sameDay, time } from "./dates";
 import { SetupCard } from "./Setup";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { onlyEmoji, plain } from "./markdown";
@@ -2695,47 +2696,6 @@ function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
       </div>
     </div>
   );
-}
-
-/// The day a message was sent, as its divider in a conversation names it.
-function day(seconds: number): string {
-  const date = new Date(seconds * 1000);
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-  if (date.toDateString() === today.toDateString()) return "Today";
-  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return date.toLocaleDateString([], {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    year: date.getFullYear() === today.getFullYear() ? undefined : "numeric",
-  });
-}
-
-function sameDay(a: number, b: number): boolean {
-  return new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
-}
-
-// Made once: a formatter costs far more to make than to use, and a long
-// conversation formats two times per message.
-const FULL = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "short" });
-const CLOCK = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const DATED = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-
-function full(seconds: number): string {
-  return FULL.format(seconds * 1000);
-}
-
-/// The time of day alone.
-function clock(seconds: number): string {
-  return CLOCK.format(seconds * 1000);
-}
-
-/// The time of day, with the date unless it is today.
-function time(seconds: number): string {
-  const date = new Date(seconds * 1000);
-  return date.toDateString() === new Date().toDateString() ? CLOCK.format(date) : DATED.format(date);
 }
 
 /// Shared so a conversation with no webhooks passes the same list each

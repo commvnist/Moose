@@ -5,6 +5,7 @@
 // the member can do but enforce nothing themselves.
 
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { full, time } from "./dates";
 import { Client } from "./client";
 import { ShieldCheckIcon } from "./icons";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
@@ -1465,7 +1466,9 @@ function Audit({ client, community }: { client: Client; community: Community }) 
         <li key={e.sequence}>
           <strong>{who(e.author, e.authorName)}</strong> {e.kind}
           {e.target && <strong> {who(e.target, e.targetName)}</strong>}
-          <time className="muted">{new Date(e.time * 1000).toLocaleString()}</time>
+          <time className="muted" dateTime={new Date(e.time * 1000).toISOString()} title={full(e.time)}>
+            {time(e.time)}
+          </time>
         </li>
       ))}
     </ol>
@@ -1539,12 +1542,12 @@ export function MemberCard({
         {verifying && (
           <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}
-        {timedOut && <Notice kind="warning" still>Timed out until {new Date(member.timeoutUntil * 1000).toLocaleString()}</Notice>}
+        {timedOut && <Notice kind="warning" still>Timed out until {time(member.timeoutUntil)}</Notice>}
         {member.unverified && (
           <Notice kind="warning" still>
             {community.verification === "approval"
               ? "New member: can read, and can send or speak once approved."
-              : `New member: can send or speak from ${new Date((member.joinedAt + 600) * 1000).toLocaleTimeString()}.`}
+              : `New member: can send or speak from ${time(member.joinedAt + 600)}.`}
           </Notice>
         )}
         {member.unverified && community.verification === "approval" && can(p, P.timeoutMembers) && (

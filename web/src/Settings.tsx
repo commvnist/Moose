@@ -5,6 +5,7 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
+import { date } from "./dates";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
 import { originOf, serverName } from "./links";
@@ -386,7 +387,7 @@ function Devices({ home }: { home: HomeScreen }) {
             <span className="who">
               <strong>{d.label || "Unnamed device"}</strong>
               <small className="muted">
-                Added {new Date(d.issuedAt * 1000).toLocaleDateString(undefined, { dateStyle: "medium" })}
+                Added {date(d.issuedAt)}
                 {d.current ? " · This device" : ""}
               </small>
             </span>
