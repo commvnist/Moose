@@ -558,6 +558,13 @@ To spread the load over several server processes, run
 `sudo moose set COMVOIP_PROCESSES=2` (or more). They share events through
 Valkey, and updates keep the count.
 
+If you start the processes yourself, stop those of the old version before
+you start the first of a new one, or of an older one on the way back.
+Processes of one version take turns bringing the database up to date. One
+of version 0.6.2 or earlier that starts at the same moment can end either
+of them with "deadlock detected"; nothing is lost, and starting that one
+again is enough.
+
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its
 limit to the most Docker allows and logs it ("open files"). Where that is

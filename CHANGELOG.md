@@ -283,6 +283,10 @@ doesn't exist.
   only after a reload. Earlier versions did this too.
 - The installer no longer swallows the rest of a script that runs it.
 - An `.env` in use no longer loses to settings left in the shell.
+- Two server processes that start for the first time at the same moment
+  both start. Before, one could stop with "deadlock detected" and had to be
+  started again; the same could happen to `claim-link` run during the first
+  start.
 - **A bot no longer skips messages sent while it was stopped.** If it was
   stopped again, or lost its connection, just after it started, it could
   hand on a new message and then never the ones it had missed. With
