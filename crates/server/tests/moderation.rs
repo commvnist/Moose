@@ -911,7 +911,8 @@ async fn a_repeat_of_a_deleted_message_is_answered_beside_the_sweep_until_its_ma
     assert_eq!((again.id, again.deleted), (first.id, vec![first.id]));
     let left = ids(&server).await;
     assert!(!left.contains(&first.id));
-    let again = owner_client.place(channel, epoch, text).await.unwrap();
+    // Whatever else would have it refused now.
+    let again = owner_client.place(channel, epoch + 1, text).await.unwrap();
     assert_eq!((again.id, again.deleted), (first.id, vec![first.id]));
     assert_eq!(ids(&server).await, left);
 

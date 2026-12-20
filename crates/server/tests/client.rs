@@ -10032,7 +10032,11 @@ async fn send_and_forget(
 }
 
 async fn stored_as(server: &TestServer, send_id: [u8; 16]) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM messages WHERE send_id = $1")
+    // A sealed one is stored under a hash of it and its deletion tag.
+    let sealed = "sha256('comvoip.v1 sealed-send-id'::bytea || $1 || coalesce(delete_tag, ''))";
+    let count =
+        format!("SELECT count(*) FROM messages WHERE send_id IN ($1, substring({sealed} FOR 16))");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(count))
         .bind(send_id.as_slice())
         .fetch_one(&server.pool)
         .await
@@ -11378,6 +11382,53 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
         let state = pb::ClientState::decode(laptop.engine.snapshot().as_slice()).unwrap();
         let mut kept = state.sent.into_iter().filter_map(|s| s.text);
         assert!(!kept.any(|s| s.body == "spam"));
+    }
+}
+
+/// Another tab gives the text back to send after the one that sent it
+/// closed unanswered.
+#[tokio::test]
+async fn a_text_deleted_after_its_answer_was_lost_stays_deleted_when_sent_again() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.engine.set_sealed_sending(true);
+    // Leaves tokens for the next.
+    bob_peer.send(general, "before").await;
+    let content = pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: "regretted".into(),
+            ..Default::default()
+        })),
+    };
+    for (n, seals) in [(1, true), (2, false)] {
+        bob_peer.engine.set_sealed_sending(seals);
+        let id = [n; 16];
+        let reference;
+        (bob_peer, reference) =
+            send_and_forget(&server, bob_peer, general, content.clone(), None, id).await;
+        bob_peer.engine.set_sealed_sending(seals);
+        let text = alongside(&mut bob_peer, owner_peer.text(general, "regretted")).await;
+        assert_eq!(text.reference, reference);
+        let deletion = Change::DeleteMessage(pb::DeleteMessage {
+            channel: general,
+            message_id: text.id.to_be_bytes().to_vec(),
+        });
+        assert!(owner_peer.engine.change(deletion, now_ms()));
+        let gone = Event::MessageDeleted {
+            channel: general,
+            id: text.id,
+        };
+        alongside(&mut bob_peer, owner_peer.until(|e| *e == gone)).await;
+        let now = bob_peer.clock();
+        bob_peer.events.clear();
+        bob_peer
+            .engine
+            .send_again(general, content.clone(), None, id, now);
+        // Shown first, so the app drops its own copy with it.
+        let ours = |e: &Event| matches!(e, Event::Message(m) if m.reference == reference);
+        alongside(&mut owner_peer, bob_peer.until(ours)).await;
+        alongside(&mut owner_peer, bob_peer.until(|e| *e == gone)).await;
+        assert_eq!(stored_as(&server, id).await, 0, "sealed: {seals}");
+        assert!(bob_peer.engine.queued().is_empty());
     }
 }
 

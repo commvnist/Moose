@@ -22,6 +22,7 @@ use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_core::wait;
 use comvoip_proto::v1::{self as pb, ErrorCode};
+use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -256,26 +257,50 @@ pub(crate) async fn delete_own(
     Ok(gone)
 }
 
+/// What the row of `m` holds as its send id, which a unique index keeps to
+/// one row for each sender device; none if `m` has no send id. Sealed
+/// senders all share the empty device and every reader knows the send id, so
+/// theirs is hashed with the deletion tag, which only the sender can make:
+/// nobody's message is taken for a try of another's. 0.6 and older stored
+/// the send id as it was, so a sealed row that holds one is from there.
+fn stored_send_id(sender_device: &[u8], m: &pb::SendMessage) -> Option<Vec<u8>> {
+    if m.send_id.is_empty() {
+        None
+    } else if sender_device.is_empty() {
+        let mut hash = Sha256::new_with_prefix(b"comvoip.v1 sealed-send-id");
+        hash.update(&m.send_id);
+        hash.update(&m.delete_tag);
+        Some(hash.finalize()[..16].to_vec())
+    } else {
+        Some(m.send_id.clone())
+    }
+}
+
 /// The acceptance of a message stored with `m`'s send id and deletion tag in
 /// its channel and deleted since, naming it as deleted. The tag, which only
 /// the sender can make, keeps another reader, who knows the send id, from
-/// having the sender's text taken for one they stored and deleted.
+/// having the sender's text taken for one they stored and deleted. The first
+/// try may have come sealed and this one signed in, so both forms of the
+/// send id are looked for.
 async fn deleted_before(
     conn: &mut sqlx::PgConnection,
     space: i64,
     m: &pb::SendMessage,
 ) -> Result<Option<pb::MessageAccepted>, ServerError> {
-    if m.send_id.is_empty() {
+    let Some(sealed) = stored_send_id(&[], m) else {
         return Ok(None);
-    }
+    };
     let found: Option<(i64, i64)> = sqlx::query_as(
         "SELECT message, server_time FROM deleted_sends
-         WHERE space = $1 AND mark = sha256(int8send($2) || $3 || $4)",
+         WHERE space = $1
+           AND mark IN (sha256(int8send($2) || $3 || $4), sha256(int8send($2) || $5 || $4))
+         LIMIT 1",
     )
     .bind(space)
     .bind(i(m.channel))
     .bind(m.send_id.as_slice())
     .bind(m.delete_tag.as_slice())
+    .bind(sealed)
     .fetch_optional(conn)
     .await?;
     Ok(found.map(|(id, server_time)| pb::MessageAccepted {
@@ -1431,6 +1456,14 @@ impl Delivery {
         {
             return Ok(accepted);
         }
+        // Looked for after the row, which a deletion takes away as it leaves
+        // the mark. A sealed sender is told once their tokens are checked.
+        if matches!(sender, Sender::Signed(_)) {
+            let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
+            if let Some(accepted) = deleted_before(&mut conn, sp(community), m).await? {
+                return Ok(accepted);
+            }
+        }
         let paid = match sender {
             Sender::Signed(_) => None,
             // Any reader may take back their own, also while timed out or in
@@ -1619,10 +1652,10 @@ impl Delivery {
         if let Some(accepted) = self.sent_before(community, sender_device, m).await? {
             return Ok(accepted);
         }
-        // Looked for after the row, which a deletion takes away as it leaves
-        // the mark; and after a sealed sender's tokens, so only a reader is
-        // told.
-        if let Some(accepted) = deleted_before(&mut tx, sp(community), m).await? {
+        // After a sealed sender's tokens, so only a reader is told.
+        if matches!(sender, Sender::Sealed(_))
+            && let Some(accepted) = deleted_before(&mut tx, sp(community), m).await?
+        {
             return Ok(accepted);
         }
         // A relayed webhook post isn't the relaying member's own words.
@@ -1729,7 +1762,7 @@ impl Delivery {
         .bind(i(now))
         .bind(m.control)
         .bind(sp(community))
-        .bind((!m.send_id.is_empty()).then_some(m.send_id.as_slice()))
+        .bind(stored_send_id(sender_device, m))
         .bind(i(m.thread))
         .bind(m.pins)
         .bind((!m.delete_tag.is_empty()).then_some(m.delete_tag.as_slice()))
@@ -1812,24 +1845,30 @@ impl Delivery {
     }
 
     /// The acceptance of the message already stored here with `m`'s send id
-    /// by a sealed sender or by this device (empty where `m` is sealed), if
+    /// by this device (empty where `m` is sealed) or by a sealed sender, if
     /// any: a message sent sealed, its answer lost, may come again signed.
+    /// A sealed one is by the same sender, which the deletion tag shows
+    /// ([`stored_send_id`]), or was stored before there were tags: an app
+    /// updated between two tries sends the second with one.
     async fn sent_before(
         &self,
         community: &CommunityService,
         sender_device: &[u8],
         m: &pb::SendMessage,
     ) -> Result<Option<pb::MessageAccepted>, Failure> {
-        if m.send_id.is_empty() {
+        let Some(sealed) = stored_send_id(&[], m) else {
             return Ok(None);
-        }
+        };
         let row = sqlx::query(
             "SELECT id, server_time, deleted_hash IS NOT NULL FROM messages
-             WHERE space = $1 AND sender_device IN ($2, '') AND send_id = $3",
+             WHERE space = $1 AND ((sender_device = $2 AND send_id = $3)
+                 OR (sender_device = '' AND send_id IN ($3, $4)))
+             ORDER BY sender_device = '' AND send_id = $3 LIMIT 1",
         )
         .bind(sp(community))
         .bind(sender_device)
         .bind(m.send_id.as_slice())
+        .bind(sealed)
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;

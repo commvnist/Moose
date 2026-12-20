@@ -449,7 +449,9 @@ message SendMessage {
   // 16 random bytes the device chose when it queued the text, sent again
   // with every retry of it: a server that already stored a message with
   // this id from this device in this space answers with that message's
-  // acceptance and stores nothing. Empty: none (keyring messages).
+  // acceptance and stores nothing. Empty: none (keyring messages). Sent
+  // sealed, the same `delete_tag` stands for "this device": every reader
+  // knows the send id, and only the sender can make the tag.
   bytes send_id = 5;
   // Files uploaded for this message (CreateUpload), at most 10: each
   // uploaded by this identity for this space and channel, complete, never
@@ -487,6 +489,7 @@ message SendMessage {
   // `secret` is made from the sender's identity key and the message's ref
   // (comvoip-core `deletion`), so any device of theirs can make it again.
   // It names no one and differs for every message. 32 bytes, or empty.
+  // Servers give it to no reader, only to the space's other servers.
   bytes delete_tag = 60;
   // This message takes back earlier ones of its sender's in the channel
   // (a message and its edits), at most 50: deleted in the transaction

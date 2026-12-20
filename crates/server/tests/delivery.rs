@@ -4732,4 +4732,152 @@ async fn a_repeat_without_tokens_doesnt_tell_that_a_deleted_message_is_reported(
         panic!("not accepted");
     };
     assert_eq!((again.id, again.deleted), (reported, vec![reported]));
+
+    // Nor is one sent sealed and deleted stored when it comes again signed in.
+    let Reply::MessageAccepted(again) = client.request(text(2, None)).await.unwrap() else {
+        panic!("not accepted");
+    };
+    assert_eq!(again.deleted, [again.id]);
+}
+
+/// After a failover the hub may lack a text its sender still has, whose
+/// send id every reader knows.
+#[tokio::test]
+async fn a_sealed_text_is_stored_once_whatever_another_member_stored_under_its_send_id() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let wanted = [(Class::Send, channel, 13), (Class::Control, channel, 2)];
+    let (answer, mut tokens) = fetch_tokens(&mut client, &wanted).await;
+    let (mut send, mut control) = (tokens.remove(0), tokens.remove(0));
+    let mut place = async |m: pb::SendMessage| {
+        let held = if m.deletes.is_empty() {
+            &mut send
+        } else {
+            &mut control
+        };
+        let m = pb::SendMessage {
+            channel,
+            epoch: group.epoch(),
+            payment: Some(payment(&answer, &[held.pop().unwrap()])),
+            ..m
+        };
+        match sealed(&server, Request::SendMessage(m)).await.unwrap() {
+            Reply::MessageAccepted(accepted) => accepted,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    };
+    let tag = |secret: u8| comvoip_core::deletion::tag(&[secret; 32]).to_vec();
+    for (n, theirs, held_by) in [
+        (1, tag(100), "nothing: left there"),
+        (2, vec![], "nothing: left there, without a tag"),
+        (3, tag(100), "a report"),
+        (4, tag(100), "a thread"),
+    ] {
+        let first = place(pb::SendMessage {
+            envelope: vec![100 + n; 100],
+            send_id: vec![n; 16],
+            delete_tag: theirs,
+            ..Default::default()
+        })
+        .await;
+        if held_by == "a report" {
+            sqlx::query(
+                "INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)",
+            )
+            .bind(channel as i64)
+            .bind(first.id as i64)
+            .bind(comvoip_server::gateway::now_seconds() as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        }
+        if held_by == "a thread" {
+            place(pb::SendMessage {
+                envelope: vec![50; 100],
+                thread: first.id,
+                ..Default::default()
+            })
+            .await;
+        }
+        if held_by.starts_with("a ") {
+            place(pb::SendMessage {
+                envelope: vec![51; 100],
+                deletes: vec![pb::Deletion {
+                    id: first.id,
+                    secret: vec![100; 32],
+                }],
+                ..Default::default()
+            })
+            .await;
+        }
+        let own = pb::SendMessage {
+            envelope: vec![n; 100],
+            send_id: vec![n; 16],
+            delete_tag: tag(n),
+            ..Default::default()
+        };
+        let stored = place(own.clone()).await;
+        assert!(stored.deleted.is_empty(), "held by {held_by}");
+        assert_eq!(place(own).await, stored, "held by {held_by}");
+        let shown: Vec<u64> = client
+            .history(channel)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| m.envelope == vec![n; 100])
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(shown, [stored.id], "held by {held_by}");
+    }
+}
+
+/// An app updated between two tries gives the second a deletion tag, and
+/// may send signed in what it first sent sealed.
+#[tokio::test]
+async fn a_text_first_sent_before_there_were_tags_is_stored_once() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let wanted = [(Class::Send, channel, 1)];
+    let (answer, tokens) = fetch_tokens(&mut client, &wanted).await;
+    // Sealed, as a 0.6.0 server stored it.
+    let sealed_old: i64 = sqlx::query_scalar(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id)
+         VALUES (0, $1, '', $2, $3, $4, false, $5) RETURNING id",
+    )
+    .bind(channel as i64)
+    .bind(group.epoch() as i64)
+    .bind(vec![1u8; 100])
+    .bind(comvoip_server::gateway::now_seconds() as i64)
+    .bind(vec![7u8; 16])
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    // Signed in, the device shows the sender, so this server's rows do too.
+    let signed_old = client
+        .send_with_id(channel, group.epoch(), vec![1; 100], vec![8; 16])
+        .await
+        .unwrap()
+        .id;
+    let again = |id: u8, payment| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch: group.epoch(),
+            envelope: vec![2; 100],
+            send_id: vec![id; 16],
+            delete_tag: comvoip_core::deletion::tag(&[7; 32]).to_vec(),
+            payment,
+            ..Default::default()
+        })
+    };
+    let paid = again(7, Some(payment(&answer, &tokens[0])));
+    let answers = [
+        sealed(&server, paid).await.unwrap(),
+        client.request(again(7, None)).await.unwrap(),
+        client.request(again(8, None)).await.unwrap(),
+    ];
+    let answered = answers.map(|r| match r {
+        Reply::MessageAccepted(accepted) => accepted.id,
+        other => panic!("unexpected reply {other:?}"),
+    });
+    assert_eq!(answered, [sealed_old as u64, sealed_old as u64, signed_old]);
 }
