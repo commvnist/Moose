@@ -6,6 +6,29 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Changed
+
+- **One design throughout, on phones and desktops.** What a thing is
+  stands at the left and what can be done about it at the right, in one
+  column of equally wide buttons, deleting included. A filled button
+  finishes what a dialog, form or banner is for, and each has one at most.
+  Fields and groups of choices are named alike, without boxes, and pills,
+  tick boxes, switches and lists are each used for one kind of choice.
+  Every dialog that asks for something ends in Cancel, then its main
+  button. The rules are in `docs/design/interface.md`.
+- **The desktop app's own windows look like the rest**: the one that asks
+  what to share in a call, and the one that asks for an invite link, which
+  the Android app shows too.
+- **The channel list lines up.** "Invite people" and "Reports" are rows
+  like the channels, and every icon, name, count and button is on the same
+  lines. Creating a channel or category is in the heading "Channels".
+- **A channel's or category's settings are saved together.** Name, topic,
+  slow mode, category and position are saved by "Save changes"; before,
+  some changed at once. Position is picked from a list instead of moving
+  one step at a time.
+- **On a phone, tapping a message shows its actions** instead of every
+  message showing all of them, and a conversation's header fits the screen.
+
 ## [0.5.1] - 2026-12-19
 
 ### Fixed

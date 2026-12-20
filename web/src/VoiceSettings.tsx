@@ -34,10 +34,10 @@ const MODES: { value: VoiceMode; name: string; about: string }[] = [
   { value: "ptt", name: "Push to talk", about: "Others hear you only while you hold the talk key." },
 ];
 
-const QUALITIES: { value: AudioQuality; name: string }[] = [
-  { value: "standard", name: "Standard · 64 kbps" },
-  { value: "high", name: "High · 96 kbps" },
-  { value: "max", name: "Max · 128 kbps" },
+const QUALITIES: { value: AudioQuality; name: string; detail: string }[] = [
+  { value: "standard", name: "Standard", detail: "64 kbps" },
+  { value: "high", name: "High", detail: "96 kbps" },
+  { value: "max", name: "Max", detail: "128 kbps" },
 ];
 
 const SCREENS: { value: ScreenQuality; name: string; about: string }[] = [
@@ -48,7 +48,7 @@ const SCREENS: { value: ScreenQuality; name: string; about: string }[] = [
 ];
 
 /// A row of choices, one of which is on.
-function Choice<T extends string>({
+export function Choice<T extends string>({
   label,
   about,
   name,
@@ -60,7 +60,7 @@ function Choice<T extends string>({
   about?: string;
   name: string;
   value: T;
-  options: { value: T; name: string }[];
+  options: { value: T; name: string; detail?: string }[];
   onChange: (value: T) => void;
 }) {
   const id = useId();
@@ -75,6 +75,7 @@ function Choice<T extends string>({
           <label key={o.value} className={value === o.value ? "on chosen" : undefined}>
             <input type="radio" name={name} checked={value === o.value} onChange={() => onChange(o.value)} />
             {o.name}
+            {o.detail && <small> {o.detail}</small>}
           </label>
         ))}
       </div>
@@ -211,8 +212,8 @@ export function VoiceSettingsSection() {
           <strong>Devices</strong>
           <small className="muted">{deviceSummary(voice)}</small>
         </span>
-        <button type="button" aria-expanded={devices} aria-controls={devicesId} onClick={() => setDevices(!devices)}>
-          {devices ? "Done" : "Choose devices…"}
+        <button type="button" aria-expanded={devices} aria-controls={devicesId} aria-label={devices ? undefined : "Choose devices…"} onClick={() => setDevices(!devices)}>
+          {devices ? "Done" : "Choose…"}
         </button>
       </div>
       {devices && (

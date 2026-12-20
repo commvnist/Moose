@@ -8,6 +8,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent,
 import { Client } from "./client";
 import { CloseIcon, ShieldCheckIcon } from "./icons";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
+import { Choice } from "./VoiceSettings";
 import { originOf } from "./links";
 import type {
   Action,
@@ -86,6 +87,20 @@ function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
   return [state.value, (next) => setState({ value: next, seen })];
 }
 
+/// A row of a dialog: what it is at the left, and what can be done about
+/// it, one or two buttons, at the right.
+export function Setting({ name, about, children }: { name: string; about?: string; children: ReactNode }) {
+  return (
+    <div className="setting">
+      <span>
+        <strong>{name}</strong>
+        {about && <small className="muted">{about}</small>}
+      </span>
+      {children}
+    </div>
+  );
+}
+
 // -- Dialog -------------------------------------------------------------------
 
 /// A modal dialog: focus stays inside it and Escape closes it.
@@ -117,7 +132,7 @@ export function Dialog({
     >
       <header className="dialog-header">
         <h2>{title}</h2>
-        <button className="close" onClick={onClose} aria-label="Close" title="Close">
+        <button className="icon-button close" onClick={onClose} aria-label="Close" title="Close">
           <CloseIcon size={18} />
         </button>
       </header>
@@ -195,32 +210,34 @@ function Tabs<T extends string>({
 
 // -- Ordering -----------------------------------------------------------------
 
-/// Moves `id` one place up (-1) or down (+1) among `siblings` (sorted as
-/// shown) and gives back the positions that change, numbering all of them
-/// 0, 1, 2… so equal positions sort the way they are shown.
-function reorder<T extends { id: number }>(siblings: T[], id: number, by: -1 | 1): [number, number][] {
-  const order = siblings.map((s) => s.id);
-  const i = order.indexOf(id);
-  const j = i + by;
-  if (i < 0 || j < 0 || j >= order.length) return [];
-  [order[i], order[j]] = [order[j], order[i]];
-  return order.map((sid, position) => [sid, position]);
+/// Puts `id` at place `to` among `siblings` (sorted as shown, with or
+/// without it), as the positions that change.
+function placed<T extends { id: number; position: number }>(siblings: T[], id: number, to: number): [number, number][] {
+  const order = siblings.map((s) => s.id).filter((s) => s !== id);
+  order.splice(to, 0, id);
+  return order
+    .map((sid, position): [number, number] => [sid, position])
+    .filter(([sid, position]) => siblings.find((s) => s.id === sid)?.position !== position);
 }
 
 export function byPosition<T extends { id: number; position: number }>(list: T[]): T[] {
   return [...list].sort((a, b) => a.position - b.position || a.id - b.id);
 }
 
-function MoveButtons({ label, onMove, first, last }: { label: string; onMove: (by: -1 | 1) => void; first: boolean; last: boolean }) {
+/// Where something goes among `others`, its siblings as shown.
+function PositionSelect({ others, value, onChange }: { others: { id: number; name: string }[]; value: number; onChange: (to: number) => void }) {
   return (
-    <div className="row" role="group" aria-label={`Order of ${label}`}>
-      <button type="button" disabled={first} onClick={() => onMove(-1)}>
-        Move up
-      </button>
-      <button type="button" disabled={last} onClick={() => onMove(1)}>
-        Move down
-      </button>
-    </div>
+    <label>
+      <span>Position</span>
+      <select value={value} onChange={(e) => onChange(Number(e.target.value))}>
+        <option value={0}>First</option>
+        {others.map((o, i) => (
+          <option key={o.id} value={i + 1}>
+            After {o.name}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }
 
@@ -284,27 +301,31 @@ export function CreateChannel({
   return (
     <Dialog title="Create channel" onClose={onClose}>
       <form className="stack" onSubmit={submit}>
-        <fieldset className="choice">
-          <legend>Type</legend>
-          <label>
-            <input type="radio" name="kind" checked={kind === "text"} onChange={() => setKind("text")} /> Text
-          </label>
-          <label>
-            <input type="radio" name="kind" checked={kind === "forum"} onChange={() => setKind("forum")} /> Forum
-          </label>
-          <label>
-            <input type="radio" name="kind" checked={voice} onChange={() => setKind("voice")} /> Voice
-          </label>
-        </fieldset>
+        <Choice
+          label="Type"
+          name="kind"
+          value={kind}
+          options={[
+            { value: "text", name: "Text" },
+            { value: "forum", name: "Forum" },
+            { value: "voice", name: "Voice" },
+          ]}
+          onChange={setKind}
+        />
         <label>
           <span>Channel name</span>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus />
         </label>
         {community.categories.length > 0 && <CategorySelect categories={community.categories} value={inside} onChange={setInside} />}
         <Notice screen={screen} />
-        <button className="primary" type="submit" disabled={!clean}>
-          Create channel
-        </button>
+        <div className="actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={!clean}>
+            Create channel
+          </button>
+        </div>
       </form>
     </Dialog>
   );
@@ -326,9 +347,14 @@ export function CreateCategory({ client, screen, onClose }: { client: Client; sc
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Projects" maxLength={100} autoFocus />
         </label>
         <Notice screen={screen} />
-        <button className="primary" type="submit" disabled={!name.trim()}>
-          Create category
-        </button>
+        <div className="actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={!name.trim()}>
+            Create category
+          </button>
+        </div>
       </form>
     </Dialog>
   );
@@ -347,52 +373,61 @@ export function CategorySettings({
   category: Category;
   onClose: () => void;
 }) {
-  const [name, setName] = useState(category.name);
+  // What was typed and not yet saved, as for a channel.
+  const [draft, setDraft] = useState<string | null>(null);
+  const name = draft ?? category.name;
   const siblings = byPosition(community.categories);
   const at = siblings.findIndex((k) => k.id === category.id);
+  const [chosen, setChosen] = useState<number | null>(null);
+  const to = chosen ?? at;
+  const renamed = name.trim() !== category.name;
   return (
     <Dialog title={`Edit ${category.name}`} onClose={onClose}>
       <form
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
-          if (name.trim() && name.trim() !== category.name)
-            void act(client, { kind: "editCategory", category: category.id, name: name.trim() });
+          if (!name.trim()) return;
+          if (renamed) void act(client, { kind: "editCategory", category: category.id, name: name.trim() });
+          if (to !== at) {
+            for (const [id, position] of placed(siblings, category.id, to)) void act(client, { kind: "editCategory", category: id, position });
+          }
+          onClose();
         }}
       >
         <label>
           <span>Category name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+          <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
         </label>
-        <MoveButtons
-          label={category.name}
-          first={at === 0}
-          last={at === siblings.length - 1}
-          onMove={(by) => {
-            for (const [id, position] of reorder(siblings, category.id, by)) {
-              if (siblings.find((k) => k.id === id)?.position !== position)
-                void act(client, { kind: "editCategory", category: id, position });
-            }
-          }}
-        />
+        {siblings.length > 1 && (
+          <PositionSelect others={siblings.filter((k) => k.id !== category.id)} value={to} onChange={setChosen} />
+        )}
         <Notice screen={screen} />
-        <div className="row">
-          <button className="primary" type="submit" disabled={!name.trim() || name.trim() === category.name}>
+        <div className="actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={!name.trim() || (!renamed && to === at)}>
             Save
           </button>
+        </div>
+      </form>
+      <div className="stack apart">
+        <Setting name="Delete category" about="Its channels stay.">
           <button
             type="button"
             className="danger"
+            aria-label="Delete category"
             onClick={async () => {
               if (!confirm(`Delete the ${category.name} category? Its channels stay.`)) return;
               await act(client, { kind: "deleteCategory", category: category.id });
               onClose();
             }}
           >
-            Delete category
+            Delete
           </button>
-        </div>
-      </form>
+        </Setting>
+      </div>
     </Dialog>
   );
 }
@@ -436,29 +471,48 @@ export function ChannelSettings({
   if (can(community.permissions, P.manageRoles)) tabs.push(["permissions", "Permissions"]);
   const [tab, setTab] = useState<Tab>(tabs[0]?.[0] ?? "overview");
   const voice = channel.kind === "voice";
-  const [name, setName] = useState(channel.name);
-  const [topic, setTopic] = useState(channel.topic);
-  const [category, setCategory] = useLocal(channel.category, screen.failures);
-  const [slowmode, setSlowmode] = useLocal(channel.slowmode, screen.failures);
+  // What was changed here and not yet saved; the rest follows the channel,
+  // so saving never puts back what someone else changed meanwhile.
+  const [draft, setDraft] = useState<Partial<Pick<Channel, "name" | "topic" | "category" | "slowmode">>>({});
+  const { name, topic, category, slowmode } = { ...channel, ...draft };
   const everyone = community.roles.find((r) => r.everyone);
   const everyoneOverwrite = channel.overwrites.find((o) => o.role === everyone?.id);
   const [isPrivate, setShownPrivate] = useLocal(
     everyoneOverwrite ? (BigInt(everyoneOverwrite.deny) & P.viewChannel) !== 0n : false,
     screen.failures,
   );
-  const siblings = byPosition(community.channels.filter((c) => c.category === channel.category));
+  // Its place among the channels of the category chosen: until one is
+  // picked, where its position puts it.
+  const siblings = byPosition(community.channels.filter((c) => c.category === category || c.id === channel.id));
+  const others = siblings.filter((c) => c.id !== channel.id);
   const at = siblings.findIndex((c) => c.id === channel.id);
+  const [chosen, setChosen] = useState<number | null>(null);
+  const to = chosen ?? at;
+
+  const clean = channelName(name, voice);
+  const changed =
+    clean !== channel.name || topic.trim() !== channel.topic || slowmode !== channel.slowmode || category !== channel.category || to !== at;
 
   async function save(e: FormEvent) {
     e.preventDefault();
-    const clean = channelName(name, voice);
-    if (!clean) return;
+    if (!clean || !changed) return;
     await act(client, {
       kind: "editChannel",
       channel: channel.id,
       name: clean !== channel.name ? clean : undefined,
-      topic: topic !== channel.topic ? topic.trim() : undefined,
+      topic: topic.trim() !== channel.topic ? topic.trim() : undefined,
+      slowmode: slowmode !== channel.slowmode ? slowmode : undefined,
+      // Out of a category is category 0 in the log's terms.
+      category: category !== channel.category ? (category ?? 0) : undefined,
+      position: to !== at ? to : undefined,
     });
+    if (to !== at) {
+      for (const [id, position] of placed(siblings, channel.id, to)) {
+        if (id !== channel.id) await act(client, { kind: "editChannel", channel: id, position });
+      }
+    }
+    setDraft({});
+    setChosen(null);
   }
 
   async function setPrivate(on: boolean) {
@@ -492,73 +546,63 @@ export function ChannelSettings({
             <form className="stack" onSubmit={save}>
               <label>
                 <span>Channel name</span>
-                <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+                <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
               </label>
               {!voice && (
                 <label>
                   <span>Topic</span>
-                  <input value={topic} onChange={(e) => setTopic(e.target.value)} maxLength={1024} placeholder="What's this channel about?" />
+                  <input value={topic} onChange={(e) => setDraft({ ...draft, topic: e.target.value })} maxLength={1024} placeholder="What's this channel about?" />
                 </label>
               )}
-              <button className="primary" type="submit">
-                Save changes
-              </button>
+              {!voice && (
+                <label>
+                  <span>Slow mode</span>
+                  <select value={slowmode} onChange={(e) => setDraft({ ...draft, slowmode: Number(e.target.value) })}>
+                    {SLOWMODES.map(([text, seconds]) => (
+                      <option key={seconds} value={seconds}>
+                        {text}
+                      </option>
+                    ))}
+                  </select>
+                  <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
+                </label>
+              )}
+              {community.categories.length > 0 && (
+                <CategorySelect categories={community.categories} value={category} onChange={(next) => {
+                    setDraft({ ...draft, category: next });
+                    setChosen(null);
+                  }}
+                />
+              )}
+              {others.length > 0 && (
+                <PositionSelect
+                  others={others.map((c) => ({ id: c.id, name: c.kind === "voice" ? c.name : `#${c.name}` }))}
+                  value={to}
+                  onChange={setChosen}
+                />
+              )}
+              <Notice screen={screen} />
+              <div className="actions">
+                <button className="primary" type="submit" disabled={!clean || !changed}>
+                  Save changes
+                </button>
+              </div>
             </form>
-            {!voice && (
-              <label>
-                <span>Slow mode</span>
-                <select
-                  value={slowmode}
-                  onChange={(e) => {
-                    const next = Number(e.target.value);
-                    setSlowmode(next);
-                    void act(client, { kind: "editChannel", channel: channel.id, slowmode: next });
+            <div className="stack apart">
+              <Setting name="Delete channel" about={voice ? undefined : "Its messages go with it."}>
+                <button
+                  type="button"
+                  className="danger"
+                  aria-label="Delete channel"
+                  onClick={async () => {
+                    if (!confirm(`Delete ${channel.name}?${voice ? "" : " Its messages go with it."}`)) return;
+                    await act(client, { kind: "deleteChannel", channel: channel.id });
+                    onClose();
                   }}
                 >
-                  {SLOWMODES.map(([text, seconds]) => (
-                    <option key={seconds} value={seconds}>
-                      {text}
-                    </option>
-                  ))}
-                </select>
-                <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
-              </label>
-            )}
-            {community.categories.length > 0 && (
-              <CategorySelect
-                categories={community.categories}
-                value={category}
-                onChange={(next) => {
-                  setCategory(next);
-                  // Out of a category is category 0 in the log's terms.
-                  void act(client, { kind: "editChannel", channel: channel.id, category: next ?? 0 });
-                }}
-              />
-            )}
-            <MoveButtons
-              label={channel.name}
-              first={at === 0}
-              last={at === siblings.length - 1}
-              onMove={(by) => {
-                for (const [id, position] of reorder(siblings, channel.id, by)) {
-                  if (siblings.find((c) => c.id === id)?.position !== position)
-                    void act(client, { kind: "editChannel", channel: id, position });
-                }
-              }}
-            />
-            <Notice screen={screen} />
-            <div>
-              <button
-                type="button"
-                className="danger"
-                onClick={async () => {
-                  if (!confirm(`Delete ${channel.name}?${voice ? "" : " Its messages go with it."}`)) return;
-                  await act(client, { kind: "deleteChannel", channel: channel.id });
-                  onClose();
-                }}
-              >
-                Delete channel
-              </button>
+                  Delete
+                </button>
+              </Setting>
             </div>
           </div>
         ) : (
@@ -749,9 +793,11 @@ function Overview({ client, screen, community }: { client: Client; screen: Scree
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
         </label>
         <Notice screen={screen} />
-        <button className="primary" type="submit" disabled={!name.trim() || name.trim() === community.name}>
-          Save
-        </button>
+        <div className="actions">
+          <button className="primary" type="submit" disabled={!name.trim() || name.trim() === community.name}>
+            Save
+          </button>
+        </div>
       </form>
       {screen.copies && <Copies client={client} copies={screen.copies} />}
     </>
@@ -780,7 +826,7 @@ function Copies({ client, copies }: { client: Client; copies: CommunityCopies })
   };
   return (
     <section className="stack" aria-label="Copies on other servers">
-      <h3>Copies on other servers</h3>
+      <h3 className="dialog-section">Copies on other servers</h3>
       {copies.named.length > 0 ? (
         <div className="row">
           <p>Copies of this community's history are kept on: {copies.named.join(", ")}.</p>
@@ -916,7 +962,7 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
   const ready = name.trim() && (kind === "links" || listOf(terms).length > 0);
   return (
     <section className="stack" aria-labelledby="automod-title">
-      <h3 id="automod-title">Automod</h3>
+      <h3 id="automod-title" className="dialog-section">Automod</h3>
       <p className="muted">
         Every member's app refuses to send a message a rule matches, and hides one that arrives anyway. Members who can manage
         messages are exempt. Terms match whole words; put * at a term's start or end to match more letters there. In languages
@@ -947,7 +993,13 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
                   </small>
                 )}
               </span>
-              <button className="danger" onClick={() => save(rules.filter((_, j) => j !== i))} aria-label={`Delete rule ${r.name}`}>
+              <button
+                className="danger"
+                onClick={() => {
+                  if (confirm(`Delete the rule ${r.name}?`)) save(rules.filter((_, j) => j !== i));
+                }}
+                aria-label={`Delete rule ${r.name}`}
+              >
                 Delete
               </button>
             </li>
@@ -956,19 +1008,21 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
       )}
       {rules.length < 10 && (
         <form className="stack" onSubmit={add}>
+          <h3 className="dialog-section">Add a rule</h3>
           <label>
             <span>Rule name</span>
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="No spam links" />
           </label>
-          <fieldset className="choice">
-            <legend>Matches</legend>
-            <label>
-              <input type="radio" name="automod-kind" checked={kind === "keywords"} onChange={() => setKind("keywords")} /> Words
-            </label>
-            <label>
-              <input type="radio" name="automod-kind" checked={kind === "links"} onChange={() => setKind("links")} /> Links
-            </label>
-          </fieldset>
+          <Choice
+            label="Matches"
+            name="automod-kind"
+            value={kind}
+            options={[
+              { value: "keywords", name: "Words" },
+              { value: "links", name: "Links" },
+            ]}
+            onChange={setKind}
+          />
           {kind === "keywords" && (
             <label>
               <span>Words and phrases, one per line</span>
@@ -988,8 +1042,8 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
                     type="checkbox"
                     checked={exemptRoles.includes(r.id)}
                     onChange={(e) => setExemptRoles(toggle(exemptRoles, r.id, e.target.checked))}
-                  />{" "}
-                  {roleName(r)}
+                  />
+                  <span>{roleName(r)}</span>
                 </label>
               ))}
             </fieldset>
@@ -1003,16 +1057,18 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
                     type="checkbox"
                     checked={exemptChannels.includes(c.id)}
                     onChange={(e) => setExemptChannels(toggle(exemptChannels, c.id, e.target.checked))}
-                  />{" "}
-                  #{c.name}
+                  />
+                  <span>#{c.name}</span>
                 </label>
               ))}
             </fieldset>
           )}
           <Notice screen={screen} />
-          <button className="primary" type="submit" disabled={!ready}>
-            Add rule
-          </button>
+          <div className="actions">
+            <button className="primary" type="submit" disabled={!ready}>
+              Add rule
+            </button>
+          </div>
         </form>
       )}
     </section>
@@ -1085,7 +1141,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       {!role.everyone && (
         <>
           <form
-            className="row"
+            className="field-row"
             onSubmit={(e) => {
               e.preventDefault();
               void act(client, {
@@ -1096,18 +1152,12 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
               });
             }}
           >
-            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} aria-label="Role name" />
+            <label>
+              <span>Role name</span>
+              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+            </label>
             <input type="color" value={color} onChange={(e) => setColor(e.target.value)} aria-label="Role colour" />
             <button type="submit">Save</button>
-            <button
-              type="button"
-              className="danger"
-              onClick={() => {
-                if (confirm(`Delete the ${role.name} role?`)) void act(client, { kind: "deleteRole", role: role.id });
-              }}
-            >
-              Delete
-            </button>
           </form>
           <label className="toggle">
             <input
@@ -1136,7 +1186,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
       <Notice screen={screen} />
       {groups.map(([title, inGroup]) => (
-        <fieldset key={title} className="permissions">
+        <fieldset key={title} className="switches">
           <legend>{title}</legend>
           {community.permissionNames
             .filter((p) => inGroup(BigInt(p.value)))
@@ -1148,6 +1198,22 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
             ))}
         </fieldset>
       ))}
+      {!role.everyone && (
+        <div className="stack apart">
+          <Setting name="Delete role" about="Members who have it lose what it allows.">
+            <button
+              type="button"
+              className="danger"
+              aria-label="Delete role"
+              onClick={() => {
+                if (confirm(`Delete the ${role.name} role?`)) void act(client, { kind: "deleteRole", role: role.id });
+              }}
+            >
+              Delete
+            </button>
+          </Setting>
+        </div>
+      )}
     </div>
   );
 }
@@ -1199,7 +1265,7 @@ function ChannelPicks({
     <fieldset className="permissions">
       <legend>{label}</legend>
       {textChannels(community).map((c) => (
-        <label key={c.id} className="toggle">
+        <label key={c.id}>
           <input
             type="checkbox"
             checked={picked.includes(c.id)}
@@ -1277,14 +1343,14 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
                   }}
                 >
                   <ChannelPicks community={community} picked={editChannels} onChange={setEditChannels} label={`Channels ${b.name} can read and send in`} />
-                  <span className="row">
-                    <button className="primary" type="submit">
-                      Save
-                    </button>
+                  <div className="actions">
                     <button type="button" onClick={() => setEditing(null)}>
                       Cancel
                     </button>
-                  </span>
+                    <button className="primary" type="submit">
+                      Save
+                    </button>
+                  </div>
                 </form>
               )}
             </li>
@@ -1337,9 +1403,11 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
             <ChannelPicks community={community} picked={channels} onChange={setChannels} label={`Channels ${card.name} can read and send in`} />
           </>
         )}
-        <button className="primary" type="submit" disabled={!code.trim() || (card !== null && channels.length === 0)}>
-          {card ? `Add ${card.name}` : "Read card"}
-        </button>
+        <div className="actions">
+          <button className="primary" type="submit" disabled={!code.trim() || (card !== null && channels.length === 0)}>
+            {card ? `Add ${card.name}` : "Read card"}
+          </button>
+        </div>
       </form>
     </div>
   );
@@ -1450,6 +1518,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
           setName("");
         }}
       >
+        <h3 className="dialog-section">Create a webhook</h3>
         <label>
           <span>Webhook name</span>
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
@@ -1477,9 +1546,11 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
             </select>
           </label>
         )}
-        <button className="primary" type="submit" disabled={!name.trim() || !channel}>
-          Create webhook
-        </button>
+        <div className="actions">
+          <button className="primary" type="submit" disabled={!name.trim() || !channel}>
+            Create webhook
+          </button>
+        </div>
       </form>
     </div>
   );
@@ -1572,12 +1643,12 @@ export function MemberCard({
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
         {!self && (
-          <div className="row">
+          <Setting name="Encryption" about={`Make sure it's really ${name} you're writing to.`}>
             <button type="button" onClick={() => setVerifying(true)}>
               <ShieldCheckIcon size={16} />
               Verify…
             </button>
-          </div>
+          </Setting>
         )}
         {verifying && (
           <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
@@ -1591,26 +1662,31 @@ export function MemberCard({
           </p>
         )}
         {member.unverified && community.verification === "approval" && can(p, P.timeoutMembers) && (
-          <button className="primary" onClick={() => void act(client, { kind: "approve", member: member.id })}>
-            Approve
-          </button>
+          <div className="actions">
+            <button className="primary" onClick={() => void act(client, { kind: "approve", member: member.id })}>
+              Approve
+            </button>
+          </div>
         )}
         {mayNick && (
           <form
-            className="row"
+            className="field-row"
             onSubmit={(e) => {
               e.preventDefault();
               void act(client, { kind: "setNickname", member: member.id, nickname: nickname.trim() });
             }}
           >
-            <input value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder={member.name} maxLength={64} aria-label="Nickname" />
+            <label>
+              <span>Nickname</span>
+              <input value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder={member.name} maxLength={64} />
+            </label>
             <button type="submit" disabled={nickname.trim() === member.nickname}>
-              Set nickname
+              Save
             </button>
           </form>
         )}
         {can(p, P.manageRoles) && assignable.length > 0 && (
-          <fieldset className="permissions">
+          <fieldset className="switches">
             <legend>Roles</legend>
             {assignable.map((r) => (
               <label key={r.id} className="toggle">
@@ -1630,20 +1706,29 @@ export function MemberCard({
         )}
         <Notice screen={screen} />
         {!self && !member.owner && (can(p, P.timeoutMembers) || can(p, P.kickMembers) || can(p, P.banMembers)) && (
-          <div className="moderation">
+          <section className="stack" aria-labelledby="moderation-title">
+            <h3 id="moderation-title" className="dialog-section">
+              Moderation
+            </h3>
             {can(p, P.timeoutMembers) &&
               (timedOut ? (
-                <button onClick={() => void act(client, { kind: "timeout", member: member.id, until: 0 })}>End timeout</button>
+                <Setting name="Time out" about="Until it ends, they can read but not send or speak.">
+                  <button onClick={() => void act(client, { kind: "timeout", member: member.id, until: 0 })}>End timeout</button>
+                </Setting>
               ) : (
-                <div className="row">
-                  <select value={length} onChange={(e) => setLength(Number(e.target.value))} aria-label="Timeout length">
-                    {TIMEOUTS.map(([text, seconds]) => (
-                      <option key={seconds} value={seconds}>
-                        {text}
-                      </option>
-                    ))}
-                  </select>
+                <div className="field-row">
+                  <label>
+                    <span>Timeout length</span>
+                    <select value={length} onChange={(e) => setLength(Number(e.target.value))}>
+                      {TIMEOUTS.map(([text, seconds]) => (
+                        <option key={seconds} value={seconds}>
+                          {text}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <button
+                    className="danger"
                     onClick={() => {
                       const text = TIMEOUTS.find(([, s]) => s === length)?.[0] ?? "";
                       if (!confirm(`Time ${name} out for ${text}? They can read but not send or speak.`)) return;
@@ -1655,20 +1740,22 @@ export function MemberCard({
                 </div>
               ))}
             {can(p, P.kickMembers) && (
-              <button
-                className="danger"
-                onClick={async () => {
-                  if (!confirm(`Remove ${name} from the community? They can come back with an invite.`)) return;
-                  await act(client, { kind: "kick", member: member.id });
-                  onClose();
-                }}
-              >
-                Kick
-              </button>
+              <Setting name="Remove from the community" about="They can come back with an invite.">
+                <button
+                  className="danger"
+                  onClick={async () => {
+                    if (!confirm(`Remove ${name} from the community? They can come back with an invite.`)) return;
+                    await act(client, { kind: "kick", member: member.id });
+                    onClose();
+                  }}
+                >
+                  Kick
+                </button>
+              </Setting>
             )}
             {can(p, P.banMembers) && (
               <form
-                className="row"
+                className="field-row"
                 onSubmit={async (e) => {
                   e.preventDefault();
                   if (!confirm(`Ban ${name}? They can't come back until unbanned.`)) return;
@@ -1676,13 +1763,16 @@ export function MemberCard({
                   onClose();
                 }}
               >
-                <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason (optional)" maxLength={512} aria-label="Ban reason" />
+                <label>
+                  <span>Ban reason</span>
+                  <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Optional" maxLength={512} />
+                </label>
                 <button className="danger" type="submit">
                   Ban
                 </button>
               </form>
             )}
-          </div>
+          </section>
         )}
       </div>
     </Dialog>
@@ -1746,55 +1836,63 @@ export function InviteDialog({
         {standing && (
           <>
             <p className="muted">Send this link to people you want in the community. It doesn't expire.</p>
-            <CopyLink link={standing} label="Community invite link" />
+            <CopyLink link={standing} label="Community invite link" main={!shown} />
           </>
         )}
-        <fieldset className="stack">
-          <legend>{standing ? "Or make a new link" : "Make a link"}</legend>
-          <div className="row">
-            <label className="inline">
-              <span>Expires after</span>
-              <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
-                {EXPIRY.map(([text, h]) => (
-                  <option key={h} value={h}>
-                    {text}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="inline">
-              <span>Can be used</span>
-              <select value={uses} onChange={(e) => setUses(Number(e.target.value))}>
-                {USES.map(([text, n]) => (
-                  <option key={n} value={n}>
-                    {text}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <button className="primary" onClick={() => void make()} disabled={busy}>
+        {standing && <h3 className="dialog-section">Make a link that expires</h3>}
+        <div className="field-pair">
+          <label>
+            <span>Expires after</span>
+            <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
+              {EXPIRY.map(([text, h]) => (
+                <option key={h} value={h}>
+                  {text}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>Can be used</span>
+            <select value={uses} onChange={(e) => setUses(Number(e.target.value))}>
+              {USES.map(([text, n]) => (
+                <option key={n} value={n}>
+                  {text}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <Notice screen={screen} />
+        {shown && <CopyLink link={shown} label="Invite link" main />}
+        <div className="actions">
+          {!standing && !shown && (
+            <button type="button" onClick={onClose}>
+              Cancel
+            </button>
+          )}
+          <button className={standing || shown ? undefined : "primary"} onClick={() => void make()} disabled={busy}>
             {busy ? "Making a link…" : "Create link"}
           </button>
-          {error && (
-            <p role="alert" className="error">
-              {error}
-            </p>
-          )}
-          <Notice screen={screen} />
-          {shown && <CopyLink link={shown} label="Invite link" />}
-        </fieldset>
+        </div>
       </div>
     </Dialog>
   );
 }
 
-function CopyLink({ link, label }: { link: string; label: string }) {
+/// `main` marks the link the dialog was opened for, so its button is the
+/// dialog's main one.
+function CopyLink({ link, label, main = false }: { link: string; label: string; main?: boolean }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="row">
       <input readOnly value={link} aria-label={label} onFocus={(e) => e.target.select()} />
       <button
+        className={main ? "primary" : undefined}
         onClick={async () => {
           await navigator.clipboard?.writeText(link).catch(() => undefined);
           setCopied(true);
