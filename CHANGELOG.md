@@ -169,6 +169,10 @@ doesn't exist.
 - A message the app refused (a rule, slow mode, a pause) said "Sending"
   for ever. It says "Not sent" and keeps its words.
 - Two messages with the same words are told apart while they are sent.
+- **Messages are sent sooner.** The app asked the server a question and
+  saved everything it holds before each one. It now sends at once, and
+  saves the message first and the rest shortly after. If the app closes
+  in between, the message still goes out, once.
 - **The app no longer gets slower each time it is opened.** Every opening
   added keys to what a device saves with each message, and none were ever
   removed. Devices that piled them up clear them when next opened.

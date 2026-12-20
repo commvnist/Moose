@@ -1408,6 +1408,46 @@ test.describe.serial("a community from its setup link", () => {
     await ownerNav.getByRole("button", { name: "general", exact: true }).click();
   });
 
+  test("a message the app was closed on before its server had it goes out when it opens again, once", async () => {
+    const box = erin.getByRole("textbox", { name: "Message #general" });
+    await box.fill("sent as the lid closed");
+    await gatewayOf(erin).evaluate(() => {
+      (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
+    });
+    const saved = () =>
+      erin.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((done) => {
+          const opening = indexedDB.open("comvoip");
+          opening.onsuccess = () => done(opening.result);
+        });
+        const store = db.transaction(db.objectStoreNames[0]!).objectStore(db.objectStoreNames[0]!);
+        const read = <T>(reading: IDBRequest<T>) => new Promise<T>((done) => (reading.onsuccess = () => done(reading.result)));
+        const [keys, all] = await Promise.all([read(store.getAllKeys()), read(store.getAll())]);
+        db.close();
+        const iv = (all[keys.indexOf("account")] as { iv: Uint8Array }).iv;
+        return { mark: iv.join(), beside: keys.some((k) => String(k).endsWith("-queued")) };
+      });
+    // Once what came before is saved, nothing but the message is left to
+    // save: it stays beside the saved state for a moment.
+    let last = "";
+    await expect
+      .poll(
+        async () => {
+          const before = last;
+          last = (await saved()).mark;
+          return last === before;
+        },
+        { intervals: [2_000], timeout: 30_000 },
+      )
+      .toBe(true);
+    await box.press("Enter");
+    await expect.poll(async () => (await saved()).beside, { intervals: [10], timeout: 10_000 }).toBe(true);
+    await erin.reload();
+    for (const page of [owner, erin]) {
+      await expect(log(page).locator(".message:not(.pending)", { hasText: "sent as the lid closed" })).toHaveCount(1, { timeout: 30_000 });
+    }
+  });
+
   test("a mention notifies while the page isn't looked at, and nothing else does; push says why it is off", async () => {
     // The browser's Notification, recorded, with permission given.
     await erin.evaluate(() => {
@@ -5802,8 +5842,12 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     expect(cut.lock).toContain("rekeying");
     expect(cut.keys).toContain("account");
     // The tab opened before the lock, which no broadcast told, writes
-    // nothing under the old key: its next save finds the lock changed.
-    await send(other, "sent from the tab opened before the lock");
+    // nothing under the old key: its next save finds the lock changed. That
+    // is the message's, unless one under way finds it sooner.
+    await box(other)
+      .fill("sent from the tab opened before the lock", { timeout: 5_000 })
+      .then(() => box(other).press("Enter", { timeout: 5_000 }))
+      .catch(() => undefined);
     await expect(other.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
 
     // Reopened with the server out of reach: only the PIN opens it, and
@@ -5826,9 +5870,10 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     expect(await keptMessages(page)).toBe(keptBefore);
     // The browser keeps no key that opens anything, and nothing sealed
     // under the one it made.
+    // What was queued beside the state joins it within moments.
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
-    expect(shape.keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
     expect(shape.lock).not.toContain("rekeying");
     // Search finds what was kept before the lock: its index, sealed under
     // the key before, is made again under the new one.
@@ -6162,9 +6207,8 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
     await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
-    const shape = await storeShape(page);
-    expect(shape.cryptoKeys).toEqual([]);
-    expect(shape.keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
+    expect((await storeShape(page)).cryptoKeys).toEqual([]);
     await reopened();
     await expect(page.getByLabel(/^Your (PIN|passphrase)$/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Lost your passkey?" })).toBeVisible();

@@ -978,6 +978,69 @@ impl Queued {
     }
 }
 
+/// What is kept of a text that left the queue of `channel`.
+fn no_longer_queued(channel: Id, send_id: &[u8; 16]) -> pb::QueuedSince {
+    pb::QueuedSince {
+        channel,
+        text: Some(pb::QueuedText {
+            send_id: send_id.to_vec(),
+            ..Default::default()
+        }),
+        done: true,
+    }
+}
+
+/// What must be saved before `request` goes out. Those named here change
+/// nothing here that the server's answer, or asking again, doesn't settle;
+/// any other, one added later included, waits for the whole state.
+fn kept_for(request: &Request) -> Keep {
+    match request {
+        Request::Auth(_)
+        | Request::OpenSpace(_)
+        | Request::GetHead(_)
+        | Request::GetEntries(_)
+        | Request::GetAttestations(_)
+        | Request::GetCommits(_)
+        | Request::GetWelcome(_)
+        | Request::GetSegments(_)
+        | Request::GetGroups(_)
+        | Request::GetHistory(_)
+        | Request::GetPresence(_)
+        | Request::GetVoice(_)
+        | Request::GetSendTokens(_)
+        | Request::GetWebhookPosts(_)
+        | Request::PreviewInvite(_)
+        | Request::ClaimKeyPackage(_)
+        | Request::ClaimCommit(_)
+        | Request::ClaimKeyringRequest(_)
+        | Request::CallPresence(_)
+        | Request::SendMessage(_) => Keep::Soon,
+        _ => Keep::State,
+    }
+}
+
+/// What the app must save before it sends what [`Engine::take`] gave, each
+/// covering those before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Keep {
+    #[default]
+    Nothing,
+    /// The state changed in ways a reload learns again from the server:
+    /// saved soon, with nothing waiting for it.
+    Soon,
+    /// What [`Engine::take_queued`] gives, beside the state last saved:
+    /// sending a text changes nothing else a reload must know, since the
+    /// server stores it once however often it is sent. That it was sent is
+    /// kept too: the server forgets one that is deleted, and would store
+    /// it again.
+    Queued,
+    /// The whole state: what goes out is a commit, a log entry or a key
+    /// package, and a reload that had forgotten it could never read the
+    /// channel again; or a message brought a key or a profile no server
+    /// tells again.
+    State,
+}
+
 /// A text of this device's a hub took, as `id` in `channel` of its space
 /// `space` on `hub`.
 #[derive(Clone)]
@@ -1157,11 +1220,10 @@ pub struct Engine {
     names_keys: Vec<NamesKey>,
     /// A key was made for a log that names none, on this connection.
     naming_sent: bool,
-    /// State a reload must keep changed with nothing sent for it, so
-    /// nothing else would save it: a names key or profile a received
-    /// message carried, or a text queued while nothing goes out for it yet
-    /// (its tokens still being fetched, or the channel busy).
-    unsaved: bool,
+    /// What changed and what went out since [`Engine::take_keep`].
+    keep: Keep,
+    /// The texts queued, and those done with, since [`Engine::take_queued`].
+    queued: Vec<pb::QueuedSince>,
     /// This member's own profile (comvoip-core `member::profile`), when it
     /// takes part under a member key: plain, sealed under the names key
     /// when sent.
@@ -1320,7 +1382,8 @@ impl Engine {
             pinned_root: None,
             names_keys: Vec::new(),
             naming_sent: false,
-            unsaved: false,
+            keep: Keep::default(),
+            queued: Vec::new(),
             own_profile: Vec::new(),
             profile_sent: BTreeMap::new(),
             member_profiles: BTreeMap::new(),
@@ -2545,15 +2608,68 @@ impl Engine {
                 self.names_keys.remove(0);
             }
             self.names_keys.push(key);
-            self.unsaved = true;
+            self.keep(Keep::State);
         }
     }
 
-    /// Whether the state holds what a reload must keep and no save has
-    /// taken since the last call (a names key, a profile, a queued text):
-    /// the app saves the state then even with nothing to send.
-    pub fn take_unsaved(&mut self) -> bool {
-        std::mem::take(&mut self.unsaved)
+    /// What the app must save, and whether before sending what
+    /// [`Engine::take`] gave since the last call.
+    pub fn take_keep(&mut self) -> Keep {
+        std::mem::take(&mut self.keep)
+    }
+
+    fn keep(&mut self, what: Keep) {
+        self.keep = self.keep.max(what);
+    }
+
+    /// The texts queued, and those done with, since the last call, for the
+    /// app to save beside the state it saved last and give in this order to
+    /// [`Engine::queue_again`] after a restart. A [`Engine::snapshot`] made
+    /// since holds them itself.
+    pub fn take_queued(&mut self) -> Vec<Vec<u8>> {
+        self.queued
+            .drain(..)
+            .map(|text| text.encode_to_vec())
+            .collect()
+    }
+
+    /// Queues a text of [`Engine::take_queued`], in the place of what the
+    /// restored state holds of it, or drops one done with since. One queued
+    /// may have been sent: the server stores it once.
+    pub fn queue_again(&mut self, text: &[u8]) -> Result<(), ClientError> {
+        let saved = pb::QueuedSince::decode(text).map_err(|_| ClientError::Malformed)?;
+        let text = saved.text.ok_or(ClientError::Malformed)?;
+        let send_id = text
+            .send_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ClientError::Malformed)?;
+        let outbox = &mut self.channels.entry(saved.channel).or_default().outbox;
+        let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
+        if saved.done {
+            outbox.retain(|o| !held(o));
+            return Ok(());
+        }
+        let text = Outgoing::Text(Queued::restored(text, send_id));
+        if let Some(before) = outbox.iter_mut().find(|o| held(o)) {
+            *before = text;
+        } else if !self.sent.iter().any(|t| t.text.send_id == send_id) {
+            outbox.push_back(text);
+        }
+        Ok(())
+    }
+
+    /// Drops the text of `send_id` if one still waits to be sent: it was
+    /// removed, or had arrived, where this state doesn't know it. Answers
+    /// what [`Engine::take_queued`] would have the app keep of that.
+    pub fn forget_queued(&mut self, send_id: &[u8; 16]) -> Option<Vec<u8>> {
+        let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == *send_id);
+        let channel = self.channels.iter_mut().find_map(|(id, ch)| {
+            let before = ch.outbox.len();
+            ch.outbox.retain(|o| !held(o));
+            (ch.outbox.len() < before).then_some(*id)
+        })?;
+        Some(no_longer_queued(channel, send_id).encode_to_vec())
     }
 
     /// Sets this member's own profile, sent in its next text in each
@@ -2606,7 +2722,7 @@ impl Engine {
         }
         self.member_profiles
             .insert(member, (plain.to_vec(), document));
-        self.unsaved = true;
+        self.keep(Keep::State);
     }
 
     /// A names key a member's message carried: taken only when the log
@@ -3057,14 +3173,67 @@ impl Engine {
             return self.give_up_text(channel, &text, why);
         }
         text.queued_at = self.now;
+        self.keep_queued(channel, text.saved());
         self.channels
             .entry(channel)
             .or_default()
             .outbox
             .push_back(Outgoing::Text(text));
-        self.unsaved = true;
-        self.sync_channel(channel);
+        self.send_waiting(channel);
         self.pump();
+    }
+
+    /// Has the app keep `text` as it now waits in `channel`, in the place of
+    /// what it was to keep of it before.
+    fn keep_queued(&mut self, channel: Id, text: pb::QueuedText) {
+        let same = |q: &&mut pb::QueuedSince| {
+            !q.done && q.text.as_ref().is_some_and(|t| t.send_id == text.send_id)
+        };
+        match self.queued.iter_mut().find(same) {
+            Some(before) => before.text = Some(text),
+            None => self.queued.push(pb::QueuedSince {
+                channel,
+                text: Some(text),
+                done: false,
+            }),
+        }
+        self.keep(Keep::Queued);
+    }
+
+    /// Has the app keep that `text` left the queue, before anything after it
+    /// goes out: a restart from an older state doesn't send it again.
+    fn done_with(&mut self, channel: Id, text: &Queued) {
+        self.queued.push(no_longer_queued(channel, &text.send_id));
+        self.keep(Keep::Queued);
+    }
+
+    /// Sends what is queued in `channel`. Where its group was in step, this
+    /// goes by what the device knows and asks the server nothing first:
+    /// commits reach it as they are ordered, and the server refuses a text
+    /// sealed for a group that moved, which is then sealed again after a
+    /// sync. The group still follows the log before anything is sealed.
+    fn send_waiting(&mut self, channel: Id) {
+        let Some(slot) = self.slot_of(channel) else {
+            return;
+        };
+        let in_step = self.signed_in
+            && self.member
+            && self.channels.get(&channel).is_some_and(|ch| ch.ready)
+            && self
+                .slots
+                .get(&slot)
+                .is_some_and(|s| s.group.is_some() && !s.busy && !s.again);
+        if !in_step {
+            return self.sync_slot(slot);
+        }
+        self.slots.entry(slot).or_default().busy = true;
+        if let Err(e) = self.follow_log(slot) {
+            self.slots.entry(slot).or_default().busy = false;
+            self.fail(
+                Some(channel),
+                format!("That message couldn't be sent ({e})."),
+            );
+        }
     }
 
     /// Whether `channel` is a forum channel, by the log as replayed so far.
@@ -3269,7 +3438,7 @@ impl Engine {
     /// and the person told why, unless it relays a webhook post (which
     /// the person didn't write; another relayer may send it).
     fn give_up_text(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
-        self.give_up_files(text);
+        self.give_up(channel, text);
         if text.relay.is_none() {
             self.unsent(channel, text, why);
         }
@@ -3313,9 +3482,10 @@ impl Engine {
         handle
     }
 
-    /// Gives up the uploads a text carried that won't be sent, so they stop
-    /// counting against this member's waiting files at once.
-    fn give_up_files(&mut self, text: &Queued) {
+    /// Done with a text that won't be sent. The uploads it carried are given
+    /// up, so they stop counting against this member's waiting files at once.
+    fn give_up(&mut self, channel: Id, text: &Queued) {
+        self.done_with(channel, text);
         for a in text.files() {
             self.request(
                 Pending::RemoveUpload,
@@ -3639,6 +3809,7 @@ impl Engine {
             };
             let (_, pending, request) = self.queue.remove(i).expect("found above");
             self.tokens -= 1.0;
+            self.keep(kept_for(&request));
             if self.relaying {
                 self.send_relayed(pending, request);
                 continue;
@@ -3947,6 +4118,10 @@ impl Engine {
                 }
                 let ch = self.channels.entry(channel).or_default();
                 let sent = ch.outbox.pop_front();
+                if let Some(Outgoing::Text(text)) = &sent {
+                    self.done_with(channel, text);
+                }
+                let ch = self.channels.entry(channel).or_default();
                 if let Some(Outgoing::Pins(content)) = &sent
                     && ch.seen.insert(a.id)
                     && let Some(pb::content::Kind::Pins(list)) = &content.kind
@@ -4954,6 +5129,7 @@ impl Engine {
             space: to_space,
         });
         next.events = events;
+        next.keep(Keep::State);
         *self = next;
         true
     }
@@ -6628,7 +6804,7 @@ impl Engine {
             }
         }
         for (id, text) in failed {
-            self.give_up_files(&text);
+            self.give_up(id, &text);
             self.unsent(id, &text, HIDING);
         }
     }
@@ -6809,7 +6985,13 @@ impl Engine {
             .and_then(|ch| ch.outbox.front_mut())
         {
             repeat = std::mem::replace(&mut text.tried, true);
-            text.signed |= !sealed;
+            let first_signed = !sealed && !std::mem::replace(&mut text.signed, !sealed);
+            // Kept before it leaves: a restart that took a text sent signed
+            // for a new one could send it sealed, and it would be there twice.
+            if !repeat || first_signed {
+                let text = text.saved();
+                self.keep_queued(channel, text);
+            }
         }
         self.request(
             Pending::Send {
@@ -8639,6 +8821,37 @@ mod tests {
         restored.stop_sending();
         assert_eq!(given_up(&mut restored), whole(reference));
         assert!(restored.queued().is_empty());
+    }
+
+    #[test]
+    fn a_text_removed_elsewhere_leaves_the_queue_alone_and_for_good() {
+        let mut e = engine();
+        let reaction = pb::Content {
+            kind: Some(pb::content::Kind::Reaction(pb::Reaction {
+                emoji: "x".into(),
+                ..Default::default()
+            })),
+        };
+        let texts = [Queued::text("removed"), Queued::placed(reaction, None)];
+        let [removed, kept] = [texts[0].send_id, texts[1].send_id];
+        let outbox = &mut e.channels.entry(1).or_default().outbox;
+        outbox.extend(texts.map(Outgoing::Text));
+        let saved = e.snapshot();
+        let waiting = |e: &Engine| -> Vec<[u8; 16]> {
+            let texts = e.channels[&1].outbox.iter().filter_map(|o| match o {
+                Outgoing::Text(t) => Some(t.send_id),
+                _ => None,
+            });
+            texts.collect()
+        };
+        let done = e.forget_queued(&removed).unwrap();
+        assert_eq!(waiting(&e), [kept]);
+        assert!(e.forget_queued(&removed).is_none());
+        // Kept beside the state saved before, it says the same there.
+        let mut restored = Engine::restore(&saved, "chat.example").unwrap();
+        assert_eq!(waiting(&restored), [removed, kept]);
+        restored.queue_again(&done).unwrap();
+        assert_eq!(waiting(&restored), [kept]);
     }
 
     #[test]

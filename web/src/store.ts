@@ -11,6 +11,7 @@
 
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Request } from "./protocol";
 import { plain } from "./markdown";
+import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
 
@@ -592,6 +593,8 @@ function call<T>(db: IDBDatabase, mode: IDBTransactionMode, run: (s: IDBObjectSt
 /// lock was first set, so a tab of an older release, which knows only the
 /// first names, can't overwrite what the new key seals.
 const ACCOUNT = ["account", "account@2"] as const;
+/// Beside each, the texts queued since it was written (`Beside`).
+const QUEUED = { account: "account-queued", "account@2": "account@2-queued" } as const;
 const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
 /// What is written and not sent, under names of its own: an app from before
 /// drafts were kept neither reads nor writes them.
@@ -617,12 +620,27 @@ export interface Written {
   drafts: Record<string, Draft>;
   /// By `PendingMessage.key`.
   unsent: Record<string, KeptUnsent>;
+  /// What became of a message, by its send id. Another tab's account, or
+  /// the texts beside it, may still hold it to be sent: it isn't, whatever
+  /// they say. That it has no entry in `unsent` would prove nothing: a
+  /// reaction, an edit or a command never has one.
+  gone: Record<string, Gone>;
 }
+
+export type Gone = "arrived" | "removed";
 
 /// What to keep in place of what was kept under each key; null erases it.
 export interface WrittenChanges {
   drafts?: Record<string, Draft | null>;
   unsent?: Record<string, KeptUnsent | null>;
+  gone?: Record<string, Gone | null>;
+}
+
+/// What the identity `of` wrote, changed in the same write as the account
+/// or the texts beside it, so that whenever the app ends, they agree.
+export interface WrittenBy {
+  of: string;
+  changes: WrittenChanges;
 }
 
 interface KeptDrafts extends Partial<Written> {
@@ -634,6 +652,8 @@ export class Store {
   /// Writes and the switch to a new storage key run one at a time, so no
   /// write seals under the old key after the switch.
   private turn: Promise<unknown> = Promise.resolve();
+  /// The account's mark as this tab saved it last; null before that.
+  private saved: string | null = null;
 
   private constructor(
     private db: IDBDatabase,
@@ -997,6 +1017,8 @@ export class Store {
   private async rekey(key: CryptoKey, history: History | boolean): Promise<void> {
     const lock = this.lock!;
     const old = lock.rekeying!;
+    const queued = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(QUEUED.account));
+    const beside = queued && (await unseal<Beside>(old, queued).catch(() => undefined));
     for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS]) {
       const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
@@ -1006,12 +1028,21 @@ export class Store {
           return undefined;
         });
         const again = value === undefined ? null : await seal(key, value);
+        // The texts beside the account move with it.
+        const texts =
+          again && before === "account" && beside?.after === mark(sealed)
+            ? await seal(key, { ...beside, after: mark(again) } satisfies Beside)
+            : null;
         await this.guarded(lock.generation, (s) => {
           // A newer value written under the new key since stays.
           const kept = s.get(after);
           kept.onsuccess = () => {
-            if (kept.result === undefined && again) s.put(again, after);
+            if (kept.result === undefined && again) {
+              s.put(again, after);
+              if (texts) s.put(texts, QUEUED["account@2"]);
+            }
             s.delete(before);
+            if (before === "account") s.delete(QUEUED.account);
           };
           return kept;
         });
@@ -1028,27 +1059,80 @@ export class Store {
   }
 
   async load(): Promise<Saved | SavedV1 | null> {
-    return this.read<Saved | SavedV1>(this.lock ? ACCOUNT[1] : ACCOUNT[0]);
+    return this.read<Saved | SavedV1>(this.account());
   }
 
-  /// The name is chosen when the write's turn comes, after any switch.
-  save(saved: Saved): Promise<void> {
-    return this.write(() => (this.lock ? ACCOUNT[1] : ACCOUNT[0]), saved);
+  /// The texts queued since what `load` reads was saved. None where another
+  /// version of the app saved since: it knows nothing of them, and they are
+  /// older than what it saved.
+  async loadQueued(): Promise<QueuedText[]> {
+    const name = this.account();
+    const [saved, queued] = await Promise.all(
+      [name, QUEUED[name]].map((n) => call<Sealed | undefined>(this.db, "readonly", (s) => s.get(n))),
+    );
+    if (!saved || !queued) return [];
+    const beside = await unseal<Beside>(this.key!, queued);
+    return beside.after === mark(saved) ? beside.texts : [];
   }
 
-  /// Keeps the account and what `of` wrote in one write, so that whenever
-  /// the app ends, a message is either still written or on its way, and
-  /// never both or neither.
-  async saveWith(saved: Saved, of: string, changes: WrittenChanges): Promise<void> {
-    await this.changing(of, changes, (written) =>
+  /// Saves the account, and `texts` and what `by` changes beside it in the
+  /// same transaction. The name is chosen when the write's turn comes,
+  /// after any switch.
+  save(saved: Saved, texts: QueuedText[], by?: WrittenBy): Promise<void> {
+    return this.beside(by, async (written) => {
+      const name = this.account();
+      const sealed = await seal(this.key!, saved);
+      const queued = texts.length > 0 ? await seal(this.key!, { after: mark(sealed), texts } satisfies Beside) : null;
+      await this.guarded(this.lock?.generation ?? null, (s) => {
+        if (queued) s.put(queued, QUEUED[name]);
+        else s.delete(QUEUED[name]);
+        written(s);
+        return s.put(sealed, name);
+      });
+      this.saved = mark(sealed);
+    });
+  }
+
+  /// Saves `texts`, and what `by` changes, beside the account as this tab
+  /// saved it last, a small write however much the account holds. False,
+  /// writing nothing, when the account was saved by another tab since, or
+  /// not yet by this one.
+  saveQueued(texts: QueuedText[], by?: WrittenBy): Promise<boolean> {
+    return this.beside(by, async (put) => {
+      const name = this.account();
+      const after = this.saved;
+      if (after === null) return false;
+      const queued = await seal(this.key!, { after, texts } satisfies Beside);
+      let written = false;
+      await this.guarded(this.lock?.generation ?? null, (s) => {
+        const read = s.get(name);
+        read.onsuccess = () => {
+          if (!read.result || mark(read.result as Sealed) !== after) return;
+          written = true;
+          s.put(queued, QUEUED[name]);
+          put(s);
+        };
+        return read;
+      });
+      return written;
+    });
+  }
+
+  private account(): (typeof ACCOUNT)[number] {
+    return this.lock ? ACCOUNT[1] : ACCOUNT[0];
+  }
+
+  /// Runs `job` in this tab's order, giving it what puts the changes of
+  /// `by` into its own transaction.
+  private beside<T>(by: WrittenBy | undefined, job: (put: (s: IDBObjectStore) => void) => Promise<T>): Promise<T> {
+    if (!by) return this.exclusive(() => job(() => undefined));
+    return this.changing(by.of, by.changes, (written) =>
       this.exclusive(async () => {
         const at = this.lock ? 1 : 0;
-        const account = await seal(this.key!, saved);
-        const beside = written && (await seal(this.key!, written));
-        await this.guarded(this.lock?.generation ?? null, (s) => {
-          if (beside) s.put(beside, DRAFTS[at]);
+        const sealed = written && (await seal(this.key!, written));
+        return job((s) => {
+          if (sealed) s.put(sealed, DRAFTS[at]);
           else for (const name of DRAFTS) s.delete(name);
-          return s.put(account, ACCOUNT[at]);
         });
       }),
     );
@@ -1058,7 +1142,7 @@ export class Store {
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
-      for (const name of [...ACCOUNT, ...SIGNING_IN, ...DRAFTS, "lock"]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, "lock"]) s.delete(name);
       return s.count();
     });
     this.lock = null;
@@ -1092,11 +1176,11 @@ export class Store {
         const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(DRAFTS[0]));
         kept = sealed ? await unseal<KeptDrafts>(old, sealed) : null;
       }
-      if (kept?.of === of) return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {} };
+      if (kept?.of === of) return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {}, gone: kept.gone ?? {} };
     } catch (error) {
       console.error("comvoip: the drafts kept here didn't open:", error);
     }
-    return { drafts: {}, unsent: {} };
+    return { drafts: {}, unsent: {}, gone: {} };
   }
 
   /// Keeps `changes`. The others stay as another tab may have left them.
@@ -1120,13 +1204,13 @@ export class Store {
 
   /// Gives `put` what `of` wrote with `changes` made to it, null for
   /// nothing, while no other tab changes it.
-  private async changing(
+  private changing<T>(
     of: string,
     changes: WrittenChanges | ((written: Written) => void),
-    put: (written: KeptDrafts | null) => Promise<void>,
-  ): Promise<void> {
-    await navigator.locks.request(DRAFTS_LOCK, async () => {
-      const { drafts, unsent } = await this.written(of);
+    put: (written: KeptDrafts | null) => Promise<T>,
+  ): Promise<T> {
+    return navigator.locks.request(DRAFTS_LOCK, async () => {
+      const { drafts, unsent, gone } = await this.written(of);
       const change = <T>(kept: Record<string, T>, by: Record<string, T | null> = {}) => {
         for (const [key, value] of Object.entries(by)) {
           if (value) kept[key] = value;
@@ -1134,10 +1218,10 @@ export class Store {
         }
         return Object.keys(kept).length;
       };
-      if (typeof changes === "function") changes({ drafts, unsent });
+      if (typeof changes === "function") changes({ drafts, unsent, gone });
       const by = typeof changes === "function" ? {} : changes;
-      const left = change(drafts, by.drafts) + change(unsent, by.unsent);
-      await put(left > 0 ? { of, drafts, unsent } : null);
+      const left = change(drafts, by.drafts) + change(unsent, by.unsent) + change(gone, by.gone);
+      return put(left > 0 ? { of, drafts, unsent, gone } : null);
     });
   }
 
@@ -1204,6 +1288,18 @@ export class Store {
 export interface Sealed {
   iv: Uint8Array;
   data: ArrayBuffer;
+}
+
+/// Texts queued after the account was saved with the mark `after`.
+interface Beside {
+  after: string;
+  texts: QueuedText[];
+}
+
+/// What tells one save of the account from any other: its IV, made anew
+/// each time, by every version of the app.
+function mark(sealed: Sealed): string {
+  return sealed.iv.join();
 }
 
 /// Seals `value`, bound to `place` when given (what it is stored under),

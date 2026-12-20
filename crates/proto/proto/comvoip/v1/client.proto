@@ -190,6 +190,16 @@ message ChannelGroup {
   bool keys_checked = 92;
 }
 
+// A text queued since the state was last saved, or one that left the queue
+// since, kept beside the state until it is saved again.
+message QueuedSince {
+  uint64 channel = 1;
+  QueuedText text = 2;
+  // The server took the text or it was given up: it isn't sent again, also
+  // when it has been deleted since. `text` then names only its send_id.
+  bool done = 3;
+}
+
 message QueuedText {
   string body = 1;
   // As SendMessage.send_id: the same on every try.

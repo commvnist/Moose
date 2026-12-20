@@ -156,9 +156,12 @@ import {
   type SavedServer,
   type SavedSpace,
   type VerifiedEntry,
+  type Gone,
+  type WrittenBy,
   type WrittenChanges,
 } from "./store";
 import { legible } from "./legible";
+import { Saver, type Keep } from "./saver";
 import { passwordProblem } from "./password";
 import { noAnswer, refusalOf } from "./refusal";
 
@@ -259,7 +262,25 @@ function globalStore(): Store {
 /// The messages this device keeps; null while the app flag is off.
 let history: History | null = null;
 let saved: Saved | null = null;
-let saving: Promise<void> = Promise.resolve();
+const saver = new Saver(
+  {
+    save: async (texts) => {
+      const [account, at] = [saved, store];
+      if (!account || !at) return;
+      const kept = texts.filter(({ place }) => account.servers[place] ?? account.spaces[place]);
+      await withWritten(true, (by) => at.save(account, kept, by).then(() => true));
+    },
+    saveTexts: async (texts) => {
+      const at = store;
+      if (!saved || !at) return true;
+      return !writtenAs && withWritten(true, (by) => at.saveQueued(texts, by));
+    },
+  },
+  (error) => {
+    if (error instanceof StaleKey) stale();
+    else console.error("comvoip: couldn't save; trying again with the next change:", error);
+  },
+);
 /// Conversations read from a copy a server keeps for the hub's network,
 /// by key: that server's host and the copy's space there.
 const readCopies = new Map<string, { host: string; space: string }>();
@@ -1066,62 +1087,61 @@ function connect(c: Conn) {
   c.socket = ws;
 }
 
-/// Runs after every call that can change an engine: saves its state
-/// before sending what it produced, so a reload never loses a commit or
-/// key package the server has seen, and once an entry joined its log
-/// (not on presence or voice, which it doesn't keep), so a
-/// reload while its server can't be reached finds what the page showed
+/// Runs after every call that can change an engine: saves what it asks for
+/// before sending what it produced (saver.ts), so a reload never loses a
+/// commit, a key package or a text the server has seen, and at once when an
+/// entry joined its log (not on presence or voice, which it doesn't keep),
+/// so a reload while its server can't be reached finds what the page showed
 /// (the servers keeping copies, above all); then shows its events.
 function after(c: Conn) {
   const session = c.session;
   if (!session) return;
-  const { frames, sealed, events: json, save, logMoved } = session.take() as {
-    frames: Uint8Array<ArrayBuffer>[];
-    sealed: Sealed[];
-    events: string;
-    save: boolean;
-    logMoved: boolean;
-  };
+  const { frames, sealed, events: json, keep, queued, logMoved } = session.take() as Taken & { sealed: Sealed[] };
   const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
-  const earlier = drafting;
-  let changes: WrittenChanges | null = null;
-  let saves = false;
-  if (frames.length > 0 || sealed.length > 0 || save || logMoved) {
-    saves = true;
-    const snapshot = b64(session.snapshot());
-    saving = saving
-      .then(async () => {
-        const kept = keptOf(c);
-        // A session that only signs in, while the community is followed
-        // elsewhere, keeps nothing.
-        if (!saved || !store || !kept || c.community || session !== c.session) {
-          if (changes) void keepWritten(changes);
-          return;
-        }
-        kept.snapshot = snapshot;
-        await saveAlong(changes, earlier);
-      })
-      .then(
-        () => {
-          if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
-            for (const frame of frames) ws.send(frame);
-            for (const request of sealed) void postSealed(c, session, request);
-          }
-        },
-        (error) => {
-          // Sending without a saved state could lock this device out of a
-          // channel after a reload; reconnecting retries from a clean state.
-          if (error instanceof StaleKey) stale();
-          else console.error("comvoip: couldn't save; reconnecting instead of sending:", error);
-          ws?.close();
-        },
-      );
-  }
+  saver.took(
+    session,
+    c.host,
+    // A session that only signs in, while the community is followed
+    // elsewhere, keeps nothing.
+    () => !c.community && session === c.session && keepState(keptOf(c), session),
+    logMoved ? "state" : keep,
+    queued.map(b64),
+    () => {
+      if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
+        for (const frame of frames) ws.send(frame);
+        for (const request of sealed) void postSealed(c, session, request);
+      }
+    },
+    (error) => unsaved(ws, error),
+  );
   handle(c, events);
-  changes = takeAlong(saves ? earlier : null);
   schedule(c);
   for (const s of [...c.spaces.values()]) afterSpace(c, s);
+}
+
+/// What a session gives to send, save and show (`Session.take`).
+interface Taken {
+  frames: Uint8Array<ArrayBuffer>[];
+  events: string;
+  keep: Keep;
+  queued: Uint8Array[];
+  logMoved: boolean;
+}
+
+/// Puts `session`'s state in `kept`, for the next whole save.
+function keepState(kept: { snapshot: string | null } | undefined, session: Session): boolean {
+  if (!kept) return false;
+  kept.snapshot = b64(session.snapshot());
+  return true;
+}
+
+/// Sending without a saved state could lock this device out of a channel
+/// after a reload; reconnecting retries from a clean state.
+function unsaved(ws: WebSocket | null, error: unknown) {
+  if (error instanceof StaleKey) stale();
+  else console.error("comvoip: couldn't save; reconnecting instead of sending:", error);
+  ws?.close();
 }
 
 /// A request the engine sends with no session (decision record 0006).
@@ -1782,7 +1802,7 @@ function addMessage(
   const sent = m.ref ? screen.pending.find((p) => p.ref === m.ref) : undefined;
   if (sent) {
     screen.pending = screen.pending.filter((p) => p !== sent);
-    settled(sent.key);
+    settled(sent.key, "arrived");
   }
   const list = (screen.messages[m.channel] ??= []);
   const at = placeIn(list, m.id);
@@ -2245,11 +2265,11 @@ function open(host: string): Conn {
   c.session?.free();
   c.session = null;
   if (kept.at) {
-    hostCommunity(c, kept.at, kept.snapshot ? restore(kept.snapshot, kept.at.host, memberDocument) : null, kept.intent);
+    hostCommunity(c, kept.at, kept.snapshot ? restore(host, kept.snapshot, kept.at.host, memberDocument) : null, kept.intent);
     return c;
   }
   if (kept.snapshot) {
-    start(c, restore(kept.snapshot, host, memberDocument), true);
+    start(c, restore(host, kept.snapshot, host, memberDocument), true);
   } else {
     const session = new Session(keys.identity, serverName(host), kept.intent ?? "{}");
     if (kept.inherit) session.inherit_keys(kept.inherit);
@@ -2744,107 +2764,119 @@ function markLeft(host: string, root?: string) {
 }
 
 async function persist() {
-  saving = saving.then(async () => {
-    if (saved && store) await store.save(saved);
-  });
-  await saving.catch((error: unknown) => {
+  await saver.save().catch((error: unknown) => {
     if (error instanceof StaleKey) stale();
     throw error;
   });
 }
 
-/// The last change of the drafts kept here.
-let drafting: Promise<void> = Promise.resolve();
-
-/// What changes of what is written here (store.ts `Written`) once the engine
-/// has answered what it was last asked: set by the request, or by an event.
+/// What changes of what is written here (store.ts `Written`), set by a
+/// request or an event and not yet kept. The save that takes what the engine
+/// was asked or told in the same step takes these with it, so that whenever
+/// the app ends, the engine's record and what is kept of a message agree.
 let along = nothing();
 /// What a write that failed was to change: the next one takes it with it,
 /// but for what that one changes itself.
 let carried = nothing();
+/// The identity that wrote what is kept, once the account has another
+/// (takeNewKeys), until it is saved under that.
+let writtenAs: string | null = null;
+/// Messages removed or arrived that another tab's account, or the texts
+/// beside it, may hold still (store.ts `Written`), by their send ids.
+const gone = new Map<string, Gone>();
+/// Whether every place has started without those: what this tab saves from
+/// then on no longer holds them.
+let opened = false;
 
 function nothing(): Required<WrittenChanges> {
-  return { drafts: {}, unsent: {} };
+  return { drafts: {}, unsent: {}, gone: {} };
 }
 
-const isNothing = ({ drafts, unsent }: Required<WrittenChanges>) => Object.keys(drafts).length + Object.keys(unsent).length === 0;
+const over = (was: Required<WrittenChanges>, now: Required<WrittenChanges>): Required<WrittenChanges> => ({
+  drafts: { ...was.drafts, ...now.drafts },
+  unsent: { ...was.unsent, ...now.unsent },
+  gone: { ...was.gone, ...now.gone },
+});
 
-/// Takes those changes to go with the save of a session just begun, after
-/// those of `earlier`; where none was (`earlier` null) they are kept now.
-function takeAlong(earlier: Promise<void> | null): WrittenChanges | null {
-  const changes = along;
-  if (isNothing(changes) && (!earlier || isNothing(carried))) return null;
+const isNothing = (changes: Required<WrittenChanges>) => Object.values(changes).every((by) => Object.keys(by).length === 0);
+
+/// Has `write` keep what changed of what is written here, where devices keep
+/// messages at all, in one write with what else it keeps: for `saves`, the
+/// account or the texts beside it. It answers whether it wrote.
+async function withWritten(saves: boolean, write: (by?: WrittenBy) => Promise<boolean>): Promise<boolean> {
+  let changes = over(carried, along);
   along = nothing();
-  if (!earlier) {
-    void keepWritten(changes);
-    return null;
-  }
-  drafting = saving;
-  return changes;
-}
-
-/// Keeps what was set outside a save of a session.
-const keepSoon = () => queueMicrotask(() => void takeAlong(null));
-
-/// Saves the account with `changes` in the same write, so that whenever the
-/// app ends, the account and what is kept of a message agree.
-async function saveAlong(changes: WrittenChanges | null, earlier: Promise<void>) {
-  if (!saved || !store) return;
-  if (!changes || !me || !KEEP_HISTORY) return store.save(saved);
-  await earlier;
-  await withCarried(changes, (all) => store!.saveWith(saved!, me!.identity, all));
-  tellErased(changes);
-}
-
-/// Saves the account under its new identity, and in the same write what was
-/// written here under `was`, the one before. No engine sends those messages
-/// any more: they are shown as not sent. One that went out may have arrived,
-/// and under the new keys the server wouldn't know it again.
-async function saveWrittenBy(was: string) {
-  const earlier = drafting;
-  const moved = saving.then(async () => {
-    await earlier;
-    if (!saved || !store || !me) return;
-    const written = await store.written(was);
-    for (const [key, kept] of Object.entries(written.unsent)) {
-      const now = failed(kept);
-      if (kept.request.sendId) now.pending.unsure = true;
-      written.unsent[key] = now;
-      unsent.set(key, now);
-      const row = sessionOf(kept.where)?.screen.pending.find((p) => p.key === key);
-      if (row) Object.assign(row, now.pending);
-    }
-    await store.saveWith(saved, me.identity, written);
-  });
-  saving = moved;
-  // What is written from now on waits for it.
-  drafting = moved.catch(() => undefined);
-  await moved.catch((error: unknown) => {
-    if (error instanceof StaleKey) stale();
-    throw error;
-  });
-}
-
-async function withCarried(changes: WrittenChanges, write: (all: WrittenChanges) => Promise<void>) {
-  const over = (was: WrittenChanges, now: WrittenChanges) => ({
-    drafts: { ...was.drafts, ...now.drafts },
-    unsent: { ...was.unsent, ...now.unsent },
-  });
-  const all = over(carried, changes);
   carried = nothing();
+  const of = KEEP_HISTORY ? me?.identity : undefined;
+  if (!of) return write();
+  // This tab's engines hold none of these, so once it saved, nothing does,
+  // but for another tab, which may save its own over it. A message that
+  // arrived, the server knows again.
+  let done = saves && opened ? [...gone] : [];
+  if (done.some(([, how]) => how === "removed") && (await othersRun())) done = done.filter(([, how]) => how === "arrived");
+  let wrote = false;
   try {
-    await write(all);
-  } catch (error) {
-    carried = over(all, carried);
-    throw error;
+    if (writtenAs) changes = over(await notSentBy(writtenAs), changes);
+    const by = { ...changes, gone: { ...changes.gone, ...Object.fromEntries(done.map(([id]) => [id, null])) } };
+    wrote = await write(isNothing(by) ? undefined : { of, changes: by });
+  } finally {
+    if (wrote) {
+      writtenAs = null;
+      for (const [id] of done) gone.delete(id);
+      tellErased(changes);
+    } else {
+      carried = over(changes, carried);
+    }
   }
+  return wrote;
 }
 
-const keepWritten = (changes: WrittenChanges) =>
-  keepDrafts(async (of) => {
-    await withCarried(changes, (all) => store!.changeWritten(of, all));
-    tellErased(changes);
-  });
+/// Whether another tab of the app runs. Said to be so where the browser
+/// can't tell.
+async function othersRun(): Promise<boolean> {
+  const { held } = await navigator.locks.query().catch(() => ({ held: undefined }));
+  return !held || held.some(({ name }) => name?.startsWith(tabLock("")) && name !== tabLock(TAB));
+}
+
+/// What was written here under the identity `was`, the one before. No engine
+/// sends those messages any more: they are shown as not sent. One that went
+/// out may have arrived, and under the new keys the server wouldn't know it
+/// again.
+async function notSentBy(was: string): Promise<Required<WrittenChanges>> {
+  const written = await store!.written(was);
+  for (const [key, kept] of Object.entries(written.unsent)) {
+    const now = failed(kept);
+    if (kept.request.sendId) now.pending.unsure = true;
+    written.unsent[key] = now;
+    unsent.set(key, now);
+    const row = sessionOf(kept.where)?.screen.pending.find((p) => p.key === key);
+    if (row) Object.assign(row, now.pending);
+  }
+  return written;
+}
+
+/// Keeps what was set outside a save of a session, once the step is over.
+const keepSoon = () => queueMicrotask(() => void keepNow());
+
+/// Keeps what changed of what is written here, unless a save takes it first;
+/// resolves once every change so far is kept, or failed to be.
+async function keepNow(): Promise<void> {
+  if (isNothing(along)) return saver.settled();
+  await saver
+    .also(async () => {
+      const [at, account] = [store, saved];
+      // The account is about to be saved under its new identity.
+      if (!at || !account || writtenAs || isNothing(over(carried, along))) return;
+      await withWritten(false, async (by) => {
+        if (by) await at.changeWritten(by.of, by.changes);
+        return true;
+      });
+    })
+    .catch((error: unknown) => {
+      if (error instanceof StaleKey) stale();
+      else console.error("comvoip: drafts not kept:", error);
+    });
+}
 
 /// The drafts as this tab last kept them. A channel has one for all tabs,
 /// so sending from one erases what another is writing there: told of it,
@@ -2853,7 +2885,7 @@ const typed = new Map<string, Draft>();
 const erasedChannel = new BroadcastChannel("comvoip-drafts");
 erasedChannel.onmessage = ({ data: keys }: MessageEvent<string[]>) => {
   const mine = keys.flatMap((key) => (typed.has(key) ? [[key, typed.get(key)!] as const] : []));
-  if (mine.length > 0) void keepWritten({ drafts: Object.fromEntries(mine) });
+  if (mine.length > 0) void keepDrafts(Object.fromEntries(mine));
 };
 
 function tellErased({ drafts = {} }: WrittenChanges) {
@@ -2861,33 +2893,33 @@ function tellErased({ drafts = {} }: WrittenChanges) {
   if (keys.length > 0) erasedChannel.postMessage(keys);
 }
 
-/// Keeps drafts as `change` says, given the identity they are of. An
-/// operator's choice that devices keep no messages holds for them too.
-function keepDrafts(change: (of: string) => Promise<void>): Promise<void> {
-  const of = me?.identity;
-  if (!saved || !store || !of || !KEEP_HISTORY) return Promise.resolve();
-  drafting = drafting
-    .then(() => (saved ? change(of) : undefined))
-    .catch((error: unknown) => {
-      if (error instanceof StaleKey) stale();
-      else console.error("comvoip: drafts not kept:", error);
-    });
-  return drafting;
+function keepDrafts(drafts: Record<string, Draft | null>): Promise<void> {
+  Object.assign(along.drafts, drafts);
+  return keepNow();
 }
 
 /// Forgets what this device kept of a community or conversation: its
 /// messages, what of them was read, and what was written there and not sent.
 function forgetKept(place: string) {
-  void keepDrafts(async (of) => {
-    const { drafts, unsent } = await store!.written(of);
-    const gone = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, null]));
-    const here = { ...unsent, ...carried.unsent };
-    const changes = {
-      drafts: gone(Object.keys({ ...drafts, ...carried.drafts }).filter((key) => key.startsWith(`${place}\u0000`))),
-      unsent: gone(Object.keys(here).filter((key) => here[key]?.where === place)),
-    };
-    await withCarried(changes, (all) => store!.changeWritten(of, all));
-  });
+  const here = (key: string) => key.startsWith(`${place}\u0000`);
+  const of = KEEP_HISTORY ? me?.identity : undefined;
+  if (of) {
+    void saver
+      .also(async () => {
+        if (!saved || !store) return;
+        const kept = await store.written(of);
+        const erased = nothing();
+        const drafts = { ...kept.drafts, ...carried.drafts };
+        for (const key of Object.keys(drafts)) if (here(key)) erased.drafts[key] = null;
+        const messages = { ...kept.unsent, ...carried.unsent };
+        for (const [key, x] of Object.entries(messages)) if (x?.where === place) erased.unsent[key] = null;
+        along = over(erased, along);
+        keepSoon();
+      })
+      .catch((error: unknown) => console.error("comvoip: drafts not forgotten:", error));
+  }
+  for (const key of Object.keys(along.drafts)) if (here(key)) along.drafts[key] = null;
+  for (const [key, x] of Object.entries(along.unsent)) if (x?.where === place) along.unsent[key] = null;
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
   for (const key of typed.keys()) if (key.startsWith(`${place}\u0000`)) typed.delete(key);
   history?.forget(place);
@@ -3212,10 +3244,17 @@ function keepUnsent(where: string, pending: PendingMessage, { files: _, draft, .
 
 /// Forgets what was kept of message `key`: it arrived, or was removed. An
 /// arrival is kept in the same write as the engine's own record of it.
-function settled(key: string) {
+function settled(key: string, how: Gone) {
   outgoing.delete(key);
-  if (!unsent.delete(key)) return;
+  const kept = unsent.get(key);
+  if (!kept) return;
+  unsent.delete(key);
   along.unsent[key] = null;
+  const id = kept.request.sendId;
+  if (id) {
+    gone.set(id, how);
+    along.gone[id] = how;
+  }
   keepSoon();
 }
 
@@ -3237,7 +3276,7 @@ const elsewhere = new Set<string>();
 async function claim(key: string): Promise<boolean> {
   const of = me?.identity;
   if (!unsent.has(key) || !store || !of || !KEEP_HISTORY) return true;
-  await drafting;
+  await keepNow();
   // Not stored, as the disk is full: no other tab knows of it.
   if (carried.unsent[key]) return true;
   const taken = await store
@@ -3273,7 +3312,7 @@ async function ended(tab: string) {
   watched.delete(tab);
   const of = me?.identity;
   if (!store || !of) return;
-  await drafting;
+  await keepNow();
   const now = await store.changeUnsent(of, (all) => {
     for (const [key, kept] of Object.entries(all)) if (kept.tab === tab) all[key] = failed(kept);
     return all;
@@ -3737,15 +3776,21 @@ function openSpace(key: string) {
     placementFailed: new Set(),
   };
   c.spaces.set(key, s);
-  startSpace(c, s, kept.snapshot ? restore(kept.snapshot, host) : null, kept.intent);
+  startSpace(c, s, kept.snapshot ? restore(key, kept.snapshot, host) : null, kept.intent);
 }
 
 /// A session restored from `snapshot`, given the account's saved document
 /// where it is newer than the one the snapshot holds (a move, say, taken
 /// from another server's log after this snapshot was saved), so it signs
-/// in with that one and the server stores it.
-function restore(snapshot: string, host: string, document = keysOf(saved!).document): Session {
+/// in with that one and the server stores it. The texts queued at `place`
+/// since go on from where they were.
+function restore(place: string, snapshot: string, host: string, document = keysOf(saved!).document): Session {
   const session = Session.restore(unb64(snapshot), serverName(host));
+  for (const text of saver.queuedAt(place)) session.queue_again(unb64(text));
+  for (const id of gone.keys()) {
+    const done = session.forget_queued(unb64(id));
+    if (done) saver.found([{ place, text: b64(done) }]);
+  }
   session.set_document(document, Date.now());
   return session;
 }
@@ -3793,44 +3838,23 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
 function afterSpace(c: Conn, s: Space) {
   const session = s.session;
   if (!session) return;
-  const { frames, events: json, save, logMoved } = session.take() as {
-    frames: Uint8Array<ArrayBuffer>[];
-    events: string;
-    save: boolean;
-    logMoved: boolean;
-  };
+  const { frames, events: json, keep, queued, logMoved } = session.take() as Taken;
   const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
-  const earlier = drafting;
-  let changes: WrittenChanges | null = null;
-  let saves = false;
-  if (frames.length > 0 || save || logMoved) {
-    saves = true;
-    const snapshot = b64(session.snapshot());
-    saving = saving
-      .then(async () => {
-        const kept = s.of === null ? saved?.spaces[s.key] : saved?.servers[s.of];
-        if (!saved || !store || !kept || session !== s.session) {
-          if (changes) void keepWritten(changes);
-          return;
-        }
-        kept.snapshot = snapshot;
-        await saveAlong(changes, earlier);
-      })
-      .then(
-        () => {
-          if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
-            for (const frame of frames) ws.send(frame);
-          }
-        },
-        (error) => {
-          console.error("comvoip: couldn't save; reconnecting instead of sending:", error);
-          ws?.close();
-        },
-      );
-  }
+  saver.took(
+    session,
+    s.of ?? s.key,
+    () => session === s.session && keepState(s.of === null ? saved?.spaces[s.key] : saved?.servers[s.of], session),
+    logMoved ? "state" : keep,
+    queued.map(b64),
+    () => {
+      if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
+        for (const frame of frames) ws.send(frame);
+      }
+    },
+    (error) => unsaved(ws, error),
+  );
   handleSpace(c, s, events);
-  changes = takeAlong(saves ? earlier : null);
   if (s.wakeTimer) clearTimeout(s.wakeTimer);
   s.wakeTimer = null;
   const at = s.session?.next_wakeup();
@@ -3910,7 +3934,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
               unrelay(c, s, true);
               return;
             }
-            startSpace(c, s, restore(b64(s.session!.snapshot()), c.host), kept.intent);
+            startSpace(c, s, restore(s.key, b64(s.session!.snapshot()), c.host), kept.intent);
             return;
           }
           if (s.restored && s.inviting.length === 0) resumeSetup(s, kept.invites);
@@ -6699,8 +6723,8 @@ async function removed(keysChanged = false) {
   if (outboxTimer) clearTimeout(outboxTimer);
   inboxTimer = null;
   outboxTimer = null;
-  await saving;
-  await drafting;
+  saver.forget();
+  await saver.settled();
   history = null;
   await store?.forget();
   postMessage({ type: "removed", keysChanged } satisfies Push);
@@ -6945,7 +6969,8 @@ async function takeNewKeys(change: KeptKeyChange) {
   const was = me?.identity;
   whoAmI(s);
   confirmed.clear();
-  await (was && KEEP_HISTORY ? saveWrittenBy(was) : persist());
+  if (was && KEEP_HISTORY) writtenAs = was;
+  await persist();
   for (const host of Object.keys(s.servers)) open(host);
   for (const key of Object.keys(s.spaces)) openSpace(key);
   push();
@@ -8181,6 +8206,7 @@ async function openAccount(): Promise<{ account: boolean }> {
     return { account: false };
   }
   await ready;
+  saver.found(await store.loadQueued());
   saved = upgrade(raw, location.host);
   if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) saved.recovery = null;
   // Shares a lock change left at the home go once it is reached.
@@ -8195,11 +8221,15 @@ async function openAccount(): Promise<{ account: boolean }> {
   postMessage({ type: "emoji", used: saved.emoji ?? [] } satisfies Push);
   unsent.clear();
   typed.clear();
+  gone.clear();
+  opened = false;
+  writtenAs = null;
   along = nothing();
   carried = nothing();
   if (KEEP_HISTORY) {
     const written = await store.written(me!.identity);
     for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
+    for (const [id, how] of Object.entries(written.gone)) gone.set(id, how);
     postMessage({ type: "drafts", drafts: written.drafts } satisfies Push);
   }
   // The keys were changed, on another device or by this one's own
@@ -8211,6 +8241,7 @@ async function openAccount(): Promise<{ account: boolean }> {
     if (!saved.servers[saved.home]) openHome();
     for (const key of Object.keys(saved.spaces)) openSpace(key);
   }
+  opened = true;
   void syncList();
   void syncVault("friends");
   void syncVault("verified");
@@ -8363,7 +8394,8 @@ async function serve(request: Request): Promise<unknown> {
     case "eraseDevice": {
       for (const c of allConns()) close(c);
       saved = null;
-      await drafting;
+      saver.forget();
+      await saver.settled();
       await Store.erase();
       return null;
     }
@@ -8604,7 +8636,7 @@ async function serve(request: Request): Promise<unknown> {
       // Only one that failed: the engine still sends the others.
       if (screen?.pending.some((p) => p.key === request.key && !p.failed)) return null;
       if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key);
-      if (await claim(request.key)) settled(request.key);
+      if (await claim(request.key)) settled(request.key, "removed");
       else drop(request.key);
       push();
       return null;
@@ -8682,7 +8714,7 @@ async function serve(request: Request): Promise<unknown> {
         if (draft) typed.set(key, draft);
         else typed.delete(key);
       }
-      await keepWritten({ drafts: request.drafts });
+      await keepDrafts(request.drafts);
       return null;
     case "attach":
       return attach(request.conversation ?? active, request.channel, request.file, request.size);

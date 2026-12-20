@@ -538,6 +538,8 @@ impl Session<'_> {
         let mut floor = state.handed.clone();
         loop {
             let (frames, events) = self.engine.take();
+            // Not needed beside a state saved whole; left there they pile up.
+            self.engine.take_queued();
             // Saved before the server sees what the frames change, so a
             // bot stopped at any moment restarts with the groups it holds.
             if !frames.is_empty() {

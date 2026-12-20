@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::*;
 use comvoip_client::{
-    Engine, Event, Intent, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place, Restored,
-    ThreadRef, Trust, rich,
+    Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place,
+    Restored, ThreadRef, Trust, rich,
 };
 use tokio::sync::mpsc;
 
@@ -888,8 +888,8 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     assert!(alice_peer.engine.names_key().is_some());
     assert_eq!(alice_peer.engine.shown_community().unwrap().name, "Friends");
     // Taking it sent nothing, so the app is told to save it.
-    assert!(alice_peer.engine.take_unsaved());
-    assert!(!alice_peer.engine.take_unsaved());
+    assert_ne!(alice_peer.engine.take_keep(), Keep::Nothing);
+    assert_eq!(alice_peer.engine.take_keep(), Keep::Nothing);
     assert_eq!(alice_peer.channel("general"), general);
 }
 
@@ -4154,7 +4154,7 @@ async fn a_device_alone_gets_back_in_though_its_app_is_never_open_for_long() {
         for _ in 0..10 {
             bob_peer.clock_ahead_ms += 2_000;
             bob_peer.run_for(Duration::from_millis(50)).await;
-            if bob_peer.engine.take_unsaved() {
+            if bob_peer.engine.take_keep() > Keep::Nothing {
                 state = bob_peer.engine.snapshot();
             }
         }
@@ -7869,7 +7869,11 @@ async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
     owner_peer.run_for(Duration::from_millis(500)).await;
     // Its packages were dropped as it was added, by an entry of the
     // owner's: the server has it connect again and publish.
-    bot_peer.run_through_closes(Duration::from_secs(2)).await;
+    alongside(
+        &mut owner_peer,
+        bot_peer.run_through_closes(Duration::from_secs(2)),
+    )
+    .await;
     owner_peer.send(general, "back").await;
     alongside(&mut owner_peer, bot_peer.text(general, "back")).await;
     assert!(!bot_peer.heard("while out"));
@@ -9193,13 +9197,13 @@ async fn a_server_without_sealed_sending_is_asked_again_on_the_next_connection()
 async fn a_text_waiting_for_tokens_is_saved_before_anything_is_sent_for_it() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.engine.set_sealed_sending(true);
-    owner_peer.engine.take_unsaved();
+    owner_peer.engine.take_keep();
     // The token fetch answers later: nothing goes out for the text yet, so
     // only the state saved now keeps it across a reload.
     owner_peer
         .engine
         .send_text(general, "kept", owner_peer.clock());
-    assert!(owner_peer.engine.take_unsaved());
+    assert_eq!(owner_peer.engine.take_keep(), Keep::Queued);
 
     // The page reloads from that state: the text goes once it reconnects.
     let snapshot = owner_peer.engine.snapshot();
@@ -10384,4 +10388,136 @@ async fn a_package_claimed_before_the_device_published_others_still_adds_it() {
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
     owner_peer.send(general, "you are in").await;
     alongside(&mut owner_peer, bob_peer.text(general, "you are in")).await;
+}
+
+/// How far a text got before the app closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closed {
+    BeforeSending,
+    BeforeTheAnswer,
+    AfterTheAnswer,
+}
+
+#[tokio::test]
+async fn a_text_goes_at_once_and_once_however_the_app_closes() {
+    for closed in [
+        Closed::BeforeSending,
+        Closed::BeforeTheAnswer,
+        Closed::AfterTheAnswer,
+    ] {
+        println!("{closed:?}");
+        let (server, _owner, mut owner_peer, general) = set_up().await;
+        owner_peer.send(general, "before").await;
+        owner_peer.run_for(Duration::from_millis(300)).await;
+        // The state was last saved here: nothing later is in it.
+        let state = owner_peer.engine.snapshot();
+        owner_peer.engine.take_keep();
+        owner_peer.engine.take_queued();
+
+        owner_peer
+            .engine
+            .send_text(general, "only once", owner_peer.clock());
+        let (frames, _) = owner_peer.engine.take();
+        assert_eq!(owner_peer.engine.take_keep(), Keep::Queued);
+        let mut queued = owner_peer.engine.take_queued();
+        assert_eq!(queued.len(), 1);
+        // The server is asked nothing first.
+        let requests: Vec<_> = frames
+            .iter()
+            .map(|f| pb::ClientFrame::decode(f.as_slice()).unwrap().request)
+            .collect();
+        assert!(
+            matches!(requests[..], [Some(Request::SendMessage(_))]),
+            "{requests:?}"
+        );
+        let Some(Request::SendMessage(first)) = &requests[0] else {
+            unreachable!()
+        };
+        let first = pb::Envelope::decode(first.envelope.as_slice()).unwrap();
+        if closed != Closed::BeforeSending {
+            owner_peer.send_frames(frames).await;
+        }
+        if closed == Closed::AfterTheAnswer {
+            owner_peer.text(general, "only once").await;
+            queued.extend(owner_peer.engine.take_queued());
+        }
+        owner_peer.socket.close(None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut engine = Engine::restore(&state, DOMAIN).unwrap();
+        for text in &queued {
+            engine.queue_again(text).unwrap();
+            // A state saved since may hold it already.
+            engine.queue_again(text).unwrap();
+        }
+        let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        owner_peer.ready(general).await;
+        owner_peer.send(general, "after").await;
+        owner_peer.run_for(Duration::from_millis(500)).await;
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 3, "before, only once, after");
+        // The app that forgot sending it shows it as any other message.
+        let shown = owner_peer
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Message(m) if m.text == "only once"))
+            .count();
+        assert_eq!(shown, 1);
+        // Sealed again under the same key, it takes another nonce.
+        if closed == Closed::BeforeSending {
+            let envelopes: Vec<Vec<u8>> =
+                sqlx::query_scalar("SELECT envelope FROM messages WHERE NOT control")
+                    .fetch_all(&server.pool)
+                    .await
+                    .unwrap();
+            assert!(envelopes.iter().all(|e| {
+                let e = pb::Envelope::decode(e.as_slice()).unwrap();
+                e.epoch == first.epoch && e.nonce != first.nonce
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_text_deleted_after_the_app_closed_is_not_sent_again() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.send(general, "before").await;
+    // Bob's state was last saved here; what he sends is kept beside it.
+    bob_peer.run_for(Duration::from_millis(300)).await;
+    let state = bob_peer.engine.snapshot();
+    bob_peer.engine.take_queued();
+    bob_peer.send(general, "spam").await;
+    let beside = bob_peer.engine.take_queued();
+    bob_peer.socket.close(None).await.unwrap();
+
+    let spam = owner_peer.text(general, "spam").await;
+    let now = owner_peer.clock();
+    assert!(owner_peer.engine.change(
+        Change::DeleteMessage(pb::DeleteMessage {
+            channel: general,
+            message_id: spam.id.to_be_bytes().to_vec(),
+        }),
+        now,
+    ));
+    let gone = Event::MessageDeleted {
+        channel: general,
+        id: spam.id,
+    };
+    owner_peer.until(|e| *e == gone).await;
+
+    let mut engine = Engine::restore(&state, DOMAIN).unwrap();
+    for text in &beside {
+        engine.queue_again(text).unwrap();
+    }
+    let mut bob_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    alongside(&mut owner_peer, bob_peer.send(general, "after")).await;
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 2, "before and after");
 }
