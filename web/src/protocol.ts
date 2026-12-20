@@ -1009,9 +1009,9 @@ export type CallEvent =
     }
   | { type: "callUnentitled"; channel: number; devices: string[] }
   | { type: "callLeft"; channel: number; message: string }
-  /// Someone declined the conversation's call just now; `mine`: this
-  /// account, on any of its devices.
-  | { type: "callDeclined"; channel: number; mine: boolean };
+  /// Someone declined the conversation's call; `mine`: this account, on any
+  /// of its devices. `at`: when, by the server's clock (Unix ms).
+  | { type: "callDeclined"; channel: number; mine: boolean; at: number };
 
 export type Push =
   | { type: "screen"; screen: Screen }

@@ -17,7 +17,7 @@ doesn't exist.
   unread, with a button to call back. People on 0.6.0 see it as a message
   that says "Missed call". The server can't tell it from other messages.
 - **The caller is told when a call is declined or not answered.** A direct
-  call ends by itself after a minute without an answer.
+  call ends by itself about a minute after it started, if nobody answers.
 - **The microphone, speaker, camera and shared screen's quality can be
   changed from the call's own controls.** A new quality applies to the
   screen already being shared.
@@ -82,6 +82,9 @@ doesn't exist.
   window's edge.
 - A call left within its first minute no longer rings the person who left.
 - An incoming call no longer covers the message box and its "Send" button.
+- "Mute" and "Deafen" work at any moment of a call, also while it connects
+  or reconnects, and stay on once it is connected.
+- A call says "Connected" only once people can hear each other.
 
 ## [0.6.0] - 2026-12-20
 

@@ -22,7 +22,7 @@ import { Popover } from "../ui/Popover";
 import { CallDevices } from "../VoiceSettings";
 import { hotkeyName, useVoiceSettings } from "../voice";
 import { Connection, QualityBars } from "./CallPerson";
-import { calls, useCall } from "./live";
+import { calls, useCall, useRings } from "./live";
 import "../calls.css";
 
 /// The call without its people, whose changes the bar doesn't show.
@@ -39,12 +39,12 @@ const useMe = () => useCall((v) => v.call?.participants.find((p) => p.me));
 
 /// The call's state in a word or two.
 function statusText(call: Head): string {
-  // Connected, with the call's keys still to come: no one is heard yet.
-  if (call.status === "connected" && call.settling) return "Reconnecting…";
   if (call.status === "reconnecting") return call.rejoin ? `Reconnecting… (try ${call.rejoin.attempt} of ${call.rejoin.of})` : "Reconnecting…";
   if (call.calling === "calling") return "Calling…";
   if (call.calling === "unanswered") return "No answer yet";
-  return call.status === "connected" ? "Connected" : "Connecting…";
+  if (call.status === "connected" && !call.settling) return "Connected";
+  // With the call's keys still to come, no one is heard yet.
+  return call.rejoined ? "Reconnecting…" : "Connecting…";
 }
 
 /// How a call ended.
@@ -65,7 +65,9 @@ function endText({ how, place }: CallEnd): string {
 
 function Ended({ ended }: { ended: CallEnd }) {
   const { how, place, text } = ended;
-  const again = WAY_ON[how];
+  // While the conversation's call rings, its card offers to answer it.
+  const rings = useRings(place.where);
+  const again = rings ? null : WAY_ON[how];
   return (
     <section className="call-bar ended" aria-label="Call">
       <div className="call-words" role={how === "declined" || how === "noAnswer" ? "status" : "alert"}>
@@ -82,8 +84,8 @@ function Ended({ ended }: { ended: CallEnd }) {
             type="button"
             className="primary"
             onPointerEnter={calls.warm}
-            // A call cut off goes on without this device: joining it again
-            // calls no one.
+            // A call cut off may go on without this device; joining it
+            // again calls the others only if no one is left in it.
             onClick={() => void calls.join(how === "dropped" ? { ...place, underWay: true } : place)}
           >
             {again}
@@ -133,6 +135,8 @@ export const CallControls = memo(function CallControls() {
   const call = useHead();
   const voice = useVoiceSettings();
   if (!call) return null;
+  // The camera and the screen need the connection; the microphone and the
+  // sound can be shut at any time.
   const ready = call.status === "connected";
   const sends = voice.mode === "ptt" && call.canSpeak && !call.muted && call.talking;
   return (
@@ -142,7 +146,7 @@ export const CallControls = memo(function CallControls() {
         aria-label="Mute"
         aria-pressed={call.muted}
         onClick={() => void calls.setMuted(!call.muted)}
-        disabled={!ready || !call.canSpeak}
+        disabled={!call.canSpeak}
         title={call.canSpeak ? (call.muted ? "Unmute" : "Mute") : "You can't speak in this channel"}
       >
         {call.muted || !call.canSpeak ? <MicOffIcon size={20} /> : <MicIcon size={20} />}
@@ -201,7 +205,7 @@ export function CallWords() {
   return (
     <div className="call-words">
       <div className="call-status-line">
-        <strong role="status" className={good ? "connected" : call.status === "reconnecting" || call.settling ? "reconnecting" : undefined}>
+        <strong role="status" className={good ? "connected" : call.status === "reconnecting" || (call.settling && call.rejoined) ? "reconnecting" : undefined}>
           {statusText(call)}
         </strong>
         <Devices />

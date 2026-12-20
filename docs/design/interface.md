@@ -163,15 +163,19 @@ What people write may run from right to left. It belongs in an element with `dir
 |---|---|---|
 | Starting one | Calling… | Leave |
 | Joining one, or a voice channel | Connecting… | Leave |
-| In it | Connected | The controls, and "Devices and connection" |
+| In it, and able to be heard | Connected | The controls, and "Devices and connection" |
 | The connection broke | Reconnecting…, then the try and how many there are, until people can hear each other again | Leave |
-| A group's call nobody joined within a minute | No answer yet | Wait, or leave |
-| The other person declined, or a minute passed | "Dov declined", "Dov didn't answer" | Call again |
+| A group's call nobody joined in its ring | No answer yet | Wait, or leave |
+| The other person declined, or didn't come | "Dov declined", "Dov didn't answer" | Call again |
 | It never connected | The call couldn't connect, and why | Try again |
 | It was lost for good | The call was cut off | Join again |
 | Someone took this member out | You're no longer in the call | Close |
 
 A call that ended by itself stays in the bar until it is closed or another starts. One its own caller leaves just goes.
+
+**Mute and deafen work in every state**, at once, and hold through whatever the connection does next.
+
+**A ring lasts a minute.** Its caller waits 15 seconds more, for someone who answers at the last moment, and for as long as someone is on their way in.
 
 **One place at a time offers to call or join.** While the bar offers the way back to a conversation's call, its header shows no "Call" or "Join" and its log no "Call back"; while a call rings, its card alone offers to answer. A call under way is joined from the header. Otherwise the newest line of a call offers to call back; older ones are history. A line is as high with its button as without.
 

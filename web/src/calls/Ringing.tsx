@@ -1,7 +1,7 @@
 // A call coming in, wherever the app is.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { RING_MS } from "../call";
+import { declines, RING_MS } from "../call";
 import { PhoneIcon, PhoneOffIcon } from "../icons";
 import type { ConversationTab } from "../protocol";
 import { client } from "../session";
@@ -88,7 +88,7 @@ export function Ringing({ conversations }: { conversations: ConversationTab[] })
       client.onCall((where, event) => {
         if (event.type !== "callDeclined" || !event.mine) return;
         const call = conversations.find((c) => c.key === where)?.call;
-        if (call) setDone((d) => new Set(d).add(`${where} ${call.startedAt}`));
+        if (call && declines(event.at, call.startedAt ?? 0)) setDone((d) => new Set(d).add(`${where} ${call.startedAt}`));
       }),
     [conversations],
   );

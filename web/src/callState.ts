@@ -81,10 +81,11 @@ export interface CallState {
   /// The automatic rejoin under way after a dropped call: its try and how
   /// many there are.
   rejoin: { attempt: number; of: number } | null;
-  /// An automatic rejoin's roster is still filling: from the rejoin's
-  /// start until the new call's group gives its first keys, the people
-  /// shown left and came back only to this device, and no one is heard.
+  /// The call's group hasn't given its first keys since this device
+  /// joined: no one is heard, and who is in the call is still being learnt.
   settling: boolean;
+  /// This device joined again by itself after the call dropped.
+  rejoined: boolean;
   /// A passing word on the call, such as "Reconnected."
   notice: string | null;
   /// The call server's signalling answered: a call that then fails to
@@ -102,8 +103,12 @@ export interface CallState {
   /// again: neither comes back by itself.
   cameraStopped: boolean;
   sharingStopped: boolean;
+  /// Chosen at any time, before there is a connection too, and kept across
+  /// every one that follows.
   muted: boolean;
   deafened: boolean;
+  /// Whether the microphone was muted when deafening, to put it back.
+  mutedBeforeDeafen: boolean | null;
   /// The microphone is sending now: unmuted and, with push to talk, the
   /// talk key held.
   talking: boolean;

@@ -3380,7 +3380,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
           if (kept && !kept.reaction && !kept.edit) notifyOf(s.key, s, kept, true);
           if (kept?.call === "declined" && !event.history) {
             const mine = kept.sender === screen.view?.me;
-            postMessage({ type: "call", where: s.key, event: { type: "callDeclined", channel: kept.channel, mine } } satisfies Push);
+            postMessage({ type: "call", where: s.key, event: { type: "callDeclined", channel: kept.channel, mine, at: kept.serverTime * 1000 } } satisfies Push);
           }
         }
         changed = true;
