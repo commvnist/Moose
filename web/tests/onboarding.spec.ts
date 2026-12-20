@@ -3468,7 +3468,7 @@ test.describe.serial("a community from its setup link", () => {
     await context.setOffline(false);
     await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
 
-    // A server that doesn't answer the page within 3 seconds: the kept
+    // A server that doesn't answer the page within 0.8 seconds: the kept
     // page opens instead.
     const isPage = (url: URL) => url.host === `${DOMAIN_B}:${PORT_B}` && url.pathname === "/";
     let stall!: () => void;

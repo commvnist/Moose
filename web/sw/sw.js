@@ -3,7 +3,7 @@
 //
 // The page (HTML) is fetched from the network first and taken from the
 // cache when the network fails, answers with a server error or takes over
-// 3 seconds, so an open with the server up runs its current release.
+// 0.8 seconds, so an open with the server up runs its current release.
 // Files under /assets/ carry a hash in their names, so a cached copy is
 // always right. Only page loads and files under /assets/ are answered
 // here; API, gateway and relay requests pass by.
@@ -12,7 +12,7 @@ const RELEASE = __RELEASE__;
 const ASSETS = __ASSETS__;
 const CACHE = `comvoip-${RELEASE}`;
 const PAGE = "/";
-const PAGE_WAIT_MS = 3000;
+const PAGE_WAIT_MS = 800;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -76,7 +76,7 @@ async function notOwnPage(response) {
 /// fails, answers with a server error (a proxy's 502 while the server is
 /// down, say) or is slow. A path that isn't the app (`/healthz`, say)
 /// passes through as the server answers it, unless that answer is a server
-/// error or comes after 3 seconds. A page from the network is kept only
+/// error or comes after 0.8 seconds. A page from the network is kept only
 /// when it is this release's, whose files the cache holds (a newer
 /// release's names files it doesn't), so the kept page stays current with
 /// what the server puts on it (its headers included) within the release.
