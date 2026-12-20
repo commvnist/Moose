@@ -87,6 +87,9 @@ export function Invites({ client, screen, community }: { client: Client; screen:
             </button>
           )}
         </div>
+        {i.state === "open" && i.revealing && (
+          <Notice kind="warning" still>Made by an older version: members can read this link. Cancel it and make a new one.</Notice>
+        )}
         {i.state === "open" && i.link && <CopyLink link={i.link} label={`Link by ${by}`} />}
       </li>
     );

@@ -207,6 +207,14 @@ pub struct Invite {
     pub code_key: Option<PublicKey>,
 }
 
+impl Invite {
+    /// Whether a `Join` by it leaves its code in the log, for every member
+    /// to read: made for anyone, by a version from before code keys.
+    pub fn reveals(&self) -> bool {
+        self.invitee.is_none() && self.code_key.is_none()
+    }
+}
+
 /// What applying an entry changed that callers act on beyond reading state
 /// (removing devices from encryption groups, hiding a deleted message).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2041,8 +2049,7 @@ impl Community {
             .iter()
             .filter(|(_, i)| {
                 !i.revoked
-                    && i.invitee.is_none()
-                    && i.code_key.is_none()
+                    && i.reveals()
                     && (i.expires_at == 0 || time <= i.expires_at)
                     && (i.max_uses == 0 || i.uses < i.max_uses)
             })

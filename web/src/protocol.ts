@@ -469,6 +469,9 @@ export interface Invite {
   maxUses: number;
   /// Whether someone can join by it, or why not: "banned" is its maker.
   state: "open" | "cancelled" | "banned" | "used" | "expired";
+  /// Made by an older version: who joined by it left its code in the log,
+  /// for every member to read.
+  revealing: boolean;
   /// The only person it is for, hex.
   invitee: string | null;
   /// Who came by it, oldest first.

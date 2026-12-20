@@ -424,11 +424,12 @@ pub fn webhooks(c: &Community) -> Vec<Value> {
 }
 
 /// Every invite the log holds, newest first: `[{id, maker, makerName, made,
-/// expiresAt, maxUses, state, invitee, joined: [{member, name, at}]}]`.
+/// expiresAt, maxUses, state, revealing, invitee, joined: [{member, name, at}]}]`.
 /// `id` is its code's hash, base64url; times are Unix seconds, 0 for never;
 /// `state` is "open", or why nobody can join with it: "cancelled",
-/// "banned" (its maker is), "used" up or "expired". `joined` are those who
-/// came by it, oldest first.
+/// "banned" (its maker is), "used" up or "expired". `revealing` marks one
+/// whose code its joins leave in the log. `joined` are those who came by
+/// it, oldest first.
 pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Value> {
     let mut made = HashMap::new();
     let mut joined: HashMap<_, Vec<Value>> = HashMap::new();
@@ -477,6 +478,7 @@ pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Va
                 "expiresAt": i.expires_at,
                 "maxUses": i.max_uses,
                 "state": state,
+                "revealing": i.reveals(),
                 "invitee": i.invitee.as_ref().map(hex),
                 "joined": joined.remove(hash).unwrap_or_default(),
             })
