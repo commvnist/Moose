@@ -61,6 +61,11 @@ impl axum::serve::Listener for Listener {
 
     async fn accept(&mut self) -> (Metered, SocketAddr) {
         let (io, peer) = axum::serve::Listener::accept(&mut self.inner).await;
+        // By default TCP holds a small frame back until the other end has
+        // acknowledged the last, up to 40 ms.
+        if let Err(e) = io.set_nodelay(true) {
+            tracing::debug!(error = %e, "could not turn off TCP's delay on a connection");
+        }
         let allowance = Arc::new(Allowance(AtomicUsize::new(UNLIMITED)));
         self.allowances
             .0
@@ -158,5 +163,20 @@ impl AsyncWrite for Metered {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::serve::Listener as _;
+
+    #[tokio::test]
+    async fn an_accepted_connection_sends_small_frames_at_once() {
+        let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = inner.local_addr().unwrap();
+        let mut listener = Listener::new(inner, Arc::default());
+        let (_client, (accepted, _)) = tokio::join!(TcpStream::connect(address), listener.accept());
+        assert!(accepted.io.nodelay().unwrap());
     }
 }
