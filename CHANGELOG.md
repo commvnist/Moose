@@ -130,7 +130,9 @@ doesn't exist.
   connect. What someone read, copied or saved before stays theirs. Apps
   from before this release show "This message was deleted." in its place.
   Offline, the deletion waits and goes out when you are back. A reported
-  message stays with the moderators until they close the report.
+  message stays with the moderators until they close the report. Where
+  deleting would tell the server that you wrote a message it doesn't know
+  the sender of, the app asks first.
 - **"Remove from this device"** takes any message out of view on one device
   alone. Nobody else is told.
 
@@ -420,6 +422,10 @@ doesn't exist.
   directly, raise the number: `sudo moose set COMVOIP_MEDIA_MAX_GB=50`, say.
 - "Day to day" and "Limits per network" in the
   [hosting guide](docs/self-hosting.md#day-to-day) say more.
+- **This release adds migrations 0190 to 0192.** They add columns and two
+  indexes to `messages`, so 0.6.0 runs on the updated database. After going
+  back to it, a message deleted while reported is served again until its
+  report closes.
 
 ## [0.6.2] - 2026-12-20
 

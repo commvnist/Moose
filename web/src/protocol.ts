@@ -138,8 +138,12 @@ export type Request =
       thread?: ThreadRef;
     }
   /// Deletes this member's own message `id`, for everyone; or, `hide`, any
-  /// message on this device only.
-  | { op: "deleteMessage"; channel: number; conversation?: string; id: number; hide?: boolean }
+  /// message on this device only. `agreed`: the server may learn by it who
+  /// wrote the message.
+  | { op: "deleteMessage"; channel: number; conversation?: string; id: number; hide?: boolean; agreed?: boolean }
+  /// Whether deleting this member's own message `id` in the community shown
+  /// tells the server who wrote it: boolean.
+  | { op: "deletingTells"; channel: number; id: number }
   /// Sends `/name args` sealed to the bot `bot` (hex identity).
   | { op: "command"; channel: number; bot: string; name: string; args: string }
   /// A bot card's name and commands, from its code: BotCard.
@@ -674,6 +678,8 @@ export interface ChatMessage {
   hidden?: boolean;
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
+  /// The server knows who sent it: it was sent signed in.
+  known?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.
   webhook?: number | null;
   /// A command for this bot (hex), which only the bot can read.

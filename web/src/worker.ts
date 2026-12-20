@@ -1387,7 +1387,7 @@ type EngineEvent =
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
   | { type: "deletedRoot"; channel: number; id: number; hash: string; serverTime: number; replies: number; lastReplyAt: number }
-  | { type: "deletionRefused"; channel: number; id: number; message: string }
+  | { type: "deletionRefused"; channel: number; id: number; message: string; ask: boolean }
   | { type: "deletionKept"; channel: number; id: number }
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
   /// gives them.
@@ -2009,16 +2009,18 @@ function addMessage(
   return true;
 }
 
-/// Where a message goes and what names it: kept with it, so a reply
-/// shown from what this device kept stays in its thread.
+/// Where a message goes, what names it, and whether the server knows its
+/// sender: kept with it, so a reply shown from what this device kept stays
+/// in its thread.
 function placement(
-  m: Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt">,
-): Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt"> {
+  m: Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt" | "known">,
+): Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt" | "known"> {
   return {
     ...(m.thread ? { thread: { id: m.thread.id, hash: m.thread.hash } } : {}),
     ...(m.title ? { title: legible(m.title) } : {}),
     ...(m.hash ? { hash: m.hash } : {}),
     ...(m.replies !== undefined ? { replies: m.replies, lastReplyAt: m.lastReplyAt } : {}),
+    ...(m.known ? { known: true } : {}),
   };
 }
 
@@ -2173,7 +2175,7 @@ function isNote(where: string, m: ArrivedMessage, note: CallNote): boolean {
 function received(
   where: string,
   k: Keeper & { screen: { loaded?: Screen["loaded"] } },
-  event: ArrivedMessage & { profileKey?: string | null },
+  event: ArrivedMessage & { profileKey?: string | null; serverKnows?: boolean },
 ): KeptMessage | null {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
@@ -2191,6 +2193,7 @@ function received(
     serverTime: event.serverTime,
     text: event.text,
     held: event.held ?? null,
+    ...(event.serverKnows ? { known: true } : {}),
     ...(event.webhook != null ? { webhook: event.webhook } : {}),
     ...(event.commandFor ? { commandFor: event.commandFor } : {}),
     ...(event.call && isNote(where, event, event.call) ? { call: event.call } : {}),
@@ -2235,15 +2238,29 @@ function received(
 /// oldest are forgotten past this many, when neither the server nor what
 /// is kept here holds them any more.
 const REMEMBERED = 2_000;
-type Remembered = "deleted" | "hidden";
-let remembered: { of: Saved | null } & Record<Remembered, Set<string>> = { of: null, deleted: new Set(), hidden: new Set() };
-/// Deletions whose message hasn't been seen: their sender's word, kept for
-/// as long as the app runs.
-const unmatched = new Set<string>();
+type Remembered = "deleted" | "hidden" | "unmatched";
+let remembered: { of: Saved | null } & Record<Remembered, Set<string>> = {
+  of: null,
+  deleted: new Set(),
+  hidden: new Set(),
+  /// Deletions whose message hasn't been seen: their sender's word, should
+  /// the server still hold it and give it later.
+  unmatched: new Set(),
+};
+/// A save of them is on its way.
+let remembering = false;
+/// Messages (as deletionKey) whose deletion would tell the server who wrote
+/// them: the person is asked first.
+const tellsServer = new Set<string>();
 
 function memory(): typeof remembered {
   if (remembered.of !== saved) {
-    remembered = { of: saved, deleted: new Set(saved?.deleted), hidden: new Set(saved?.hidden) };
+    remembered = {
+      of: saved,
+      deleted: new Set(saved?.deleted),
+      hidden: new Set(saved?.hidden),
+      unmatched: new Set(saved?.unmatched),
+    };
   }
   return remembered;
 }
@@ -2255,12 +2272,18 @@ function remember(what: Remembered, key: string) {
   const list = (saved[what] ??= []);
   list.push(key);
   while (list.length > REMEMBERED) set.delete(list.shift()!);
-  void persist();
+  // Saved once for all that arrive together, as after a time away.
+  if (remembering) return;
+  remembering = true;
+  setTimeout(() => {
+    remembering = false;
+    void persist();
+  });
 }
 
 function isDeleted(sender: string, ref: string): boolean {
   const key = deletionKey(sender, ref);
-  return unmatched.has(key) || memory().deleted.has(key);
+  return memory().unmatched.has(key) || memory().deleted.has(key);
 }
 
 /// `m`, or what is left of it where it was deleted.
@@ -2281,7 +2304,7 @@ type Emptying = Keeper & { screen: { loaded?: Screen["loaded"] } };
 /// another sender or ref isn't theirs, and stays.
 function takeDeletion(where: string, k: Emptying, channel: number, id: number, sender: string, ref: string) {
   if (memory().deleted.has(deletionKey(sender, ref))) return;
-  unmatched.add(deletionKey(sender, ref));
+  remember("unmatched", deletionKey(sender, ref));
   empty(where, k, channel, id, sender, ref, false);
 }
 
@@ -2325,6 +2348,8 @@ function deletionEvent(
     return;
   }
   if (event.type === "deletionRefused") {
+    const m = k.screen.messages[event.channel]?.find((x) => x.id === event.id);
+    if (event.ask && m?.ref) tellsServer.add(deletionKey(m.sender, m.ref));
     k.screen.notice = `Your message wasn't deleted. ${event.message}`;
     k.screen.failures += 1;
     return;
@@ -2372,11 +2397,31 @@ function markDeleting(k: Emptying) {
   }
 }
 
-/// Deletes this member's own message `id` for everyone, or (`hide`) any
-/// message on this device alone.
-function deleteMessage(where: string, k: Emptying, channel: number, id: number, hide: boolean) {
+/// This member's own message `id`, then its edits, oldest first.
+function withEdits(k: Emptying, channel: number, id: number): ChatMessage[] {
   const list = [...(k.screen.messages[channel] ?? []), ...(k.screen.loaded?.[channel] ?? [])];
   const m = list.find((x) => x.id === id);
+  if (!m) return [];
+  const edited = new Map(list.filter((e) => e.ref && editsMessage(e, m)).map((e) => [e.id, e]));
+  return [m, ...[...edited.values()].sort((a, b) => a.id - b.id)];
+}
+
+/// Whether deleting this member's own message `id` for everyone tells the
+/// server that they wrote it, which it doesn't know.
+function deletingTells(where: string, k: Emptying, channel: number, id: number): boolean {
+  if (where.includes("/")) return false;
+  const named = withEdits(k, channel, id);
+  const m = named[0];
+  if (!m?.ref || named.every((x) => x.known)) return false;
+  return tellsServer.has(deletionKey(m.sender, m.ref)) || sessionIn(k)?.seals_deletions(channel) === false;
+}
+
+/// Deletes this member's own message `id` for everyone, or (`hide`) any
+/// message on this device alone. `agreed`: the server may learn from it
+/// who wrote the message.
+function deleteMessage(where: string, k: Emptying, channel: number, id: number, hide: boolean, agreed: boolean) {
+  const own = withEdits(k, channel, id);
+  const m = own[0];
   if (!m?.ref || m.deleted) throw new Problem("That message can't be deleted from here.");
   if (hide) {
     empty(where, k, channel, id, m.sender, m.ref, true);
@@ -2384,9 +2429,9 @@ function deleteMessage(where: string, k: Emptying, channel: number, id: number, 
   }
   const session = sessionIn(k);
   if (m.deleting || !session) return;
-  const edited = new Map(list.filter((e) => e.ref && editsMessage(e, m)).map((e) => [e.id, e.ref!]));
-  const named = [{ id, ref: m.ref }, ...[...edited].sort(([a], [b]) => a - b).map(([id, ref]) => ({ id, ref }))];
-  session.delete_message(channel, JSON.stringify(named), m.thread ? JSON.stringify(m.thread) : "", Date.now());
+  const named = own.map((x) => ({ id: x.id, ref: x.ref! }));
+  const signing = own.every((x) => x.known) ? "known" : agreed ? "agreed" : "";
+  session.delete_message(channel, JSON.stringify(named), m.thread ? JSON.stringify(m.thread) : "", signing, Date.now());
   markDeleting(k);
 }
 
@@ -9372,13 +9417,17 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return null;
     }
+    case "deletingTells": {
+      const k = conns.get(active);
+      return k ? deletingTells(active, k, request.channel, request.id) : false;
+    }
     case "deleteMessage": {
       const where = request.conversation ?? active;
       const target = sessionOf(where);
       const k = where.includes("/") ? findSpace(where) : conns.get(where);
       if (!target || !k) throw new Problem("Not connected yet.");
       target.screen.notice = null;
-      deleteMessage(where, k, request.channel, request.id, request.hide === true);
+      deleteMessage(where, k, request.channel, request.id, request.hide === true, request.agreed === true);
       // Gone from view before the server is asked.
       push();
       target.flush();

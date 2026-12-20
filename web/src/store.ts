@@ -257,6 +257,8 @@ export interface Saved {
   /// first: deleted by their senders, and removed from this device alone.
   deleted?: string[];
   hidden?: string[];
+  /// Deletions whose messages this device has not seen (`deletionKey`).
+  unmatched?: string[];
   /// Profile keys others' messages carried, by their address.
   profileKeys?: Record<string, string>;
   /// A new recovery key sent to the home and not yet seen there: shown

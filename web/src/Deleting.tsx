@@ -9,12 +9,14 @@ import { Popover } from "./ui/Popover";
 import { ask } from "./ui/ask";
 
 /// What deleting does, and what it can't: someone may have the message
-/// already. `reports`: where messages can be reported.
-const forEveryone = (reports: boolean) => ({
+/// already. `reports`: where messages can be reported. `tells`: the server
+/// learns by it who wrote the message.
+const forEveryone = (reports: boolean, tells: boolean) => ({
   title: "Delete this message for everyone?",
   about:
     "You can't undo this. It goes from the server, and from every app once that connects. People may already have read it or kept a copy." +
-    (reports ? " If someone reported it, the moderators keep it until they are done." : ""),
+    (reports ? " If someone reported it, the moderators keep it until they are done." : "") +
+    (tells ? " Deleting it now tells the server that you wrote it, which it may not know." : ""),
   act: "Delete",
 });
 
@@ -28,8 +30,10 @@ const fromHere = {
 /// conversation's key), or (`hide`) takes any off this device, once agreed.
 export async function takeBack(client: Client, m: ChatMessage, where: string, hide: boolean) {
   const conversation = where.includes("/") ? where : undefined;
-  if (!(await ask(hide ? fromHere : forEveryone(!conversation)))) return;
-  void client.request({ op: "deleteMessage", channel: m.channel, conversation, id: m.id, hide });
+  const agreed =
+    !hide && !conversation && (await client.request<boolean>({ op: "deletingTells", channel: m.channel, id: m.id }));
+  if (!(await ask(hide ? fromHere : forEveryone(!conversation, agreed)))) return;
+  void client.request({ op: "deleteMessage", channel: m.channel, conversation, id: m.id, hide, agreed });
 }
 
 /// The tool that deletes a message; one's own asks how.
