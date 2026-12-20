@@ -36,7 +36,7 @@
 //! here holds of it, nor keeps out a copy from elsewhere: any member can
 //! show a conversation's log, or list another's file, from a server of
 //! their own, so copies from several servers stand side by side, each with
-//! files of its own (`Media::store_copy`). A file already here passes only
+//! files of its own (`Media::note_missing`). A file already here passes only
 //! from a space that gave way to the very hub copied from
 //! ([`given_way_to`]).
 
@@ -63,6 +63,7 @@ use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::limits::{Episodes, Place, Places};
 use crate::media::{CopiedFile, Noted, lacked};
+use crate::network::Shared;
 use crate::peer::{self, PullError};
 
 /// Copies one process runs at once.
@@ -80,6 +81,10 @@ const LOG_WITHIN: Duration = Duration::from_secs(300);
 const LOG_WITHIN_FOR_STRANGERS: Duration = Duration::from_secs(60);
 /// A copier silent this long has stopped; the next to ask takes over.
 pub const LEASE_SECONDS: i32 = 90;
+/// The most conversations copied here for people with neither an account
+/// here nor a place in its community, all together; of those, as many from
+/// one server as one account may have (`MAX_SPACES_PER_CREATOR`).
+const MAX_FOR_VISITORS: i64 = 2_000;
 /// How often a complete copy reads the old hub's log for the move.
 const POLL: Duration = Duration::from_secs(2);
 /// How long after the move the copier waits before its last pass, for a
@@ -575,44 +580,86 @@ pub(crate) async fn start(
             "This conversation keeps no copies on its members' servers.",
         ));
     }
-    // The copy is a home account's: the asker's if they have one here,
-    // else another member's. An identity document naming this server is
-    // only its holder's claim.
+    // Kept where a member has a home account, or for members of this
+    // server's community; an identity document naming this server is only
+    // its holder's claim. It is the asker's to account for, with or
+    // without an account, never another member's.
     let members: Vec<&[u8]> = state
         .members
         .keys()
         .map(|k| k.as_bytes().as_slice())
         .collect();
-    let homes: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT identity_key FROM home_accounts WHERE identity_key = ANY($1) ORDER BY identity_key",
+    let at_home: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = ANY($1))",
     )
     .bind(&members)
+    .fetch_one(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    if !at_home && !hosts_for_members(app, source.grant.is_some(), &state).await {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            if app.config.host_for_members {
+                "This server hosts a conversation only when one of its members has an account here, or all of them belong to its community."
+            } else {
+                "No one in this conversation has an account on this server."
+            },
+        ));
+    }
+    room_for_visitor(app, &session.identity, &source.from).await?;
+    let account = session.identity.as_bytes().as_slice();
+    begin(app, place, account, source, &root, &state, &entries).await
+}
+
+/// Refuses `asker` another copy from `from` if they are a visitor, someone
+/// with neither an account here nor a place in this server's community, and
+/// visitors' copies are as many as this server keeps. Anyone can sign in
+/// with a new identity, so what one account may hold bounds no visitor;
+/// nobody else's copies count here, nor are they refused.
+async fn room_for_visitor(app: &App, asker: &PublicKey, from: &Host) -> Result<(), Failure> {
+    if has_account(app, asker.as_bytes()).await? || app.community.is_member(asker).await {
+        return Ok(());
+    }
+    // Not by who has a stored identity: those of new people are kept for a
+    // few only (identity.rs), and the others' copies count all the same.
+    let mut copies: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
+        "SELECT creator, count(*), count(*) FILTER (WHERE moved_from = $1) FROM spaces
+         WHERE moved_from IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = creator)
+         GROUP BY creator",
+    )
+    .bind(from.to_string())
     .fetch_all(&app.pool)
     .await
     .map_err(ServerError::from)?;
-    let home = homes
+    let askers: Vec<PublicKey> = copies
         .iter()
-        .find(|k| k.as_slice() == asker)
-        .or(homes.first());
-    let account = match home {
-        Some(account) => account.as_slice(),
-        // Hosted for members of this server's community, it is the
-        // asker's to account for.
-        None if hosts_for_members(app, source.grant.is_some(), &state).await => asker,
-        None if app.config.host_for_members => {
-            return Err(refused(
-                ErrorCode::NotPermitted,
-                "This server hosts a conversation only when one of its members has an account here, or all of them belong to its community.",
-            ));
-        }
-        None => {
-            return Err(refused(
-                ErrorCode::NotPermitted,
-                "No one in this conversation has an account on this server.",
-            ));
-        }
+        .filter_map(|(key, ..)| PublicKey::from_bytes(key).ok())
+        .collect();
+    let members = app.community.members_of(&askers).await;
+    copies.retain(|(key, ..)| !members.iter().any(|m| m.as_bytes().as_slice() == key));
+    let room = |copies: &[(Vec<u8>, i64, i64)]| {
+        let all: i64 = copies.iter().map(|(_, all, _)| all).sum();
+        let from_one: i64 = copies.iter().map(|(.., from_one)| from_one).sum();
+        all < MAX_FOR_VISITORS && from_one < crate::spaces::MAX_SPACES_PER_CREATOR
     };
-    begin(app, place, account, source, &root, &state, &entries).await
+    if !room(&copies) {
+        // A network peer's copies are charged to its key. One whose card
+        // can't be read now has its copies count until it can.
+        for peer in app.network.peers(app).await {
+            if let Some(key) = peer_key(app, &peer).await {
+                copies.retain(|(charged, ..)| key.as_bytes().as_slice() != charged);
+            }
+        }
+    }
+    if room(&copies) {
+        return Ok(());
+    }
+    tracing::info!(from = %from, "a copy was refused: people with no account here have as many, in all or from that server, as this server keeps for them");
+    Err(refused(
+        ErrorCode::RateLimited,
+        "This server keeps no more conversations for people without an account here. A member who has one can ask instead.",
+    ))
 }
 
 /// Starts keeping a replica of the conversation network peer `peer`
@@ -792,7 +839,31 @@ async fn has_account(app: &App, identity: &[u8]) -> Result<bool, ServerError> {
     )
 }
 
-/// Starts the copy `source` names for home account `account` (or the
+/// The key network peer `peer` signs with, which its copies are charged to;
+/// `None` if it is no network peer of this server, or its card can't be read.
+async fn peer_key(app: &App, peer: &Host) -> Option<PublicKey> {
+    if app.network.shares(app, peer).await != Shared::Yes {
+        return None;
+    }
+    app.peers.key(peer, false).await.ok()
+}
+
+/// A copy place for one already begun from `from`, charged to `account`, as
+/// [`copy_place`] gives them: known here is who has an account or is in this
+/// server's community, and `from` itself where it is a network peer.
+async fn place_again(
+    app: &App,
+    account: &[u8],
+    from: &Host,
+) -> Result<Option<CopyPlace>, ServerError> {
+    let mut known = has_account(app, account).await?;
+    if let (false, Ok(key)) = (known, PublicKey::from_bytes(account)) {
+        known = app.community.is_member(&key).await || peer_key(app, from).await == Some(key);
+    }
+    Ok(copy_place(app, account, from, known))
+}
+
+/// Starts the copy `source` names for `account`, who asked for it (or the
 /// network peer whose key that is), in the copy place `place`, within
 /// the account's 500.
 async fn begin(
@@ -956,7 +1027,7 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
     let from = from
         .and_then(|from| Host::parse(&from).ok())
         .ok_or_else(|| ServerError::Corrupt(format!("space {id} moves from a bad domain")))?;
-    let Some(place) = copy_place(app, &account, &from, true) else {
+    let Some(place) = place_again(app, &account, &from).await? else {
         return Ok(());
     };
     let copier: [u8; 16] = crate::random_bytes();
@@ -1335,8 +1406,12 @@ async fn wait_for_place(app: &App, source: &Source, account: &[u8]) -> Option<Co
         if held.is_ok_and(|r| r.rows_affected() == 0) {
             return None;
         }
-        if let Some(place) = copy_place(app, account, &source.from, true) {
-            return Some(place);
+        match place_again(app, account, &source.from).await {
+            Ok(None) => {}
+            Ok(place) => return place,
+            Err(e) => {
+                tracing::warn!(error = %e, space = source.id, "whom a copy is for couldn't be read; it asks for its place again in 2 seconds");
+            }
         }
         tokio::time::sleep(POLL).await;
     }
@@ -1629,19 +1704,24 @@ pub(crate) async fn finish(
 /// it goes on without what can't be had now, as `copied.lacks` then says:
 /// the conversation has no other hub, so holding it back would keep
 /// everyone out of it, and it was whole when its old hub took the move.
+/// Why it still lacks any, if it does.
 pub(crate) async fn fetch_lacked(
     app: &App,
     source: &Source,
     copied: &mut Copied,
-) -> Result<(), Copying> {
+) -> Result<Option<Lack>, Copying> {
     if !copied.lacks {
-        return Ok(());
+        return Ok(None);
     }
     let lack = fetch_missing(app, source, Some(copied), 0, u64::MAX).await?;
     copied.lacks = lack.is_some();
     match lack {
         Some(lack) if !source.replica && !copied.named() => Err(lack.unfinished()),
-        _ => Ok(()),
+        None => {
+            tracing::info!(from = %source.from, space = source.id, "a copy has all its files now");
+            Ok(None)
+        }
+        lack => Ok(lack),
     }
 }
 
@@ -2086,7 +2166,10 @@ async fn store_messages(
     match fetch_missing(app, source, Some(copied), after, page.through).await? {
         // A replica's later messages are worth keeping without a file, and a
         // copy its move names is the conversation now.
-        Some(_) if source.replica || copied.named() => {
+        Some(why) if source.replica || copied.named() => {
+            if !copied.lacks {
+                tracing::warn!(?why, from = %source.from, space = source.id, "a copy goes on without some of its files; they are tried again until it has them");
+            }
             copied.lacks = true;
             Ok(())
         }
@@ -2232,12 +2315,7 @@ pub(crate) async fn fetch_missing(
                 }
             }
             if let Some(why) = fetch_file(app, source, blob, named).await? {
-                let file: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
-                tracing::warn!(?why, from = %source.from, space = source.id, message = blob.message, file, "a copied message still lacks one of its files");
-                if let Lack::There(_) = why {
-                    // Unless it is the hub that doesn't answer, not the file.
-                    let _: pb::PeerGroups = pull(app, source, &source.path("groups")).await?;
-                }
+                tracing::debug!(?why, from = %source.from, space = source.id, message = blob.message, "a copied message still lacks one of its files");
                 lack = Some(why);
             }
         }
@@ -2289,7 +2367,12 @@ async fn fetch_file(
             app.media.not_missing(source.id, &blob.id).await?;
             return Ok(None);
         }
-        Err(e) => return Ok(Some(Lack::There(e.to_string()))),
+        Err(e @ PullError::Refused { .. }) => return Ok(Some(Lack::There(e.to_string()))),
+        Err(e) => {
+            // Unless it is the hub that doesn't answer, not the file.
+            let _: pb::PeerGroups = pull(app, source, &source.path("groups")).await?;
+            return Ok(Some(Lack::There(e.to_string())));
+        }
     };
     let stored = app.media.store_copy(source.id, blob, &bytes, given_way);
     Ok(match stored.await? {
@@ -2352,7 +2435,9 @@ pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
             Ok(None) => {
                 tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
             }
-            Ok(Some(_)) => {}
+            Ok(Some(why)) => {
+                tracing::warn!(?why, from = %source.from, space = id, "a conversation hosted here still lacks files its old server has; trying again in an hour");
+            }
             Err(Copying::Server(e)) => return Err(e),
             Err(e) => {
                 tracing::warn!(error = %e, from = %source.from, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");

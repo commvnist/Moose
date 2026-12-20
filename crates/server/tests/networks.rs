@@ -163,6 +163,35 @@ async fn a_network_peer_keeps_a_copy_once_named_and_deletes_it_once_removed() {
     .await;
 }
 
+/// What a network peer had kept here takes none of the room for copies that
+/// people without an account here ask for.
+#[tokio::test]
+async fn a_network_peers_copies_leave_visitors_their_room() {
+    let all = network().await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = kept::conversation(a, pb::SpaceKind::Group).await;
+    kept::at_home(b, &chat.bob, "bob@b.example").await;
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         SELECT n, $1, 1, true, $2, 1000 + n, sha256(int8send(n)) FROM generate_series(1, 500) n",
+    )
+    .bind(a.app.server.public().as_bytes().as_slice())
+    .bind(A)
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    let document = chat.alice.document_at("alice@a.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(b, &chat.alice, document).await;
+    at_b_alice.space = 0;
+    let asked = Request::MoveSpace(pb::MoveSpace {
+        from: A.into(),
+        space: chat.space,
+        root_hash: chat.root.clone(),
+        grant: None,
+    });
+    at_b_alice.request(asked).await.unwrap();
+}
+
 /// A network peer that couldn't replay a conversation's log (as one whose
 /// entries are newer than its version) asks again within the hour, not a
 /// week later; here the hub's log is mended in place of an upgrade.

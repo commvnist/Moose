@@ -14,13 +14,14 @@
 //! a multiple of what is still free there: while there is plenty nobody
 //! meets it, and nobody can take the last of it.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::{Path as UrlPath, Request, State};
+use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -94,6 +95,16 @@ pub struct Media {
     pub shares: Arc<Shares>,
     /// Whether the owner was told that the cap is nearly full.
     nearly_full: AtomicBool,
+}
+
+/// Where a file asked for is.
+enum Readable {
+    /// Kept under this id.
+    At(Vec<u8>),
+    Nowhere,
+    /// Not looked for: the network asked for too many that aren't here, and
+    /// may ask again in this many seconds.
+    Later(u64),
 }
 
 /// What [`Media::note_missing`] did with a file.
@@ -699,9 +710,34 @@ impl Media {
     /// The id under which the file `id` the holder of `secret` may read is
     /// kept, while a stored message names it. Where several spaces here
     /// hold one of that id ([`Media::note_missing`]), a space hosted here
-    /// comes before a replica, and then the one that had the id first.
-    async fn readable(&self, id: &[u8], secret: &[u8]) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    /// comes before a replica, and then the one that had the id first;
+    /// before all of them, `space`, where the app names the conversation it
+    /// reads. A file found nowhere is spent from `misses` for network
+    /// `from`, and the search not begun where nothing is left.
+    async fn readable(
+        &self,
+        id: &[u8],
+        secret: &[u8],
+        space: Option<i64>,
+        misses: &Limiter<String>,
+        from: &String,
+    ) -> Result<Readable, sqlx::Error> {
         let read_hash = comvoip_core::attachment::read_hash(secret);
+        if let Some(space) = space {
+            let named: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT id FROM blobs WHERE id IN ($1, $3) AND space = $4 AND read_hash = $2
+                   AND complete AND NOT doomed AND message IS NOT NULL",
+            )
+            .bind(id)
+            .bind(read_hash.as_slice())
+            .bind(self.beside(space, id))
+            .bind(space)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(id) = named {
+                return Ok(Readable::At(id));
+            }
+        }
         let first: Option<bool> = sqlx::query_scalar(
             "SELECT b.space = 0 OR coalesce(s.landed, false)
              FROM blobs b LEFT JOIN spaces s ON s.id = b.space
@@ -713,8 +749,12 @@ impl Media {
         .fetch_optional(&self.pool)
         .await?;
         if first == Some(true) {
-            return Ok(Some(id.to_vec()));
+            return Ok(Readable::At(id.to_vec()));
         }
+        let charge = match misses.charge(from, Instant::now()) {
+            Ok(charge) => charge,
+            Err(wait) => return Ok(Readable::Later(wait)),
+        };
         // OFFSET 0 keeps it one indexed read a copied space, where a join
         // would be planned as a scan of every file.
         let own: Option<(Vec<u8>, bool)> = sqlx::query_as(
@@ -730,14 +770,25 @@ impl Media {
         .fetch_optional(&self.pool)
         .await?;
         Ok(match own {
-            Some((own, hosted)) if hosted || first.is_none() => Some(own),
-            _ => first.map(|_| id.to_vec()),
+            Some((own, hosted)) if hosted || first.is_none() => Readable::At(own),
+            _ if first.is_some() => Readable::At(id.to_vec()),
+            _ => {
+                charge.keep();
+                Readable::Nowhere
+            }
         })
     }
 
     /// Serves a blob's sealed bytes to the holder of its read secret, while
     /// a stored message names it; 404 otherwise, whatever the reason.
-    async fn get(&self, id: [u8; 16], request: Request) -> Response {
+    async fn get(
+        &self,
+        id: [u8; 16],
+        space: Option<i64>,
+        misses: &Limiter<String>,
+        from: &String,
+        request: Request,
+    ) -> Response {
         let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
         let Some(secret) = bearer(request.headers()) else {
             return not_found();
@@ -745,9 +796,13 @@ impl Media {
         let Ok(secret) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(secret) else {
             return not_found();
         };
-        let id = match self.readable(&id, &secret).await {
-            Ok(Some(id)) => id,
-            Ok(None) => return not_found(),
+        let found = self.readable(&id, &secret, space, misses, from).await;
+        let id = match found {
+            Ok(Readable::At(id)) => id,
+            Ok(Readable::Nowhere) => return not_found(),
+            Ok(Readable::Later(wait)) => {
+                return crate::account::Failure::limited(wait).into_response();
+            }
             Err(e) => return internal(e),
         };
         let (mut parts, body) = request.into_parts();
@@ -858,7 +913,8 @@ impl Media {
             return Ok(Noted::Known);
         }
         for id in places {
-            // One left behind gives up its place. The total's row is locked first, as everywhere, and only then.
+            // One left behind gives up its place. The total's row is locked
+            // first, as everywhere, and only then.
             let left_behind: bool = sqlx::query_scalar(concat!(
                 "SELECT EXISTS (SELECT 1 FROM blobs WHERE ",
                 left_behind!(),
@@ -1193,13 +1249,27 @@ pub async fn put(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct ReadFrom {
+    /// The conversation's space here; older apps don't say.
+    space: Option<u64>,
+}
+
 pub async fn get(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     UrlPath(blob): UrlPath<String>,
+    Query(q): Query<ReadFrom>,
     request: Request,
 ) -> Response {
+    let ip = crate::gateway::client_ip(app.config.behind_proxy, peer, request.headers());
+    let from = crate::community::prefix(ip);
+    let space = q.space.and_then(|s| i64::try_from(s).ok());
     match blob_id(&blob) {
-        Some(id) => app.media.get(id, request).await,
+        Some(id) => {
+            let misses = &app.missing_files;
+            app.media.get(id, space, misses, &from, request).await
+        }
         None => status(StatusCode::NOT_FOUND, "That file isn't available."),
     }
 }

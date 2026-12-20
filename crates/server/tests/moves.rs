@@ -1287,3 +1287,38 @@ async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
     let copying = pb::move_state::State::Copying as i32;
     assert_eq!((waits.state, waits.space), (copying, 0));
 }
+
+/// A stopped copy of someone with no account here goes on only while
+/// nobody else waits for a copy place: it takes no turn of its own, before
+/// a member who asks after it.
+#[tokio::test]
+async fn a_stopped_copy_of_someone_without_an_account_takes_no_members_turn() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let mut places = b
+        .app
+        .copies
+        .clone()
+        .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         VALUES (70, $1, 1, false, 'other.example', 1, $2)",
+    )
+    .bind(Person::new().id().as_bytes().as_slice())
+    .bind([7u8; 32].as_slice())
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    comvoip_server::moves::resume(&b.app, 70).await.unwrap();
+    ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
+        .await
+        .unwrap();
+    drop(places.split(1));
+    // With the place, the hub is asked, which can't be reached; without it,
+    // the answer would be to wait.
+    let refused = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::Unavailable);
+}

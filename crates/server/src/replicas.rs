@@ -41,7 +41,7 @@ use tokio::task::{JoinError, JoinSet};
 use crate::community::Failure;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
-use crate::moves::{self, Copied, Copying, Pace, Source, Stage, Visit};
+use crate::moves::{self, Copied, Copying, Lack, Pace, Source, Stage, Visit};
 use crate::peer::{self, PullError};
 use crate::{App, failover};
 
@@ -70,8 +70,9 @@ const HEADS_PAGE: usize = 100;
 /// The longest wait before a hub that failed is asked again.
 const MOST_BACKOFF: Duration = Duration::from_secs(300);
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often the files a replica lacks are tried again, at most: without
-/// room for one, its hub isn't asked.
+/// How often the files a replica lacks are tried again, at most, while this
+/// server has no room for them, which asks nothing of its hub. Those its hub
+/// doesn't give are tried again as often as it is counted.
 const FETCH_EVERY: Duration = Duration::from_secs(60);
 
 /// Answers `KeepReplica`: starts the copy on first asking, and says how
@@ -115,8 +116,8 @@ struct Followed {
     /// Every message the hub listed up to this id is held here.
     checked: u64,
     counted_at: Instant,
-    /// When the files it lacks were last tried.
-    fetched_at: Instant,
+    /// When the files it lacks are tried again.
+    fetch_at: Instant,
     failures: u32,
     retry_at: Option<Instant>,
     /// How far the hub said it got when last asked, if it said.
@@ -163,8 +164,8 @@ impl Followed {
     }
 
     /// Whether it lacks files that are due another try.
-    fn lacks_due(&self, app: &App) -> bool {
-        self.copied.lacks && self.fetched_at.elapsed() >= FETCH_EVERY.min(app.config.recount_every)
+    fn lacks_due(&self) -> bool {
+        self.copied.lacks && self.fetch_at <= Instant::now()
     }
 
     fn failed(&mut self, now: Instant) {
@@ -357,7 +358,7 @@ impl Follower {
                     account,
                     checked: checked as u64,
                     counted_at: now,
-                    fetched_at: now,
+                    fetch_at: now,
                     failures: 0,
                     retry_at: None,
                     head: None,
@@ -510,7 +511,7 @@ impl Follower {
             let wanted = behind
                 || f.settled(now).is_some()
                 || f.counted_at.elapsed() >= self.app.config.recount_every
-                || f.lacks_due(&self.app);
+                || f.lacks_due();
             if wanted && !f.due {
                 f.due = true;
                 let hub = self.hubs.entry(name.clone()).or_default();
@@ -623,9 +624,16 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             .execute(&app.pool)
             .await?;
         }
-        if f.lacks_due(app) {
-            moves::fetch_lacked(app, &f.source, &mut f.copied).await?;
-            f.fetched_at = Instant::now();
+        if f.lacks_due() {
+            let began = Instant::now();
+            let lack = moves::fetch_lacked(app, &f.source, &mut f.copied).await?;
+            let every = app.config.recount_every;
+            f.fetch_at = Instant::now()
+                + match lack {
+                    Some(Lack::There(_)) => every,
+                    // Many take long to go through, even for nothing.
+                    _ => FETCH_EVERY.min(every).max(began.elapsed() * 20),
+                };
         }
         Ok::<_, Copying>(())
     };
