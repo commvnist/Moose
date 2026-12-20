@@ -4,7 +4,7 @@
 .call-status-line {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: var(--space-8);
 }
 
 .call-bar strong.reconnecting {
@@ -15,16 +15,18 @@
 .person-name {
   border: none;
   background: none;
-  padding: 0.1rem 0.2rem;
-  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--corner-8);
   color: inherit;
   font-weight: inherit;
   min-width: 0;
 }
 
-.call-details-toggle:hover:not(:disabled),
-.person-name:hover:not(:disabled) {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .call-details-toggle:hover:not(:disabled),
+  .person-name:hover:not(:disabled) {
+    background: var(--hover);
+  }
 }
 
 .person-name {
@@ -40,11 +42,11 @@
 
 .call-hint {
   color: var(--danger);
-  font-weight: 600;
+  font-weight: var(--strong);
 }
 
 .call-sound {
-  margin-top: 0.4rem;
+  margin-top: var(--space-8);
   align-self: flex-start;
 }
 
@@ -65,7 +67,7 @@
 
 .quality > span {
   width: 3px;
-  border-radius: 1px;
+  border-radius: var(--corner-6);
   background: color-mix(in srgb, var(--muted) 40%, transparent);
 }
 
@@ -97,7 +99,7 @@
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: var(--space-4);
 }
 
 .person-muted {
@@ -105,48 +107,34 @@
   color: var(--danger);
 }
 
-/* The panel hangs under the whole row, as wide as the list, so the
-   sidebar's edge never cuts it. */
-.voice-people li {
-  position: relative;
-}
-
 .person-menu {
   min-width: 0;
   display: inline-flex;
 }
 
-.person-panel {
-  position: absolute;
-  z-index: 30;
-  top: calc(100% + 0.2rem);
-  left: 0;
-  right: 0;
-  min-width: 12rem;
-  padding: 0.75rem;
+.popover.person-panel {
+  width: 16rem;
+  padding: var(--space-12);
+}
+
+.person-panel:popover-open {
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  white-space: normal;
+  gap: var(--space-8);
 }
 
 .person-panel .fine {
   margin: 0;
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: var(--space-8);
 }
 
 .person-volume {
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
-  font-weight: 600;
+  gap: var(--space-4);
+  font-weight: var(--strong);
 }
 
 .person-volume > span {
@@ -155,7 +143,7 @@
 }
 
 .person-volume output {
-  font-weight: 500;
+  font-weight: var(--medium);
   color: var(--muted);
 }
 
@@ -167,29 +155,29 @@
 /* Settings › Voice: device pickers and the microphone test. */
 .device-setting select {
   max-width: 100%;
-  min-width: 12rem;
+  min-width: 11.25rem;
 }
 
 .level-meter {
   position: relative;
   height: 8px;
-  border-radius: 999px;
-  background: var(--bg-sunken);
+  border-radius: var(--corner-full);
+  background: var(--sunken);
   overflow: hidden;
   flex: 1;
-  min-width: 10rem;
+  min-width: 9.375rem;
 }
 
 .level-meter > span {
   position: absolute;
   inset: 0 auto 0 0;
   background: var(--success);
-  transition: width 0.06s linear;
+  transition: width var(--motion-100) linear;
 }
 
 .mic-test {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: var(--space-12);
   flex-wrap: wrap;
 }

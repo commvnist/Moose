@@ -1,7 +1,7 @@
 // The call this device is in: its bar of controls, and each person in it
 // with their own volume.
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { canShareScreens, type CallParticipant, type CallState, type CallStats, type Calls, type Quality } from "./call";
 import { MAX_VOLUME, setPersonVolume, usePersonVolumes } from "./callVolume";
 import {
@@ -16,6 +16,7 @@ import {
   VideoOffIcon,
 } from "./icons";
 import { hotkeyName, useVoiceSettings } from "./voice";
+import { Popover } from "./ui/Popover";
 import "./calls.css";
 
 const QUALITY: Record<Quality, { bars: number; name: string } | null> = {
@@ -81,7 +82,7 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
               title="Connection details"
             >
               <QualityBars quality={me.quality} />
-              <span className="sr-only">Connection details</span>
+              <span className="visually-hidden">Connection details</span>
             </button>
           )}
         </div>
@@ -128,7 +129,7 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
           disabled={call.status !== "connected" || !call.canSpeak}
           title={call.canSpeak ? (call.muted ? "Unmute" : "Mute") : "You can't speak in this channel"}
         >
-          {call.muted || !call.canSpeak ? <MicOffIcon /> : <MicIcon />}
+          {call.muted || !call.canSpeak ? <MicOffIcon size={20} /> : <MicIcon size={20} />}
         </button>
         <button
           className="call-control"
@@ -137,7 +138,7 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
           onClick={() => calls.setDeafened(!call.deafened)}
           title={call.deafened ? "Undeafen" : "Deafen"}
         >
-          {call.deafened ? <HeadphonesOffIcon /> : <HeadphonesIcon />}
+          {call.deafened ? <HeadphonesOffIcon size={20} /> : <HeadphonesIcon size={20} />}
         </button>
         <button
           className="call-control camera"
@@ -147,7 +148,7 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
           disabled={call.status !== "connected" || !call.canVideo}
           title={call.canVideo ? (call.camera ? "Turn camera off" : "Turn camera on") : "You can't show video here"}
         >
-          {call.camera ? <VideoIcon /> : <VideoOffIcon />}
+          {call.camera ? <VideoIcon size={20} /> : <VideoOffIcon size={20} />}
         </button>
         {canShareScreens && (
           <button
@@ -160,11 +161,11 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
               call.canShareScreen ? (call.sharing ? "Stop sharing your screen" : "Share your screen") : "You can't share your screen here"
             }
           >
-            {call.sharing ? <ScreenShareIcon /> : <ScreenShareOffIcon />}
+            {call.sharing ? <ScreenShareIcon size={20} /> : <ScreenShareOffIcon size={20} />}
           </button>
         )}
         <button className="call-control leave" aria-label="Leave call" title="Leave call" onClick={() => void calls.leave()}>
-          <PhoneOffIcon />
+          <PhoneOffIcon size={20} />
         </button>
       </div>
     </section>
@@ -180,12 +181,12 @@ export function CallPerson({ person, name, avatar }: { person: CallParticipant; 
     <li className={className}>
       {avatar}
       {person.me || !person.identity ? <span>{name}</span> : <PersonMenu person={person} identity={person.identity} name={name} />}
-      {person.speaking && <span className="sr-only">, speaking</span>}
+      {person.speaking && <span className="visually-hidden">, speaking</span>}
       {person.joining && <small className="muted"> joining</small>}
       <span className="person-marks">
         {person.muted && !person.joining && (
           <span className="person-muted" role="img" aria-label="muted" title="Muted">
-            <MicOffIcon size={14} />
+            <MicOffIcon size={16} />
           </span>
         )}
         {!person.joining && <QualityBars quality={person.quality} />}
@@ -201,29 +202,8 @@ function PersonMenu({ person, identity, name }: { person: CallParticipant; ident
   const [open, setOpen] = useState(false);
   const volumes = usePersonVolumes();
   const chosen = volumes[identity] ?? { volume: 1, muted: false };
-  const panel = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const id = useId();
-  useEffect(() => {
-    if (!open) return;
-    panel.current?.querySelector<HTMLElement>("input")?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.stopPropagation();
-      setOpen(false);
-      button.current?.focus();
-    };
-    const onPointer = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (!panel.current?.contains(target) && !button.current?.contains(target)) setOpen(false);
-    };
-    addEventListener("keydown", onKey, true);
-    addEventListener("pointerdown", onPointer, true);
-    return () => {
-      removeEventListener("keydown", onKey, true);
-      removeEventListener("pointerdown", onPointer, true);
-    };
-  }, [open]);
   const percent = Math.round(chosen.volume * 100);
   return (
     <span className="person-menu">
@@ -244,7 +224,7 @@ function PersonMenu({ person, identity, name }: { person: CallParticipant; ident
         )}
       </button>
       {open && (
-        <div ref={panel} id={id} className="person-panel" role="dialog" aria-label={`${name}, in this call`}>
+        <Popover anchor={button} id={id} label={`${name}, in this call`} onClose={() => setOpen(false)} className="person-panel">
           <div className="person-volume">
             <span>
               <label htmlFor={`${id}-volume`}>Volume</label>
@@ -277,7 +257,7 @@ function PersonMenu({ person, identity, name }: { person: CallParticipant; ident
             <QualityBars quality={person.quality} /> {statsText(person.stats)}
           </p>
           <p className="fine">Kept on this device for {name}.</p>
-        </div>
+        </Popover>
       )}
     </span>
   );

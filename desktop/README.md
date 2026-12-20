@@ -1,6 +1,6 @@
-# ComVOIP desktop app
+# Hemstow desktop app
 
-ComVOIP for Windows, macOS and Linux, built with Electron from the web app
+Hemstow for Windows, macOS and Linux, built with Electron from the web app
 in `web/`.
 
 ## How it works
@@ -22,11 +22,12 @@ the next start. File › Open Invite Link… (Ctrl+O, ⌘O) opens another link,
 and File lists every server the app holds an account on, to switch between
 them. Web links open in the browser.
 
-Links of the form `comvoip://chat.example/invite#…` (or `…/claim#…`) open
-the app at that invite or setup link: the app registers the `comvoip`
-scheme with the system when installed, and takes only invite and setup
-links that way (`src/setup/routes.js` `linkFromAppLink`). Over a page of
-the app, such as a call, it asks before leaving it.
+Links of the form `hemstow://chat.example/invite#…` (or `…/claim#…`)
+open the app at that invite or setup link, as do those with the older
+`comvoip://`: the app registers both schemes with the system when
+installed, and takes only invite and setup links that way
+(`src/setup/routes.js` `linkFromAppLink`). Over a page of the app, such
+as a call, it asks before leaving it.
 
 On Windows, closing the window keeps the app running in the tray, so a
 call goes on and notifications still come; the tray's menu opens the app,
@@ -100,9 +101,14 @@ npm start
 `npm run dist` builds the web app and makes the installer for this system into `dist/` (NSIS on
 Windows, DMG on macOS, AppImage and deb on Linux).
 
-The app icons in `build/` are drawn from the web app's logo,
-`web/public/favicon.svg`: after changing the logo, `npm run icons`
-renders them again with Playwright's Chromium.
+The icons in `build/` are made from the mark, `web/mark.svg`: after
+changing it, `npm run mark` in `web` makes them again with Playwright's
+Chromium.
+
+`package.json` names the app as it was first called. Electron names the
+folder with people's data, and the keychain entry, after that
+`productName`, so it must not change; what people read comes from
+`src/name.js` and `electron-builder.yml`.
 
 ## Tests
 

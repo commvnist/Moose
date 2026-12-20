@@ -48,8 +48,9 @@ test("an app page moves to links, not to other sites", () => {
   assert.ok(!mayNavigate(SETUP, new URL("https://chat.example/")));
 });
 
-test("a comvoip:// link opens only the invite or setup link it stands for", () => {
+test("a hemstow:// link, or a comvoip:// one, opens only the invite or setup link it stands for", () => {
   assert.equal(linkFromAppLink("comvoip://chat.example/invite#AbC")?.href, "https://chat.example/invite#AbC");
+  assert.equal(linkFromAppLink("hemstow://chat.example/invite#AbC")?.href, "https://chat.example/invite#AbC");
   assert.equal(linkFromAppLink("comvoip://Chat.Example:8443/claim#tok")?.href, "https://chat.example:8443/claim#tok");
   for (const text of [
     "comvoip://chat.example/",

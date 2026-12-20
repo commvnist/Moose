@@ -4,11 +4,18 @@
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
 
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { full, time } from "./dates";
 import { Client } from "./client";
-import { CloseIcon, ShieldCheckIcon } from "./icons";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
+import { P, permissionWords } from "./permissions";
+import { Add } from "./ui/Add";
+import { ask } from "./ui/ask";
+import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
+import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
 import type {
   Action,
@@ -29,24 +36,6 @@ import type {
 
 export type Community = NonNullable<View["community"]>;
 
-// Permission bits; their positions are fixed by the signed log's format.
-export const P = {
-  administrator: 1n << 0n,
-  manageServer: 1n << 1n,
-  manageRoles: 1n << 2n,
-  manageChannels: 1n << 3n,
-  viewAuditLog: 1n << 4n,
-  createInvite: 1n << 5n,
-  changeNickname: 1n << 6n,
-  manageNicknames: 1n << 7n,
-  kickMembers: 1n << 8n,
-  banMembers: 1n << 9n,
-  timeoutMembers: 1n << 10n,
-  viewChannel: 1n << 16n,
-  sendMessages: 1n << 17n,
-  readMessageHistory: 1n << 18n,
-} as const;
-
 /// What a bot is granted in each channel picked for it: to read, answer
 /// and read back.
 const BOT_GRANT = Number(P.viewChannel | P.sendMessages | P.readMessageHistory);
@@ -55,17 +44,6 @@ const BOT_GRANT = Number(P.viewChannel | P.sendMessages | P.readMessageHistory);
 export function can(permissions: number, bit: bigint): boolean {
   const p = BigInt(permissions);
   return (p & P.administrator) !== 0n || (p & bit) !== 0n;
-}
-
-/// Whether the member may open the community's settings at all.
-export function mayManage(permissions: number): boolean {
-  return (
-    can(permissions, P.manageServer) ||
-    can(permissions, P.manageRoles) ||
-    can(permissions, P.banMembers) ||
-    can(permissions, P.manageChannels) ||
-    can(permissions, P.viewAuditLog)
-  );
 }
 
 export function act(client: Client, action: Action) {
@@ -89,122 +67,29 @@ function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
 
 /// A row of a dialog: what it is at the left, and what can be done about
 /// it, one or two buttons, at the right.
-export function Setting({ name, about, children }: { name: string; about?: string; children: ReactNode }) {
+export function Setting({
+  name,
+  about,
+  mark,
+  children,
+}: {
+  name: string;
+  about?: string;
+  /// How it stands, as a mark after its name.
+  mark?: ReactNode;
+  children?: ReactNode;
+}) {
   return (
     <div className="setting">
       <span>
-        <strong>{name}</strong>
+        <strong>
+          {name}
+          {mark}
+        </strong>
         {about && <small className="muted">{about}</small>}
       </span>
       {children}
     </div>
-  );
-}
-
-// -- Dialog -------------------------------------------------------------------
-
-/// A modal dialog: focus stays inside it and Escape closes it.
-export function Dialog({
-  title,
-  onClose,
-  children,
-  wide,
-}: {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-  wide?: boolean;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current;
-    if (dialog && !dialog.open) dialog.showModal();
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      className={wide ? "dialog wide" : "dialog"}
-      aria-label={title}
-      onClose={onClose}
-      onClick={(e) => {
-        if (e.target === ref.current) onClose();
-      }}
-    >
-      <header className="dialog-header">
-        <h2>{title}</h2>
-        <button className="icon-button close" onClick={onClose} aria-label="Close" title="Close">
-          <CloseIcon size={18} />
-        </button>
-      </header>
-      {children}
-    </dialog>
-  );
-}
-
-/// What went wrong with the last change, if anything.
-function Notice({ screen }: { screen: Screen }) {
-  return screen.notice ? (
-    <p role="alert" className="error">
-      {screen.notice}
-    </p>
-  ) : null;
-}
-
-// -- Tabs ---------------------------------------------------------------------
-
-/// Tabs with their panel, as the ARIA tabs pattern has them: arrow keys,
-/// Home and End move between tabs.
-function Tabs<T extends string>({
-  tabs,
-  value,
-  onChange,
-  children,
-}: {
-  tabs: [T, string][];
-  value: T;
-  onChange: (t: T) => void;
-  children: ReactNode;
-}) {
-  const id = useId();
-  const refs = useRef<Record<string, HTMLButtonElement | null>>({});
-  function onKey(e: KeyboardEvent) {
-    const i = tabs.findIndex(([t]) => t === value);
-    const to =
-      e.key === "ArrowRight" ? (i + 1) % tabs.length
-      : e.key === "ArrowLeft" ? (i - 1 + tabs.length) % tabs.length
-      : e.key === "Home" ? 0
-      : e.key === "End" ? tabs.length - 1
-      : -1;
-    if (to < 0) return;
-    e.preventDefault();
-    onChange(tabs[to][0]);
-    refs.current[tabs[to][0]]?.focus();
-  }
-  return (
-    <>
-      <div role="tablist" className="tabs" onKeyDown={onKey}>
-        {tabs.map(([t, text]) => (
-          <button
-            key={t}
-            ref={(el) => {
-              refs.current[t] = el;
-            }}
-            role="tab"
-            id={`${id}-${t}`}
-            aria-selected={value === t}
-            aria-controls={`${id}-panel`}
-            tabIndex={value === t ? 0 : -1}
-            className={value === t ? "tab active" : "tab"}
-            onClick={() => onChange(t)}
-          >
-            {text}
-          </button>
-        ))}
-      </div>
-      <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${value}`}>
-        {children}
-      </div>
-    </>
   );
 }
 
@@ -314,18 +199,11 @@ export function CreateChannel({
         />
         <label>
           <span>Channel name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={voice ? "Lounge" : "new-channel"} maxLength={100} autoFocus data-autofocus />
         </label>
         {community.categories.length > 0 && <CategorySelect categories={community.categories} value={inside} onChange={setInside} />}
-        <Notice screen={screen} />
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={!clean}>
-            Create channel
-          </button>
-        </div>
+        <Told fresh notice={screen.notice} />
+        <FormEnd action="Create channel" disabled={!clean} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -344,17 +222,10 @@ export function CreateCategory({ client, screen, onClose }: { client: Client; sc
       <form className="stack" onSubmit={submit}>
         <label>
           <span>Category name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Projects" maxLength={100} autoFocus />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Projects" maxLength={100} autoFocus data-autofocus />
         </label>
-        <Notice screen={screen} />
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={!name.trim()}>
-            Create category
-          </button>
-        </div>
+        <Told fresh notice={screen.notice} />
+        <FormEnd action="Create category" disabled={!name.trim()} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -402,15 +273,8 @@ export function CategorySettings({
         {siblings.length > 1 && (
           <PositionSelect others={siblings.filter((k) => k.id !== category.id)} value={to} onChange={setChosen} />
         )}
-        <Notice screen={screen} />
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={!name.trim() || (!renamed && to === at)}>
-            Save
-          </button>
-        </div>
+        <Told fresh notice={screen.notice} />
+        <FormEnd action="Save" disabled={!name.trim() || (!renamed && to === at)} onCancel={onClose} />
       </form>
       <div className="stack apart">
         <Setting name="Delete category" about="Its channels stay.">
@@ -419,7 +283,7 @@ export function CategorySettings({
             className="danger"
             aria-label="Delete category"
             onClick={async () => {
-              if (!confirm(`Delete the ${category.name} category? Its channels stay.`)) return;
+              if (!(await ask({ title: `Delete the ${category.name} category?`, about: "Its channels stay.", act: "Delete" }))) return;
               await act(client, { kind: "deleteCategory", category: category.id });
               onClose();
             }}
@@ -465,11 +329,6 @@ export function ChannelSettings({
   channel: Channel;
   onClose: () => void;
 }) {
-  type Tab = "overview" | "permissions";
-  const tabs: [Tab, string][] = [];
-  if (can(community.permissions, P.manageChannels)) tabs.push(["overview", "Overview"]);
-  if (can(community.permissions, P.manageRoles)) tabs.push(["permissions", "Permissions"]);
-  const [tab, setTab] = useState<Tab>(tabs[0]?.[0] ?? "overview");
   const voice = channel.kind === "voice";
   // What was changed here and not yet saved; the rest follows the channel,
   // so saving never puts back what someone else changed meanwhile.
@@ -537,95 +396,103 @@ export function ChannelSettings({
     await act(client, { kind: "setOverwrite", channel: channel.id, role: everyone.id, allow: Number(allow), deny: Number(deny) });
   }
 
-  const title = `Edit ${voice ? "" : "#"}${channel.name}`;
-  return (
-    <Dialog title={title} onClose={onClose} wide>
-      <Tabs tabs={tabs} value={tab} onChange={setTab}>
-        {tab === "overview" ? (
-          <div className="stack">
-            <form className="stack" onSubmit={save}>
-              <label>
-                <span>Channel name</span>
-                <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
-              </label>
-              {!voice && (
-                <label>
-                  <span>Topic</span>
-                  <input value={topic} onChange={(e) => setDraft({ ...draft, topic: e.target.value })} maxLength={1024} placeholder="What's this channel about?" />
-                </label>
-              )}
-              {!voice && (
-                <label>
-                  <span>Slow mode</span>
-                  <select value={slowmode} onChange={(e) => setDraft({ ...draft, slowmode: Number(e.target.value) })}>
-                    {SLOWMODES.map(([text, seconds]) => (
-                      <option key={seconds} value={seconds}>
-                        {text}
-                      </option>
-                    ))}
-                  </select>
-                  <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
-                </label>
-              )}
-              {community.categories.length > 0 && (
-                <CategorySelect categories={community.categories} value={category} onChange={(next) => {
-                    setDraft({ ...draft, category: next });
-                    setChosen(null);
-                  }}
-                />
-              )}
-              {others.length > 0 && (
-                <PositionSelect
-                  others={others.map((c) => ({ id: c.id, name: c.kind === "voice" ? c.name : `#${c.name}` }))}
-                  value={to}
-                  onChange={setChosen}
-                />
-              )}
-              <Notice screen={screen} />
-              <div className="actions">
-                <button className="primary" type="submit" disabled={!clean || !changed}>
-                  Save changes
-                </button>
-              </div>
-            </form>
-            <div className="stack apart">
-              <Setting name="Delete channel" about={voice ? undefined : "Its messages go with it."}>
-                <button
-                  type="button"
-                  className="danger"
-                  aria-label="Delete channel"
-                  onClick={async () => {
-                    if (!confirm(`Delete ${channel.name}?${voice ? "" : " Its messages go with it."}`)) return;
-                    await act(client, { kind: "deleteChannel", channel: channel.id });
-                    onClose();
-                  }}
-                >
-                  Delete
-                </button>
-              </Setting>
-            </div>
-          </div>
-        ) : (
-          <div className="stack">
-            {channel.synced && (
-              <p className="muted">
-                This channel follows its category's permissions. Changing them here gives it its own, starting from the category's.
-              </p>
-            )}
-            <label className="toggle">
-              <input type="checkbox" checked={isPrivate} onChange={(e) => void setPrivate(e.target.checked)} />
-              <span>
-                <strong>Private channel</strong>
-                <small className="muted">Only the roles and members you allow below can see it.</small>
-              </span>
-            </label>
-            <Notice screen={screen} />
-            <Overwrites client={client} screen={screen} community={community} channel={channel} />
-          </div>
+  const form = useId();
+  const overview = (
+    <>
+      <form id={form} className="stack" onSubmit={(e) => void save(e)}>
+        <label>
+          <span>Channel name</span>
+          <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
+        </label>
+        {!voice && (
+          <label>
+            <span>Topic</span>
+            <input value={topic} onChange={(e) => setDraft({ ...draft, topic: e.target.value })} maxLength={1024} placeholder="What's this channel about?" />
+          </label>
         )}
-      </Tabs>
-    </Dialog>
+        {!voice && (
+          <label>
+            <span>Slow mode</span>
+            <select value={slowmode} onChange={(e) => setDraft({ ...draft, slowmode: Number(e.target.value) })}>
+              {SLOWMODES.map(([text, seconds]) => (
+                <option key={seconds} value={seconds}>
+                  {text}
+                </option>
+              ))}
+            </select>
+            <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
+          </label>
+        )}
+        {community.categories.length > 0 && (
+          <CategorySelect categories={community.categories} value={category} onChange={(next) => {
+              setDraft({ ...draft, category: next });
+              setChosen(null);
+            }}
+          />
+        )}
+        {others.length > 0 && (
+          <PositionSelect
+            others={others.map((c) => ({ id: c.id, name: c.kind === "voice" ? c.name : `#${c.name}` }))}
+            value={to}
+            onChange={setChosen}
+          />
+        )}
+        <Told fresh notice={screen.notice} />
+        <SectionEnd
+          form={form}
+          changed={changed}
+          disabled={!clean}
+          onUndo={() => {
+            setDraft({});
+            setChosen(null);
+          }}
+        />
+      </form>
+      <div className="apart">
+        <Setting name="Delete channel" about={voice ? undefined : "Its messages go with it."}>
+          <button
+            type="button"
+            className="danger"
+            aria-label="Delete channel"
+            onClick={async () => {
+              const yes = await ask({
+                title: `Delete ${voice ? "" : "#"}${channel.name}?`,
+                about: voice ? "It can't be brought back." : "Its messages go with it, and can't be brought back.",
+                act: "Delete",
+              });
+              if (!yes) return;
+              await act(client, { kind: "deleteChannel", channel: channel.id });
+              onClose();
+            }}
+          >
+            Delete
+          </button>
+        </Setting>
+      </div>
+    </>
   );
+  const permissions = (
+    <>
+      {channel.synced && (
+        <p className="muted">
+          This channel follows its category's permissions. Changing them here gives it its own, starting from the category's.
+        </p>
+      )}
+      <label className="toggle">
+        <input type="checkbox" checked={isPrivate} onChange={(e) => void setPrivate(e.target.checked)} />
+        <span>
+          <strong>Private channel</strong>
+          <small className="muted">Only the roles and members you allow below can see it.</small>
+        </span>
+      </label>
+      <Told fresh notice={screen.notice} />
+      <Overwrites client={client} screen={screen} community={community} channel={channel} />
+    </>
+  );
+  const sections: Section[] = [];
+  if (can(community.permissions, P.manageChannels)) sections.push({ id: "overview", name: "Overview", body: overview });
+  if (can(community.permissions, P.manageRoles)) sections.push({ id: "permissions", name: "Permissions", body: permissions });
+  return <SettingsSurface title={`${voice ? "" : "#"}${channel.name}`} sections={sections} onClose={onClose} />;
 }
 
 type Setting = "allow" | "inherit" | "deny";
@@ -633,7 +500,7 @@ type Setting = "allow" | "inherit" | "deny";
 function Overwrites({ client, screen, community, channel }: { client: Client; screen: Screen; community: Community; channel: Channel }) {
   const [subjects, setSubjects] = useLocal(channel.overwrites, screen.failures);
   const [adding, setAdding] = useState("");
-  const names = community.permissionNames.filter((p) => p.channel);
+  const names = community.permissionNames.filter((p) => p.channel).map((p) => ({ value: p.value, ...permissionWords(p) }));
   const missing = community.roles.filter((r) => !subjects.some((o) => o.role === r.id));
   const [open, setOpen] = useState<string | null>(null);
 
@@ -664,30 +531,6 @@ function Overwrites({ client, screen, community, channel }: { client: Client; sc
 
   return (
     <section className="overwrites" aria-label="Permissions by role and member">
-      <div className="row">
-        <select value={adding} onChange={(e) => setAdding(e.target.value)} aria-label="Role to add">
-          <option value="">Add a role…</option>
-          {missing.map((r) => (
-            <option key={r.id} value={r.id}>
-              {roleName(r)}
-            </option>
-          ))}
-        </select>
-        <button
-          disabled={!adding}
-          onClick={() => {
-            const role = Number(adding);
-            setAdding("");
-            setOpen(`r${role}`);
-            // An overwrite that changes nothing isn't kept, so the role is
-            // listed here until one of its settings is chosen.
-            setSubjects([...subjects, { role, allow: 0, deny: 0 }]);
-          }}
-        >
-          Add
-        </button>
-      </div>
-      {subjects.length === 0 && <p className="muted">Everyone has their roles' permissions here.</p>}
       <ul className="subjects">
         {subjects.map((o) => (
           <li key={key(o)}>
@@ -697,13 +540,16 @@ function Overwrites({ client, screen, community, channel }: { client: Client; sc
             {open === key(o) && (
               <table className="tristate">
                 <tbody>
-                  {names.map(({ value, name }) => {
+                  {names.map(({ value, name, about }) => {
                     const bit = BigInt(value);
                     const current: Setting =
                       (BigInt(o.allow) & bit) !== 0n ? "allow" : (BigInt(o.deny) & bit) !== 0n ? "deny" : "inherit";
                     return (
                       <tr key={value}>
-                        <th scope="row">{name}</th>
+                        <th scope="row">
+                          {name}
+                          {about && <small className="muted">{about}</small>}
+                        </th>
                         <td>
                           <div role="radiogroup" aria-label={`${name} for ${subjectName(o)}`} className="segmented">
                             {(["deny", "inherit", "allow"] as Setting[]).map((s) => (
@@ -728,6 +574,37 @@ function Overwrites({ client, screen, community, channel }: { client: Client; sc
           </li>
         ))}
       </ul>
+      {missing.length > 0 && (
+        <Add what="Add role…" empty={subjects.length === 0 && "Everyone has their roles' permissions here."}>
+          {(close) => (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const role = Number(adding) || missing[0].id;
+                setAdding("");
+                setOpen(`r${role}`);
+                // An overwrite that changes nothing isn't kept, so the role
+                // is listed here until one of its settings is chosen.
+                setSubjects([...subjects, { role, allow: 0, deny: 0 }]);
+                close();
+              }}
+            >
+              <label>
+                <span>Role to add</span>
+                <select value={adding || missing[0].id} onChange={(e) => setAdding(e.target.value)}>
+                  {missing.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {roleName(r)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <FormEnd action="Add role" onCancel={close} />
+            </form>
+          )}
+        </Add>
+      )}
     </section>
   );
 }
@@ -737,69 +614,97 @@ function roleName(r: Role | undefined): string {
   return r.everyone ? "@everyone" : r.name;
 }
 
-// -- Community settings -------------------------------------------------------
+/// A role by its name, with a bar in its colour before it: never a dot,
+/// which says that someone is there or something waits.
+export function RoleTag({ role }: { role: Role }) {
+  return (
+    <span className="role-tag">
+      <span className="swatch" ref={(el) => el?.style.setProperty("--swatch", colorOf(role.color))} />
+      <span>{roleName(role)}</span>
+    </span>
+  );
+}
 
-type SettingsTab = "overview" | "moderation" | "roles" | "bans" | "bots" | "webhooks" | "audit";
+// -- Community settings -------------------------------------------------------
 
 export function CommunitySettings({
   client,
   screen,
   community,
+  onLeave,
   onClose,
 }: {
   client: Client;
   screen: Screen;
   community: Community;
+  /// Left out for its owner, who can't leave it.
+  onLeave?: () => void;
   onClose: () => void;
 }) {
   const p = community.permissions;
-  const tabs: [SettingsTab, string][] = [];
-  if (can(p, P.manageServer)) tabs.push(["overview", "Overview"]);
-  if (can(p, P.manageServer)) tabs.push(["moderation", "Moderation"]);
-  if (can(p, P.manageRoles)) tabs.push(["roles", "Roles"]);
-  if (can(p, P.banMembers)) tabs.push(["bans", "Bans"]);
-  if (can(p, P.manageServer)) tabs.push(["bots", "Bots"]);
-  if (can(p, P.manageChannels)) tabs.push(["webhooks", "Webhooks"]);
-  if (can(p, P.viewAuditLog)) tabs.push(["audit", "Audit log"]);
-  const [tab, setTab] = useState<SettingsTab>(tabs[0]?.[0] ?? "overview");
-  return (
-    <Dialog title="Community settings" onClose={onClose} wide>
-      <Tabs tabs={tabs} value={tab} onChange={setTab}>
-        {tab === "overview" && <Overview client={client} screen={screen} community={community} />}
-        {tab === "moderation" && <Moderation client={client} screen={screen} community={community} />}
-        {tab === "roles" && <Roles client={client} screen={screen} community={community} />}
-        {tab === "bans" && <Bans client={client} screen={screen} community={community} />}
-        {tab === "bots" && <Bots client={client} screen={screen} community={community} />}
-        {tab === "webhooks" && <Webhooks client={client} screen={screen} community={community} />}
-        {tab === "audit" && <Audit client={client} community={community} />}
-      </Tabs>
-    </Dialog>
-  );
+  const part = { client, screen, community };
+  const sections: Section[] = [{ id: "overview", name: "Overview", body: <Overview {...part} onLeave={onLeave} /> }];
+  const add = (bit: bigint, id: string, name: string, body: ReactNode) => can(p, bit) && sections.push({ id, name, body });
+  add(P.manageServer, "moderation", "Moderation", <Moderation {...part} />);
+  add(P.manageRoles, "roles", "Roles", <Roles {...part} />);
+  add(P.banMembers, "bans", "Bans", <Bans {...part} />);
+  add(P.manageServer, "bots", "Bots", <Bots {...part} />);
+  add(P.manageChannels, "webhooks", "Webhooks", <Webhooks {...part} />);
+  add(P.viewAuditLog, "audit", "Audit log", <Audit client={client} community={community} />);
+  return <SettingsSurface title="Community settings" sections={sections} onClose={onClose} />;
 }
 
-function Overview({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
-  const [name, setName] = useState(community.name);
+/// What the community is, for every member, and the way out of it.
+function Overview({
+  client,
+  screen,
+  community,
+  onLeave,
+}: {
+  client: Client;
+  screen: Screen;
+  community: Community;
+  onLeave?: () => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const name = draft ?? community.name;
+  const changed = name.trim() !== community.name;
+  const form = useId();
+  const manages = can(community.permissions, P.manageServer);
   return (
     <>
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (name.trim() && name.trim() !== community.name) void act(client, { kind: "rename", name: name.trim() });
-        }}
-      >
-        <label>
-          <span>Community name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
-        </label>
-        <Notice screen={screen} />
-        <div className="actions">
-          <button className="primary" type="submit" disabled={!name.trim() || name.trim() === community.name}>
-            Save
-          </button>
+      {manages ? (
+        <form
+          id={form}
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (name.trim() && changed) void act(client, { kind: "rename", name: name.trim() });
+          }}
+        >
+          <label>
+            <span>Community name</span>
+            <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
+          </label>
+          <Told fresh notice={screen.notice} />
+          <SectionEnd form={form} changed={changed} disabled={!name.trim()} onUndo={() => setDraft(null)} />
+        </form>
+      ) : (
+        <>
+          <Setting name="Community name" about={community.name} />
+          <Setting name="Members" about={String(community.members.length)} />
+        </>
+      )}
+      {manages && screen.copies && <Copies client={client} copies={screen.copies} />}
+      {onLeave && (
+        <div className="apart">
+          <Setting name="Leave community" about="The messages your devices kept of it are deleted.">
+            <button type="button" className="danger" aria-label={`Leave ${community.name}`} onClick={onLeave}>
+              Leave
+            </button>
+          </Setting>
         </div>
-      </form>
-      {screen.copies && <Copies client={client} copies={screen.copies} />}
+      )}
     </>
   );
 }
@@ -826,7 +731,7 @@ function Copies({ client, copies }: { client: Client; copies: CommunityCopies })
   };
   return (
     <section className="stack" aria-label="Copies on other servers">
-      <h3 className="dialog-section">Copies on other servers</h3>
+      <h4 className="dialog-section">Copies on other servers</h4>
       {copies.named.length > 0 ? (
         <div className="row">
           <p>Copies of this community's history are kept on: {copies.named.join(", ")}.</p>
@@ -962,15 +867,12 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
   const ready = name.trim() && (kind === "links" || listOf(terms).length > 0);
   return (
     <section className="stack" aria-labelledby="automod-title">
-      <h3 id="automod-title" className="dialog-section">Automod</h3>
+      <h4 id="automod-title" className="dialog-section">Automod</h4>
       <p className="muted">
         Every member's app refuses to send a message a rule matches, and hides one that arrives anyway. Members who can manage
-        messages are exempt. Terms match whole words; put * at a term's start or end to match more letters there. In languages
-        written without spaces, such as Chinese or Japanese, write terms as *term* to match them inside longer text.
+        messages are exempt.
       </p>
-      {rules.length === 0 ? (
-        <p className="muted">No rules yet.</p>
-      ) : (
+      {rules.length > 0 && (
         <ul className="plain">
           {rules.map((r, i) => (
             <li key={i} className="setting">
@@ -994,9 +896,13 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
                 )}
               </span>
               <button
-                className="danger"
-                onClick={() => {
-                  if (confirm(`Delete the rule ${r.name}?`)) save(rules.filter((_, j) => j !== i));
+                onClick={async () => {
+                  const yes = await ask({
+                    title: `Delete the rule ${r.name}?`,
+                    about: "New messages are no longer checked against it.",
+                    act: "Delete",
+                  });
+                  if (yes) save(rules.filter((_, j) => j !== i));
                 }}
                 aria-label={`Delete rule ${r.name}`}
               >
@@ -1007,27 +913,39 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
         </ul>
       )}
       {rules.length < 10 && (
-        <form className="stack" onSubmit={add}>
-          <h3 className="dialog-section">Add a rule</h3>
-          <label>
-            <span>Rule name</span>
-            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="No spam links" />
-          </label>
-          <Choice
-            label="Matches"
-            name="automod-kind"
-            value={kind}
-            options={[
-              { value: "keywords", name: "Words" },
-              { value: "links", name: "Links" },
-            ]}
-            onChange={setKind}
-          />
-          {kind === "keywords" && (
-            <label>
-              <span>Words and phrases, one per line</span>
-              <textarea value={terms} onChange={(e) => setTerms(e.target.value)} rows={3} />
-            </label>
+        <Add what="New rule…" empty={rules.length === 0 && "No rules yet."}>
+          {(close) => (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                add(e);
+                close();
+              }}
+            >
+              <h4 className="dialog-section">New rule</h4>
+              <label>
+                <span>Rule name</span>
+                <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="No spam links" />
+              </label>
+              <Choice
+                label="Matches"
+                name="automod-kind"
+                value={kind}
+                options={[
+                  { value: "keywords", name: "Words" },
+                  { value: "links", name: "Links" },
+                ]}
+                onChange={setKind}
+              />
+              {kind === "keywords" && (
+                <label>
+                  <span>Words and phrases, one per line</span>
+                  <textarea value={terms} onChange={(e) => setTerms(e.target.value)} rows={3} />
+                  <small className="muted">
+                    Each matches whole words. Put * at its start or end to match more letters there. In languages written without
+                    spaces, such as Chinese or Japanese, write *term*.
+                  </small>
+                </label>
           )}
           <label>
             <span>{kind === "links" ? "Allowed domains, one per line" : "Words never matched, one per line"}</span>
@@ -1063,14 +981,12 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
               ))}
             </fieldset>
           )}
-          <Notice screen={screen} />
-          <div className="actions">
-            <button className="primary" type="submit" disabled={!ready}>
-              Add rule
-            </button>
-          </div>
+          <FormEnd action="Create rule" disabled={!ready} onCancel={close} />
         </form>
+          )}
+        </Add>
       )}
+      <Told fresh notice={screen.notice} />
     </section>
   );
 }
@@ -1078,35 +994,49 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
 function Roles({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [selected, setSelected] = useState<number | null>(community.roles[0]?.id ?? null);
   const [newName, setNewName] = useState("");
+  // The roles there were when one was asked for: the one that isn't among
+  // them is the new one, and is opened.
+  const [before, setBefore] = useState<number[] | null>(null);
+  const made = before && community.roles.find((r) => !before.includes(r.id));
+  if (made) {
+    setBefore(null);
+    setSelected(made.id);
+  }
   const role = community.roles.find((r) => r.id === selected) ?? null;
   return (
     <div className="roles">
       <div className="role-list">
-        <form
-          className="row"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const name = newName.trim();
-            if (!name) return;
-            setNewName("");
-            void act(client, { kind: "createRole", name });
-          }}
-        >
-          <input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="New role" maxLength={100} aria-label="New role name" />
-          <button type="submit" disabled={!newName.trim()}>
-            Create
-          </button>
-        </form>
         <ul className="plain">
           {community.roles.map((r) => (
             <li key={r.id}>
               <button className={r.id === selected ? "role-item active" : "role-item"} aria-current={r.id === selected} onClick={() => setSelected(r.id)}>
-                <span className="swatch" ref={(el) => el?.style.setProperty("--swatch", colorOf(r.color))} />
-                {roleName(r)}
+                <RoleTag role={r} />
               </button>
             </li>
           ))}
         </ul>
+        <Add what="New role…">
+          {(close) => (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const name = newName.trim();
+                if (!name) return;
+                setNewName("");
+                setBefore(community.roles.map((r) => r.id));
+                void act(client, { kind: "createRole", name });
+                close();
+              }}
+            >
+              <label>
+                <span>New role name</span>
+                <input value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={100} />
+              </label>
+              <FormEnd action="Create" disabled={!newName.trim()} onCancel={close} />
+            </form>
+          )}
+        </Add>
       </div>
       <div className="role-editor">
         {role ? <RoleEditor key={role.id} client={client} screen={screen} community={community} role={role} /> : <p className="muted">Pick a role.</p>}
@@ -1115,16 +1045,19 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
   );
 }
 
-export function colorOf(color: number): string {
-  return color ? `#${color.toString(16).padStart(6, "0")}` : "var(--muted)";
+/// A role's colour; grey until one is chosen.
+function colorOf(color: number): string {
+  return color ? `#${color.toString(16).padStart(6, "0")}` : "#99aab5";
 }
 
 function RoleEditor({ client, screen, community, role }: { client: Client; screen: Screen; community: Community; role: Role }) {
   const [permissions, setPermissions] = useLocal(role.permissions, screen.failures);
   const [hoist, setHoist] = useLocal(role.hoist, screen.failures);
   const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
-  const [name, setName] = useState(role.name);
-  const [color, setColor] = useState(role.color ? colorOf(role.color) : "#99aab5");
+  const form = useId();
+  const [draft, setDraft] = useState<{ name?: string; color?: string }>({});
+  const before = { name: role.name, color: colorOf(role.color) };
+  const { name, color } = { ...before, ...draft };
   const groups: [string, (bit: bigint) => boolean][] = [
     ["General", (b) => b < 1n << 16n],
     ["Text", (b) => b >= 1n << 16n && b < 1n << 32n],
@@ -1141,6 +1074,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       {!role.everyone && (
         <>
           <form
+            id={form}
             className="field-row"
             onSubmit={(e) => {
               e.preventDefault();
@@ -1154,10 +1088,15 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
           >
             <label>
               <span>Role name</span>
-              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+              <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
             </label>
-            <input type="color" value={color} onChange={(e) => setColor(e.target.value)} aria-label="Role colour" />
-            <button type="submit">Save</button>
+            <input type="color" value={color} onChange={(e) => setDraft({ ...draft, color: e.target.value })} aria-label="Role colour" />
+            <SectionEnd
+              form={form}
+              changed={name.trim() !== before.name || color !== before.color}
+              disabled={!name.trim()}
+              onUndo={() => setDraft({})}
+            />
           </form>
           <label className="toggle">
             <input
@@ -1184,18 +1123,30 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
         </>
       )}
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
-      <Notice screen={screen} />
+      <Told fresh notice={screen.notice} />
+      <p className="muted">A permission applies as soon as it is switched.</p>
       {groups.map(([title, inGroup]) => (
         <fieldset key={title} className="switches">
           <legend>{title}</legend>
           {community.permissionNames
             .filter((p) => inGroup(BigInt(p.value)))
-            .map((p) => (
-              <label key={p.value} className="toggle">
-                <input type="checkbox" checked={(BigInt(permissions) & BigInt(p.value)) !== 0n} onChange={(e) => toggle(p.value, e.target.checked)} />
-                <span>{p.name}</span>
-              </label>
-            ))}
+            .map((p) => {
+              const { name, about } = permissionWords(p);
+              return (
+                <label key={p.value} className="toggle">
+                  <input
+                    type="checkbox"
+                    aria-label={name}
+                    checked={(BigInt(permissions) & BigInt(p.value)) !== 0n}
+                    onChange={(e) => toggle(p.value, e.target.checked)}
+                  />
+                  <span>
+                    {name}
+                    {about && <small className="muted">{about}</small>}
+                  </span>
+                </label>
+              );
+            })}
         </fieldset>
       ))}
       {!role.everyone && (
@@ -1205,8 +1156,13 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
               type="button"
               className="danger"
               aria-label="Delete role"
-              onClick={() => {
-                if (confirm(`Delete the ${role.name} role?`)) void act(client, { kind: "deleteRole", role: role.id });
+              onClick={async () => {
+                const yes = await ask({
+                  title: `Delete the ${role.name} role?`,
+                  about: "Members who have it lose what it allows.",
+                  act: "Delete",
+                });
+                if (yes) void act(client, { kind: "deleteRole", role: role.id });
               }}
             >
               Delete
@@ -1221,7 +1177,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
 function Bans({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   return (
     <div className="stack">
-      <Notice screen={screen} />
+      <Told fresh notice={screen.notice} />
       {community.bans.length === 0 ? (
         <p className="muted">Nobody is banned.</p>
       ) : (
@@ -1297,10 +1253,8 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
         A bot is a member with keys of its own, run by whoever set it up with <code>comvoip-bot</code>. It reads and
         sends only in the channels picked here, and members see it marked as a bot.
       </p>
-      <Notice screen={screen} />
-      {bots.length === 0 ? (
-        <p className="muted">No bots yet.</p>
-      ) : (
+      <Told fresh notice={screen.notice} />
+      {bots.length > 0 && (
         <ul className="plain" aria-label="Bots">
           {bots.map((b) => (
             <li key={b.id} className="stack">
@@ -1322,11 +1276,9 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
                     Channels
                   </button>
                   <button
-                    className="danger"
-                    onClick={() => {
-                      if (confirm(`Remove the bot ${b.name}? It stops reading at once.`)) {
-                        void act(client, { kind: "removeBot", member: b.id });
-                      }
+                    onClick={async () => {
+                      const yes = await ask({ title: `Remove the bot ${b.name}?`, about: "It stops reading at once.", act: "Remove" });
+                      if (yes) void act(client, { kind: "removeBot", member: b.id });
                     }}
                   >
                     Remove
@@ -1343,56 +1295,51 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
                   }}
                 >
                   <ChannelPicks community={community} picked={editChannels} onChange={setEditChannels} label={`Channels ${b.name} can read and send in`} />
-                  <div className="actions">
-                    <button type="button" onClick={() => setEditing(null)}>
-                      Cancel
-                    </button>
-                    <button className="primary" type="submit">
-                      Save
-                    </button>
-                  </div>
+                  <FormEnd action="Save" onCancel={() => setEditing(null)} />
                 </form>
               )}
             </li>
           ))}
         </ul>
       )}
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!card) {
-            client
-              .request<BotCard>({ op: "botCard", code: code.trim() })
-              .then((c) => {
-                setCard(c);
-                setProblem(null);
-              })
-              .catch((err: Error) => setProblem(err.message));
-            return;
-          }
-          void act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) });
-          setCode("");
-          setCard(null);
-          setChannels([]);
-        }}
-      >
-        <label>
-          <span>Add a bot: paste its card</span>
-          <textarea
-            value={code}
-            onChange={(e) => {
-              setCode(e.target.value);
+      <Add what="Add bot…" empty={bots.length === 0 && "No bots yet."}>
+        {(close) => (
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!card) {
+                client
+                  .request<BotCard>({ op: "botCard", code: code.trim() })
+                  .then((c) => {
+                    setCard(c);
+                    setProblem(null);
+                  })
+                  .catch((err: Error) => setProblem(err.message));
+                return;
+              }
+              void act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) });
+              setCode("");
               setCard(null);
+              setChannels([]);
+              close();
             }}
-            rows={3}
-            placeholder="The code `comvoip-bot card` printed"
-          />
-        </label>
-        {problem && (
-          <p className="error" role="alert">
-            {problem}
-          </p>
+          >
+            <h4 className="dialog-section">Add bot</h4>
+            <label>
+              <span>Its card</span>
+              <textarea
+                value={code}
+                onChange={(e) => {
+                  setCode(e.target.value);
+                  setCard(null);
+                }}
+                rows={3}
+                placeholder="The code `comvoip-bot card` printed"
+              />
+            </label>
+            {problem && (
+              <Notice kind="error">{problem}</Notice>
         )}
         {card && (
           <>
@@ -1403,12 +1350,14 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
             <ChannelPicks community={community} picked={channels} onChange={setChannels} label={`Channels ${card.name} can read and send in`} />
           </>
         )}
-        <div className="actions">
-          <button className="primary" type="submit" disabled={!code.trim() || (card !== null && channels.length === 0)}>
-            {card ? `Add ${card.name}` : "Read card"}
-          </button>
-        </div>
+        <FormEnd
+          action={card ? `Add ${card.name}` : "Read card"}
+          disabled={!code.trim() || (card !== null && channels.length === 0)}
+          onCancel={close}
+        />
       </form>
+        )}
+      </Add>
     </div>
   );
 }
@@ -1456,10 +1405,8 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
         <code>{'{"content": "Deploy finished"}'}</code> to its URL. Posts reach this server unencrypted and wait there, for
         up to a day, until a member's app or the webhook's bot encrypts them into the channel.
       </p>
-      <Notice screen={screen} />
-      {community.webhooks.length === 0 ? (
-        <p className="muted">No webhooks yet.</p>
-      ) : (
+      <Told fresh notice={screen.notice} />
+      {community.webhooks.length > 0 && (
         <ul className="plain" aria-label="Webhooks">
           {community.webhooks.map((w) => {
             const url = urlOf(w);
@@ -1473,18 +1420,21 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
                   </span>
                   <span className="row">
                     <button
-                      onClick={() => {
-                        if (confirm(`Make a new URL for ${w.name}? The old one stops working.`)) {
-                          void issue((token) => ({ kind: "rotateWebhook", webhook: w.id, token }));
-                        }
+                      onClick={async () => {
+                        const yes = await ask({
+                          title: `Make a new URL for ${w.name}?`,
+                          about: "The old one stops working at once.",
+                          act: "Make new URL",
+                        });
+                        if (yes) void issue((token) => ({ kind: "rotateWebhook", webhook: w.id, token }));
                       }}
                     >
                       New URL
                     </button>
                     <button
-                      className="danger"
-                      onClick={() => {
-                        if (confirm(`Delete the webhook ${w.name}?`)) void act(client, { kind: "deleteWebhook", webhook: w.id });
+                      onClick={async () => {
+                        const yes = await ask({ title: `Delete the webhook ${w.name}?`, about: "Its URL stops working at once.", act: "Delete" });
+                        if (yes) void act(client, { kind: "deleteWebhook", webhook: w.id });
                       }}
                     >
                       Delete
@@ -1502,56 +1452,57 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
           })}
         </ul>
       )}
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const trimmed = name.trim();
-          if (!trimmed || !channel) return;
-          void issue((token) => ({
-            kind: "createWebhook",
-            channel,
-            name: trimmed,
-            token,
-            ...(relay ? { relayBot: relay } : {}),
-          }));
-          setName("");
-        }}
-      >
-        <h3 className="dialog-section">Create a webhook</h3>
-        <label>
-          <span>Webhook name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
-        </label>
-        <label>
-          <span>Channel</span>
-          <select value={channel} onChange={(e) => setChannel(Number(e.target.value))}>
-            {channels.map((c) => (
-              <option key={c.id} value={c.id}>
-                #{c.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        {bots.length > 0 && (
-          <label>
-            <span>Encrypted by</span>
-            <select value={relay} onChange={(e) => setRelayBot(e.target.value)}>
-              <option value="">Members' apps</option>
-              {bots.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.name}
-                </option>
-              ))}
-            </select>
-          </label>
+      <Add what="New webhook…" empty={community.webhooks.length === 0 && "No webhooks yet."}>
+        {(close) => (
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const trimmed = name.trim();
+              if (!trimmed || !channel) return;
+              void issue((token) => ({
+                kind: "createWebhook",
+                channel,
+                name: trimmed,
+                token,
+                ...(relay ? { relayBot: relay } : {}),
+              }));
+              setName("");
+              close();
+            }}
+          >
+            <h4 className="dialog-section">New webhook</h4>
+            <label>
+              <span>Webhook name</span>
+              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
+            </label>
+            <label>
+              <span>Channel</span>
+              <select value={channel} onChange={(e) => setChannel(Number(e.target.value))}>
+                {channels.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    #{c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {bots.length > 0 && (
+              <label>
+                <span>Encrypted by</span>
+                <select value={relay} onChange={(e) => setRelayBot(e.target.value)}>
+                  <option value="">Members' apps</option>
+                  {bots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
         )}
-        <div className="actions">
-          <button className="primary" type="submit" disabled={!name.trim() || !channel}>
-            Create webhook
-          </button>
-        </div>
+        <FormEnd action="Create webhook" disabled={!name.trim() || !channel} onCancel={close} />
       </form>
+        )}
+      </Add>
     </div>
   );
 }
@@ -1571,7 +1522,7 @@ function Audit({ client, community }: { client: Client; community: Community }) 
     const m = community.members.find((x) => x.id === id);
     return m ? m.nickname || m.name : (name ?? `someone (${id.slice(0, 8)})`);
   };
-  if (error) return <p className="error">{error}</p>;
+  if (error) return <Notice kind="error">{error}</Notice>;
   if (!entries) return <p className="muted">Loading…</p>;
   return (
     <ol className="audit plain" aria-label="Audit log">
@@ -1579,7 +1530,9 @@ function Audit({ client, community }: { client: Client; community: Community }) 
         <li key={e.sequence}>
           <strong>{who(e.author, e.authorName)}</strong> {e.kind}
           {e.target && <strong> {who(e.target, e.targetName)}</strong>}
-          <time className="muted">{new Date(e.time * 1000).toLocaleString()}</time>
+          <time className="muted" dateTime={new Date(e.time * 1000).toISOString()} title={full(e.time)}>
+            {time(e.time)}
+          </time>
         </li>
       ))}
     </ol>
@@ -1625,6 +1578,7 @@ export function MemberCard({
   const [verifying, setVerifying] = useState(false);
   const name = member.nickname || member.name;
   const keyChange = screen.contacts.changed.find((c) => c.identity === member.id);
+  const verified = screen.contacts.verified.includes(member.id);
 
   function setRole(role: number, on: boolean) {
     const roles = on ? [...held, role] : held.filter((r) => r !== role);
@@ -1633,40 +1587,38 @@ export function MemberCard({
   }
 
   return (
-    <Dialog title={name} onClose={onClose}>
+    <Dialog title={name} onClose={onClose} start="dialog">
       <div className="stack">
         {profile}
         <p className="muted">
-          {member.address} · {member.online ? "Online" : "Offline"}
-          <VerifiedBadge identity={member.id} contacts={screen.contacts} />
-          {member.owner && <span className="badge">owner</span>}
+          {member.address}
+          {member.owner && " · Owner"} · {member.online ? "Online" : "Offline"}
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
         {!self && (
-          <Setting name="Encryption" about={`Make sure it's really ${name} you're writing to.`}>
+          <Setting
+            name="Encryption"
+            about={verified ? `You made sure it's really ${name} you're writing to.` : `Make sure it's really ${name} you're writing to.`}
+            mark={verified && <VerifiedBadge identity={member.id} contacts={screen.contacts} />}
+          >
             <button type="button" onClick={() => setVerifying(true)}>
-              <ShieldCheckIcon size={16} />
-              Verify…
+              {verified ? "Check…" : "Verify…"}
             </button>
           </Setting>
         )}
         {verifying && (
           <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}
-        {timedOut && <p className="warning">Timed out until {new Date(member.timeoutUntil * 1000).toLocaleString()}</p>}
+        {timedOut && <Notice kind="warning" still>Timed out until {time(member.timeoutUntil)}</Notice>}
         {member.unverified && (
-          <p className="warning">
+          <Notice kind="warning" still>
             {community.verification === "approval"
               ? "New member: can read, and can send or speak once approved."
-              : `New member: can send or speak from ${new Date((member.joinedAt + 600) * 1000).toLocaleTimeString()}.`}
-          </p>
+              : `New member: can send or speak from ${time(member.joinedAt + 600)}.`}
+          </Notice>
         )}
         {member.unverified && community.verification === "approval" && can(p, P.timeoutMembers) && (
-          <div className="actions">
-            <button className="primary" onClick={() => void act(client, { kind: "approve", member: member.id })}>
-              Approve
-            </button>
-          </div>
+          <FormEnd action="Approve" onAction={() => void act(client, { kind: "approve", member: member.id })} />
         )}
         {mayNick && (
           <form
@@ -1691,20 +1643,23 @@ export function MemberCard({
             {assignable.map((r) => (
               <label key={r.id} className="toggle">
                 <input type="checkbox" checked={held.includes(r.id)} onChange={(e) => setRole(r.id, e.target.checked)} />
-                <span>{r.name}</span>
+                <RoleTag role={r} />
               </label>
             ))}
           </fieldset>
         )}
         {!can(p, P.manageRoles) && member.roles.length > 0 && (
-          <p>
-            {member.roles
-              .map((id) => community.roles.find((r) => r.id === id)?.name)
-              .filter(Boolean)
-              .join(", ")}
-          </p>
+          <ul className="role-tags" aria-label="Roles">
+            {community.roles
+              .filter((r) => member.roles.includes(r.id))
+              .map((r) => (
+                <li key={r.id}>
+                  <RoleTag role={r} />
+                </li>
+              ))}
+          </ul>
         )}
-        <Notice screen={screen} />
+        <Told fresh notice={screen.notice} />
         {!self && !member.owner && (can(p, P.timeoutMembers) || can(p, P.kickMembers) || can(p, P.banMembers)) && (
           <section className="stack" aria-labelledby="moderation-title">
             <h3 id="moderation-title" className="dialog-section">
@@ -1728,10 +1683,14 @@ export function MemberCard({
                     </select>
                   </label>
                   <button
-                    className="danger"
-                    onClick={() => {
+                    onClick={async () => {
                       const text = TIMEOUTS.find(([, s]) => s === length)?.[0] ?? "";
-                      if (!confirm(`Time ${name} out for ${text}? They can read but not send or speak.`)) return;
+                      const yes = await ask({
+                        title: `Time ${name} out for ${text}?`,
+                        about: "They can read but not send or speak.",
+                        act: "Time out",
+                      });
+                      if (!yes) return;
                       void act(client, { kind: "timeout", member: member.id, until: Math.floor(Date.now() / 1000) + length });
                     }}
                   >
@@ -1742,14 +1701,18 @@ export function MemberCard({
             {can(p, P.kickMembers) && (
               <Setting name="Remove from the community" about="They can come back with an invite.">
                 <button
-                  className="danger"
                   onClick={async () => {
-                    if (!confirm(`Remove ${name} from the community? They can come back with an invite.`)) return;
+                    const yes = await ask({
+                      title: `Remove ${name} from ${community.name}?`,
+                      about: "They can come back with an invite.",
+                      act: "Remove",
+                    });
+                    if (!yes) return;
                     await act(client, { kind: "kick", member: member.id });
                     onClose();
                   }}
                 >
-                  Kick
+                  Remove
                 </button>
               </Setting>
             )}
@@ -1758,7 +1721,7 @@ export function MemberCard({
                 className="field-row"
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!confirm(`Ban ${name}? They can't come back until unbanned.`)) return;
+                  if (!(await ask({ title: `Ban ${name}?`, about: "They can't come back until unbanned.", act: "Ban" }))) return;
                   await act(client, { kind: "ban", member: member.id, reason: reason.trim() || undefined });
                   onClose();
                 }}
@@ -1767,7 +1730,7 @@ export function MemberCard({
                   <span>Ban reason</span>
                   <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Optional" maxLength={512} />
                 </label>
-                <button className="danger" type="submit">
+                <button type="submit">
                   Ban
                 </button>
               </form>
@@ -1863,22 +1826,17 @@ export function InviteDialog({
           </label>
         </div>
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
-        <Notice screen={screen} />
+        <Told fresh notice={screen.notice} />
         {shown && <CopyLink link={shown} label="Invite link" main />}
-        <div className="actions">
-          {!standing && !shown && (
-            <button type="button" onClick={onClose}>
-              Cancel
-            </button>
-          )}
-          <button className={standing || shown ? undefined : "primary"} onClick={() => void make()} disabled={busy}>
-            {busy ? "Making a link…" : "Create link"}
-          </button>
-        </div>
+        <FormEnd
+          action="Create link"
+          busy={busy && "Making a link…"}
+          quiet={!!(standing || shown)}
+          onAction={() => void make()}
+          onCancel={standing || shown ? undefined : onClose}
+        />
       </div>
     </Dialog>
   );

@@ -4,14 +4,13 @@
 
 import {
   Fragment,
-  useEffect,
   useMemo,
-  useRef,
   useState,
   useSyncExternalStore,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { parse, plain, type Inline } from "./markdown";
 import type { CustomEmoji, LinkPreview } from "./protocol";
@@ -19,6 +18,10 @@ import type { Reacted } from "./rich";
 import { COMMON, emojiUrl, forget, keep, library, shrink, validName } from "./emoji";
 import { CloseIcon } from "./icons";
 import { MentionsIn } from "./mentions";
+import { Add } from "./ui/Add";
+import { FormEnd } from "./ui/FormEnd";
+import { Popover } from "./ui/Popover";
+import { Notice } from "./ui/Notice";
 
 let kept = library();
 const subscribe = (changed: () => void) => {
@@ -170,40 +173,22 @@ export function emojiMap(emoji: CustomEmoji[]): Map<string, string> {
   return new Map(emoji.map((e) => [e.name, emojiUrl(e)]));
 }
 
-/// A popover of emoji to pick from: the common ones, then this device's
-/// custom ones. Closes on Escape or a click outside.
+/// Emoji to pick from, beside `anchor`: the common ones, then this
+/// device's custom ones.
 export function EmojiPicker({
+  anchor,
   label,
   onPick,
   onClose,
 }: {
+  anchor: RefObject<HTMLElement | null>;
   label: string;
   onPick: (emoji: string, custom?: CustomEmoji) => void;
   onClose: () => void;
 }) {
   const custom = useEmojiLibrary();
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    box.current?.querySelector("button")?.focus();
-    const away = (e: MouseEvent) => {
-      if (box.current && !box.current.contains(e.target as Node)) onClose();
-    };
-    document.addEventListener("mousedown", away);
-    return () => document.removeEventListener("mousedown", away);
-  }, [onClose]);
   return (
-    <div
-      ref={box}
-      className="emoji-picker"
-      role="dialog"
-      aria-label={label}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.stopPropagation();
-          onClose();
-        }
-      }}
-    >
+    <Popover anchor={anchor} label={label} onClose={onClose} side="above" align="end" className="emoji-picker">
       <div className="emoji-grid">
         {COMMON.map((e) => (
           <button key={e} type="button" className="emoji-choice" aria-label={e} onClick={() => onPick(e)}>
@@ -224,7 +209,7 @@ export function EmojiPicker({
         ))}
       </div>
       {custom.length === 0 && <p className="fine">Add your own emoji in Settings.</p>}
-    </div>
+    </Popover>
   );
 }
 
@@ -318,9 +303,8 @@ export function CustomEmojiSettings() {
   const [file, setFile] = useState<File | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const picker = useRef<HTMLInputElement>(null);
 
-  async function add(event: FormEvent) {
+  async function add(event: FormEvent, close: () => void) {
     event.preventDefault();
     if (!validName(name)) {
       setProblem("A name is 2 to 32 letters, digits or underscores.");
@@ -336,7 +320,7 @@ export function CustomEmojiSettings() {
       keep({ name, ...(await shrink(file)) });
       setName("");
       setFile(null);
-      if (picker.current) picker.current.value = "";
+      close();
     } catch (e) {
       setProblem(e instanceof Error ? e.message : String(e));
     } finally {
@@ -346,9 +330,8 @@ export function CustomEmojiSettings() {
 
   return (
     <>
-      <h3 className="dialog-section">Custom emoji</h3>
       <p className="fine">
-        Write <code>:name:</code> to use one. It travels inside each message that uses it, encrypted, so everyone sees it.
+        Write <code>:name:</code> to use one. It travels inside each message that uses it, encrypted, so everyone sees it. Kept on this device.
       </p>
       {custom.length > 0 && (
         <ul className="emoji-list" aria-label="Your custom emoji">
@@ -363,46 +346,48 @@ export function CustomEmojiSettings() {
                 title="Remove"
                 onClick={() => forget(e.name)}
               >
-                <CloseIcon size={14} />
+                <CloseIcon size={16} />
               </button>
             </li>
           ))}
         </ul>
       )}
-      <form className="stack emoji-add" onSubmit={(e) => void add(e)}>
-        <div className="field-row">
-          <label>
-            <span>Emoji name</span>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ""))}
-              placeholder="party_parrot"
-              maxLength={32}
+      <Add what="Add emoji…" empty={custom.length === 0 && "None yet."}>
+        {(close) => (
+          <form className="stack emoji-add" onSubmit={(e) => void add(e, close)}>
+            <div className="field-row">
+              <label>
+                <span>Emoji name</span>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ""))}
+                  placeholder="party_parrot"
+                  maxLength={32}
+                />
+              </label>
+              <label className="button-like">
+                <span>{file ? file.name : "Image…"}</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif,image/webp"
+                  className="visually-hidden"
+                  aria-label="Emoji image"
+                  onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                />
+              </label>
+            </div>
+            {problem && <Notice kind="error">{problem}</Notice>}
+            <FormEnd
+              action="Add emoji"
+              busy={busy && "Adding…"}
+              onCancel={() => {
+                setProblem(null);
+                close();
+              }}
             />
-          </label>
-          <label className="button-like">
-            <span>{file ? file.name : "Image…"}</span>
-            <input
-              ref={picker}
-              type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
-              className="visually-hidden"
-              aria-label="Emoji image"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-            />
-          </label>
-        </div>
-        <div className="actions">
-          <button type="submit" disabled={busy}>
-            Add emoji
-          </button>
-        </div>
-      </form>
-      {problem && (
-        <p className="error" role="alert">
-          {problem}
-        </p>
-      )}
+          </form>
+        )}
+      </Add>
     </>
   );
 }

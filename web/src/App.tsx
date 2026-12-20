@@ -13,7 +13,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { Calls, type CallState } from "./call";
+import type { CallState } from "./call";
 import { callSounds } from "./callSounds";
 import { ActiveCall, CallPerson } from "./CallControls";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
@@ -22,16 +22,22 @@ import { draftKey, keepDraft, keptDraft } from "./drafts";
 import { Keyboard, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useLogScroll } from "./logScroll";
 import { useTitle } from "./title";
+import { APP } from "./name";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
-import { Client, WorkerError } from "./client";
+import { WorkerError } from "./client";
+import { calls, client, profiles } from "./session";
+import { Avatar } from "./ui/Avatar";
+import { ask } from "./ui/ask";
+import { Centered, Logo } from "./ui/Card";
+import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice, Told, say } from "./ui/Notice";
 import {
   Cancelled,
   NoPrf,
   lockPasskeyPrf,
-  lockSalt,
-  makeLockPasskey,
   makePasskey,
   passkeysLikely,
   usePasskey,
@@ -42,14 +48,11 @@ import {
   CommunitySettings,
   CreateCategory,
   CreateChannel,
-  Dialog,
   InviteDialog,
   MemberCard,
-  P,
+  RoleTag,
   act,
   can,
-  colorOf,
-  mayManage,
   slowmodeText,
   type Community,
   Setting,
@@ -58,7 +61,6 @@ import {
   ChevronLeftIcon,
   CloseIcon,
   FlagIcon,
-  CopyIcon,
   DownloadIcon,
   FileIcon,
   FolderPlusIcon,
@@ -66,7 +68,6 @@ import {
   HashIcon,
   HomeIcon,
   LockIcon,
-  LogOutIcon,
   MaximizeIcon,
   PaperclipIcon,
   PencilIcon,
@@ -87,16 +88,18 @@ import {
   TrashIcon,
   UsersIcon,
 } from "./icons";
-import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
-import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
-import { VoiceSettingsSection } from "./VoiceSettings";
+import { play, startRing } from "./sounds";
+import { ProfileDetails, useProfile } from "./profiles";
+import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings } from "./Settings";
+import { clock, day, full, sameDay, time } from "./dates";
+import { SetupCard } from "./Setup";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
+import { P } from "./permissions";
 import { onlyEmoji, plain } from "./markdown";
 import { fold, type Reacted, type Shown } from "./rich";
 import { named } from "./emoji";
-import { canPreview, setPreviewSetting, useLinkPreviews, usePreviewSetting } from "./previews";
+import { useLinkPreviews } from "./previews";
 import {
-  CustomEmojiSettings,
   EmojiPicker,
   Markdown,
   Previews,
@@ -110,7 +113,7 @@ import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
 import { MentionText, mentionNames,
   mentionsShown, mentionOptions, useMentions } from "./mentions";
-import { NotificationSettings, useNotifications, useOpenedFor } from "./notify";
+import { useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, topLevel } from "./threads";
 import type {
@@ -134,26 +137,14 @@ import type {
   ServerTab,
   ThreadRef,
   Verification,
-  View,
   Webhook,
 } from "./protocol";
 
-const client = new Client();
 showUnreadOnIcon(client);
-const calls = new Calls(client);
-const profiles = new Profiles(client);
-
-function useScreen() {
-  return useSyncExternalStore(client.subscribeScreen, client.screen);
-}
 
 function useCall() {
   return useSyncExternalStore(calls.subscribe, calls.snapshot);
 }
-
-/// Told when this device's lock settings change, so the idle lock reads
-/// them again.
-const LOCK_CHANGED = "comvoip-lock-changed";
 
 /// Locks a locked device again after its chosen time without input, by
 /// reloading into the unlock screen; never during a call, and the time
@@ -299,6 +290,7 @@ export function App() {
   if (failure) {
     return (
       <Centered>
+        <Logo />
         <h1>Something went wrong</h1>
         <p className="muted">{failure}</p>
         <button className="primary" onClick={() => location.reload()}>
@@ -356,7 +348,7 @@ export function App() {
         <h1>Open this on your signed-in device</h1>
         <p className="muted">
           This link adds a new device to an account. Open it on a phone or computer that is already signed in here,
-          or paste it there under Home › Friends › Link a device.
+          or paste it there under Settings › Devices › Link a device.
         </p>
         <button
           className="link"
@@ -397,7 +389,7 @@ export function App() {
   return (
     <Centered>
       <Logo />
-      <h1>Welcome to ComVOIP</h1>
+      <h1>Welcome to {APP}</h1>
       {signup === "open" ? (
         <>
           <p className="muted">Private chat and calls with your friends and communities.</p>
@@ -489,9 +481,7 @@ function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode
           {busy ?? "Sign in with your passkey"}
         </button>
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
         {busy === null && (
           <button type="button" className="link" onClick={() => setPassword(true)}>
@@ -525,9 +515,7 @@ function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode
         />
       </label>
       {error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
+        <Notice kind="error">{error}</Notice>
       )}
       <button className={second ? "wide" : "primary"} type="submit" disabled={busy !== null || !name.trim() || !secret}>
         {busy ?? "Sign in"}
@@ -614,9 +602,7 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
             Only if it is yours: someone who saw this device's link could send an account of theirs.
           </p>
           {error && (
-            <p role="alert" className="error">
-              {error}
-            </p>
+            <Notice kind="error">{error}</Notice>
           )}
           <button className="primary" onClick={() => void use()} disabled={busy}>
             {busy ? "Signing in…" : error ? "Try again" : "Sign in"}
@@ -627,9 +613,7 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
         </>
       ) : error ? (
         <>
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
           <button className="primary" onClick={() => setAttempt((n) => n + 1)}>
             Show a new link
           </button>
@@ -780,9 +764,7 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
             `Your home server has counted ${warned.total} wrong tries in all; at ${MAX_TRIES}, this device's data can't be opened. If they were yours, set the lock again to start the count again.`}
         </p>
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
         <div className="row">
           <button type="button" className={near ? undefined : "primary"} onClick={() => onOpen(warned.account)} disabled={busy}>
@@ -808,9 +790,7 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
           you haven't saved, are gone.
         </p>
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
         <div className="row">
           {!gone && (
@@ -872,9 +852,7 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
           </form>
         )}
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
         {locked.pin && !withPin && (
           <button type="button" className="link" onClick={() => setWithPin(true)} disabled={busy}>
@@ -886,32 +864,6 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
         </button>
       </div>
     </Centered>
-  );
-}
-
-function Centered({ children }: { children: React.ReactNode }) {
-  return (
-    <main className="centered">
-      <div className="card">{children}</div>
-    </main>
-  );
-}
-
-function Logo() {
-  return (
-    <div className="logo" aria-hidden="true">
-      <svg viewBox="0 0 48 48" width="52" height="52">
-        <defs>
-          <linearGradient id="logo-gradient" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" className="logo-from" />
-            <stop offset="1" className="logo-to" />
-          </linearGradient>
-        </defs>
-        <rect x="2" y="2" width="44" height="44" rx="14" fill="url(#logo-gradient)" />
-        <path d="M15 13h18a5 5 0 0 1 5 5v9a5 5 0 0 1-5 5H23l-7 5.5V32h-1a5 5 0 0 1-5-5v-9a5 5 0 0 1 5-5z" className="logo-fg" />
-        <path d="M18 22.5v2M22 19.5v8M26 18v11M30 21v5" className="logo-bars" />
-      </svg>
-    </div>
   );
 }
 
@@ -1120,9 +1072,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           </label>
         )}
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
         <button className="primary" type="submit" disabled={!ready || busy}>
           {stage.step === "passkey"
@@ -1175,7 +1125,7 @@ function MoveHere({ onDone }: { onDone: () => void }) {
   useEffect(() => {
     const opener = window.opener as Window | null;
     if (!opener) {
-      setError("Start a move from your account's page, under Home › Friends › Move home.");
+      setError("Start a move from your account's page, under Settings › Account › Move home.");
       return;
     }
     const listener = (event: MessageEvent<{ type?: string }>) => {
@@ -1211,100 +1161,6 @@ function MoveHere({ onDone }: { onDone: () => void }) {
   return <Onboarding route={making} onDone={onDone} />;
 }
 
-/// Starts a move to the server at `host` from this page: opens its page,
-/// and once that page says it is ready, hands this worker one end of a
-/// channel and that page the other, for the identity to cross. Returns
-/// false when the browser blocked the window.
-function startMove(host: string): boolean {
-  const origin = originOf(host);
-  const opened = window.open(`${origin}/move`, "_blank");
-  if (!opened) return false;
-  const listener = (event: MessageEvent<{ type?: string }>) => {
-    if (event.source !== opened || event.origin !== origin || event.data?.type !== "comvoip-move-ready") return;
-    window.removeEventListener("message", listener);
-    const channel = new MessageChannel();
-    void client.request({ op: "moveHandover", port: channel.port1 }, [channel.port1]);
-    opened.postMessage({ type: "comvoip-move" }, origin, [channel.port2]);
-  };
-  window.addEventListener("message", listener);
-  return true;
-}
-
-/// How a dialog ends once it has nothing left to ask.
-function Done({ onClose }: { onClose: () => void }) {
-  return (
-    <div className="actions">
-      <button type="button" className="primary" onClick={onClose}>
-        Done
-      </button>
-    </div>
-  );
-}
-
-/// Moving this account to another server whose community it belongs to.
-function MoveHome({ address, servers, onClose }: { address: string; servers: ServerTab[]; onClose: () => void }) {
-  const [error, setError] = useState<string | null>(null);
-  const [opened, setOpened] = useState<string | null>(null);
-  const [from] = useState(address);
-  // The identity goes only to a server whose community this account is
-  // known to be in: that server checks membership only once it holds it.
-  const others = servers.filter((s) => s.host !== location.host && s.member);
-  function moveTo(host: string) {
-    setError(null);
-    if (!startMove(host)) {
-      setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
-      return;
-    }
-    setOpened(host);
-  }
-  if (address !== from) {
-    return (
-      <Dialog title="Move home" onClose={onClose}>
-        <p role="status">Your account moved. It's {address} now.</p>
-        <Done onClose={onClose} />
-      </Dialog>
-    );
-  }
-  return (
-    <Dialog title="Move home" onClose={onClose}>
-      {opened ? (
-        <p role="status" className="muted">
-          Finish in the window that opened: choose how you'll sign in at {serverName(opened)}.
-        </p>
-      ) : (
-        <div className="stack">
-          <p className="muted">
-            Your account moves to a server whose community you're a member of. Your friends, servers and conversations
-            come along, and your devices follow.
-          </p>
-          {others.length === 0 ? (
-            <p>Join the community of the server you want as your home first, from its invite link.</p>
-          ) : (
-            <ul className="people">
-              {others.map((s) => (
-                <li key={s.host}>
-                  <span className="who">
-                    <strong>{s.name ?? serverName(s.host)}</strong>
-                    <small className="muted">{serverName(s.host)}</small>
-                  </span>
-                  <button type="button" onClick={() => moveTo(s.host)}>
-                    Make this my home
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-      {error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
-      )}
-    </Dialog>
-  );
-}
-
 /// For people with an account on another server: their own app, which
 /// holds their keys, does the joining.
 function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () => void }) {
@@ -1315,7 +1171,7 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
   if (!open) {
     return (
       <button type="button" className="link" onClick={() => setOpen(true)}>
-        Already have a ComVOIP account?
+        Already have a {APP} account?
       </button>
     );
   }
@@ -1349,14 +1205,12 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
           onChange={(e) => setAddress(e.target.value)}
           placeholder="you@your.server"
           autoComplete="username"
-          autoFocus
+          autoFocus data-autofocus
         />
         <small className="muted">You'll join from your own app, with the account you already have.</small>
       </label>
       {error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
+        <Notice kind="error">{error}</Notice>
       )}
       <button type="submit">Continue</button>
     </form>
@@ -1500,6 +1354,7 @@ function Shell({
         />
       )}
       {adding && <AddServer onClose={() => setAdding(false)} />}
+      <OwnSettings screen={screen} />
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}
       <Keyboard client={client} screen={screen} />
@@ -1528,6 +1383,9 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+/// Something is new; where it can be counted, a count stands instead.
+const NewsDot = () => <span className="dot" aria-hidden="true" />;
+
 function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
   const waiting = screen.home?.conversations.reduce((n, c) => n + (c.unread ? c.count : 0), 0) ?? 0;
   return (
@@ -1540,8 +1398,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
         onClick={() => void client.request({ op: "home" })}
       >
         <HomeIcon size={20} />
-        {!screen.atHome && (waiting > 0 || !!screen.home?.requests.length) && <span className="dot" aria-hidden="true" />}
-        <Count n={waiting} />
+        {waiting > 0 ? <Count n={waiting} /> : !screen.atHome && !!screen.home?.requests.length && <NewsDot />}
       </button>
       <ul>
         {screen.servers.map((s: ServerTab) => {
@@ -1560,8 +1417,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
                 <span role="img" aria-label={label}>
                   {initials(name)}
                 </span>
-                {s.unread && <span className="dot" aria-hidden="true" />}
-                <Count n={s.mentions} />
+                {s.mentions > 0 ? <Count n={s.mentions} /> : s.unread && <NewsDot />}
               </button>
             </li>
           );
@@ -1569,6 +1425,10 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
       </ul>
       <button className="server add" onClick={onAdd} aria-label="Add a server" title="Add a server">
         <PlusIcon size={20} />
+      </button>
+      {/* Where the sidebar, with its foot, gives way to a conversation. */}
+      <button className="server own" onClick={() => openSettings()} aria-label="Settings" title="Settings">
+        {screen.home ? <Avatar name={screen.home.displayName} of={screen.home.address} /> : <SettingsIcon size={20} />}
       </button>
     </nav>
   );
@@ -1594,21 +1454,12 @@ function AddServer({ onClose }: { onClose: () => void }) {
       <form onSubmit={next} className="stack">
         <label>
           <span>Invite link</span>
-          <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the link you were sent" autoFocus />
+          <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the link you were sent" autoFocus data-autofocus />
         </label>
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={!link.trim()}>
-            Continue
-          </button>
-        </div>
+        <FormEnd action="Continue" disabled={!link.trim()} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -1653,16 +1504,16 @@ function JoinDialog({ host, code, onJoin, onClose }: { host: string; code: strin
         )}
         {!preview && !error && <p className="muted">Looking up the invite…</p>}
         {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
-        <div className="actions">
-          <button onClick={cancel}>Cancel</button>
-          <button className="primary" onClick={() => void join()} disabled={!preview || working}>
-            {working ? "Joining…" : preview ? `Join ${preview.name}` : "Join"}
-          </button>
-        </div>
+        <FormEnd
+          action={preview ? `Join ${preview.name}` : "Join"}
+          busy={working && "Joining…"}
+          disabled={!preview}
+          onAction={() => void join()}
+          onCancel={cancel}
+          stops
+        />
       </div>
     </Dialog>
   );
@@ -1726,11 +1577,7 @@ function OutOfCommunity({
       <Logo />
       <h1>{title}</h1>
       <p className="muted">{about[tab.out!]}</p>
-      {screen.notice && (
-        <p className="error" role="alert">
-          {screen.notice}
-        </p>
-      )}
+      <Told notice={screen.notice} />
       <div className="row">
         {!tab.home && <RemoveServer host={screen.host} name={name ?? serverName(screen.host)} />}
         {tab.out !== "banned" && (
@@ -1748,15 +1595,28 @@ function RemoveServer({ host, name }: { host: string; name: string }) {
   return (
     <button
       className="danger"
-      onClick={() => {
-        if (confirm(`Remove ${name} from your servers? The messages your devices kept of it are deleted.`)) {
-          void client.request({ op: "forget", host });
-        }
+      onClick={async () => {
+        const yes = await ask({
+          title: `Remove ${name} from your servers?`,
+          about: "The messages your devices kept of it are deleted.",
+          act: "Remove",
+        });
+        if (yes) void client.request({ op: "forget", host });
       }}
     >
       Remove from your servers
     </button>
   );
+}
+
+/// Asks, then leaves the open community.
+async function leaveCommunity(name: string) {
+  const yes = await ask({
+    title: `Leave ${name}?`,
+    about: "You can come back with an invite, but the messages your devices kept of it are deleted.",
+    act: "Leave",
+  });
+  if (yes) void client.request({ op: "leave" });
 }
 
 function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
@@ -1802,7 +1662,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
       <Centered>
         <Logo />
         <h1>This server can't be opened</h1>
-        <p className="error">{screen.halted}</p>
+        <Notice kind="error">{screen.halted}</Notice>
         {!home && (
           <div className="row">
             <RemoveServer host={screen.host} name={serverName(screen.host)} />
@@ -1819,35 +1679,32 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         <p className="muted">
           {screen.connection === "online" ? "Loading your community…" : "Connecting…"}
         </p>
-        {screen.notice && <p className="error">{screen.notice}</p>}
+        <Told notice={screen.notice} />
       </Centered>
     );
   }
   const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
   const close = () => setOpen(null);
   openReport = (message, name) => setOpen({ dialog: "report", message, name });
+  const banners = (
+    <>
+      <ConnectionBanner connection={screen.connection} />
+      {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+      {screen.warning && (
+        <div className="banner" role="status">
+          {screen.warning}
+        </div>
+      )}
+    </>
+  );
   return (
     <div className="app" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
         <header className="community">
           <h2>{community.name}</h2>
-          {mayManage(community.permissions) && (
-            <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
-              <SettingsIcon size={16} />
-            </button>
-          )}
-          {!owner && (
-            <button
-              className="icon-button"
-              onClick={() => {
-                if (confirm(`Leave ${community.name}? You can come back with an invite, but the messages your devices kept of it are deleted.`)) void client.request({ op: "leave" });
-              }}
-              aria-label={`Leave ${community.name}`}
-              title="Leave community"
-            >
-              <LogOutIcon size={16} />
-            </button>
-          )}
+          <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
+            <SettingsIcon size={16} />
+          </button>
         </header>
         {(can(community.permissions, P.createInvite) || community.moderates) && (
           <ul className="sidebar-actions">
@@ -1972,25 +1829,13 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             </section>
           ))}
         </nav>
+        <SetupCard screen={screen} />
         <CallBar />
         <Me screen={screen} members={members} />
       </aside>
       <main className="conversation">
         <OnePaneCallBar />
         <CallVideos where={screen.host} members={members} />
-        {screen.connection !== "online" && (
-          <div className="banner" role="status">
-            {screen.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
-          </div>
-        )}
-        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
-        {screen.callCheck && screen.view?.member && <CallCheck host={screen.host} community={community} />}
-        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-        {screen.warning && (
-          <div className="banner" role="status">
-            {screen.warning}
-          </div>
-        )}
         {channel ? (
           <Conversation
             key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
@@ -2007,6 +1852,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             onMembers={() => setOpen({ dialog: "members" })}
             onBack={() => setPane("list")}
             backLabel="Channels"
+            banners={banners}
             onSearch={() => setOpen({ dialog: "search" })}
             focus={focus?.channel === channel.id ? focus : null}
             // The count is the channel's; a thread shows only some of it.
@@ -2024,12 +1870,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         ) : (
           <div className="empty">
             <BackButton label="Channels" onClick={() => setPane("list")} />
+            {banners}
             No text channels you can see yet.
-            {screen.notice && (
-              <p className="notice" role="alert">
-                {screen.notice}
-              </p>
-            )}
+            <Told notice={screen.notice} />
           </div>
         )}
       </main>
@@ -2067,7 +1910,15 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           onClose={close}
         />
       )}
-      {open?.dialog === "settings" && <CommunitySettings client={client} screen={screen} community={community} onClose={close} />}
+      {open?.dialog === "settings" && (
+        <CommunitySettings
+          client={client}
+          screen={screen}
+          community={community}
+          onLeave={owner ? undefined : () => void leaveCommunity(community.name)}
+          onClose={close}
+        />
+      )}
       {open?.dialog === "report" && <ReportDialog message={open.message} name={open.name} onClose={close} />}
       {open?.dialog === "reports" && (
         <ReportsDialog
@@ -2117,9 +1968,10 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
 function memberGroups(community: Community, channel: Channel | null) {
   const listed = community.members.filter((m) => !channel?.viewers || channel.viewers.includes(m.id));
   const hoisted = community.roles.filter((r) => r.hoist && !r.everyone);
-  const groups: { key: string; title: string; members: Member[] }[] = hoisted.map((r) => ({
+  const groups: { key: string; title: string; role?: Role; members: Member[] }[] = hoisted.map((r) => ({
     key: `r${r.id}`,
     title: r.name,
+    role: r,
     members: [],
   }));
   const online: Member[] = [];
@@ -2154,11 +2006,10 @@ function MemberList({
       {groups.map((g) => (
         <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
           <h3>
-            {g.title} — {g.members.length}
+            {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
           </h3>
           <ul>
             {g.members.map((m) => {
-              const color = roleColor(community.roles, m.roles);
               return (
                 <li key={m.id}>
                   <button
@@ -2166,7 +2017,7 @@ function MemberList({
                     title={m.address}
                     onClick={() => onPick(m.id)}
                   >
-                    <Avatar name={label(m)} address={m.address} />
+                    <Avatar name={label(m)} of={m.address} />
                     <MemberName member={m} />
                     <VerifiedBadge identity={m.id} contacts={contacts} />
                     {m.owner && (
@@ -2174,7 +2025,6 @@ function MemberList({
                         owner
                       </span>
                     )}
-                    {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
                   </button>
                 </li>
               );
@@ -2184,14 +2034,6 @@ function MemberList({
       ))}
     </>
   );
-}
-
-/// The colour of a member's highest coloured role, shown as a dot beside
-/// their name rather than as the name's colour, which a chosen colour
-/// could make unreadable.
-function roleColor(roles: { id: number; color: number }[], held: number[]): string | null {
-  const top = roles.find((r) => r.color && held.includes(r.id));
-  return top ? colorOf(top.color) : null;
 }
 
 /// A member's name, with their status line beneath it where their profile
@@ -2204,6 +2046,13 @@ function MemberName({ member }: { member: Member }) {
       {status && <small className="member-status">{status}</small>}
     </span>
   );
+}
+
+/// Whose picture stands for a conversation: the friend's it is with, or
+/// its own, by its key.
+function addressOf(home: HomeScreen, c: ConversationTab): string {
+  const friend = c.kind === "direct" ? home.friends.find((f) => f.conversation === c.key) : undefined;
+  return friend?.address ?? c.key;
 }
 
 function label(m: Member | undefined): string {
@@ -2230,32 +2079,6 @@ function former(id: string, p: { name: string; address?: string }): Member {
   };
 }
 
-/// A person's picture where their profile has one, else their initial on
-/// a colour taken from their name.
-function Avatar({ name, address, large }: { name: string; address?: string; large?: boolean }) {
-  const shown = useProfile(profiles, address);
-  if (shown?.picture) {
-    return <img className={large ? "avatar large" : "avatar"} src={shown.picture} alt="" aria-hidden="true" />;
-  }
-  return <Initial name={name} large={large} />;
-}
-
-function Initial({ name, large }: { name: string; large?: boolean }) {
-  let hash = 0;
-  for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)!) >>> 0;
-  const hue = hash % 360;
-  return (
-    <span
-      className={large ? "avatar large" : "avatar"}
-      data-hue={hue}
-      aria-hidden="true"
-      ref={(el) => el?.style.setProperty("--hue", String(hue))}
-    >
-      {[...name][0]?.toUpperCase() ?? "?"}
-    </span>
-  );
-}
-
 /// A voice channel: joins its call, and lists who is in it. While this
 /// device is in the call, the list is the call's group, which says who
 /// can hear; otherwise it is the server's word.
@@ -2263,7 +2086,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
   const { call } = useCall();
   const here = call?.where === host && call.channel === channel.id ? call : null;
   // Not in the call: who is in it, by the server's word.
-  const people = channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)) }));
+  const people = channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)), address: members.get(p.identity)?.address }));
   return (
     <div className="voice-channel">
       <button
@@ -2284,7 +2107,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
         <ul className="voice-people" aria-label={`In ${channel.name}`}>
           {here.participants.map((p) => {
             const name = p.identity ? label(members.get(p.identity)) : "Joining…";
-            return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} />} />;
+            return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} of={p.identity ? members.get(p.identity)?.address : undefined} size="small" />} />;
           })}
         </ul>
       ) : (
@@ -2292,7 +2115,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
           <ul className="voice-people" aria-label={`In ${channel.name}`}>
             {people.map((p) => (
               <li key={p.key}>
-                <Avatar name={p.name} />
+                <Avatar name={p.name} of={p.address} size="small" />
                 <span>{p.name}</span>
               </li>
             ))}
@@ -2344,7 +2167,7 @@ function CallPeople({ where, channel, members }: { where: string; channel: numbe
     <ul className="call-people voice-people" aria-label="In this call">
       {call.participants.map((p) => {
         const name = p.identity ? label(members.get(p.identity)) : "Joining…";
-        return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} />} />;
+        return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} of={p.identity ? members.get(p.identity)?.address : undefined} size="small" />} />;
       })}
     </ul>
   );
@@ -2385,7 +2208,7 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
   // The announcement goes to a live region that is always there, since a
   // region added with its text may not be read out.
   const announce = (
-    <div className="sr-only" aria-live="assertive">
+    <div className="visually-hidden" aria-live="assertive">
       {text}
     </div>
   );
@@ -2566,7 +2389,7 @@ function MemberProfile({ member }: { member: Member }) {
   const shown = useProfile(profiles, member.address);
   return (
     <div className="profile-head">
-      <Avatar name={label(member)} address={member.address} large />
+      <Avatar name={label(member)} of={member.address} size="large" />
       <ProfileDetails shown={shown} />
     </div>
   );
@@ -2591,7 +2414,9 @@ function FriendName({
         {friend.name}
         {children}
       </strong>
-      <small className="muted">{friend.address}</small>
+      <small className="muted address" title={friend.address}>
+        {friend.address}
+      </small>
       {status && <small className="member-status">{status}</small>}
       {waiting && <small className="muted">{waiting}</small>}
     </span>
@@ -2600,392 +2425,17 @@ function FriendName({
 
 /// Who is signed in, at the foot of the sidebar, with this device's settings.
 function Account({ name, address }: { name: string; address: string }) {
-  const [settings, setSettings] = useState(false);
   return (
-    <>
-      <footer className="me">
-        <Avatar name={name} address={address} />
-        <div>
-          <div className="member-name">{name}</div>
-          <div className="fine">{address}</div>
-        </div>
-        <button className="icon-button" onClick={() => setSettings(true)} aria-label="Settings" title="Settings">
-          <SettingsIcon size={16} />
-        </button>
-      </footer>
-      {settings && <Settings onClose={() => setSettings(false)} />}
-    </>
-  );
-}
-
-/// The account's profile and recovery key, and this device's own
-/// settings, kept in its browser: its sounds and voice.
-function Settings({ onClose }: { onClose: () => void }) {
-  const sounds = useSoundSettings();
-  const screen = useScreen();
-  const home = screen?.home ?? null;
-  const [open, setOpen] = useState<"profile" | "recovery" | null>(null);
-  const previews = usePreviewSetting();
-  if (open === "profile" && home) {
-    return (
-      <EditProfile
-        client={client}
-        profiles={profiles}
-        address={home.address}
-        displayName={home.displayName}
-        onClose={onClose}
-      />
-    );
-  }
-  if (open === "recovery") {
-    return <NewRecoveryKey client={client} holdsCurrent={screen?.recovery != null} onClose={onClose} />;
-  }
-  return (
-    <Dialog title="Settings" onClose={onClose}>
-      <div className="stack">
-        <h3 className="dialog-section">Your account</h3>
-        <Setting name="Profile" about="Your picture, name, status and description.">
-          <button type="button" aria-label="Edit profile…" disabled={!home} onClick={() => setOpen("profile")}>
-            Edit…
-          </button>
-        </Setting>
-        <Setting name="Recovery key" about="Locks out a lost device that someone else may be using.">
-          <button type="button" aria-label="Replace recovery key…" onClick={() => setOpen("recovery")}>
-            Replace…
-          </button>
-        </Setting>
-        <VoiceSettingsSection />
-        <h3 className="dialog-section">Sounds</h3>
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={sounds.effects}
-            onChange={(e) => setSoundSettings({ effects: e.target.checked })}
-          />
-          <span>
-            <strong>Sound effects</strong>
-            <small className="muted">
-              A soft chime for messages that arrive while you're elsewhere, and sounds for calls, mute and deafen.
-            </small>
-          </span>
-        </label>
-        <label className="toggle">
-          <input type="checkbox" checked={sounds.ring} onChange={(e) => setSoundSettings({ ring: e.target.checked })} />
-          <span>
-            <strong>Ring for incoming calls</strong>
-            <small className="muted">Plays while a friend or a group is calling you.</small>
-          </span>
-        </label>
-        <Setting name="Sample" about="A new message, as it sounds on this device.">
-          <button type="button" aria-label="Play a sample" disabled={!sounds.effects} onClick={() => play("messageIn")}>
-            Play
-          </button>
-        </Setting>
-        <NotificationSettings client={client} />
-        {canPreview && (
-          <>
-            <h3 className="dialog-section">Messages</h3>
-            <label className="toggle">
-              <input type="checkbox" checked={previews} onChange={(e) => setPreviewSetting(e.target.checked)} />
-              <span>
-                <strong>Link previews</strong>
-                <small className="muted">
-                  This device fetches the links you write and sends a preview, encrypted, with your message. The sites
-                  see this device's address; the people reading never fetch anything.
-                </small>
-              </span>
-            </label>
-          </>
-        )}
-        <p className="fine">These settings and your custom emoji are kept on this device only.</p>
-        <CustomEmojiSettings />
-        <DeviceLock />
+    <footer className="me">
+      <Avatar name={name} of={address} />
+      <div>
+        <div className="member-name">{name}</div>
+        <div className="fine">{address}</div>
       </div>
-    </Dialog>
-  );
-}
-
-/// Whether this device's stored keys are locked, and setting, changing
-/// or turning off the lock: a PIN or passphrase, a passkey, or both (the
-/// PIN then the fallback). Changing it asks for the current PIN or
-/// passkey, so an unlocked device left alone doesn't give its lock away.
-function DeviceLock() {
-  const [state, setState] = useState<LockState | null>(null);
-  const [offered, setOffered] = useState(false);
-  const [mode, setMode] = useState<"pin" | "passkey" | "removePasskey" | "remote" | "off" | null>(null);
-  const [current, setCurrent] = useState("");
-  const [pin, setPin] = useState("");
-  const [again, setAgain] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  // With both ways set, the passkey can prove the change instead of the PIN.
-  const [byPasskey, setByPasskey] = useState(false);
-  const read = () => client.request<LockState>({ op: "lockState" }).then(setState, () => setState(null));
-  useEffect(() => {
-    void read();
-    void passkeysLikely().then(setOffered);
-  }, []);
-  if (!state) return null;
-  const locked = state.pin || !!state.passkey;
-  const setIdle = (idle: number | null) => {
-    client
-      .request({ op: "lockIdle", idle })
-      .then(() => {
-        setState({ ...state, idle });
-        dispatchEvent(new Event(LOCK_CHANGED));
-      })
-      .catch((err: Error) => setError(err.message));
-  };
-  const close = () => {
-    setMode(null);
-    setCurrent("");
-    setPin("");
-    setAgain("");
-    setError(null);
-    setByPasskey(false);
-  };
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (mode === "pin" && pin !== again) {
-      setError("The two don't match.");
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      // The proof first: the PIN when one is set, else the passkey.
-      const proof =
-        state.pin && !byPasskey
-          ? { pin: current }
-          : state.passkey
-            ? { prf: await lockPasskeyPrf(state.passkey.credentialId, state.passkey.salt) }
-            : undefined;
-      let passkey: { credentialId: string; salt: string; prf: string } | "keep" | null = state.passkey ? "keep" : null;
-      if (mode === "passkey") {
-        // A wrong proof is refused before the browser makes a passkey.
-        if (proof) await client.request({ op: "lockCheck", current: proof });
-        const salt = lockSalt();
-        passkey = { ...(await makeLockPasskey(salt)), salt };
-      } else if (mode === "removePasskey" || mode === "off") {
-        passkey = null;
-      }
-      const next = mode === "pin" ? { pin } : mode === "off" ? null : state.pin ? ("keep" as const) : null;
-      await client.request({
-        op: "lockSet",
-        current: proof,
-        pin: next,
-        passkey,
-        ...(mode === "remote" ? { remote: !state.remote } : {}),
-      });
-      await read();
-      dispatchEvent(new Event(LOCK_CHANGED));
-      close();
-    } catch (err) {
-      setError(
-        err instanceof Cancelled ? "The passkey wasn't used. Nothing changed." : (err as Error).message,
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-  const form = mode && (
-    <form onSubmit={(e) => void submit(e)} className="stack">
-      {mode === "pin" && (
-        <p className="muted">
-          Use a PIN of at least 6 digits, or a passphrase of at least 8 characters. A passphrase is much harder to
-          guess for someone who copies this device's files. If you forget it, this device has to be erased and signed in
-          again.
-        </p>
-      )}
-      {mode === "remote" && (
-        <p className="muted">
-          {state.remote
-            ? "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check."
-            : "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once this device is removed from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached."}
-        </p>
-      )}
-      {mode === "passkey" && (
-        <p className="muted">
-          Your browser makes a passkey for this device's lock and asks for it each time the app opens.
-          {state.pin ? " Your PIN or passphrase stays as the other way in." : " If you lose it, this device has to be erased and signed in again."}
-        </p>
-      )}
-      {state.pin && !byPasskey ? (
-        <label>
-          <span>Current PIN or passphrase</span>
-          <input
-            type="password"
-            value={current}
-            onChange={(e) => setCurrent(e.target.value)}
-            autoComplete="current-password"
-            disabled={busy}
-          />
-        </label>
-      ) : (
-        state.passkey && <p className="muted">You'll be asked for your passkey first.</p>
-      )}
-      {state.pin && state.passkey && !byPasskey && (
-        <button type="button" className="link" onClick={() => setByPasskey(true)} disabled={busy}>
-          Use your passkey instead
-        </button>
-      )}
-      {mode === "pin" && (
-        <>
-          <label>
-            <span>{state.pin ? "New PIN or passphrase" : "PIN or passphrase"}</span>
-            <input
-              type="password"
-              value={pin}
-              onChange={(e) => setPin(e.target.value)}
-              autoComplete="new-password"
-              disabled={busy}
-            />
-          </label>
-          <label>
-            <span>Again</span>
-            <input
-              type="password"
-              value={again}
-              onChange={(e) => setAgain(e.target.value)}
-              autoComplete="new-password"
-              disabled={busy}
-            />
-          </label>
-        </>
-      )}
-      {error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
-      )}
-      <div className="actions">
-        <button type="button" onClick={close} disabled={busy}>
-          Cancel
-        </button>
-        <button
-          className={mode === "off" || mode === "removePasskey" || (mode === "remote" && state.remote) ? "danger" : "primary"}
-          type="submit"
-          disabled={busy || (state.pin && !byPasskey && !current) || (mode === "pin" && (!pin || !again))}
-        >
-          {busy
-            ? "Saving…"
-            : mode === "off"
-              ? "Turn off"
-              : mode === "remote"
-                ? state.remote
-                  ? "Turn off remote wipe"
-                  : "Turn on remote wipe"
-                : mode === "removePasskey"
-                ? "Remove"
-                : mode === "passkey"
-                  ? locked
-                    ? "Add passkey"
-                    : "Lock with a passkey"
-                  : state.pin
-                    ? "Change"
-                    : locked
-                      ? "Add"
-                      : "Lock"}
-        </button>
-      </div>
-    </form>
-  );
-  const ways =
-    state.pin && state.passkey
-      ? "a passkey, with your PIN or passphrase as the other way in"
-      : state.passkey
-        ? "a passkey"
-        : "a PIN or passphrase";
-  return (
-    <>
-      <h3 className="dialog-section">Lock this device</h3>
-      {form ??
-        (locked ? (
-          <>
-            <p className="muted">
-              This device is locked with {ways}. It's asked for each time the app opens, before anything kept here can
-              be read.
-            </p>
-            {state.remote && (
-              <p className="muted">
-                Remote wipe is on: your home server keeps a share this device needs to unlock, which goes when this device
-                is removed from your account.
-              </p>
-            )}
-            <label>
-              <span>Lock again after</span>
-              <select
-                value={state.idle === null ? "close" : String(state.idle)}
-                onChange={(e) => setIdle(e.target.value === "close" ? null : Number(e.target.value))}
-              >
-                <option value="5">5 minutes without use</option>
-                <option value="15">15 minutes without use</option>
-                <option value="60">1 hour without use</option>
-                <option value="close">Only when the app closes</option>
-              </select>
-              <small className="muted">
-                While locked, the app connects to nothing: calls don't ring and messages wait until you unlock. Never
-                during a call.
-              </small>
-            </label>
-            {error && (
-              <p role="alert" className="error">
-                {error}
-              </p>
-            )}
-            <Setting name="PIN or passphrase" about={state.pin ? "Opens the app." : "Another way in, beside your passkey."}>
-              <button type="button" aria-label={state.pin ? "Change PIN or passphrase…" : "Add a PIN or passphrase…"} onClick={() => setMode("pin")}>
-                {state.pin ? "Change…" : "Add…"}
-              </button>
-            </Setting>
-            {state.passkey && state.pin && (
-              <Setting name="Passkey" about="Opens the app, with your PIN or passphrase as the other way in.">
-                <button type="button" aria-label="Remove the passkey…" onClick={() => setMode("removePasskey")}>
-                  Remove…
-                </button>
-              </Setting>
-            )}
-            {!state.passkey && offered && (
-              <Setting name="Passkey" about="Your fingerprint, face or security key, as another way in.">
-                <button type="button" aria-label="Add a passkey…" onClick={() => setMode("passkey")}>
-                  Add…
-                </button>
-              </Setting>
-            )}
-            {(state.remote || state.remoteOffered) && (
-              <Setting name="Remote wipe" about="Once this device is removed from your account, it can't be unlocked.">
-                <button type="button" aria-label={state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"} onClick={() => setMode("remote")}>
-                  {state.remote ? "Turn off…" : "Turn on…"}
-                </button>
-              </Setting>
-            )}
-            <Setting name="Lock" about="The app opens without asking once it's off.">
-              <button type="button" aria-label="Turn off the lock…" onClick={() => setMode("off")}>
-                Turn off…
-              </button>
-            </Setting>
-          </>
-        ) : (
-          <>
-            <p className="muted">
-              Ask for a PIN, a passphrase or a passkey each time the app opens, so a copy of this device's files opens
-              nothing without it.
-            </p>
-            {offered && (
-              <Setting name="Passkey" about="Your fingerprint, face or security key.">
-                <button type="button" aria-label="Lock with a passkey…" onClick={() => setMode("passkey")}>
-                  Lock…
-                </button>
-              </Setting>
-            )}
-            <Setting name="PIN or passphrase" about="Typed each time the app opens.">
-              <button type="button" aria-label="Lock with a PIN or passphrase…" onClick={() => setMode("pin")}>
-                Lock…
-              </button>
-            </Setting>
-          </>
-        ))}
-    </>
+      <button className="icon-button" onClick={() => openSettings()} aria-label="Settings" title="Settings">
+        <SettingsIcon size={16} />
+      </button>
+    </footer>
   );
 }
 
@@ -3047,27 +2497,27 @@ function GoneBanner({
       {(replaced || (kind === "group" && (gone || out !== "waiting"))) && (
         <div className="row">
           <button
-            className="danger"
             disabled={busy}
-            onClick={() => {
-              if (confirm("Remove this conversation from your list? The messages your devices kept of it are deleted.")) {
-                act({ op: "removeConversation", key: conversation });
-              }
+            onClick={async () => {
+              const yes = await ask({
+                title: "Remove this conversation from your list?",
+                about: "The messages your devices kept of it are deleted.",
+                act: "Remove",
+              });
+              if (yes) act({ op: "removeConversation", key: conversation });
             }}
           >
             Remove from list
           </button>
           {!replaced && !out && (
-            <button className="primary" disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
+            <button disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
               Start a new group
             </button>
           )}
         </div>
       )}
       {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
+        <Notice kind="error">{error}</Notice>
       )}
     </div>
   );
@@ -3188,9 +2638,7 @@ function MoveConversation({
         </>
       )}
       {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
+        <Notice kind="error">{error}</Notice>
       )}
     </div>
   );
@@ -3198,215 +2646,26 @@ function MoveConversation({
 
 /// On a device whose account moved to another server: it keeps nothing
 /// new here, and signing in at the new home goes on with the account.
+function ConnectionBanner({ connection }: { connection: Screen["connection"] }) {
+  if (connection === "online") return null;
+  return (
+    <div className="banner" role="status">
+      <p>{connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}</p>
+    </div>
+  );
+}
+
 function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
   return (
     <div className="banner" role="region" aria-label="Your account moved">
       <p>Your account moved to {moved.address}. Sign in there to keep using it on this device.</p>
       <div className="row">
-        <button className="primary" onClick={() => location.assign(originOf(moved.host))}>
+        <button onClick={() => location.assign(originOf(moved.host))}>
           Sign in at {moved.address.slice(moved.address.lastIndexOf("@") + 1)}
         </button>
       </div>
     </div>
   );
-}
-
-/// How long a test call may take to connect before it counts as failed:
-/// LiveKit gives up on a peer connection after 15 s.
-const CALL_CHECK_MS = 25_000;
-
-/// Offers the owner who just set the server up a short call with no one,
-/// which shows whether a browser reaches the call server; a firewall that
-/// blocks its ports is the usual reason it doesn't. "Later" hides the offer
-/// until the next visit; "Done" and "Skip" end it.
-function CallCheck({ host, community }: { host: string; community: View["community"] }) {
-  const { call, error } = useCall();
-  const [state, setState] = useState<"idle" | "testing" | "works" | "failed">("idle");
-  const [hidden, setHidden] = useState(false);
-  const [why, setWhy] = useState<string | null>(null);
-  /// The failed attempt reached the call server's signalling, so only its
-  /// media ports were out of reach.
-  const [signalled, setSignalled] = useState(false);
-  const voice = community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null;
-  const channel = voice?.id ?? null;
-  const testing = state === "testing";
-  /// This attempt's call has begun, so an error after it is this attempt's.
-  const began = useRef(false);
-  const reached = useRef(false);
-  useEffect(() => {
-    if (!testing) return;
-    const ours = call?.where === host && call.channel === channel;
-    if (ours) began.current = true;
-    if (ours && call.signalled) reached.current = true;
-    if (ours && call.status === "connected") {
-      setState("works");
-      void calls.leave();
-      return;
-    }
-    if (began.current && !call) {
-      if (!error) {
-        // The owner left the test call: nothing was tested.
-        setState("idle");
-        return;
-      }
-      setState("failed");
-      setSignalled(reached.current);
-      setWhy(error);
-      return;
-    }
-    const timer = setTimeout(() => {
-      setState("failed");
-      setSignalled(reached.current);
-      setWhy("The call server didn't answer in time.");
-      void calls.leave();
-    }, CALL_CHECK_MS);
-    return () => clearTimeout(timer);
-  }, [testing, call, error, host, channel]);
-  if (!voice || hidden) return null;
-  const test = voice;
-  /// Another call is on: a test would end it.
-  const busy = !testing && call !== null;
-  function start() {
-    began.current = false;
-    reached.current = false;
-    setState("testing");
-    setWhy(null);
-    // Joined muted: no microphone is asked for.
-    void calls.join(host, test.id, test.name, { canSpeak: false, canVideo: false, canShareScreen: false });
-  }
-  const done = () => void client.request({ op: "callChecked" });
-  return (
-    <div className="banner call-check" role="region" aria-label="Server check">
-      {/* Mounted in every state, so the result is announced when it arrives. */}
-      <p role="status">{state === "works" ? "Calls work on this server." : ""}</p>
-      {state === "works" ? (
-        <>
-          <div className="row">
-            <button className="primary" onClick={done}>
-              Done
-            </button>
-          </div>
-        </>
-      ) : state === "failed" ? (
-        <>
-          <div role="alert">
-            {signalled ? (
-              <p>
-                Calls can't connect to this server yet. The call server answers, but the call itself can't get through:
-                allow TCP port 7881 and UDP port 7882 to this machine in its firewall, and check that COMVOIP_PUBLIC_IP in
-                the server's .env file is this machine's public address. Then try again.
-              </p>
-            ) : (
-              <>
-                <p>
-                  Calls can't connect to this server yet. The call server doesn't answer: check that its call service is
-                  running (docker compose ps on the server) and that nothing in front of the server blocks its /livekit
-                  address. Then try again.
-                </p>
-                {why && <p className="muted">{why}</p>}
-              </>
-            )}
-          </div>
-          {busy && <p className="muted">Leave your call first to test.</p>}
-          <div className="row">
-            <button onClick={done}>Skip</button>
-            <button className="primary" onClick={start} disabled={busy}>
-              Try again
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <p>Check that people can call each other here: a short test call, with no one else and no microphone.</p>
-          {busy && <p className="muted">Leave your call first to test.</p>}
-          <div className="row">
-            <button onClick={() => setHidden(true)} disabled={testing}>
-              Later
-            </button>
-            <button className="primary" onClick={start} disabled={testing || busy}>
-              {testing ? "Testing…" : "Test a call"}
-            </button>
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
-
-function RecoveryBanner({ recovery }: { recovery: string }) {
-  const [open, setOpen] = useState(false);
-  const [hidden, setHidden] = useState(false);
-  if (hidden) return null;
-  return (
-    <div className="banner recovery" role="region" aria-label="Recovery key">
-      {open ? (
-        <>
-          <p>Keep this somewhere safe, like a password manager. You need it to lock out a lost device that someone else may be using.</p>
-          <code className="recovery-key">{recovery}</code>
-          <div className="row">
-            <button onClick={() => navigator.clipboard?.writeText(recovery).catch(() => undefined)}>
-              <CopyIcon size={16} />
-              Copy
-            </button>
-            <button className="primary" onClick={() => client.request({ op: "recoverySaved" })}>
-              I've saved it
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <p>Save your recovery key, so you can lock out a lost device that someone else may be using.</p>
-          <div className="row">
-            <button onClick={() => setHidden(true)}>Later</button>
-            <button className="primary" onClick={() => setOpen(true)}>
-              Show key
-            </button>
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
-
-/// The day a message was sent, as its divider in a conversation names it.
-function day(seconds: number): string {
-  const date = new Date(seconds * 1000);
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-  if (date.toDateString() === today.toDateString()) return "Today";
-  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return date.toLocaleDateString([], {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    year: date.getFullYear() === today.getFullYear() ? undefined : "numeric",
-  });
-}
-
-function sameDay(a: number, b: number): boolean {
-  return new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
-}
-
-// Made once: a formatter costs far more to make than to use, and a long
-// conversation formats two times per message.
-const FULL = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "short" });
-const CLOCK = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const DATED = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-
-function full(seconds: number): string {
-  return FULL.format(seconds * 1000);
-}
-
-/// The time of day alone.
-function clock(seconds: number): string {
-  return CLOCK.format(seconds * 1000);
-}
-
-/// The time of day, with the date unless it is today.
-function time(seconds: number): string {
-  const date = new Date(seconds * 1000);
-  return date.toDateString() === new Date().toDateString() ? CLOCK.format(date) : DATED.format(date);
 }
 
 /// Shared so a conversation with no webhooks passes the same list each
@@ -3434,6 +2693,7 @@ function Conversation({
   readOnly = null,
   onBack,
   backLabel,
+  banners,
   onSearch,
   onDetails,
   focus = null,
@@ -3469,6 +2729,8 @@ function Conversation({
   /// Goes back to the list of channels or conversations, named `backLabel`.
   onBack: () => void;
   backLabel: string;
+  /// What is wrong now, under the header, which so keeps its place.
+  banners?: React.ReactNode;
   /// Opens the search of its messages.
   onSearch?: () => void;
   /// Opens a group's name and members.
@@ -3562,7 +2824,7 @@ function Conversation({
     const ref = refOf(m);
     if (!ref) return;
     if (pinnedIds.has(m.id)) unpin(m.id);
-    else if (pins.length >= MAX_PINS) alert(`A channel holds up to ${MAX_PINS} pinned messages. Unpin one first.`);
+    else if (pins.length >= MAX_PINS) say(`A channel holds up to ${MAX_PINS} pinned messages. Unpin one first.`);
     else setPins([ref, ...pins]);
   }
   const files = screen.uploads.filter((u) => u.channel === channel.id);
@@ -3571,6 +2833,7 @@ function Conversation({
   /// The message a reply answers, or the message being edited.
   const [replying, setReplying] = useState<Shown | null>(null);
   const [editing, setEditing] = useState<Shown | null>(null);
+  const emojiButton = useRef<HTMLButtonElement>(null);
   const [picking, setPicking] = useState(false);
   const custom = useEmojiLibrary();
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -3897,7 +3160,7 @@ function Conversation({
             <div className="channel-title">
               <h2>
                 <span className="sigil" aria-hidden="true">
-                  <ThreadIcon size={18} />
+                  <ThreadIcon size={20} />
                 </span>
                 <span className="channel-name">
                   {rootOnly?.[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
@@ -3913,7 +3176,7 @@ function Conversation({
               <h2>
                 {!title && (
                   <span className="sigil" aria-hidden="true">
-                    {channel.forum ? <ForumIcon size={18} /> : <HashIcon size={18} />}
+                    {channel.forum ? <ForumIcon size={20} /> : <HashIcon size={20} />}
                   </span>
                 )}
                 <span className="channel-name">{title ?? channel.name}</span>
@@ -3930,7 +3193,7 @@ function Conversation({
           </>
         )}
         <span className="lock" title="End-to-end encrypted">
-          <LockIcon size={12} />
+          <LockIcon size={16} />
           <span className="header-word">Encrypted</span>
         </span>
         {community && !root && (
@@ -3940,14 +3203,14 @@ function Conversation({
             onClick={() => setShowPins(true)}
             title="Pinned messages"
           >
-            <PinIcon size={18} />
+            <PinIcon size={20} />
             <span className="visually-hidden">Pinned messages </span>
             {pins.length > 0 && <span className="count">{pins.length}</span>}
           </button>
         )}
         {onSearch && (
           <button className="icon-button" onClick={onSearch} aria-label="Search messages" title="Search messages">
-            <SearchIcon size={18} />
+            <SearchIcon size={20} />
           </button>
         )}
         {peer && (
@@ -3958,21 +3221,22 @@ function Conversation({
             aria-label="Verify"
             title={`Check that this is really ${peer.name}`}
           >
-            <ShieldCheckIcon size={18} />
+            <ShieldCheckIcon size={20} />
           </button>
         )}
         {onDetails && (
           <button className="icon-button" onClick={onDetails} aria-label="Group details" title="Group details">
-            <UsersIcon size={18} />
+            <UsersIcon size={20} />
           </button>
         )}
         {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
         {onMembers && (
           <button className="icon-button narrow-only" onClick={onMembers} aria-label="Members" title="Members">
-            <UsersIcon size={18} />
+            <UsersIcon size={20} />
           </button>
         )}
       </header>
+      {banners}
       {conversation && <CallPeople where={conversation} channel={channel.id} members={members} />}
       <div
         ref={log}
@@ -4103,24 +3367,14 @@ function Conversation({
         />
       )}
       {screen.banner && (
-        <p className="banner" role="status">
-          {screen.banner}
-        </p>
+        <Notice kind="warning">{screen.banner}</Notice>
       )}
       {focusProblem && (
-        <p className="notice" role="alert">
-          {focusProblem}
-        </p>
+        <Notice kind="error">{focusProblem}</Notice>
       )}
-      {screen.notice && (
-        <p className="notice" role="alert">
-          {screen.notice}
-        </p>
-      )}
+      <Told notice={screen.notice} />
       {fileProblem && (
-        <p className="notice" role="alert">
-          {fileProblem}
-        </p>
+        <Notice kind="error">{fileProblem}</Notice>
       )}
       {files.length > 0 && (
         <ul className="uploads" aria-label="Files to send">
@@ -4136,7 +3390,7 @@ function Conversation({
                 title="Remove"
                 onClick={() => void client.request({ op: "unattach", id: f.id })}
               >
-                <CloseIcon size={14} />
+                <CloseIcon size={16} />
               </button>
             </li>
           ))}
@@ -4159,7 +3413,7 @@ function Conversation({
             </span>
           )}
           <button type="button" className="icon-button small" aria-label={editing ? "Stop editing" : "Stop replying"} title="Cancel (Esc)" onClick={cancel}>
-            <CloseIcon size={14} />
+            <CloseIcon size={16} />
           </button>
         </div>
       )}
@@ -4207,7 +3461,7 @@ function Conversation({
               title="Attach files"
               onClick={() => picker.current?.click()}
             >
-              <PaperclipIcon size={18} />
+              <PaperclipIcon size={20} />
             </button>
             <input
               ref={picker}
@@ -4240,8 +3494,9 @@ function Conversation({
           </ul>
         )}
         {maySend && (
-          <div className="picker-anchor">
+          <>
             <button
+              ref={emojiButton}
               type="button"
               className="icon-button"
               aria-label="Add emoji"
@@ -4249,10 +3504,10 @@ function Conversation({
               title="Emoji"
               onClick={() => setPicking(!picking)}
             >
-              <SmileIcon size={18} />
+              <SmileIcon size={20} />
             </button>
-            {picking && <EmojiPicker label="Emoji" onPick={(e) => insert(e)} onClose={() => setPicking(false)} />}
-          </div>
+            {picking && <EmojiPicker anchor={emojiButton} label="Emoji" onPick={(e) => insert(e)} onClose={() => setPicking(false)} />}
+          </>
         )}
         <textarea
           ref={composer}
@@ -4313,7 +3568,7 @@ function Conversation({
             "Sending after upload…"
           ) : (
             <>
-              <SendIcon size={18} />
+              <SendIcon size={20} />
               <span className="visually-hidden">Send</span>
             </>
           )}
@@ -4336,7 +3591,7 @@ function Conversation({
                         {m === null ? (
                           <p className="muted">This message hasn't loaded. It may have been deleted.</p>
                         ) : (
-                          <p className="warning">This pinned message doesn't match the message the server now has under its id.</p>
+                          <Notice kind="warning" still>This pinned message doesn't match the message the server now has under its id.</Notice>
                         )}
                         {mayPin && (
                           <button type="button" onClick={() => unpin(p.id)}>
@@ -4352,7 +3607,7 @@ function Conversation({
                         mark={hook ? "webhook" : members.get(m.message.sender)?.bot ? "bot" : undefined}
                         relayedBy={hook ? label(members.get(m.message.sender)) : undefined}
                         grouped={false}
-                        today={new Date().toDateString()}
+                        dated
                         where={where}
                         canDelete={false}
                         canAct={false}
@@ -4457,14 +3712,7 @@ function ReportDialog({ message, name, onClose }: { message: ChatMessage; name: 
           <span>Anything moderators should know (optional)</span>
           <textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={3} maxLength={1000} />
         </label>
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit">
-            Send report
-          </button>
-        </div>
+        <FormEnd action="Send report" onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -4512,11 +3760,7 @@ function ReportsDialog({
             ))}
           </ul>
         )}
-        {screen.notice && (
-          <p className="error" role="alert">
-            {screen.notice}
-          </p>
-        )}
+        <Told notice={screen.notice} />
       </div>
     </Dialog>
   );
@@ -4556,7 +3800,7 @@ function ReportItem({
         {reason} in #{channel} · {time(report.createdAt)}
       </p>
       {report.problem ? (
-        <p className="warning">This report's message couldn't be checked, so it isn't shown: {report.problem}.</p>
+        <Notice kind="warning" still>This report's message couldn't be checked, so it isn't shown: {report.problem}.</Notice>
       ) : (
         <blockquote className="reported">
           <strong>{who}</strong>
@@ -4580,9 +3824,8 @@ function ReportItem({
         )}
         {sender && mayTimeout && !sender.owner && (
           <button
-            className="danger"
-            onClick={() => {
-              if (!confirm(`Time ${who} out for 1 hour? They can read but not send or speak.`)) return;
+            onClick={async () => {
+              if (!(await ask({ title: `Time ${who} out for 1 hour?`, about: "They can read but not send or speak.", act: "Time out" }))) return;
               void act(client, { kind: "timeout", member: sender.id, until: Math.floor(Date.now() / 1000) + 3600 });
             }}
           >
@@ -4591,9 +3834,8 @@ function ReportItem({
         )}
         {!report.problem && (
           <button
-            className="danger"
-            onClick={() => {
-              if (!confirm(`Delete this message from ${who} for everyone?`)) return;
+            onClick={async () => {
+              if (!(await ask(deleting(who)))) return;
               void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message });
               if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id });
             }}
@@ -4607,8 +3849,14 @@ function ReportItem({
   );
 }
 
-function deleteMessage(m: ChatMessage, sender: string) {
-  if (!confirm(`Delete this message from ${sender} for everyone?`)) return;
+const deleting = (sender: string) => ({
+  title: `Delete this message from ${sender}?`,
+  about: "It goes for everyone, and can't be brought back.",
+  act: "Delete",
+});
+
+async function deleteMessage(m: ChatMessage, sender: string) {
+  if (!(await ask(deleting(sender)))) return;
   void act(client, { kind: "deleteMessage", channel: m.channel, id: m.id });
 }
 
@@ -4671,8 +3919,6 @@ const MessageList = memo(function MessageList({
   /// The first message not yet read when the list opened, marked "New".
   newFrom?: number | null;
 }) {
-  // Rows compare it, so a time shown without its date gains one at midnight.
-  const today = new Date().toDateString();
   const names = useCallback((identity: string) => label(members.get(identity)), [members]);
   return messages.map((m, i) => {
     const message = m.message;
@@ -4713,7 +3959,6 @@ const MessageList = memo(function MessageList({
           commandFor={message.commandFor ? (commandBot ? label(commandBot) : "a bot") : undefined}
           repliedAs={webhookName(m.replied?.message, webhooks)}
           grouped={grouped}
-          today={today}
           mentioned={mentionNames(m.text, members, roles)}
           where={where}
           canDelete={canDelete}
@@ -4758,7 +4003,7 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     a.commandFor === b.commandFor &&
     a.repliedAs === b.repliedAs &&
     a.grouped === b.grouped &&
-    a.today === b.today &&
+    a.dated === b.dated &&
     a.mentioned.length === b.mentioned.length &&
     a.mentioned.every((n, i) => n === b.mentioned[i]) &&
     a.where === b.where &&
@@ -4847,8 +4092,8 @@ interface MessageRowProps {
   /// Follows a message from the same sender within five minutes, so shows
   /// no name or avatar of its own.
   grouped: boolean;
-  /// The date of the render (`toDateString`); see `time`.
-  today: string;
+  /// Stands apart from its day's divider, so its time says the day too.
+  dated?: boolean;
   /// The names its mentions show, from `mentionNames`.
   mentioned: string[];
   where: string;
@@ -4884,6 +4129,7 @@ const MessageRow = memo(function MessageRow({
   commandFor,
   repliedAs,
   grouped,
+  dated,
   where,
   canDelete,
   canAct,
@@ -4899,7 +4145,7 @@ const MessageRow = memo(function MessageRow({
   canReport,
 }: MessageRowProps) {
   const message = shown.message;
-  const onDelete = canDelete ? () => deleteMessage(message, name) : undefined;
+  const onDelete = canDelete ? () => void deleteMessage(message, name) : undefined;
   const onThread = openThread ? () => openThread(message.id) : undefined;
   const onPin = pinIt ? () => pinIt(message) : undefined;
   const onReply = canAct ? () => actions.reply(shown) : undefined;
@@ -4908,10 +4154,12 @@ const MessageRow = memo(function MessageRow({
     ? (emoji: string, custom: Reacted["custom"], remove: boolean) => actions.react(shown, emoji, custom, remove)
     : undefined;
   const [picking, setPicking] = useState(false);
+  const reactButton = useRef<HTMLButtonElement>(null);
   const emoji = useMemo(() => emojiMap(shown.emoji), [shown.emoji]);
   const mentions = useMemo(() => mentionsShown(shown.text, mentioned), [shown.text, mentioned]);
   const [revealed, setRevealed] = useState(false);
   const hidden = Boolean(shown.held) && !revealed;
+  const sent = full(message.serverTime);
   return (
     <div
       className={["message", grouped && "grouped", message.mention && "mentioned", focused && "focused"].filter(Boolean).join(" ")}
@@ -4920,11 +4168,11 @@ const MessageRow = memo(function MessageRow({
       tabIndex={TAP_FOCUS}
     >
       {grouped ? (
-        <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
+        <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={sent} aria-label={sent}>
           {clock(message.serverTime)}
         </time>
       ) : (
-        <Avatar name={name} address={address} />
+        <Avatar name={name} of={address} />
       )}
       <div className="body">
         {shown.replied !== undefined && <RepliedTo replied={shown.replied} names={names} as={repliedAs} />}
@@ -4938,8 +4186,8 @@ const MessageRow = memo(function MessageRow({
               </>
             )}
             {mark === "bot" && <span className="badge">Bot</span>}
-            <time className="muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
-              {time(message.serverTime)}
+            <time className="muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={sent} aria-label={sent}>
+              {dated ? time(message.serverTime) : clock(message.serverTime)}
             </time>
           </div>
         )}
@@ -4982,7 +4230,7 @@ const MessageRow = memo(function MessageRow({
         )}
         {pinned && (
           <small className="muted pinned-mark">
-            <PinIcon size={12} aria-hidden="true" /> Pinned
+            <PinIcon size={16} aria-hidden="true" /> Pinned
           </small>
         )}
         {replies > 0 && onThread && (
@@ -4993,18 +4241,20 @@ const MessageRow = memo(function MessageRow({
       </div>
       <div className="message-actions">
         {onReact && (
-          <div className="picker-anchor">
+          <>
             <button
+              ref={reactButton}
               className="icon-button small message-action"
               onClick={() => setPicking(!picking)}
               aria-label="Add reaction"
               aria-expanded={picking}
               title="Add reaction"
             >
-              <SmilePlusIcon size={15} />
+              <SmilePlusIcon size={16} />
             </button>
             {picking && (
               <EmojiPicker
+                anchor={reactButton}
                 label="Reaction"
                 onPick={(e, custom) => {
                   setPicking(false);
@@ -5014,21 +4264,21 @@ const MessageRow = memo(function MessageRow({
                 onClose={() => setPicking(false)}
               />
             )}
-          </div>
+          </>
         )}
         {onReply && (
           <button className="icon-button small message-action" onClick={onReply} aria-label="Reply" title="Reply">
-            <ReplyIcon size={15} />
+            <ReplyIcon size={16} />
           </button>
         )}
         {onThread && (
           <button className="icon-button small message-action" onClick={onThread} aria-label="Reply in thread" title="Reply in thread">
-            <ThreadIcon size={15} />
+            <ThreadIcon size={16} />
           </button>
         )}
         {onEdit && (
           <button className="icon-button small message-action" onClick={onEdit} aria-label="Edit message" title="Edit">
-            <PencilIcon size={15} />
+            <PencilIcon size={16} />
           </button>
         )}
         {onPin && (
@@ -5038,7 +4288,7 @@ const MessageRow = memo(function MessageRow({
             aria-label={pinned ? "Unpin message" : "Pin message"}
             title={pinned ? "Unpin message" : "Pin message"}
           >
-            {pinned ? <PinOffIcon size={15} /> : <PinIcon size={15} />}
+            {pinned ? <PinOffIcon size={16} /> : <PinIcon size={16} />}
           </button>
         )}
         {canReport && (
@@ -5048,12 +4298,12 @@ const MessageRow = memo(function MessageRow({
             aria-label="Report message"
             title="Report message"
           >
-            <FlagIcon size={15} />
+            <FlagIcon size={16} />
           </button>
         )}
         {onDelete && (
           <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
-            <TrashIcon size={15} />
+            <TrashIcon size={16} />
           </button>
         )}
       </div>
@@ -5208,7 +4458,7 @@ async function saveFile(blob: Blob, name: string): Promise<void> {
         }
         bridged(bridge.write(handle, btoa(text)));
       }
-      alertSaved(bridged(bridge.finish(handle)));
+      say(`Saved to ${bridged(bridge.finish(handle))}`);
     } catch (e) {
       bridge.abort(handle);
       throw e;
@@ -5224,15 +4474,6 @@ async function saveFile(blob: Blob, name: string): Promise<void> {
   link.remove();
   // The browser has taken the file by then; long enough for a slow one.
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
-
-function alertSaved(where: string) {
-  const note = document.createElement("div");
-  note.className = "toast";
-  note.setAttribute("role", "status");
-  note.textContent = `Saved to ${where}`;
-  document.body.append(note);
-  setTimeout(() => note.remove(), 4000);
 }
 
 /// Friends, friend requests and conversations with friends.
@@ -5251,6 +4492,42 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
     setPane("main");
     void client.request({ op: "home", conversation });
   };
+  const banners = (
+    <>
+      {/* Without its messages yet, its page says so itself. */}
+      {open?.view?.community && <ConnectionBanner connection={open.connection} />}
+      {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+      {open && (open.gone || outOf(open)) && (
+        <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
+      )}
+      {open?.reading && !open.gone && (
+        <div className="banner" role="status">
+          {open.reading} can't be reached, so this is the history{" "}
+          {open.readFrom ? `${open.readFrom} keeps` : "your home server keeps"}. Nothing can be sent until{" "}
+          {open.reading} is back.
+        </div>
+      )}
+      {open &&
+        !open.gone &&
+        !open.view?.removed &&
+        !open.joining &&
+        (open.moveTo.length > 0 ||
+          open.homes.length > 0 ||
+          open.network.length > 0 ||
+          (open.view?.community?.replicaServers.length ?? 0) > 0) && (
+          <MoveConversation
+            key={open.key}
+            conversation={open.key}
+            host={open.host}
+            moveTo={open.moveTo}
+            copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
+            keptAtHome={open.keptAtHome}
+            network={open.network}
+            named={open.view?.community?.replicaServers ?? []}
+          />
+        )}
+    </>
+  );
   return (
     <div className="app home-view" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
@@ -5266,7 +4543,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 onClick={() => show("")}
               >
                 <span className="sigil" aria-hidden="true">
-                  <UsersIcon size={18} />
+                  <UsersIcon size={20} />
                 </span>
                 <span className="channel-name">Friends</span>
                 {home.requests.length > 0 && (
@@ -5299,7 +4576,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                   aria-current={open?.key === c.key ? "page" : undefined}
                   onClick={() => show(c.key)}
                 >
-                  <Avatar name={c.name} />
+                  <Avatar name={c.name} of={addressOf(home, c)} size="small" />
                   {/* Named by its content, not an aria-label, so the name
                       is the one shown plus its state, without the avatar's
                       letter. */}
@@ -5325,6 +4602,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             ))}
           </ul>
         </nav>
+        <SetupCard screen={screen} />
         <CallBar />
         <Account name={home.displayName} address={home.address} />
       </aside>
@@ -5334,42 +4612,6 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           where={open?.key ?? null}
           members={new Map((open?.view?.community?.members ?? []).map((m) => [m.id, m]))}
         />
-        {open && open.connection !== "online" && (
-          <div className="banner" role="status">
-            {open.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
-          </div>
-        )}
-        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
-        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-        {open && (open.gone || outOf(open)) && (
-          <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
-        )}
-        {open?.reading && !open.gone && (
-          <div className="banner" role="status">
-            {open.reading} can't be reached, so this is the history{" "}
-            {open.readFrom ? `${open.readFrom} keeps` : "your home server keeps"}. Nothing can be sent until{" "}
-            {open.reading} is back.
-          </div>
-        )}
-        {open &&
-          !open.gone &&
-          !open.view?.removed &&
-          !open.joining &&
-          (open.moveTo.length > 0 ||
-            open.homes.length > 0 ||
-            open.network.length > 0 ||
-            (open.view?.community?.replicaServers.length ?? 0) > 0) && (
-            <MoveConversation
-              key={open.key}
-              conversation={open.key}
-              host={open.host}
-              moveTo={open.moveTo}
-              copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
-              keptAtHome={open.keptAtHome}
-              network={open.network}
-              named={open.view?.community?.replicaServers ?? []}
-            />
-          )}
         {open ? (
           <ConversationPane
             conversation={open}
@@ -5378,9 +4620,10 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             onBack={() => setPane("list")}
             contacts={screen.contacts}
             friends={home.friends}
+            banners={banners}
           />
         ) : (
-          <Friends home={home} servers={screen.servers} onBack={() => setPane("list")} contacts={screen.contacts} />
+          <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />
         )}
       </main>
       {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
@@ -5400,8 +4643,10 @@ function ConversationPane({
   onBack,
   contacts,
   friends,
+  banners,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
+  banners: React.ReactNode;
   call: ConversationCall | null;
   unread: number;
   onBack: () => void;
@@ -5426,15 +4671,18 @@ function ConversationPane({
   useViewing(conversation.key, channel?.id ?? null);
   if (!community || !channel) {
     return (
-      <Centered>
-        <BackButton label="Conversations" onClick={onBack} />
-        {conversation.joining !== "refused" && (
-          <p className="muted">
-            {conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}
-          </p>
-        )}
-        {conversation.notice && <p className="error">{conversation.notice}</p>}
-      </Centered>
+      <>
+        {banners}
+        <Centered>
+          <BackButton label="Conversations" onClick={onBack} />
+          {conversation.joining !== "refused" && (
+            <p className="muted">
+              {conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}
+            </p>
+          )}
+          <Told notice={conversation.notice} />
+        </Centered>
+      </>
     );
   }
   // Deleting others' messages is a community moderator's tool.
@@ -5467,6 +4715,7 @@ function ConversationPane({
       call={call}
       onBack={onBack}
       backLabel="Conversations"
+      banners={banners}
       onSearch={() => setSearching(true)}
       onDetails={conversation.kind === "group" ? () => setDetails(true) : undefined}
       focus={focus}
@@ -5539,16 +4788,17 @@ function GroupDetails({
   const strangers = group.invited.filter((id) => !friends.some((f) => f.hex === id));
   const others = friends.filter((f) => !community.members.some((m) => m.id === f.hex) && !invited.includes(f));
   const room = GROUP_SIZE - community.members.length - group.invited.length;
-  const remove = (id: string, name: string, about = `Remove ${name} from ${group.name}? You can add them again later.`) => (
+  const remove = (
+    id: string,
+    name: string,
+    question = { title: `Remove ${name} from ${group.name}?`, about: "You can add them again later." },
+  ) => (
     <button
       type="button"
-      className="danger"
       disabled={busy}
       aria-label={`Remove ${name}`}
-      onClick={() => {
-        if (confirm(about)) {
-          run({ op: "removeFromGroup", key: group.key, member: id });
-        }
+      onClick={async () => {
+        if (await ask({ ...question, act: "Remove" })) run({ op: "removeFromGroup", key: group.key, member: id });
       }}
     >
       Remove
@@ -5570,7 +4820,7 @@ function GroupDetails({
   }
   const full = room <= 0;
   return (
-    <Dialog title="Group details" onClose={onClose}>
+    <Dialog title="Group details" onClose={onClose} start="dialog">
       <div className="stack">
         {can(community.permissions, P.manageServer) && !fixed ? (
           <form
@@ -5592,16 +4842,14 @@ function GroupDetails({
           <h3>{group.name}</h3>
         )}
         {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
         <section className="stack" aria-labelledby="group-people">
           <h3 className="dialog-section" id="group-people">{plural(community.members.length, "member")}</h3>
           <ul className="group-people">
             {community.members.map((m) => (
               <li key={m.id}>
-                <Avatar name={label(m)} />
+                <Avatar name={label(m)} of={m.address} />
                 <span>
                   <strong>{label(m)}</strong>
                   <small className="muted">
@@ -5615,7 +4863,7 @@ function GroupDetails({
             ))}
             {invited.map((f) => (
               <li key={f.hex} className="invited">
-                <Avatar name={f.name} />
+                <Avatar name={f.name} of={f.address} />
                 <span>
                   <strong>{f.name}</strong>
                   <small className="muted">Invited · {f.address}</small>
@@ -5637,7 +4885,10 @@ function GroupDetails({
                     {remove(
                       id,
                       name.toLowerCase(),
-                      `Take back this invite to ${group.name}? They can't join then. To add them later, be their friend first.`,
+                      {
+                        title: `Take back this invite to ${group.name}?`,
+                        about: "They can't join then. To add them later, be their friend first.",
+                      },
                     )}
                   </li>
                 );
@@ -5677,8 +4928,13 @@ function GroupDetails({
                 className="danger"
                 disabled={busy}
                 aria-label="Leave group"
-                onClick={() => {
-                  if (!confirm(`Leave ${group.name}? The messages your devices kept of it are deleted.`)) return;
+                onClick={async () => {
+                  const yes = await ask({
+                    title: `Leave ${group.name}?`,
+                    about: "The messages your devices kept of it are deleted.",
+                    act: "Leave",
+                  });
+                  if (!yes) return;
                   // A call goes on if leaving is refused.
                   run({ op: "leaveGroup", key: group.key }, () => {
                     if (call?.where === group.key) void calls.leave();
@@ -5730,18 +4986,9 @@ function AddToGroup({
       >
         <PickFriends friends={friends} room={room} chosen={chosen} onChange={setChosen} />
         {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={busy || chosen.length === 0}>
-            Add to group
-          </button>
-        </div>
+        <FormEnd action="Add to group" disabled={busy || chosen.length === 0} onCancel={onClose} />
       </form>
     </Dialog>
   );
@@ -5858,7 +5105,7 @@ function SearchDialog({
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            autoFocus
+            autoFocus data-autofocus
             autoComplete="off"
             maxLength={200}
           />
@@ -5883,9 +5130,7 @@ function SearchDialog({
         )}
       </div>
       {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
+        <Notice kind="error">{error}</Notice>
       )}
       {!busy && result && result.hits.length > 0 && (
         <ul className="search-results" aria-label="Matches">
@@ -5933,23 +5178,19 @@ function Marked({ text, terms }: { text: string; terms: string[] }) {
 
 function Friends({
   home,
-  servers,
+  banners,
   onBack,
   contacts,
 }: {
   home: HomeScreen;
-  servers: ServerTab[];
+  banners: React.ReactNode;
   onBack: () => void;
   contacts: Contacts;
 }) {
-  const [movingHome, setMovingHome] = useState(false);
   const [verifying, setVerifying] = useState<{ identity: string; name: string } | null>(null);
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [changingKeys, setChangingKeys] = useState(false);
-  const [linkingDevice, setLinkingDevice] = useState(false);
-  const [settings, setSettings] = useState(false);
 
   async function run(action: () => Promise<unknown>) {
     setError(null);
@@ -5969,6 +5210,7 @@ function Friends({
         <BackButton label="Conversations" onClick={onBack} />
         <h2>Friends</h2>
       </header>
+      {banners}
       <div className="friends-body">
         <form
           className="add-friend"
@@ -5995,9 +5237,7 @@ function Friends({
           </button>
         </form>
         {(error ?? home.notice) && (
-          <p className="error" role="alert">
-            {error ?? home.notice}
-          </p>
+          <Notice kind="error">{error ?? home.notice}</Notice>
         )}
         {home.requests.length > 0 && (
           <section aria-label="Friend requests">
@@ -6005,7 +5245,7 @@ function Friends({
             <ul className="people">
               {home.requests.map((r) => (
                 <li key={r.id}>
-                  <Avatar name={r.name} />
+                  <Avatar name={r.name} of={r.address} />
                   <span className="who">
                     <strong>{r.name}</strong>
                     <small className="muted">{r.address}</small>
@@ -6033,7 +5273,7 @@ function Friends({
             <ul className="people">
               {home.asked.map((a) => (
                 <li key={a.identity}>
-                  <Avatar name={a.name} />
+                  <Avatar name={a.name} of={a.address} />
                   <span className="who">
                     <strong>{a.name}</strong>
                     <small className="muted">{a.address}</small>
@@ -6059,7 +5299,7 @@ function Friends({
             <ul className="people">
               {home.friends.map((f) => (
                 <li key={f.identity}>
-                  <Avatar name={f.name} address={f.address} />
+                  <Avatar name={f.name} of={f.address} />
                   <FriendName
                     friend={f}
                     waiting={f.conversation ? undefined : f.waiting ? "Waiting to deliver" : "Setting up messages…"}
@@ -6077,358 +5317,39 @@ function Friends({
                     title="Verify"
                     onClick={() => setVerifying({ identity: f.hex, name: f.name })}
                   >
-                    <ShieldCheckIcon size={15} />
+                    <ShieldCheckIcon size={16} />
                   </button>
                   <button
                     className="icon-button small"
                     aria-label={`Remove ${f.name} from friends`}
                     title="Remove friend"
-                    onClick={() => {
-                      if (confirm(`Remove ${f.name} from your friends?`)) {
-                        void run(() => client.request({ op: "removeFriend", identity: f.identity }));
-                      }
+                    onClick={async () => {
+                      const yes = await ask({
+                        title: `Remove ${f.name} from your friends?`,
+                        about: "To be friends again, one of you sends a new request.",
+                        act: "Remove",
+                      });
+                      if (yes) void run(() => client.request({ op: "removeFriend", identity: f.identity }));
                     }}
                   >
-                    <TrashIcon size={15} />
+                    <TrashIcon size={16} />
                   </button>
                 </li>
               ))}
             </ul>
           )}
         </section>
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={home.dmsAtHome}
-            onChange={(e) => void run(() => client.request({ op: "settings", dmsAtHome: e.target.checked }))}
+        {verifying && (
+          <VerifyDialog
+            client={client}
+            identity={verifying.identity}
+            name={verifying.name}
+            contacts={contacts}
+            onClose={() => setVerifying(null)}
           />
-          <span>
-            <strong>Keep direct messages on my server</strong>
-            <small className="muted">New direct conversations go on your server instead of your friend's.</small>
-          </span>
-        </label>
-        <section aria-label="Your devices">
-          <h3>Your devices</h3>
-          <p className="muted">
-            To use this account on another device, open this site there and sign in, or choose "Use a signed-in
-            device" there and link it from here.
-          </p>
-          <ul className="people">
-            {home.devices.map((d) => (
-              <li key={d.device}>
-                <span className="who">
-                  <strong>{d.label || "Unnamed device"}</strong>
-                  <small className="muted">
-                    Added {new Date(d.issuedAt * 1000).toLocaleDateString()}
-                    {d.current ? " · This device" : ""}
-                  </small>
-                </span>
-                {!d.current && (
-                  <button
-                    className="icon-button small"
-                    aria-label={`Remove ${d.label || "Unnamed device"}`}
-                    title="Remove device"
-                    onClick={() => {
-                      const name = d.label || "Unnamed device";
-                      if (confirm(`Remove ${name} from your account? It's signed out everywhere and deletes what it kept.`)) {
-                        void run(() => client.request({ op: "removeDevice", device: d.device }));
-                      }
-                    }}
-                  >
-                    <TrashIcon size={15} />
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-          <div className="row">
-            <button type="button" onClick={() => setLinkingDevice(true)}>
-              Link a device…
-            </button>
-            <button type="button" onClick={() => setChangingKeys(true)}>
-              Change keys…
-            </button>
-          </div>
-          {linkingDevice && <LinkDevice onClose={() => setLinkingDevice(false)} />}
-          {verifying && (
-            <VerifyDialog
-              client={client}
-              identity={verifying.identity}
-              name={verifying.name}
-              contacts={contacts}
-              onClose={() => setVerifying(null)}
-            />
-          )}
-          {changingKeys && <ChangeKeys onClose={() => setChangingKeys(false)} />}
-        </section>
-        {/* Settings opens from the sidebar's foot too, which narrow screens hide. */}
-        <section aria-label="This device" className="narrow-settings">
-          <h3>This device</h3>
-          <div className="row">
-            <button type="button" onClick={() => setSettings(true)}>
-              <SettingsIcon size={16} />
-              Settings…
-            </button>
-          </div>
-          {settings && <Settings onClose={() => setSettings(false)} />}
-        </section>
-        <section aria-label="Your home">
-          <h3>Your home</h3>
-          <p className="muted">
-            Your account is {home.address}. Its server keeps your sign-in and your saved lists. If you'd rather it lived
-            on another server you're a member of, move it there.
-          </p>
-          <div className="row">
-            <button type="button" onClick={() => setMovingHome(true)}>
-              Move home…
-            </button>
-          </div>
-          {movingHome && <MoveHome address={home.address} servers={servers} onClose={() => setMovingHome(false)} />}
-        </section>
+        )}
       </div>
     </div>
-  );
-}
-
-/// Adds a new device to this account from the link it shows under "Use a
-/// signed-in device", once the code it shows is typed here.
-function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
-  const [text, setText] = useState(link ?? "");
-  const [address, setAddress] = useState<string | null>(null);
-  const [code, setCode] = useState("");
-  const [stage, setStage] = useState<"form" | "working" | "done" | "ended">("form");
-  const [error, setError] = useState<string | null>(null);
-
-  async function open(from: string) {
-    setError(null);
-    setStage("working");
-    try {
-      const accepted = await client.request<{ address: string }>({ op: "linkAccept", link: from });
-      setAddress(accepted.address);
-      setStage("form");
-    } catch (e) {
-      setError((e as Error).message);
-      setStage("form");
-    }
-  }
-  useEffect(() => {
-    // Opened on the next turn, so a mount that is undone at once (as React's
-    // development checks do) opens nothing.
-    const opening = link ? setTimeout(() => void open(link), 0) : undefined;
-    return () => {
-      clearTimeout(opening);
-      void client.request({ op: "linkCancel" });
-    };
-    // Opens the link it was given once; the dialog's own form does the rest.
-  }, []);
-
-  async function confirmCode(event: FormEvent) {
-    event.preventDefault();
-    setError(null);
-    setStage("working");
-    try {
-      await client.request({ op: "linkConfirm", code });
-      setStage("done");
-    } catch (e) {
-      setError((e as Error).message);
-      setCode("");
-      setStage(e instanceof WorkerError && e.code === "LINK_ENDED" ? "ended" : "form");
-    }
-  }
-
-  const busy = stage === "working";
-  return (
-    <Dialog title="Link a device" onClose={onClose}>
-      {stage === "done" ? (
-        <>
-          <p role="status">The new device is signed in as {address}.</p>
-          <Done onClose={onClose} />
-        </>
-      ) : stage === "ended" ? (
-        <>
-          <p role="alert" className="error">
-            {error}
-          </p>
-          <Done onClose={onClose} />
-        </>
-      ) : address === null ? (
-        <form
-          className="stack"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void open(text);
-          }}
-        >
-          <p className="muted">
-            On the new device, open this site and choose "Use a signed-in device". Scan the QR code it shows with
-            this device's camera, or paste its link here.
-          </p>
-          <label>
-            <span>Link from the new device</span>
-            <input value={text} onChange={(e) => setText(e.target.value)} disabled={busy} autoFocus />
-          </label>
-          {error && (
-            <p role="alert" className="error">
-              {error}
-            </p>
-          )}
-          <div className="actions">
-            <button type="button" onClick={onClose}>
-              Cancel
-            </button>
-            <button className="primary" type="submit" disabled={busy || !text.trim()}>
-              {busy ? "Opening…" : "Continue"}
-            </button>
-          </div>
-        </form>
-      ) : (
-        <form className="stack" onSubmit={confirmCode}>
-          <p className="link-warning" role="note">
-            <strong>Only continue if the new device is in front of you.</strong> It will be signed in as {address},
-            with your conversations and friends. Never type a code that someone sends or reads to you.
-          </p>
-          <label>
-            <span>Code shown on the new device</span>
-            <input
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 4))}
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              disabled={busy}
-              autoFocus
-            />
-          </label>
-          {error && (
-            <p role="alert" className="error">
-              {error}
-            </p>
-          )}
-          <div className="actions">
-            <button type="button" onClick={onClose}>
-              Cancel
-            </button>
-            <button className="primary" type="submit" disabled={busy || code.length !== 4}>
-              {busy ? "Linking…" : "Link device"}
-            </button>
-          </div>
-        </form>
-      )}
-    </Dialog>
-  );
-}
-
-/// Locks out every other device, for one that may be in someone else's
-/// hands: new keys, a new passkey or password in place of every old one.
-function ChangeKeys({ onClose }: { onClose: () => void }) {
-  const [recovery, setRecovery] = useState("");
-  const [password, setPassword] = useState("");
-  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
-  const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
-      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
-      .catch((e: Error) => setError(e.message));
-  }, []);
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!needs) return;
-    setError(null);
-    const problem = needs.password ? await passwordProblem(password, needs.names) : null;
-    if (problem) {
-      setError(problem);
-      return;
-    }
-    setStage("working");
-    try {
-      const options = await client.request<Parameters<typeof makePasskey>[0] | null>({
-        op: "changeKeysStart",
-        recovery,
-        passkey: needs.passkey,
-        password: needs.password ? password : null,
-      });
-      let passkey = null;
-      if (needs.passkey && options) {
-        setStage("passkey");
-        passkey = await makePasskey(options);
-        setStage("working");
-      }
-      await client.request({ op: "changeKeysFinish", passkey });
-      onClose();
-    } catch (e) {
-      setStage("form");
-      if (e instanceof NoPrf) {
-        // A password replaces the passkey this browser can't use.
-        setNeeds({ ...needs, password: true, passkey: false });
-        setError("Your browser's passkeys can't protect an encrypted account here. Choose a password instead.");
-      } else if (e instanceof Cancelled) {
-        setError("The passkey prompt was closed. Try again.");
-      } else {
-        setError(e instanceof Error ? e.message : String(e));
-      }
-    }
-  }
-
-  const busy = stage !== "form";
-  return (
-    <Dialog title="Change keys" onClose={onClose}>
-      <form onSubmit={submit} className="stack">
-        <p>
-          If a device you no longer have may be in someone else's hands, change your keys. Every other device is
-          signed out and deletes what it kept, and your old passkeys and password stop working: you make new ones now.
-        </p>
-        {needs?.passkey && (
-          <p className="muted">
-            If your passkeys sync through an account someone else could open, such as a keychain on a stolen phone,
-            secure that account too: it will hold your new passkey as well.
-          </p>
-        )}
-        <label>
-          <span>Recovery key</span>
-          <input
-            value={recovery}
-            onChange={(e) => setRecovery(e.target.value)}
-            autoComplete="off"
-            spellCheck={false}
-            disabled={busy}
-            autoFocus
-          />
-          <small className="muted">
-            You need your recovery key to change keys. Without it, remove the device and change your passkey
-            provider's and password's own security.
-          </small>
-        </label>
-        {needs?.password && (
-          <label>
-            <span>New password</span>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 12 characters"
-              autoComplete="new-password"
-              aria-describedby="changed-password-hint"
-              disabled={busy}
-            />
-            <PasswordHint id="changed-password-hint" password={password} names={needs.names} />
-          </label>
-        )}
-        {error && (
-          <p role="alert" className="error">
-            {error}
-          </p>
-        )}
-        <div className="actions">
-          <button type="button" onClick={onClose} disabled={busy}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={!needs || !recovery.trim() || busy}>
-            {stage === "passkey" ? "Waiting for your passkey…" : stage === "working" ? "Changing keys…" : "Change keys"}
-          </button>
-        </div>
-      </form>
-    </Dialog>
   );
 }
 
@@ -6461,18 +5382,9 @@ function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }
           <p className="muted">A group is made of friends. Add one by their address under Friends first.</p>
         )}
         {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
-        <div className="actions">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="primary" type="submit" disabled={busy || chosen.length === 0 || !name.trim()}>
-            Start group
-          </button>
-        </div>
+        <FormEnd action="Start group" disabled={busy || chosen.length === 0 || !name.trim()} onCancel={onClose} />
       </form>
     </Dialog>
   );

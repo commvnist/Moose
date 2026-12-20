@@ -5,38 +5,30 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'" />
-    <title>ComVOIP</title>
+    <title>Hemstow</title>
     <link rel="stylesheet" href="setup.css" />
     <script type="module" src="setup.js"></script>
   </head>
   <body>
-    <main>
-      <!-- The app's logo, as web/public/favicon.svg draws it. -->
-      <svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">
-        <defs>
-          <linearGradient id="logo" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#6d6ae8" />
-            <stop offset="1" stop-color="#4f4fcf" />
-          </linearGradient>
-        </defs>
-        <rect x="2" y="2" width="44" height="44" rx="14" fill="url(#logo)" />
-        <path d="M15 13h18a5 5 0 0 1 5 5v9a5 5 0 0 1-5 5H23l-7 5.5V32h-1a5 5 0 0 1-5-5v-9a5 5 0 0 1 5-5z" fill="#fff" />
-        <path d="M18 22.5v2M22 19.5v8M26 18v11M30 21v5" fill="none" stroke="#4f4fcf" stroke-width="2.2" stroke-linecap="round" />
-      </svg>
-      <h1>Welcome to ComVOIP</h1>
-      <p class="muted">Paste the invite link someone sent you, or the setup link of your own server.</p>
-      <form>
-        <label>
-          <span>Invite or setup link</span>
-          <input id="link" name="link" placeholder="https://chat.example/invite#…" autocomplete="off" spellcheck="false" autofocus />
-        </label>
-        <p id="error" role="alert" hidden></p>
-        <button class="primary" type="submit">Continue</button>
-      </form>
-      <section id="servers" hidden>
-        <h2>Your servers</h2>
-        <ul></ul>
-      </section>
+    <main class="centered">
+      <div class="card">
+        <!-- The app's mark, put in by web/scripts/mark.mjs. -->
+        <svg class="logo" viewBox="0 0 48 48" width="48" height="48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="14" fill="#5b5bd6"/><g fill="none" stroke="#fff" stroke-width="5.6" stroke-linecap="round"><path d="M14.4 11v26M14.4 28.6a9.6 9.6 0 0 1 19.2 0V37"/><circle cx="24" cy="32.6" r="3.4" fill="#fff" stroke="none"/></g></svg>
+        <h1>Welcome to Hemstow</h1>
+        <p class="muted">Paste the invite link someone sent you, or the setup link of your own server.</p>
+        <form class="stack">
+          <label>
+            <span>Invite or setup link</span>
+            <input id="link" name="link" placeholder="https://chat.example/invite#…" autocomplete="off" spellcheck="false" autofocus />
+          </label>
+          <p id="error" class="notice error" role="alert" hidden></p>
+          <button class="primary" type="submit">Continue</button>
+        </form>
+        <section id="servers" hidden>
+          <h2>Your servers</h2>
+          <ul class="stack"></ul>
+        </section>
+      </div>
     </main>
   </body>
 </html>

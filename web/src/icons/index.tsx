@@ -9,19 +9,20 @@ import type { SVGProps } from "react";
 
 type IconProps = Omit<SVGProps<SVGSVGElement>, "children"> & { size?: number };
 
-/// A 24-unit line icon at `size` pixels, drawn in the text colour. It is
+/// A 24-unit line icon: 16 in rows, 20 in bars, at the standard text size,
+/// and growing with it. It is drawn in the text colour. It is
 /// decoration (hidden from assistive technology): name what it stands for
 /// on the control that holds it.
-function Svg({ size = 18, className, children, ...rest }: IconProps & { children: React.ReactNode }) {
+function Svg({ size = 16, className, children, ...rest }: IconProps & { children: React.ReactNode }) {
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
       viewBox="0 0 24 24"
-      width={size}
-      height={size}
+      width={`${size / 16}rem`}
+      height={`${size / 16}rem`}
       fill="none"
       stroke="currentColor"
-      strokeWidth={2}
+      strokeWidth={size > 16 ? 1.75 : 2}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -39,16 +40,6 @@ export function SettingsIcon(props: IconProps) {
     <Svg {...props}>
       <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" />
       <circle cx="12" cy="12" r="3" />
-    </Svg>
-  );
-}
-
-export function LogOutIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="m16 17 5-5-5-5" />
-      <path d="M21 12H9" />
-      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
     </Svg>
   );
 }
@@ -272,6 +263,14 @@ export function ChevronLeftIcon(props: IconProps) {
   return (
     <Svg {...props}>
       <path d="m15 18-6-6 6-6" />
+    </Svg>
+  );
+}
+
+export function ChevronRightIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="m9 18 6-6-6-6" />
     </Svg>
   );
 }

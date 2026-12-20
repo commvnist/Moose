@@ -4,10 +4,14 @@
 // a different number on each side.
 
 import { useEffect, useRef, useState } from "react";
+import { APP } from "./name";
 import { Client } from "./client";
-import { Dialog, Setting } from "./Manage";
+import { Setting } from "./Manage";
+import { Dialog } from "./ui/Dialog";
 import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons";
 import type { Contacts, KeyChange } from "./protocol";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice } from "./ui/Notice";
 
 /// The part of the Barcode Detection API used here, which TypeScript's DOM
 /// types don't include yet.
@@ -25,7 +29,7 @@ export function VerifiedBadge({ identity, contacts }: { identity: string; contac
   if (!contacts.verified.includes(identity)) return null;
   return (
     <span className="verified" title="Verified">
-      <ShieldCheckIcon size={14} />
+      <ShieldCheckIcon size={16} />
       <span className="visually-hidden">, verified</span>
     </span>
   );
@@ -35,7 +39,7 @@ export function VerifiedBadge({ identity, contacts }: { identity: string; contac
 /// acknowledges it.
 export function KeyChangeNotice({ client, change }: { client: Client; change: KeyChange }) {
   return (
-    <div className="banner key-change" role="status">
+    <div className="notice warning key-change" role="status">
       <span>
         {change.name}'s safety number changed. This happens when they change their keys, or when someone else is
         trying to pose as them.{" "}
@@ -54,7 +58,7 @@ const RESULTS = {
   matches: (name: string) => `The codes match. ${name} is verified.`,
   differs: (name: string) =>
     `This code doesn't match. It may not be ${name}'s code, or someone may be in between you. Don't mark ${name} as verified.`,
-  unreadable: () => "That isn't a ComVOIP verification code. Try again.",
+  unreadable: () => `That isn't a ${APP} verification code. Try again.`,
 };
 
 /// Shows the safety number and this side's QR code for the person with
@@ -134,9 +138,7 @@ export function VerifyDialog({
             }} />}
         {result && <p role="status">{result}</p>}
         {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
+          <Notice kind="error">{error}</Notice>
         )}
         {canScan && (
           <Setting name={`${name}'s code`} about="This device's camera compares it for you.">
@@ -164,27 +166,16 @@ export function VerifyDialog({
             </button>
           </Setting>
         )}
-        <div className="actions">
-          {verified ? (
-            <button type="button" className="primary" onClick={onClose}>
-              Done
-            </button>
-          ) : (
-            <>
-              <button type="button" onClick={onClose}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="primary"
-                disabled={!shown}
-                onClick={() => void act(() => client.request({ op: "setVerified", identity, verified: true }))}
-              >
-                Mark as verified
-              </button>
-            </>
-          )}
-        </div>
+        {verified ? (
+          <FormEnd action="Done" onAction={onClose} />
+        ) : (
+          <FormEnd
+            action="Mark as verified"
+            disabled={!shown}
+            onAction={() => void act(() => client.request({ op: "setVerified", identity, verified: true }))}
+            onCancel={onClose}
+          />
+        )}
       </div>
     </Dialog>
   );

@@ -5,11 +5,18 @@
 // cache when the network fails, answers with a server error or takes over
 // 3 seconds, so an open with the server up runs its current release.
 // Files under /assets/ carry a hash in their names, so a cached copy is
-// always right. Only page loads and files under /assets/ are answered
-// here; API, gateway and relay requests pass by.
+// always right. Only page loads and this release's own files are answered
+// here; everything else passes by.
+//
+// A browser lets the next release's worker in only once this one has
+// nothing left to do, for up to five minutes. So nothing here may wait on
+// the network without an end: one page request on a dead connection would
+// keep the old release in charge of every tab.
 
 const RELEASE = __RELEASE__;
 const ASSETS = __ASSETS__;
+/// The app's mark, on its pages and on notifications.
+const PICTURES = ["/favicon.svg", "/icon-192.png", "/badge.png"];
 const CACHE = `comvoip-${RELEASE}`;
 const PAGE = "/";
 const PAGE_WAIT_MS = 3000;
@@ -25,7 +32,7 @@ self.addEventListener("install", (event) => {
       if (!response.ok) throw new Error(`the page answered ${response.status}`);
       const unkept = await notOwnPage(response.clone());
       if (unkept) throw new Error(unkept);
-      await cache.addAll(["/favicon.svg", ...ASSETS.map((a) => `/${a}`)]);
+      await cache.addAll([...PICTURES, ...ASSETS.map((a) => `/${a}`)]);
       await cache.put(PAGE, response);
       await self.skipWaiting();
     })(),
@@ -44,8 +51,10 @@ self.addEventListener("activate", (event) => {
 });
 
 /// Tells a page this release's assets, so it can tell whether the
-/// release it runs is still current.
+/// release it runs is still current; and asks again to be let in, for a
+/// page that finds this worker waiting (src/offline.ts).
 self.addEventListener("message", (event) => {
+  if (event.data === "enter") self.skipWaiting();
   if (event.data === "assets" && event.ports[0]) event.ports[0].postMessage(ASSETS);
 });
 
@@ -56,16 +65,20 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (request.mode === "navigate") {
     event.respondWith(page(event));
-  } else if (url.pathname.startsWith("/assets/") || url.pathname === "/favicon.svg") {
+  } else if (ASSETS.includes(url.pathname.slice(1)) || PICTURES.includes(url.pathname)) {
     event.respondWith(asset(request));
   }
 });
+
+function isPage(response) {
+  return (response.headers.get("content-type") ?? "").startsWith("text/html");
+}
 
 /// Why `response` is no page of this release, or null when it is one: an
 /// HTML page naming files under /assets/, all of them this release's.
 async function notOwnPage(response) {
   if (!response.ok) return `the page answered ${response.status}`;
-  if (!(response.headers.get("content-type") ?? "").startsWith("text/html")) return "the answer is no page";
+  if (!isPage(response)) return "the answer is no page";
   const names = [...(await response.text()).matchAll(/["'\/](assets\/[^"'\s>]+)/g)].map((m) => m[1]);
   if (names.length === 0) return "the page names none of the app's files";
   const missing = names.find((name) => !ASSETS.includes(name));
@@ -74,15 +87,21 @@ async function notOwnPage(response) {
 
 /// The page from the network; this release's kept page when the network
 /// fails, answers with a server error (a proxy's 502 while the server is
-/// down, say) or is slow. A path that isn't the app (`/healthz`, say)
-/// passes through as the server answers it, unless that answer is a server
-/// error or comes after 3 seconds. A page from the network is kept only
-/// when it is this release's, whose files the cache holds (a newer
-/// release's names files it doesn't), so the kept page stays current with
-/// what the server puts on it (its headers included) within the release.
+/// down, say) or hasn't sent all of it within 3 seconds, and then the
+/// request is given up. A path that isn't the app (`/healthz`, say) passes
+/// through as the server answers it, unless that answer is a server error
+/// or comes after 3 seconds. A page from the network is kept only when it
+/// is this release's, whose files the cache holds (a newer release's names
+/// files it doesn't), so the kept page stays current with what the server
+/// puts on it (its headers included) within the release.
 async function page(event) {
   const cache = await caches.open(CACHE);
-  const fromNetwork = fetch(event.request);
+  const asked = new AbortController();
+  const fromNetwork = fetch(event.request, { signal: asked.signal }).then(async (response) => {
+    // Read to its end, so a page that stops half way doesn't count.
+    if (isPage(response)) await response.clone().text();
+    return response;
+  });
   event.waitUntil(
     fromNetwork
       .then(async (response) => {
@@ -98,9 +117,10 @@ async function page(event) {
   const first = await Promise.race([usable, late]);
   if (first) return first;
   const kept = await cache.match(PAGE);
-  if (kept) return kept;
   // Nothing kept: wait for the network after all, and fail as it does.
-  return fromNetwork;
+  if (!kept) return fromNetwork;
+  asked.abort();
+  return kept;
 }
 
 async function asset(request) {
@@ -133,11 +153,13 @@ async function showPush(event) {
   if (windows.some((w) => w.visibilityState === "visible" && w.focused)) return;
   const where = typeof wake.t === "string" ? await placeOf(wake.t) : null;
   const title = wake.k === "mention" ? "You were mentioned" : "New message";
-  const body = where ? `In ${where.name}` : "Open ComVOIP to read it.";
+  const body = where ? `In ${where.name}` : "Open Hemstow to read it.";
   await self.registration.showNotification(title, {
     body,
     tag: where ? where.place : "comvoip",
-    icon: "/favicon.svg",
+    icon: "/icon-192.png",
+    // Android keeps only its shape, for the bar at the top of the screen.
+    badge: "/badge.png",
     data: where ? { place: where.place, conversation: where.conversation } : null,
   });
 }

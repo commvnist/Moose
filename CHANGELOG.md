@@ -1,12 +1,84 @@
 # Changelog
 
-Notable changes to ComVOIP, newest first. Versions follow
+Notable changes to Hemstow, formerly ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/). A published release has the tag
 `v<version>` and the server image `ghcr.io/commvnist/comvoip:v<version>`.
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
 ## [Unreleased]
+
+### Added
+
+- **A new name and mark: Hemstow.** *Hem* is home, and *stow* a place to
+  meet and to put something safely away. The app, its icon, its windows and
+  its notifications carry it. You don't have to do anything: your account,
+  messages, settings, address and links are as they were, and links that
+  begin with `comvoip://` still open the apps, beside new ones with
+  `hemstow://`. Someone who runs a server has nothing to change either.
+- **Sharper icons when small.** The smallest sizes, in browser tabs and
+  Windows' tray, have drawings of their own.
+- **Appearance.** Settings › Appearance chooses light, dark or what your
+  device uses, and the size of text. The size your browser is set to counts
+  too.
+
+### Changed
+
+- **Settings keep still.** Your own settings, a community's and a channel's
+  open in one window that stays the same size, with its sections in a list
+  at the left. On a phone they fill the screen: the list first, then a
+  section. What you typed stays while you look at another section, and
+  closing with something unsaved asks first.
+- **Everything about your account is in Settings.** Your devices, linking
+  one, changing keys, moving home and where direct messages are kept moved
+  there from the Friends page, which now holds friends only. On a phone,
+  your picture at the top opens Settings from everywhere.
+- **Community settings open for every member.** Leaving the community is
+  there, and no longer beside its name.
+- **What is left to set up waits in one small card** at the foot of the
+  list, instead of strips over the conversation: saving the recovery key
+  and, for who set the server up, a test call. "Later" puts it off for a
+  week. The key is under Settings › Account until you've saved it.
+- **The bar over a conversation keeps its place** when the connection is
+  lost: that is said under it.
+- **Home and each server show one mark:** a count, or a dot where there is
+  nothing to count.
+- **Questions before something is lost say what follows,** in the app's own
+  window, with "Cancel" chosen. "Kick" is now "Remove".
+- **Permissions are explained,** each in a line, and named in plain words:
+  "Manage Server" is now "Manage community", and "Connect" is "Join calls".
+- **Lists in settings begin with what is in them.** "New role…", "New
+  webhook…", "New rule…", "Add bot…" and "Add emoji…" at the end open the
+  form.
+- **A role's colour stands before its name,** in the member list's
+  headings and wherever roles are listed, and no longer as a dot beside
+  people, where it looked like a sign that they are online.
+- **One card for signing in, invites, a locked device and errors,** the
+  same in the browser and on the apps' first page.
+- **Messages show the hour alone** under a day's divider. The full date is
+  in the tooltip.
+- **Forms end alike:** "Cancel", then the main button, as wide as each
+  other.
+- **Easier to hit and to see.** On a touch screen every button can be hit
+  on 44 pixels. Fields have a stronger outline, and high contrast modes
+  show what is chosen.
+
+### Fixed
+
+- The desktop app opened at login on Linux goes on doing so after an update
+  that moves the program, once the new version has been opened.
+- A new version of the server reaches open apps at once. It could wait up
+  to five minutes, with a reload still showing the old one, when a page
+  had been asked for over a connection that had died. Going to this
+  version can still take that long, as the one before it decides.
+- The app loads itself again as it should when a dialog closes in the same
+  moment.
+- A dialog no longer leaves the app stuck when its window is narrowed or a
+  phone is turned.
+- Search, the quick switcher and the dialogs that create something start in
+  their first field.
+- A panel of emoji, or of a person in a call, no longer opens past the
+  window's edge.
 
 ## [0.6.1] - 2026-12-20
 

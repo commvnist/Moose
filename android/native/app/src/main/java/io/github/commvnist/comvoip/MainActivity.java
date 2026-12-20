@@ -61,7 +61,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     /**
-     * Shows what `intent` asks for: a shared invite link, a comvoip:// link,
+     * Shows what `intent` asks for: a shared invite link, a hemstow:// link,
      * the servers, else the latest server.
      */
     private void open(Intent intent) {
@@ -79,7 +79,7 @@ public class MainActivity extends BridgeActivity {
         bridge.getWebView().loadUrl(url);
     }
 
-    /** The invite or setup link `intent` carries (shared text, a comvoip:// link), or null. */
+    /** The invite or setup link `intent` carries (shared text, a hemstow:// link), or null. */
     private static String linkIn(Intent intent) {
         if (Intent.ACTION_SEND.equals(intent.getAction())) return sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT));
         if (Intent.ACTION_VIEW.equals(intent.getAction())) return Routes.linkFromAppLink(intent.getDataString());

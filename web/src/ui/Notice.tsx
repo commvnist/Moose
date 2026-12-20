@@ -1,0 +1,74 @@
+// What the app says about what just happened or how things stand: one look
+// for each meaning, wherever it is shown.
+
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { REPORTED } from "../protocol";
+
+type Kind =
+  /// Something didn't work. Say what, and what to do about it.
+  | "error"
+  /// Something isn't as it should be, and the person decides.
+  | "warning"
+  /// Something is so, or went well. Not coloured: nothing is asked.
+  | "info";
+
+/// `still` is for what was already so when the screen opened: shown, but
+/// not read out as news.
+export function Notice({ kind, still, children }: { kind: Kind; still?: boolean; children: ReactNode }) {
+  return (
+    <p className={`notice ${kind}`} role={still ? undefined : kind === "error" ? "alert" : "status"}>
+      {children}
+    </p>
+  );
+}
+
+/// The worker's last word on what was asked of it, if any. With `fresh`, as
+/// in a dialog, what it said before this was opened isn't repeated.
+export function Told({ notice, fresh }: { notice: string | null; fresh?: boolean }) {
+  const [before, setBefore] = useState(fresh ? notice : null);
+  if (before !== null && notice !== before) setBefore(null);
+  if (!notice || notice === before) return null;
+  return <Notice kind={notice.startsWith(REPORTED) ? "info" : "error"}>{notice}</Notice>;
+}
+
+let told: { text: string } | null = null;
+let timer = 0;
+const listeners = new Set<() => void>();
+const put = (next: typeof told) => {
+  told = next;
+  for (const listener of listeners) listener();
+};
+
+/// Says `text` at the window's foot for a few seconds: for what is done and
+/// needs no answer, where the screen itself doesn't show it.
+export function say(text: string) {
+  clearTimeout(timer);
+  put({ text });
+  timer = window.setTimeout(() => put(null), 5000);
+}
+
+/// Where `say` speaks; once, at the app's root.
+export function Sayings() {
+  const now = useSyncExternalStore(
+    (changed) => {
+      listeners.add(changed);
+      return () => {
+        listeners.delete(changed);
+      };
+    },
+    () => told,
+  );
+  const ref = useRef<HTMLDivElement>(null);
+  // Above whatever opened since the last time.
+  useLayoutEffect(() => {
+    const region = ref.current!;
+    if (region.matches(":popover-open")) region.hidePopover?.();
+    region.showPopover?.();
+  }, [now]);
+  // The region is always there: one added with its text may not be read out.
+  return (
+    <div ref={ref} role="status" className="sayings" popover="manual">
+      {now && <p className="toast">{now.text}</p>}
+    </div>
+  );
+}

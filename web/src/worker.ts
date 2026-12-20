@@ -6,6 +6,7 @@
 // a call's frame keys, which go to the page: LiveKit's room needs WebRTC,
 // which workers lack.
 
+import { APP } from "./name";
 import init, {
   lock_pin_cost,
   lock_pin_secret,
@@ -114,6 +115,7 @@ import {
   PROFILE_PICTURE_TYPES,
   PROFILE_STATUS_MAX,
   shownInline,
+  REPORTED,
 } from "./protocol";
 import { takesNaming } from "./threads";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
@@ -1518,8 +1520,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "reported":
         screen.notice =
           event.reached < event.moderators
-            ? `Reported to ${event.reached} of ${event.moderators} moderators.`
-            : "Reported to the moderators.";
+            ? `${REPORTED}${event.reached} of ${event.moderators} moderators.`
+            : `${REPORTED}the moderators.`;
         changed = true;
         break;
       case "admissionRefused":
@@ -1537,7 +1539,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           // say so here, and stop rather than reconnect to it.
           c.halted = true;
           c.screen.halted =
-            "This server is now serving a different community from the one you joined there, so ComVOIP stopped connecting to it. It may have been reset, or someone may be impersonating it.";
+            `This server is now serving a different community from the one you joined there, so ${APP} stopped connecting to it. It may have been reset, or someone may be impersonating it.`;
           const ws = c.socket;
           c.socket = null;
           ws?.close();
@@ -5697,7 +5699,7 @@ async function flushOnce() {
     if (outcome !== "delivered") {
       homeNotice =
         outcome === "retry"
-          ? `Nothing could be delivered to ${item.address} for a week, so ComVOIP stopped trying.`
+          ? `Nothing could be delivered to ${item.address} for a week, so ${APP} stopped trying.`
           : `Couldn't deliver to ${item.address}: ${outcome.refused}`;
     }
   }
@@ -7430,17 +7432,17 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
     port.onmessage = (event: MessageEvent<{ handover?: Handover }>) => {
       clearTimeout(timer);
       if (event.data?.handover) resolve(event.data.handover);
-      else reject(new Problem("That isn't a ComVOIP account. Start the move again from your account's page."));
+      else reject(new Problem(`That isn't a ${APP} account. Start the move again from your account's page.`));
     };
   });
   let current: DocumentInfo;
   try {
     current = info(handover.document);
   } catch {
-    throw new Problem("That isn't a ComVOIP account. Start the move again from your account's page.");
+    throw new Problem(`That isn't a ${APP} account. Start the move again from your account's page.`);
   }
   if (public_key_of(handover.identitySeed) !== current.identity) {
-    throw new Problem("That isn't a ComVOIP account. Start the move again from your account's page.");
+    throw new Problem(`That isn't a ${APP} account. Start the move again from your account's page.`);
   }
   moving = { handover, from, port };
   return { address: current.address, from };
@@ -8525,7 +8527,6 @@ async function serve(request: Request): Promise<unknown> {
       } finally {
         change.password?.registration.free();
       }
-      homeNotice = "Your keys were changed. Every other device was signed out and deletes what it kept.";
       push();
       return null;
     }

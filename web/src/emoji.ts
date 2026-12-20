@@ -3,6 +3,7 @@
 // as a small image sealed with the message, so readers need nothing from
 // the server or from anyone else to show it.
 
+import { APP } from "./name";
 import type { CustomEmoji } from "./protocol";
 
 /// The emoji offered first when reacting or writing.
@@ -96,7 +97,7 @@ export async function shrink(
   try {
     bitmap = await createImageBitmap(file);
   } catch {
-    throw new Error("That file isn't an image ComVOIP can read.");
+    throw new Error(`That file isn't an image ${APP} can read.`);
   }
   const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));

@@ -1,10 +1,13 @@
-# ComVOIP
+# Hemstow
 
-ComVOIP is a self-hostable voice and text chat platform in which every
-message, file and call is end-to-end encrypted: the people who run a server
-can't read or hear what its members say. Anyone with a Linux machine and a
-domain name can run a server with one command, and one account can join any
-number of servers run by different people.
+A home for your people, kept private.
+
+Hemstow (formerly ComVOIP) is a self-hostable voice and text chat
+platform in which every message, file and call is end-to-end encrypted:
+the people who run a server can't read or hear what its members say.
+Anyone with a Linux machine and a domain name can run a server with one
+command, and one account can join any number of servers run by different
+people.
 
 It has a web app, a desktop app (Windows, macOS and Linux, built with
 Electron) and an Android app (built with Capacitor). The server, `comvoipd`,
@@ -115,8 +118,9 @@ up, file limits, and running several server processes.
     and choose a password (or **Use a passkey instead**). That server
     becomes your home. On a server whose owner turned on open sign-up,
     **Create an account** on its front page does the same with no invite.
-  - **Settings** (the gear beside your name) edits your profile and makes a
-    new recovery key.
+  - **Settings** (the gear beside your name, or your picture at the top on a
+    phone) edits your profile, lists your devices and makes a new
+    recovery key.
   - Already have an account on another server? On the invite page, enter
     your address (`you@your.server`); you join from your own server's app.
   - Add a friend by their address under **Home**; join more servers with
@@ -125,7 +129,7 @@ up, file limits, and running several server processes.
   link. **File › Open Invite Link…** adds another, and the **File** menu
   switches between servers. See [desktop/README.md](desktop/README.md).
 - **Android.** On first start, paste an invite link or your server's setup
-  link, or share an invite link to ComVOIP from another app. Long-press the
+  link, or share an invite link to Hemstow from another app. Long-press the
   app icon for **Servers and invites**. See
   [android/README.md](android/README.md).
 
@@ -143,6 +147,11 @@ The repository uses SHA-256 object names; Git 2.29 or later clones it:
 git clone https://github.com/commvnist/ComVOIP
 cd ComVOIP
 ```
+
+The repository, the server's program, settings and folders, and the names
+inside the protocol keep the old name; what is stored and signed depends
+on many of them. `web/scripts/kept.mjs` lists those and fails the web
+app's check when one changes.
 
 You need Rust 1.97 with `rustfmt`, `clippy` and the
 `wasm32-unknown-unknown` target, `wasm-bindgen-cli` at the version
@@ -264,7 +273,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-ComVOIP is free software, licensed under the GNU Affero General Public
+Hemstow is free software, licensed under the GNU Affero General Public
 License, version 3 or (at your option) any later version
 (`AGPL-3.0-or-later`). If you run a modified version for others over a
 network, you must offer them its source. See [LICENSE](LICENSE).

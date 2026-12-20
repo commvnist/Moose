@@ -3,7 +3,8 @@
   "productName": "ComVOIP",
   "desktopName": "comvoip.desktop",
   "version": "0.6.1",
-  "description": "ComVOIP for Windows, macOS and Linux",
+  "description": "Hemstow for Windows, macOS and Linux",
+  "homepage": "https://github.com/commvnist/ComVOIP",
   "license": "AGPL-3.0-or-later",
   "private": true,
   "type": "module",
@@ -12,7 +13,6 @@
     "web": "cd ../web && npm run wasm && VITE_COMVOIP_PACKAGED=1 npx --no-install vite build --outDir ../desktop/web --emptyOutDir",
     "start": "electron .",
     "check": "tsc -p .",
-    "icons": "node scripts/icons.mjs",
     "test": "node --test tests/*.test.js && playwright test --trace off",
     "dist": "npm run web && electron-builder"
   },

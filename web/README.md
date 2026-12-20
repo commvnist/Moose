@@ -1,4 +1,4 @@
-# ComVOIP web app
+# Hemstow web app
 
 The browser app: the invite page, one-step sign-up, the chat and calls. The client
 engine runs as WebAssembly in a worker that holds the keys; the page asks it

@@ -4,6 +4,7 @@
 // token, which the worker maps to a place's name (design 0011).
 
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { APP } from "./name";
 import type { Client, Notice } from "./client";
 import type { NotifyState, Screen, ServerTab, WakeLevel } from "./protocol";
 
@@ -75,7 +76,7 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
     const stop = client.onNotice((n: Notice) => {
       if (!supported || Notification.permission !== "granted") return;
       if (document.visibilityState === "visible" && document.hasFocus()) return;
-      const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/favicon.svg" });
+      const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/icon-192.png" });
       shown.onclick = () => {
         shown.close();
         open(client, n.place, n.conversation);
@@ -103,11 +104,11 @@ async function subscribe(client: Client) {
   const fail = (problem: string) =>
     client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
   if (!("serviceWorker" in navigator) || typeof PushManager === "undefined") {
-    return fail("This browser can't receive pushes, so notifications show only while ComVOIP is open.");
+    return fail(`This browser can't receive pushes, so notifications show only while ${APP} is open.`);
   }
   const registration = await navigator.serviceWorker.getRegistration("/");
   if (!registration) {
-    return fail("This copy of ComVOIP can't receive pushes, so notifications show only while it is open.");
+    return fail(`This copy of ${APP} can't receive pushes, so notifications show only while it is open.`);
   }
   try {
     const key = await client.request<string>({ op: "pushKey" });
@@ -125,7 +126,7 @@ async function subscribe(client: Client) {
     });
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
-    return fail(`The browser couldn't set up pushes (${why}), so notifications show only while ComVOIP is open.`);
+    return fail(`The browser couldn't set up pushes (${why}), so notifications show only while ${APP} is open.`);
   }
 }
 
@@ -166,7 +167,6 @@ export function NotificationSettings({ client }: { client: Client }) {
   const hint = !notify?.on && !blocked && supported;
   return (
     <>
-      <h3 className="dialog-section">Notifications</h3>
       <label className="toggle">
         <input
           type="checkbox"
@@ -190,7 +190,7 @@ export function NotificationSettings({ client }: { client: Client }) {
       )}
       {notify?.on && !blocked && notify.push && !notify.push.on && <p className="fine">{notify.push.problem}</p>}
       {notify?.on && !blocked && notify.push?.on && (
-        <p className="fine">They reach this device with ComVOIP closed too. Pushes carry no message text: it is read here once opened.</p>
+        <p className="fine">They reach this device with {APP} closed too. Pushes carry no message text: it is read here once opened.</p>
       )}
       {notify?.on && notify.push?.on && notify.refused.length > 0 && (
         <p className="fine">No pushes come from {notify.refused.join(", ")}: the server refused this device's push setting.</p>

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs a ComVOIP server, or updates one.
+# Installs a Hemstow server, or updates one.
 #
 #   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
 #   sudo sh /opt/comvoip/install.sh --update
@@ -37,7 +37,7 @@ SOURCE="${COMVOIP_SOURCE:-https://raw.githubusercontent.com/commvnist/ComVOIP/ma
 TLS="${COMVOIP_TLS:-public}"
 
 say() { printf '%s\n' "$*"; }
-fail() { printf 'ComVOIP: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'Hemstow: %s\n' "$*" >&2; exit 1; }
 
 compose() { (cd "$DIR" && docker compose "$@"); }
 
@@ -120,7 +120,7 @@ public_ip() {
     printf '%s' "$ip"
 }
 
-PORTS_NEEDED="ComVOIP needs ports 80 and 443 for HTTPS, and 7881 and UDP 7882 for calls"
+PORTS_NEEDED="Hemstow needs ports 80 and 443 for HTTPS, and 7881 and UDP 7882 for calls"
 
 # Calls need 7881 and UDP 7882 free: checked by holding them, as an
 # update that adds calls to a server installed without them does.
@@ -350,7 +350,7 @@ drop_unchanged_image() {
 # holds an image.
 rollback() { # rollback [<backup>]
     need_docker
-    [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
+    [ -f "$DIR/.env" ] || fail "No Hemstow server is installed in $DIR."
     if [ -n "${1:-}" ]; then
         last="$(basename "$1")"
         backups | grep -qxF "$last" \
@@ -412,7 +412,7 @@ rollback() { # rollback [<backup>]
 main() {
     case "${1:-}" in
         "" | -h | --help)
-            say "Usage: install.sh <domain>    install a ComVOIP server at https://<domain>"
+            say "Usage: install.sh <domain>    install a Hemstow server at https://<domain>"
             say "       install.sh --update    back up, then update an installed server"
             say "       install.sh --rollback [<backup>]"
             say "                              go back to the server image the last update replaced,"
@@ -421,7 +421,7 @@ main() {
             ;;
         --update)
             need_docker
-            [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
+            [ -f "$DIR/.env" ] || fail "No Hemstow server is installed in $DIR."
             # A server installed before calls holds nothing on their ports yet.
             [ -n "$(compose ps -q livekit 2>/dev/null)" ] || check_call_ports
             # Compose needs every setting compose.yaml requires, also to
