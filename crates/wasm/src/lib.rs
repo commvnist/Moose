@@ -2104,8 +2104,8 @@ fn emoji_json(e: &pb::CustomEmoji) -> Value {
     json!({"name": e.name, "type": e.r#type, "image": b64(&e.image)})
 }
 
-/// A JSON array of `{blob, readSecret, key, name, type, size}`, bytes
-/// base64url; null or absent is none.
+/// A JSON array of `{blob, readSecret, key, name, type, size, paddedSize?,
+/// width?, height?}`, bytes base64url; null or absent is none.
 fn attachments_of(list: &Value) -> Result<Vec<pb::Attachment>, JsError> {
     let field = |a: &Value, name: &str| -> Result<Vec<u8>, JsError> {
         unb64(
@@ -2125,6 +2125,8 @@ fn attachments_of(list: &Value) -> Result<Vec<pb::Attachment>, JsError> {
                 r#type: a["type"].as_str().unwrap_or_default().to_owned(),
                 size: a["size"].as_f64().unwrap_or_default() as u64,
                 padded_size: a["paddedSize"].as_f64().unwrap_or_default() as u64,
+                width: a["width"].as_f64().unwrap_or_default() as u32,
+                height: a["height"].as_f64().unwrap_or_default() as u32,
             })
         })
         .collect()
@@ -2198,6 +2200,8 @@ fn event_json(event: &Event) -> Value {
                 "type": a.r#type,
                 "size": a.size,
                 "paddedSize": a.padded_size,
+                "width": a.width,
+                "height": a.height,
             })).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
             "ref": b64(&m.reference),
@@ -2300,8 +2304,12 @@ fn event_json(event: &Event) -> Value {
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }
-        Event::Failed { channel, message } => {
-            json!({"type": "failed", "channel": channel, "message": message})
+        Event::Failed {
+            channel,
+            message,
+            text,
+        } => {
+            json!({"type": "failed", "channel": channel, "message": message, "text": text})
         }
         Event::AdmissionRefused { message } => {
             json!({"type": "admissionRefused", "message": message})

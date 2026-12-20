@@ -335,9 +335,12 @@ pub enum Event {
     /// found the server already set up.
     AdmissionRefused { message: String },
     /// Something failed that the person should know of, with what to do.
+    /// `text` is the words of a message given up, which won't be sent;
+    /// `None` where no message was.
     Failed {
         channel: Option<Id>,
         message: String,
+        text: Option<String>,
     },
     /// Something about the community's state the person should know of.
     Notice(Notice),
@@ -3030,8 +3033,21 @@ impl Engine {
     fn give_up_text(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
         self.give_up_files(text);
         if text.relay.is_none() {
-            self.fail(Some(channel), why);
+            self.unsent(channel, text, why);
         }
+    }
+
+    /// Says that a queued text won't be sent; a reaction or an edit is no
+    /// message of its own, so only why is said.
+    fn unsent(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
+        self.events.push(Event::Failed {
+            channel: Some(channel),
+            message: why.into(),
+            text: match &text.content.kind {
+                Some(pb::content::Kind::Text(t)) => Some(t.body.clone()),
+                _ => None,
+            },
+        });
     }
 
     /// Asks the server to take an upload of `size` sealed bytes for
@@ -3512,6 +3528,7 @@ impl Engine {
         self.events.push(Event::Failed {
             channel,
             message: message.into(),
+            text: None,
         });
     }
 
@@ -6183,7 +6200,7 @@ impl Engine {
         }
         for (id, text) in failed {
             self.give_up_files(&text);
-            self.fail(Some(id), HIDING);
+            self.unsent(id, &text, HIDING);
         }
     }
 
@@ -9003,7 +9020,7 @@ mod tests {
         e.tick(T0 + 6_000);
         let told = refuse(&mut e, T0 + 6_000);
         assert!(
-            matches!(&told[..], [Event::Failed { channel: None, message }] if message.contains("Not there yet.")),
+            matches!(&told[..], [Event::Failed { channel: None, message, .. }] if message.contains("Not there yet.")),
             "{told:?}"
         );
         assert_eq!(e.next_wakeup(), Some(T0 + 14_000));

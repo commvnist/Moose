@@ -235,6 +235,12 @@ message Attachment {
   // before sealing. Readers fetch the sealed length of this and keep the
   // first `size` bytes. Any other value is refused.
   uint64 padded_size = 7;
+  // A picture's or video's width and height in pixels as the sender's app
+  // saw them, so a reader keeps its place free before fetching it; 0 for a
+  // file without any, or one not measured. Nothing checks them: a reader
+  // takes them for a shape to keep free, never for the file's own.
+  uint32 width = 8;
+  uint32 height = 9;
 }
 
 // Sent by a device new to a group: asks a member to hand over the epoch

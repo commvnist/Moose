@@ -1862,7 +1862,7 @@ async fn files_sent_with_a_message_reach_another_member_sealed() {
         name: "notes.bin".into(),
         r#type: "application/octet-stream".into(),
         size: plain.len() as u64,
-        padded_size: 0,
+        ..Default::default()
     };
     owner_peer
         .engine
@@ -1961,7 +1961,7 @@ async fn a_refused_send_gives_up_only_its_own_files() {
         name: "f.txt".into(),
         r#type: "text/plain".into(),
         size: 15,
-        padded_size: 0,
+        ..Default::default()
     };
     let now = now_ms();
     owner_peer
@@ -6675,7 +6675,7 @@ async fn automod_and_slow_mode_stop_a_text_before_it_is_sent_and_automod_hides_o
     let head = owner_peer.engine.community().unwrap().head_sequence + 2;
     alongside(&mut owner_peer, bob_peer.at_head(head)).await;
 
-    let failed = |e: &Event, what: &str| matches!(e, Event::Failed { channel: Some(c), message } if *c == general && message.contains(what));
+    let failed = |e: &Event, what: &str| matches!(e, Event::Failed { channel: Some(c), message, .. } if *c == general && message.contains(what));
     bob_peer
         .engine
         .send_text(general, "darn it", bob_peer.clock());
@@ -6759,7 +6759,7 @@ async fn a_forum_posts_title_is_judged_by_automod_and_reported_and_a_thread_repl
         .engine
         .send_placed(forum, None, "darn again", "clean", vec![], bob_peer.clock());
     bob_peer
-        .until(|e| matches!(e, Event::Failed { channel: Some(c), message } if *c == forum && message.contains("No swearing")))
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), message, .. } if *c == forum && message.contains("No swearing")))
         .await;
 
     // A member reading the forum later sees the post held by its title.
