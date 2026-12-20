@@ -8517,22 +8517,59 @@ mod tests {
 
     #[test]
     fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
-        use comvoip_core::identity::issue_device_certificate;
-        use comvoip_core::keys::Purpose;
+        use comvoip_core::address::Address;
+        use comvoip_core::community::{invite_code_hash, sign_entry};
+        use comvoip_core::identity::{
+            DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+        };
+        use comvoip_core::keys::{Purpose, SigningKey};
         use comvoip_core::report;
         let built = comvoip_core::community::benchmark_log(3, 10).unwrap();
+        // The author joins last, with a device whose key is known here.
+        let (author, device) = (SigningKey::generate(), &SigningKey::generate());
+        let (mut log, mut state) = (built.log.clone(), built.state.clone());
+        let mut add = |by: &SigningKey, change| {
+            let at = built.state.members[&built.newcomer.public()].joined_at + 1;
+            let head = Some(state.head_hash);
+            let entry = sign_entry(by, state.head_sequence + 1, head, at, change);
+            state.apply(&entry).unwrap();
+            log.push(entry);
+        };
+        let code = b"a code for the author".to_vec();
+        add(
+            &built.owner,
+            pb::community_entry::Change::CreateInvite(pb::CreateInvite {
+                code_hash: invite_code_hash(&code).to_vec(),
+                ..Default::default()
+            }),
+        );
+        let document = DocumentContent {
+            recovery: RecoveryKey::generate().public(),
+            address: Address::parse("author@home.example").unwrap(),
+            display_name: "Author".into(),
+            devices: vec![issue_device_certificate(&author, device.public(), "", 1)],
+            revoked: vec![],
+            version: 1,
+        };
+        add(
+            &author,
+            pb::community_entry::Change::Join(pb::Join {
+                invite_code: code,
+                identity_document: Some(sign_document(&author, &document)),
+                ..Default::default()
+            }),
+        );
         let state = pb::ClientState {
             identity_seed: built.newcomer.to_seed().to_vec(),
             device_seed: built.newcomer_device.to_seed().to_vec(),
             document: Some(built.newcomer_document.clone()),
             certificate: Some(built.newcomer_certificate.clone()),
-            log: built.log.clone(),
+            log,
             ..Default::default()
         }
         .encode_to_vec();
         let mut engine = Engine::restore(&state, "chat.example").unwrap();
         let channel = *built.state.channels.keys().next().unwrap();
-        let device = &built.newcomer_device;
         let body = pb::SealedBody {
             group_id: channel.to_be_bytes().to_vec(),
             epoch: 3,
@@ -8546,17 +8583,18 @@ mod tests {
             ..Default::default()
         };
         let signed = device.sign(Purpose::Message, body.encode_to_vec());
-        // The same body the member's device signed, under its own
+        // The same body the author's device signed, under its own
         // certificate, under one a stranger issued for that device, and
         // under one another member issued for it.
-        let stranger = comvoip_core::keys::SigningKey::generate();
-        let report_of = |id: u64, by: &comvoip_core::keys::SigningKey| {
+        let stranger = SigningKey::generate();
+        let report_of = |id: u64, by: &SigningKey| {
             let sealed = pb::Sealed {
                 body: Some(signed.clone()),
                 device_certificate: Some(issue_device_certificate(by, device.public(), "", 1)),
                 padding: Vec::new(),
             };
-            let (_, seal_key) = report::verify_report_key(&report::report_key(device)).unwrap();
+            let (_, seal_key) =
+                report::verify_report_key(&report::report_key(&built.newcomer_device)).unwrap();
             pb::Report {
                 id,
                 channel,
@@ -8581,7 +8619,7 @@ mod tests {
         };
         engine.events.clear();
         engine.reports(vec![
-            report_of(1, &built.newcomer),
+            report_of(1, &author),
             report_of(2, &stranger),
             report_of(3, &built.owner),
         ]);
@@ -8594,11 +8632,7 @@ mod tests {
             .collect();
         assert_eq!(
             shown,
-            [
-                (Some(built.newcomer.public()), false),
-                (None, true),
-                (None, true)
-            ]
+            [(Some(author.public()), false), (None, true), (None, true)]
         );
     }
 
