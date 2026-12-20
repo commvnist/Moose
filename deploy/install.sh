@@ -173,6 +173,12 @@ tidy_up() {
     fi
 }
 
+# Sets what a failure says as long as nothing was changed.
+untouched() {
+    SAFE="Nothing was changed."
+    ! is_healthy "$(container comvoipd)" || SAFE="Nothing was changed, and your server runs on as it was."
+}
+
 need_server() {
     [ -f "$DIR/.env" ] || fail "No server is installed in $DIR. To install one: sudo sh install.sh chat.example.org, with your own domain."
 }
@@ -259,10 +265,10 @@ free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4
 
 # Points out names in .env that aren't settings: a misspelt one does
 # nothing, and nothing else would say so.
-name_unknown_settings() {
+name_unknown_settings() { # name_unknown_settings <the folder .env is in>
     local known name plain meant k
-    known="$(grep -ho '\${COMVOIP_[A-Z_]*' "$NEXT"/*.yaml | cut -c 3- | sort -u)"
-    sed -n 's/^\(COMVOIP_[A-Za-z0-9_]*\)=.*/\1/p' "$NEXT/.env" | sort -u | while read -r name; do
+    known="$(grep -ho '\${COMVOIP_[A-Z_]*' "$1"/*.yaml | cut -c 3- | sort -u)"
+    sed -n 's/^\(COMVOIP_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
         ! printf '%s\n' "$known" | grep -qx "$name" || continue
         plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
         meant="$(printf '%s\n' "$known" | while read -r k; do
@@ -1017,7 +1023,7 @@ show_claim_link() { # show_claim_link <domain>
         *) fail "The server runs but couldn't make a setup link. $(last_line < "$LOG")" ;;
     esac
     say ""
-    say "To look after it: sudo moose update | backup | restore | rollback | set"
+    say "To look after it: sudo moose doctor | update | backup | restore | set | logs"
 }
 
 # Copies what the server runs from now into next/, to be changed there.
@@ -1077,8 +1083,8 @@ is_held() { [ -f "$DIR/.held" ] && [ ! -f "$NEXT/.newest" ]; }
 
 update() { # update [--newest]
     local domain f label was new done_text
-    SAFE="Nothing was changed, and your server runs on as it was."
     begin
+    untouched
     need_server
     read_tls
     domain="$(setting COMVOIP_DOMAIN)"
@@ -1118,7 +1124,7 @@ update() { # update [--newest]
     else
         ok "Newest version: $new"
     fi
-    name_unknown_settings
+    name_unknown_settings "$NEXT"
     if differs; then
         apply_next "$domain" "The update to $new"
         done_text="Updated: $was → $new"
@@ -1166,8 +1172,8 @@ rollback() { # rollback [<backup>] [--with-data] [--yes]
     for a in "$@"; do
         case "$a" in --with-data) with_data=1 ;; --yes) yes=1 ;; *) from="$(basename "$a")" ;; esac
     done
-    SAFE="Nothing was changed, and your server runs on as it was."
     begin
+    untouched
     need_server
     read_tls
     domain="$(setting COMVOIP_DOMAIN)"
@@ -1207,8 +1213,8 @@ no_such_backup() {
 
 # backup: takes one now. The nightly one waits for a change under way.
 back_up() { # back_up [--nightly]
-    SAFE="Your server runs on as it was."
     if [ "${1:-}" = --nightly ]; then begin 3600; else begin; fi
+    untouched
     need_server
     need_database
     doing "Backing up the database and members' files"
@@ -1295,7 +1301,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check]
     else
         installed="$(setting COMVOIP_DOMAIN)"
         [ "$domain" = "$installed" ] || fail "This backup is of $domain, and the server here is $installed. $SAFE"
-        SAFE="Nothing was changed, and your server runs on as it was."
+        untouched
         read_tls
         keep_domain "$domain"
         prepare_next
@@ -1463,8 +1469,8 @@ change_settings() {
         done
         return
     fi
-    SAFE="Nothing was changed, and your server runs on as it was."
     begin
+    untouched
     read_tls
     domain="$(setting COMVOIP_DOMAIN)"
     keep_domain "$domain"
@@ -1492,7 +1498,7 @@ change_settings() {
     done
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
-    name_unknown_settings
+    name_unknown_settings "$NEXT"
     if differs; then
         apply_next "$domain" "The change"
         ok "The server runs with the new value of $changed"
@@ -1503,6 +1509,233 @@ change_settings() {
     fi
     add_command
 }
+
+# start: runs the server as it is, after it or a part of it stopped.
+start() {
+    local domain
+    begin
+    need_server
+    read_tls
+    domain="$(setting COMVOIP_DOMAIN)"
+    need_database
+    SAFE="Messages and files are untouched. What's wrong: sudo moose doctor"
+    doing "Starting the server"
+    start_stack || fail "The server didn't start. $(why_not) $SAFE"
+    ok "The server runs"
+    wait_https "$domain" 30 || :
+    say_https "$domain"
+}
+
+# ---- Looking the server over ----
+
+# doctor: one line for each part, with what to do where one needs it. It
+# changes nothing, and prints no secret and nobody's address, so an owner
+# can show what it says to someone who helps.
+doctor() {
+    need_tools
+    need_server
+    read_tls
+    WRONG=0 ASIDE=0
+    say "How $(setting COMVOIP_DOMAIN) is doing:"
+    say ""
+    flock -n "$DIR/.lock" true || attention "An update, backup or change is running now, so some of this may be about to change"
+    look_at_change
+    look_at_parts
+    look_at_server
+    look_at_https "$(setting COMVOIP_DOMAIN)"
+    look_at_disk
+    look_at_memory
+    look_at_clock
+    look_at_backups
+    look_at_settings
+    say ""
+    if [ "$WRONG" -gt 0 ]; then
+        say "$WRONG thing$(s_if "$WRONG") need$([ "$WRONG" != 1 ] || printf s) mending: see the line$(s_if "$WRONG") with ✗."
+        exit 1
+    elif [ "$ASIDE" -gt 0 ]; then
+        say "The server works. $ASIDE line$(s_if "$ASIDE") with ! $([ "$ASIDE" = 1 ] && echo is || echo are) worth a look."
+    else
+        say "Everything works. Only a call can tell whether calls get through from outside:"
+        say "make one from a phone off your Wi-Fi."
+    fi
+}
+s_if() { [ "$1" = 1 ] || printf s; }
+
+wrong() { # wrong <what is wrong> <what to do>
+    WRONG=$((WRONG + 1))
+    say " ✗ $1"
+    say "     $2"
+}
+attention() { # attention <what> [<what to do>]
+    ASIDE=$((ASIDE + 1))
+    say " ! $1"
+    [ -z "${2:-}" ] || say "     $2"
+}
+
+look_at_change() {
+    flock -n "$DIR/.lock" true || return 0
+    [ ! -f "$DIR/.changing" ] && [ ! -f "$DIR/.restoring" ] \
+        || wrong "A change was cut off half way" "To put back what ran before it: sudo moose start"
+}
+
+# Docker's side: each of the five containers.
+look_at_parts() {
+    local s c what well
+    well=0
+    for s in postgres:database valkey:"link between server processes" livekit:"call server" comvoipd:server caddy:"web server (HTTPS)"; do
+        what="${s#*:}" s="${s%%:*}"
+        c="$(container "$s")"
+        if [ -z "$c" ]; then
+            wrong "The $what isn't there (Docker has no container for $s)" "To make it again: sudo moose start"
+        elif [ "$(docker inspect -f '{{.State.Status}}' "$c")" != running ]; then
+            wrong "The $what doesn't run ($s: $(docker ps -a --filter "id=$c" --format '{{.Status}}'))" "To start it: sudo moose start. Why it stopped: sudo moose logs $s"
+        elif ! is_healthy "$c"; then
+            wrong "The $what runs but isn't well ($s)" "If it stays so for a minute: sudo moose logs $s"
+        else
+            well=$((well + 1))
+        fi
+    done
+    [ "$well" != 5 ] || ok "All five parts run: database, process link, call server, server, web server"
+}
+
+# The server's side: what it finds when it uses each of them.
+look_at_server() {
+    local c said name value errors
+    c="$(container comvoipd)"
+    [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
+    said="$(docker exec "$c" comvoipd status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
+    case "$said" in
+        *'unknown command'*)
+            attention "This version ($(version_of "$(image_of comvoipd)")) can't say how its database and calls are" "0.6.1 and later can: sudo moose update"
+            return ;;
+    esac
+    value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
+    if is_held; then attention "It runs $value and stays on it, since a rollback" "For the newest version: sudo moose update --newest"
+    else ok "It runs version $value. To see if there's a newer one: sudo moose update"; fi
+    for name in database valkey calls; do
+        value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
+        case "$name/$value" in
+            database/ok*) ok "The database answers: ${value#ok, }" ;;
+            # One that doesn't run has its line already.
+            database/*) ! is_healthy "$(container postgres)" || wrong "The database doesn't answer: ${value:-$(printf '%s\n' "$said" | last_line)}" "See sudo moose logs postgres. If the disk is full, free some space first." ;;
+            calls/ok) ok "The call server answers" ;;
+            calls/off) attention "Calls aren't set up" "To add them: sudo moose update" ;;
+            calls/*) ! is_healthy "$(container livekit)" || wrong "Calls don't work, messages do: $value" "See: sudo moose logs livekit" ;;
+            valkey/failed*) ! is_healthy "$(container valkey)" || wrong "The server processes can't reach each other: $value" "See: sudo moose logs valkey" ;;
+        esac
+    done
+    errors="$(docker logs --since 24h "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -c ' ERROR ' || :)"
+    [ "${errors:-0}" = 0 ] || attention "The server logged $errors error$(s_if "$errors") in the last 24 hours" "To read them: sudo moose logs | grep ERROR"
+}
+
+look_at_https() { # look_at_https <domain>
+    local until_then days
+    https_now "$1"
+    case "$HTTPS" in
+        yes) ok "https://$1 works" ;;
+        here) attention "HTTPS works on this machine, but https://$1 couldn't be reached from here" "Some routers don't let a machine use its own name. Open it on a phone off your Wi-Fi." ;;
+        no)
+            case "$HTTPS_SAID" in
+                *'error: 50'* | *'0 bytes received'*) wrong "https://$1 answers, but the server behind it can't serve" "What's wrong is above, or in: sudo moose logs"; return ;;
+            esac
+            wrong "https://$1 doesn't work: $(why_no_https)" "Check that $1 points at this machine, and that ports 80 and 443 are open to it. More: sudo moose logs caddy"
+            return ;;
+    esac
+    [ "$TLS" != internal ] || return 0
+    until_then="$(curl -sSkvo /dev/null --max-time 5 --resolve "$1:443:127.0.0.1" "https://$1/healthz" 2>&1 | sed -n 's/^\* *expire date: //p')"
+    days=$((($(date -d "${until_then:-now}" +%s 2>/dev/null || date +%s) - $(date +%s)) / 86400))
+    if [ -z "$until_then" ]; then return 0
+    elif [ "$days" -ge 14 ]; then ok "Its certificate is good for $days more days, and renews itself"
+    else attention "Its certificate ends in $days days and should have renewed itself by now" "Port 80 or 443 may be closed from outside. See: sudo moose logs caddy"; fi
+}
+
+look_at_disk() {
+    local folder line used free seen
+    seen=""
+    for folder in "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR/backups"; do
+        line="$(df -Pk "$folder" 2>/dev/null | awk 'NR == 2 { sub("%", "", $5); print $5, $4, $1 }')"
+        [ -n "$line" ] && [ "${line##* }" != "$seen" ] || continue
+        seen="${line##* }" used="${line%% *}" free="${line#* }"
+        free="$((${free%% *} / 1048576)) GB free"
+        if [ "$used" -ge 90 ]; then
+            wrong "The disk with $folder is $used% full, $free. Once it's full, nobody can send" "Use a bigger disk or free some space. What takes most: sudo du -xh --max-depth=3 / | sort -h | tail"
+        elif [ "$used" -ge 80 ]; then
+            attention "The disk with $folder is $used% full, $free" "Plan for a bigger one. Once it's full, nobody can send."
+        else
+            ok "The disk has room: $used% used, $free"
+        fi
+    done
+}
+
+look_at_memory() {
+    local total free
+    total="$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)"
+    free="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)"
+    if [ "$free" -lt 150 ]; then attention "Memory is short: $free of $total MB left" "See what uses it with: top. The server itself needs about 200 MB when it's quiet."
+    else ok "Memory: $free of $total MB left"; fi
+}
+
+# A server whose clock is wrong turns people away, saying theirs is. Asked
+# is the registry that updates come from.
+look_at_clock() {
+    local theirs off
+    theirs="$(curl -skI --max-time 5 https://ghcr.io/v2/ 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -n 1)"
+    if [ -n "$theirs" ] && off=$(($(date +%s) - $(date -d "$theirs" +%s))); then
+        off="${off#-}"
+        if [ "$off" -le 30 ]; then ok "The clock is right"
+        else wrong "This machine's clock is $off seconds off. From 5 minutes on, people can't join or change anything" "Have it set itself: sudo timedatectl set-ntp true"; fi
+    elif [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then ok "The clock sets itself"
+    else attention "Whether the clock is right couldn't be checked; it says $(date)" "If that's wrong: sudo timedatectl set-ntp true"; fi
+}
+
+look_at_backups() {
+    local last age
+    last="$(backups | tail -n 1)"
+    if [ -z "$last" ]; then
+        wrong "There's no backup" "Make one: sudo moose backup"
+        return
+    fi
+    age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
+    if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo moose backup. It says why if it can't."
+    else ok "The last backup is from $(backup_time "$DIR/backups/$last"). $(backups | wc -l) are kept, on this machine"; fi
+}
+
+look_at_settings() {
+    local said
+    if [ "$(stat -c %a "$DIR/.env")" != 600 ]; then attention "Others on this machine can read the server's secrets in $DIR/.env" "Close it: sudo chmod 600 $DIR/.env"; fi
+    said="$(name_unknown_settings "$DIR")"
+    [ -z "$said" ] || { ASIDE=$((ASIDE + $(printf '%s\n' "$said" | wc -l))); say "$said"; }
+    if ! said="$(compose run --rm --no-deps -T comvoipd check-config 2>&1)"; then
+        case "$said" in *'unknown command'*) return 0 ;; esac
+        wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)" "Change them with sudo moose set"
+    fi
+}
+
+# logs: what a part of the server wrote.
+logs() { # logs [-f] [<part>]
+    local a follow part c
+    need_tools
+    need_server
+    follow="" part=comvoipd
+    for a in "$@"; do
+        case "$a" in
+            -f | --follow) follow=-f ;;
+            server) part=comvoipd ;;
+            database) part=postgres ;;
+            calls) part=livekit ;;
+            https) part=caddy ;;
+            comvoipd | postgres | livekit | caddy | valkey) part="$a" ;;
+            *) fail "There are logs of: server, calls, database, https. For example: sudo moose logs calls" ;;
+        esac
+    done
+    c="$(container "$part")"
+    [ -n "$c" ] || fail "Docker has no container for $part. To make it again: sudo moose start"
+    trap - INT PIPE
+    # shellcheck disable=SC2086 # $follow is one option or none
+    docker logs --since 48h $follow "$c" 2>&1
+}
+
+# ---- Taking it down ----
 
 # Takes the server off this machine. Its data stays unless told otherwise
 # and the domain is typed in full.
@@ -1546,6 +1779,7 @@ usage() {
     say "           --skip-dns-check                   although this machine can't reach it there"
     say ""
     say "Once installed:"
+    say "  sudo moose doctor              see how the server is doing, and what to mend"
     say "  sudo moose update              back up, then update; goes back by itself if it fails"
     say "  sudo moose update --newest     the same, after a rollback"
     say "  sudo moose rollback [<backup>] go back to the version before, keeping messages as they are"
@@ -1554,6 +1788,9 @@ usage() {
     say "                                   put a backup's messages and accounts back, here or on"
     say "                                   a new machine"
     say "  sudo moose set [NAME=value]    list or change settings"
+    say "  sudo moose start               start it, after it or a part of it stopped"
+    say "  sudo moose logs [-f] [server | calls | database | https]"
+    say "                                   what it wrote in the last 2 days (-f: and go on)"
     say "  sudo moose uninstall           stop it and keep its data (--delete-data deletes it)"
 }
 
@@ -1574,6 +1811,9 @@ main() {
         backup) back_up "$@" ;;
         restore) restore "$@" ;;
         set) change_settings "$@" ;;
+        start) start ;;
+        doctor) doctor ;;
+        logs) logs "$@" ;;
         uninstall) uninstall "$@" ;;
         *)
             [ "${1:-}" != --skip-dns-check ] || SKIP_DNS_CHECK=1

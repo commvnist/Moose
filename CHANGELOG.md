@@ -86,6 +86,15 @@ doesn't exist.
   server up again from it on a new one. It says what would be lost before it
   asks, backs up what there is first, and goes back by itself if the server
   doesn't start.
+- **`moose doctor` says how your server is doing,** one line for each part:
+  its name and certificate, database, calls, disk, memory, clock, backups and
+  settings, with what to do where one needs it. It prints no secrets and no
+  members' addresses, so you can show it to someone who helps.
+- **`moose logs` shows what the server wrote,** or its calls, database or
+  HTTPS part, and `moose start` starts what stopped.
+- **The server logs trouble before members meet it:** a disk 80% and 90%
+  full, and calls that don't work, once when it starts and once when it ends.
+  `/healthz` still says only whether the server can serve.
 
 ### Changed
 

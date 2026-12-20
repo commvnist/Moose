@@ -36,11 +36,14 @@ The installer adds the command `moose`, which runs the script kept at
 
 | Type | To |
 |---|---|
+| `sudo moose doctor` | see how the server is doing, and what to mend |
 | `sudo moose update` | get the newest version |
 | `sudo moose rollback` | go back to the version before |
 | `sudo moose backup` | back up now; it also happens each night |
 | `sudo moose restore` | put a backup back, here or on a new machine |
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
+| `sudo moose start` | start the server, after it or a part of it stopped |
+| `sudo moose logs` | read what the server wrote in the last 2 days |
 | `sudo moose uninstall` | stop the server and keep its data |
 
 A server installed with 0.6.0 or earlier gets the command on its second
@@ -112,8 +115,7 @@ Whoever can read a copy can't read messages or files, which are end-to-end
 encrypted, but can see who is in what and when they wrote, and can pretend
 to be your server. Keep it where only you can read it.
 
-To check that nightly backups run, look at the newest folder's name with
-`sudo ls /opt/comvoip/backups`. To turn them off:
+`sudo moose doctor` says when the last one was made. To turn them off:
 `sudo systemctl disable --now moose-backup.timer`.
 
 ## Putting a backup back
