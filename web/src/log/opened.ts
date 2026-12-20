@@ -12,18 +12,20 @@ export interface FileRef {
   index: number;
 }
 
-/// Pictures opened, newest last: their object URLs, kept so a message shown
-/// again doesn't fetch its picture again. Past `OPENED_MAX`, the oldest no
-/// picture shows and that has opened are let go.
+/// Files opened, newest last: their object URLs, kept so a message shown
+/// again doesn't fetch its picture again. Past `OPENED_MAX` or `OPENED_BYTES`,
+/// the oldest no picture shows and that has opened are let go.
 interface Opened {
   url: Promise<string>;
   /// Once it has opened, to show it with the row.
   now: string | null;
   users: number;
-  settled: boolean;
+  /// Its bytes once opened, or null.
+  size: number | null;
 }
 const opened = new Map<string, Opened>();
 const OPENED_MAX = 40;
+const OPENED_BYTES = 64_000_000;
 
 const nameOf = (at: FileRef) => `${at.where}|${at.channel}|${at.message}|${at.index}`;
 
@@ -43,12 +45,15 @@ export function takeOpened(at: FileRef): { url: Promise<string>; release(): void
   if (entry) {
     opened.delete(key);
   } else {
-    const made = fetchFile(at).then((b) => URL.createObjectURL(b));
-    const fresh: Opened = { url: made, now: null, users: 0, settled: false };
+    const made = fetchFile(at).then((b) => {
+      fresh.size = b.size;
+      return URL.createObjectURL(b);
+    });
+    const fresh: Opened = { url: made, now: null, users: 0, size: null };
     made.then(
       (url) => {
-        fresh.settled = true;
         fresh.now = url;
+        letGo();
       },
       // A failure is tried again next time.
       () => opened.get(key) === fresh && opened.delete(key),
@@ -57,14 +62,27 @@ export function takeOpened(at: FileRef): { url: Promise<string>; release(): void
   }
   opened.set(key, entry);
   entry.users += 1;
-  for (const [old, e] of opened) {
-    if (opened.size <= OPENED_MAX) break;
-    if (e.users > 0 || !e.settled) continue;
-    opened.delete(old);
-    void e.url.then((u) => URL.revokeObjectURL(u));
-  }
+  letGo();
   const taken = entry;
-  return { url: taken.url, release: () => (taken.users -= 1) };
+  return {
+    url: taken.url,
+    release: () => {
+      taken.users -= 1;
+      letGo();
+    },
+  };
+}
+
+function letGo() {
+  let bytes = 0;
+  for (const e of opened.values()) bytes += e.size ?? 0;
+  for (const [old, e] of opened) {
+    if (opened.size <= OPENED_MAX && bytes <= OPENED_BYTES) break;
+    if (e.users > 0 || e.now === null) continue;
+    opened.delete(old);
+    bytes -= e.size ?? 0;
+    URL.revokeObjectURL(e.now);
+  }
 }
 
 export function sizeText(bytes: number): string {
