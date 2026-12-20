@@ -141,6 +141,14 @@ doesn't exist.
   nothing of theirs notifies you. They aren't told. It holds on all your
   devices; the list is under Settings › Blocked, which also says what
   blocking can't do.
+- **Mute a channel, conversation or community,** for 1 hour, 8 hours or
+  until you unmute it, and choose what a channel or group notifies you of.
+  Right-click it, press and hold it, press Shift F10 on it, or use the bell
+  at the top. It holds on all your devices, as the level of each community
+  under Settings › Notifications now does. While the app is closed, a
+  channel notifies as its community does.
+- **Answers in your threads notify you:** those you started or wrote in.
+  The bell in a thread turns it on or off there.
 
 ### Changed
 

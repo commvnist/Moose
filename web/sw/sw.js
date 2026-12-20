@@ -160,6 +160,8 @@ async function showPush(event) {
     icon: "/icon-192.png",
     // Android keeps only its shape, for the bar at the top of the screen.
     badge: "/badge.png",
+    // Muted for a time: listed, as a push must show something, but unheard.
+    silent: where?.until > Date.now(),
     data: where ? { place: where.place, conversation: where.conversation } : null,
   });
 }

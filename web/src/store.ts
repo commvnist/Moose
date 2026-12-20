@@ -9,6 +9,7 @@
 // is kept only wrapped, under a key a PIN or passphrase gives (through
 // Argon2id), so a copy opens nothing without it (docs/design/0003).
 
+import type { PlaceEntry } from "./levels";
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Request } from "./protocol";
 import { emptied } from "./deletions";
 import { plain } from "./markdown";
@@ -230,6 +231,10 @@ export interface Saved {
   friends: FriendEntry[];
   verified: VerifiedEntry[];
   blocked: BlockedEntry[];
+  /// What each place notifies of.
+  places: PlaceEntry[];
+  /// The threads this account wrote in, as `threadPlace`, newest last.
+  inThreads?: string[];
   /// Key changes of friends and verified people, shown until
   /// acknowledged and kept a while after, so each is noted once.
   keyNotices: KeyNotice[];
@@ -289,6 +294,8 @@ export interface Saved {
 
 /// This device's notification settings, and the wake tokens it gave each
 /// server or conversation (base64url), by host or conversation key.
+/// `levels` are those chosen before the account kept them (`places`), and
+/// count where it holds none.
 export interface SavedNotify {
   on: boolean;
   text: boolean;
@@ -327,6 +334,7 @@ export function socialDefaults() {
     friends: [] as FriendEntry[],
     verified: [] as VerifiedEntry[],
     blocked: [] as BlockedEntry[],
+    places: [] as PlaceEntry[],
     keyNotices: [] as KeyNotice[],
     conversations: [] as ConversationEntry[],
     spaces: {} as Record<string, SavedSpace>,

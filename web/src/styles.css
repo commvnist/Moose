@@ -301,6 +301,85 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   font-weight: var(--strong);
 }
 
+/* Muted: it stands back, and says nothing is new but who mentions you. */
+.channel.quiet:not(.active) > :is(.sigil, .avatar) {
+  opacity: 0.6;
+}
+
+.home-view .channel.quiet .count {
+  background: var(--hover);
+  color: var(--muted);
+}
+
+.muted-mark {
+  display: flex;
+  color: var(--muted);
+}
+
+.channel > .channel-name ~ .muted-mark {
+  margin-left: auto;
+}
+
+.channel > .count ~ .muted-mark {
+  margin-left: 0;
+}
+
+.popover.place-menu {
+  width: 17rem;
+  padding: var(--space-12);
+}
+
+.place-menu:popover-open {
+  display: grid;
+  gap: var(--space-12);
+}
+
+.place-menu h3,
+.place-menu .fine {
+  margin: 0;
+}
+
+.place-menu h3 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-menu .mute-for {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-8);
+}
+
+.place-menu .mute-for > :is(strong, :last-child) {
+  grid-column: 1 / -1;
+}
+
+.place-menu fieldset {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.place-menu fieldset > label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-4) 0;
+  font-weight: var(--regular);
+}
+
+.place-menu legend {
+  padding: 0 0 var(--space-4);
+  color: var(--text);
+  font-weight: var(--strong);
+}
+
+.place-menu fieldset small {
+  display: block;
+}
+
 .count {
   margin-left: auto;
   min-width: var(--space-16);

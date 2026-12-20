@@ -3,6 +3,7 @@
 // page can obtain and which it hands straight to the worker.
 
 import type { Change } from "./changes";
+import type { PlaceEntry } from "./levels";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
@@ -29,6 +30,8 @@ export interface Handover {
   verified?: VerifiedEntry[];
   /// Absent from a page of a release before blocking.
   blocked?: BlockedEntry[];
+  /// Absent from a page of a release before levels by place.
+  places?: PlaceEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -257,7 +260,10 @@ export type Request =
   /// The account's warning came on screen.
   | { op: "warningSeen"; warning: string }
   /// Changes this device's notification settings.
-  | { op: "notify"; on?: boolean; text?: boolean; host?: string; level?: WakeLevel }
+  | { op: "notify"; on?: boolean; text?: boolean }
+  /// Sets what `place` (levels.ts) notifies of, on all the account's
+  /// devices: what is given changes. `until` as `PlaceEntry.until`.
+  | { op: "place"; place: string; level?: WakeLevel | null; until?: number | null }
   /// The home's key for push subscriptions, base64url.
   | { op: "pushKey" }
   /// The browser's push subscription, made with `pushKey`, or why there
@@ -702,10 +708,12 @@ export interface ChatMessage {
 /// declined it.
 export type CallNote = "missed" | "declined";
 
-/// Unread messages in a channel, and how many of them mention this member.
+/// Unread messages in a channel, and how many of them mention this member
+/// or answer in a thread they follow. In a muted one they don't make it unread.
 export interface Badge {
   count: number;
   mentions: number;
+  muted?: boolean;
 }
 
 /// A message as replies and pins name it: its server id and its
@@ -824,6 +832,8 @@ export interface ServerTab {
   unread: boolean;
   /// Unread messages that mention this member, in all its channels.
   mentions: number;
+  /// It notifies of something, so one new there is heard.
+  heard: boolean;
   /// The account lives here.
   home: boolean;
   /// The account is a member of the community here, as far as this device
@@ -905,6 +915,8 @@ export interface Screen {
   /// verified people not yet acknowledged.
   contacts: Contacts;
   blocked: Blocked;
+  /// The levels and mutes chosen, by place (levels.ts); none that ended.
+  places: Record<string, PlaceChoice>;
   home: HomeScreen | null;
   notify: NotifyState | null;
   /// Copies of the community shown on its server's network, offered to a
@@ -916,12 +928,19 @@ export interface Screen {
 /// What notifies a device about a server's messages.
 export type WakeLevel = "all" | "mentions" | "none";
 
+/// A place's own choice: `muted` as `PlaceEntry.until`, null while it isn't.
+export interface PlaceChoice {
+  level: WakeLevel | null;
+  muted: number | null;
+}
+
 /// This device's notification settings.
 export interface NotifyState {
   on: boolean;
   /// Notifications show the message's text.
   text: boolean;
-  /// By server host; a server not listed is "mentions".
+  /// By server host, the level where nothing is chosen in a channel; a
+  /// server not listed is "mentions".
   levels: Record<string, WakeLevel>;
   /// Pushes reach this device with the app closed, or why they don't
   /// (null while unasked).
@@ -1004,6 +1023,10 @@ export interface ConversationTab {
   /// Its unread messages, and those that mention this member.
   count: number;
   mentions: number;
+  /// Muted: its messages make it neither unread nor heard.
+  muted: boolean;
+  /// It notifies of every message, so one new there is heard.
+  heard: boolean;
   /// Its call, while one is under way.
   call: ConversationCall | null;
 }

@@ -131,6 +131,7 @@ import { editsMessage } from "./rich";
 import { SEALED_PLACEHOLDERS, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
+import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
 import {
   AuthMissing,
@@ -514,6 +515,7 @@ function emptyScreen(host: string): Screen {
     notify: null,
     contacts: { verified: [], changed: [] },
     blocked: { keys: [], people: [] },
+    places: {},
     copies: null,
   };
 }
@@ -596,6 +598,7 @@ interface Space {
     | "kind"
     | "connection"
     | "blocked"
+    | "places"
     | "gone"
     | "replaced"
     | "host"
@@ -837,6 +840,7 @@ function tabs(): ServerTab[] {
       connection: c.screen.connection,
       unread: b.count > 0 && (atHome || c.host !== active),
       mentions: b.mentions,
+      heard: levelOf(c.host, false) !== "none",
       home: c.host === saved!.home,
       member: !c.halted && !c.joining && c.screen.view?.member === true,
       confirmed: c.inSince > 0 && !c.joining && c.screen.view?.member === true,
@@ -1074,6 +1078,7 @@ function pushNow() {
     home,
     notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
     contacts: contacts(),
+    places: placeChoices(),
     blocked: {
       keys: [...blocked()],
       people: blockedPeople(present(saved?.blocked ?? [])).map(({ identity, name, address, addedAt }) => ({
@@ -3498,9 +3503,13 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
   const marks = me ? marksOf(place) : null;
   if (!me || !marks) return out;
   const known = !!k.screen.view?.community && !!k.session;
+  const now = Date.now();
+  // A conversation's own mute is shown on its row (`conversationBadge`).
+  const all = conns.has(place) && isMuted(placesNow().get(place), now);
   for (const [key, list] of Object.entries(k.screen.messages)) {
     const channel = Number(key);
     const last = marks.channels[channel];
+    const muted = all || isMuted(placesNow().get(channelPlace(place, channel)), now);
     if (known) {
       list.forEach((m, i) => {
         if (m.mention !== undefined) return;
@@ -3516,22 +3525,27 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
       // Reactions and edits change messages already counted; a call
       // declined was told to its caller as it happened.
       if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;
-      badge ??= out.channels[channel] = { count: 0, mentions: 0 };
+      badge ??= out.channels[channel] = { count: 0, mentions: 0, ...(muted ? { muted } : {}) };
       badge.count += 1;
-      if (m.mention) badge.mentions += 1;
+      if (m.mention || (m.thread && !muted && follows(place, k, channel, m.thread))) badge.mentions += 1;
     }
     if (badge) {
-      out.count += badge.count;
+      if (!muted) out.count += badge.count;
       out.mentions += badge.mentions;
     }
   }
   return out;
 }
 
-function conversationBadge(key: string, space: Space | null): { unread: boolean; count: number; mentions: number } {
-  if (!space) return { unread: false, count: 0, mentions: 0 };
+function conversationBadge(
+  key: string,
+  space: Space | null,
+): Pick<HomeScreen["conversations"][number], "unread" | "count" | "mentions" | "muted" | "heard"> {
+  const muted = isMuted(placesNow().get(key), Date.now());
+  if (!space) return { unread: false, count: 0, mentions: 0, muted, heard: false };
   const b = badges(key, space);
-  return { unread: b.count > 0 && !(atHome && selected === key), count: b.count, mentions: b.mentions };
+  const unread = b.count > 0 && !(atHome && selected === key);
+  return { unread, count: b.count, mentions: b.mentions, muted, heard: !muted && levelOf(key, true) === "all" };
 }
 
 // -- Notifications ---------------------------------------------------------------
@@ -3571,12 +3585,107 @@ function nameFormer(c: Conn) {
   c.screen.former = missing.size > 0 ? (JSON.parse(engine.former(JSON.stringify([...missing]))) as Screen["former"]) : {};
 }
 
-/// What notifies at `place`: every message of a conversation, unless it is
-/// with someone blocked, and in a community what this device chose.
+/// What notifies at `place` as a whole: what was chosen for it, else every
+/// message of a conversation, and mentions in a community. Nothing of one
+/// muted for good, or with someone blocked.
 function levelOf(place: string, conversation: boolean): WakeLevel {
-  if (!conversation) return saved?.notify?.levels[place] ?? "mentions";
+  const own = placesNow().get(place);
+  if (own?.until === FOR_GOOD) return "none";
+  if (!conversation) return own?.level ?? saved?.notify?.levels[place] ?? "mentions";
   const entry = saved?.conversations.find((e) => e.conversation === place);
-  return entry && blockedIn(entry) ? "none" : "all";
+  return entry && blockedIn(entry) ? "none" : (own?.level ?? "all");
+}
+
+/// Every choice that stands, by place: the same map until one changes.
+let placesKept: { list: PlaceEntry[] | undefined; map: Map<string, PlaceEntry> } = { list: undefined, map: new Map() };
+
+function placesNow(): Map<string, PlaceEntry> {
+  const list = saved?.places;
+  if (placesKept.list !== list) placesKept = { list, map: new Map(present(list ?? []).map((e) => [e.place, e])) };
+  return placesKept.map;
+}
+
+function placeChoices(): Screen["places"] {
+  const now = Date.now();
+  return Object.fromEntries(
+    [...placesNow().values()].map((e) => [e.place, { level: e.level ?? null, muted: isMuted(e, now) ? e.until! : null }]),
+  );
+}
+
+/// Shows a mute's end when it comes.
+let muteEnds: ReturnType<typeof setTimeout> | undefined;
+
+/// After the places' choices changed: shows them, and gives servers the
+/// wakes they ask for.
+function placesChanged() {
+  clearTimeout(muteEnds);
+  const end = nextEnd([...placesNow().values()], Date.now());
+  if (end !== null) muteEnds = setTimeout(placesChanged, Math.min(end - Date.now() + 50, 2 ** 31 - 1));
+  wakeAll();
+  push();
+}
+
+async function choosePlace(place: string, change: Pick<PlaceEntry, "level" | "until">) {
+  if (!saved) throw new Problem("Make an account first.");
+  const before = placesNow().get(place);
+  const level = change.level === undefined ? (before?.level ?? null) : change.level;
+  const until = change.until === undefined ? (before?.until ?? null) : change.until;
+  saved.places = JSON.parse(
+    mark_entry(
+      JSON.stringify(saved.places),
+      "place",
+      place,
+      level !== null || until !== null,
+      Date.now(),
+      JSON.stringify({ level, until }),
+    ),
+  ) as PlaceEntry[];
+  placesChanged();
+  await persist();
+  void syncVault("places");
+}
+
+/// Threads remembered as written in.
+const IN_THREADS = 500;
+
+/// Keeps that this account wrote in `m`'s thread: the reply itself may be
+/// too far back to be loaded when the next one comes.
+function wroteIn(place: string, m: KeptMessage) {
+  const key = threadPlace(place, m.channel, m.thread!.id);
+  const list = saved!.inThreads ?? [];
+  if (!list.includes(key)) saved!.inThreads = [...list, key].slice(-IN_THREADS);
+}
+
+/// Who started threads whose root isn't loaded, once looked up among the
+/// kept messages; undefined while that is under way.
+const threadStarters = new Map<string, string | null | undefined>();
+
+/// Whether replies in the thread `root` count as mentions: as chosen for
+/// it, else where this account started it or wrote in it. Not known at
+/// once for one whose start isn't loaded: that shows once it is.
+function follows(place: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, channel: number, root: ThreadRef): boolean {
+  const me = k.screen.view?.me;
+  const key = threadPlace(place, channel, root.id);
+  const chosen = placesNow().get(key)?.level;
+  if (chosen) return chosen !== "none";
+  if (saved?.inThreads?.includes(key)) return true;
+  const loaded = [...(k.screen.messages[channel] ?? []), ...(k.screen.loaded?.[channel] ?? [])];
+  const start = loaded.find((m) => m.id === root.id);
+  if (start) return start.hash === root.hash && start.sender === me;
+  if (!threadStarters.has(key)) void threadStarter(place, k, channel, root).then((who) => who === me && push());
+  return threadStarters.get(key) === me;
+}
+
+async function threadStarter(place: string, k: Keeper, channel: number, root: ThreadRef): Promise<string | null> {
+  const key = threadPlace(place, channel, root.id);
+  const known = threadStarters.get(key);
+  if (known !== undefined) return known;
+  threadStarters.set(key, undefined);
+  const kept = placeOf(place, k);
+  const [start] = (kept && (await history!.between(kept, channel, root.id, root.id + 1, 1).catch(() => null))) || [];
+  const who = start && start.hash === root.hash ? start.sender : null;
+  threadStarters.set(key, who);
+  return who;
 }
 
 /// Asks the page to show a notification for message `m` at `place`, when
@@ -3587,12 +3696,23 @@ function levelOf(place: string, conversation: boolean): WakeLevel {
 function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
   const notify = saved?.notify;
   const view = k.screen.view;
+  if (view && m.sender === view.me && m.thread) wroteIn(place, m);
   if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
   if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
-  const level = levelOf(place, conversation);
+  const level = levelIn((p) => placesNow().get(p), place, m.channel, levelOf(place, conversation), Date.now());
   if (level === "none") return;
   const mention = k.session?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
-  if (level === "mentions" && !mention) return;
+  const answer = !mention && !!m.thread && follows(place, k, m.channel, m.thread);
+  if (!mention && !answer && m.thread) {
+    const key = threadPlace(place, m.channel, m.thread.id);
+    // Turned off in this thread, its replies notify of nothing more.
+    if (placesNow().get(key)?.level === "none") return;
+    if (threadStarters.has(key) && threadStarters.get(key) === undefined) {
+      void threadStarter(place, k, m.channel, m.thread).then(() => notifyOf(place, k, m, conversation));
+      return;
+    }
+  }
+  if (level === "mentions" && !mention && !answer) return;
   const community = view.community;
   const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
   const who = members.get(m.sender) ?? formerOf(k, m.sender);
@@ -3618,7 +3738,9 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   const body = !notify.text
     ? mention
       ? "Mentioned you"
-      : "New message"
+      : answer
+        ? "Answered in a thread"
+        : "New message"
     : text.slice(0, 200) || (files ? `Sent ${files === 1 ? "a file" : `${files} files`}` : "New message");
   postMessage({ type: "notify", title: heading, body, tag: place, place, conversation, message: m.id });
 }
@@ -3662,7 +3784,9 @@ async function nameToken(token: string, place: string, k: Keeper, conversation: 
       : "a conversation"
     : (k.screen.view?.community?.name ?? serverName(place));
   const id = b64(unb64(token).slice(0, 8));
-  await pushNames().then((db) => db.put({ id, name, place, conversation })).catch(() => {});
+  // While a mute lasts, the service worker shows its pushes without a sound.
+  const until = placesNow().get(place)?.until ?? null;
+  await pushNames().then((db) => db.put({ id, name, place, conversation, until })).catch(() => {});
 }
 
 /// The service worker's table of token ids (the first 8 bytes of a
@@ -7197,9 +7321,9 @@ function syncVault(item: VaultList, read?: VaultItem | null): Promise<boolean> {
   return done;
 }
 
-type VaultList = "friends" | "conversations" | "verified" | "blocked" | "members";
+type VaultList = "friends" | "conversations" | "verified" | "blocked" | "places" | "members";
 
-const VAULT_LISTS: VaultList[] = ["members", "friends", "verified", "blocked", "conversations"];
+const VAULT_LISTS: VaultList[] = ["members", "friends", "verified", "blocked", "places", "conversations"];
 
 interface VaultItem {
   item: string;
@@ -7248,7 +7372,7 @@ function readVault(): Promise<void> {
 async function vaultOnce(item: VaultList, read?: VaultItem | null): Promise<boolean> {
   if (!saved?.vaultKey || !saved.token || movedTo()) return false;
   const vaultKey = saved.vaultKey;
-  const key = item === "conversations" ? "conversation" : item === "members" ? "root" : "identity";
+  const key = item === "conversations" ? "conversation" : item === "members" ? "root" : item === "places" ? "place" : "identity";
   let current = read ?? null;
   if (read === undefined) {
     const listed = await account("GET", "/v1/account/vault");
@@ -7290,6 +7414,10 @@ async function vaultOnce(item: VaultList, read?: VaultItem | null): Promise<bool
       const before = blocked();
       saved.blocked = JSON.parse(merged) as BlockedEntry[];
       blockedChanged(before);
+    } else if (item === "places") {
+      const before = JSON.stringify(saved.places);
+      saved.places = JSON.parse(merged) as PlaceEntry[];
+      if (merged !== before) placesChanged();
     } else {
       saved.conversations = JSON.parse(merged) as ConversationEntry[];
       // One another device took off the list goes from this one too, with
@@ -8417,6 +8545,7 @@ async function signInWith(
   void syncVault("friends");
   void syncVault("verified");
   void syncVault("blocked");
+  void syncVault("places");
   void syncVault("conversations");
 }
 
@@ -9015,6 +9144,7 @@ function handOver(port: MessagePort) {
     friends: saved.friends,
     verified: saved.verified,
     blocked: saved.blocked,
+    places: saved.places,
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
@@ -9055,7 +9185,7 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 
 /// The vault of an account made from what a device holds of it.
 function sealedLists(vaultKey: string, held: Omit<Handover, "profile">) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], conversations, profileKey, members } = held;
+  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], conversations, profileKey, members } = held;
   const seal = (item: string, value: unknown) => ({
     item,
     ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(JSON.stringify(value))),
@@ -9066,6 +9196,7 @@ function sealedLists(vaultKey: string, held: Omit<Handover, "profile">) {
     seal("friends", friends),
     seal("verified", verified),
     seal("blocked", blocked),
+    seal("places", places),
     seal("conversations", conversations),
     ...(profileKey ? [seal("profile", { key: profileKey })] : []),
     ...(members ? [seal("members", members)] : []),
@@ -9140,6 +9271,7 @@ function accountMade(admission: Admission) {
   void syncVault("friends");
   void syncVault("verified");
   void syncVault("blocked");
+  void syncVault("places");
   void syncVault("conversations");
 }
 
@@ -9234,6 +9366,7 @@ async function openAccount(): Promise<{ account: boolean }> {
   await persist();
   active = saved.home;
   whoAmI(saved);
+  placesChanged();
   postMessage({ type: "emoji", used: saved.emoji ?? [] } satisfies Push);
   unsent.clear();
   typed.clear();
@@ -9840,7 +9973,6 @@ async function serve(request: Request): Promise<unknown> {
       if (!notify) throw new Problem("Make an account first.");
       if (request.on !== undefined) notify.on = request.on;
       if (request.text !== undefined) notify.text = request.text;
-      if (request.host && request.level) notify.levels[request.host] = request.level;
       if (request.on === false && saved?.token) {
         // Off: the home forgets this device's subscription, and servers
         // their wakes.
@@ -9850,6 +9982,10 @@ async function serve(request: Request): Promise<unknown> {
       await persist();
       wakeAll();
       push();
+      return null;
+    }
+    case "place": {
+      await choosePlace(request.place, request);
       return null;
     }
     case "pushKey": {

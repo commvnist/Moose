@@ -184,7 +184,7 @@ export function NotificationSettings({ client }: { client: Client }) {
         <span>
           <strong>Show notifications</strong>
           <small className="muted">
-            For direct messages and groups, and for mentions or every message in your servers, as set below.
+            For direct messages and groups, and for what you choose below in your servers.
           </small>
         </span>
       </label>
@@ -226,8 +226,8 @@ export function NotificationSettings({ client }: { client: Client }) {
             <label key={s.host} className="setting">
               <span>{s.name ?? s.host}</span>
               <select
-                value={notify?.levels[s.host] ?? "mentions"}
-                onChange={(e) => void client.request({ op: "notify", host: s.host, level: e.target.value as WakeLevel })}
+                value={screen?.places[s.host]?.level ?? notify?.levels[s.host] ?? "mentions"}
+                onChange={(e) => void client.request({ op: "place", place: s.host, level: e.target.value as WakeLevel })}
               >
                 <option value="all">All messages</option>
                 <option value="mentions">Only mentions</option>

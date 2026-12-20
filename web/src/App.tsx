@@ -75,6 +75,8 @@ import {
 } from "./icons";
 import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
+import { channelPlace } from "./levels";
+import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
 import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { SetupCard } from "./Setup";
@@ -1290,7 +1292,7 @@ const FRESH_SECONDS = 60;
 /// `messages` other than the one `shown`, or in any while the app is in the
 /// background. Only a channel's newest message counts, and only once it
 /// replaces the newest seen before, so loading history never chimes.
-function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | undefined, shown: number | null) {
+function useIncomingSound(where: string, messages: Record<number, ChatMessage[]>, me: string | undefined, shown: number | null) {
   const blocked = useBlocked();
   const newest = useRef<Map<number, number> | null>(null);
   useEffect(() => {
@@ -1302,7 +1304,7 @@ function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | 
       if (!m) continue;
       const channel = Number(key);
       now.set(channel, m.id);
-      if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit || m.deleted || blocked.has(m.sender)) continue;
+      if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit || m.deleted || blocked.has(m.sender) || isQuiet(where, channel)) continue;
       if (Date.now() / 1000 - m.serverTime > FRESH_SECONDS) continue;
       if (channel !== shown || document.hidden || !document.hasFocus()) arrived = true;
     }
@@ -1338,7 +1340,8 @@ function useViewing(place: string, channel: number | null) {
 /// Chimes when a server or conversation the person isn't looking at gets
 /// new messages: as its unread mark appears.
 function useUnreadSound(screen: Screen) {
-  const marked = (screen.servers.filter((s) => s.unread).length) + (screen.home?.conversations.filter((c) => c.unread).length ?? 0);
+  const marked =
+    screen.servers.filter((s) => s.unread && s.heard).length + (screen.home?.conversations.filter((c) => c.unread && c.heard).length ?? 0);
   const before = useRef(marked);
   useEffect(() => {
     if (marked > before.current) chime();
@@ -1401,6 +1404,7 @@ function Shell({
       )}
       {adding && <AddServer onClose={() => setAdding(false)} />}
       <OwnSettings screen={screen} />
+      <PlaceMenu screen={screen} />
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}
       <Keyboard client={client} screen={screen} />
@@ -1433,7 +1437,7 @@ function plural(n: number, one: string, many = `${one}s`): string {
 const NewsDot = () => <span className="dot" aria-hidden="true" />;
 
 function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
-  const waiting = screen.home?.conversations.reduce((n, c) => n + (c.unread ? c.count : 0), 0) ?? 0;
+  const waiting = screen.home?.conversations.reduce((n, c) => n + (c.unread && !c.muted ? c.count : 0), 0) ?? 0;
   return (
     <nav className="rail" aria-label="Servers">
       <button
@@ -1454,6 +1458,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
             <li key={s.host}>
               <button
                 className={s.host === screen.host && !screen.atHome ? "server active" : "server"}
+                {...(s.member ? placeRow({ kind: "community", where: s.host, name }) : {})}
                 aria-current={s.host === screen.host && !screen.atHome ? "page" : undefined}
                 title={`${name} (${serverName(s.host)})`}
                 onClick={() => void client.request({ op: "switch", host: s.host })}
@@ -1700,7 +1705,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     const people = Object.entries(JSON.parse(left) as Screen["former"]);
     return new Map([...people.map(([id, p]) => [id, former(id, p)] as const), ...members]);
   }, [members, left]);
-  useIncomingSound(screen.messages, screen.view?.me, channel?.id ?? null);
+  useIncomingSound(screen.host, screen.messages, screen.view?.me, channel?.id ?? null);
   useViewing(screen.host, channel?.id ?? null);
   const showChannel = (id: number) => {
     setSelected(id);
@@ -1715,7 +1720,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   useChannelKeys(
     useMemo(() => groups.flatMap((g) => g.channels).filter((c) => c.kind === "text").map((c) => c.id), [groups]),
     channel?.id ?? null,
-    (id) => !!screen.badges[id],
+    (id) => !!screen.badges[id] && !screen.badges[id].muted,
     showChannel,
   );
 
@@ -1747,6 +1752,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     );
   }
   const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
+  const mutedChannel = (id: number) => (screen.places[channelPlace(screen.host, id)]?.muted ?? null) !== null;
   const close = () => setOpen(null);
   openReport = (message, name) => setOpen({ dialog: "report", message, name });
   const banners = (
@@ -1853,8 +1859,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                   <li key={c.id} className="channel-row">
                     {c.kind === "text" ? (
                       <button
-                        className={`channel${c.id === channel?.id ? " active" : ""}${screen.badges[c.id] && c.id !== channel?.id ? " unread" : ""}`}
+                        className={`channel${c.id === channel?.id ? " active" : ""}${screen.badges[c.id] && !screen.badges[c.id].muted && c.id !== channel?.id ? " unread" : ""}${mutedChannel(c.id) ? " quiet" : ""}`}
                         onClick={() => showChannel(c.id)}
+                        {...placeRow({ kind: "channel", where: screen.host, channel: c.id, name: c.name, community: community.name })}
                         aria-current={c.id === channel?.id ? "page" : undefined}
                       >
                         <span className="sigil" aria-hidden="true">
@@ -1866,6 +1873,12 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                           <>
                             <span className="visually-hidden">{unreadWords(screen.badges[c.id])}</span>
                             <Count n={screen.badges[c.id].mentions} />
+                          </>
+                        )}
+                        {mutedChannel(c.id) && (
+                          <>
+                            <span className="visually-hidden">, muted</span>
+                            <MutedMark />
                           </>
                         )}
                       </button>
@@ -1904,6 +1917,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             roles={community.roles}
             me={screen.view?.me}
             reportAs={screen.view?.me}
+            communityName={community.name}
             verification={screen.view?.community?.verification}
             verifyWait={screen.view?.community?.verifyWait}
             webhooks={screen.view?.community?.webhooks ?? NO_WEBHOOKS}
@@ -2619,6 +2633,7 @@ function Conversation({
   peer = null,
   community,
   reportAs,
+  communityName,
   verification,
   verifyWait: verifyWaitLeft = 0,
   unread = 0,
@@ -2673,6 +2688,8 @@ function Conversation({
     root: number | null;
     onThread: (root: number | null) => void;
   };
+  /// In a community: its name.
+  communityName?: string;
   /// In a community: this member, who may report others' messages.
   reportAs?: string;
   /// In a community: its verification level, which may hold this member back.
@@ -2715,6 +2732,22 @@ function Conversation({
       (!ids || ids.has(m.id)) && (!span || (m.id >= span.from && (!gap || m.id <= gap.after || m.id >= gap.before)));
     return shownAll.filter((s) => listed(s.message));
   }, [root, all, pages, threaded, shownAll, span]);
+
+  const bell: Target | null = conversation
+    ? readOnly === "removed" || readOnly === "gone" || readOnly === "blocked"
+      ? null
+      : { kind: onDetails ? "group" : "direct", where, name: title ?? channel.name }
+    : root
+      ? {
+          kind: "thread",
+          where,
+          channel: channel.id,
+          root: root.id,
+          follows: root.sender === me || all.some((m) => m.thread?.id === root.id && m.sender === me),
+        }
+      : community
+        ? { kind: "channel", where, channel: channel.id, name: channel.name, community: communityName ?? "the community" }
+        : null;
 
   // -- Messages on their way ------------------------------------------------------
 
@@ -3194,6 +3227,7 @@ function Conversation({
             <UsersIcon size={20} />
           </button>
         )}
+        {bell && <PlaceBell target={bell} />}
         {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && readOnly !== "blocked" && <CallButton place={callPlace} where={conversation} channel={channel.id} call={call ?? null} />}
         {onMembers && (
           <button className="icon-button narrow-only" onClick={onMembers} aria-label="Members" title="Members">
@@ -3801,9 +3835,10 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             {home.conversations.map((c) => (
               <li key={c.key} className="channel-row">
                 <button
-                  className={`channel${open?.key === c.key ? " active" : ""}${c.unread ? " unread" : ""}`}
+                  className={`channel${open?.key === c.key ? " active" : ""}${c.unread && !c.muted ? " unread" : ""}${c.muted ? " quiet" : ""}`}
                   aria-current={open?.key === c.key ? "page" : undefined}
                   onClick={() => show(c.key)}
+                  {...placeRow({ kind: c.kind, where: c.key, name: c.name })}
                 >
                   <Avatar name={c.name} of={addressOf(home, c)} size="small" />
                   {/* Named by its content, not an aria-label, so the name
@@ -3818,7 +3853,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                     </span>
                   )}
                   <span className="visually-hidden">
-                    {`${c.name}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}`}
+                    {`${c.name}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}${c.muted ? ", muted" : ""}`}
                   </span>
                   {c.call && (
                     <span className="in-call" aria-hidden="true" title="Call in progress">
@@ -3826,6 +3861,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                     </span>
                   )}
                   {c.unread && <Count n={c.count} />}
+                  {c.muted && <MutedMark />}
                 </button>
               </li>
             ))}
@@ -3889,7 +3925,7 @@ function ConversationPane({
       ]),
     [community, conversation.people],
   );
-  useIncomingSound(conversation.messages, conversation.view?.me, channel?.id ?? null);
+  useIncomingSound(conversation.key, conversation.messages, conversation.view?.me, channel?.id ?? null);
   const [searching, setSearching] = useState(false);
   const onSearch = useCallback(() => setSearching(true), []);
   const [details, setDetails] = useState(false);

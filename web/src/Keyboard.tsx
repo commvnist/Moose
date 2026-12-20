@@ -218,6 +218,7 @@ const SHORTCUTS: [string, string][] = [
   ["Esc", "Done with what's new: back to the newest messages"],
   ["↑ in an empty message box", "Edit your last message"],
   ["Enter / Shift Enter", "Send / new line"],
+  ["Shift F10 on a channel or conversation", "Mute it, or choose what it notifies of"],
   [`${MOD} /`, "This list"],
 ];
 
