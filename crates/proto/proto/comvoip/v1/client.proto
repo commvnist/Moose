@@ -64,6 +64,9 @@ message ClientState {
 message HeardDeletions {
   uint64 channel = 1;
   uint64 up_to = 2;
+  // It heard of none before this message: a new device reads the newest
+  // messages first.
+  uint64 from = 3;
 }
 
 // A message opened: the SHA-256 of its signed body, which only its sender

@@ -839,10 +839,13 @@ enum Pending {
     /// Webhook posts this device may relay.
     WebhookPosts,
     /// Deletions in a channel; `stuck`: pages read from the first that held
-    /// one this device couldn't open, 0 for none.
+    /// one this device couldn't open, 0 for none. `from`: those after this
+    /// message, up to where `Channel::deletions_from` has them heard, for an
+    /// older message fetched by id; None for those since the last heard.
     Deletions {
         channel: Id,
         stuck: u8,
+        from: Option<u64>,
     },
     /// Send tokens (decision record 0006); the blinded inputs wait in
     /// [`sealed::Sealing`].
@@ -1275,6 +1278,9 @@ struct Channel {
     /// Up to which message this device heard of every deletion here, in
     /// any thread; None while it has read nothing here that one could name.
     heard_deletions: Option<u64>,
+    /// It heard of every deletion from this message up to `heard_deletions`;
+    /// one before it may name an older message, fetched by id.
+    deletions_from: u64,
     /// It heard of them all on this connection, so each that arrives moves
     /// `heard_deletions` on.
     deletions_caught_up: bool,
@@ -2349,7 +2355,11 @@ impl Engine {
                 .iter()
                 .filter_map(|(&channel, ch)| {
                     let up_to = ch.heard_deletions?;
-                    Some(pb::HeardDeletions { channel, up_to })
+                    Some(pb::HeardDeletions {
+                        channel,
+                        up_to,
+                        from: ch.deletions_from,
+                    })
                 })
                 .collect(),
             deletions_kept: !self.deletions_missed,
@@ -2491,6 +2501,7 @@ impl Engine {
         for heard in state.deletions {
             let ch = engine.channels.entry(heard.channel).or_default();
             ch.heard_deletions = Some(heard.up_to);
+            ch.deletions_from = heard.from;
         }
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
@@ -3473,6 +3484,7 @@ impl Engine {
     /// Fetches the newest page of the thread message `root` of `channel`
     /// roots; its replies come as [`Event::Message`]s naming the thread.
     pub fn load_thread(&mut self, channel: Id, root: u64) {
+        self.ask_older_deletions(channel, root);
         self.request(
             Pending::History { channel },
             Request::GetHistory(pb::GetHistory {
@@ -3490,9 +3502,10 @@ impl Engine {
     /// [`Event::Message`], unless already shown.
     pub fn load_messages(&mut self, channel: Id, ids: Vec<u64>) {
         let ids: Vec<u64> = ids.into_iter().take(MAX_PINS).collect();
-        if ids.is_empty() {
+        let Some(&oldest) = ids.iter().min() else {
             return;
-        }
+        };
+        self.ask_older_deletions(channel, oldest);
         self.request(
             Pending::History { channel },
             Request::GetHistory(pb::GetHistory {
@@ -3515,13 +3528,31 @@ impl Engine {
         }
         if let Some(heard) = ch.heard_deletions {
             let after = heard.saturating_sub(DELETIONS_OVERLAP);
-            self.ask_deletions_after(channel, after, 0);
+            self.ask_deletions_after(channel, after, 0, None);
         }
     }
 
-    fn ask_deletions_after(&mut self, channel: Id, after: u64, stuck: u8) {
+    /// Asks for the deletions after message `id` of `channel`, about to be
+    /// fetched, that this device never heard of: it has read the newest
+    /// messages only, and the server may still hold one deleted since.
+    fn ask_older_deletions(&mut self, channel: Id, id: u64) {
+        let ch = self.channels.entry(channel).or_default();
+        if ch.heard_deletions.is_none() {
+            ch.heard_deletions = Some(id);
+            ch.deletions_from = id;
+            self.ask_deletions(channel);
+        } else if id < ch.deletions_from {
+            self.ask_deletions_after(channel, id, 0, Some(id));
+        }
+    }
+
+    fn ask_deletions_after(&mut self, channel: Id, after: u64, stuck: u8, from: Option<u64>) {
         self.request(
-            Pending::Deletions { channel, stuck },
+            Pending::Deletions {
+                channel,
+                stuck,
+                from,
+            },
             Request::GetHistory(pb::GetHistory {
                 channel,
                 after,
@@ -3535,7 +3566,13 @@ impl Engine {
     /// Takes in a page of deletions, and asks for the next after a full
     /// one. From one that can't be opened yet (`stuck`), they are asked for
     /// again once a keyring comes, or on the next connection.
-    fn deletions(&mut self, channel: Id, mut page: Vec<pb::StoredMessage>, stuck: u8) {
+    fn deletions(
+        &mut self,
+        channel: Id,
+        mut page: Vec<pb::StoredMessage>,
+        stuck: u8,
+        from: Option<u64>,
+    ) {
         // A server from before 0.7 deletes nothing for its members, and
         // answers with the newest messages instead.
         let known = page.iter().all(|m| m.deletion);
@@ -3549,6 +3586,20 @@ impl Engine {
             pages => pages + 1,
         };
         let ch = self.channels.entry(channel).or_default();
+        if let Some(from) = from {
+            match last {
+                Some(last) if full && last < ch.deletions_from => {
+                    self.ask_deletions_after(channel, last, stuck, Some(from));
+                }
+                _ if stuck == 0 => {
+                    ch.deletions_from = ch.deletions_from.min(from);
+                    self.keep(Keep::Soon);
+                }
+                // Asked for again when an older message next is.
+                _ => {}
+            }
+            return;
+        }
         if stuck == 0 {
             ch.heard_deletions = ch.heard_deletions.max(last);
             if last.is_some() {
@@ -3557,7 +3608,7 @@ impl Engine {
         }
         let ch = self.channels.entry(channel).or_default();
         match last {
-            Some(last) if full => self.ask_deletions_after(channel, last, stuck),
+            Some(last) if full => self.ask_deletions_after(channel, last, stuck, None),
             _ => ch.deletions_caught_up = stuck == 0,
         }
     }
@@ -4497,9 +4548,14 @@ impl Engine {
             (Pending::History { channel }, Reply::Messages(m)) => {
                 self.history(channel, m.messages);
             }
-            (Pending::Deletions { channel, stuck }, Reply::Messages(m)) => {
-                self.deletions(channel, m.messages, stuck);
-            }
+            (
+                Pending::Deletions {
+                    channel,
+                    stuck,
+                    from,
+                },
+                Reply::Messages(m),
+            ) => self.deletions(channel, m.messages, stuck, from),
             (Pending::PinLists { channel, page }, Reply::Messages(m)) => {
                 // A full page with none that counts: read further back.
                 let full = m.messages.len() >= PIN_PAGE as usize;
@@ -7766,6 +7822,7 @@ impl Engine {
         let ch = self.channels.entry(channel).or_default();
         if ch.heard_deletions.is_none() {
             ch.heard_deletions = Some(newest.unwrap_or(0));
+            ch.deletions_from = newest.unwrap_or(0);
             ch.deletions_caught_up = true;
         }
         self.events.push(Event::HistoryRead { channel, newest });

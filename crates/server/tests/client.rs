@@ -11277,6 +11277,45 @@ async fn a_server_that_claims_to_know_who_wrote_a_message_isnt_told_by_its_delet
 }
 
 #[tokio::test]
+async fn a_new_device_hears_of_the_deletion_of_an_older_message_it_fetches() {
+    let (server, _owner, mut owner_peer, bob_peer, general) = with_bob().await;
+    drop(bob_peer);
+    owner_peer.engine.set_sealed_sending(true);
+    let now = owner_peer.clock();
+    owner_peer.engine.send_text(general, "regretted", now);
+    let text = owner_peer.text(general, "regretted").await;
+    // As from an app before 0.7: the server keeps it, and gives it out.
+    sqlx::query("UPDATE messages SET delete_tag = NULL WHERE id = $1")
+        .bind(text.id as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let now = owner_peer.clock();
+    let named = [(text.id, text.reference)];
+    owner_peer
+        .engine
+        .delete_message(general, &named, None, Signing::Never, now);
+    owner_peer
+        .until(|e| matches!(e, Event::DeletionKept { id, .. } if *id == text.id))
+        .await;
+    owner_peer.engine.set_sealed_sending(false);
+    for n in 0..60 {
+        owner_peer.send(general, &format!("busy {n}")).await;
+    }
+    let mut carol = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, carol.text(general, "busy 59")).await;
+    assert!(!carol.events.iter().any(|e| deletes(e, &text)));
+    // It is pinned, say.
+    carol.engine.load_messages(general, vec![text.id]);
+    alongside(&mut owner_peer, carol.until(|e| deletes(e, &text))).await;
+    // Once is enough, over a restart too.
+    carol.text(general, "regretted").await;
+    let state = pb::ClientState::decode(carol.engine.snapshot().as_slice()).unwrap();
+    let heard = state.deletions.iter().find(|h| h.channel == general);
+    assert_eq!(heard.unwrap().from, text.id);
+}
+
+#[tokio::test]
 async fn a_text_deleted_on_one_device_is_not_kept_to_send_again_on_another() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
