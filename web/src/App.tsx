@@ -2286,6 +2286,16 @@ function MoveConversation({
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(false));
   };
+  const moves = (
+    <MoveTo
+      place={conversation}
+      name={name}
+      what="conversation"
+      servers={moveTo}
+      disabled={copying}
+      run={(to) => client.request({ op: "moveConversation", key: conversation, to }).then(() => setOpen(false))}
+    />
+  );
   return (
     <div className="banner" role="region" aria-label="Conversation's server">
       <p>This conversation is on {host}.</p>
@@ -2331,28 +2341,20 @@ function MoveConversation({
           <button onClick={() => setOpen(true)}>Move it…</button>
         </div>
       )}
-      {open && (
-        <>
-          <p>
-            Moving it copies its messages to the new server, then everyone's app follows it there. Do this if {host} is slow or
-            unreliable.
-          </p>
-          <div className={moving ? "stack" : "row"}>
-            {!moving && (
-              <button disabled={busy} onClick={() => setOpen(false)}>
-                Cancel
-              </button>
-            )}
-            <MoveTo
-              place={conversation}
-              name={name}
-              what="conversation"
-              servers={moveTo}
-              disabled={copying}
-              run={(to) => client.request({ op: "moveConversation", key: conversation, to }).then(() => setOpen(false))}
-            />
-          </div>
-        </>
+      {open && !moving && (
+        <p>
+          Moving it copies its messages to the new server, then everyone's app follows it there. Do this if {host} is slow or
+          unreliable.
+        </p>
+      )}
+      {moving && moves}
+      {open && !moving && (
+        <div className="row">
+          <button disabled={busy} onClick={() => setOpen(false)}>
+            Cancel
+          </button>
+          {moves}
+        </div>
       )}
       {error && (
         <Notice kind="error">{error}</Notice>
