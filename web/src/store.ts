@@ -613,9 +613,17 @@ const DRAFTS = ["drafts", "drafts@2"] as const;
 /// that doesn't know them) they are out of date and are dropped.
 const UNKEPT = ["unkept", "unkept@2"] as const;
 /// What the history was handed since, each part written at once beside the
-/// account under its name and this: `unkept+{time}-{n}`, in order.
+/// account under its name and this: `unkept+{n}`, numbered in the order
+/// the writes are made, from any tab.
 const SINCE = "+";
 const since = (name: string) => IDBKeyRange.bound(`${name}${SINCE}`, `${name}${SINCE}\uffff`);
+/// What the parts hold, to be handed over again: the messages first, then
+/// the deletions, so that no deletion comes before the message it takes,
+/// whatever order the parts were written in.
+const handedAgain = (parts: { value: Unwritten[] }[]): Unwritten[] => {
+  const all = parts.flatMap((part) => part.value);
+  return [...all.filter((each) => "keep" in each), ...all.filter((each) => !("keep" in each))];
+};
 /// Before the name a record had, and its mark: one that didn't open, kept as
 /// it was. Nothing takes its place, and only forgetting the account or
 /// erasing the device deletes it.
@@ -699,7 +707,6 @@ export class Store {
   /// Handed to the history and not written beside the account yet.
   private handed: Unwritten[] = [];
   private writingHanded: Promise<void> | null = null;
-  private handedCount = 0;
   /// The last write of what was handed while it goes on; see `onDisk`.
   private handing: Promise<void> | null = null;
   /// The parts written beside the account since it was last saved, oldest
@@ -1096,7 +1103,7 @@ export class Store {
             : null;
         const moving = [
           ...(rest && unkept?.of === mark(sealed) ? rest : []),
-          ...parts.filter((part) => part.of === mark(sealed)).flatMap((part) => part.value),
+          ...handedAgain(parts.filter((part) => part.of === mark(sealed))),
         ];
         const waiting: Unkept | null =
           again && before === "account" && moving.length > 0 ? { ...(await seal(key, moving)), of: mark(again) } : null;
@@ -1231,13 +1238,15 @@ export class Store {
         this.writingHanded = null;
         const parts = this.handed.splice(0);
         if (parts.length === 0 || !this.key) return;
-        const name = `${this.account() === ACCOUNT[0] ? UNKEPT[0] : UNKEPT[1]}${SINCE}${String(Date.now()).padStart(15, "0")}-${String(this.handedCount++).padStart(9, "0")}`;
+        const beside = `${this.account() === ACCOUNT[0] ? UNKEPT[0] : UNKEPT[1]}${SINCE}`;
         const sealed = await seal(this.key, parts);
         await this.guarded(this.lock?.generation ?? null, (s) => {
           const account = s.get(this.account());
-          account.onsuccess = () => {
+          const last = s.openKeyCursor(since(beside.slice(0, -1)), "prev");
+          last.onsuccess = () => {
             if (!account.result) return;
             const of = mark(account.result as Sealed);
+            const name = `${beside}${String(last.result ? Number(String(last.result.key).slice(beside.length)) + 1 : 0).padStart(12, "0")}`;
             s.put({ ...sealed, of } satisfies Unkept, name);
             this.carrying ??= of;
             // Past the bound, the oldest parts go; the newest always stays.
@@ -1510,7 +1519,7 @@ export class Store {
     const after = parts.filter((part) => part.of === of);
     this.besideWeight = beside.reduce((sum, each) => sum + weight(each), 0);
     this.parts = after.map((part) => ({ name: part.name, weight: part.value.reduce((sum, each) => sum + weight(each), 0) }));
-    const all = [...beside, ...after.flatMap((part) => part.value)];
+    const all = [...beside, ...handedAgain(after)];
     if (all.length > 0) this.carrying = of;
     return all;
   }

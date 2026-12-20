@@ -435,6 +435,43 @@ test("a deletion written beside the account after its message takes it at the ne
   expect(shown).toEqual([]);
 });
 
+test("a deletion takes its message at the next start whatever order their parts were written in", async ({ tab }) => {
+  const first = await tab();
+  await first.evaluate(
+    async ([place, m, holdHistory]) => {
+      await store.save({ an: "account" }, []);
+      const history = await store.openHistory(() => {});
+      await history.newest(place, 1);
+      await new Function(`return (${holdHistory})()`)();
+      history.keep(place, m);
+      await store.onDisk();
+      history.drop(place, m.channel, m.id);
+      await store.onDisk();
+      // As another tab, or another order of writing, would leave them.
+      await new Promise<void>((done) => {
+        const asked = indexedDB.open("comvoip");
+        asked.onsuccess = () => {
+          const records = asked.result.transaction("kv", "readwrite").objectStore("kv");
+          const all = records.getAll(IDBKeyRange.bound("unkept+", "unkept+\uffff"));
+          const names = records.getAllKeys(IDBKeyRange.bound("unkept+", "unkept+\uffff"));
+          names.onsuccess = () => {
+            const [a, b] = names.result as string[];
+            records.put(all.result[1], a);
+            records.put(all.result[0], b).onsuccess = () => (asked.result.close(), done());
+          };
+        };
+      });
+    },
+    [place, message(1, "deleted"), holdHistory.toString()] as const,
+  );
+  await first.close();
+  const shown = await (await tab()).evaluate(async (place) => {
+    const history = await store.openHistory(() => {});
+    return (await history.newest(place, 9)).messages.map((m: { text: string }) => m.text);
+  }, place);
+  expect(shown).toEqual([]);
+});
+
 test("what waits beside the account with no save of it keeps the newest within its bound, said once", async ({ tab }) => {
   const first = await tab();
   const errors: string[] = [];
