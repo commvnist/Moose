@@ -363,7 +363,7 @@ export function CustomEmojiSettings() {
                 title="Remove"
                 onClick={() => forget(e.name)}
               >
-                <CloseIcon size={14} />
+                <CloseIcon size={16} />
               </button>
             </li>
           ))}

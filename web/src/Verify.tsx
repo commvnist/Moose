@@ -25,7 +25,7 @@ export function VerifiedBadge({ identity, contacts }: { identity: string; contac
   if (!contacts.verified.includes(identity)) return null;
   return (
     <span className="verified" title="Verified">
-      <ShieldCheckIcon size={14} />
+      <ShieldCheckIcon size={16} />
       <span className="visually-hidden">, verified</span>
     </span>
   );

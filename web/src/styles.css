@@ -1,68 +1,18 @@
+@import "./tokens.css";
+
 :root {
-  --accent: #5b5bd6;
-  --accent-strong: #4646c0;
-  --accent-soft: #ececfd;
-  /* The logo's and primary buttons' gradient. */
-  --accent-from: #6d6ae8;
-  --accent-to: #4f4fcf;
-  --bg: #ffffff;
-  --bg-soft: #f7f7fa;
-  --bg-sunken: #efeff4;
-  --bg-hover: #ececf2;
-  --text: #1c1c24;
-  --muted: #6b6b7b;
-  --line: #e4e4eb;
-  --danger: #c03535;
-  --danger-strong: #a82828;
-  --danger-soft: #fdeeee;
-  --success: #1f7a47;
-  --success-strong: #18663a;
-  --success-soft: #e6f5ec;
-  --radius-sm: 8px;
-  --radius: 10px;
-  --radius-lg: 16px;
-  --shadow-sm: 0 1px 2px rgb(20 20 40 / 0.06);
-  --shadow: 0 12px 40px rgb(20 20 40 / 0.1), 0 2px 6px rgb(20 20 40 / 0.05);
-  /* A switch's track, off and on: the same in both themes, since each sits
-     at 3:1 or more against both backgrounds and against its white knob. */
-  --switch-off: #6b6b7b;
-  --switch-on: #5b5bd6;
-  --ring: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent);
-  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
-  font-family:
-    Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  font-size: 15px;
-  line-height: 1.45;
+  font-size: calc(100% * var(--text-scale));
+}
+
+body {
+  font-family: var(--font);
+  font-size: var(--text-md);
+  line-height: var(--line-md);
   color: var(--text);
-  background: var(--bg);
+  background: var(--canvas);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   accent-color: var(--accent);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --accent: #8080f0;
-    --accent-strong: #9a9af5;
-    --accent-soft: #2a2a4a;
-    --accent-from: #7676ee;
-    --accent-to: #5a5ad8;
-    --bg: #16161b;
-    --bg-soft: #1c1c23;
-    --bg-sunken: #111115;
-    --bg-hover: #26262f;
-    --text: #ececf1;
-    --muted: #9a9aab;
-    --line: #2b2b35;
-    --danger: #f07a7a;
-    --danger-strong: #f59393;
-    --danger-soft: #3a1f22;
-    --success: #5fd08d;
-    --success-strong: #79dba1;
-    --success-soft: #1a3326;
-    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
-    --shadow: 0 12px 40px rgb(0 0 0 / 0.45);
-  }
 }
 
 /* Thin scrollbars that keep out of the way. */
@@ -103,28 +53,28 @@ textarea {
 button {
   cursor: pointer;
   border: 1px solid var(--line);
-  background: var(--bg);
-  border-radius: var(--radius);
-  padding: 0.55rem 0.95rem;
-  font-weight: 500;
+  background: var(--canvas);
+  border-radius: var(--corner-8);
+  padding: var(--space-8) var(--space-16);
+  font-weight: var(--medium);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.4rem;
+  gap: var(--space-8);
   transition:
-    background 0.15s,
-    border-color 0.15s,
-    color 0.15s,
-    box-shadow 0.15s,
-    transform 0.1s var(--ease);
+    background var(--motion-100),
+    border-color var(--motion-100),
+    color var(--motion-100),
+    box-shadow var(--motion-100),
+    transform var(--motion-100) var(--ease);
 }
 
 button:hover:not(:disabled) {
-  background: var(--bg-soft);
+  background: var(--surface);
 }
 
 button:active:not(:disabled) {
-  transform: scale(0.97);
+  transform: scale(var(--press));
 }
 
 button:disabled {
@@ -142,11 +92,8 @@ textarea:focus-visible {
 button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
-  font-weight: 600;
-  box-shadow:
-    var(--shadow-sm),
-    inset 0 1px 0 rgb(255 255 255 / 0.12);
+  color: var(--on-accent);
+  font-weight: var(--strong);
 }
 
 button.primary:hover:not(:disabled) {
@@ -158,7 +105,7 @@ button.link {
   border: none;
   background: none;
   color: var(--accent);
-  padding: 0.25rem;
+  padding: var(--space-4);
 }
 
 button.link:hover:not(:disabled) {
@@ -171,12 +118,12 @@ input,
 textarea {
   width: 100%;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 0.65rem 0.8rem;
-  background: var(--bg);
+  border-radius: var(--corner-8);
+  padding: var(--space-8) var(--space-12);
+  background: var(--canvas);
   transition:
-    border-color 0.15s,
-    box-shadow 0.15s;
+    border-color var(--motion-100),
+    box-shadow var(--motion-100);
 }
 
 /* Tick boxes and radios keep their own size, beside their words. */
@@ -190,7 +137,8 @@ input[type="radio"] {
 
 input::placeholder,
 textarea::placeholder {
-  color: color-mix(in srgb, var(--muted) 85%, transparent);
+  color: var(--muted);
+  opacity: 1;
 }
 
 /* A text field shows focus by its accent border and a soft ring around it,
@@ -199,7 +147,7 @@ input:not([type="checkbox"], [type="radio"], [type="color"]):focus-visible,
 textarea:focus-visible {
   outline: none;
   border-color: var(--accent);
-  box-shadow: var(--ring);
+  box-shadow: 0 0 0 3px var(--ring);
 }
 
 .muted {
@@ -208,7 +156,8 @@ textarea:focus-visible {
 
 .fine {
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
 /* Read by screen readers, not shown. */
@@ -227,13 +176,13 @@ textarea:focus-visible {
 .error {
   color: var(--danger);
   background: var(--danger-soft);
-  border-radius: var(--radius);
-  padding: 0.55rem 0.75rem;
+  border-radius: var(--corner-8);
+  padding: var(--space-8) var(--space-12);
 }
 
 .row {
   display: flex;
-  gap: 0.5rem;
+  gap: var(--space-8);
   flex-wrap: wrap;
 }
 
@@ -243,78 +192,79 @@ textarea:focus-visible {
   min-height: 100%;
   display: grid;
   place-items: center;
-  padding: 1.5rem;
-  background:
-    radial-gradient(1200px 600px at 10% -10%, var(--accent-soft), transparent 60%),
-    var(--bg-soft);
+  padding: var(--space-24);
+  background: var(--surface);
 }
 
 .card {
-  width: min(420px, 100%);
-  background: var(--bg);
+  width: min(26rem, 100%);
+  background: var(--canvas);
   border: 1px solid var(--line);
-  border-radius: 20px;
-  box-shadow: var(--shadow);
-  padding: 2.25rem 2rem 2rem;
+  border-radius: var(--corner-12);
+  box-shadow: var(--shadow-overlay);
+  padding: var(--space-32);
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
+  gap: var(--space-12);
   text-align: center;
 }
 
 .card h1 {
-  font-size: 1.5rem;
-  letter-spacing: -0.01em;
+  font-size: var(--text-2xl);
+  line-height: var(--line-2xl);
+  
 }
 
 /* The start of a card's second part, below its title's size. */
 .card h2 {
-  margin-top: 1rem;
-  font-size: 1.05rem;
+  margin-top: var(--space-16);
+  font-size: var(--text-md);
+  line-height: var(--line-md);
 }
 
 .card .stack {
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
-  margin-top: 0.75rem;
+  gap: var(--space-12);
+  margin-top: var(--space-12);
   text-align: left;
 }
 
 .card label {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  font-weight: 500;
+  gap: var(--space-4);
+  font-weight: var(--medium);
 }
 
 .card label small {
-  font-weight: 400;
+  font-weight: var(--regular);
 }
 
 .card p + .primary {
-  margin-top: 0.75rem;
+  margin-top: var(--space-12);
 }
 
 .card :is(.primary, .wide) {
-  padding: 0.75rem;
+  padding: var(--space-12);
 }
 
 /* The buttons a card ends with share its width. */
 .card .row {
   align-items: stretch;
-  margin-top: 0.75rem;
+  margin-top: var(--space-12);
 }
 
 .card .row > button {
-  flex: 1 1 9rem;
+  flex: 1 1 8rem;
 }
 
 .eyebrow {
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--caps);
 }
 
 .logo {
@@ -322,25 +272,22 @@ textarea:focus-visible {
   justify-content: center;
 }
 
-.logo svg {
-  filter: drop-shadow(0 6px 14px color-mix(in srgb, var(--accent) 35%, transparent));
-}
 
 .logo-from {
-  stop-color: var(--accent-from);
+  stop-color: var(--logo-from);
 }
 
 .logo-to {
-  stop-color: var(--accent-to);
+  stop-color: var(--logo-to);
 }
 
 .logo-fg {
-  fill: #fff;
+  fill: var(--logo-fg);
 }
 
 .logo-bars {
   fill: none;
-  stroke: var(--accent-to);
+  stroke: var(--logo-to);
   stroke-width: 2.2;
   stroke-linecap: round;
 }
@@ -348,15 +295,17 @@ textarea:focus-visible {
 /* -- The chat ------------------------------------------------------------- */
 
 .shell {
+  /* The height of the bar across the top of each column, so they line up. */
+  --bar: 3.25rem;
   display: grid;
-  grid-template-columns: 64px 1fr;
+  grid-template-columns: 4rem 1fr;
   grid-template-rows: minmax(0, 1fr);
   height: 100%;
 }
 
 .app {
   display: grid;
-  grid-template-columns: 240px 1fr 240px;
+  grid-template-columns: minmax(0, min(15rem, 40vw)) minmax(0, 1fr) 15rem;
   grid-template-rows: minmax(0, 1fr);
   height: 100%;
   min-width: 0;
@@ -365,13 +314,13 @@ textarea:focus-visible {
 /* -- Server rail ---------------------------------------------------------- */
 
 .rail {
-  background: var(--bg-sunken);
+  background: var(--sunken);
   border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.75rem 0;
+  gap: var(--space-8);
+  padding: var(--space-12) 0;
   overflow-y: auto;
 }
 
@@ -381,78 +330,65 @@ textarea:focus-visible {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }
 
 .server {
   position: relative;
-  width: 44px;
-  height: 44px;
+  width: var(--height-44);
+  height: var(--height-44);
   padding: 0;
   border-radius: 50%;
   border: none;
-  background: var(--bg);
+  background: var(--canvas);
   color: var(--text);
-  font-weight: 600;
-  font-size: 0.85rem;
-  box-shadow: var(--shadow-sm);
+  font-weight: var(--strong);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  box-shadow: var(--shadow-raised);
   transition:
-    border-radius 0.2s var(--ease),
-    background 0.15s,
-    color 0.15s;
+    border-radius var(--motion-160) var(--ease),
+    background var(--motion-100),
+    color var(--motion-100);
 }
 
 .server:hover:not(:disabled),
 .server.active {
-  border-radius: 14px;
+  border-radius: var(--corner-12);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 /* The pill at the rail's edge: short on hover, tall for the server open. */
 .server::before {
   content: "";
   position: absolute;
-  left: -10px;
+  left: calc((var(--height-44) - 4rem) / 2);
   top: 50%;
-  width: 4px;
+  width: var(--space-4);
   height: 0;
-  border-radius: 0 4px 4px 0;
+  border-radius: 0 var(--corner-6) var(--corner-6) 0;
   background: var(--text);
   transform: translateY(-50%);
-  transition: height 0.2s var(--ease);
+  transition: height var(--motion-160) var(--ease);
 }
 
 .server:hover:not(:disabled)::before {
-  height: 18px;
+  height: var(--space-16);
 }
 
 .server.active::before {
-  height: 34px;
+  height: var(--space-32);
 }
 
 .server.add {
   color: var(--success);
-  background: var(--bg);
+  background: var(--canvas);
 }
 
 .server.add:hover:not(:disabled) {
-  color: #fff;
+  color: var(--on-success);
   background: var(--success);
-}
-
-/* The dark theme's fills are light: white on them would fall short of
-   4.5:1, so their text is dark, as on the leave and accept buttons. */
-@media (prefers-color-scheme: dark) {
-  button.primary,
-  .server:hover:not(:disabled),
-  .server.active {
-    color: #16161b;
-  }
-
-  .server.add:hover:not(:disabled) {
-    color: #10241a;
-  }
 }
 
 .server.add::before {
@@ -463,11 +399,11 @@ textarea:focus-visible {
   position: absolute;
   right: -2px;
   top: -2px;
-  width: 12px;
-  height: 12px;
+  width: 0.75rem;
+  height: 0.75rem;
   border-radius: 50%;
-  background: var(--danger);
-  border: 2px solid var(--bg-sunken);
+  background: var(--alert);
+  border: 2px solid var(--sunken);
 }
 
 /* What a dialog or form ends with, at the right, the main button last. On
@@ -476,18 +412,18 @@ textarea:focus-visible {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }
 
-@media (max-width: 600px) {
+@media (max-width: 37.5em) {
   .actions > button {
-    flex: 1 1 calc(50% - 0.25rem);
-    padding-inline: 0.5rem;
+    flex: 1 1 calc(50% - var(--space-4));
+    padding-inline: var(--space-8);
   }
 }
 
 .elsewhere {
-  margin-top: 1rem;
+  margin-top: var(--space-16);
   text-align: left;
 }
 
@@ -495,9 +431,10 @@ textarea:focus-visible {
    --edge from the left, and what ends one, a button or a count, --edge
    from the right. A button there is --slot wide. */
 .sidebar {
-  --edge: 1.65rem;
-  --slot: 1.6rem;
-  background: var(--bg-soft);
+  --edge: var(--space-24);
+  --slot: var(--height-28);
+  --row: 2.125rem;
+  background: var(--surface);
   border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
@@ -506,12 +443,12 @@ textarea:focus-visible {
 
 /* As tall as the channel header beside it, so their names line up. */
 .community {
-  min-height: 3.5rem;
-  padding: 0.3rem calc(var(--edge) - var(--slot) / 2) 0.3rem 1.1rem;
+  min-height: var(--bar);
+  padding: 0 calc(var(--edge) - var(--slot) / 2) 0 var(--space-16);
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
-  gap: 0.1rem;
+  gap: var(--space-2);
 }
 
 .sidebar .icon-button {
@@ -524,7 +461,8 @@ textarea:focus-visible {
 
 .community h2 {
   flex: 1;
-  font-size: 1.05rem;
+  font-size: var(--text-md);
+  line-height: var(--line-md);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -533,16 +471,17 @@ textarea:focus-visible {
 .sidebar nav {
   flex: 1;
   overflow-y: auto;
-  padding: 0.5rem;
+  padding: var(--space-8);
 }
 
 .sidebar h3,
 .members h3 {
-  font-size: 0.72rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--caps);
   color: var(--muted);
-  padding: 0.9rem 0.6rem 0.35rem;
+  padding: var(--space-12) var(--space-8) var(--space-4);
 }
 
 .sidebar ul,
@@ -554,23 +493,23 @@ textarea:focus-visible {
 
 .channel {
   width: 100%;
-  min-height: 2.2rem;
+  min-height: var(--row);
   text-align: left;
   border: none;
   background: none;
-  padding: 0.3rem 0.55rem 0.3rem 0.6rem;
+  padding: var(--space-4) var(--space-8);
   margin: 1px 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--corner-8);
   color: var(--muted);
   display: flex;
   justify-content: flex-start;
-  gap: 0.5rem;
+  gap: var(--space-8);
   align-items: center;
-  font-weight: 500;
+  font-weight: var(--medium);
 }
 
 .channel:hover:not(:disabled) {
-  background: var(--bg-hover);
+  background: var(--hover);
   color: var(--text);
 }
 
@@ -579,9 +518,9 @@ textarea:focus-visible {
 }
 
 .channel.active {
-  background: var(--accent-soft);
+  background: var(--chosen);
   color: var(--text);
-  font-weight: 600;
+  font-weight: var(--strong);
 }
 
 .channel.active .sigil {
@@ -592,20 +531,19 @@ textarea:focus-visible {
    messages beside a channel, conversation or server. */
 .channel.unread {
   color: var(--text);
-  font-weight: 700;
+  font-weight: var(--strong);
 }
 
 .count {
   margin-left: auto;
-  min-width: 1.2rem;
-  padding: 0 0.35rem;
-  border-radius: 999px;
-  /* Fixed, not --danger, which is too light for white text when dark. */
-  background: #c03535;
-  color: #fff;
-  font-size: 0.72rem;
-  font-weight: 700;
-  line-height: 1.2rem;
+  min-width: 1.125rem;
+  padding: 0 var(--space-4);
+  border-radius: var(--corner-full);
+  background: var(--alert);
+  color: var(--on-alert);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
   text-align: center;
 }
 
@@ -613,45 +551,45 @@ textarea:focus-visible {
   position: absolute;
   right: -4px;
   bottom: -4px;
-  border: 2px solid var(--bg-sunken);
+  border: 2px solid var(--sunken);
 }
 
 .mention {
-  padding: 0 0.15rem;
-  border-radius: 4px;
+  padding: 0 var(--space-2);
+  border-radius: var(--corner-6);
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent-strong);
-  font-weight: 600;
+  font-weight: var(--strong);
 }
 
 .message.mentioned {
-  background: color-mix(in srgb, #e0a800 12%, transparent);
-  box-shadow: inset 2px 0 0 #e0a800;
+  background: var(--warning-soft);
+  box-shadow: inset 3px 0 0 var(--warning);
 }
 
 .mention-picker {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: calc(100% + 0.4rem);
+  bottom: calc(100% + var(--space-8));
   margin: 0;
-  padding: 0.3rem;
+  padding: var(--space-4);
   list-style: none;
   border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  box-shadow: var(--shadow-sm);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
+  box-shadow: var(--shadow-raised);
   z-index: 5;
 }
 
 .mention-picker li {
-  padding: 0.35rem 0.5rem;
-  border-radius: var(--radius-sm);
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--corner-8);
   cursor: pointer;
 }
 
 .mention-picker li[aria-selected="true"] {
-  background: var(--accent-soft);
+  background: var(--chosen);
 }
 
 .mention-picker li[aria-selected="true"] .muted {
@@ -660,10 +598,14 @@ textarea:focus-visible {
 
 .sigil {
   color: var(--muted);
-  width: 1.1rem;
+  width: var(--space-16);
   flex: none;
   display: inline-grid;
   place-items: center;
+}
+
+.channel-header .sigil {
+  width: var(--icon-20);
 }
 
 .icon {
@@ -673,12 +615,12 @@ textarea:focus-visible {
 
 .me {
   border-top: 1px solid var(--line);
-  padding: 0.65rem calc(var(--edge) - var(--slot) / 2) 0.65rem 1.1rem;
+  padding: var(--space-8) calc(var(--edge) - var(--slot) / 2) var(--space-8) var(--space-16);
   display: flex;
-  gap: 0.6rem;
+  gap: var(--space-8);
   align-items: center;
   min-width: 0;
-  background: var(--bg-sunken);
+  background: var(--sunken);
 }
 
 .me > div {
@@ -701,11 +643,12 @@ textarea:focus-visible {
 }
 
 .banner {
-  background: var(--accent-soft);
-  padding: 0.6rem 1.25rem;
-  font-size: 0.9rem;
+  background: var(--chosen);
+  padding: var(--space-8) var(--space-16);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
   display: flex;
-  gap: 0.75rem;
+  gap: var(--space-12);
   align-items: center;
   flex-wrap: wrap;
   border-bottom: 1px solid var(--line);
@@ -714,7 +657,7 @@ textarea:focus-visible {
 /* The text takes the room beside the buttons, which wrap under it only
    when the banner is narrow. */
 .banner > p {
-  flex: 1 1 260px;
+  flex: 1 1 16rem;
 }
 
 /* Each as wide as the widest. */
@@ -725,45 +668,45 @@ textarea:focus-visible {
 }
 
 .banner .row button {
-  min-width: 6.5rem;
+  min-width: 6rem;
 }
 
 .recovery-key {
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  background: var(--bg);
-  padding: 0.5rem 0.7rem;
-  border-radius: 8px;
+  font-family: var(--mono);
+  background: var(--canvas);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--corner-8);
   word-break: break-all;
   flex: 1 1 100%;
   user-select: all;
 }
 
 .channel-header {
-  min-height: 3.5rem;
+  min-height: var(--bar);
   /* Its last icon, not that button's edge, ends where the messages do. */
-  padding: 0.3rem 0.8rem 0.3rem 1.25rem;
+  padding: var(--space-4) var(--space-12) var(--space-4) var(--space-16);
   border-bottom: 1px solid var(--line);
   display: flex;
-  gap: 0.25rem;
+  gap: var(--space-4);
   align-items: center;
-  box-shadow: 0 1px 0 rgb(20 20 40 / 0.02);
 }
 
 /* The name and the topic, in the room the buttons leave. */
 .channel-title {
   flex: 1;
   display: flex;
-  gap: 0.75rem;
+  gap: var(--space-12);
   align-items: center;
   min-width: 0;
-  margin-right: 0.5rem;
+  margin-right: var(--space-8);
 }
 
 .channel-header h2 {
   min-width: 0;
-  font-size: 1.05rem;
+  font-size: var(--text-md);
+  line-height: var(--line-md);
   display: flex;
-  gap: 0.35rem;
+  gap: var(--space-4);
   align-items: center;
   white-space: nowrap;
 }
@@ -776,16 +719,17 @@ textarea:focus-visible {
 }
 
 .lock {
-  margin-right: 0.35rem;
-  font-size: 0.75rem;
-  font-weight: 600;
+  margin-right: var(--space-4);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
   color: var(--success);
   background: var(--success-soft);
-  border-radius: 999px;
-  padding: 0.2rem 0.6rem 0.2rem 0.5rem;
+  border-radius: var(--corner-full);
+  padding: var(--space-4) var(--space-8);
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
+  gap: var(--space-4);
   white-space: nowrap;
 }
 
@@ -796,21 +740,22 @@ textarea:focus-visible {
 .messages {
   flex: 1;
   overflow-y: auto;
-  padding: 1rem 1.25rem;
+  padding: var(--space-16);
   display: flex;
   flex-direction: column;
-  gap: 0.1rem;
+  gap: var(--space-2);
 }
 
 /* A day's first message, under a line naming the day. */
 .day-divider {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  margin: 1rem 0 0.25rem;
+  gap: var(--space-12);
+  margin: var(--space-16) 0 var(--space-4);
   color: var(--muted);
-  font-size: 0.75rem;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
 }
 
 .day-divider::before,
@@ -823,7 +768,7 @@ textarea:focus-visible {
 
 .messages > .earlier {
   align-self: center;
-  margin-bottom: 0.5rem;
+  margin-bottom: var(--space-8);
 }
 
 /* The log keeps the reader's place itself (src/logScroll.ts), so the
@@ -836,11 +781,12 @@ textarea:focus-visible {
 .new-divider {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  margin: 0.5rem 0 0.25rem;
+  gap: var(--space-8);
+  margin: var(--space-8) 0 var(--space-4);
   color: var(--danger);
-  font-size: 0.75rem;
-  font-weight: 700;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
   text-transform: uppercase;
 }
 
@@ -856,15 +802,16 @@ textarea:focus-visible {
   align-self: center;
   position: relative;
   z-index: 1;
-  margin: -3rem 0 0.75rem;
-  padding: 0.4rem 0.9rem;
+  margin: calc(-1 * var(--space-48)) 0 var(--space-12);
+  padding: var(--space-8) var(--space-12);
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--corner-full);
   background: var(--text);
-  color: var(--bg);
-  font-size: 0.85rem;
-  font-weight: 600;
-  box-shadow: var(--shadow);
+  color: var(--canvas);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
+  box-shadow: var(--shadow-overlay);
 }
 
 .jump-present:hover {
@@ -878,48 +825,49 @@ textarea:focus-visible {
 }
 
 .app-failed {
-  max-width: 32rem;
-  margin: 15vh auto;
-  padding: 0 1.25rem;
+  max-width: 30rem;
+  margin: auto;
+  padding: 0 var(--space-16);
 }
 
 .empty {
   margin: auto;
   color: var(--muted);
   text-align: center;
-  padding: 2rem;
-  max-width: 28rem;
+  padding: var(--space-32);
+  max-width: 26rem;
 }
 
 .message {
   display: flex;
-  gap: 0.75rem;
-  padding: 0.3rem 0.5rem;
-  border-radius: var(--radius-sm);
-  transition: background 0.1s;
+  gap: var(--space-12);
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--corner-8);
+  transition: background var(--motion-100);
 }
 
 .message:not(.grouped) {
-  margin-top: 0.6rem;
+  margin-top: var(--space-8);
 }
 
 .day-divider + .message {
-  margin-top: 0.25rem;
+  margin-top: var(--space-4);
 }
 
 .message:hover {
-  background: var(--bg-soft);
+  background: var(--surface);
 }
 
 .message .meta strong {
-  font-weight: 600;
+  font-weight: var(--strong);
 }
 
 /* A grouped message's time sits in the avatar's place, shown on hover.
    It appears at once: faded part way in, its text is too faint to read. */
 .message .gutter {
-  font-size: 0.65rem;
-  line-height: 1.6rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+
   text-align: right;
   white-space: nowrap;
   opacity: 0;
@@ -941,70 +889,73 @@ textarea:focus-visible {
 
 .message .meta {
   display: flex;
-  gap: 0.5rem;
+  gap: var(--space-8);
   align-items: baseline;
 }
 
 .message time {
   flex: none;
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
 /* A search's match, once scrolled to. */
 .message.focused {
-  background: var(--accent-soft);
+  background: var(--chosen);
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* Message search: the field, what it found, and the words matched. */
 .search label {
   display: grid;
-  gap: 0.35rem;
-  font-weight: 600;
+  gap: var(--space-4);
+  font-weight: var(--strong);
 }
 
 .search-status {
-  margin: 0.75rem 0 0.5rem;
+  margin: var(--space-12) 0 var(--space-8);
   color: var(--muted);
-  font-size: 0.875rem;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
 }
 
 .search-results {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: min(28rem, calc(100vh - 16rem));
+  max-height: min(26rem, calc(100vh - 15rem));
   overflow-y: auto;
   display: grid;
-  gap: 0.25rem;
+  gap: var(--space-4);
 }
 
 .search-hit {
   display: grid;
-  gap: 0.2rem;
+  gap: var(--space-4);
   width: 100%;
   text-align: left;
   border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  padding: 0.55rem 0.75rem;
-  font-weight: normal;
+  border-radius: var(--corner-8);
+  background: var(--canvas);
+  padding: var(--space-8) var(--space-12);
+  font-weight: var(--regular);
 }
 
 .search-hit:hover:not(:disabled) {
-  background: var(--bg-soft);
+  background: var(--surface);
 }
 
 .search-hit .meta {
   display: flex;
-  gap: 0.5rem;
+  gap: var(--space-8);
   align-items: baseline;
   flex-wrap: wrap;
 }
 
 .search-hit time,
 .search-hit .file-name {
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
 .search-text {
@@ -1017,15 +968,15 @@ textarea:focus-visible {
 }
 
 .search-text mark {
-  background: var(--accent-soft);
+  background: var(--chosen);
   color: var(--text);
-  font-weight: 600;
-  border-radius: 3px;
+  font-weight: var(--strong);
+  border-radius: var(--corner-6);
 }
 
 .message.pending {
   opacity: 0.6;
-  padding-left: calc(0.5rem + 2rem + 0.75rem);
+  padding-left: calc(var(--space-8) + var(--space-32) + var(--space-12));
 }
 
 .message.failed {
@@ -1034,61 +985,100 @@ textarea:focus-visible {
 }
 
 .gutter {
-  width: 2rem;
+  width: var(--space-32);
   flex: none;
 }
 
 .avatar {
-  --hue: 240;
-  width: 2rem;
-  height: 2rem;
+  width: var(--space-32);
+  height: var(--space-32);
   flex: none;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  font-weight: 700;
-  font-size: 0.85rem;
-  color: #fff;
-  background: linear-gradient(135deg, hsl(var(--hue) 60% 60%), hsl(calc(var(--hue) + 25) 55% 48%));
-  text-shadow: 0 1px 1px rgb(0 0 0 / 0.15);
+  font-weight: var(--strong);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  color: var(--on-avatar);
+  background: var(--avatar-0);
+}
+
+.avatar.small {
+  width: var(--space-24);
+  height: var(--space-24);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+.avatar[data-fill="1"] {
+  background: var(--avatar-1);
+}
+
+.avatar[data-fill="2"] {
+  background: var(--avatar-2);
+}
+
+.avatar[data-fill="3"] {
+  background: var(--avatar-3);
+}
+
+.avatar[data-fill="4"] {
+  background: var(--avatar-4);
+}
+
+.avatar[data-fill="5"] {
+  background: var(--avatar-5);
+}
+
+.avatar[data-fill="6"] {
+  background: var(--avatar-6);
+}
+
+.avatar[data-fill="7"] {
+  background: var(--avatar-7);
+}
+
+.avatar[data-fill="8"] {
+  background: var(--avatar-8);
 }
 
 .notice {
-  margin: 0 1.25rem 0.25rem;
+  margin: 0 var(--space-16) var(--space-4);
   color: var(--danger);
-  font-size: 0.85rem;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
 }
 
 .composer {
   position: relative;
   display: flex;
   align-items: flex-end;
-  gap: 0.25rem;
-  margin: 0.5rem 1.25rem 1.1rem;
-  padding: 0.3rem;
+  gap: var(--space-4);
+  margin: var(--space-8) var(--space-16) var(--space-16);
+  padding: var(--space-4);
   border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--bg);
-  box-shadow: var(--shadow-sm);
+  border-radius: var(--corner-12);
+  background: var(--canvas);
+  box-shadow: var(--shadow-raised);
   transition:
-    border-color 0.15s,
-    box-shadow 0.15s;
+    border-color var(--motion-100),
+    box-shadow var(--motion-100);
 }
 
 .composer:focus-within {
   border-color: var(--accent);
-  box-shadow: var(--ring);
+  box-shadow: 0 0 0 3px var(--ring);
 }
 
 .composer textarea,
 .composer textarea:focus-visible {
   resize: none;
-  min-height: 2.5rem;
+  min-height: var(--height-36);
   max-height: 10rem;
   border: none;
   box-shadow: none;
   background: transparent;
-  padding: 0.55rem 0.5rem;
+  padding: var(--space-8);
   field-sizing: content;
 }
 
@@ -1110,44 +1100,44 @@ textarea:focus-visible {
 }
 
 .composer .picker-anchor > .icon-button {
-  width: 2.5rem;
-  height: 2.5rem;
-  border-radius: 10px;
+  width: var(--height-36);
+  height: var(--height-36);
+  border-radius: var(--corner-8);
 }
 
 .composer .send {
   flex: none;
-  height: 2.5rem;
-  border-radius: 10px;
+  height: var(--height-36);
+  border-radius: var(--corner-8);
 }
 
 .composer .send.icon-only {
-  width: 2.5rem;
+  width: var(--height-36);
   padding: 0;
 }
 
 .members {
-  background: var(--bg-soft);
+  background: var(--surface);
   border-left: 1px solid var(--line);
   overflow-y: auto;
-  padding: 0.5rem;
+  padding: var(--space-8);
 }
 
 .members .member {
   width: 100%;
   display: flex;
   justify-content: flex-start;
-  gap: 0.6rem;
+  gap: var(--space-8);
   align-items: center;
-  padding: 0.35rem 0.6rem;
+  padding: var(--space-4) var(--space-8);
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: var(--corner-8);
   background: none;
   text-align: left;
 }
 
 .members .member:hover:not(:disabled) {
-  background: var(--bg-hover);
+  background: var(--hover);
 }
 
 .members .member:active:not(:disabled) {
@@ -1169,11 +1159,11 @@ textarea:focus-visible {
 }
 
 .member .verified {
-  margin-left: -0.3rem;
+  margin-left: calc(-1 * var(--space-4));
 }
 
 .member-name {
-  font-weight: 500;
+  font-weight: var(--medium);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1181,25 +1171,26 @@ textarea:focus-visible {
 
 .badge {
   margin-left: auto;
-  font-size: 0.68rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: var(--caps);
   color: var(--accent-strong);
-  background: var(--accent-soft);
-  border-radius: 999px;
-  padding: 0.05rem 0.45rem;
+  background: var(--chosen);
+  border-radius: var(--corner-full);
+  padding: 0 var(--space-8);
 }
 
-@media (max-width: 900px) {
+@media (max-width: 56.25em) {
   .app {
-    grid-template-columns: 200px 1fr;
+    grid-template-columns: minmax(0, min(12.5rem, 40vw)) minmax(0, 1fr);
   }
   .members {
     display: none;
   }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 37.5em) {
   .shell {
     grid-template-columns: 1fr;
     grid-template-rows: auto 1fr;
@@ -1210,14 +1201,14 @@ textarea:focus-visible {
     flex-direction: row;
   }
   .rail {
-    padding: 0.4rem 0.5rem;
+    padding: var(--space-8);
     border-right: none;
     border-bottom: 1px solid var(--line);
     overflow-x: auto;
   }
   .server {
-    width: 38px;
-    height: 38px;
+    width: var(--height-36);
+    height: var(--height-36);
     flex: none;
   }
   /* The rail runs across the top, so it has no edge for the pill. */
@@ -1229,7 +1220,7 @@ textarea:focus-visible {
   }
 }
 
-@media (min-width: 601px) {
+@media (min-width: 37.5625em) {
   .narrow-settings {
     display: none;
   }
@@ -1238,17 +1229,19 @@ textarea:focus-visible {
 .warning {
   display: block;
   color: var(--danger);
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
 /* A standing warning about the server, under a conversation's messages;
    the banners above them keep the accent. */
 p.banner {
-  margin: 0 1.25rem 0.5rem;
-  padding: 0.5rem 0.75rem;
-  border-radius: 0.5rem;
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
-  font-size: 0.85rem;
+  margin: 0 var(--space-16) var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--corner-8);
+  background: var(--danger-soft);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
 }
 
 /* -- Managing the community ------------------------------------------------ */
@@ -1257,14 +1250,14 @@ select {
   font: inherit;
   color: inherit;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 0.55rem 2rem 0.55rem 0.8rem;
+  border-radius: var(--corner-8);
+  padding: var(--space-8) var(--space-32) var(--space-8) var(--space-12);
   /* Its own arrow, as far from the edge as the text is. */
   appearance: none;
   background:
-    linear-gradient(45deg, transparent 50%, var(--muted) 50%) calc(100% - 1.05rem + 0.5px) 55% / 0.3rem 0.3rem no-repeat,
-    linear-gradient(135deg, var(--muted) 50%, transparent 50%) calc(100% - 0.75rem) 55% / 0.3rem 0.3rem no-repeat,
-    var(--bg);
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%) calc(100% - 1rem) 55% / 0.3125rem 0.3125rem no-repeat,
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%) calc(100% - 0.6875rem) 55% / 0.3125rem 0.3125rem no-repeat,
+    var(--canvas);
 }
 
 select:disabled {
@@ -1289,7 +1282,7 @@ input[type="radio"]:focus-visible {
 
 /* What can be done here, as rows like the channels below. */
 .sidebar .sidebar-actions {
-  padding: 0.5rem 0.5rem 0;
+  padding: var(--space-8) var(--space-8) 0;
 }
 
 .sidebar .sidebar-actions + nav {
@@ -1300,28 +1293,24 @@ input[type="radio"]:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2rem;
-  height: 2rem;
-  padding: 0 0.4rem;
+  min-width: var(--height-28);
+  height: var(--height-28);
+  padding: 0 var(--space-4);
   border-color: transparent;
   background: none;
   color: var(--muted);
-  font-size: 1.1rem;
-  line-height: 1;
-  border-radius: var(--radius-sm);
+  border-radius: var(--corner-8);
 }
 
 .icon-button:hover:not(:disabled) {
   color: var(--text);
-  background: var(--bg-hover);
+  background: var(--hover);
 }
 
 .icon-button.small {
-  min-width: 1.6rem;
-  height: 1.6rem;
-  padding: 0 0.2rem;
-  font-size: 0.95rem;
-  border-radius: 6px;
+  min-width: var(--height-28);
+  height: var(--height-28);
+  border-radius: var(--corner-6);
 }
 
 .sidebar h3.category {
@@ -1330,12 +1319,12 @@ input[type="radio"]:focus-visible {
   justify-content: space-between;
   min-height: var(--slot);
   box-sizing: content-box;
-  margin-right: calc(var(--edge) - 0.5rem - var(--slot) / 2);
-  padding: 0.5rem 0 0.15rem 0.6rem;
+  margin-right: calc(var(--edge) - var(--space-8) - var(--slot) / 2);
+  padding: var(--space-8) 0 var(--space-2) var(--space-8);
 }
 
 .channel-header .back {
-  margin-left: -0.4rem;
+  margin-left: calc(-1 * var(--space-8));
 }
 
 .channel-header .icon-button {
@@ -1344,8 +1333,8 @@ input[type="radio"]:focus-visible {
 
 button.danger {
   color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
-  font-weight: 600;
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  font-weight: var(--strong);
 }
 
 button.danger:hover:not(:disabled) {
@@ -1353,31 +1342,31 @@ button.danger:hover:not(:disabled) {
 }
 
 .dialog {
-  width: min(28rem, calc(100vw - 2rem));
-  max-height: calc(100vh - 4rem);
+  width: min(28rem, calc(100vw - var(--space-32)));
+  max-height: calc(100dvh - 4rem);
   border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  padding: 1.25rem 1.4rem 1.4rem;
-  background: var(--bg);
+  border-radius: var(--corner-12);
+  padding: var(--space-16) var(--space-24) var(--space-24);
+  background: var(--canvas);
   color: var(--text);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow-overlay);
 }
 
 .dialog.wide {
-  width: min(46rem, calc(100vw - 2rem));
+  width: min(45rem, calc(100vw - var(--space-32)));
 }
 
 .dialog::backdrop {
-  background: rgb(10 10 20 / 0.5);
-  backdrop-filter: blur(3px);
+  background: var(--scrim);
 }
 
 /* Two classes, to win over the sidebar's own headings when the dialog is
    opened from there. */
 .dialog .dialog-section {
   padding: 0;
-  font-size: 1rem;
-  font-weight: 650;
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  font-weight: var(--strong);
   text-transform: none;
   letter-spacing: normal;
   color: var(--text);
@@ -1386,13 +1375,13 @@ button.danger:hover:not(:disabled) {
 /* Space between the parts of a dialog, so its controls don't touch, and
    a line above each new section. */
 .dialog .stack > * + * {
-  margin-top: 1rem;
+  margin-top: var(--space-16);
 }
 
 .dialog .stack > * + .dialog-section,
 .dialog .stack > * + :is(section, form):has(> .dialog-section:first-child) {
-  margin-top: 1.5rem;
-  padding-top: 1.25rem;
+  margin-top: var(--space-24);
+  padding-top: var(--space-16);
   border-top: 1px solid var(--line);
 }
 
@@ -1407,16 +1396,18 @@ button.danger:hover:not(:disabled) {
 .setting strong,
 .toggle strong,
 .add-friend > label {
-  font-size: 0.9rem;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
 }
 
 .dialog label :is(input, select, textarea, small) {
-  font-weight: 400;
+  font-weight: var(--regular);
 }
 
 .dialog label :is(input, select, textarea) {
-  font-size: 1rem;
+  font-size: var(--text-md);
+  line-height: var(--line-md);
 }
 
 /* A field's name above its control. */
@@ -1425,14 +1416,14 @@ button.danger:hover:not(:disabled) {
 .add-friend > label {
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: var(--space-8);
 }
 
 /* A field and the button that applies it, in one line. */
 .field-row {
   display: flex;
   align-items: flex-end;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }
 
 .field-row > label:not(.button-like) {
@@ -1443,7 +1434,7 @@ button.danger:hover:not(:disabled) {
 /* The buttons at the right of a dialog are one column: as wide as each
    other, whatever their words. */
 .dialog {
-  --action: 9.5rem;
+  --action: 9rem;
 }
 
 .dialog .actions > button,
@@ -1456,30 +1447,30 @@ button.danger:hover:not(:disabled) {
 }
 
 .field-row > :is(button, .button-like) {
-  min-height: 2.75rem;
+  min-height: var(--height-36);
 }
 
 .field-row > input[type="color"] {
-  flex: 0 0 2.75rem;
-  width: 2.75rem;
-  height: 2.75rem;
-  padding: 0.25rem;
+  flex: 0 0 var(--height-36);
+  width: var(--height-36);
+  height: var(--height-36);
+  padding: var(--space-4);
 }
 
-@media (max-width: 600px) {
+@media (max-width: 37.5em) {
   .dialog {
-    --action: 7rem;
+    --action: 6.5rem;
   }
 
   .dialog :is(.setting, .spread) button {
-    padding-inline: 0.5rem;
+    padding-inline: var(--space-8);
   }
 }
 
 /* What applies at once, below a form's own button. */
 .dialog .apart {
-  margin-top: 1.5rem;
-  padding-top: 1.25rem;
+  margin-top: var(--space-24);
+  padding-top: var(--space-16);
   border-top: 1px solid var(--line);
 }
 
@@ -1487,28 +1478,29 @@ button.danger:hover:not(:disabled) {
 .field-pair {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 0.75rem;
+  gap: var(--space-12);
 }
 
 .dialog-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 1rem;
+  margin-bottom: var(--space-16);
 }
 
 .dialog-header h2 {
-  font-size: 1.1rem;
+  font-size: var(--text-lg);
+  line-height: var(--line-lg);
 }
 
 /* Its cross, not the button's edge, ends where the dialog's content does. */
 .dialog-header .close {
-  margin: -0.4rem -0.45rem -0.4rem 0;
+  margin: calc(-1 * var(--space-8)) calc(-1 * var(--space-8)) calc(-1 * var(--space-8)) 0;
 }
 
 .row {
   display: flex;
-  gap: 0.5rem;
+  gap: var(--space-8);
   align-items: center;
   flex-wrap: wrap;
 }
@@ -1517,13 +1509,13 @@ button.danger:hover:not(:disabled) {
 .row > select {
   flex: 1;
   width: auto;
-  min-width: 8rem;
+  min-width: 7.5rem;
 }
 
 .row > input[type="color"] {
-  flex: 0 0 2.6rem;
+  flex: 0 0 var(--height-36);
   min-width: 0;
-  padding: 0.2rem;
+  padding: var(--space-4);
   height: auto;
   align-self: stretch;
 }
@@ -1553,16 +1545,16 @@ button.danger:hover:not(:disabled) {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
+  gap: var(--space-4);
 }
 
 /* More tabs than a phone is wide scroll sideways. */
 .tabs {
   display: flex;
-  gap: 0.25rem;
+  gap: var(--space-4);
   overflow-x: auto;
   border-bottom: 1px solid var(--line);
-  margin-bottom: 1rem;
+  margin-bottom: var(--space-16);
 }
 
 .tab {
@@ -1572,7 +1564,7 @@ button.danger:hover:not(:disabled) {
   border-radius: 0;
   background: none;
   color: var(--muted);
-  padding: 0.5rem 0.8rem;
+  padding: var(--space-8) var(--space-12);
 }
 
 /* Within the tab, since the strip that scrolls cuts off what is outside. */
@@ -1583,7 +1575,7 @@ button.danger:hover:not(:disabled) {
 .tab.active {
   color: var(--text);
   border-bottom-color: var(--accent);
-  font-weight: 600;
+  font-weight: var(--strong);
 }
 
 fieldset {
@@ -1595,19 +1587,19 @@ fieldset {
 
 legend {
   padding: 0;
-  margin-bottom: 0.5rem;
+  margin-bottom: var(--space-8);
 }
 
 fieldset.choice {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem 1.25rem;
+  gap: var(--space-8) var(--space-16);
 }
 
 /* Choices that explain themselves go one to a line. */
 fieldset.choice.stack {
   flex-direction: column;
-  gap: 0.75rem;
+  gap: var(--space-12);
 }
 
 .dialog fieldset.choice.stack > * {
@@ -1618,40 +1610,40 @@ fieldset.choice.stack {
 .dialog fieldset > label:not(.toggle):has(> input[type="checkbox"], > input[type="radio"]) {
   display: flex;
   align-items: flex-start;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }
 
 .dialog fieldset > label:not(.toggle) > :is(input[type="checkbox"], input[type="radio"]) {
   flex: none;
-  width: 1.1rem;
-  height: 1.1rem;
-  margin: 0.2rem 0 0;
+  width: 1rem;
+  height: 1rem;
+  margin: var(--space-4) 0 0;
   accent-color: var(--accent);
 }
 
 /* One switch to a line, in the column the buttons are in. */
 fieldset.switches {
   display: grid;
-  gap: 0.75rem;
+  gap: var(--space-12);
 }
 
 label.toggle:has(> input[type="checkbox"]) {
   flex-direction: row-reverse;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: var(--space-12);
 }
 
 fieldset.permissions {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
-  gap: 0.6rem 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
+  gap: var(--space-8) var(--space-16);
 }
 
 label.toggle {
   display: flex;
-  gap: 0.55rem;
+  gap: var(--space-8);
   align-items: flex-start;
-  font-weight: 400;
+  font-weight: var(--regular);
 }
 
 label.toggle input {
@@ -1659,35 +1651,35 @@ label.toggle input {
   flex: none;
   position: relative;
   width: 2.25rem;
-  height: 1.3rem;
-  margin: 0.1rem 0 0;
+  height: 1.25rem;
+  margin: var(--space-2) 0 0;
   padding: 0;
   border: none;
-  border-radius: 999px;
-  background: var(--switch-off);
+  border-radius: var(--corner-full);
+  background: var(--control);
   cursor: pointer;
-  transition: background 0.2s var(--ease);
+  transition: background var(--motion-160) var(--ease);
 }
 
 label.toggle input::after {
   content: "";
   position: absolute;
-  top: 0.15rem;
-  left: 0.15rem;
+  top: 0.125rem;
+  left: 0.125rem;
   width: 1rem;
   height: 1rem;
   border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
-  transition: transform 0.2s var(--ease);
+  background: var(--on-veil);
+  box-shadow: var(--shadow-raised);
+  transition: transform var(--motion-160) var(--ease);
 }
 
 label.toggle input:checked {
-  background: var(--switch-on);
+  background: var(--accent);
 }
 
 label.toggle input:checked::after {
-  transform: translateX(0.95rem);
+  transform: translateX(1rem);
 }
 
 label.toggle input:disabled {
@@ -1700,7 +1692,7 @@ label.toggle input[type="radio"] {
   appearance: auto;
   width: 1rem;
   height: 1rem;
-  margin: 0.2rem 0 0;
+  margin: var(--space-4) 0 0;
   background: none;
 }
 
@@ -1729,30 +1721,30 @@ label.toggle span {
 
 .roles {
   display: grid;
-  grid-template-columns: 13rem 1fr;
-  gap: 1rem;
-  min-height: 20rem;
+  grid-template-columns: 12rem 1fr;
+  gap: var(--space-16);
+  min-height: 19rem;
 }
 
 .role-item {
   width: 100%;
   display: flex;
   justify-content: flex-start;
-  gap: 0.5rem;
+  gap: var(--space-8);
   align-items: center;
   border: none;
   background: none;
   text-align: left;
-  padding: 0.4rem 0.6rem;
+  padding: var(--space-8);
 }
 
 .role-item.active {
-  background: var(--accent-soft);
+  background: var(--chosen);
 }
 
 .swatch {
-  width: 0.7rem;
-  height: 0.7rem;
+  width: 0.625rem;
+  height: 0.625rem;
   border-radius: 50%;
   background: var(--swatch, var(--muted));
   flex: none;
@@ -1761,9 +1753,9 @@ label.toggle span {
 .role-list {
   display: flex;
   flex-direction: column;
-  gap: 0.6rem;
+  gap: var(--space-8);
   border-right: 1px solid var(--line);
-  padding-right: 1rem;
+  padding-right: var(--space-16);
 }
 
 .role-list .row > * {
@@ -1780,20 +1772,20 @@ label.toggle span {
   width: 100%;
   justify-content: flex-start;
   text-align: left;
-  margin-top: 0.4rem;
-  font-weight: 600;
+  margin-top: var(--space-8);
+  font-weight: var(--strong);
 }
 
 .tristate {
   width: 100%;
   border-collapse: collapse;
-  margin: 0.4rem 0 0.8rem;
+  margin: var(--space-8) 0 var(--space-12);
 }
 
 .tristate th {
   text-align: left;
-  font-weight: 400;
-  padding: 0.25rem 0;
+  font-weight: var(--regular);
+  padding: var(--space-4) 0;
 }
 
 .tristate td {
@@ -1803,7 +1795,7 @@ label.toggle span {
 .segmented {
   display: inline-flex;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--corner-8);
   overflow: hidden;
 }
 
@@ -1814,8 +1806,9 @@ label.toggle span {
 
 .setting > .segmented label {
   flex: 1;
-  padding: 0.55rem 0.4rem;
-  font-size: 0.85rem;
+  padding: var(--space-8);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
   text-align: center;
 }
 
@@ -1829,8 +1822,9 @@ label.toggle span {
 
 .segmented label {
   position: relative;
-  padding: 0.2rem 0.6rem;
-  font-size: 0.8rem;
+  padding: var(--space-4) var(--space-8);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   cursor: pointer;
 }
 
@@ -1847,7 +1841,8 @@ label.toggle span {
 }
 
 .segmented label.on.allow {
-  background: color-mix(in srgb, #2e9d5b 20%, transparent);
+  background: var(--success-soft);
+  color: var(--success);
 }
 
 .segmented label.on.deny {
@@ -1856,20 +1851,20 @@ label.toggle span {
 }
 
 .segmented label.on.chosen {
-  background: var(--accent-soft);
+  background: var(--chosen);
   color: var(--accent-strong);
 }
 
 .segmented label.on.inherit {
-  background: var(--bg-sunken);
+  background: var(--sunken);
 }
 
 .audit li {
   display: flex;
-  gap: 0.35rem;
+  gap: var(--space-4);
   flex-wrap: wrap;
   align-items: baseline;
-  padding: 0.35rem 0;
+  padding: var(--space-4) 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -1879,10 +1874,11 @@ label.toggle span {
 
 .audit time {
   margin-left: auto;
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
-@media (max-width: 600px) {
+@media (max-width: 37.5em) {
   .roles {
     grid-template-columns: 1fr;
   }
@@ -1908,13 +1904,13 @@ label.toggle span {
    who is in it below. */
 .channel-row .edit {
   position: absolute;
-  top: calc((2.2rem - var(--slot)) / 2 + 1px);
-  right: calc(var(--edge) - 0.5rem - var(--slot) / 2);
+  top: calc((var(--row) - var(--slot)) / 2 + 1px);
+  right: calc(var(--edge) - var(--space-8) - var(--slot) / 2);
 }
 
 .channel-row:has(.edit):hover .channel,
 .channel-row:has(.edit):focus-within .channel {
-  padding-right: 2.25rem;
+  padding-right: var(--space-32);
 }
 
 /* The gear takes the count's place while it shows. */
@@ -1944,7 +1940,7 @@ label.toggle span {
   .channel-row:has(.edit) .channel,
   .channel-row:has(.edit):hover .channel,
   .channel-row:has(.edit):focus-within .channel {
-    padding-right: 2.75rem;
+    padding-right: var(--space-48);
   }
   .channel-row:has(.edit):hover .count,
   .channel-row:has(.edit):focus-within .count {
@@ -1966,7 +1962,7 @@ label.toggle span {
 
 .row-actions {
   display: inline-flex;
-  gap: 0.1rem;
+  gap: var(--space-2);
 }
 
 .message {
@@ -1975,19 +1971,19 @@ label.toggle span {
 
 .message .message-actions {
   position: absolute;
-  top: -0.75rem;
-  right: 0.5rem;
+  top: calc(-1 * var(--space-12));
+  right: var(--space-8);
   display: flex;
-  gap: 0.1rem;
+  gap: var(--space-2);
   border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: var(--corner-8);
 }
 
 .message:hover .message-actions,
 .message:focus-within .message-actions {
   border-color: var(--line);
-  background: var(--bg);
-  box-shadow: var(--shadow-sm);
+  background: var(--canvas);
+  box-shadow: var(--shadow-raised);
 }
 
 /* Message text as formatted (markdown.ts). */
@@ -2002,33 +1998,33 @@ label.toggle span {
 
 .message .text ul,
 .message .text ol {
-  margin: 0.2rem 0;
-  padding-left: 1.4rem;
+  margin: var(--space-4) 0;
+  padding-left: var(--space-24);
 }
 
 .message .text blockquote {
-  margin: 0.2rem 0;
-  padding-left: 0.7rem;
+  margin: var(--space-4) 0;
+  padding-left: var(--space-12);
   border-left: 3px solid var(--line);
 }
 
 .message .text .message-heading {
-  margin: 0.3rem 0 0.1rem;
+  margin: var(--space-4) 0 var(--space-2);
 }
 
 .message .text code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--mono);
   font-size: 0.85em;
-  padding: 0.05rem 0.3rem;
-  border-radius: 4px;
-  background: var(--bg-sunken);
+  padding: 0 var(--space-4);
+  border-radius: var(--corner-6);
+  background: var(--sunken);
 }
 
 .message .text .code-block {
-  margin: 0.3rem 0;
-  padding: 0.5rem 0.7rem;
-  border-radius: var(--radius-sm);
-  background: var(--bg-sunken);
+  margin: var(--space-4) 0;
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--corner-8);
+  background: var(--sunken);
   overflow-x: auto;
 }
 
@@ -2043,7 +2039,7 @@ label.toggle span {
 }
 
 .spoiler {
-  border-radius: 4px;
+  border-radius: var(--corner-6);
   background: var(--text);
   color: transparent;
   cursor: pointer;
@@ -2054,7 +2050,7 @@ label.toggle span {
 }
 
 .spoiler.shown {
-  background: var(--bg-sunken);
+  background: var(--sunken);
   color: inherit;
   cursor: auto;
 }
@@ -2072,7 +2068,8 @@ img.emoji {
 }
 
 .message .edited {
-  font-size: 0.7rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   /* Readable on a focused or mentioned row's tint too. */
   color: color-mix(in srgb, var(--muted) 80%, var(--text));
 }
@@ -2080,13 +2077,14 @@ img.emoji {
 .replied {
   display: block;
   max-width: 100%;
-  margin: 0 0 0.15rem;
-  padding: 0 0 0 0.6rem;
+  margin: 0 0 var(--space-2);
+  padding: 0 0 0 var(--space-8);
   border: none;
   border-left: 2px solid var(--line);
   border-radius: 0;
   background: none;
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   text-align: left;
   white-space: nowrap;
   overflow: hidden;
@@ -2101,58 +2099,60 @@ div.replied {
 .reactions {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.25rem;
-  margin-top: 0.25rem;
+  gap: var(--space-4);
+  margin-top: var(--space-4);
 }
 
 .reaction {
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
-  padding: 0.1rem 0.45rem;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-8);
   border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--bg-soft);
-  font-size: 0.85rem;
-  line-height: 1.4;
+  border-radius: var(--corner-full);
+  background: var(--surface);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+
 }
 
 .reaction.mine {
   border-color: var(--accent);
-  background: var(--accent-soft);
+  background: var(--chosen);
 }
 
 .reaction .tally {
-  font-size: 0.75rem;
-  font-weight: 600;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
 }
 
 .link-preview {
   display: flex;
-  gap: 0.6rem;
-  max-width: 28rem;
-  margin-top: 0.3rem;
-  padding: 0.5rem 0.6rem;
+  gap: var(--space-8);
+  max-width: 26rem;
+  margin-top: var(--space-4);
+  padding: var(--space-8);
   border: 1px solid var(--line);
   border-left: 3px solid var(--accent);
-  border-radius: var(--radius-sm);
-  background: var(--bg-soft);
+  border-radius: var(--corner-8);
+  background: var(--surface);
   color: inherit;
   text-decoration: none;
 }
 
 .link-preview img {
-  width: 4.5rem;
-  height: 4.5rem;
+  width: 4rem;
+  height: 4rem;
   flex: none;
   object-fit: cover;
-  border-radius: 6px;
+  border-radius: var(--corner-6);
 }
 
 .link-preview > span {
   display: flex;
   flex-direction: column;
-  gap: 0.15rem;
+  gap: var(--space-2);
   min-width: 0;
 }
 
@@ -2170,14 +2170,14 @@ div.replied {
 .emoji-picker {
   position: absolute;
   z-index: 20;
-  bottom: calc(100% + 0.4rem);
+  bottom: calc(100% + var(--space-8));
   right: 0;
-  width: 15.5rem;
-  padding: 0.5rem;
+  width: 15rem;
+  padding: var(--space-8);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg);
-  box-shadow: var(--shadow);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
+  box-shadow: var(--shadow-overlay);
 }
 
 .composer .emoji-picker {
@@ -2187,37 +2187,39 @@ div.replied {
 
 .message-actions .emoji-picker {
   bottom: auto;
-  top: calc(100% + 0.3rem);
+  top: calc(100% + var(--space-4));
 }
 
 .emoji-grid {
   display: grid;
   grid-template-columns: repeat(6, 1fr);
-  gap: 0.15rem;
+  gap: var(--space-2);
 }
 
 .emoji-choice {
-  padding: 0.2rem;
+  padding: var(--space-4);
   border: none;
   background: none;
-  font-size: 1.25rem;
-  line-height: 1.2;
+  font-size: var(--text-xl);
+  line-height: var(--line-xl);
+
 }
 
 .emoji-choice:hover,
 .emoji-choice:focus-visible {
-  background: var(--bg-hover);
+  background: var(--hover);
 }
 
 .composing {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin: 0 1.25rem -0.3rem;
-  padding: 0.3rem 0.6rem;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  background: var(--bg-sunken);
-  font-size: 0.8rem;
+  margin: 0 var(--space-16) calc(-1 * var(--space-4));
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--corner-8) var(--corner-8) 0 0;
+  background: var(--sunken);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
 .emoji-list {
@@ -2226,13 +2228,13 @@ div.replied {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
+  gap: var(--space-4);
 }
 
 .emoji-list li {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }
 
 /* Shows the chosen file's name, cut short when long. */
@@ -2256,24 +2258,25 @@ div.replied {
 }
 
 .slowmode {
-  margin: 0 1rem 0.5rem;
-  font-size: 0.85rem;
+  margin: 0 var(--space-16) var(--space-8);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
 }
 
 blockquote.reported {
   margin: 0;
-  padding: 0.5rem 0.75rem;
+  padding: var(--space-8) var(--space-12);
   border-left: 3px solid var(--line);
   overflow-wrap: anywhere;
 }
 
 blockquote.reported p {
-  margin: 0.25rem 0 0;
+  margin: var(--space-4) 0 0;
   white-space: pre-wrap;
 }
 
 blockquote.reported .report-title {
-  font-weight: 600;
+  font-weight: var(--strong);
 }
 
 ul.reports {
@@ -2282,65 +2285,67 @@ ul.reports {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: var(--space-16);
 }
 
 .report {
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: var(--space-16);
 }
 
 /* Four buttons: two by two where they don't fit one line. */
-@media (max-width: 700px) {
+@media (max-width: 43.75em) {
   .report .actions > button {
-    flex: 1 1 calc(50% - 0.25rem);
+    flex: 1 1 calc(50% - var(--space-4));
   }
 }
 
 .report + .report {
-  padding-top: 1rem;
+  padding-top: var(--space-16);
   border-top: 1px solid var(--line);
 }
 
 .narrow-only {
   display: none;
-  font-size: 0.85rem;
-  padding: 0.3rem 0.7rem;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  padding: var(--space-4) var(--space-12);
 }
 
 /* Rows reach past the title by their own padding, so pictures line up. */
 .members-dialog ul {
   list-style: none;
-  margin: 0 -0.4rem;
+  margin: 0 calc(-1 * var(--space-8));
   padding: 0;
 }
 
 .members-dialog h3 {
-  font-size: 0.72rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--caps);
   color: var(--muted);
-  padding: 0.6rem 0 0.3rem;
+  padding: var(--space-8) 0 var(--space-4);
 }
 
 .members-dialog .member {
   width: 100%;
   display: flex;
   justify-content: flex-start;
-  gap: 0.6rem;
+  gap: var(--space-8);
   align-items: center;
   border: none;
   background: none;
   text-align: left;
-  padding: 0.35rem 0.4rem;
+  padding: var(--space-4) var(--space-8);
 }
 
 .members-dialog .member.offline > :not(.badge) {
   opacity: 0.65;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 56.25em) {
   .narrow-only {
     display: inline-flex;
     align-self: center;
@@ -2350,23 +2355,17 @@ ul.reports {
 /* -- Home: friends and conversations ---------------------------------------- */
 
 .app.home-view {
-  grid-template-columns: 240px 1fr;
+  grid-template-columns: minmax(0, min(15rem, 40vw)) minmax(0, 1fr);
 }
 
 /* As wide as the pictures below it, so the names line up. */
 .home-view .channel .sigil {
-  width: 24px;
+  width: var(--space-24);
 }
 
 .server.home {
   display: grid;
   place-items: center;
-}
-
-.channel .avatar {
-  width: 24px;
-  height: 24px;
-  font-size: 0.65rem;
 }
 
 .channel-name {
@@ -2377,8 +2376,8 @@ ul.reports {
 
 .dot.inline {
   margin-left: auto;
-  width: 8px;
-  height: 8px;
+  width: var(--space-8);
+  height: var(--space-8);
   border-radius: 50%;
   background: var(--danger);
 }
@@ -2391,24 +2390,25 @@ ul.reports {
 }
 
 .friends-body {
-  padding: 1rem 1.25rem;
+  padding: var(--space-16);
   display: flex;
   flex-direction: column;
-  gap: 1.25rem;
-  max-width: 44rem;
+  gap: var(--space-16);
+  max-width: 41rem;
 }
 
 .friends-body h3 {
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: var(--caps);
   color: var(--muted);
-  margin-bottom: 0.5rem;
+  margin-bottom: var(--space-8);
 }
 
 .add-friend {
   display: flex;
-  gap: 0.5rem;
+  gap: var(--space-8);
   align-items: flex-end;
 }
 
@@ -2418,12 +2418,12 @@ ul.reports {
 }
 
 .add-friend > button {
-  padding-block: 0.65rem;
+  padding-block: var(--space-8);
 }
 
 /* Buttons under a list or a paragraph. */
 .friends-body section > * + .row {
-  margin-top: 0.75rem;
+  margin-top: var(--space-12);
 }
 
 .people {
@@ -2432,19 +2432,19 @@ ul.reports {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: var(--space-4);
 }
 
 .people li {
   display: flex;
   align-items: center;
-  gap: 0.6rem;
-  padding: 0.45rem 0.5rem;
-  border-radius: 8px;
+  gap: var(--space-8);
+  padding: var(--space-8);
+  border-radius: var(--corner-8);
 }
 
 .people li:hover {
-  background: var(--bg-soft);
+  background: var(--surface);
 }
 
 .people li > button:not(.icon-button) {
@@ -2454,19 +2454,19 @@ ul.reports {
 /* Rows reach past the headings by their own padding, so their pictures
    and buttons line up with what is above and below. */
 .friends-body .people {
-  margin-inline: -0.5rem;
+  margin-inline: calc(-1 * var(--space-8));
 }
 
 .people .icon-button + .icon-button {
-  margin-left: -0.4rem;
+  margin-left: calc(-1 * var(--space-8));
 }
 
 .people .icon-button:last-child {
-  margin-right: -0.3rem;
+  margin-right: calc(-1 * var(--space-4));
 }
 
 .people .who strong {
-  font-weight: 600;
+  font-weight: var(--strong);
 }
 
 /* A long address wraps rather than running under the buttons. */
@@ -2495,7 +2495,7 @@ ul.reports {
 .voice-people,
 .sidebar .voice-people {
   list-style: none;
-  margin: 0 0 0.25rem 1.9rem;
+  margin: 0 0 var(--space-4) var(--space-32);
   padding: 0;
 }
 
@@ -2509,19 +2509,17 @@ ul.reports {
 .voice-people li {
   display: flex;
   align-items: center;
-  gap: 0.45rem;
-  padding: 0.15rem 0.25rem;
-  font-size: 0.9rem;
+  gap: var(--space-8);
+  padding: var(--space-2) var(--space-4);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
   color: var(--muted);
 }
 
 .voice-people .avatar {
-  width: 22px;
-  height: 22px;
-  font-size: 0.7rem;
   outline: 2px solid transparent;
   outline-offset: 1px;
-  transition: outline-color 0.1s;
+  transition: outline-color var(--motion-100);
 }
 
 .voice-people li.speaking {
@@ -2538,12 +2536,13 @@ ul.reports {
 
 .call-bar {
   border-top: 1px solid var(--line);
-  padding: 0.7rem 0.85rem 0.75rem 1.1rem;
+  padding: var(--space-12) var(--space-12) var(--space-12) var(--space-16);
   display: flex;
   flex-direction: column;
-  gap: 0.55rem;
-  font-size: 0.9rem;
-  background: var(--bg-soft);
+  gap: var(--space-8);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  background: var(--surface);
 }
 
 .call-bar > div:first-child {
@@ -2562,22 +2561,22 @@ ul.reports {
 }
 
 .call-controls {
-  gap: 0.4rem;
+  gap: var(--space-8);
   flex-wrap: nowrap;
 }
 
 .call-control {
-  width: 2.4rem;
-  height: 2.4rem;
+  width: var(--height-36);
+  height: var(--height-36);
   padding: 0;
   border-radius: 50%;
   border-color: transparent;
-  background: var(--bg-sunken);
+  background: var(--sunken);
   color: var(--text);
 }
 
 .call-control:hover:not(:disabled) {
-  background: var(--bg-hover);
+  background: var(--hover);
 }
 
 /* Muted or deafened: what others won't hear, or what this device won't. */
@@ -2587,59 +2586,47 @@ ul.reports {
 }
 
 .call-control[aria-pressed="true"]:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--danger) 22%, var(--bg));
+  background: color-mix(in srgb, var(--danger) 22%, var(--canvas));
 }
 
 /* The camera pressed is on, not silenced. */
 .call-control.camera[aria-pressed="true"] {
-  background: var(--accent-soft);
+  background: var(--chosen);
   color: var(--accent-strong);
 }
 
 .call-control.leave {
   margin-left: auto;
   width: 3rem;
-  border-radius: 999px;
+  border-radius: var(--corner-full);
   background: var(--danger);
-  color: #fff;
+  color: var(--on-danger);
 }
 
 .call-control.leave:hover:not(:disabled) {
   background: var(--danger-strong);
 }
 
-@media (prefers-color-scheme: dark) {
-  .call-control.leave {
-    color: #1c1c24;
-  }
-}
 
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
 
 .call-start {
   display: inline-flex;
   align-items: center;
-  gap: 0.6rem;
+  gap: var(--space-8);
 }
 
 .call-start button:not(.icon-button) {
-  padding: 0.3rem 0.8rem;
+  padding: var(--space-4) var(--space-12);
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: var(--space-4);
 }
 
 .call-status {
   color: var(--success);
-  font-size: 0.9rem;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
 }
 
 .in-call {
@@ -2651,27 +2638,27 @@ ul.reports {
 .call-people {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.25rem 1rem;
+  gap: var(--space-4) var(--space-16);
   margin: 0;
-  padding: 0.5rem 1.25rem;
+  padding: var(--space-8) var(--space-16);
   border-bottom: 1px solid var(--line);
-  background: var(--bg-soft);
+  background: var(--surface);
 }
 
 .ringing {
   position: fixed;
-  right: 1.25rem;
-  bottom: 1.25rem;
+  right: var(--space-16);
+  bottom: var(--space-16);
   z-index: 50;
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  max-width: min(28rem, calc(100vw - 2.5rem));
-  padding: 0.9rem 1rem;
-  background: var(--bg);
+  gap: var(--space-12);
+  max-width: min(26rem, calc(100vw - var(--space-32)));
+  padding: var(--space-12) var(--space-16);
+  background: var(--canvas);
   border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow);
+  border-radius: var(--corner-12);
+  box-shadow: var(--shadow-overlay);
 }
 
 .ringing > div:nth-child(2) {
@@ -2682,12 +2669,13 @@ ul.reports {
 }
 
 .ringing .row {
-  gap: 0.4rem;
+  gap: var(--space-8);
 }
 
 .ringing .accept {
   background: var(--success);
   border-color: var(--success);
+  color: var(--on-success);
 }
 
 .ringing .accept:hover:not(:disabled) {
@@ -2695,15 +2683,10 @@ ul.reports {
   border-color: var(--success-strong);
 }
 
-@media (prefers-color-scheme: dark) {
-  .ringing .accept {
-    color: #10241a;
-  }
-}
 
 @media (prefers-reduced-motion: no-preference) {
   .ringing .avatar {
-    animation: ring-pulse 1.5s ease-in-out infinite;
+    animation: ring-pulse 1500ms ease-in-out infinite;
   }
 }
 
@@ -2716,17 +2699,17 @@ ul.reports {
 /* Things that appear: dialogs, the ring, prompts and toasts. */
 @media (prefers-reduced-motion: no-preference) {
   .dialog[open] {
-    animation: rise 0.2s var(--ease);
+    animation: rise var(--motion-160) var(--ease);
   }
 
   .dialog[open]::backdrop {
-    animation: fade 0.2s ease-out;
+    animation: fade var(--motion-160) ease-out;
   }
 
   .ringing,
   .update-prompt,
   .toast {
-    animation: rise 0.25s var(--ease);
+    animation: rise var(--motion-240) var(--ease);
   }
 
 }
@@ -2749,11 +2732,11 @@ ul.reports {
 .call-videos {
   flex: none;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(11rem, 16rem));
+  grid-template-columns: repeat(auto-fill, minmax(10rem, 15rem));
   justify-content: center;
-  gap: 0.5rem;
-  padding: 0.5rem;
-  background: var(--bg-sunken);
+  gap: var(--space-8);
+  padding: var(--space-8);
+  background: var(--sunken);
   border-bottom: 1px solid var(--line);
   max-height: 40vh;
   overflow: auto;
@@ -2762,9 +2745,9 @@ ul.reports {
 .call-videos figure {
   position: relative;
   margin: 0;
-  border-radius: var(--radius);
+  border-radius: var(--corner-8);
   overflow: hidden;
-  background: #000;
+  background: var(--stage);
   aspect-ratio: 16 / 9;
   outline: 2px solid transparent;
   outline-offset: -2px;
@@ -2803,10 +2786,10 @@ ul.reports {
 
 .call-videos .full-screen {
   position: absolute;
-  right: 0.4rem;
-  bottom: 0.4rem;
-  background: rgb(0 0 0 / 0.6);
-  color: #fff;
+  right: var(--space-8);
+  bottom: var(--space-8);
+  background: var(--veil);
+  color: var(--on-veil);
 }
 
 .call-videos figure:fullscreen .full-screen {
@@ -2815,27 +2798,28 @@ ul.reports {
 
 .call-videos figcaption {
   position: absolute;
-  left: 0.4rem;
-  bottom: 0.4rem;
-  padding: 0.1rem 0.45rem;
-  border-radius: 6px;
-  background: rgb(0 0 0 / 0.6);
-  color: #fff;
-  font-size: 0.8rem;
+  left: var(--space-8);
+  bottom: var(--space-8);
+  padding: var(--space-2) var(--space-8);
+  border-radius: var(--corner-6);
+  background: var(--veil);
+  color: var(--on-veil);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
 /* Linking a device */
 .qr {
   display: block;
-  width: min(15rem, 100%);
+  width: min(14rem, 100%);
   margin: 0 auto;
   image-rendering: pixelated;
-  border-radius: var(--radius);
+  border-radius: var(--corner-8);
 }
 
 .copy-row {
   display: flex;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }
 
 .copy-row input {
@@ -2844,9 +2828,10 @@ ul.reports {
 }
 
 .link-code {
-  margin: 0.25rem 0;
-  font-size: 2.5rem;
-  font-weight: 700;
+  margin: var(--space-4) 0;
+  font-size: var(--text-2xl);
+  line-height: var(--line-2xl);
+  font-weight: var(--strong);
   letter-spacing: 0.3em;
   text-align: center;
   font-variant-numeric: tabular-nums;
@@ -2854,51 +2839,51 @@ ul.reports {
 
 .link-warning {
   background: var(--danger-soft);
-  border-radius: var(--radius);
-  padding: 0.55rem 0.75rem;
+  border-radius: var(--corner-8);
+  padding: var(--space-8) var(--space-12);
 }
 
 /* A new release is ready */
 .update-prompt {
   position: fixed;
-  bottom: 1rem;
+  bottom: var(--space-16);
   left: 50%;
   transform: translateX(-50%);
   z-index: 100;
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  padding: 0.6rem 0.9rem;
-  border-radius: var(--radius);
-  background: var(--bg);
-  box-shadow: 0 4px 18px rgb(0 0 0 / 25%);
+  gap: var(--space-12);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
+  box-shadow: var(--shadow-overlay);
 }
 
 /* Files: in the composer, and in messages. */
 .composer .attach {
   flex: none;
-  width: 2.5rem;
-  height: 2.5rem;
-  border-radius: 10px;
+  width: var(--height-36);
+  height: var(--height-36);
+  border-radius: var(--corner-8);
 }
 
 .uploads {
   list-style: none;
-  margin: 0 1.25rem;
+  margin: 0 var(--space-16);
   padding: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }
 
 .upload {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.35rem 0.4rem 0.35rem 0.7rem;
+  gap: var(--space-8);
+  padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg-soft);
+  border-radius: var(--corner-8);
+  background: var(--surface);
   max-width: 100%;
 }
 
@@ -2911,32 +2896,32 @@ ul.reports {
 }
 
 .attachment {
-  margin: 0.35rem 0 0;
+  margin: var(--space-4) 0 0;
 }
 
 .attachment.image img,
 .attachment.image .image-placeholder {
   display: block;
-  max-width: min(100%, 24rem);
-  max-height: 20rem;
-  border-radius: 8px;
+  max-width: min(100%, 22rem);
+  max-height: 19rem;
+  border-radius: var(--corner-8);
 }
 
 .attachment.image .image-placeholder {
-  padding: 1rem;
-  background: var(--bg-sunken);
+  padding: var(--space-16);
+  background: var(--sunken);
 }
 
 .attachment.file {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  max-width: 24rem;
-  padding: 0.6rem 0.75rem;
+  gap: var(--space-12);
+  max-width: 22rem;
+  padding: var(--space-8) var(--space-12);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg-soft);
+  border-radius: var(--corner-8);
+  background: var(--surface);
 }
 
 .attachment.file > div {
@@ -2953,19 +2938,19 @@ ul.reports {
 }
 
 .attachment.image img {
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-raised);
 }
 
 .toast {
   position: fixed;
-  bottom: 1.25rem;
+  bottom: var(--space-16);
   left: 50%;
   transform: translateX(-50%);
-  padding: 0.6rem 1rem;
-  border-radius: var(--radius);
-  background: var(--bg);
+  padding: var(--space-8) var(--space-16);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
   border: 1px solid var(--line);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow-overlay);
   z-index: 50;
 }
 
@@ -2984,67 +2969,73 @@ ul.reports {
 .verified {
   display: inline-flex;
   vertical-align: -2px;
-  margin-left: 0.3rem;
+  margin-left: var(--space-4);
   color: var(--accent-strong);
 }
 
 .safety-number {
   display: grid;
-  gap: 0.2rem;
+  gap: var(--space-4);
   justify-items: center;
   margin: 0;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 1.05rem;
-  letter-spacing: 0.04em;
+  font-family: var(--mono);
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  letter-spacing: var(--caps);
   user-select: all;
 }
 
 .scanner {
   display: block;
-  width: min(18rem, 100%);
+  width: min(17rem, 100%);
   margin: 0 auto;
-  border-radius: var(--radius);
-  background: #000;
+  border-radius: var(--corner-8);
+  background: var(--stage);
 }
 
 /* Under a direct conversation's messages, like the server's warnings. */
 .banner.key-change {
-  margin: 0 1.25rem 0.5rem;
+  margin: 0 var(--space-16) var(--space-8);
   border: 0;
-  border-radius: 0.5rem;
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
-  font-size: 0.85rem;
+  border-radius: var(--corner-8);
+  background: var(--danger-soft);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
 }
 
 .banner.key-change span {
-  flex: 1 1 260px;
+  flex: 1 1 16rem;
 }
 
 /* Threads, pins and forum channels. */
 .channel-header .count {
-  font-size: 0.7rem;
-  margin-left: 0.15rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  margin-left: var(--space-2);
 }
 
 .message .replies {
   display: block;
-  margin-top: 0.15rem;
-  font-size: 0.8rem;
-  font-weight: 600;
+  margin-top: var(--space-2);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
 }
 
 .message .pinned-mark {
   display: inline-flex;
-  gap: 0.25rem;
+  gap: var(--space-4);
   align-items: center;
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
 .thread-divider {
-  margin: 0.75rem 0.5rem 0.25rem;
-  padding-bottom: 0.25rem;
+  margin: var(--space-12) var(--space-8) var(--space-4);
+  padding-bottom: var(--space-4);
   border-bottom: 1px solid var(--line);
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   color: var(--muted);
 }
 
@@ -3054,7 +3045,7 @@ ul.reports {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }
 
 .posts .post {
@@ -3062,16 +3053,16 @@ ul.reports {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 0.2rem;
-  padding: 0.75rem 1rem;
+  gap: var(--space-4);
+  padding: var(--space-12) var(--space-16);
   text-align: left;
   border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
 }
 
 .posts .post:hover {
-  background: var(--bg-soft);
+  background: var(--surface);
 }
 
 .posts .snippet {
@@ -3095,8 +3086,8 @@ ul.reports {
   border-radius: 0;
   box-shadow: none;
   background: transparent;
-  font-weight: 600;
-  padding: 0.45rem 0.5rem;
+  font-weight: var(--strong);
+  padding: var(--space-8);
 }
 
 .pins {
@@ -3105,17 +3096,17 @@ ul.reports {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: var(--space-4);
   max-height: 60vh;
   overflow-y: auto;
 }
 
 .pins .pin-gone {
   display: flex;
-  gap: 0.75rem;
+  gap: var(--space-12);
   align-items: center;
   justify-content: space-between;
-  padding: 0.3rem 0.5rem;
+  padding: var(--space-4) var(--space-8);
 }
 
 .composer.forum textarea {
@@ -3127,9 +3118,10 @@ ul.reports {
 .composing-previews {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.75rem;
-  margin: 0 1.25rem -0.3rem;
-  font-size: 0.75rem;
+  gap: var(--space-12);
+  margin: 0 var(--space-16) calc(-1 * var(--space-4));
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
 }
 
 /* Bots and webhooks */
@@ -3140,9 +3132,10 @@ ul.reports {
 
 .channel-bots {
   display: inline-flex;
-  gap: 0.35rem;
+  gap: var(--space-4);
   align-items: center;
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   white-space: nowrap;
 }
 
@@ -3152,31 +3145,31 @@ ul.reports {
 
 .command-hints {
   list-style: none;
-  margin: 0 1.25rem;
-  padding: 0.25rem;
+  margin: 0 var(--space-16);
+  padding: var(--space-4);
   border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--bg);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
 }
 
 .command-hints button {
   display: flex;
-  gap: 0.6rem;
+  gap: var(--space-8);
   width: 100%;
   text-align: left;
-  padding: 0.35rem 0.5rem;
+  padding: var(--space-4) var(--space-8);
   background: none;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--corner-6);
 }
 
 .command-hints button:hover,
 .command-hints button:focus-visible {
-  background: var(--accent-soft);
+  background: var(--chosen);
 }
 
 .webhook-url {
-  font-family: var(--mono, monospace);
+  font-family: var(--mono);
   word-break: break-all;
   user-select: all;
 }
@@ -3189,7 +3182,7 @@ ul.reports {
   display: none;
 }
 
-@media (max-width: 600px), (max-height: 500px) and (max-width: 1000px) {
+@media (max-width: 37.5em), (max-height: 31.25em) and (max-width: 62.5em) {
   .app,
   .app.home-view {
     grid-template-columns: minmax(0, 1fr);
@@ -3220,16 +3213,17 @@ ul.reports {
     gap: 0;
   }
   .channel-title .muted {
-    font-size: 0.8rem;
+    font-size: var(--text-xs);
+    line-height: var(--line-xs);
   }
   .lock {
     margin-right: 0;
-    padding: 0 0.5rem;
+    padding: 0 var(--space-8);
     background: none;
   }
   .lock .icon {
-    width: 16px;
-    height: 16px;
+    width: var(--icon-16);
+    height: var(--icon-16);
   }
   /* The header's icons go without their words, so its buttons fit a
      phone's width beside the name; screen readers still read the words. */
@@ -3249,50 +3243,51 @@ ul.reports {
   input,
   textarea,
   select {
-    font-size: 16px;
+    font-size: var(--text-lg);
+    line-height: var(--line-lg);
   }
   .icon-button {
-    min-width: 2.75rem;
-    height: 2.75rem;
+    min-width: var(--height-44);
+    height: var(--height-44);
   }
   .icon-button.small {
-    min-width: 2.5rem;
-    height: 2.5rem;
+    min-width: var(--height-36);
+    height: var(--height-36);
   }
   .sidebar {
-    --slot: 2.5rem;
+    --slot: var(--height-36);
   }
   .sidebar h3.category {
-    padding-top: 0.35rem;
+    padding-top: var(--space-4);
     padding-bottom: 0;
   }
   .channel {
-    min-height: 2.75rem;
+    min-height: var(--height-44);
   }
   .channel-row .edit {
-    top: calc((2.75rem - var(--slot)) / 2 + 1px);
+    top: calc((var(--row) - var(--slot)) / 2 + 1px);
   }
   .channel-header {
     gap: 0;
-    padding-right: 0.45rem;
+    padding-right: var(--space-8);
   }
   .channel-header .back {
-    margin-left: -0.75rem;
+    margin-left: calc(-1 * var(--space-12));
   }
   .dialog-header .close {
-    margin: -0.8rem -0.8rem -0.8rem 0;
+    margin: calc(-1 * var(--space-12)) calc(-1 * var(--space-12)) calc(-1 * var(--space-12)) 0;
   }
   .segmented label {
-    padding: 0.55rem 0.75rem;
+    padding: var(--space-8) var(--space-12);
   }
   .people .icon-button + .icon-button {
-    margin-left: -0.6rem;
+    margin-left: calc(-1 * var(--space-8));
   }
   .people .icon-button:last-child {
-    margin-right: -0.75rem;
+    margin-right: calc(-1 * var(--space-12));
   }
   .message .message-actions {
-    top: -1.75rem;
+    top: -1.625rem;
   }
 }
 
@@ -3300,13 +3295,14 @@ ul.reports {
 
 img.avatar {
   object-fit: cover;
-  background: var(--bg-soft);
+  background: var(--surface);
 }
 
 .avatar.large {
-  width: 4.5rem;
-  height: 4.5rem;
-  font-size: 1.8rem;
+  width: 4rem;
+  height: 4rem;
+  font-size: var(--text-2xl);
+  line-height: var(--line-2xl);
 }
 
 .member-text {
@@ -3317,7 +3313,8 @@ img.avatar {
 
 .member-status {
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3327,7 +3324,7 @@ img.avatar {
 .profile-picture-row {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: var(--space-16);
 }
 
 /* Its buttons are in the column the dialog's others are in. */
@@ -3341,7 +3338,7 @@ img.avatar {
 
 .profile-picture-row .button-like {
   align-self: stretch;
-  padding-inline: 0.5rem;
+  padding-inline: var(--space-8);
 }
 
 .profile-details {
@@ -3349,8 +3346,8 @@ img.avatar {
 }
 
 .profile-status {
-  margin: 0 0 0.25rem;
-  font-weight: 500;
+  margin: 0 0 var(--space-4);
+  font-weight: var(--medium);
 }
 
 .profile-about {
@@ -3364,14 +3361,14 @@ img.avatar {
 label.button-like {
   cursor: pointer;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 0.55rem 0.95rem;
-  font-weight: 500;
+  border-radius: var(--corner-8);
+  padding: var(--space-8) var(--space-16);
+  font-weight: var(--medium);
   align-self: flex-start;
 }
 
 label.button-like:hover {
-  background: var(--bg-soft);
+  background: var(--surface);
 }
 
 label.button-like:focus-within {
@@ -3384,7 +3381,7 @@ label.button-like:focus-within {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: var(--space-12);
   flex-wrap: wrap;
 }
 
@@ -3396,7 +3393,7 @@ label.button-like:focus-within {
 .group-people {
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
+  gap: var(--space-12);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -3405,7 +3402,7 @@ label.button-like:focus-within {
 .group-people li {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: var(--space-12);
 }
 
 .group-people li > span:not(.avatar) {
@@ -3421,8 +3418,9 @@ label.button-like:focus-within {
 }
 
 .group-people strong {
-  font-size: 0.9rem;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
 }
 
 .group-people .invited strong {
@@ -3436,14 +3434,14 @@ label.button-like:focus-within {
 
 /* Beside two buttons there is room for a name only. */
 .setting:has(> .row) > span {
-  flex-basis: 4rem;
+  flex-basis: 3.75rem;
 }
 
 .setting > span {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  flex: 1 1 8rem;
+  flex: 1 1 7.5rem;
 }
 
 /* Short names in a list keep their control beside them on a phone too. */
@@ -3455,28 +3453,29 @@ fieldset > .setting > span {
 /* The quick switcher (Ctrl or Cmd K) and the list of shortcuts. */
 .quick-switcher input {
   width: 100%;
-  font-size: 1rem;
+  font-size: var(--text-md);
+  line-height: var(--line-md);
 }
 
 .quick-switcher ul {
   list-style: none;
-  margin: 0.75rem 0 0;
+  margin: var(--space-12) 0 0;
   padding: 0;
-  max-height: min(24rem, 60vh);
+  max-height: min(22rem, 60vh);
   overflow-y: auto;
 }
 
 .quick-switcher li {
   display: flex;
   align-items: baseline;
-  gap: 0.6rem;
-  padding: 0.45rem 0.6rem;
-  border-radius: var(--radius-sm);
+  gap: var(--space-8);
+  padding: var(--space-8);
+  border-radius: var(--corner-8);
   cursor: pointer;
 }
 
 .quick-switcher li.active {
-  background: var(--accent-soft);
+  background: var(--chosen);
 }
 
 /* Muted text is too faint on the highlight. */
@@ -3485,19 +3484,20 @@ fieldset > .setting > span {
 }
 
 .quick-switcher .name {
-  font-weight: 500;
+  font-weight: var(--medium);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .quick-switcher .name.unread {
-  font-weight: 700;
+  font-weight: var(--strong);
 }
 
 .quick-switcher .detail {
   flex: 1;
-  font-size: 0.8rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3511,24 +3511,25 @@ fieldset > .setting > span {
 .shortcuts th,
 .shortcuts td {
   text-align: left;
-  padding: 0.4rem 0.25rem;
+  padding: var(--space-8) var(--space-4);
   border-bottom: 1px solid var(--line);
-  font-weight: normal;
+  font-weight: var(--regular);
 }
 
 .shortcuts th {
   white-space: nowrap;
-  padding-right: 1rem;
+  padding-right: var(--space-16);
 }
 
 kbd {
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 0.8rem;
-  padding: 0.1rem 0.35rem;
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  padding: var(--space-2) var(--space-4);
   border: 1px solid var(--line);
   border-bottom-width: 2px;
-  border-radius: 4px;
-  background: var(--bg-soft);
+  border-radius: var(--corner-6);
+  background: var(--surface);
 }
 
 /* Under a new password: why it won't do yet, or that it will. */
@@ -3545,12 +3546,13 @@ kbd {
 /* On a phone the offers above a channel stay small, and only one shows at
    a time (the server check once the recovery key's offer is put off), so
    the conversation keeps most of the screen. */
-@media (max-width: 600px) {
+@media (max-width: 37.5em) {
   .banner {
-    padding: 0.45rem 0.75rem;
-    gap: 0.35rem 0.5rem;
-    font-size: 0.82rem;
-    line-height: 1.35;
+    padding: var(--space-8) var(--space-12);
+    gap: var(--space-4) var(--space-8);
+    font-size: var(--text-xs);
+    line-height: var(--line-xs);
+
   }
   .banner > p {
     flex: 1 1 100%;
@@ -3560,8 +3562,9 @@ kbd {
     flex: 1 1 100%;
   }
   .banner .row button {
-    padding: 0.4rem 0.75rem;
-    font-size: 0.85rem;
+    padding: var(--space-8) var(--space-12);
+    font-size: var(--text-sm);
+    line-height: var(--line-sm);
   }
   .banner.recovery ~ .banner.call-check {
     display: none;

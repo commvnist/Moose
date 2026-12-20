@@ -1,43 +1,13 @@
-/* This window's own page: the web app's design (docs/design/interface.md),
-   with the colours, sizes and focus of web/src/styles.css. */
-:root {
-  color-scheme: light dark;
-  --accent: #5b5bd6;
-  --accent-strong: #4646c0;
-  --accent-soft: #ececfd;
-  --bg: #ffffff;
-  --bg-soft: #f7f7fa;
-  --text: #1c1c24;
-  --muted: #6b6b7b;
-  --line: #e4e4eb;
-  --danger: #c03535;
-  --danger-soft: #fdeeee;
-  --on-accent: #ffffff;
-  --radius: 10px;
-  font: 15px/1.45 Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  color: var(--text);
-  background: var(--bg-soft);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --accent: #8080f0;
-    --accent-strong: #9a9af5;
-    --accent-soft: #2a2a4a;
-    --bg: #16161b;
-    --bg-soft: #1c1c23;
-    --text: #ececf1;
-    --muted: #9a9aab;
-    --line: #2b2b35;
-    --danger: #f07a7a;
-    --danger-soft: #3a1f22;
-    /* White falls short of 4.5:1 on the dark theme's accent. */
-    --on-accent: #16161b;
-  }
-}
+/* The page that asks for an invite or setup link, in the app's design
+   (docs/design/interface.md). Its values come from tokens.css. */
+@import "tokens.css";
 
 * {
   box-sizing: border-box;
+}
+
+html {
+  color-scheme: light dark;
 }
 
 body {
@@ -45,39 +15,54 @@ body {
   min-height: 100vh;
   display: grid;
   place-items: center;
-  padding: 1.5rem;
-  background:
-    radial-gradient(1200px 600px at 10% -10%, var(--accent-soft), transparent 60%),
-    var(--bg-soft);
+  padding: var(--space-24);
+  font-family: var(--font);
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  color: var(--text);
+  background: var(--surface);
 }
 
 main {
-  width: min(420px, 100%);
+  width: min(26rem, 100%);
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
-  padding: 2.25rem 2rem 2rem;
+  gap: var(--space-12);
+  padding: var(--space-32);
   border: 1px solid var(--line);
-  border-radius: 20px;
-  background: var(--bg);
-  box-shadow: 0 12px 40px rgb(20 20 40 / 0.1), 0 2px 6px rgb(20 20 40 / 0.05);
+  border-radius: var(--corner-12);
+  background: var(--canvas);
   text-align: center;
-}
-
-@media (prefers-color-scheme: dark) {
-  main {
-    box-shadow: 0 12px 40px rgb(0 0 0 / 0.45);
-  }
 }
 
 main > svg {
   align-self: center;
 }
 
+.logo-from {
+  stop-color: var(--logo-from);
+}
+
+.logo-to {
+  stop-color: var(--logo-to);
+}
+
+.logo-fg {
+  fill: var(--logo-fg);
+}
+
+.logo-bars {
+  fill: none;
+  stroke: var(--logo-to);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+}
+
 h1 {
   margin: 0;
-  font-size: 1.5rem;
-  letter-spacing: -0.01em;
+  font-size: var(--text-2xl);
+  line-height: var(--line-2xl);
+  font-weight: var(--strong);
 }
 
 .muted {
@@ -88,58 +73,69 @@ h1 {
 form {
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
-  margin-top: 0.75rem;
+  gap: var(--space-16);
+  margin-top: var(--space-12);
   text-align: left;
 }
 
 label {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  font-weight: 500;
+  gap: var(--space-4);
+}
+
+label > span {
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
 }
 
 input {
   font: inherit;
-  font-weight: 400;
   color: inherit;
   width: 100%;
-  padding: 0.65rem 0.8rem;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg);
+  min-height: var(--height-36);
+  padding: var(--space-4) var(--space-12);
+  border: 1px solid var(--control);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
 }
 
 input::placeholder {
-  color: color-mix(in srgb, var(--muted) 85%, transparent);
+  color: var(--muted);
+  opacity: 1;
 }
 
 #error {
   margin: 0;
-  padding: 0.55rem 0.75rem;
-  border-radius: var(--radius);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--corner-8);
   color: var(--danger);
   background: var(--danger-soft);
 }
 
+/* The app's buttons and fields (web/src/styles.css), for this page. */
 button {
   font: inherit;
-  font-weight: 500;
+  font-weight: var(--medium);
   color: inherit;
-  padding: 0.55rem 0.95rem;
+  min-height: var(--height-36);
+  padding: var(--space-4) var(--space-16);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
   cursor: pointer;
 }
 
-button:hover:not(:disabled) {
-  background: var(--bg-soft);
+@media (hover: hover) {
+  button:hover:not(:disabled) {
+    background: var(--hover);
+  }
 }
 
-button.primary {
-  font-weight: 600;
+button.primary,
+button.primary:hover:not(:disabled) {
+  font-weight: var(--strong);
   background: var(--accent);
   border-color: var(--accent);
   color: var(--on-accent);
@@ -155,27 +151,38 @@ button:disabled {
   cursor: default;
 }
 
-/* Every button here is as wide as the card. */
-main button {
-  width: 100%;
-  padding-block: 0.75rem;
-  overflow-wrap: anywhere;
-}
-
-input:focus-visible {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent);
-}
-
 button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
+input:focus-visible {
+  outline: 2px solid transparent;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+/* Every button here is as wide as the card. */
+main button {
+  width: 100%;
+  min-height: var(--height-44);
+  overflow-wrap: anywhere;
+}
+
+/* Below 16px an iPhone zooms the page when the field takes focus. */
+@media (pointer: coarse) {
+  input {
+    min-height: var(--height-44);
+    font-size: var(--text-lg);
+    line-height: var(--line-lg);
+  }
+}
+
 h2 {
-  margin: 1rem 0 0.75rem;
-  font-size: 1.05rem;
+  margin: var(--space-16) 0 var(--space-12);
+  font-size: var(--text-lg);
+  line-height: var(--line-lg);
+  font-weight: var(--strong);
 }
 
 ul {
@@ -183,5 +190,5 @@ ul {
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 0.5rem;
+  gap: var(--space-8);
 }

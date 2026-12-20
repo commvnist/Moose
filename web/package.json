@@ -6,8 +6,9 @@
   "scripts": {
     "wasm": "sh scripts/build-wasm.sh",
     "dev": "vite",
-    "build": "sh scripts/build-wasm.sh && tsc --noEmit && vite build && sh scripts/compress.sh",
-    "check": "tsc --noEmit",
+    "build": "sh scripts/build-wasm.sh && npm run check && vite build && sh scripts/compress.sh",
+    "styles": "node scripts/styles.mjs",
+    "check": "tsc --noEmit && node scripts/styles.mjs",
     "test": "playwright test --trace off"
   },
   "dependencies": {

@@ -5,6 +5,7 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Client } from "./client";
 import { Dialog } from "./Manage";
+import { Avatar } from "./ui/Avatar";
 import {
   PROFILE_ABOUT_MAX,
   PROFILE_PICTURE_MAX,
@@ -203,13 +204,7 @@ export function EditProfile({
     <Dialog title="Your profile" onClose={onClose}>
       <form className="stack" onSubmit={save}>
         <div className="profile-picture-row">
-          {preview ? (
-            <img className="avatar large" src={preview} alt="Your picture" />
-          ) : (
-            <span className="avatar large" aria-hidden="true">
-              {[...name.trim()][0]?.toUpperCase() ?? "?"}
-            </span>
-          )}
+          <Avatar name={name} of={address} size="large" picture={preview} />
           <div className="stack">
             <label className="button-like">
               <span>{picture ? "Change picture" : "Add a picture"}</span>

@@ -25,7 +25,9 @@ import { useTitle } from "./title";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
-import { Client, WorkerError } from "./client";
+import { WorkerError } from "./client";
+import { client, profiles } from "./session";
+import { Avatar } from "./ui/Avatar";
 import {
   Cancelled,
   NoPrf,
@@ -88,7 +90,7 @@ import {
   UsersIcon,
 } from "./icons";
 import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
-import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
+import { EditProfile, NewRecoveryKey, ProfileDetails, useProfile } from "./profiles";
 import { VoiceSettingsSection } from "./VoiceSettings";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { onlyEmoji, plain } from "./markdown";
@@ -138,10 +140,8 @@ import type {
   Webhook,
 } from "./protocol";
 
-const client = new Client();
 showUnreadOnIcon(client);
 const calls = new Calls(client);
-const profiles = new Profiles(client);
 
 function useScreen() {
   return useSyncExternalStore(client.subscribeScreen, client.screen);
@@ -2166,7 +2166,7 @@ function MemberList({
                     title={m.address}
                     onClick={() => onPick(m.id)}
                   >
-                    <Avatar name={label(m)} address={m.address} />
+                    <Avatar name={label(m)} of={m.address} />
                     <MemberName member={m} />
                     <VerifiedBadge identity={m.id} contacts={contacts} />
                     {m.owner && (
@@ -2206,6 +2206,13 @@ function MemberName({ member }: { member: Member }) {
   );
 }
 
+/// Whose picture stands for a conversation: the friend's it is with, or
+/// its own, by its key.
+function addressOf(home: HomeScreen, c: ConversationTab): string {
+  const friend = c.kind === "direct" ? home.friends.find((f) => f.conversation === c.key) : undefined;
+  return friend?.address ?? c.key;
+}
+
 function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
 }
@@ -2230,32 +2237,6 @@ function former(id: string, p: { name: string; address?: string }): Member {
   };
 }
 
-/// A person's picture where their profile has one, else their initial on
-/// a colour taken from their name.
-function Avatar({ name, address, large }: { name: string; address?: string; large?: boolean }) {
-  const shown = useProfile(profiles, address);
-  if (shown?.picture) {
-    return <img className={large ? "avatar large" : "avatar"} src={shown.picture} alt="" aria-hidden="true" />;
-  }
-  return <Initial name={name} large={large} />;
-}
-
-function Initial({ name, large }: { name: string; large?: boolean }) {
-  let hash = 0;
-  for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)!) >>> 0;
-  const hue = hash % 360;
-  return (
-    <span
-      className={large ? "avatar large" : "avatar"}
-      data-hue={hue}
-      aria-hidden="true"
-      ref={(el) => el?.style.setProperty("--hue", String(hue))}
-    >
-      {[...name][0]?.toUpperCase() ?? "?"}
-    </span>
-  );
-}
-
 /// A voice channel: joins its call, and lists who is in it. While this
 /// device is in the call, the list is the call's group, which says who
 /// can hear; otherwise it is the server's word.
@@ -2263,7 +2244,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
   const { call } = useCall();
   const here = call?.where === host && call.channel === channel.id ? call : null;
   // Not in the call: who is in it, by the server's word.
-  const people = channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)) }));
+  const people = channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)), address: members.get(p.identity)?.address }));
   return (
     <div className="voice-channel">
       <button
@@ -2284,7 +2265,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
         <ul className="voice-people" aria-label={`In ${channel.name}`}>
           {here.participants.map((p) => {
             const name = p.identity ? label(members.get(p.identity)) : "Joining…";
-            return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} />} />;
+            return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} of={p.identity ? members.get(p.identity)?.address : undefined} size="small" />} />;
           })}
         </ul>
       ) : (
@@ -2292,7 +2273,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
           <ul className="voice-people" aria-label={`In ${channel.name}`}>
             {people.map((p) => (
               <li key={p.key}>
-                <Avatar name={p.name} />
+                <Avatar name={p.name} of={p.address} size="small" />
                 <span>{p.name}</span>
               </li>
             ))}
@@ -2344,7 +2325,7 @@ function CallPeople({ where, channel, members }: { where: string; channel: numbe
     <ul className="call-people voice-people" aria-label="In this call">
       {call.participants.map((p) => {
         const name = p.identity ? label(members.get(p.identity)) : "Joining…";
-        return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} />} />;
+        return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} of={p.identity ? members.get(p.identity)?.address : undefined} size="small" />} />;
       })}
     </ul>
   );
@@ -2385,7 +2366,7 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
   // The announcement goes to a live region that is always there, since a
   // region added with its text may not be read out.
   const announce = (
-    <div className="sr-only" aria-live="assertive">
+    <div className="visually-hidden" aria-live="assertive">
       {text}
     </div>
   );
@@ -2566,7 +2547,7 @@ function MemberProfile({ member }: { member: Member }) {
   const shown = useProfile(profiles, member.address);
   return (
     <div className="profile-head">
-      <Avatar name={label(member)} address={member.address} large />
+      <Avatar name={label(member)} of={member.address} size="large" />
       <ProfileDetails shown={shown} />
     </div>
   );
@@ -2604,7 +2585,7 @@ function Account({ name, address }: { name: string; address: string }) {
   return (
     <>
       <footer className="me">
-        <Avatar name={name} address={address} />
+        <Avatar name={name} of={address} />
         <div>
           <div className="member-name">{name}</div>
           <div className="fine">{address}</div>
@@ -3897,7 +3878,7 @@ function Conversation({
             <div className="channel-title">
               <h2>
                 <span className="sigil" aria-hidden="true">
-                  <ThreadIcon size={18} />
+                  <ThreadIcon size={20} />
                 </span>
                 <span className="channel-name">
                   {rootOnly?.[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
@@ -3913,7 +3894,7 @@ function Conversation({
               <h2>
                 {!title && (
                   <span className="sigil" aria-hidden="true">
-                    {channel.forum ? <ForumIcon size={18} /> : <HashIcon size={18} />}
+                    {channel.forum ? <ForumIcon size={20} /> : <HashIcon size={20} />}
                   </span>
                 )}
                 <span className="channel-name">{title ?? channel.name}</span>
@@ -3930,7 +3911,7 @@ function Conversation({
           </>
         )}
         <span className="lock" title="End-to-end encrypted">
-          <LockIcon size={12} />
+          <LockIcon size={16} />
           <span className="header-word">Encrypted</span>
         </span>
         {community && !root && (
@@ -3940,14 +3921,14 @@ function Conversation({
             onClick={() => setShowPins(true)}
             title="Pinned messages"
           >
-            <PinIcon size={18} />
+            <PinIcon size={20} />
             <span className="visually-hidden">Pinned messages </span>
             {pins.length > 0 && <span className="count">{pins.length}</span>}
           </button>
         )}
         {onSearch && (
           <button className="icon-button" onClick={onSearch} aria-label="Search messages" title="Search messages">
-            <SearchIcon size={18} />
+            <SearchIcon size={20} />
           </button>
         )}
         {peer && (
@@ -3958,18 +3939,18 @@ function Conversation({
             aria-label="Verify"
             title={`Check that this is really ${peer.name}`}
           >
-            <ShieldCheckIcon size={18} />
+            <ShieldCheckIcon size={20} />
           </button>
         )}
         {onDetails && (
           <button className="icon-button" onClick={onDetails} aria-label="Group details" title="Group details">
-            <UsersIcon size={18} />
+            <UsersIcon size={20} />
           </button>
         )}
         {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
         {onMembers && (
           <button className="icon-button narrow-only" onClick={onMembers} aria-label="Members" title="Members">
-            <UsersIcon size={18} />
+            <UsersIcon size={20} />
           </button>
         )}
       </header>
@@ -4136,7 +4117,7 @@ function Conversation({
                 title="Remove"
                 onClick={() => void client.request({ op: "unattach", id: f.id })}
               >
-                <CloseIcon size={14} />
+                <CloseIcon size={16} />
               </button>
             </li>
           ))}
@@ -4159,7 +4140,7 @@ function Conversation({
             </span>
           )}
           <button type="button" className="icon-button small" aria-label={editing ? "Stop editing" : "Stop replying"} title="Cancel (Esc)" onClick={cancel}>
-            <CloseIcon size={14} />
+            <CloseIcon size={16} />
           </button>
         </div>
       )}
@@ -4207,7 +4188,7 @@ function Conversation({
               title="Attach files"
               onClick={() => picker.current?.click()}
             >
-              <PaperclipIcon size={18} />
+              <PaperclipIcon size={20} />
             </button>
             <input
               ref={picker}
@@ -4249,7 +4230,7 @@ function Conversation({
               title="Emoji"
               onClick={() => setPicking(!picking)}
             >
-              <SmileIcon size={18} />
+              <SmileIcon size={20} />
             </button>
             {picking && <EmojiPicker label="Emoji" onPick={(e) => insert(e)} onClose={() => setPicking(false)} />}
           </div>
@@ -4313,7 +4294,7 @@ function Conversation({
             "Sending after upload…"
           ) : (
             <>
-              <SendIcon size={18} />
+              <SendIcon size={20} />
               <span className="visually-hidden">Send</span>
             </>
           )}
@@ -4924,7 +4905,7 @@ const MessageRow = memo(function MessageRow({
           {clock(message.serverTime)}
         </time>
       ) : (
-        <Avatar name={name} address={address} />
+        <Avatar name={name} of={address} />
       )}
       <div className="body">
         {shown.replied !== undefined && <RepliedTo replied={shown.replied} names={names} as={repliedAs} />}
@@ -4982,7 +4963,7 @@ const MessageRow = memo(function MessageRow({
         )}
         {pinned && (
           <small className="muted pinned-mark">
-            <PinIcon size={12} aria-hidden="true" /> Pinned
+            <PinIcon size={16} aria-hidden="true" /> Pinned
           </small>
         )}
         {replies > 0 && onThread && (
@@ -5001,7 +4982,7 @@ const MessageRow = memo(function MessageRow({
               aria-expanded={picking}
               title="Add reaction"
             >
-              <SmilePlusIcon size={15} />
+              <SmilePlusIcon size={16} />
             </button>
             {picking && (
               <EmojiPicker
@@ -5018,17 +4999,17 @@ const MessageRow = memo(function MessageRow({
         )}
         {onReply && (
           <button className="icon-button small message-action" onClick={onReply} aria-label="Reply" title="Reply">
-            <ReplyIcon size={15} />
+            <ReplyIcon size={16} />
           </button>
         )}
         {onThread && (
           <button className="icon-button small message-action" onClick={onThread} aria-label="Reply in thread" title="Reply in thread">
-            <ThreadIcon size={15} />
+            <ThreadIcon size={16} />
           </button>
         )}
         {onEdit && (
           <button className="icon-button small message-action" onClick={onEdit} aria-label="Edit message" title="Edit">
-            <PencilIcon size={15} />
+            <PencilIcon size={16} />
           </button>
         )}
         {onPin && (
@@ -5038,7 +5019,7 @@ const MessageRow = memo(function MessageRow({
             aria-label={pinned ? "Unpin message" : "Pin message"}
             title={pinned ? "Unpin message" : "Pin message"}
           >
-            {pinned ? <PinOffIcon size={15} /> : <PinIcon size={15} />}
+            {pinned ? <PinOffIcon size={16} /> : <PinIcon size={16} />}
           </button>
         )}
         {canReport && (
@@ -5048,12 +5029,12 @@ const MessageRow = memo(function MessageRow({
             aria-label="Report message"
             title="Report message"
           >
-            <FlagIcon size={15} />
+            <FlagIcon size={16} />
           </button>
         )}
         {onDelete && (
           <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
-            <TrashIcon size={15} />
+            <TrashIcon size={16} />
           </button>
         )}
       </div>
@@ -5266,7 +5247,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 onClick={() => show("")}
               >
                 <span className="sigil" aria-hidden="true">
-                  <UsersIcon size={18} />
+                  <UsersIcon size={20} />
                 </span>
                 <span className="channel-name">Friends</span>
                 {home.requests.length > 0 && (
@@ -5299,7 +5280,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                   aria-current={open?.key === c.key ? "page" : undefined}
                   onClick={() => show(c.key)}
                 >
-                  <Avatar name={c.name} />
+                  <Avatar name={c.name} of={addressOf(home, c)} size="small" />
                   {/* Named by its content, not an aria-label, so the name
                       is the one shown plus its state, without the avatar's
                       letter. */}
@@ -5601,7 +5582,7 @@ function GroupDetails({
           <ul className="group-people">
             {community.members.map((m) => (
               <li key={m.id}>
-                <Avatar name={label(m)} />
+                <Avatar name={label(m)} of={m.address} />
                 <span>
                   <strong>{label(m)}</strong>
                   <small className="muted">
@@ -5615,7 +5596,7 @@ function GroupDetails({
             ))}
             {invited.map((f) => (
               <li key={f.hex} className="invited">
-                <Avatar name={f.name} />
+                <Avatar name={f.name} of={f.address} />
                 <span>
                   <strong>{f.name}</strong>
                   <small className="muted">Invited · {f.address}</small>
@@ -6005,7 +5986,7 @@ function Friends({
             <ul className="people">
               {home.requests.map((r) => (
                 <li key={r.id}>
-                  <Avatar name={r.name} />
+                  <Avatar name={r.name} of={r.address} />
                   <span className="who">
                     <strong>{r.name}</strong>
                     <small className="muted">{r.address}</small>
@@ -6033,7 +6014,7 @@ function Friends({
             <ul className="people">
               {home.asked.map((a) => (
                 <li key={a.identity}>
-                  <Avatar name={a.name} />
+                  <Avatar name={a.name} of={a.address} />
                   <span className="who">
                     <strong>{a.name}</strong>
                     <small className="muted">{a.address}</small>
@@ -6059,7 +6040,7 @@ function Friends({
             <ul className="people">
               {home.friends.map((f) => (
                 <li key={f.identity}>
-                  <Avatar name={f.name} address={f.address} />
+                  <Avatar name={f.name} of={f.address} />
                   <FriendName
                     friend={f}
                     waiting={f.conversation ? undefined : f.waiting ? "Waiting to deliver" : "Setting up messages…"}
@@ -6077,7 +6058,7 @@ function Friends({
                     title="Verify"
                     onClick={() => setVerifying({ identity: f.hex, name: f.name })}
                   >
-                    <ShieldCheckIcon size={15} />
+                    <ShieldCheckIcon size={16} />
                   </button>
                   <button
                     className="icon-button small"
@@ -6089,7 +6070,7 @@ function Friends({
                       }
                     }}
                   >
-                    <TrashIcon size={15} />
+                    <TrashIcon size={16} />
                   </button>
                 </li>
               ))}
@@ -6135,7 +6116,7 @@ function Friends({
                       }
                     }}
                   >
-                    <TrashIcon size={15} />
+                    <TrashIcon size={16} />
                   </button>
                 )}
               </li>

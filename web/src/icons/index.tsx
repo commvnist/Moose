@@ -9,19 +9,20 @@ import type { SVGProps } from "react";
 
 type IconProps = Omit<SVGProps<SVGSVGElement>, "children"> & { size?: number };
 
-/// A 24-unit line icon at `size` pixels, drawn in the text colour. It is
+/// A 24-unit line icon: 16 in rows, 20 in bars, at the standard text size,
+/// and growing with it. It is drawn in the text colour. It is
 /// decoration (hidden from assistive technology): name what it stands for
 /// on the control that holds it.
-function Svg({ size = 18, className, children, ...rest }: IconProps & { children: React.ReactNode }) {
+function Svg({ size = 16, className, children, ...rest }: IconProps & { children: React.ReactNode }) {
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
       viewBox="0 0 24 24"
-      width={size}
-      height={size}
+      width={`${size / 16}rem`}
+      height={`${size / 16}rem`}
       fill="none"
       stroke="currentColor"
-      strokeWidth={2}
+      strokeWidth={size > 16 ? 1.75 : 2}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"

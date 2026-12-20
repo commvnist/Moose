@@ -133,7 +133,7 @@ export function Dialog({
       <header className="dialog-header">
         <h2>{title}</h2>
         <button className="icon-button close" onClick={onClose} aria-label="Close" title="Close">
-          <CloseIcon size={18} />
+          <CloseIcon size={20} />
         </button>
       </header>
       {children}

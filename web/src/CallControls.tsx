@@ -81,7 +81,7 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
               title="Connection details"
             >
               <QualityBars quality={me.quality} />
-              <span className="sr-only">Connection details</span>
+              <span className="visually-hidden">Connection details</span>
             </button>
           )}
         </div>
@@ -128,7 +128,7 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
           disabled={call.status !== "connected" || !call.canSpeak}
           title={call.canSpeak ? (call.muted ? "Unmute" : "Mute") : "You can't speak in this channel"}
         >
-          {call.muted || !call.canSpeak ? <MicOffIcon /> : <MicIcon />}
+          {call.muted || !call.canSpeak ? <MicOffIcon size={20} /> : <MicIcon size={20} />}
         </button>
         <button
           className="call-control"
@@ -137,7 +137,7 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
           onClick={() => calls.setDeafened(!call.deafened)}
           title={call.deafened ? "Undeafen" : "Deafen"}
         >
-          {call.deafened ? <HeadphonesOffIcon /> : <HeadphonesIcon />}
+          {call.deafened ? <HeadphonesOffIcon size={20} /> : <HeadphonesIcon size={20} />}
         </button>
         <button
           className="call-control camera"
@@ -147,7 +147,7 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
           disabled={call.status !== "connected" || !call.canVideo}
           title={call.canVideo ? (call.camera ? "Turn camera off" : "Turn camera on") : "You can't show video here"}
         >
-          {call.camera ? <VideoIcon /> : <VideoOffIcon />}
+          {call.camera ? <VideoIcon size={20} /> : <VideoOffIcon size={20} />}
         </button>
         {canShareScreens && (
           <button
@@ -160,11 +160,11 @@ export function ActiveCall({ calls, call, error }: { calls: Calls; call: CallSta
               call.canShareScreen ? (call.sharing ? "Stop sharing your screen" : "Share your screen") : "You can't share your screen here"
             }
           >
-            {call.sharing ? <ScreenShareIcon /> : <ScreenShareOffIcon />}
+            {call.sharing ? <ScreenShareIcon size={20} /> : <ScreenShareOffIcon size={20} />}
           </button>
         )}
         <button className="call-control leave" aria-label="Leave call" title="Leave call" onClick={() => void calls.leave()}>
-          <PhoneOffIcon />
+          <PhoneOffIcon size={20} />
         </button>
       </div>
     </section>
@@ -180,12 +180,12 @@ export function CallPerson({ person, name, avatar }: { person: CallParticipant; 
     <li className={className}>
       {avatar}
       {person.me || !person.identity ? <span>{name}</span> : <PersonMenu person={person} identity={person.identity} name={name} />}
-      {person.speaking && <span className="sr-only">, speaking</span>}
+      {person.speaking && <span className="visually-hidden">, speaking</span>}
       {person.joining && <small className="muted"> joining</small>}
       <span className="person-marks">
         {person.muted && !person.joining && (
           <span className="person-muted" role="img" aria-label="muted" title="Muted">
-            <MicOffIcon size={14} />
+            <MicOffIcon size={16} />
           </span>
         )}
         {!person.joining && <QualityBars quality={person.quality} />}
