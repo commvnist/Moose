@@ -1,18 +1,8 @@
 @import "./tokens.css";
+@import "./card.css";
 
 :root {
   font-size: calc(100% * var(--text-scale));
-}
-
-body {
-  font-family: var(--font);
-  font-size: var(--text-md);
-  line-height: var(--line-md);
-  color: var(--text);
-  background: var(--canvas);
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-  accent-color: var(--accent);
 }
 
 /* Thin scrollbars that keep out of the way. */
@@ -25,147 +15,9 @@ body {
   background: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
-* {
-  box-sizing: border-box;
-}
-
-html,
-body,
-#root {
-  height: 100%;
-  margin: 0;
-}
-
-h1,
-h2,
-h3,
-p {
-  margin: 0;
-}
-
-button,
-input,
-textarea {
-  font: inherit;
-  color: inherit;
-}
-
-button {
-  cursor: pointer;
-  border: 1px solid var(--line);
-  background: var(--canvas);
-  border-radius: var(--corner-8);
-  min-height: var(--height-36);
-  padding: var(--space-4) var(--space-16);
-  font-weight: var(--medium);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-8);
-  transition:
-    background var(--motion-100),
-    border-color var(--motion-100),
-    color var(--motion-100),
-    box-shadow var(--motion-100),
-    transform var(--motion-100) var(--ease);
-}
-
-@media (hover: hover) {
-  button:hover:not(:disabled) {
-    background: var(--hover);
-  }
-}
-
-button:active:not(:disabled) {
-  transform: scale(var(--press));
-}
-
-button:disabled {
-  cursor: default;
-  opacity: 0.55;
-}
-
-button:focus-visible,
-input:focus-visible,
-textarea:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-button.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-  font-weight: var(--strong);
-}
-
-@media (hover: hover) {
-  button.primary:hover:not(:disabled) {
-    background: var(--accent-strong);
-    border-color: var(--accent-strong);
-  }
-}
-
 /* Buttons that are text, rows or chips set their own height. */
 button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .person-name, .call-details-toggle, .replied) {
   min-height: 0;
-}
-
-button.link {
-  border: none;
-  background: none;
-  color: var(--accent);
-  padding: var(--space-4);
-}
-
-@media (hover: hover) {
-  button.link:hover:not(:disabled) {
-    background: none;
-    text-decoration: underline;
-    text-underline-offset: 3px;
-  }
-}
-
-input,
-textarea {
-  width: 100%;
-  min-height: var(--height-36);
-  border: 1px solid var(--control);
-  border-radius: var(--corner-8);
-  padding: var(--space-4) var(--space-12);
-  background: var(--canvas);
-  transition:
-    border-color var(--motion-100),
-    box-shadow var(--motion-100);
-}
-
-/* Tick boxes and radios keep their own size, beside their words. */
-input[type="checkbox"],
-input[type="radio"] {
-  flex: none;
-  width: auto;
-  min-height: 0;
-  margin: 0;
-  accent-color: var(--accent);
-}
-
-input::placeholder,
-textarea::placeholder {
-  color: var(--muted);
-  opacity: 1;
-}
-
-/* A text field shows focus by its accent border and a soft ring around it,
-   in place of an outline drawn apart from it. */
-input:not([type="checkbox"], [type="radio"], [type="color"]):focus-visible,
-textarea:focus-visible {
-  outline: 2px solid transparent;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--ring);
-}
-
-.muted {
-  color: var(--muted);
 }
 
 .fine {
@@ -193,90 +45,12 @@ textarea:focus-visible {
   flex-wrap: wrap;
 }
 
-/* -- Centered cards (onboarding, loading) -------------------------------- */
-
-.centered {
-  min-height: 100%;
-  display: grid;
-  place-items: center;
-  padding: var(--space-24);
-  background: var(--surface);
-}
-
-.card {
-  width: min(26rem, 100%);
-  background: var(--canvas);
-  border: 1px solid var(--line);
-  border-radius: var(--corner-12);
-  box-shadow: var(--shadow-overlay);
-  padding: var(--space-32);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-12);
-  text-align: center;
-}
-
-.card h1 {
-  font-size: var(--text-2xl);
-  line-height: var(--line-2xl);
-  
-}
-
-/* The start of a card's second part, below its title's size. */
-.card h2 {
-  margin-top: var(--space-16);
-  font-size: var(--text-md);
-  line-height: var(--line-md);
-}
-
-.card .stack {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-12);
-  margin-top: var(--space-12);
-  text-align: left;
-}
-
-.card label {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  font-weight: var(--medium);
-}
-
-.card label small {
-  font-weight: var(--regular);
-}
-
-.card p + .primary {
-  margin-top: var(--space-12);
-}
-
-.card :is(.primary, .wide) {
-  padding: var(--space-12);
-}
-
-/* The buttons a card ends with share its width. */
-.card .row {
-  align-items: stretch;
-  margin-top: var(--space-12);
-}
-
-.card .row > button {
-  flex: 1 1 8rem;
-}
-
 .eyebrow {
   color: var(--muted);
   font-size: var(--text-sm);
   line-height: var(--line-sm);
   text-transform: uppercase;
   letter-spacing: var(--caps);
-}
-
-.logo {
-  display: flex;
-  justify-content: center;
 }
 
 /* -- The chat ------------------------------------------------------------- */
@@ -858,12 +632,6 @@ textarea:focus-visible {
 .message.unshown p {
   margin: 0;
   font-style: italic;
-}
-
-.app-failed {
-  max-width: 30rem;
-  margin: auto;
-  padding: 0 var(--space-16);
 }
 
 .empty {

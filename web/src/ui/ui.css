@@ -63,22 +63,6 @@
 
 /* -- Notices -------------------------------------------------------------- */
 
-.notice {
-  margin: 0;
-  padding: var(--space-8) var(--space-12);
-  border: 1px solid transparent;
-  border-radius: var(--corner-8);
-  font-size: var(--text-sm);
-  line-height: var(--line-sm);
-  text-align: left;
-  overflow-wrap: anywhere;
-}
-
-.notice.error {
-  color: var(--danger);
-  background: var(--danger-soft);
-}
-
 .notice.warning {
   color: var(--warning);
   background: var(--warning-soft);

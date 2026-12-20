@@ -1,4 +1,5 @@
 import { APP } from "./name";
+import { Centered, Logo } from "./ui/Card";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
 /// Shows `fallback` in place of `children` once rendering them throws,
@@ -30,17 +31,20 @@ export class ErrorBoundary extends Component<
 /// What the page shows when the app itself can't be shown.
 export function AppFailed({ retry }: { retry: () => void }) {
   return (
-    <main className="app-failed" role="alert">
+    <Centered>
+      <Logo />
       <h1>Something went wrong</h1>
-      <p>{APP} hit a problem showing this page. Your messages and keys are safe on this device.</p>
-      <p>
-        <button type="button" className="primary" onClick={() => location.reload()}>
-          Reload
-        </button>{" "}
+      <p className="muted" role="alert">
+        {APP} hit a problem showing this page. Your messages and keys are safe on this device.
+      </p>
+      <div className="row">
         <button type="button" onClick={retry}>
           Try again
         </button>
-      </p>
-    </main>
+        <button type="button" className="primary" onClick={() => location.reload()}>
+          Reload
+        </button>
+      </div>
+    </Centered>
   );
 }

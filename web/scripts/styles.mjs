@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 const read = (path) => readFileSync(at(path), "utf8").replace(/\r\n/g, "\n");
 const SOURCE = "web/src/tokens.css";
-const COPIES = ["desktop/src/setup/tokens.css", "desktop/src/picker/tokens.css"];
+const CARD = "web/src/card.css";
 
 /// The arguments of a CSS function, split at its own commas.
 function args(text) {
@@ -46,15 +46,20 @@ function copy(css) {
 }
 
 const tokens = read(SOURCE);
-if (process.argv.includes("--write")) for (const path of COPIES) writeFileSync(at(path), copy(tokens));
+const COPIES = {
+  "desktop/src/setup/tokens.css": copy(tokens),
+  "desktop/src/picker/tokens.css": copy(tokens),
+  "desktop/src/setup/card.css": `/* Written by web/scripts/styles.mjs from ${CARD}: change that, then\n   run \`node scripts/styles.mjs --write\` in web/. */\n\n${read(CARD).replace(/^\/\*[^]*?\*\/\n+/, "")}`,
+};
+if (process.argv.includes("--write")) for (const [path, text] of Object.entries(COPIES)) writeFileSync(at(path), text);
 
 const wrong = [];
-for (const path of COPIES) {
+for (const [path, text] of Object.entries(COPIES)) {
   let now = "";
   try {
     now = read(path);
   } catch {}
-  if (now !== copy(tokens)) wrong.push(`${path} differs from ${SOURCE}: run "node scripts/styles.mjs --write" in web/`);
+  if (now !== text) wrong.push(`${path} isn't as made from web/src: run "node scripts/styles.mjs --write" in web/`);
 }
 
 const EM = /^[\d.]+em$/;

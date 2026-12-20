@@ -83,8 +83,8 @@ const texts = {
         `<g class="l">${tile}${glyph}</g><svg class="s" display="none" viewBox="0 0 16 16">${small(16)}</svg>`,
     ) + "\n",
   // The setup page's policy lets no picture load, so its mark is drawn in it.
-  "desktop/src/setup/index.html": setup.replace(/<svg viewBox="0 0 48 48"[^]*?<\/svg>/, () =>
-    `<svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">${tile}${glyph}</svg>`,
+  "desktop/src/setup/index.html": setup.replace(/<svg class="logo"[^]*?<\/svg>/, () =>
+    `<svg class="logo" viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">${tile}${glyph}</svg>`,
   ),
   "android/native/app/src/main/res/drawable/ic_launcher_foreground.xml": VECTOR,
   "android/native/app/src/main/res/drawable/ic_launcher_background.xml": GROUND,

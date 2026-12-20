@@ -53,6 +53,8 @@ doesn't exist.
 - **A role's colour stands before its name,** in the member list's
   headings and wherever roles are listed, and no longer as a dot beside
   people, where it looked like a sign that they are online.
+- **One card for signing in, invites, a locked device and errors,** the
+  same in the browser and on the apps' first page.
 - **Messages show the hour alone** under a day's divider. The full date is
   in the tooltip.
 - **Forms end alike:** "Cancel", then the main button, as wide as each

@@ -30,6 +30,7 @@ import { WorkerError } from "./client";
 import { calls, client, profiles } from "./session";
 import { Avatar } from "./ui/Avatar";
 import { ask } from "./ui/ask";
+import { Centered, Logo } from "./ui/Card";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, Told, say } from "./ui/Notice";
@@ -289,6 +290,7 @@ export function App() {
   if (failure) {
     return (
       <Centered>
+        <Logo />
         <h1>Something went wrong</h1>
         <p className="muted">{failure}</p>
         <button className="primary" onClick={() => location.reload()}>
@@ -862,22 +864,6 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
         </button>
       </div>
     </Centered>
-  );
-}
-
-function Centered({ children }: { children: React.ReactNode }) {
-  return (
-    <main className="centered">
-      <div className="card">{children}</div>
-    </main>
-  );
-}
-
-function Logo() {
-  return (
-    <div className="logo">
-      <img src="/favicon.svg" width={52} height={52} alt="" />
-    </div>
   );
 }
 

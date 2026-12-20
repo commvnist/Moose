@@ -1,175 +1,24 @@
-/* The page that asks for an invite or setup link, in the app's design
-   (docs/design/interface.md). Its values come from tokens.css. */
+/* The page that asks for an invite or setup link: the app's card
+   (docs/design/interface.md). Its values and its parts come from tokens.css
+   and card.css, copies of the app's own. */
 @import "tokens.css";
+@import "card.css";
 
-* {
-  box-sizing: border-box;
+[hidden] {
+  display: none !important;
 }
 
-html {
-  color-scheme: light dark;
+/* Its heading and list stand in the card as anything else does. */
+#servers {
+  display: contents;
 }
 
-body {
-  margin: 0;
-  min-height: 100vh;
-  display: grid;
-  place-items: center;
-  padding: var(--space-24);
-  font-family: var(--font);
-  font-size: var(--text-md);
-  line-height: var(--line-md);
-  color: var(--text);
-  background: var(--surface);
-}
-
-main {
-  width: min(26rem, 100%);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-12);
-  padding: var(--space-32);
-  border: 1px solid var(--line);
-  border-radius: var(--corner-12);
-  background: var(--canvas);
-  text-align: center;
-}
-
-main > svg {
-  align-self: center;
-}
-
-h1 {
-  margin: 0;
-  font-size: var(--text-2xl);
-  line-height: var(--line-2xl);
-  font-weight: var(--strong);
-}
-
-.muted {
-  margin: 0;
-  color: var(--muted);
-}
-
-form {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-16);
-  margin-top: var(--space-12);
-  text-align: left;
-}
-
-label {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-
-label > span {
-  font-size: var(--text-sm);
-  line-height: var(--line-sm);
-  font-weight: var(--strong);
-}
-
-input {
-  font: inherit;
-  color: inherit;
-  width: 100%;
-  min-height: var(--height-36);
-  padding: var(--space-4) var(--space-12);
-  border: 1px solid var(--control);
-  border-radius: var(--corner-8);
-  background: var(--canvas);
-}
-
-input::placeholder {
-  color: var(--muted);
-  opacity: 1;
-}
-
-#error {
-  margin: 0;
-  padding: var(--space-8) var(--space-12);
-  border-radius: var(--corner-8);
-  color: var(--danger);
-  background: var(--danger-soft);
-}
-
-/* The app's buttons and fields (web/src/styles.css), for this page. */
-button {
-  font: inherit;
-  font-weight: var(--medium);
-  color: inherit;
-  min-height: var(--height-36);
-  padding: var(--space-4) var(--space-16);
-  border: 1px solid var(--line);
-  border-radius: var(--corner-8);
-  background: var(--canvas);
-  cursor: pointer;
-}
-
-@media (hover: hover) {
-  button:hover:not(:disabled) {
-    background: var(--hover);
-  }
-}
-
-button.primary,
-button.primary:hover:not(:disabled) {
-  font-weight: var(--strong);
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-}
-
-button.primary:hover:not(:disabled) {
-  background: var(--accent-strong);
-  border-color: var(--accent-strong);
-}
-
-button:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
-button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-input:focus-visible {
-  outline: 2px solid transparent;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--ring);
-}
-
-/* Every button here is as wide as the card. */
-main button {
-  width: 100%;
-  min-height: var(--height-44);
-  overflow-wrap: anywhere;
-}
-
-/* Below 16px an iPhone zooms the page when the field takes focus. */
-@media (pointer: coarse) {
-  input {
-    min-height: var(--height-44);
-    font-size: var(--text-lg);
-    line-height: var(--line-lg);
-  }
-}
-
-h2 {
-  margin: var(--space-16) 0 var(--space-12);
-  font-size: var(--text-lg);
-  line-height: var(--line-lg);
-  font-weight: var(--strong);
-}
-
-ul {
+#servers ul {
   list-style: none;
-  margin: 0;
   padding: 0;
-  display: grid;
-  gap: var(--space-8);
+  margin-bottom: 0;
+}
+
+#servers button {
+  width: 100%;
 }

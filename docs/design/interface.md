@@ -41,7 +41,7 @@ A label ends in "…" when the button opens something that asks for more. While 
 - What stays open while things are changed in it, such as a member's details or a list, is closed with its cross. A form within it ends in its own button.
 - Picking from a list, where the pick is the answer, needs neither.
 
-A card that takes the whole screen follows the same order, its buttons sharing its width.
+A card that takes the whole screen (`Centered` in `ui/Card.tsx`, `card.css`) follows the same order, its buttons sharing its width, with the mark above its title and everything in it 44 high. It is the one card for signing in, an invite, a locked device and an error, and the setup page is built from a copy of the same sheet.
 
 ## Asking first
 
