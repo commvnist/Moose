@@ -38,6 +38,8 @@ The installer adds the command `moose`, which runs the script kept at
 |---|---|
 | `sudo moose update` | get the newest version |
 | `sudo moose rollback` | go back to the version before |
+| `sudo moose backup` | back up now; it also happens each night |
+| `sudo moose restore` | put a backup back, here or on a new machine |
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
 | `sudo moose uninstall` | stop the server and keep its data |
 
@@ -58,15 +60,8 @@ It downloads the new version and checks your settings with it while the
 server runs on. If there is something new, it backs up the database, reads
 that backup back, and starts the new version. If that doesn't start, or
 HTTPS stops working, it goes back by itself to the version that ran, and
-says why. Then nothing was lost.
-
-Each backup is a folder in `/opt/comvoip/backups`, readable only by root,
-named by its time (UTC). It holds the database (`postgres.dump`), `.env`,
-the server's other files, and which version ran. Members' files aren't in
-it, since an update doesn't change them. Kept are the newest backup of each
-of the last 7 days and 4 weeks that have one, and the newest of an earlier
-version. A backup that would leave less than 1 GB free isn't made, and the
-update stops with nothing changed.
+says why. Then nothing was lost. An update that would leave less than 1 GB
+free stops with nothing changed.
 
 If a new version runs but misbehaves:
 
@@ -79,14 +74,10 @@ as they are now. Updates then stay on that version, and say so, until you
 run `sudo moose update --newest`. To go back to another version, name its
 backup: `sudo moose rollback 20261219T101500Z`.
 
-Restoring a database older than the members' last change isn't supported
-yet: people may be unable to send. Members' apps then give the server the
-changes it lost, in order. The server refuses one that lists a device
-belonging to another member, and no later change comes back past it. Its
-log then says "refused a change that lists another member's device" with
-`given_back=true`, the member who made the change and the member the
-device belongs to. Outside a restore, that line is someone trying to stop
-another member reading: remove the member it names.
+If the earlier version can't use the database as it is now, the rollback
+says so and leaves the server as it was. Then you can go back with that
+version's own database, by adding `--with-data`. That is a restore: read
+"Putting a backup back" first.
 
 Not yet: an update checks no signature. It runs, as root, the
 `install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
@@ -96,6 +87,85 @@ Postgres, Valkey and Caddy images by their tags. The server image isn't
 among the files a release signs (its digest isn't in `SHA256SUMS`), so
 [releases.md](releases.md) can check the server binary inside it, but not
 the image. To choose what runs, pin a release (see "Pinning a release").
+
+## Backups
+
+Your server backs itself up each night at about 3:30, and before each
+update. Each backup is a folder in `/opt/comvoip/backups`, readable only by
+root and named by its time (UTC). It holds the database, members' files,
+`.env` with the server's secrets, and which version ran. It is read back
+once it is written. Files that didn't change are stored once, however many
+backups hold them.
+
+Kept are all backups of the last 24 hours, the newest of each of the last 7
+days and 4 weeks, and the newest of an earlier version, for `rollback`.
+
+**These are on the same disk as the server.** If the disk or the machine
+goes, so do they. Copy them elsewhere too, with a line like this in
+`sudo crontab -e`, for a machine you can reach by SSH as root does:
+
+```sh
+30 5 * * * rsync -aH --delete /opt/comvoip/backups/ backup@nas.example.net:comvoip-backups/
+```
+
+Whoever can read a copy can't read messages or files, which are end-to-end
+encrypted, but can see who is in what and when they wrote, and can pretend
+to be your server. Keep it where only you can read it.
+
+To check that nightly backups run, look at the newest folder's name with
+`sudo ls /opt/comvoip/backups`. To turn them off:
+`sudo systemctl disable --now moose-backup.timer`.
+
+## Putting a backup back
+
+```sh
+sudo moose restore latest
+```
+
+or name one: `sudo moose restore 20261219T101500Z`. It checks that the
+backup is whole and loads it while the server runs on, then tells you what
+would go and asks. Before it changes anything it backs up what there is
+now, so you can take the restore back the same way. If the server doesn't
+start with the backup, it goes back by itself to how it was.
+
+Restore only when the data itself is lost or broken. For a new version that
+misbehaves, `sudo moose rollback` keeps everything.
+
+**What is gone afterwards:** every message, account, group and setting made
+since the backup is gone from the server. Messages that people's apps had
+received stay on their devices.
+
+**What can stop working:** if someone joined or left a community or group
+after the backup was made, people there may not be able to send any more.
+Their apps are ahead of the server and, for now, can't go back with it. A
+later version of the apps is meant to cure this; until then, the newer the
+backup, the better. `restore` counts such changes and says so before it
+asks. If it happens, taking the restore back lets everyone send again.
+
+**What to check:** anyone you removed or banned after the backup may be back,
+and so may a device that was lost and removed. Remove them again.
+
+Use the command rather than `pg_restore` or a copy of the disk. A restored
+server has to skip the message numbers given out since the backup, or
+nobody sees new messages. The server notices most restores done by hand and
+does that at its next start, but not a copy of the whole disk put back, nor
+a backup made before 0.6.1.
+
+## Moving to a new machine
+
+1. On the old machine: `sudo moose backup`, then `sudo moose uninstall`,
+   which stops the server and keeps its data.
+2. Copy the newest folder in `/opt/comvoip/backups` to the new machine, with
+   everything in it (`rsync -aH`).
+3. Point your domain's DNS record at the new machine.
+4. On the new machine, with Docker installed:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s restore /root/20261219T101500Z
+```
+
+People's apps carry on by themselves once DNS points at the new machine. The
+same command brings a server back after its machine is lost.
 
 ## Checking what you run
 
@@ -143,12 +213,10 @@ longer has a key 0.1.0 needs to store members' key requests.
 
 Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
 `.env` with the generated database password and LiveKit key (readable
-only by root), and `backups`, the backups updates take (also readable only
-by root). The data is in
+only by root), and `backups` (also readable only by root). The data is in
 Docker volumes: `comvoip_postgres` holds the server's database,
 `comvoip_media` the files members attach, and `comvoip_caddy_data` its HTTPS
-certificates. Back up `comvoip_postgres` and `comvoip_media` together, so a
-restore brings messages back with their files. Messages and files are
+certificates. Messages and files are
 end-to-end encrypted: the server can't read them.
 
 ## What the server keeps about people
@@ -160,8 +228,9 @@ Caddy keeps no log of visits. It notes a request only when it fails on the
 way, as while the server restarts: when, which method, and what went wrong,
 never who asked or the address asked for. Servers before 0.6.1 noted those
 too; see the [changelog](../CHANGELOG.md) for clearing them. Its rate limits by network address
-live in memory only and reset when it restarts. Your database backups hold
-what the database held when they were taken, so rotate them.
+live in memory only and reset when it restarts. Backups hold what the
+server held when they were taken: up to 4 weeks of it here, and as long as
+you keep the copies you make.
 
 A ban holds the banned person's identity. To also hold, for 30 days, the
 network they last connected from, so that joining from it needs an invite

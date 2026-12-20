@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 DOMAIN=chat.comvoip.test
 WORK="$(mktemp -d)"
 cleanup() {
-    for stack in none away stack; do
+    for stack in none away stack new; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
     # Also when a test left .env without a setting compose.yaml requires.
@@ -17,6 +17,11 @@ cleanup() {
     docker rmi comvoip:test-next comvoip:test-broken comvoip-good:latest >/dev/null 2>&1 || true
     ! grep -qs "$WORK/" /usr/local/bin/moose || rm -f /usr/local/bin/moose
     sed -i "/ $DOMAIN\$/d; / away.comvoip.test\$/d" /etc/hosts
+    for f in /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service; do
+        grep -qs "$WORK/" "$f" || continue
+        [ ! -d /run/systemd/system ] || systemctl disable --now moose-backup.timer >/dev/null 2>&1 || true
+        rm -f /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service /etc/systemd/system/moose-backup.timer
+    done
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -254,6 +259,41 @@ COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out8" 2>
 check "an update after a rollback stays, and says how to go on" "[ \"\$(runs)\" = '$ran' ] && grep -q 'update --newest' '$WORK/out8'"
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update --newest > "$WORK/out8b" 2>&1 || { cat "$WORK/out8b"; exit 1; }
 check "update --newest follows new versions again" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' comvoip:test-next)\" ]"
+
+# A backup put back: what it held is there, what came after is gone, and
+# what there was is kept first. One that was damaged is refused.
+query() { docker exec "$(cd "$WORK/stack" && docker compose ps -q postgres)" psql -U comvoip -d comvoip -Atqc "$1"; }
+note() { query "INSERT INTO server_settings VALUES ('note', '$1') ON CONFLICT (name) DO UPDATE SET value = excluded.value"; }
+echo sealed > "$WORK/file" && docker cp -q "$WORK/file" "$(cd "$WORK/stack" && docker compose ps -q comvoipd | head -n 1):/var/lib/comvoip/media/kept"
+note before
+sleep 1 # a backup's name is its second
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" backup > "$WORK/outb" 2>&1 || { cat "$WORK/outb"; exit 1; }
+backup="$(newest)"
+check "a backup holds the database, files and secrets" "[ -s '$backup/postgres.dump' ] && [ -s '$backup/files/kept' ] && [ \"\$(stat -c %a '$backup/.env')\" = 600 ]"
+check "a backup runs each night" "[ -e /etc/cron.d/moose-backup ] || [ -e /etc/systemd/system/moose-backup.timer ]"
+note after
+(cd "$WORK/stack" && docker compose exec -T -u root comvoipd rm /var/lib/comvoip/media/kept)
+ids="$(query "SELECT last_value FROM messages_id_seq")"
+cp -a "$backup" "$WORK/damaged" && echo x >> "$WORK/damaged/postgres.dump"
+if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$WORK/damaged" --yes > "$WORK/outb2" 2>&1; then
+    echo "FAIL a damaged backup was put back"; exit 1
+fi
+check "a damaged backup is refused" "grep -q 'is damaged' '$WORK/outb2' && [ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = after ]"
+sleep 1
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$(basename "$backup")" --yes > "$WORK/outb3" 2>&1 || { cat "$WORK/outb3"; exit 1; }
+check "a restore brings the database and files back" "[ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ] && (cd '$WORK/stack' && docker compose exec -T comvoipd cat /var/lib/comvoip/media/kept) | grep -qx sealed"
+check "a restore moves message numbers on" "[ \"\$(query 'SELECT last_value FROM messages_id_seq')\" -gt $((ids + 16000000)) ]"
+check "a restore keeps what there was" "grep -q 'To take this restore back: sudo moose restore $(basename "$(newest)")' '$WORK/outb3' && [ '$(newest)' != '$backup' ]"
+check "healthz after a restore" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+
+# The server set up again from a backup, as on a new machine.
+cp -a "$backup" "$WORK/copy"
+(cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update > "$WORK/outb4" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
+check "a server whose database is gone doesn't start empty" "grep -q 'would start empty' '$WORK/outb4' && ! docker volume inspect comvoip_postgres >/dev/null 2>&1"
+COMVOIP_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5" 2>&1 || { cat "$WORK/outb5"; exit 1; }
+check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T comvoipd cat /var/lib/comvoip/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+rm -rf "$WORK/stack" && mv "$WORK/new" "$WORK/stack"
 
 # Uninstalling keeps the data unless told otherwise at a terminal.
 if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" uninstall --delete-data > "$WORK/out9" 2>&1 < /dev/null; then

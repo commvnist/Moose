@@ -78,6 +78,14 @@ doesn't exist.
   changes one.** A value that can't work is refused before anything changes.
 - **`moose uninstall`** stops a server and keeps its data.
   `--delete-data` deletes it too, once you type the server's name.
+- **Backups each night, and whenever you type `moose backup`.** They hold
+  everything the server needs, members' files included, and are read back
+  once written. The [hosting guide](docs/self-hosting.md#backups) has the
+  line that copies them to another machine.
+- **`moose restore` puts a backup back** on the same machine, or sets the
+  server up again from it on a new one. It says what would be lost before it
+  asks, backs up what there is first, and goes back by itself if the server
+  doesn't start.
 
 ### Changed
 
@@ -138,9 +146,6 @@ doesn't exist.
   downloaded and your settings are checked with it.
 - **After a rollback, updates stay on that version and say so,** until
   `moose update --newest`. A rollback keeps the database as it is now.
-- **Backups made by updates are kept by day and week:** the newest of each
-  of the last 7 days and 4 weeks, and of an earlier version. They hold the
-  database and settings, not members' files, which updates don't change.
 - **A server's name can't change once it is set up.** It used to start under
   a new name, with every account and invite link broken. Now it says so.
 - **Settings take `yes`, `no`, `on` and `off`** as well as `true` and
@@ -148,6 +153,11 @@ doesn't exist.
 - **The installer needs root from the start,** names the program that holds
   a port it needs, tells the usual DNS mistakes apart, and refuses a second
   server on the same machine.
+- **Backups are kept by day and week:** all of the last 24 hours, the newest
+  of each of the last 7 days and 4 weeks, and the newest of an earlier
+  version. It used to be the last three.
+- **A server whose database is gone doesn't start empty any more.** It says
+  so, and which backup to put back.
 
 ### Fixed
 
@@ -203,6 +213,11 @@ doesn't exist.
   it has its own part of this, which is still to come.
 - The installer no longer swallows the rest of a script that runs it.
 - An `.env` in use no longer loses to settings left in the shell.
+- **New messages no longer stay unseen after a backup is put back.** The
+  server gave them numbers that people's apps had already seen. It also
+  handed out one-time keys that were used since the backup. Both are set
+  right by `moose restore`, and by the server itself when you put the
+  database back by hand.
 
 ### Upgrade and operation notes
 
@@ -237,6 +252,11 @@ doesn't exist.
 - **Update twice this time.** The first update is made by the script of the
   version you have, which can't go back by itself yet. The second, with
   nothing new to fetch, adds the `moose` command.
+- **Putting back a backup can stop people from sending, for now.** In a
+  community or group that someone joined or left after the backup, the apps
+  are ahead of the server and can't go back with it. `moose restore` says
+  so before it asks. Going back a version with `moose rollback` keeps the
+  database, so it isn't affected.
 
 ## [0.6.2] - 2026-12-20
 
