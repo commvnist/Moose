@@ -90,6 +90,9 @@ doesn't exist.
   their first field.
 - A panel of emoji, or of a person in a call, no longer opens past the
   window's edge.
+- Accents stacked over a letter no longer draw over other messages.
+- A file's or a person's name can't turn the writing direction to pass for
+  another name.
 
 ## [0.6.0] - 2026-12-20
 

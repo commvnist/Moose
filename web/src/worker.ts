@@ -154,6 +154,7 @@ import {
   type SavedSpace,
   type VerifiedEntry,
 } from "./store";
+import { legible } from "./legible";
 import { passwordProblem } from "./password";
 
 const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
@@ -1590,7 +1591,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   const engine = engineOf(c);
   if (!changed || !engine) return;
   const wasOut = screen.view?.removed === true;
-  screen.view = JSON.parse(engine.view(Date.now())) as View;
+  screen.view = viewOf(engine);
   // The page says why this account is out, in place of the engine's words.
   if (screen.view.removed && !wasOut && events.some((e) => e.type === "failed" && e.channel === null)) screen.notice = null;
   // A leave the server refused: a later removal is someone else's doing.
@@ -1779,7 +1780,7 @@ function placement(
 ): Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt"> {
   return {
     ...(m.thread ? { thread: { id: m.thread.id, hash: m.thread.hash } } : {}),
-    ...(m.title ? { title: m.title } : {}),
+    ...(m.title ? { title: legible(m.title) } : {}),
     ...(m.hash ? { hash: m.hash } : {}),
     ...(m.replies !== undefined ? { replies: m.replies, lastReplyAt: m.lastReplyAt } : {}),
   };
@@ -1833,7 +1834,7 @@ function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessag
       paddedSize: a.paddedSize ?? 0,
     }),
   );
-  extra.push({ ...m, attachments: m.attachments.map(shownFile) });
+  extra.push({ ...m, ...(m.title ? { title: legible(m.title) } : {}), attachments: m.attachments.map(shownFile) });
   return true;
 }
 
@@ -1892,7 +1893,7 @@ function judgeHeld(k: Keeper) {
 /// session where the shown view has none yet.
 function placeOf(where: string, k: Keeper): Place | null {
   if (!history || !k.session) return null;
-  const root = k.screen.view?.community?.root ?? (JSON.parse(k.session.view(Date.now())) as View).community?.root;
+  const root = k.screen.view?.community?.root ?? viewOf(k.session).community?.root;
   return root ? { where, root } : null;
 }
 
@@ -2211,7 +2212,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.screen.ready = [];
   c.screen.earlier = [];
   c.screen.spans = {};
-  c.screen.view = JSON.parse(session.view(Date.now())) as View;
+  c.screen.view = viewOf(session);
   showKept(c.host, c);
   if (c.socket) {
     const old = c.socket;
@@ -2320,7 +2321,7 @@ function joinRefused(c: Conn, kept: SavedServer | undefined, message: string): b
   if (!c.joining && !kept?.intent?.includes('"join"')) return false;
   if (/^You're no longer a member/.test(message)) return false;
   const engine = engineOf(c);
-  if (engine && (JSON.parse(engine.view(Date.now())) as View).member) return false;
+  if (engine && viewOf(engine).member) return false;
   if (PASSING.test(message)) (c.community ? connOf(c.community) : c)?.socket?.close();
   else fail(c, message);
   return true;
@@ -2496,7 +2497,7 @@ function hostCommunity(
   hub.spaces.set(s.key, s);
   if (moving) {
     s.session = moving;
-    s.screen.view = JSON.parse(moving.view(Date.now())) as View;
+    s.screen.view = viewOf(moving);
     if (hub.signedIn) {
       moving.open_space(Date.now());
       afterSpace(hub, s);
@@ -2995,7 +2996,7 @@ type ArrivedFile = FileInfo & { readSecret: string; key: string; paddedSize?: nu
 /// here, once, as the room to keep for it.
 function shownFile(a: Pick<ArrivedFile, "blob" | "name" | "type" | "size" | "room" | "width" | "height">): FileInfo {
   const room = a.room ?? roomFor(a.width, a.height);
-  return { blob: a.blob, name: a.name, type: a.type, size: a.size, ...(room ? { room } : {}) };
+  return { blob: a.blob, name: legible(a.name), type: a.type, size: a.size, ...(room ? { room } : {}) };
 }
 
 /// The secrets of each file messages shown carry, by blob; they stay in
@@ -3393,7 +3394,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.ready = [];
   s.screen.earlier = [];
   s.screen.spans = {};
-  s.screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  s.screen.view = viewOf(s.session);
   notePeople(s);
   showKept(s.key, s);
   if (c.signedIn) {
@@ -3599,7 +3600,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   }
   if (!changed || !s.session || !saved || !kept) return;
   const wasOut = screen.view?.removed === true;
-  screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  screen.view = viewOf(s.session);
   if (screen.view.removed && !wasOut) s.inIt = false;
   notePeople(s);
   showKept(s.key, s);
@@ -6158,7 +6159,21 @@ interface DocumentInfo {
 }
 
 function info(document: string): DocumentInfo {
-  return JSON.parse(document_info(document)) as DocumentInfo;
+  const read = JSON.parse(document_info(document)) as DocumentInfo;
+  return { ...read, displayName: legible(read.displayName) };
+}
+
+/// What `session` shows, its names as they may be shown.
+function viewOf(session: Session): View {
+  const view = JSON.parse(session.view(Date.now())) as View;
+  const c = view.community;
+  if (!c) return view;
+  c.name = legible(c.name);
+  for (const named of [...c.channels, ...c.categories, ...c.roles, ...c.members, ...c.webhooks]) named.name = legible(named.name);
+  for (const channel of c.channels) channel.topic = legible(channel.topic);
+  for (const member of c.members) member.nickname = legible(member.nickname);
+  for (const ban of c.bans) if (ban.name) ban.name = legible(ban.name);
+  return view;
 }
 
 /// The home's current document of the account `name`, or null when it

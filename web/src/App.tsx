@@ -80,6 +80,7 @@ import { P } from "./permissions";
 import { plain } from "./markdown";
 import { fold, type Shown } from "./rich";
 import { library, named } from "./emoji";
+import { legible } from "./legible";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
 import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
 import type { RowActions } from "./log/MessageRow";
@@ -4377,7 +4378,7 @@ function SearchDialog({
                   {hit.text && <Marked text={hit.text} terms={marked} />}
                   {hit.files.map((name, i) => (
                     <span key={i} className="file-name muted">
-                      <Marked text={name} terms={marked} />
+                      <Marked text={legible(name)} terms={marked} />
                     </span>
                   ))}
                 </button>

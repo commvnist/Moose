@@ -423,6 +423,18 @@
   overflow-wrap: anywhere;
 }
 
+/* Marks stacked over a letter stay in the text they belong to. The margin is
+   for letters that stand a little taller than their line. */
+.message .text,
+.message .text > :is(p, blockquote, .message-heading),
+.link-preview strong,
+.search-hit > *,
+.reported > *,
+.posts .post > :is(strong, .words) {
+  overflow: clip;
+  overflow-clip-margin: var(--space-4);
+}
+
 .message .text li {
   white-space: pre-wrap;
 }
