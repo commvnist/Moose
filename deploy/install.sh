@@ -1262,8 +1262,7 @@ back_up() { # back_up [--nightly]
     take_backup
     drop_old_backups
     ok "Backup taken and read back: $DIR/backups/$BACKUP ($(du -sh "$DIR/backups/$BACKUP" | cut -f 1))"
-    say "   It's on the same machine as the server. To also keep one elsewhere, see"
-    say "   \"Backups\" in https://github.com/commvnist/ComVOIP/blob/main/docs/self-hosting.md"
+    [ -e "$DIR/backups/.copied" ] || look_at_copies
 }
 
 # Has `backup` run each night, by systemd or else cron. One that was
@@ -1754,6 +1753,38 @@ look_at_backups() {
     age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
     if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo moose backup. It says why if it can't."
     else ok "The last backup is from $(backup_time "$DIR/backups/$last"). Kept on this machine: $(backups | wc -l)"; fi
+    look_at_copies
+}
+
+# Where the backups are: on the server's own disk they go with it. The line
+# the owner is given leaves a mark each time it has copied them.
+look_at_copies() {
+    local data here
+    if [ -n "$(find "$DIR/backups/.copied" -mtime -3 2>/dev/null)" ]; then
+        ok "They were last copied to another machine on $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y at %H:%M UTC')"
+        return
+    fi
+    if [ -e "$DIR/backups/.copied" ]; then
+        attention "The backups haven't been copied to another machine since $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y')" "See why: run the rsync command from sudo crontab -l yourself."
+        return
+    fi
+    here="$(df -P "$DIR/backups" 2>/dev/null | awk 'NR == 2 { print $1 }')"
+    case "$here" in
+        *:* | //*) ok "They are kept on another machine's disk"; return ;;
+    esac
+    data="$(df -P "$(files_folder)" 2>/dev/null | awk 'NR == 2 { print $1 }')"
+    if [ "$data" = "$here" ]; then
+        attention "Every backup is on the same disk as the server. If that disk breaks, the server and all its backups are lost together"
+    else
+        attention "Every backup is on this machine. If it's lost, the server and all its backups are lost together"
+    fi
+    say_how_to_copy | sed 's/^/     /'
+}
+
+say_how_to_copy() {
+    say "Copy them to another machine each night: run sudo crontab -e and add this line,"
+    say "with a machine of yours that root here can reach by SSH:"
+    say "30 5 * * * rsync -aH $DIR/backups/ backup@nas.example.net:comvoip-backups/ && touch $DIR/backups/.copied"
 }
 
 look_at_settings() {

@@ -161,7 +161,7 @@ goes, so do they. Copy them elsewhere too, with a line like this in
 `sudo crontab -e`, for a machine you can reach by SSH as root does:
 
 ```sh
-30 5 * * * rsync -aH /opt/comvoip/backups/ backup@nas.example.net:comvoip-backups/
+30 5 * * * rsync -aH /opt/comvoip/backups/ backup@nas.example.net:comvoip-backups/ && touch /opt/comvoip/backups/.copied
 ```
 
 It deletes nothing there, so that losing the backups here doesn't empty the
