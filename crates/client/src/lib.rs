@@ -5420,6 +5420,12 @@ impl Engine {
                 state.names.clear();
             }
         }
+        // The hub numbers its messages on from the split, so what this
+        // device heard past it says nothing of the hub's.
+        for heard in &mut state.deletions {
+            heard.up_to = heard.up_to.min(side.messages_after);
+            heard.from = heard.from.min(side.messages_after);
+        }
         state.space = to_space;
         let Ok(mut next) = Self::restore(&state.encode_to_vec(), &to_domain) else {
             return false;
@@ -9738,8 +9744,20 @@ mod tests {
 
         // b.example undoes its own: the log goes back to the split, the app
         // follows the hub the failover left, and sends again what it wrote
-        // at b.
+        // at b. What it heard deleted there doesn't count at the hub, whose
+        // own messages have the same numbers.
+        let ch = e.channels.entry(1).or_default();
+        (ch.heard_deletions, ch.deletions_from) = (Some(9_000), 8_000);
+        let ch = e.channels.entry(2).or_default();
+        (ch.heard_deletions, ch.deletions_from) = (Some(5), 3);
         e.receive(&told(&moved, 7), T0).unwrap();
+        let heard = [1, 2].map(|c| {
+            (
+                e.channels[&c].heard_deletions,
+                e.channels[&c].deletions_from,
+            )
+        });
+        assert_eq!(heard, [(Some(7), 7), (Some(5), 3)]);
         assert!(e.take().1.contains(&Event::Superseded {
             domain: "a.example".into(),
             space: 3
