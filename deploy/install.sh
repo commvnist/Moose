@@ -113,7 +113,7 @@ is_healthy() { # is_healthy <container>
 image_id() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null; }
 image_of() { docker inspect -f '{{.Image}}' "$(container "$1")" 2>/dev/null; } # image_of <service>
 
-version_of() { # version_of <image>: 0.6.1, say
+version_of() { # version_of <image>: 0.6.2, say
     local v
     v="$(docker run --rm --network none "$1" version 2>/dev/null | sed -n 's/^comvoipd //p')" || v=""
     printf '%s' "${v:-an unknown version}"
@@ -287,7 +287,7 @@ check_settings() {
     local said why
     if said="$(compose_next run --rm --no-deps -T comvoipd check-config 2>&1)"; then return 0; fi
     printf '%s\n' "$said" >> "$LOG"
-    # A server from before 0.6.1 reads its settings first and then doesn't
+    # A server from before 0.7.0 reads its settings first and then doesn't
     # know the command, which answers the question too.
     case "$said" in *'unknown command'*) return 0 ;; esac
     why="$(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)"
@@ -662,7 +662,7 @@ recover() {
 # ---- Backups: $DIR/backups/<UTC time> ----
 #
 # Each holds postgres.dump (the database), files/ (members' files; those of
-# 0.6.0 and earlier have media.tar), files.list (their sizes), .env, the files of STACK, and image and
+# 0.6.2 and earlier have media.tar), files.list (their sizes), .env, the files of STACK, and image and
 # version (what ran, if it ran well). Files never change once stored, so a
 # backup links to those the volume or the last backup has where it can, and
 # takes next to no room.
@@ -1145,7 +1145,7 @@ update() { # update [--newest]
             doing "Fetching the newest version"
             for f in $STACK install.sh; do fetch "$f" "$NEXT"; done
             # The new version's own script knows best what it needs. One
-            # from before 0.6.1 couldn't go on from here, so this one stays.
+            # from before 0.7.0 couldn't go on from here, so this one stays.
             grep -q COMVOIP_HANDED_OVER "$NEXT/install.sh" || rm -f "${NEXT:?}/install.sh"
             if [ -f "$NEXT/install.sh" ] && ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
                 COMVOIP_HANDED_OVER=1 COMVOIP_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
@@ -1661,7 +1661,7 @@ look_at_server() {
     said="$(docker exec "$c" comvoipd status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
     case "$said" in
         *'unknown command'*)
-            attention "This version ($(version_of "$(image_of comvoipd)")) can't say how its database and calls are" "0.6.1 and later can: sudo moose update"
+            attention "This version ($(version_of "$(image_of comvoipd)")) can't say how its database and calls are" "0.7.0 and later can: sudo moose update"
             return ;;
     esac
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"

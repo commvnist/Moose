@@ -152,9 +152,6 @@ doesn't exist.
   or HTTPS stops working, the version that ran before is started again and
   you're told why. A change cut off half way, by a power cut say, is taken
   back by the next command.
-- **Updates say what they did:** "Updated: 0.6.1 → 0.7.0", or "Already on
-  0.7.0. Nothing changed." The server keeps running while the new version is
-  downloaded and your settings are checked with it.
 - **After a rollback, updates stay on that version and say so,** until
   `moose update --newest`. A rollback keeps the database as it is now.
 - **A server's name can't change once it is set up.** It used to start under
@@ -178,6 +175,9 @@ doesn't exist.
   you need before you start, what to do when something is wrong, and a table
   of every setting. What concerns other servers is on
   [its own page](docs/other-servers.md).
+- **Updates say what they did:** "Updated: 0.6.2 → 0.7.0", or "Already on
+  0.7.0. Nothing changed." The server keeps running while the new version is
+  downloaded and your settings are checked with it.
 
 ### Fixed
 

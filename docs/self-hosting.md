@@ -86,7 +86,7 @@ Every command checks what it can before it changes anything, can be run
 again, and says whether your data is safe and what to type next. Only one
 change runs at a time.
 
-A server installed with 0.6.0 or earlier gets the command `moose` on its
+A server installed with 0.6.2 or earlier gets the command `moose` on its
 second update. Until then, `sudo sh /opt/comvoip/install.sh --update` does
 the same.
 
@@ -164,8 +164,10 @@ goes, so do they. Copy them elsewhere too, with a line like this in
 30 5 * * * rsync -aH /opt/comvoip/backups/ backup@nas.example.net:comvoip-backups/ && touch /opt/comvoip/backups/.copied
 ```
 
-It deletes nothing there, so that losing the backups here doesn't empty the
-copy too. Delete old ones there yourself now and then.
+`moose doctor` reads the mark it leaves at the end, and says so when
+the copies stop or were never made. It deletes nothing there, so that
+losing the backups here doesn't empty the copy too. Delete old ones
+there yourself now and then.
 
 Whoever can read a copy can't read messages or files, which are end-to-end
 encrypted, but can see who is in what and when they wrote, and can pretend
@@ -200,6 +202,13 @@ later version of the apps is meant to cure this; until then, the newer the
 backup, the better. `restore` counts such changes and says so before it
 asks. If it happens, taking the restore back lets everyone send again.
 
+**What else can be refused:** the apps give the server the changes it lost,
+in order. It refuses one that lists a device belonging to another member, and
+no later change comes back past it. Its log then says "refused a change that
+lists another member's device" with `given_back=true`, the member who made
+the change and the member the device belongs to. Outside a restore, that line
+is someone trying to stop another member reading: remove the member it names.
+
 **What to check:** anyone you removed or banned after the backup may be back,
 and so may a device that was lost and removed. Remove them again.
 
@@ -207,7 +216,7 @@ Use the command rather than `pg_restore` or a copy of the disk. A restored
 server has to skip the message numbers given out since the backup, or
 nobody sees new messages. The server notices most restores done by hand and
 does that at its next start, but not a copy of the whole disk put back, nor
-a backup made before 0.6.1.
+a backup made before 0.7.0.
 
 ## Moving to a new machine
 
@@ -318,12 +327,12 @@ the image. To choose what runs, pin a release (see "Pinning a release").
 
 By default the server runs `ghcr.io/commvnist/comvoip:latest`, the newest
 build of `main`, and each update moves to it. A published release also has
-an image under its version, such as `ghcr.io/commvnist/comvoip:v0.6.1`.
+an image under its version, such as `ghcr.io/commvnist/comvoip:v0.6.2`.
 
-**Check first that the release is published.** This page names v0.6.1 ahead
-of that: when 0.6.1 was merged it had no tag and no image, and the commands
+**Check first that the release is published.** This page names v0.6.2 ahead
+of that: when 0.6.2 was merged it had no tag and no image, and the commands
 below fail until it has both. It is published once
-`docker pull ghcr.io/commvnist/comvoip:v0.6.1` works and `v0.6.1` is among
+`docker pull ghcr.io/commvnist/comvoip:v0.6.2` works and `v0.6.2` is among
 the repository's tags.
 
 A release's image expects the `compose.yaml` of the same release, so pin
@@ -331,7 +340,7 @@ both: `COMVOIP_IMAGE` names the image, and `COMVOIP_SOURCE` the release's
 `deploy` folder to take the stack's files from. To install a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.1/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.6.1 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.1/deploy sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.2/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.6.2 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.2/deploy sh -s chat.example.org
 ```
 
 The installer keeps `COMVOIP_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
@@ -339,7 +348,7 @@ The installer keeps `COMVOIP_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
 already installed, or to move to a later release, give both:
 
 ```sh
-sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.6.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.0/deploy moose update
+sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.6.2 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.2/deploy moose update
 ```
 
 To follow `main` again, delete the `COMVOIP_IMAGE` line from
@@ -451,6 +460,47 @@ for the card of a server not known here yet; more are told to try again in
 a moment. `/healthz` and people's connections are answered in any case. A
 request other than an upload has a minute to arrive, and longer if it is
 large. The log says when requests start being ended.
+
+### Limits on a community's log
+
+Changes to a community or group (who is in it, its channels, roles and
+invites, names, deleted messages) go in a log every member's app reads and
+which is never pruned. Past 64 MiB or 100,000 changes it can't move to
+another server. Limits make filling it take days, not minutes:
+
+- A member may write 200 changes or 128 KiB at once, which come back over
+  12 hours; someone who manages the community, 5,000 or 4 MiB.
+- People who joined within the last day may write 10,000 changes or 8 MiB
+  a day together, joining included. Members who joined earlier and manage
+  nothing have as much together, apart from that.
+- Removing a device, and moving to a new key after a theft, have room of
+  their own: 10 changes or 24 KiB each per person and 12 hours, and 1,000
+  or 1 MiB a day for each of those two groups together. The first move in
+  30 days has another 2,000 or 2 MiB, so holding those up takes over 100
+  accounts, and as many new ones each day. A new recovery key counts as
+  any other change.
+
+People who manage the community share no limit with others, so a flood
+can't keep them from ending it.
+
+What doesn't fit waits and goes through later, or the app says when to try
+again. The server's log has one warning for each spell in which a limit is
+met. For a limit people share, `most` names the keys that wrote the most.
+If it is about people who joined within the last day, close the invites
+they came by and remove them: until then other newcomers may have to wait,
+but nobody else does. If it is about members without a role that manages,
+look at those it names, and remove the ones that mean to fill the log.
+
+Act on these warnings. The limits slow a flood down; they don't end it.
+Accounts made a day ahead can still hold up what members who manage nothing
+change, such as a nickname, an invite or a new or removed device, until you
+remove them and the room comes back. A flood that goes on without pause
+from both groups fills the log in about two days.
+
+"Joined" is when this server stored it. A community that moves to another
+server starts there with nothing spent and no newcomers; after restoring
+an old backup, people whose joining the backup didn't hold count as
+newcomers for a day.
 
 ### More capacity
 
