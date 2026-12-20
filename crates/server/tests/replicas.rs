@@ -723,3 +723,34 @@ async fn a_hub_that_stays_down_is_asked_no_more_often_for_all_that_is_said() {
     let asked = way.missed.load(Ordering::SeqCst) - before;
     assert!((1..=5).contains(&asked), "asked {asked} times in 8 seconds");
 }
+
+/// A hub that answers again after a long outage and then fails once is
+/// asked again after the short wait, not the one built up while it was
+/// away.
+#[tokio::test]
+async fn a_hub_back_from_long_away_that_fails_once_is_asked_again_soon() {
+    let (all, chat, _, id, way) = down_for_long().await;
+    let (a, b) = (&all[0], &all[1]);
+    way.down.store(false, Ordering::SeqCst);
+    // b noted that the hub answered.
+    until("the hub answering", || async {
+        sqlx::query_scalar("SELECT hub_unreachable_since IS NULL FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let missed = way.missed.load(Ordering::SeqCst);
+    way.down.store(true, Ordering::SeqCst);
+    until("a question failing", || async {
+        way.missed.load(Ordering::SeqCst) > missed
+    })
+    .await;
+    way.down.store(false, Ordering::SeqCst);
+    store_message(a, chat.space, chat.channel, b"since").await;
+    soon("the next question", || async {
+        stored(b, id).await.len() == 1
+    })
+    .await;
+}
