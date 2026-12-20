@@ -756,7 +756,7 @@ function Copies({
       ) : copies.revealing > 0 ? (
         <Setting
           name="Copies"
-          about={`${copies.network.join(", ")} can keep copies of its history. First revoke the ${
+          about={`${host} is in a network with ${copies.network.join(", ")}, which can keep copies of its history. First revoke the ${
             copies.revealing === 1 ? "invite link for anyone made before: it" : `${copies.revealing} invite links for anyone made before: they`
           } would show those servers a code that lets anyone join.`}
         >
@@ -765,7 +765,7 @@ function Copies({
           </button>
         </Setting>
       ) : (
-        <Setting name="Copies" about={`${copies.network.join(", ")} can keep copies of its history.`}>
+        <Setting name="Copies" about={`${host} is in a network with ${copies.network.join(", ")}, which can keep copies of its history.`}>
           <button
             type="button"
             aria-label={`Keep copies on ${host}'s network`}
