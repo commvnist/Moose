@@ -3336,6 +3336,38 @@ fn a_group_replacing_another_opens_what_it_sealed_and_counts_its_epochs_on() {
 }
 
 #[test]
+fn a_group_replacing_another_seals_only_under_keys_of_its_own() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut old, _) = group_of(&owner, &[&bob], &readers);
+    assert_eq!(old.epoch(), 1);
+
+    // Until its first commit its only key is the replaced group's.
+    let mut new = owner_device.create_group(1, 1, readers.head).unwrap();
+    new.adopt_keys(old.epoch_keys());
+    assert_eq!(
+        owner_device.seal(&new, text("x"), None, 1).unwrap_err(),
+        EncryptionError::NoEpochKey(1)
+    );
+
+    // After it, a key kept for the number it reached is not used either.
+    owner_device
+        .reconcile(&mut new, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    new.merge_own_commit(&owner_device).unwrap();
+    let kept = vec![HeldKey::confirmed(new.epoch(), [0x42; 32])];
+    new.adopt_keys(kept.clone());
+    old.adopt_keys(kept);
+    let sealed = owner_device.seal(&new, text("y"), None, 2).unwrap();
+    assert_eq!(body(&new.open(&sealed).unwrap()), "y");
+    assert!(old.open(&sealed).is_err());
+}
+
+#[test]
 fn call_group_ids_never_read_as_channel_group_ids_and_back() {
     let call = call_group_id(7, 9);
     assert_eq!(&call[..4], b"call");

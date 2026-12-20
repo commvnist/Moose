@@ -1141,6 +1141,11 @@ impl Device {
         let epoch = carried
             .epoch_at(group.epoch())
             .ok_or(EncryptionError::NotCarried(channel))?;
+        // Its only key here would be one kept from the group it replaces,
+        // which devices this group leaves out may hold.
+        if group.unformed() {
+            return Err(EncryptionError::NoEpochKey(epoch));
+        }
         let key = carried
             .first_key(epoch)
             .ok_or(EncryptionError::NoEpochKey(epoch))?;
@@ -2262,6 +2267,11 @@ impl Group {
             .map_err(mls)
     }
 
+    /// Whether the group replaces another and has made no commit yet.
+    fn unformed(&self) -> bool {
+        self.start > 0 && self.mls.epoch().as_u64() == 0
+    }
+
     /// Takes the new epoch's key and each carried channel's key from it.
     fn keep_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
         self.refresh_epoch_key(provider)?;
@@ -2275,8 +2285,7 @@ impl Group {
         // which are never kept. A replacing group's first epoch holds only
         // its creator and shares its epoch with the group it replaces: it
         // gets no key, so nothing is sealed there.
-        if self.call || !self.mls.is_active() || (self.start > 0 && self.mls.epoch().as_u64() == 0)
-        {
+        if self.call || !self.mls.is_active() || self.unformed() {
             return Ok(());
         }
         let key = self
