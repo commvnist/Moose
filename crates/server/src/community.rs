@@ -1862,8 +1862,10 @@ impl CommunityService {
             }
             .into());
         }
-        // An entry relayed may be from before these limits.
-        if own {
+        // An entry its author didn't submit may be from before these limits.
+        // Two accounts can so still store a long one, dated back; it counts
+        // by its bytes as any other (log_allowance.rs).
+        if signer == *author {
             community::check_lengths(&entry, signed.body.len())
                 .map_err(|e| Failure::from(refused(&e)))?;
         }

@@ -431,3 +431,27 @@ async fn a_thousand_newcomers_in_an_hour_meet_no_limit() {
         writer.write(&guest, listed).await.unwrap();
     }
 }
+
+/// Dating an entry back and vouching for it oneself gets round no length.
+#[tokio::test]
+async fn an_author_s_own_entry_dated_back_is_held_to_the_lengths() {
+    let (server, owner, _client) = founded().await;
+    let began = now();
+    let writer = Writer {
+        server: &server,
+        now: began,
+    };
+    let bob = writer.joined(&owner).await;
+    let later = Writer {
+        server: &server,
+        now: began + 600,
+    };
+    let head = server.app.community.head().await.unwrap();
+    let sequence = head.sequence + 1;
+    for (change, taken) in [(overlong(&bob, 0), false), (nickname(&bob, 1), true)] {
+        let entry = later.signed(&bob, began, change).await;
+        let relay = vouch(&bob, &head.root_hash, sequence, &entry);
+        let done = later.submit(&bob, &bob.device, &entry, Some(&relay)).await;
+        assert_eq!(done.is_ok(), taken, "{done:?}");
+    }
+}
