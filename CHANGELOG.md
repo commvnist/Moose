@@ -8,6 +8,54 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Security
+
+- **It is much harder for one person or server to use up what a server
+  has for everyone.** There are limits now on space for files, requests,
+  sign-ups, notifications and copies from other servers. In normal use you
+  won't meet them. If you do, this is what happens:
+  - **Files in direct and group conversations.** Nobody takes more than a
+    share of the space there, and the share gets smaller as the space
+    fills up. Past it the app says "You've used your share of this
+    server's space for files. Delete some files you sent on it, or ask its
+    owner for more room." Part of the space is kept for the community's
+    channels, so a file refused in a conversation with "This server is out
+    of space for files. Ask its owner for more room." may still be taken
+    in a channel. Messages go on in both cases.
+  - **Many files at once.** You can start 1 GB of uploads an hour, as
+    before, and less when the space is nearly full. The app says when to
+    try again.
+  - **Uploads on a slow connection** may take as long as they need while
+    they keep moving. Any other request has a minute to arrive, and longer
+    if it is large. Then the app says "This took too long to arrive. Check
+    the connection and try again."
+  - **A very busy network.** One network may have 2,000 requests under way
+    on a server. Past that nobody new is turned away. The slowest request
+    ends instead, with "The server is busy. Try again in a
+    moment.", and can be tried again at once.
+  - **Making an account without an invite,** where a server allows it,
+    works three times an hour from one home network. After that the app
+    says when to try again. An invite always works.
+  - **Moving a conversation to another server** can take longer while that
+    server copies others. It is refused if its files don't fit there, and
+    nothing is lost: it stays where it was.
+  - **Large changes to a conversation on another server,** such as adding
+    many people at once, go through your own server. Where too many arrive
+    together there, one may be refused and can be sent again in a moment.
+  - **Joining a call on another server** can be refused for a moment with
+    "Too many people are joining calls at once. Try again in a moment."
+- **An account stays signed in on at most 50 devices and browsers.** Past
+  that, the one unused longest is signed out, first among those that
+  aren't in your list of devices.
+- **Nobody can shut a member out of a channel for good.** A member with a
+  changed app could do so, and only leaving and joining again helped. The
+  app now finds its own way back in within seconds, in channels that at
+  most 64 devices read and where its owner may write.
+- **Someone without an account on a server can no longer use up another
+  member's allowance for copies there.** The app also gets a file from the
+  conversation it belongs to now, even when another one lists the same
+  file.
+
 ### Added
 
 - **A new name and mark: Moose,** with the animal's head and antlers as
@@ -45,6 +93,34 @@ doesn't exist.
 - **Search, pins and quoted messages go to the message,** however far back
   this device keeps it. Pinned messages it keeps can be read offline, and
   each is unpinned from the list of them.
+- **`moose set` lists a server's settings, says what each does, and
+  changes one.** A value that can't work is refused before anything changes.
+- **`moose uninstall`** stops a server and keeps its data.
+  `--delete-data` deletes it too, once you type the server's name.
+- **Backups each night, and whenever you type `moose backup`.** They hold
+  everything the server needs, members' files included, and are read back
+  once written. The [hosting guide](docs/self-hosting.md#backups) has the
+  line that copies them to another machine.
+- **`moose restore` puts a backup back** on the same machine, or sets the
+  server up again from it on a new one. It says what would be lost before it
+  asks, backs up what there is first, and goes back by itself if the server
+  doesn't start.
+- **`moose logs` shows what the server wrote,** or its calls, database or
+  HTTPS part, and `moose start` starts what stopped.
+- **The server logs trouble before members meet it:** a disk 80% and 90%
+  full, and calls that don't work, once when it starts and once when it ends.
+  `/healthz` still says only whether the server can serve.
+- **`moose doctor` says how your server is doing,** one line for each part:
+  its name and certificate, database, calls, disk, memory, clock, backups and
+  settings, with what to do where one needs it. It says so when every backup
+  is on the server's own disk, and gives the line that copies them elsewhere.
+  It prints no secrets and no members' addresses, so you can show it to
+  someone who helps.
+- **`moose`, a command for whoever runs a server:** `sudo moose update`,
+  `rollback`, `set` and `uninstall`. It runs the script in `/opt/comvoip`,
+  whose own commands (`install.sh --update`) work as before. Where another
+  program is called `moose`, that one is left alone, and yours is
+  `sudo /opt/comvoip/moose`.
 
 ### Changed
 
@@ -113,6 +189,38 @@ doesn't exist.
   is off**, and turns it on again with one press.
 - **Large calls are lighter.** Only the person who starts or stops speaking
   is drawn again, and cameras are received no larger than they are shown.
+- **A failed update goes back by itself.** If the new version doesn't start,
+  or HTTPS stops working, the version that ran before is started again and
+  you're told why. A change cut off half way, by a power cut say, is taken
+  back by the next command.
+- **After a rollback, updates stay on that version and say so,** until
+  `moose update --newest`. A rollback keeps the database as it is now.
+- **A server's name can't change once it is set up.** It used to start under
+  a new name, with every account and invite link broken. Now it says so.
+- **Settings take `yes`, `no`, `on` and `off`** as well as `true` and
+  `false`, and a misspelt setting in `.env` is pointed out.
+- **The installer needs root from the start,** names the program that holds
+  a port it needs, tells the usual DNS mistakes apart, and refuses a second
+  server on the same machine.
+- **Backups are kept by day and week:** all of the last 24 hours, the newest
+  of each of the last 7 days and 4 weeks, and the newest of an earlier
+  version. It used to be the last three.
+- **A server whose database is gone doesn't start empty any more.** It says
+  so, and which backup to put back.
+- **While a server starts, a browser shows "Back in a moment"** and opens the
+  app by itself, instead of an empty page.
+- **Logs are easier to read:** no colour codes, times you can read in
+  Caddy's lines too, and a few lines when the database goes away, where there
+  were several each second for as long as it was gone.
+- **The [hosting guide](docs/self-hosting.md) goes by task now,** with what
+  you need before you start, what to do when something is wrong, and a table
+  of every setting. What concerns other servers is on
+  [its own page](docs/other-servers.md).
+- **Updates say what they did:** "Updated: 0.6.2 → 0.7.0", or "Already on
+  0.7.0. Nothing changed." The server keeps running while the new version is
+  downloaded and your settings are checked with it.
+- **People notice less of an update.** Caddy gets its new file first and then
+  holds requests for the moment the server is away, instead of failing them.
 
 ### Fixed
 
@@ -170,10 +278,25 @@ doesn't exist.
   shown as soon as it can be opened.** Now and then, mostly when two apps
   did so at once, one of them said that it couldn't be opened and showed it
   only after a reload. Earlier versions did this too.
+- The installer no longer swallows the rest of a script that runs it.
+- An `.env` in use no longer loses to settings left in the shell.
+- **A bot no longer skips messages sent while it was stopped.** If it was
+  stopped again, or lost its connection, just after it started, it could
+  hand on a new message and then never the ones it had missed. With
+  `--forward`, a message whose POST was under way when the bot stopped was
+  also lost, and without it one that the program reading the bot's output
+  hadn't taken yet. Such messages now come again at the next start. (For
+  callers of the Rust crate, `run` now gives each `Incoming` in a `Handing`:
+  say `done()` once you've dealt with it.)
+- **New messages no longer stay unseen after a backup is put back.** The
+  server gave them numbers that people's apps had already seen. It also
+  handed out one-time keys that were used since the backup. Both are set
+  right by `moose restore`, and by the server itself when you put the
+  database back by hand. It can't tell then whether anything is missing, so
+  `moose doctor` asks, and `moose restored yes` or `no` answers.
 - **Apps get over a server that was put back to an older backup.** They
   give it the changes it lost and set the encryption of channels and calls
-  up again; before, channels stayed silent. Restoring a server isn't
-  supported until it has its own part of this, which is still to come.
+  up again; before, channels stayed silent.
 - **A conversation copied to another server no longer loses files** when
   the copy is interrupted or the server is short of room. Missing files are
   fetched later, and a conversation doesn't move to a copy that still lacks
@@ -221,62 +344,19 @@ doesn't exist.
 - Accents stacked over a letter no longer draw over other messages.
 - A file's or a person's name can't turn the writing direction to pass for
   another name.
-
-### Security
-
-- **It is much harder for one person or server to use up what a server
-  has for everyone.** There are limits now on space for files, requests,
-  sign-ups, notifications and copies from other servers. In normal use you
-  won't meet them. If you do, this is what happens:
-  - **Files in direct and group conversations.** Nobody takes more than a
-    share of the space there, and the share gets smaller as the space
-    fills up. Past it the app says "You've used your share of this
-    server's space for files. Delete some files you sent on it, or ask its
-    owner for more room." Part of the space is kept for the community's
-    channels, so a file refused in a conversation with "This server is out
-    of space for files. Ask its owner for more room." may still be taken
-    in a channel. Messages go on in both cases.
-  - **Many files at once.** You can start 1 GB of uploads an hour, as
-    before, and less when the space is nearly full. The app says when to
-    try again.
-  - **Uploads on a slow connection** may take as long as they need while
-    they keep moving. Any other request has a minute to arrive, and longer
-    if it is large. Then the app says "This took too long to arrive. Check
-    the connection and try again."
-  - **A very busy network.** One network may have 2,000 requests under way
-    on a server. Past that nobody new is turned away. The slowest request
-    ends instead, with "The server is busy. Try again in a
-    moment.", and can be tried again at once.
-  - **Making an account without an invite,** where a server allows it,
-    works three times an hour from one home network. After that the app
-    says when to try again. An invite always works.
-  - **Moving a conversation to another server** can take longer while that
-    server copies others. It is refused if its files don't fit there, and
-    nothing is lost: it stays where it was.
-  - **Large changes to a conversation on another server,** such as adding
-    many people at once, go through your own server. Where too many arrive
-    together there, one may be refused and can be sent again in a moment.
-  - **Joining a call on another server** can be refused for a moment with
-    "Too many people are joining calls at once. Try again in a moment."
-- **An account stays signed in on at most 50 devices and browsers.** Past
-  that, the one unused longest is signed out, first among those that
-  aren't in your list of devices.
-- **Nobody can shut a member out of a channel for good.** A member with a
-  changed app could do so, and only leaving and joining again helped. The
-  app now finds its own way back in within seconds, in channels that at
-  most 64 devices read and where its owner may write.
-- **Someone without an account on a server can no longer use up another
-  member's allowance for copies there.** The app also gets a file from the
-  conversation it belongs to now, even when another one lists the same
-  file.
+- **You can sign in again on a device that was signed out,** with "Sign in
+  again…" where the app says so. There was no way to before, short of
+  erasing the device's data.
+- **An account lost by putting a server back isn't lost for good.** If it was
+  made after the backup, the app offers "Make it again…" on a device that has
+  it: the same account, with its friends, servers and conversations, and its
+  name unless someone took that meanwhile. Then the app shows the new one.
+- **A locked device that can't be opened no longer tells you to erase it.** It
+  may hold the only copy of your account. The app first asks your server
+  whether it has the account, and offers erasing only then.
 
 ### Upgrade and operation notes
 
-- **Files are shared out by parts now.** Of `COMVOIP_MEDIA_MAX_GB`, a
-  quarter is kept for your community's channels, and a quarter of the rest
-  for your members' conversations. If your people mostly write each other
-  directly, raise the number in `/opt/comvoip/.env` and run the update
-  command.
 - **Look at the server's log after updating.** If direct and group
   conversations already hold more than their part, their files are still
   taken for 30 days, and the log says each day how many are left. Raise
@@ -303,7 +383,20 @@ doesn't exist.
   to LiveKit. If a program of yours used LiveKit's API through your
   domain, it now gets 405: let it reach LiveKit inside the deployment.
 - These limits need no migration and no new setting.
-- "Files" and "Limits per network" in `docs/self-hosting.md` say more.
+- **Update twice this time.** The first update is made by the script of the
+  version you have, which can't go back by itself yet. The second, with
+  nothing new to fetch, adds the `moose` command.
+- **After putting a backup back, wait a minute before you change members,
+  channels or roles.** People's apps first give the server the changes it
+  lost; one made too early can keep them from coming back. `moose restore`
+  and the [hosting guide](docs/self-hosting.md#putting-a-backup-back) say
+  what to look at.
+- **Files are shared out by parts now.** Of `COMVOIP_MEDIA_MAX_GB`, a
+  quarter is kept for your community's channels, and a quarter of the rest
+  for your members' conversations. If your people mostly write each other
+  directly, raise the number: `sudo moose set COMVOIP_MEDIA_MAX_GB=50`, say.
+- "Day to day" and "Limits per network" in the
+  [hosting guide](docs/self-hosting.md#day-to-day) say more.
 
 ## [0.6.2] - 2026-12-20
 

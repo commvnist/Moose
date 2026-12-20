@@ -46,6 +46,20 @@ const CLAIM_TOKEN: &str = "claim_token_sha256";
 /// The most devices one `GroupBehind` ranks.
 const RANKED: usize = 8;
 
+/// The refusal of something made at `made_at` by a device whose clock isn't
+/// near this server's. Either may be the wrong one, so the log has by how
+/// much: when many devices differ by about the same, it's the server's.
+pub(crate) fn clock_off(made_at: u64, now: u64) -> ApiError {
+    tracing::warn!(
+        seconds_ahead = made_at as i64 - now as i64,
+        "refused: a device's clock and this server's are more than 5 minutes apart. If this repeats for many people, this server's clock is wrong"
+    );
+    ApiError::new(
+        ErrorCode::Clock,
+        "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
+    )
+}
+
 /// A log's readers and groups, and when it named each server in a role,
 /// as it replays.
 struct Views {
@@ -1885,10 +1899,7 @@ impl CommunityService {
                     "Changes must be signed by the identity you're signed in as.",
                 )
             } else {
-                ApiError::new(
-                    ErrorCode::Clock,
-                    "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
-                )
+                clock_off(entry.created_at, now)
             }
             .into());
         }
@@ -2657,6 +2668,11 @@ impl CommunityService {
                 .execute(&mut *tx)
                 .await
                 .map_err(ServerError::from)?;
+            if let Some(here) = &self.here {
+                db::set_setting(&mut *tx, db::DOMAIN, here.to_string().as_bytes())
+                    .await
+                    .map_err(ServerError::from)?;
+            }
         }
         if let Some((device, p)) = packages {
             store_key_packages(

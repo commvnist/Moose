@@ -103,7 +103,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
 }
 
 /// Runs what a button asks for, one at a time, and keeps what went wrong.
-function useRun() {
+export function useRun() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   async function run(action: () => Promise<unknown>) {

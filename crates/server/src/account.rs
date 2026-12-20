@@ -345,6 +345,10 @@ pub struct NewAccount {
     pub identity_document: String,
     #[serde(default)]
     pub vault: Vec<VaultWrite>,
+    /// The device making the account, one the document lists; its first
+    /// where left out, as by apps before 0.7.
+    #[serde(default)]
+    pub device_key: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -1027,9 +1031,7 @@ async fn moving_from(
     .fetch_all(&mut *conn)
     .await?;
     if held.iter().any(|(_, key)| *key == current) {
-        return Err(refused(
-            "You already have an account here. Sign in to it instead.",
-        ));
+        return Err(refused(HAS_ACCOUNT));
     }
     // The log pins the recovery key a member joined with, which only the
     // identity key vouched for. The account's own document says whose
@@ -1086,6 +1088,10 @@ fn name_taken_failure() -> Failure {
     )
 }
 
+/// What someone hears who makes a second account here; the app knows it by
+/// these words.
+const HAS_ACCOUNT: &str = "You already have an account here. Sign in to it instead.";
+
 /// Verifies a new account's document (it must name `{name}@{this server}`)
 /// and stores the account, its first vault items and the given way in, in
 /// one transaction. Returns a session.
@@ -1107,6 +1113,15 @@ async fn create_account(
         )));
     }
     let items = parse_vault(&account.vault)?;
+    let device = match device_key(account.device_key.as_deref())? {
+        Some(key) if document.device(&key).is_err() => {
+            return Err(Failure::bad_request(
+                "The identity document must list the device that makes the account.",
+            ));
+        }
+        Some(key) => Some(key),
+        None => document.devices.first().map(|d| d.device_key),
+    };
     if !matches!(admitted, Admitted::Member { .. }) {
         // Storing a verified identity document is harmless even if the
         // account is then refused: the gateway stores the documents of
@@ -1207,7 +1222,17 @@ async fn create_account(
     .rows_affected()
     };
     if inserted == 0 {
-        return Err(name_taken_failure());
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)",
+        )
+        .bind(document.identity_key.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await?;
+        return Err(if held {
+            Failure::new(StatusCode::FORBIDDEN, ErrorCode::NotPermitted, HAS_ACCOUNT)
+        } else {
+            name_taken_failure()
+        });
     }
     if let WayIn::Passkey(passkey) = way_in {
         insert_passkey(&mut tx, name, passkey).await?;
@@ -1229,8 +1254,6 @@ async fn create_account(
         .execute(&mut *tx)
         .await?;
     }
-    // A new account's document lists the one device making it.
-    let device = document.devices.first().map(|d| d.device_key);
     let token = new_session(&mut tx, name, device).await?;
     tx.commit().await?;
     Ok(SessionBody {

@@ -72,7 +72,7 @@ import {
 } from "./icons";
 import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
-import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings } from "./Settings";
+import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { SetupCard } from "./Setup";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
@@ -392,13 +392,25 @@ export function App() {
 /// passkey or by name and password. From an invite page, `inviteCode`
 /// joins that invite's community once signed in. `second` when the screen
 /// has another main button.
-function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode?: string; second?: boolean }) {
+/// `own` is the name of the account this device kept, to sign in to again;
+/// empty where the account has another name now, which is asked for.
+function SignIn({
+  onDone,
+  inviteCode,
+  second,
+  own,
+}: {
+  onDone: () => void;
+  inviteCode?: string;
+  second?: boolean;
+  own?: string;
+}) {
   const [linkingHere, setLinkingHere] = useState(false);
   // The password form first, as accounts are made with a password first;
   // a passkey where this browser likely has one.
   const [password, setPassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
-  const [name, setName] = useState("");
+  const [name, setName] = useState(own ?? "");
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -406,6 +418,7 @@ function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode
   useEffect(() => {
     void passkeysLikely().then(setPasskeyOffered);
     // A linked account whose sign-in didn't finish is offered again.
+    if (own !== undefined) return;
     client
       .request<{ address: string } | null>({ op: "linkKept" })
       .then((kept) => kept && setLinkingHere(true))
@@ -449,7 +462,7 @@ function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode
   }
 
   if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} />;
-  const fromDevice = busy === null && (
+  const fromDevice = busy === null && own === undefined && (
     <button type="button" className="link" onClick={() => setLinkingHere(true)}>
       Use a signed-in device
     </button>
@@ -481,6 +494,7 @@ function SignIn({ onDone, inviteCode, second }: { onDone: () => void; inviteCode
           onChange={(e) => setName(e.target.value)}
           placeholder={`you@${location.hostname}`}
           autoComplete="username"
+          readOnly={!!own}
           disabled={busy !== null}
         />
       </label>
@@ -650,8 +664,98 @@ type LockedInfo = Extract<InitReply, { locked: unknown }>["locked"];
 const WARN_TRIES = 5;
 const MAX_TRIES = 10;
 
+/// Erases a device that can't be opened, once its home is seen to have the
+/// account: this may be the only device that holds it, after the home was put
+/// back to a backup from before it was made.
+function EraseDevice({ why, title, onBack }: { why: string; title: string; onBack?: () => void }) {
+  const [name, setName] = useState("");
+  // Whether the home has an account `name`; null: not asked yet.
+  const [has, setHas] = useState<boolean | null>(null);
+  const { busy, error, run } = useRun();
+  const back = onBack && (
+    <button type="button" onClick={onBack} disabled={busy}>
+      Back
+    </button>
+  );
+  return (
+    <Centered>
+      <Logo />
+      <h1>{title}</h1>
+      <p className="muted">{why}</p>
+      {has === null ? (
+        <form
+          className="stack sign-in"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (name.trim()) void run(() => client.request<boolean>({ op: "hasAccount", name }).then(setHas));
+          }}
+        >
+          <p className="muted">
+            Don't clear this browser's data yet: your account may be only on this device. First see whether your server
+            has it.
+          </p>
+          <label>
+            <span>Your name here</span>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              autoComplete="username"
+              autoCapitalize="none"
+              spellCheck={false}
+              disabled={busy}
+            />
+          </label>
+          <div className="row">
+            {back}
+            <button type="submit" className="primary" disabled={busy || !name.trim()}>
+              {busy ? "Looking…" : "Look for my account"}
+            </button>
+          </div>
+        </form>
+      ) : has ? (
+        <>
+          <p className="muted">
+            Your server has an account named {name.trim()}. Before you erase anything, sign in to it in another browser
+            or on another device, to be sure it's yours. Then erasing this one loses only messages kept nowhere else and
+            a recovery key you haven't saved.
+          </p>
+          <div className="row">
+            {back}
+            <button
+              type="button"
+              className="danger"
+              disabled={busy}
+              onClick={() => void run(() => client.request({ op: "eraseDevice" }).then(() => location.reload()))}
+            >
+              {busy ? "Erasing…" : "Erase and sign in again"}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <Notice kind="error">
+            Your server has no account named {name.trim()}. Don't clear this browser's data: it may hold the only copy of
+            your account.
+          </Notice>
+          <p className="muted">
+            If your server was just put back to a backup, ask its owner to take that back. Then this device can be opened
+            as before.
+          </p>
+          <div className="row">
+            {back}
+            <button type="button" onClick={() => setHas(null)}>
+              Try another name
+            </button>
+          </div>
+        </>
+      )}
+      {error && <Notice kind="error">{error}</Notice>}
+    </Centered>
+  );
+}
+
 /// The screen a locked device opens on: its PIN or passphrase opens it;
-/// "Forgot your PIN?" erases it, after saying what is lost.
+/// "Forgot your PIN?" leads to erasing it.
 function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -761,42 +865,11 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   }
   if (forgot || gone) {
     return (
-      <Centered>
-        <Logo />
-        <h1>{gone ? "This device's data can't be opened" : "Erase this device?"}</h1>
-        <p className="muted">
-          {gone ?? `Without your ${noun}, nothing kept on this device can be opened.`} Erasing it lets you sign in
-          again: your account, friends and servers come back, but messages kept only on this device, and a recovery key
-          you haven't saved, are gone.
-        </p>
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <div className="row">
-          {!gone && (
-            <button type="button" onClick={() => setForgot(false)} disabled={busy}>
-              Back
-            </button>
-          )}
-          <button
-            type="button"
-            className="danger"
-            disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              client
-                .request({ op: "eraseDevice" })
-                .then(() => location.reload())
-                .catch((err: Error) => {
-                  setError(err.message);
-                  setBusy(false);
-                });
-            }}
-          >
-            {busy ? "Erasing…" : "Erase and sign in again"}
-          </button>
-        </div>
-      </Centered>
+      <EraseDevice
+        why={gone ?? `Without your ${noun}, nothing kept on this device can be opened.`}
+        title={gone ? "This device's data can't be opened" : "Erase this device?"}
+        onBack={gone ? undefined : () => setForgot(false)}
+      />
     );
   }
   return (
@@ -1669,11 +1742,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       <ConnectionBanner connection={screen.connection} />
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-      {screen.warning && (
-        <div className="banner" role="status">
-          {screen.warning}
-        </div>
-      )}
+      <AccountBanner screen={screen} />
     </>
   );
   return (
@@ -2384,6 +2453,108 @@ function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
         </button>
       </div>
     </div>
+  );
+}
+
+/// The account's standing problem. On a device that keeps an account its home
+/// doesn't know it is signed in to, or doesn't have any more, with the way
+/// out.
+function AccountBanner({ screen }: { screen: Screen }) {
+  const [open, setOpen] = useState<"again" | "anew" | "renamed" | null>(null);
+  const close = () => setOpen(null);
+  const address = screen.home?.address;
+  const signIn = address ? screen.signIn : null;
+  return (
+    <>
+      {screen.warning && (
+        <div className="banner" role="region" aria-label={signIn ? "You're signed out" : "Warning"}>
+          <p role="status">{screen.warning}</p>
+          {signIn && (
+            <div className="row">
+              <button type="button" onClick={() => setOpen(signIn)}>
+                {signIn === "anew" ? "Make it again…" : "Sign in again…"}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {open === "again" && address && (
+        <Dialog title="Sign in again" onClose={close}>
+          <SignIn own={address.slice(0, address.lastIndexOf("@"))} onDone={close} />
+        </Dialog>
+      )}
+      {open === "anew" && address && (
+        <SignUpAgain address={address} onClose={close} onRenamed={() => setOpen("renamed")} />
+      )}
+      {open === "renamed" && (
+        <Dialog title="Sign in again" onClose={close}>
+          <p>
+            Your account is on your server again, under another name, since its old one was taken. The device where you
+            made it again shows the new name.
+          </p>
+          <SignIn own="" onDone={close} />
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose: () => void; onRenamed: () => void }) {
+  const [password, setPassword] = useState("");
+  // The address before and after, where the name was taken.
+  const [renamed, setRenamed] = useState<{ from: string; to: string } | null>(null);
+  const { busy, error, run } = useRun();
+  const name = (of: string) => of.slice(0, of.lastIndexOf("@"));
+  if (renamed) {
+    return (
+      <Dialog title="Your account has a new name" onClose={onClose}>
+        <p>
+          The name {name(renamed.from)} is taken on your server now, so your address is <strong>{renamed.to}</strong>.
+          Sign in with the name {name(renamed.to)} from now on, also on your other devices.
+        </p>
+        <FormEnd action="OK" onAction={onClose} />
+      </Dialog>
+    );
+  }
+  const make = () =>
+    client.request<string | null>({ op: "signUpAgain", password }).then(
+      (to) => (to ? setRenamed({ from: address, to }) : onClose()),
+      (err: Error) => {
+        if (!(err instanceof WorkerError) || err.code !== "RENAMED") throw err;
+        onRenamed();
+      },
+    );
+  return (
+    <Dialog title="Make your account again" onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (password) void run(make);
+        }}
+      >
+        <p>
+          It's the same account, with the friends, servers and conversations this device has. If you use other devices,
+          open the app there afterwards and sign in again with the password you choose here.
+        </p>
+        <label>
+          <span>Choose a password</span>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="At least 12 characters"
+            autoComplete="new-password"
+            aria-describedby="again-password-hint"
+            disabled={busy}
+            autoFocus
+          />
+          <PasswordHint id="again-password-hint" password={password} names={[name(address)]} />
+        </label>
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action="Make account" busy={busy && "Making it…"} disabled={!password} onCancel={onClose} />
+      </form>
+    </Dialog>
   );
 }
 
@@ -3475,11 +3646,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
       {/* Without its messages yet, its page says so itself. */}
       {open?.view?.community && <ConnectionBanner connection={open.connection} />}
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-      {screen.warning && (
-        <div className="banner" role="status">
-          {screen.warning}
-        </div>
-      )}
+      <AccountBanner screen={screen} />
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
       )}

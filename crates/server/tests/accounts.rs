@@ -2683,6 +2683,46 @@ async fn a_member_makes_this_server_its_home_by_proof_of_membership() {
     assert_eq!(password_login(&http, "alice", "pw").await.status, 200);
 }
 
+/// An account the server lost, made again from a device that isn't the first
+/// its document lists.
+#[tokio::test]
+async fn an_account_s_first_session_names_the_listed_device_that_made_it() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let current = alice.document(1, vec![]);
+    let phone = SigningKey::generate();
+    let next = document_listing(
+        &alice,
+        &format!("alice@{DOMAIN}"),
+        2,
+        &[phone.public()],
+        &alice.recovery,
+    );
+    let make = |device: &SigningKey| {
+        let mut account = moved_account(&next, "keys/vault");
+        account["device_key"] = json!(B64.encode(device.public().as_bytes()));
+        password_register_with(
+            &http,
+            "alice",
+            "pw",
+            move_proof(&alice, &current, "alice", now()),
+            account,
+        )
+    };
+
+    let unlisted = make(&SigningKey::generate()).await;
+    assert_eq!(unlisted.status, 400, "{unlisted:?}");
+    let made = make(&phone).await;
+    assert_eq!(made.status, 200, "{made:?}");
+    let named: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE name = 'alice'")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(named, Some(phone.public().to_vec()));
+}
+
 #[tokio::test]
 async fn a_move_proof_is_refused_unless_a_member_signed_it_for_this_name_just_now() {
     let alice = Person::new();
@@ -3345,6 +3385,28 @@ async fn open_sign_up_makes_accounts_without_an_invite_only_where_turned_on() {
     let limited =
         password_register(&http, "erin", "pw", &Person::new(), json!({ "open": true })).await;
     assert_eq!((limited.status, limited.code()), (429, "RATE_LIMITED"));
+}
+
+#[tokio::test]
+async fn open_sign_up_tells_someone_who_has_an_account_so_under_any_name() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.web_origin = Url::parse(ORIGIN).unwrap();
+        c.open_signup = true;
+    })
+    .await;
+    let http = Http::new(&server);
+    password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let bob = Person::new();
+    let made = password_register(&http, "bob", "pw", &bob, json!({ "open": true })).await;
+    assert_eq!(made.status, 200, "{:?}", made.body);
+    let second = password_register(&http, "bob2", "pw", &bob, json!({ "open": true })).await;
+    assert_eq!(
+        (second.status, second.body["message"].as_str()),
+        (
+            403,
+            Some("You already have an account here. Sign in to it instead.")
+        )
+    );
 }
 
 #[tokio::test]

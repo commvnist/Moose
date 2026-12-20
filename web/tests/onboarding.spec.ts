@@ -1653,7 +1653,7 @@ test.describe.serial("a community from its setup link", () => {
     // and the app says so instead of failing quietly.
     sql(`UPDATE account_sessions SET expires_at = now() - interval '1 day' WHERE name = 'ada'`);
     await owner.reload();
-    await expect(owner.getByRole("status").filter({ hasText: "You're signed out on this device. Sign in again" })).toBeVisible({
+    await expect(owner.getByRole("region", { name: "You're signed out" })).toContainText("You're signed out on this device", {
       timeout: 30_000,
     });
   });
@@ -6065,7 +6065,16 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     await other.getByRole("button", { name: "Forgot your PIN?" }).click();
     await expect(other.getByRole("heading", { name: "Erase this device?" })).toBeVisible();
     await screen(other, "lock-2-erase");
-    await other.getByRole("button", { name: "Erase and sign in again" }).click();
+    // Erasing is offered only once the home is seen to have the account.
+    const erase = other.getByRole("button", { name: "Erase and sign in again" });
+    await other.getByLabel("Your name here").fill("nobody");
+    await other.getByRole("button", { name: "Look for my account" }).click();
+    await expect(other.getByRole("alert")).toContainText("no account named nobody");
+    await expect(erase).toHaveCount(0);
+    await other.getByRole("button", { name: "Try another name" }).click();
+    await other.getByLabel("Your name here").fill("lou");
+    await other.getByRole("button", { name: "Look for my account" }).click();
+    await erase.click();
     await expect(other.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     expect((await storeShape(other)).keys.filter((k) => k !== "key")).toEqual([]);
     expect(await keptMessages(other)).toBe(0);
@@ -6755,6 +6764,9 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     });
     await expect(page.getByRole("button", { name: "Back" })).toHaveCount(0);
     await screen(page, "lock-remote-gone");
+    const name = execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT name FROM home_accounts"]).toString().trim();
+    await page.getByLabel("Your name here").fill(name);
+    await page.getByRole("button", { name: "Look for my account" }).click();
     await page.getByRole("button", { name: "Erase and sign in again" }).click();
     await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     expect(await keptMessages(page)).toBe(0);
@@ -7178,5 +7190,55 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect
       .poll(() => owner.evaluate(() => document.querySelector(".new-divider")?.nextElementSibling?.textContent ?? "NO DIVIDER"))
       .toContain("probe top 1");
+  });
+
+  test("an account its server lost is made again from the device with its lists, and an ended sign-in is renewed", async () => {
+    const sql = (statement: string) => execFileSync("psql", [databaseUrl(db), "-tAc", statement]).toString();
+    const password = "harbour lantern quiet 8";
+    const name = (await reader.locator("footer.me").innerText()).match(/(\S+)@s\.localhost/)![1];
+    const lists = () =>
+      sql(`SELECT string_agg(item, ',' ORDER BY item) FROM vault_items WHERE name = '${name}' AND item NOT LIKE 'wrap/%'`).trim();
+    const had = lists();
+    const key = () => sql(`SELECT encode(identity_key, 'hex') FROM home_accounts WHERE name = '${name}'`).trim();
+    const identity = key();
+    // As after the server is put back to before the account was made.
+    sql(`DELETE FROM home_accounts WHERE name = '${name}'`);
+    await reader.reload();
+    const banner = reader.getByRole("region", { name: "You're signed out" });
+    await banner.getByRole("button", { name: "Make it again…" }).click({ timeout: 30_000 });
+    await reader.getByRole("dialog").getByLabel("Choose a password").fill(password);
+    await reader.getByRole("button", { name: "Make account" }).click();
+    await dialogGone(reader);
+    await expect(banner).toHaveCount(0);
+    expect(key()).toBe(identity);
+    for (const item of had.split(",")) expect(lists().split(",")).toContain(item);
+
+    sql(`DELETE FROM account_sessions WHERE name = '${name}'`);
+    await reader.reload();
+    await banner.getByRole("button", { name: "Sign in again…" }).click({ timeout: 30_000 });
+    await reader.getByRole("dialog").getByLabel("Password").fill(password);
+    await reader.getByRole("dialog").getByRole("button", { name: "Sign in", exact: true }).click();
+    await dialogGone(reader);
+    await expect(banner).toHaveCount(0);
+    await send(reader, "probe after signing in again");
+    await expect(general(owner).getByText("probe after signing in again", { exact: true })).toBeVisible({ timeout: 30_000 });
+
+    // Lost again, and someone else took the name: the app shows the new one.
+    sql(`DELETE FROM home_accounts WHERE name = '${name}'`);
+    sql(`INSERT INTO identities (identity_key, document, version, recovery_key, address)
+         SELECT decode(repeat('07', 32), 'hex'), document, version, recovery_key, '${name}@s.localhost'
+         FROM identities WHERE identity_key <> decode('${identity}', 'hex') LIMIT 1`);
+    sql(`INSERT INTO home_accounts (name, identity_key, user_handle)
+         VALUES ('${name}', decode(repeat('07', 32), 'hex'), decode(repeat('07', 16), 'hex'))`);
+    await reader.reload();
+    await banner.getByRole("button", { name: "Make it again…" }).click({ timeout: 30_000 });
+    await reader.getByRole("dialog").getByLabel("Choose a password").fill(password);
+    await reader.getByRole("button", { name: "Make account" }).click();
+    const told = reader.getByRole("dialog", { name: "Your account has a new name" });
+    const address = await told.locator("strong").innerText();
+    expect(address).toMatch(new RegExp(`^${name}\\d{4}@s\\.localhost$`));
+    await told.getByRole("button", { name: "OK" }).click();
+    await expect(reader.locator("footer.me")).toContainText(address);
+    expect(sql(`SELECT name FROM home_accounts WHERE identity_key = decode('${identity}', 'hex')`).trim()).toBe(address.split("@")[0]);
   });
 });

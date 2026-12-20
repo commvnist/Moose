@@ -159,6 +159,8 @@ pub struct Calls {
     pub crashed: crate::crashed_calls::Crashed,
     rechecks: tokio::sync::mpsc::Sender<Recheck>,
     waiting: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Recheck>>>,
+    /// Whether LiveKit was out of reach when last checked (health.rs).
+    pub(crate) outage: crate::health::Outage,
 }
 
 struct LiveKit {
@@ -195,11 +197,17 @@ impl Calls {
             crashed: Default::default(),
             rechecks,
             waiting: std::sync::Mutex::new(Some(waiting)),
+            outage: crate::health::Outage::default(),
         }
     }
 
     pub fn available(&self) -> bool {
         self.livekit.is_some()
+    }
+
+    /// Whether LiveKit answers, with the key and secret set here.
+    pub(crate) async fn check(&self) -> Result<(), CallError> {
+        self.api("ListRooms", None, json!({})).await.map(|_| ())
     }
 
     pub(crate) fn livekit_config(&self) -> Option<&LiveKitConfig> {
@@ -973,7 +981,10 @@ impl Calls {
             let mut tick = tokio::time::interval(SWEEP_INTERVAL);
             loop {
                 tick.tick().await;
-                if let Err(e) = app.calls.sweep(&app).await {
+                // Where LiveKit doesn't answer, health.rs says so, once.
+                if let Err(e) = app.calls.sweep(&app).await
+                    && app.calls.check().await.is_ok()
+                {
                     tracing::warn!(error = %e, "reading calls from LiveKit failed; retrying in 5 minutes");
                 }
             }

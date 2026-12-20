@@ -206,6 +206,7 @@ const screen: Screen = {
   callCheck: false,
   recovery: null,
   warning: null,
+  signIn: null,
   notice: null,
   halted: null,
   banner: null,

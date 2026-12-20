@@ -18,6 +18,7 @@ pub mod device_lock;
 pub mod error;
 pub mod failover;
 pub mod gateway;
+pub mod health;
 pub mod identity;
 pub mod inbox;
 pub mod json;
@@ -299,6 +300,8 @@ pub struct App {
     /// Reports other servers gave for each replica here, shared by the
     /// members gathering there (failover.rs).
     pub gathered: failover::Gathered,
+    /// Whether the last health check found that this process can't serve.
+    unable: health::Outage,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -333,6 +336,8 @@ pub async fn start(config: Config) -> Result<Started, ServerError> {
 }
 
 pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, ServerError> {
+    db::keep_domain(&pool, &config.domain).await?;
+    db::after_restore(&pool).await?;
     let (bus, events) = match &config.valkey_url {
         Some(url) => {
             // Processes that serve one community share its database, and
@@ -436,6 +441,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         push,
         tokens,
         gathered: failover::Gathered::default(),
+        unable: health::Outage::default(),
     });
     Ok(Started { app, claim_token })
 }
@@ -683,17 +689,25 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
     }
 }
 
+/// Whether this process can serve, and nothing more: Docker and Caddy act on
+/// it, and anyone can ask. What the owner should know is in health.rs.
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
-    if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
-        tracing::warn!("health check: cut off from the other processes through Valkey");
-        return StatusCode::SERVICE_UNAVAILABLE;
-    }
-    match sqlx::query("SELECT 1").execute(&app.pool).await {
-        Ok(_) => StatusCode::OK,
-        Err(e) => {
-            tracing::warn!(error = %e, "health check: database unreachable");
-            StatusCode::SERVICE_UNAVAILABLE
+    let trouble = if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
+        Some("cut off from the other processes through Valkey".to_string())
+    } else {
+        let asked = sqlx::query("SELECT 1").execute(&app.pool).await;
+        asked.err().map(|e| format!("database unreachable: {e}"))
+    };
+    // Asked every few seconds, so each outage is logged once.
+    if app.unable.now(trouble.is_some()) {
+        match &trouble {
+            Some(why) => tracing::error!(why, "health check: can't serve"),
+            None => tracing::info!("health check: can serve again"),
         }
+    }
+    match trouble {
+        None => StatusCode::OK,
+        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -836,6 +850,7 @@ pub async fn serve(
         }
     });
     let files = tokio::spawn(open_files::watch());
+    let watching = tokio::spawn(health::watch(app.clone()));
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -862,6 +877,7 @@ pub async fn serve(
     telling.abort();
     networking.abort();
     load.abort();
+    watching.abort();
     pushing.abort();
     waking.abort();
     files.abort();

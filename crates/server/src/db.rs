@@ -2,6 +2,8 @@
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 
+use crate::error::ServerError;
+
 /// Connects, retrying for up to 60 seconds while the database starts, and
 /// brings the schema up to date.
 pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
@@ -36,6 +38,116 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     migrator.run(pool).await
 }
 
+/// What a database put back from a backup needs before it's used; the
+/// installer runs the same file when it restores one.
+const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
+
+/// Moves the steps of the encryption groups past every one given out since
+/// the backup: given out again, a step would have two keys, and whoever
+/// holds one can't read what is sealed with the other. Apps take a group
+/// whose step jumped this far for lost, keep its keys and start it again
+/// (comvoip-client's `restored`).
+///
+/// How far goes by the clock, 2^20 steps for each minute since 2026, so
+/// that the same backup put back twice repeats none either. The groups of
+/// replicas, and of copies still under way, go by their hub's steps and
+/// stay. A call's group ends, as when everyone has left.
+const MOVE_STEPS: &str = r"
+DO $$
+DECLARE
+    further CONSTANT BIGINT := greatest(1,
+        floor(extract(epoch FROM now() - TIMESTAMPTZ '2026-01-01 00:00:00+00') / 60)::bigint) << 20;
+BEGIN
+    UPDATE groups SET epoch = epoch + further
+        WHERE epoch > 0 AND (space = 0 OR space IN (SELECT id FROM spaces WHERE landed));
+    DELETE FROM call_commits
+        WHERE space = 0 OR space IN (SELECT id FROM spaces WHERE landed);
+    UPDATE call_groups SET epoch = epoch + further, start_epoch = epoch + further
+        WHERE epoch > 0 AND (space = 0 OR space IN (SELECT id FROM spaces WHERE landed));
+    UPDATE server_settings
+        SET value = convert_to(jsonb_set(convert_from(value, 'UTF8')::jsonb, '{steps_moved}', 'true')::text, 'UTF8')
+        WHERE name = 'restored';
+END
+$$";
+
+/// Runs [`AFTER_RESTORE`] when this database isn't the one the server last
+/// ran on, as when someone restored a backup by hand. PostgreSQL numbers
+/// each database and table as it makes them, and a backup doesn't carry the
+/// numbers: the database's own changes when it is made again, the table's
+/// when `pg_restore --clean` makes the tables again in the same one, and
+/// the system's on another machine. A server that has no numbers saved yet
+/// saves them and changes nothing. A copy of the whole disk put back has
+/// the same numbers, so it isn't noticed.
+///
+/// Then runs [`MOVE_STEPS`], which puts every device out of every group
+/// until it is started again, so only where the owner said that the database
+/// went back in time (`moose restore`, `moose restored yes`). A database
+/// noticed here may as well have been moved to another machine with nothing
+/// lost; `moose doctor` asks about it.
+pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // Held until the connection goes back, so that of several processes
+    // starting together only the first does it.
+    let mut connection = pool.acquire().await?;
+    sqlx::raw_sql("SELECT pg_advisory_lock(hashtext('after_restore'))")
+        .execute(&mut *connection)
+        .await?;
+    let done = async {
+        let (now, seen): (String, Option<String>) = sqlx::query_as(
+            "SELECT s.system_identifier || '/' || d.oid || '/' || 'server_settings'::regclass::oid, \
+             (SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'database_seen') \
+             FROM pg_database d, pg_control_system() s WHERE d.datname = current_database()",
+        )
+        .fetch_one(&mut *connection)
+        .await?;
+        match seen {
+            Some(seen) if seen == now => {}
+            Some(_) => {
+                tracing::warn!(
+                    "this database was put in place by hand; moving its message numbers on and \
+                     deleting one-time keys, in case it is from a backup"
+                );
+                sqlx::raw_sql(AFTER_RESTORE)
+                    .execute(&mut *connection)
+                    .await?;
+            }
+            None => {
+                sqlx::query("INSERT INTO server_settings (name, value) VALUES ('database_seen', convert_to($1, 'UTF8'))")
+                    .bind(now)
+                    .execute(&mut *connection)
+                    .await?;
+            }
+        }
+        let restored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT value FROM server_settings WHERE name = 'restored'")
+                .fetch_optional(&mut *connection)
+                .await?;
+        let restored: Option<serde_json::Value> =
+            restored.and_then(|r| serde_json::from_slice(&r).ok());
+        if let Some(restored) = restored
+            && restored["steps_moved"] == false
+        {
+            if restored["went_back"] == true {
+                tracing::info!(
+                    "moving the encryption groups' steps on after a restore; apps start the \
+                     groups again by themselves"
+                );
+                sqlx::raw_sql(MOVE_STEPS).execute(&mut *connection).await?;
+            } else {
+                tracing::warn!(
+                    "whoever put this database in place has to say whether anything written \
+                     since is missing from it: run `sudo /opt/comvoip/moose doctor`"
+                );
+            }
+        }
+        Ok(())
+    }
+    .await;
+    sqlx::raw_sql("SELECT pg_advisory_unlock(hashtext('after_restore'))")
+        .execute(&mut *connection)
+        .await?;
+    done
+}
+
 pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
     sqlx::query_scalar("SELECT value FROM server_settings WHERE name = $1")
         .bind(name)
@@ -43,11 +155,15 @@ pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx:
         .await
 }
 
-pub async fn set_setting(pool: &PgPool, name: &str, value: &[u8]) -> Result<(), sqlx::Error> {
+pub async fn set_setting(
+    to: impl sqlx::PgExecutor<'_>,
+    name: &str,
+    value: &[u8],
+) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO server_settings (name, value) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET value = $2")
         .bind(name)
         .bind(value)
-        .execute(pool)
+        .execute(to)
         .await?;
     Ok(())
 }
@@ -64,6 +180,38 @@ pub async fn settled(pool: &PgPool, name: &str, first: &[u8]) -> Result<Vec<u8>,
         .bind(name)
         .fetch_one(pool)
         .await
+}
+
+/// The setting that holds the server's name, from the moment its community
+/// is founded.
+pub const DOMAIN: &str = "domain";
+
+/// Refuses a name other than the one this database's community was set up
+/// under: its members' accounts, links and passkeys carry that name, so
+/// under another they'd all be stranded. A server set up before the name
+/// was kept keeps the one it runs under now.
+pub async fn keep_domain(
+    pool: &PgPool,
+    domain: &comvoip_core::address::Host,
+) -> Result<(), ServerError> {
+    if let Some(stored) = setting(pool, DOMAIN).await? {
+        let stored = String::from_utf8_lossy(&stored);
+        if *stored != domain.to_string() {
+            return Err(ServerError::Config(format!(
+                "this server is {stored}, and a server's name can't change, since accounts and \
+                 invite links carry it; set COMVOIP_DOMAIN back to {stored}"
+            )));
+        }
+        return Ok(());
+    }
+    let set_up: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM governance_log WHERE space = 0)")
+            .fetch_one(pool)
+            .await?;
+    if set_up {
+        set_setting(pool, DOMAIN, domain.to_string().as_bytes()).await?;
+    }
+    Ok(())
 }
 
 pub async fn delete_setting(pool: &PgPool, name: &str) -> Result<(), sqlx::Error> {

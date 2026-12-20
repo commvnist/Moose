@@ -6,27 +6,43 @@
 # server restarts. Those lines keep what failed and why, and leave out who
 # asked and for what: an address here can end in a webhook's secret or
 # carry a call's token.
+(private) {
+	format filter {
+		wrap json {
+			time_format rfc3339
+		}
+		fields {
+			request>remote_ip delete
+			request>remote_port delete
+			request>client_ip delete
+			request>headers delete
+			request>uri delete
+			# Checks of the certificate, which anyone can ask for.
+			remote delete
+			remote_addr delete
+			remote_ip delete
+			remote_port delete
+			uri delete
+			user_agent delete
+			# The installer telling Caddy of a new file.
+			headers delete
+			# "write tcp <this machine>-><who asked>: broken pipe"
+			error regexp `->\S+` `->(left out):`
+		}
+	}
+}
+
 {
 	log default {
-		format filter {
-			wrap json
-			fields {
-				request>remote_ip delete
-				request>remote_port delete
-				request>client_ip delete
-				request>headers delete
-				request>uri delete
-				# Checks of the certificate, which anyone can ask for.
-				remote delete
-				remote_addr delete
-				remote_ip delete
-				remote_port delete
-				uri delete
-				user_agent delete
-				# "write tcp <this machine>-><who asked>: broken pipe"
-				error regexp `->\S+` `->(left out):`
-			}
-		}
+		exclude http.log.error
+		import private
+	}
+	# The requests that failed, each with its reason. Caddy calls them debug
+	# messages where the site has an error page, as this one has below.
+	log failed {
+		include http.log.error
+		level DEBUG
+		import private
 	}
 }
 
@@ -66,16 +82,61 @@
 	handle {
 		# Every server process (COMVOIP_PROCESSES in .env) answers under
 		# one name. A request that can't reach the one chosen, as while it
-		# restarts, is tried again for 5 seconds. A process cut off from
-		# the others answers apps' connections with 503, and the app
-		# connects again. No process is passed over after a failure
-		# (fail_duration): not every failure Caddy counts is the server's,
-		# and with a single process that would turn everyone away.
+		# restarts, is tried again for 5 seconds. A process that is gone
+		# may not answer at all, so each try waits 250 ms for a connection
+		# and not Caddy's 3 seconds. The name is looked up each 5 seconds,
+		# not more often: while a single process restarts there is none to
+		# find, and requests waited longer. A process cut off from the others
+		# answers apps' connections with 503: those are tried again too, at
+		# another. What a process may have begun to work on is never sent
+		# again, except a GET whose answer didn't come. No process is
+		# passed over after a failure (fail_duration): not every failure
+		# Caddy counts is the server's, and with a single process that
+		# would turn everyone away.
 		reverse_proxy {
 			dynamic a comvoipd 8080 {
 				refresh 5s
 			}
 			lb_try_duration 5s
+			lb_retry_match method GET
+			lb_retry_match {
+				expression `method('GET') && path('/v1/gateway') && {http.reverse_proxy.status_code} == 503`
+			}
+			transport http {
+				dial_timeout 250ms
+			}
+		}
+	}
+
+	# The server doesn't answer, as while it starts. Apps get the bare
+	# status and try again by themselves; a browser opening the page gets
+	# this, which loads the app once it can.
+	handle_errors 502 503 504 {
+		@page {
+			method GET
+			header Accept *text/html*
+		}
+		handle @page {
+			header Cache-Control no-store
+			header Content-Type "text/html; charset=utf-8"
+			respond <<HTML
+				<!doctype html>
+				<html lang="en">
+				<meta charset="utf-8">
+				<meta name="viewport" content="width=device-width, initial-scale=1">
+				<meta name="color-scheme" content="light dark">
+				<meta http-equiv="refresh" content="5">
+				<title>Back in a moment</title>
+				<style>
+				body { font: 1rem/1.5 system-ui, sans-serif; max-width: 26rem; margin: 20vh auto 0; padding: 0 1.5rem; }
+				h1 { font-size: 1.5rem; }
+				small { opacity: .75; }
+				</style>
+				<h1>Back in a moment</h1>
+				<p>This server is starting, or being updated. Nothing is lost. The page opens by itself once it's ready.</p>
+				<p><small>Is this your server, and has this taken more than 2 minutes? Run <code>sudo /opt/comvoip/moose doctor</code> on its machine.</small></p>
+				</html>
+				HTML 503
 		}
 	}
 }

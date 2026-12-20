@@ -768,6 +768,20 @@ pub async fn connection_opened(app: &Arc<App>, identity: PublicKey) {
     }
 }
 
+/// Whether the Valkey at `url` answers, for `comvoipd status`.
+pub async fn ping(url: &str) -> Result<(), String> {
+    let answer = async {
+        let mut connection = redis::Client::open(url)?
+            .get_multiplexed_async_connection()
+            .await?;
+        redis::cmd("PING").exec_async(&mut connection).await
+    };
+    match tokio::time::timeout(Duration::from_secs(5), answer).await {
+        Ok(answer) => answer.map_err(|e| e.to_string()),
+        Err(_) => Err("no answer within 5 seconds".into()),
+    }
+}
+
 /// Records the last connection to this process closing.
 pub async fn connection_closed(app: &Arc<App>, identity: PublicKey) {
     match &app.bus {
@@ -1065,12 +1079,17 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
     }
 }
 
-/// Catches up with every log loaded here.
+/// Catches up with every log loaded here. While the database is out of
+/// reach, the health check has said so, once.
 async fn catch_up(app: &App) {
-    if let Err(e) = app.community.sync().await {
+    if let Err(e) = app.community.sync().await
+        && !app.unable.is_on()
+    {
         tracing::warn!(error = %e, "catching up with the log failed; retrying within 5 seconds");
     }
-    if let Err(e) = app.spaces.sync_all().await {
+    if let Err(e) = app.spaces.sync_all().await
+        && !app.unable.is_on()
+    {
         tracing::warn!(error = %e, "catching up with conversations failed; retrying within 5 seconds");
     }
 }
@@ -1116,6 +1135,7 @@ async fn watch_health(app: Arc<App>, bus: Arc<Bus>) {
     let mut was_cut_off = false;
     // Only beats that came back are recorded, never the start.
     let mut recorded = Some(bus.health.lock().expect("health lock").own_beat);
+    let unrecorded = crate::health::Outage::default();
     loop {
         tick.tick().await;
         let (own_beat, leaving) = {
@@ -1127,8 +1147,11 @@ async fn watch_health(app: Arc<App>, bus: Arc<Bus>) {
         }
         if recorded != Some(own_beat) {
             recorded = Some(own_beat);
-            if let Err(e) = record_beat(&app, &bus, own_beat.elapsed()).await {
-                tracing::warn!(error = %e, "recording this process's beat in the database failed");
+            let done = record_beat(&app, &bus, own_beat.elapsed()).await;
+            if unrecorded.now(done.is_err())
+                && let Err(e) = done
+            {
+                tracing::warn!(error = %e, "recording this process's beat in the database failed; retrying at each beat");
             }
         }
         if !bus.cut_off() {

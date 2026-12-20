@@ -97,16 +97,19 @@ stops before starting anything.
 To update:
 
 ```sh
-sudo sh /opt/comvoip/install.sh --update
+sudo moose update
 ```
+
+(On a server installed with 0.6.2 or earlier, `moose` is there from its
+second update on; until then, `sudo sh /opt/comvoip/install.sh --update`.)
 
 The server runs the image `ghcr.io/commvnist/comvoip:latest` by default.
 To stay on one release instead, see
 [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
-[docs/self-hosting.md](docs/self-hosting.md) covers the rest: servers
-behind a DNS proxy such as Cloudflare's, where data lives and what to back
-up, file limits, and running several server processes.
+The [hosting guide](docs/self-hosting.md) goes by task: what you need before
+you start, day to day, backups and a new machine, what to do when something
+is wrong, and every setting.
 
 ## Use the apps
 
