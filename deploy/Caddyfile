@@ -66,16 +66,29 @@
 	handle {
 		# Every server process (COMVOIP_PROCESSES in .env) answers under
 		# one name. A request that can't reach the one chosen, as while it
-		# restarts, is tried again for 5 seconds. A process cut off from
-		# the others answers apps' connections with 503, and the app
-		# connects again. No process is passed over after a failure
-		# (fail_duration): not every failure Caddy counts is the server's,
-		# and with a single process that would turn everyone away.
+		# restarts, is tried again for 5 seconds. A process that is gone
+		# may not answer at all, so each try waits 250 ms for a connection
+		# and not Caddy's 3 seconds. The name is looked up each 5 seconds,
+		# not more often: while a single process restarts there is none to
+		# find, and requests waited longer. A process cut off from the others
+		# answers apps' connections with 503: those are tried again too, at
+		# another. What a process may have begun to work on is never sent
+		# again, except a GET whose answer didn't come. No process is
+		# passed over after a failure (fail_duration): not every failure
+		# Caddy counts is the server's, and with a single process that
+		# would turn everyone away.
 		reverse_proxy {
 			dynamic a comvoipd 8080 {
 				refresh 5s
 			}
 			lb_try_duration 5s
+			lb_retry_match method GET
+			lb_retry_match {
+				expression `method('GET') && path('/v1/gateway') && {http.reverse_proxy.status_code} == 503`
+			}
+			transport http {
+				dial_timeout 250ms
+			}
 		}
 	}
 }
