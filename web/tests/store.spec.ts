@@ -31,6 +31,22 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
             ),
           write: (text: string) => store.changeWritten("me", { drafts: { [text]: { text } } }),
           drafts: async () => Object.keys((await store.written("me")).drafts).sort(),
+          /// Changes a byte of the record `name`, so that it doesn't open.
+          spoil: async (name: string) => {
+            const [[, was]] = await is.records(name);
+            new Uint8Array(was.data)[0] ^= 1;
+            await new Promise<void>((resolve) => {
+              const asked = indexedDB.open("comvoip");
+              asked.onsuccess = () => {
+                asked.result.transaction("kv", "readwrite").objectStore("kv").put(was, name).onsuccess = () => {
+                  asked.result.close();
+                  resolve();
+                };
+              };
+            });
+            return is.bytes(was);
+          },
+          bytes: (sealed: any) => [...sealed.iv, ...new Uint8Array(sealed.data)],
           /// Every record kept whose name begins with `start`.
           records: (start: string) =>
             new Promise<[string, any][]>((resolve) => {
@@ -152,23 +168,42 @@ test("what was written and doesn't open is kept as it is", async ({ tab }) => {
   const page = await tab();
   const { was, now, aside } = await page.evaluate(async () => {
     await is.write("before");
-    const [[, was]] = await is.records("drafts");
-    new Uint8Array(was.data)[0] ^= 1;
-    await new Promise<void>((resolve) => {
-      const asked = indexedDB.open("comvoip");
-      asked.onsuccess = () => {
-        asked.result.transaction("kv", "readwrite").objectStore("kv").put(was, "drafts").onsuccess = () => {
-          asked.result.close();
-          resolve();
-        };
-      };
-    });
+    const was = await is.spoil("drafts");
     await is.write("after");
-    const bytes = (sealed: any) => [...sealed.iv, ...new Uint8Array(sealed.data)];
-    return { was: bytes(was), now: await is.drafts(), aside: (await is.records("unopened/drafts/")).map(([, r]: any) => bytes(r)) };
+    return { was, now: await is.drafts(), aside: (await is.records("unopened/drafts/")).map(([, r]: any) => is.bytes(r)) };
   });
   expect(now).toEqual(["after"]);
   expect(aside).toEqual([was]);
+});
+
+test("an account that doesn't open stays where it is when a lock is set", async ({ tab }) => {
+  const page = await tab();
+  const { was, locking, names, now } = await page.evaluate(async () => {
+    await store.save({ home: "here.example" }, []);
+    const was = await is.spoil("account");
+    const locking = await is.lock().then(() => "set", () => "refused");
+    const kept = [...(await is.records("account")), ...(await is.records("unopened/"))];
+    return { was, locking, names: kept.map(([name]: any) => name), now: is.bytes(kept[0][1]) };
+  });
+  expect({ locking, names }).toEqual({ locking: "refused", names: ["account"] });
+  expect(now).toEqual(was);
+  await page.close();
+  // Nor does opening the lock, which goes on with the move, find none.
+  const next = await tab();
+  const opening = () => store.unlock({ kind: "pin", secret: is.secret }, false, null).then(() => "opened", () => "refused");
+  expect(await next.evaluate(opening)).toBe("refused");
+  expect(await next.evaluate(() => is.records("account").then((r: any) => r.length))).toBe(1);
+});
+
+test("a lock can be set again once an account is forgotten", async ({ tab }) => {
+  const page = await tab();
+  await page.evaluate(async () => {
+    await is.lock();
+    await store.forget();
+  });
+  await page.close();
+  await (await tab()).evaluate(() => is.lock());
+  expect(await (await unlocked(tab)).evaluate(() => is.drafts())).toEqual([]);
 });
 
 test("what is erased while a lock is set doesn't come back", async ({ tab }) => {

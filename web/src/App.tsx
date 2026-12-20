@@ -3471,6 +3471,11 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
       {/* Without its messages yet, its page says so itself. */}
       {open?.view?.community && <ConnectionBanner connection={open.connection} />}
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+      {screen.warning && (
+        <div className="banner" role="status">
+          {screen.warning}
+        </div>
+      )}
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
       )}

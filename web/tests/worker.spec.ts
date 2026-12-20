@@ -26,7 +26,7 @@ globalThis.WebSocket = class {
 };
 `;
 /// Put after it: what a test asks of it and looks at.
-const INSIDE = "\nglobalThis.inside = { serve, sessionOf, conns, saver };";
+const INSIDE = "\nglobalThis.inside = { serve, sessionOf, conns, saver, finishAccount, accountWarning };";
 
 test.beforeAll(async () => {
   const asked = readdirSync(path("../src"))
@@ -195,6 +195,80 @@ test("what waits to be sent and has no entry among the messages written goes on 
   expect(await sends(one)).toHaveLength(1);
   await one.page.close();
   expect(await sends(await tab(context))).toHaveLength(1);
+});
+
+/// Keeps a message in this browser, with no account; and those kept now.
+async function keepMessage(context: BrowserContext) {
+  const page = await context.newPage();
+  await page.goto(origin);
+  await page.evaluate(async (store) => {
+    const { Store } = await import(store);
+    const history = await (await Store.open()).openHistory(() => {});
+    const place = { where: "here", root: "r" };
+    history.keep(place, { id: 1, channel: 1, sender: 2, sentAt: 1, serverTime: 1, text: "kept", held: null, attachments: [] });
+    await history.newest(place, 1);
+  }, "/src/store.ts");
+  await page.close();
+}
+const messagesKept = ({ page }: Tab): Promise<number> =>
+  page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const asked = indexedDB.open("comvoip-history");
+        asked.onsuccess = () => {
+          const count = asked.result.transaction("messages").objectStore("messages").count();
+          count.onsuccess = () => (asked.result.close(), resolve(count.result));
+        };
+      }),
+  );
+
+test("messages stay when no account is found, and go once another is made", async ({ context }) => {
+  await keepMessage(context);
+  const app = await tab(context);
+  expect(await messagesKept(app)).toBe(1);
+  await app.worker.evaluate(async (home) => {
+    const account = {
+      ...{ home, identity: JSON.stringify({ document: "" }), list: [], vaultKey: null, token: null, servers: {}, spaces: {} },
+      ...{ recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [] },
+      ...{ asked: {}, outbox: [], dmsToStart: [], dmsAtHome: true, profileKey: "AA" },
+    };
+    await (globalThis as any).inside.finishAccount(account, { token: "t" });
+  }, HOME);
+  expect(await messagesKept(app)).toBe(0);
+});
+
+test("the person is told once that drafts and messages not sent couldn't be opened", async ({ context }) => {
+  await device(context);
+  const before = await tab(context);
+  await write(before, "unsent");
+  // A byte of the record changes, so it doesn't open.
+  await before.page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        const asked = indexedDB.open("comvoip");
+        asked.onsuccess = () => {
+          const records = asked.result.transaction("kv", "readwrite").objectStore("kv");
+          const read = records.get("drafts");
+          read.onsuccess = () => {
+            new Uint8Array(read.result.data)[0] ^= 1;
+            records.put(read.result, "drafts").onsuccess = () => (asked.result.close(), resolve());
+          };
+        };
+      }),
+  );
+  await before.page.close();
+  const warning = ({ worker }: Tab) => worker.evaluate(() => (globalThis as any).inside.accountWarning());
+  const look = (app: Tab, visible: boolean) => ask(app, { op: "viewing", place: null, channel: null, visible });
+  // Not seen yet, so said again.
+  const hidden = await tab(context);
+  await look(hidden, false);
+  expect(await warning(hidden)).toContain("couldn't be opened");
+  await hidden.page.close();
+  const seen = await tab(context);
+  expect(await warning(seen)).toContain("couldn't be opened");
+  await look(seen, true);
+  await seen.page.close();
+  expect(await warning(await tab(context)) ?? "").not.toContain("couldn't be opened");
 });
 
 test("an engine that breaks on a frame keeps what came in it from no other, and starts again", async ({ context }) => {
