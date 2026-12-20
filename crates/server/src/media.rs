@@ -28,6 +28,7 @@ use base64::Engine as _;
 use comvoip_core::attachment::{padme, sealed_len};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
+use comvoip_core::wait;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -62,7 +63,7 @@ const ALLOWANCE_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
 const NEARLY_FULL: f64 = 0.8;
 const QUIET_AGAIN: f64 = 0.75;
 
-const OUT_OF_SPACE: &str = "This server is out of space for files.";
+const OUT_OF_SPACE: &str = "This server is out of space for files. Ask its owner for more room.";
 const SHARE_USED: &str = "You've used your share of this server's space for files. Delete some files you sent on it, or ask its owner for more room.";
 const GONE: &str = "That file is already gone.";
 
@@ -440,7 +441,10 @@ impl Media {
                 .map_err(|wait| {
                     ApiError::new(
                         ErrorCode::RateLimited,
-                        format!("That's a lot to upload at once. Try again in {wait} seconds."),
+                        format!(
+                            "That's a lot to upload at once. Try again {}.",
+                            wait::after(wait)
+                        ),
                     )
                 })?;
         }
@@ -857,7 +861,7 @@ impl Media {
             Ok(Some((_, false))) => {
                 return status(
                     StatusCode::INSUFFICIENT_STORAGE,
-                    "This server's copy of the conversation lacks that file so far.",
+                    "This server's copy of the conversation doesn't have that file yet. Try again later.",
                 );
             }
             Ok(None) => return not_found(),

@@ -15,6 +15,7 @@ use comvoip_core::encryption::{VerifiedSealed, verify_sealed};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_core::report::{self, Listed, MAX_COMMENT, MAX_COPIES};
+use comvoip_core::wait;
 use comvoip_proto::v1::{self as pb, client_frame::Request};
 
 use crate::{Engine, Event, Pending};
@@ -87,7 +88,12 @@ impl Engine {
             return Some(why);
         }
         let wait = self.slowmode_wait(channel);
-        (wait > 0).then(|| format!("Slow mode is on here. You can send again in {wait} seconds."))
+        (wait > 0).then(|| {
+            format!(
+                "Slow mode is on here. You can send again {}.",
+                wait::after(wait)
+            )
+        })
     }
 
     /// Why `text` may not be sent in `channel` under the automod rules

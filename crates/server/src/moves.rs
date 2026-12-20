@@ -123,10 +123,10 @@ const REFUSAL_KEPT_SECONDS: i32 = 3600;
 /// so copying it again sooner would mostly copy it to drop it again.
 pub(crate) const NETWORK_REFUSAL_KEPT_SECONDS: i32 = 7 * 24 * 3600;
 pub(crate) const TOO_LARGE: &str =
-    "This conversation is larger than this server takes from another server.";
+    "This conversation is larger than this server takes from another server. Choose another one.";
 const OUT_OF_SPACE: &str =
-    "This server has no room for this conversation's files. Its operator can make some.";
-const FILE_TOO_LARGE: &str = "This conversation has a file larger than this server takes.";
+    "This server has no room for this conversation's files. Ask its owner to make some.";
+const FILE_TOO_LARGE: &str = "This conversation has a file larger than this server takes. Ask its owner to allow larger ones.";
 const COULD_NOT_COPY: &str = "This server couldn't copy the conversation from its server.";
 const TOO_SLOW: &str = "Copying this conversation from its server took too long. Try again later.";
 /// How long one request to the old hub may take, and one file's: each
@@ -527,7 +527,7 @@ pub(crate) async fn start(
     if !app.media.takes_copies(&from_there, charged, 0).await? {
         return Err(refused(
             ErrorCode::Unavailable,
-            "This server has no room for more conversations from that server.",
+            "This server has no room for more conversations from that server. Ask its owner to make some.",
         ));
     }
     // First asking: the log is read and judged now, so a refusal reaches

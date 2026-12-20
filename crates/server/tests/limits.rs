@@ -109,7 +109,7 @@ async fn an_account_takes_a_share_of_the_file_space_and_never_the_community_s() 
     let e = create_upload(&mut late, upload(theirs, 1_000)).await;
     assert_eq!(
         e.unwrap_err().message,
-        "This server is out of space for files."
+        "This server is out of space for files. Ask its owner for more room."
     );
     let (mut mine, chat) = own_conversation(&server, &owner, "owner").await;
     for _ in 0..4 {
@@ -127,7 +127,10 @@ async fn an_account_takes_a_share_of_the_file_space_and_never_the_community_s() 
     let e = create_upload(&mut mine, upload(chat, 1_000))
         .await
         .unwrap_err();
-    assert_eq!(e.message, "This server is out of space for files.");
+    assert_eq!(
+        e.message,
+        "This server is out of space for files. Ask its owner for more room."
+    );
     for _ in 0..2 {
         let file = upload(general, 99_000_000);
         create_upload(&mut community, file).await.unwrap();
@@ -217,7 +220,7 @@ async fn files_over_their_part_before_there_was_one_are_refused_a_month_later() 
     let e = create_upload(&mut client, upload(chat, 1_000)).await;
     assert_eq!(
         e.unwrap_err().message,
-        "This server is out of space for files."
+        "This server is out of space for files. Ask its owner for more room."
     );
 }
 

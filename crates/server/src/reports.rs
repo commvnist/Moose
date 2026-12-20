@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use comvoip_core::keys::PublicKey;
 use comvoip_core::report::{MAX_COPIES, MAX_COPY_BYTES, verify_report_key};
+use comvoip_core::wait;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 
@@ -177,8 +178,8 @@ impl Reports {
                 ApiError::new(
                     ErrorCode::RateLimited,
                     format!(
-                        "You've sent a lot of reports. You can send another in {} minutes.",
-                        wait.div_ceil(60)
+                        "You've sent a lot of reports. You can send another {}.",
+                        wait::after(wait)
                     ),
                 )
             })?;

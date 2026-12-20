@@ -2268,7 +2268,7 @@ async fn the_media_cap_counts_uploads_until_removed_or_swept_and_a_late_upload_l
         (code(&err), err.message.as_str()),
         (
             ErrorCode::Unavailable,
-            "This server is out of space for files."
+            "This server is out of space for files. Ask its owner for more room."
         )
     );
     assert_eq!(media_bytes(&server).await, 700_000_000);
