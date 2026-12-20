@@ -45,6 +45,8 @@ A card that takes the whole screen follows the same order, its buttons sharing i
 
 ## Asking first
 
+A list ends in the button that adds to it ("New role…", `Add`), which gives way to the form. No list begins with an empty form or a button that can't be pressed.
+
 What takes something away from someone asks first (`ask`). The title names the act and the thing ("Remove Sam from Book club?"), the line under it says what follows, and the button repeats the verb. "Cancel" is chosen when it opens. The browser's own boxes are never used. What is easily put back doesn't ask.
 
 ## Which control to use
@@ -62,6 +64,8 @@ A form with a button changes nothing until the button is pressed, and everything
 ## Names and sections
 
 Every field and group of choices is named above it, in the same style. A name is never set into a border. A new part of a dialog starts with a line and a heading in sentence case; small capitals are for headings over lists.
+
+A mark belongs to the word before it, so "verified" follows a name, never "Online", and is said once to a screen.
 
 A row whose effect isn't plain from its name says what will happen in the line under it ("Its messages go with it.").
 
@@ -105,7 +109,7 @@ What is always so has no colour. A colour never says something alone: a word, an
 
 Grounds say how near a thing is: `sunken` (the rail, code), `surface` (lists, banners), `canvas` (the page), `raised` (dialogs, panels). Only what floats has a shadow (`--shadow-overlay`), and in dark a line as well.
 
-A person without a picture has one of nine fills, the same everywhere (`Avatar`).
+A person without a picture has one of nine fills, the same everywhere (`Avatar`). A role's colour is a bar before its name (`RoleTag`), never without the name and never on a person. Round marks at the end of a row say that something waits, so nothing else is one.
 
 ## Motion
 
@@ -145,7 +149,9 @@ Plain, short, in sentence case, with "you" for the person. Say what happens, not
 | Save | Keep what was changed | Save changes, Apply, OK |
 | Direct message, group | Conversations outside a community | DM, chat |
 
-Times are written by `dates.ts`: the hour if it is today, the date with it otherwise, the whole of it in the tooltip, in the reader's own format.
+Times are written by `dates.ts`, in the reader's own format: the hour if it is today, the date with it otherwise, the hour alone under a divider that names the day. The whole of it is in the tooltip and is what a screen reader says.
+
+What a permission is called, and the line that explains it, is in `permissions.ts`.
 
 What people write may run from right to left. It belongs in an element with `dir="auto"`, names included, and styles say `start` and `end` for what should turn with it. The messages don't do this yet.
 

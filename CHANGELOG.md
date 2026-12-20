@@ -37,6 +37,16 @@ doesn't exist.
   nothing to count.
 - **Questions before something is lost say what follows,** in the app's own
   window, with "Cancel" chosen. "Kick" is now "Remove".
+- **Permissions are explained,** each in a line, and named in plain words:
+  "Manage Server" is now "Manage community", and "Connect" is "Join calls".
+- **Lists in settings begin with what is in them.** "New role…", "New
+  webhook…", "New rule…", "Add bot…" and "Add emoji…" at the end open the
+  form.
+- **A role's colour stands before its name,** in the member list's
+  headings and wherever roles are listed, and no longer as a dot beside
+  people, where it looked like a sign that they are online.
+- **Messages show the hour alone** under a day's divider. The full date is
+  in the tooltip.
 - **Forms end alike:** "Cancel", then the main button, as wide as each
   other.
 - **Easier to hit and to see.** On a touch screen every button can be hit
