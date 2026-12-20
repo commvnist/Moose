@@ -52,9 +52,10 @@ anything that changes it, so the bot can be stopped at any moment.
 
 The bot hands on what is said in a channel from when it first reads
 there. Messages sent while it was stopped are handed on when it starts
-again (the newest 50 in each channel). A message handed on just before
-the bot was killed may come again after the restart: its `id` tells
-repeats apart.
+again: the newest 50 in each channel, without replies in threads. A
+message counts as handed on once its line is printed and, with
+`--forward`, once its POST has landed or was given up. A bot stopped before
+that hands it on again when it starts: its `id` tells repeats apart.
 
 A bot runs at the server it was started with and doesn't follow a
 community that moves to another server: once it moved, what the bot sends

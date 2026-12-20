@@ -8246,12 +8246,12 @@ async fn forward_receiver() -> (String, mpsc::UnboundedReceiver<(String, String)
 
 /// The next of `incoming` that `pick` accepts; fails after 20 s.
 async fn heard(
-    incoming: &mut mpsc::UnboundedReceiver<comvoip_bot::Incoming>,
+    incoming: &mut mpsc::UnboundedReceiver<comvoip_bot::Handing>,
     mut pick: impl FnMut(&comvoip_bot::Incoming) -> bool,
 ) -> comvoip_bot::Incoming {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let event = incoming.recv().await.expect("the bot runs");
+            let event = incoming.recv().await.expect("the bot runs").done();
             if pick(&event) {
                 return event;
             }
@@ -8298,15 +8298,8 @@ async fn the_bot_runner_answers_a_command_and_forwards_it_signed() {
         tokio::spawn(async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await })
     };
     heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
-    let add = Change::AddBot(pb::AddBot {
-        card: Some(card),
-        grants: vec![pb::ChannelGrant {
-            channel: general,
-            permissions: P::VIEW_CHANNEL.union(P::SEND_MESSAGES).0,
-        }],
-    });
-    assert!(owner_peer.engine.change(add, owner_peer.clock()));
-    owner_peer.run_for(Duration::from_secs(1)).await;
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    bot_reads(&mut owner_peer, &dir, card, general, may).await;
     owner_peer.engine.send_command(
         general,
         &state.identity(),
@@ -8439,19 +8432,12 @@ async fn a_bot_killed_at_any_moment_reads_on_after_a_restart() {
     };
     let (task, mut incoming, _outgoing) = start(dir.clone(), config.clone());
     heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
-    let add = Change::AddBot(pb::AddBot {
-        card: Some(card),
-        grants: vec![pb::ChannelGrant {
-            channel: general,
-            permissions: P::VIEW_CHANNEL.union(P::SEND_MESSAGES).0,
-        }],
-    });
-    assert!(owner_peer.engine.change(add, owner_peer.clock()));
-    owner_peer.run_for(Duration::from_secs(1)).await;
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    bot_reads(&mut owner_peer, &dir, card, general, may).await;
     owner_peer
         .engine
         .send_text(general, "one", owner_peer.clock());
-    alongside(
+    let one = alongside(
         &mut owner_peer,
         heard(
             &mut incoming,
@@ -8459,6 +8445,7 @@ async fn a_bot_killed_at_any_moment_reads_on_after_a_restart() {
         ),
     )
     .await;
+    noted(&dir, &one).await;
     // Stopped with no chance to save, as a kill would.
     task.abort();
     let _ = task.await;
@@ -8510,13 +8497,108 @@ fn fresh_bot() -> (std::path::PathBuf, comvoip_bot::State, Signed) {
     (dir, state, card)
 }
 
+/// Adds the bot whose state is in `dir` to `channel`, and returns once it
+/// reads there: what is said before that isn't for it.
+async fn bot_reads(
+    owner: &mut Peer,
+    dir: &std::path::Path,
+    card: Signed,
+    channel: u64,
+    permissions: comvoip_core::permissions::Permissions,
+) {
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        grants: vec![pb::ChannelGrant {
+            channel,
+            permissions: permissions.0,
+        }],
+    });
+    assert!(owner.engine.change(add, owner.clock()));
+    let entry = format!("\"{channel}\":");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(dir.join(comvoip_bot::HANDED_FILE))
+        .is_ok_and(|text| text.contains(&entry))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the bot never read the channel"
+        );
+        owner.run_for(Duration::from_millis(50)).await;
+    }
+}
+
+/// Returns once the bot in `dir` has on record that it handed `message`
+/// on.
+async fn noted(dir: &std::path::Path, message: &comvoip_bot::Incoming) {
+    let comvoip_bot::Incoming::Message { channel, id, .. } = message else {
+        panic!("not a message: {message:?}");
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        // Written a moment after the message is handed on, also the first
+        // time.
+        let record = std::fs::read_to_string(dir.join(comvoip_bot::HANDED_FILE));
+        let record: serde_json::Value = record
+            .ok()
+            .and_then(|r| serde_json::from_str(&r).ok())
+            .unwrap_or_default();
+        let ids = record[channel.to_string()]["ids"].as_array();
+        if ids.is_some_and(|ids| ids.contains(&(*id).into())) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never noted: {record}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A way to `server`'s gateway that keeps back each request for history,
+/// as if the connection ended before it was answered.
+async fn gateway_without_history(server: &TestServer) -> String {
+    use comvoip_proto::v1::client_frame::Request;
+    use futures_util::{SinkExt as _, StreamExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/gateway", listener.local_addr().unwrap());
+    let gateway = format!("ws://{}/v1/gateway", server.addr);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let client = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (hub, _) = tokio_tungstenite::connect_async(gateway.as_str())
+                .await
+                .unwrap();
+            let ((mut to_client, mut from_client), (mut to_hub, from_hub)) =
+                (client.split(), hub.split());
+            tokio::spawn(async move {
+                while let Some(Ok(message)) = from_client.next().await {
+                    let asks = matches!(&message, tokio_tungstenite::tungstenite::Message::Binary(b)
+                        if pb::ClientFrame::decode(b.as_ref()).is_ok_and(|f| matches!(
+                            f.request,
+                            Some(Request::GetHistory(_)))));
+                    if !asks && to_hub.send(message).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let _ = from_hub
+                    .take_while(|m| std::future::ready(m.is_ok()))
+                    .forward(&mut to_client)
+                    .await;
+            });
+        }
+    });
+    url
+}
+
 /// Runs the bot in `dir` against `server`.
 fn bot_runner(
     server: &TestServer,
     dir: &std::path::Path,
 ) -> (
     tokio::task::JoinHandle<Result<(), comvoip_bot::BotError>>,
-    mpsc::UnboundedReceiver<comvoip_bot::Incoming>,
+    mpsc::UnboundedReceiver<comvoip_bot::Handing>,
     mpsc::UnboundedSender<comvoip_bot::Outgoing>,
 ) {
     let config = comvoip_bot::Config {
@@ -8594,15 +8676,8 @@ async fn a_restarted_bot_hands_on_what_was_said_while_it_was_stopped_though_more
     let (dir, _state, card) = fresh_bot();
     let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
     heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
-    let add = Change::AddBot(pb::AddBot {
-        card: Some(card),
-        grants: vec![pb::ChannelGrant {
-            channel: general,
-            permissions: P::VIEW_CHANNEL.union(P::SEND_MESSAGES).0,
-        }],
-    });
-    assert!(owner_peer.engine.change(add, owner_peer.clock()));
-    owner_peer.run_for(Duration::from_secs(1)).await;
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    bot_reads(&mut owner_peer, &dir, card, general, may).await;
     owner_peer
         .engine
         .send_text(general, "one", owner_peer.clock());
@@ -8641,6 +8716,176 @@ async fn a_restarted_bot_hands_on_what_was_said_while_it_was_stopped_though_more
 }
 
 #[tokio::test]
+async fn a_bot_killed_before_it_read_what_it_missed_hands_it_on_at_the_next_start() {
+    use comvoip_bot::{Config, Incoming};
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (dir, _state, card) = fresh_bot();
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    bot_reads(&mut owner_peer, &dir, card, general, may).await;
+    drop(outgoing);
+    let _ = task.await;
+    stored(&server, &mut owner_peer, general, "two").await;
+    // Started again, it hears "three" live and is killed before the page
+    // of history that holds "two" arrives.
+    let config = Config {
+        server: DOMAIN.into(),
+        gateway: Some(gateway_without_history(&server).await),
+        forward: None,
+    };
+    let (incoming_tx, mut incoming) = mpsc::unbounded_channel();
+    let (_outgoing, outgoing_rx) = mpsc::unbounded_channel();
+    let task = {
+        let dir = dir.clone();
+        tokio::spawn(async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await })
+    };
+    heard(&mut incoming, |e| {
+        matches!(e, Incoming::Ready { member: true })
+    })
+    .await;
+    stored(&server, &mut owner_peer, general, "three").await;
+    let three = alongside(
+        &mut owner_peer,
+        heard(
+            &mut incoming,
+            |e| matches!(e, Incoming::Message { text, .. } if text == "three"),
+        ),
+    )
+    .await;
+    noted(&dir, &three).await;
+    task.abort();
+    let _ = task.await;
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    let mut texts = Vec::new();
+    alongside(
+        &mut owner_peer,
+        heard(&mut incoming, |e| match e {
+            Incoming::Message { text, .. } => {
+                texts.push(text.clone());
+                text == "two"
+            }
+            _ => false,
+        }),
+    )
+    .await;
+    drop(outgoing);
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(texts, ["two"]);
+}
+
+#[tokio::test]
+async fn a_bot_killed_before_its_reader_is_done_with_a_message_hands_it_on_again() {
+    use comvoip_bot::Incoming;
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (dir, _state, card) = fresh_bot();
+    let (task, mut incoming, _outgoing) = bot_runner(&server, &dir);
+    heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    bot_reads(&mut owner_peer, &dir, card, general, may).await;
+    owner_peer
+        .engine
+        .send_text(general, "one", owner_peer.clock());
+    let root = root_of(&owner_peer.text(general, "one").await);
+    // Read, and not dealt with yet.
+    let _held = alongside(&mut owner_peer, async {
+        loop {
+            let handing = incoming.recv().await.expect("the bot runs");
+            if matches!(&handing.incoming, Incoming::Message { text, .. } if text == "one") {
+                return handing;
+            }
+        }
+    })
+    .await;
+    // More replies to it are dealt with than a page of history holds
+    // messages.
+    for n in 0..=comvoip_client::HISTORY_PAGE {
+        let reply = format!("reply {n}");
+        owner_peer
+            .engine
+            .send_placed(general, Some(root), "", &reply, vec![], owner_peer.clock());
+        alongside(
+            &mut owner_peer,
+            heard(
+                &mut incoming,
+                |e| matches!(e, Incoming::Message { text, .. } if *text == reply),
+            ),
+        )
+        .await;
+    }
+    // Time to write down whatever it counts as handed on.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    task.abort();
+    let _ = task.await;
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    alongside(
+        &mut owner_peer,
+        heard(
+            &mut incoming,
+            |e| matches!(e, Incoming::Message { text, .. } if text == "one"),
+        ),
+    )
+    .await;
+    drop(outgoing);
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_bot_killed_while_a_message_is_forwarded_forwards_it_at_the_next_start() {
+    use comvoip_bot::{Config, Incoming};
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (dir, _state, card) = fresh_bot();
+    let start = |forward: String| {
+        let config = Config {
+            server: DOMAIN.into(),
+            gateway: Some(format!("ws://{}/v1/gateway", server.addr)),
+            forward: Some(forward),
+        };
+        let (incoming_tx, incoming) = mpsc::unbounded_channel();
+        let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+        let dir = dir.clone();
+        let task =
+            tokio::spawn(
+                async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await },
+            );
+        (task, incoming, outgoing)
+    };
+    // Takes the connection and never answers.
+    let stuck = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (task, mut incoming, _outgoing) =
+        start(format!("http://{}/hook", stuck.local_addr().unwrap()));
+    heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
+    let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+    bot_reads(&mut owner_peer, &dir, card, general, may).await;
+    owner_peer
+        .engine
+        .send_text(general, "one", owner_peer.clock());
+    let (_open, _) = alongside(&mut owner_peer, stuck.accept()).await.unwrap();
+    // Time to write down whatever it counts as handed on.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    task.abort();
+    let _ = task.await;
+    let (forward, mut forwarded) = forward_receiver().await;
+    let (task, _incoming, outgoing) = start(forward);
+    let (_, body) = alongside(
+        &mut owner_peer,
+        tokio::time::timeout(Duration::from_secs(20), forwarded.recv()),
+    )
+    .await
+    .expect("forwarded within 20 s")
+    .unwrap();
+    assert!(body.contains("\"one\""), "{body}");
+    drop(outgoing);
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_bot_stopped_before_it_handed_on_anything_hands_on_what_was_said_meanwhile() {
     use comvoip_bot::Incoming;
     use comvoip_core::permissions::Permissions as P;
@@ -8658,19 +8903,7 @@ async fn a_bot_stopped_before_it_handed_on_anything_hands_on_what_was_said_meanw
         if history {
             permissions = permissions.union(P::READ_MESSAGE_HISTORY);
         }
-        let add = Change::AddBot(pb::AddBot {
-            card: Some(card),
-            grants: vec![pb::ChannelGrant {
-                channel: general,
-                permissions: permissions.0,
-            }],
-        });
-        assert!(owner_peer.engine.change(add, owner_peer.clock()));
-        // Time to join and read the channel's history.
-        alongside(&mut owner_peer, async {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        })
-        .await;
+        bot_reads(&mut owner_peer, &dir, card, general, permissions).await;
         drop(outgoing);
         let _ = task.await;
         stored(&server, &mut owner_peer, general, "d").await;

@@ -67,7 +67,7 @@ const KEY_PACKAGES: usize = 10;
 /// Entries asked for at once (the server's most).
 const ENTRIES_PAGE: u32 = 500;
 /// Messages of history loaded when a channel opens.
-const HISTORY_PAGE: u32 = 50;
+pub const HISTORY_PAGE: u32 = 50;
 /// The most recently opened messages whose body ids a snapshot keeps
 /// (about 200 KiB), so a reload still shows a message once.
 const OPENED_KEPT: usize = 4096;

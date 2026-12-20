@@ -236,6 +236,14 @@ doesn't exist.
   handed out one-time keys that were used since the backup. Both are set
   right by `moose restore`, and by the server itself when you put the
   database back by hand.
+- **A bot no longer skips messages sent while it was stopped.** If it was
+  stopped again, or lost its connection, just after it started, it could
+  hand on a new message and then never the ones it had missed. With
+  `--forward`, a message whose POST was under way when the bot stopped was
+  also lost, and without it one that the program reading the bot's output
+  hadn't taken yet. Such messages now come again at the next start. (For
+  callers of the Rust crate, `run` now gives each `Incoming` in a `Handing`:
+  say `done()` once you've dealt with it.)
 
 ### Upgrade and operation notes
 
