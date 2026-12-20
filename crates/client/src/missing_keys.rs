@@ -325,6 +325,9 @@ impl Answered {
 /// long, unless another's answer comes first: the devices that answer it at
 /// once may all be closed.
 const LATE_ANSWER_MS: u64 = 60_000;
+/// Nobody answers late sooner than this, so that the answers given at once
+/// come first.
+const LATE_ANSWER_MIN_MS: u64 = 5_000;
 
 /// When a device answers so, after it heard that another holds the request:
 /// `r` is a random number below `among`, how many devices may answer. A few
@@ -332,7 +335,7 @@ const LATE_ANSWER_MS: u64 = 60_000;
 /// need to.
 fn late_answer_ms(r: u64, among: u64) -> u64 {
     let share = (r as f64).ln_1p() / (among.max(2) as f64).ln();
-    (LATE_ANSWER_MS as f64 * share) as u64
+    LATE_ANSWER_MIN_MS + ((LATE_ANSWER_MS - LATE_ANSWER_MIN_MS) as f64 * share) as u64
 }
 
 /// Whether `delivery` from member `by` answers `request`: it goes to the
@@ -673,8 +676,10 @@ mod tests {
     #[test]
     fn of_a_thousand_devices_few_answer_late_at_the_same_time() {
         let waits: Vec<u64> = (0..1000).map(|r| late_answer_ms(r, 1000)).collect();
-        assert_eq!(waits.iter().filter(|w| **w < 10_000).count(), 3);
-        assert!(waits.iter().all(|w| *w <= LATE_ANSWER_MS));
+        let soon = LATE_ANSWER_MIN_MS + 10_000;
+        assert_eq!(waits.iter().filter(|w| **w < soon).count(), 3);
+        let window = LATE_ANSWER_MIN_MS..=LATE_ANSWER_MS;
+        assert!(waits.iter().all(|w| window.contains(w)));
     }
 
     #[test]
