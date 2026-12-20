@@ -8,6 +8,16 @@ const layers: { current: () => void }[] = [];
 /// Between asking the browser to go back and hearing that it did.
 let going = false;
 let planned = false;
+/// The page is being loaded again or left. Going back now would call that off.
+let leaving = false;
+addEventListener("beforeunload", () => {
+  leaving = true;
+  // Still here after a while: it was called off another way.
+  setTimeout(() => {
+    leaving = false;
+    plan();
+  }, 5000);
+});
 
 const depth = (): number => (history.state as { layers?: number } | null)?.layers ?? 0;
 
@@ -18,7 +28,7 @@ function plan() {
   planned = true;
   setTimeout(() => {
     planned = false;
-    if (going) return;
+    if (going || leaving) return;
     const over = depth() - layers.length;
     if (over > 0) {
       going = true;

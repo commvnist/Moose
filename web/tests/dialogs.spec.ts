@@ -133,3 +133,16 @@ test("settings keep their size at every section, and ask before losing what was 
   await list.getByRole("button", { name: "Profile" }).click();
   await expect(dialog.getByLabel("Status")).toHaveValue("On a train");
 });
+
+test("the app can load itself again as a dialog closes", async ({ page }) => {
+  await open(page);
+  await page.getByRole("button", { name: "Add a server", exact: true }).click();
+  // The dialog's entry in the history is there to be taken out.
+  await expect.poll(() => page.evaluate(() => history.state?.layers)).toBe(1);
+  const loaded = page.waitForEvent("load", { timeout: 10_000 });
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>("dialog[open] button.close")!.click();
+    location.reload();
+  });
+  await loaded;
+});
