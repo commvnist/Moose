@@ -75,7 +75,8 @@ export function pendingShown(p: PendingMessage, me: string, quoted: Shown | unde
     edited: false,
     held: null,
     reactions: [],
-    ...(p.replyTo !== undefined ? { replied: quoted ? { message: quoted.message, text: quoted.held ? "(hidden)" : quoted.text } : null } : {}),
+    gone: false,
+    ...(p.replyTo !== undefined ? { replied: quoted?.gone ? "deleted" : quoted ? { message: quoted.message, text: quoted.held ? "(hidden)" : quoted.text } : null } : {}),
   };
   drafts.set(p, shown);
   return shown;
@@ -99,13 +100,18 @@ export function dayOf(seconds: number): number {
 
 /// Whether `m` goes on from the message above it: the same sender within
 /// five minutes, on the same day. A reply shows what it answers, so it
-/// starts a group of its own; the line of a call stands alone.
+/// starts a group of its own; the line of a call stands alone, and so does
+/// the place of a deleted message.
 export function groupedWith(above: ChatMessage, m: Shown): boolean {
   const now = m.message;
   return (
     m.replied === undefined &&
     !now.call &&
     !above.call &&
+    !above.deleted &&
+    !above.deleting &&
+    !now.deleted &&
+    !now.deleting &&
     above.sender === now.sender &&
     (above.webhook ?? null) === (now.webhook ?? null) &&
     now.serverTime - above.serverTime < 300 &&

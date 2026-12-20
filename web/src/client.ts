@@ -3,7 +3,7 @@
 import { apply } from "./changes";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 
-export type Notice = Extract<Push, { type: "notify" }>;
+export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
 export class WorkerError extends Error {
   constructor(
@@ -44,7 +44,7 @@ export class Client {
           for (const l of this.emojiListeners) l(data.used);
         } else if (data.type === "drafts") {
           for (const listener of this.draftListeners) listener(data.drafts);
-        } else if (data.type === "notify") {
+        } else if (data.type === "notify" || data.type === "unnotify") {
           for (const listener of this.noticeListeners) listener(data);
         } else {
           this.last = apply(this.last, data.change);

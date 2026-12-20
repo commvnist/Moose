@@ -124,6 +124,15 @@ doesn't exist.
   whose own commands (`install.sh --update`) work as before. Where another
   program is called `moose`, that one is left alone, and yours is
   `sudo /opt/comvoip/moose`.
+- **You can delete your own messages**, in channels, threads, forums, direct
+  messages and groups. "Delete for everyone" takes the message, its edits
+  and its files off the server, and off everyone's devices once they
+  connect. What someone read, copied or saved before stays theirs. Apps
+  from before this release show "This message was deleted." in its place.
+  Offline, the deletion waits and goes out when you are back. A reported
+  message stays with the moderators until they close the report.
+- **"Remove from this device"** takes any message out of view on one device
+  alone. Nobody else is told.
 
 ### Changed
 

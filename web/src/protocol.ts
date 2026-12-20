@@ -137,6 +137,9 @@ export type Request =
       previews?: LinkPreview[];
       thread?: ThreadRef;
     }
+  /// Deletes this member's own message `id`, for everyone; or, `hide`, any
+  /// message on this device only.
+  | { op: "deleteMessage"; channel: number; conversation?: string; id: number; hide?: boolean }
   /// Sends `/name args` sealed to the bot `bot` (hex identity).
   | { op: "command"; channel: number; bot: string; name: string; args: string }
   /// A bot card's name and commands, from its code: BotCard.
@@ -555,8 +558,8 @@ export interface Member {
   joinedAt: number;
   /// Held back by the verification level: they may read but not send.
   unverified: boolean;
-  /// No longer in a conversation, and known only by name and address, to
-  /// name what they wrote.
+  /// No longer here, and known only by name and address, to name what they
+  /// wrote.
   former?: boolean;
   /// Set for a bot: its commands, and what it may do in each channel.
   /// `reads`: the channels it may view.
@@ -662,6 +665,15 @@ export interface ChatMessage {
   /// only from that message's own sender. `text`, `emoji` and `previews`
   /// are the new ones.
   edit?: { target: number };
+  /// Not shown: its sender deletes message `target` for everyone, which
+  /// `targetRef` names.
+  deletion?: { target: number };
+  /// What is left of a deleted message (deletions.ts): it said nothing.
+  deleted?: boolean;
+  /// Deleted on this device only.
+  hidden?: boolean;
+  /// This member's deletion of it waits to be sent.
+  deleting?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.
   webhook?: number | null;
   /// A command for this bot (hex), which only the bot can read.
@@ -1118,7 +1130,9 @@ export type Push =
   /// The emoji last used on this device, likewise.
   | { type: "emoji"; used: string[] }
   /// A system notification to show, while the page isn't looked at.
-  | { type: "notify"; title: string; body: string; tag: string; place: string; conversation: boolean }
+  | { type: "notify"; title: string; body: string; tag: string; place: string; conversation: boolean; message: number }
+  /// Message `message` of `place` was deleted: its notification goes.
+  | { type: "unnotify"; place: string; message: number }
   | { type: "call"; where: string; event: CallEvent }
   /// This device was removed from its account, or the account's keys
   /// were changed on another device, and it kept nothing.

@@ -63,6 +63,14 @@ async function dialogGone(page: Page) {
   await page.waitForFunction(() => !(history.state as { layers?: number } | null)?.layers);
 }
 
+/// Deletes `row`, the person's own message on `page`, for everyone.
+async function takeBack(page: Page, row: Locator) {
+  await row.hover();
+  await row.getByRole("button", { name: "Delete message" }).click();
+  await page.getByRole("button", { name: "Delete for everyone" }).click();
+  await agree(page);
+}
+
 function databaseUrl(db: string): string {
   return `${process.env.COMVOIP_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`;
 }
@@ -1311,12 +1319,12 @@ test.describe.serial("a community from its setup link", () => {
 
     // Erin may kick now, but not the owner.
     await erin.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Ada/ }).click();
-    await expect(erin.getByRole("button", { name: "Remove" })).toHaveCount(0);
+    await expect(erin.getByRole("button", { name: "Remove", exact: true })).toHaveCount(0);
     await erin.getByRole("button", { name: "Close" }).click();
 
     // The owner removes the second Erin.
     await members.locator('button[title^="erin"]:not([title="erin@localhost"])').click();
-    await owner.getByRole("button", { name: "Remove" }).click();
+    await owner.getByRole("button", { name: "Remove", exact: true }).click();
     await agree(owner);
     await expect(members.locator("button.member")).toHaveCount(2, { timeout: 30_000 });
     await expect(sam.getByRole("heading", { name: "You're no longer in Book club" })).toBeVisible({ timeout: 30_000 });
@@ -4249,10 +4257,8 @@ test("a device keeps showing what it received after the server that hosted it is
       await expect(log(bob).getByText(text)).toBeVisible({ timeout: 30_000 });
     }
     // Deleted while Bob is online: it goes from his device too.
-    const taken = (text: string) => {
-      const row = log(alice).locator(".message").filter({ has: alice.getByText(text, { exact: true }) });
-      return row.hover().then(() => row.getByRole("button", { name: "Delete message" }).click()).then(() => agree(alice));
-    };
+    const taken = (text: string) =>
+      takeBack(alice, log(alice).locator(".message").filter({ has: alice.getByText(text, { exact: true }) }));
     await taken("this one is taken back");
     await expect(log(bob).getByText("this one is taken back", { exact: true })).toHaveCount(0, { timeout: 30_000 });
 
@@ -5747,8 +5753,7 @@ test("a member searches the messages their device kept, finds files by name, nev
 
     // A message deleted for everyone is no longer found, and its words
     // leave the index this device keeps.
-    await act(log(erin).locator(".message", { hasText: "a secret pancake plan" }), "Delete message");
-    await agree(erin);
+    await takeBack(erin, log(erin).locator(".message", { hasText: "a secret pancake plan" }));
     await expect(log(erin).getByText("a secret pancake plan")).toHaveCount(0, { timeout: 30_000 });
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("pancake");

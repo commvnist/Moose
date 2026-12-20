@@ -306,8 +306,9 @@ export class Reading {
     return found.length > 0;
   }
 
-  private remember(messages: Pick<ChatMessage, "id" | "reaction" | "edit" | "thread" | "serverTime">[]) {
+  private remember(messages: Pick<ChatMessage, "id" | "reaction" | "edit" | "thread" | "serverTime" | "deleted">[]) {
     for (const m of messages) {
+      if (m.deleted) continue;
       const target = m.reaction?.target ?? m.edit?.target;
       if (target !== undefined) {
         const ids = this.naming.get(target);

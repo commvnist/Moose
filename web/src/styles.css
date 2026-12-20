@@ -1609,6 +1609,13 @@ img.emoji {
   vertical-align: -0.3em;
 }
 
+/* A few things to choose from, one below the other. */
+.popover.choices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
 .popover.emoji-picker {
   width: min(22.5rem, 100vw - var(--space-16));
   padding: var(--space-8);

@@ -73,10 +73,17 @@ export function useOpenedFor(client: Client, screen: Screen | null) {
 /// subscription at its home once a page load, while notifications are on.
 export function useNotifications(client: Client, notify: NotifyState | null | undefined) {
   useEffect(() => {
+    const shownHere = new Map<string, { message: number; close: () => void }>();
     const stop = client.onNotice((n: Notice) => {
+      if (n.type === "unnotify") {
+        const last = shownHere.get(n.place);
+        if (last?.message === n.message) last.close();
+        return;
+      }
       if (!supported || Notification.permission !== "granted") return;
       if (document.visibilityState === "visible" && document.hasFocus()) return;
       const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/icon-192.png" });
+      shownHere.set(n.place, { message: n.message, close: () => shown.close() });
       shown.onclick = () => {
         shown.close();
         open(client, n.place, n.conversation);
