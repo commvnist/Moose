@@ -2689,10 +2689,33 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByRole("alert")).toContainText("That isn't your recovery key.");
     // The home takes the change, but a proxy answers 502: the browser
     // finds the change at its home and goes on with the keys it kept.
+    // A message came meanwhile, and the save it asked for within 1.5 s is
+    // still due when the old keys' engines end: they must not be read then.
+    await gatewayOf(bea).evaluate(() => {
+      const g = globalThis as unknown as { __due: number | null; __hold: boolean; setTimeout: unknown; clearTimeout: unknown };
+      const { setTimeout, clearTimeout } = globalThis;
+      let held = 0;
+      g.__due = null;
+      g.__hold = true;
+      g.setTimeout = (f: () => void, ms?: number) => (ms === 1500 && g.__hold ? (g.__due = --held) : setTimeout(f, ms));
+      g.clearTimeout = (id?: number) => {
+        if (id === g.__due) g.__due = null;
+        else clearTimeout(id);
+      };
+    });
+    const saveDue = () => gatewayOf(bea).evaluate(() => (globalThis as unknown as { __due: number | null }).__due !== null);
+    await open(erin, /^Bea/);
     const finish = (url: URL) => url.pathname === "/v1/account/rotate/finish";
     await bea.context().route(finish, async (route) => {
       const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
       expect(landed.status()).toBe(204);
+      await expect(async () => {
+        await say(erin, "Bea", "said while the keys change");
+        await expect.poll(saveDue, { timeout: 3_000 }).toBe(true);
+      }).toPass({ timeout: 30_000 });
+      await gatewayOf(bea).evaluate(() => {
+        (globalThis as unknown as { __hold: boolean }).__hold = false;
+      });
       await route.fulfill({ status: 502, body: "" });
     });
     await dialog.getByLabel("Recovery key").fill(recovery);
