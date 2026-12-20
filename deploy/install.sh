@@ -549,7 +549,10 @@ caddy_first() {
 # say what Caddy runs from; telling Caddy again what it has changes nothing.
 use_caddyfile() {
     compose exec -T caddy caddy reload --config - --adapter caddyfile < "$DIR/Caddyfile" >> "$LOG" 2>&1 && return 0
-    # One that runs goes on as it was, rather than stop on a file it refuses.
+    # One that answers goes on as it was: it refused the file, or couldn't run
+    # by it, as with a port that's taken. It listens on 127.0.0.1 alone.
+    ! compose exec -T caddy wget -q -O /dev/null http://127.0.0.1:2019/config/ 2>/dev/null || return 1
+    # One told not to answer (`admin off`) has to start again.
     if compose exec -T caddy true 2>/dev/null; then
         compose exec -T caddy caddy adapt --config - --adapter caddyfile < "$DIR/Caddyfile" 2>> "$LOG" >/dev/null || return 1
     fi

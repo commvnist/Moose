@@ -223,6 +223,15 @@ printf '%s\n' ':8099 {' 'respond changed' '}' '# changed' >> "$WORK/src/Caddyfil
 COMVOIP_SOURCE="$WORK/src" COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6a" 2>&1 || { cat "$WORK/out6a"; exit 1; }
 changed_caddyfile() { (cd "$WORK/stack" && docker compose exec -T caddy wget -qO- http://127.0.0.1:8099/ 2>/dev/null) | grep -qx changed; }
 check "caddy runs with the Caddyfile the update brought" changed_caddyfile
+# One that reads well but that Caddy can't run by (an address not here).
+caddy_since() { docker inspect -f '{{.Id}} {{.State.StartedAt}}' "$(cd "$WORK/stack" && docker compose ps -q caddy)"; }
+since="$(caddy_since)"
+cp -r "$WORK/src" "$WORK/src-bound"
+printf '%s\n' ':8098 {' 'bind 203.0.113.9' '}' >> "$WORK/src-bound/Caddyfile"
+if COMVOIP_SOURCE="$WORK/src-bound" COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6h" 2>&1; then
+    echo "FAIL an update with a Caddyfile that can't run reported success"; exit 1
+fi
+check "caddy goes on as it was when it can't run by a new Caddyfile" "[ \"\$(caddy_since)\" = '$since' ] && changed_caddyfile && ! grep -q 203.0.113.9 '$WORK/stack/Caddyfile'"
 check "an update backs up the database and which image ran" "[ -s '$(newest)/postgres.dump' ] && [ -s '$(newest)/image' ] && (cd '$(newest)' && sha256sum -c --quiet SHA256SUMS)"
 check "the stack's files stay readable to its containers" "[ \"\$(stat -c %a '$WORK/stack/Caddyfile' '$WORK/stack/livekit.yaml' '$WORK/stack/compose.yaml' | sort -u)\" = 644 ]"
 check "backups are readable only by root" "[ \"\$(stat -c %a '$WORK/stack/backups')\" = 700 ]"
