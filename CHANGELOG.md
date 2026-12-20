@@ -178,6 +178,8 @@ doesn't exist.
 - **Updates say what they did:** "Updated: 0.6.2 → 0.7.0", or "Already on
   0.7.0. Nothing changed." The server keeps running while the new version is
   downloaded and your settings are checked with it.
+- **People notice less of an update.** Caddy gets its new file first and then
+  holds requests for the moment the server is away, instead of failing them.
 
 ### Fixed
 

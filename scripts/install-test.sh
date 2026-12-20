@@ -204,9 +204,10 @@ COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6c" 2
 check "an update that brings nothing says so, and takes no backup" "grep -q 'Nothing changed' '$WORK/out6c' && ! grep -q 'Backup taken' '$WORK/out6c'"
 newest() { ls -d "$WORK/stack/backups"/*Z | tail -n 1; }
 cp -r deploy "$WORK/src"
-echo '# changed' >> "$WORK/src/Caddyfile"
+printf '%s\n' ':8099 {' 'respond changed' '}' '# changed' >> "$WORK/src/Caddyfile"
 COMVOIP_SOURCE="$WORK/src" COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6a" 2>&1 || { cat "$WORK/out6a"; exit 1; }
-check "caddy runs with the Caddyfile the update brought" "(cd '$WORK/stack' && docker compose exec -T caddy cat /etc/caddy/Caddyfile) | grep -qx '# changed'"
+changed_caddyfile() { (cd "$WORK/stack" && docker compose exec -T caddy wget -qO- http://127.0.0.1:8099/ 2>/dev/null) | grep -qx changed; }
+check "caddy runs with the Caddyfile the update brought" changed_caddyfile
 check "an update backs up the database and which image ran" "[ -s '$(newest)/postgres.dump' ] && [ -s '$(newest)/image' ] && (cd '$(newest)' && sha256sum -c --quiet SHA256SUMS)"
 check "the stack's files stay readable to its containers" "[ \"\$(stat -c %a '$WORK/stack/Caddyfile' '$WORK/stack/livekit.yaml' '$WORK/stack/compose.yaml' | sort -u)\" = 644 ]"
 check "backups are readable only by root" "[ \"\$(stat -c %a '$WORK/stack/backups')\" = 700 ]"
@@ -249,6 +250,7 @@ check "a change cut off half way is taken back" "grep -q 'cut off half way' '$WO
 printf 'FROM %s\nLABEL comvoip.test=next\n' "$IMAGE" | docker build --quiet -t comvoip:test-next - >/dev/null
 COMVOIP_IMAGE=comvoip:test-next COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6b" 2>&1 || { cat "$WORK/out6b"; exit 1; }
 check "an update brings the new image" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' comvoip:test-next)\" ]"
+check "caddy runs with that update's Caddyfile, which is the first again" "! changed_caddyfile"
 if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback nosuch > "$WORK/out7b" 2>&1; then
     echo "FAIL a rollback to a backup that isn't there reported success"; exit 1
 fi
@@ -256,6 +258,7 @@ check "a rollback to a backup that isn't there is refused" "grep -q 'no backup n
 unset COMVOIP_IMAGE
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback > "$WORK/out7" 2>&1 || { cat "$WORK/out7"; exit 1; }
 check "a rollback runs the image from before" "[ \"\$(runs)\" = '$ran' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+check "a rollback gives caddy its Caddyfile back" changed_caddyfile
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out8" 2>&1 || { cat "$WORK/out8"; exit 1; }
 check "an update after a rollback stays, and says how to go on" "[ \"\$(runs)\" = '$ran' ] && grep -q 'update --newest' '$WORK/out8'"
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update --newest > "$WORK/out8b" 2>&1 || { cat "$WORK/out8b"; exit 1; }

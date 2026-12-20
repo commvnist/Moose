@@ -24,6 +24,8 @@
 			remote_port delete
 			uri delete
 			user_agent delete
+			# The installer telling Caddy of a new file.
+			headers delete
 			# "write tcp <this machine>-><who asked>: broken pipe"
 			error regexp `->\S+` `->(left out):`
 		}

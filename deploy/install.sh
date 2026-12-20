@@ -498,9 +498,10 @@ pull() { # pull <compose|compose_next> [--policy missing]
 # ---- Running it ----
 
 start_stack() {
-    compose up -d >> "$LOG" 2>&1 \
+    caddy_first \
+        && compose up -d >> "$LOG" 2>&1 \
         && wait_healthy \
-        && use_file caddy Caddyfile /etc/caddy/Caddyfile \
+        && use_caddyfile \
         && use_file livekit livekit.yaml /etc/livekit.yaml
 }
 
@@ -523,6 +524,28 @@ wait_healthy() {
 count_restarts() {
     compose ps -aq 2>/dev/null | xargs -r docker inspect -f '{{.RestartCount}}' 2>/dev/null \
         | awk '{ n += $1 } END { print n + 0 }'
+}
+
+# A Caddy that runs takes its new files before the server is replaced, and
+# then holds people's requests for the moment the server is away. In the
+# other order some of them fail.
+caddy_first() {
+    local c
+    c="$(container caddy)"
+    [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
+    compose up -d --wait --wait-timeout 60 --no-deps caddy >> "$LOG" 2>&1 && use_caddyfile
+}
+
+# Caddy takes a new file while it runs, so nobody is turned away. Its
+# container goes on holding the one it started with, so that one doesn't
+# say what Caddy runs from; telling Caddy again what it has changes nothing.
+use_caddyfile() {
+    compose exec -T caddy caddy reload --config - --adapter caddyfile < "$DIR/Caddyfile" >> "$LOG" 2>&1 && return 0
+    # One that runs goes on as it was, rather than stop on a file it refuses.
+    if compose exec -T caddy true 2>/dev/null; then
+        compose exec -T caddy caddy adapt --config - --adapter caddyfile < "$DIR/Caddyfile" 2>> "$LOG" >/dev/null || return 1
+    fi
+    use_file caddy Caddyfile /etc/caddy/Caddyfile
 }
 
 # Compose starts a container again when compose.yaml changes, not when a
