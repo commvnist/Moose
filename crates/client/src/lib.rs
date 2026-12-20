@@ -163,7 +163,7 @@ fn change_refused(e: &EntryError) -> String {
     match e {
         EntryError::NotPermitted => "You don't have permission to do that.".into(),
         EntryError::OpensChannel => {
-            "That would change who can see the channel, which needs the Manage Roles permission."
+            "That would change who can see the channel, which needs the “Manage roles” permission."
                 .into()
         }
         EntryError::Hierarchy => {

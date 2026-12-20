@@ -243,7 +243,7 @@ export function RemoveDialog({
                         {ban
                           ? `Nobody can join by ${made.length === 1 ? "it" : "them"} while they are banned. This keeps it so if they are unbanned.`
                           : `Otherwise anyone who has ${made.length === 1 ? "it" : "them"} can still join, them included.`}
-                        {!mayCancel && " Cancelling needs the Manage Server permission."}
+                        {!mayCancel && " Cancelling needs the “Manage community” permission."}
                       </small>
                     </span>
                   </label>
@@ -261,7 +261,7 @@ export function RemoveDialog({
                       <small className="muted">
                         They know it, so they could use it again{ban ? " with a new account" : ""}.
                         {others > 0 && ` ${people(others)} who joined by it stay. To invite others, make a new link.`}
-                        {!mayCancel && " Cancelling needs the Manage Server permission."}
+                        {!mayCancel && " Cancelling needs the “Manage community” permission."}
                       </small>
                     </span>
                   </label>

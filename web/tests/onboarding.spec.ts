@@ -1294,10 +1294,8 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Permissions", exact: true }).click();
     await owner.getByRole("checkbox", { name: /Private channel/ }).check();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toHaveCount(0, { timeout: 30_000 });
-    await owner.getByRole("button", { name: "Add role…" }).click();
-    await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
-    await owner.getByRole("button", { name: "Add role", exact: true }).click();
-    await owner.getByRole("radiogroup", { name: "View channels for Moderator" }).getByText("Allow").click();
+    await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
+    await owner.getByRole("button", { name: "Add", exact: true }).click();
     await screen(owner, "6-channel-permissions");
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toBeVisible({ timeout: 30_000 });
@@ -1310,9 +1308,9 @@ test.describe.serial("a community from its setup link", () => {
     // leaves them out.
     await owner.getByRole("button", { name: "Edit #chess" }).click();
     await owner.getByRole("button", { name: "Permissions", exact: true }).click();
-    await owner.getByRole("button", { name: "Add role…" }).click();
-    await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
-    await owner.getByRole("button", { name: "Add role", exact: true }).click();
+    await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
+    await owner.getByRole("button", { name: "Add", exact: true }).click();
+    await owner.getByRole("button", { name: "Permissions of Moderator" }).click();
     await owner.getByRole("radiogroup", { name: "View channels for Moderator" }).getByText("Deny").click();
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "chess", exact: true })).toHaveCount(0, { timeout: 30_000 });
@@ -1322,13 +1320,13 @@ test.describe.serial("a community from its setup link", () => {
 
     // Erin may kick now, but not the owner.
     await erin.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Ada/ }).click();
-    await expect(erin.getByRole("button", { name: "Remove", exact: true })).toHaveCount(0);
+    await expect(erin.getByRole("button", { name: "Remove…" })).toHaveCount(0);
     await erin.getByRole("button", { name: "Close" }).click();
 
     // The owner removes the second Erin.
     await members.locator('button[title^="erin"]:not([title="erin@localhost"])').click();
-    await owner.getByRole("button", { name: "Remove", exact: true }).click();
-    await agree(owner);
+    await owner.getByRole("button", { name: "Remove…" }).click();
+    await owner.getByRole("dialog", { name: /^Remove or ban/ }).getByRole("button", { name: "Remove", exact: true }).click();
     await expect(members.locator("button.member")).toHaveCount(2, { timeout: 30_000 });
     await expect(sam.getByRole("heading", { name: "You're no longer in Book club" })).toBeVisible({ timeout: 30_000 });
 
@@ -2519,15 +2517,12 @@ test.describe.serial("a community from its setup link", () => {
     const connect = async (setting: "Deny" | "Default") => {
       await owner.getByRole("button", { name: "Edit Lounge" }).click();
       await owner.getByRole("button", { name: "Permissions", exact: true }).click();
-      const subjects = owner.getByRole("region", { name: "Permissions by role and member" });
       if (setting === "Deny") {
-        await subjects.getByRole("button", { name: "Add role…" }).click();
-        await subjects.getByLabel("Role to add").selectOption({ label: "Moderator" });
-        await subjects.getByRole("button", { name: "Add role", exact: true }).click();
-      } else {
-        await subjects.getByRole("button", { name: "Moderator" }).click();
+        await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
+        await owner.getByRole("button", { name: "Add", exact: true }).click();
       }
-      await subjects.getByRole("radiogroup", { name: "Join calls for Moderator" }).getByText(setting).click();
+      await owner.getByRole("button", { name: "Permissions of Moderator" }).click();
+      await owner.getByRole("radiogroup", { name: "Join calls for Moderator" }).getByText(setting).click();
       await owner.getByRole("button", { name: "Close" }).click();
     };
     await connect("Deny");

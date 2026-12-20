@@ -1,5 +1,6 @@
-// Managing a community: channels and categories, roles, members, channel
-// permissions, bans and the audit log. Invites are in Invites.tsx. Every change goes to the
+// Managing a community: channels and categories, roles, members,
+// bans and the audit log. Who sees a channel is in Access.tsx, invites are
+// in Invites.tsx. Every change goes to the
 // worker as an action; the worker signs it and the community applies it
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
@@ -7,11 +8,12 @@
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import { full, time } from "./dates";
 import { Client } from "./client";
+import { Access } from "./Access";
 import { CopyLink, Invites } from "./Invites";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
-import { P, permissionWords } from "./permissions";
+import { P, PERMISSIONS } from "./permissions";
 import { Add } from "./ui/Add";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
@@ -29,7 +31,6 @@ import type {
   Channel,
   CommunityCopies,
   Member,
-  Overwrite,
   Role,
   Screen,
   Verification,
@@ -58,7 +59,7 @@ export function act(client: Client, action: Action) {
 /// edits each build on the one before instead of on what was last applied.
 /// A refused change (`failures` grows) drops what was shown back to
 /// `value`.
-function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
+export function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
   const seen = JSON.stringify([value, failures]);
   const [state, setState] = useState({ value, seen });
   if (state.seen !== seen) {
@@ -337,12 +338,6 @@ export function ChannelSettings({
   // so saving never puts back what someone else changed meanwhile.
   const [draft, setDraft] = useState<Partial<Pick<Channel, "name" | "topic" | "category" | "slowmode">>>({});
   const { name, topic, category, slowmode } = { ...channel, ...draft };
-  const everyone = community.roles.find((r) => r.everyone);
-  const everyoneOverwrite = channel.overwrites.find((o) => o.role === everyone?.id);
-  const [isPrivate, setShownPrivate] = useLocal(
-    everyoneOverwrite ? (BigInt(everyoneOverwrite.deny) & P.viewChannel) !== 0n : false,
-    screen.failures,
-  );
   // Its place among the channels of the category chosen: until one is
   // picked, where its position puts it.
   const siblings = byPosition(community.channels.filter((c) => c.category === category || c.id === channel.id));
@@ -375,28 +370,6 @@ export function ChannelSettings({
     }
     setDraft({});
     setChosen(null);
-  }
-
-  async function setPrivate(on: boolean) {
-    if (!everyone) return;
-    setShownPrivate(on);
-    const allow = BigInt(everyoneOverwrite?.allow ?? 0) & ~P.viewChannel;
-    const deny = on
-      ? BigInt(everyoneOverwrite?.deny ?? 0) | P.viewChannel
-      : BigInt(everyoneOverwrite?.deny ?? 0) & ~P.viewChannel;
-    // Whoever makes a channel private keeps seeing it, unless they could
-    // anyway.
-    if (on && !can(community.permissions, P.administrator)) {
-      const mine = channel.overwrites.find((o) => o.member === screen.view?.me);
-      await act(client, {
-        kind: "setOverwrite",
-        channel: channel.id,
-        member: screen.view!.me,
-        allow: Number(BigInt(mine?.allow ?? 0) | P.viewChannel),
-        deny: Number(BigInt(mine?.deny ?? 0) & ~P.viewChannel),
-      });
-    }
-    await act(client, { kind: "setOverwrite", channel: channel.id, role: everyone.id, allow: Number(allow), deny: Number(deny) });
   }
 
   const form = useId();
@@ -474,145 +447,13 @@ export function ChannelSettings({
       </div>
     </>
   );
-  const permissions = (
-    <>
-      {channel.synced && (
-        <p className="muted">
-          This channel follows its category's permissions. Changing them here gives it its own, starting from the category's.
-        </p>
-      )}
-      <label className="toggle">
-        <input type="checkbox" checked={isPrivate} onChange={(e) => void setPrivate(e.target.checked)} />
-        <span>
-          <strong>Private channel</strong>
-          <small className="muted">Only the roles and members you allow below can see it.</small>
-        </span>
-      </label>
-      <Told fresh notice={screen.notice} />
-      <Overwrites client={client} screen={screen} community={community} channel={channel} />
-    </>
-  );
   const sections: Section[] = [];
   if (can(community.permissions, P.manageChannels)) sections.push({ id: "overview", name: "Overview", body: overview });
-  if (can(community.permissions, P.manageRoles)) sections.push({ id: "permissions", name: "Permissions", body: permissions });
+  if (can(community.permissions, P.manageRoles)) sections.push({ id: "permissions", name: "Permissions", body: <Access {...{ client, screen, community, channel }} /> });
   return <SettingsSurface title={`${voice ? "" : "#"}${channel.name}`} sections={sections} onClose={onClose} />;
 }
 
-type Setting = "allow" | "inherit" | "deny";
-
-function Overwrites({ client, screen, community, channel }: { client: Client; screen: Screen; community: Community; channel: Channel }) {
-  const [subjects, setSubjects] = useLocal(channel.overwrites, screen.failures);
-  const [adding, setAdding] = useState("");
-  const names = community.permissionNames.filter((p) => p.channel).map((p) => ({ value: p.value, ...permissionWords(p) }));
-  const missing = community.roles.filter((r) => !subjects.some((o) => o.role === r.id));
-  const [open, setOpen] = useState<string | null>(null);
-
-  function subjectName(o: Overwrite): string {
-    if (o.role !== undefined) return roleName(community.roles.find((r) => r.id === o.role));
-    const m = community.members.find((x) => x.id === o.member);
-    return m ? m.nickname || m.name : "A former member";
-  }
-
-  function key(o: Overwrite) {
-    return o.role !== undefined ? `r${o.role}` : `m${o.member}`;
-  }
-
-  function set(o: Overwrite, bit: bigint, to: Setting) {
-    let allow = BigInt(o.allow) & ~bit;
-    let deny = BigInt(o.deny) & ~bit;
-    if (to === "allow") allow |= bit;
-    if (to === "deny") deny |= bit;
-    setSubjects(subjects.map((x) => (key(x) === key(o) ? { ...x, allow: Number(allow), deny: Number(deny) } : x)));
-    void act(client, {
-      kind: "setOverwrite",
-      channel: channel.id,
-      ...(o.role !== undefined ? { role: o.role } : { member: o.member }),
-      allow: Number(allow),
-      deny: Number(deny),
-    });
-  }
-
-  return (
-    <section className="overwrites" aria-label="Permissions by role and member">
-      <ul className="subjects">
-        {subjects.map((o) => (
-          <li key={key(o)}>
-            <button className="subject" aria-expanded={open === key(o)} onClick={() => setOpen(open === key(o) ? null : key(o))}>
-              {subjectName(o)}
-            </button>
-            {open === key(o) && (
-              <table className="tristate">
-                <tbody>
-                  {names.map(({ value, name, about }) => {
-                    const bit = BigInt(value);
-                    const current: Setting =
-                      (BigInt(o.allow) & bit) !== 0n ? "allow" : (BigInt(o.deny) & bit) !== 0n ? "deny" : "inherit";
-                    return (
-                      <tr key={value}>
-                        <th scope="row">
-                          {name}
-                          {about && <small className="muted">{about}</small>}
-                        </th>
-                        <td>
-                          <div role="radiogroup" aria-label={`${name} for ${subjectName(o)}`} className="segmented">
-                            {(["deny", "inherit", "allow"] as Setting[]).map((s) => (
-                              <label key={s} className={current === s ? `on ${s}` : s}>
-                                <input
-                                  type="radio"
-                                  name={`${key(o)}-${value}`}
-                                  checked={current === s}
-                                  onChange={() => set(o, bit, s)}
-                                />
-                                {s === "allow" ? "Allow" : s === "deny" ? "Deny" : "Default"}
-                              </label>
-                            ))}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </li>
-        ))}
-      </ul>
-      {missing.length > 0 && (
-        <Add what="Add role…" empty={subjects.length === 0 && "Everyone has their roles' permissions here."}>
-          {(close) => (
-            <form
-              className="stack"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const role = Number(adding) || missing[0].id;
-                setAdding("");
-                setOpen(`r${role}`);
-                // An overwrite that changes nothing isn't kept, so the role
-                // is listed here until one of its settings is chosen.
-                setSubjects([...subjects, { role, allow: 0, deny: 0 }]);
-                close();
-              }}
-            >
-              <label>
-                <span>Role to add</span>
-                <select value={adding || missing[0].id} onChange={(e) => setAdding(e.target.value)}>
-                  {missing.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {roleName(r)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <FormEnd action="Add role" onCancel={close} />
-            </form>
-          )}
-        </Add>
-      )}
-    </section>
-  );
-}
-
-function roleName(r: Role | undefined): string {
+export function roleName(r: Role | undefined): string {
   if (!r) return "A deleted role";
   return r.everyone ? "@everyone" : r.name;
 }
@@ -1056,7 +897,7 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
         </Add>
       </div>
       <div className="role-editor">
-        {role ? <RoleEditor key={role.id} client={client} screen={screen} community={community} role={role} /> : <p className="muted">Pick a role.</p>}
+        {role ? <RoleEditor key={role.id} client={client} screen={screen} role={role} /> : <p className="muted">Pick a role.</p>}
       </div>
     </div>
   );
@@ -1067,7 +908,7 @@ function colorOf(color: number): string {
   return color ? `#${color.toString(16).padStart(6, "0")}` : "#99aab5";
 }
 
-function RoleEditor({ client, screen, community, role }: { client: Client; screen: Screen; community: Community; role: Role }) {
+function RoleEditor({ client, screen, role }: { client: Client; screen: Screen; role: Role }) {
   const [permissions, setPermissions] = useLocal(role.permissions, screen.failures);
   const [hoist, setHoist] = useLocal(role.hoist, screen.failures);
   const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
@@ -1075,13 +916,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
   const [draft, setDraft] = useState<{ name?: string; color?: string }>({});
   const before = { name: role.name, color: colorOf(role.color) };
   const { name, color } = { ...before, ...draft };
-  const groups: [string, (bit: bigint) => boolean][] = [
-    ["General", (b) => b < 1n << 16n],
-    ["Text", (b) => b >= 1n << 16n && b < 1n << 32n],
-    ["Voice", (b) => b >= 1n << 32n],
-  ];
-  function toggle(value: number, on: boolean) {
-    const bit = BigInt(value);
+  function toggle(bit: bigint, on: boolean) {
     const next = Number(on ? BigInt(permissions) | bit : BigInt(permissions) & ~bit);
     setPermissions(next);
     void act(client, { kind: "editRole", role: role.id, permissions: next });
@@ -1142,28 +977,23 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
       <Told fresh notice={screen.notice} />
       <p className="muted">A permission applies as soon as it is switched.</p>
-      {groups.map(([title, inGroup]) => (
-        <fieldset key={title} className="switches">
-          <legend>{title}</legend>
-          {community.permissionNames
-            .filter((p) => inGroup(BigInt(p.value)))
-            .map((p) => {
-              const { name, about } = permissionWords(p);
-              return (
-                <label key={p.value} className="toggle">
-                  <input
-                    type="checkbox"
-                    aria-label={name}
-                    checked={(BigInt(permissions) & BigInt(p.value)) !== 0n}
-                    onChange={(e) => toggle(p.value, e.target.checked)}
-                  />
-                  <span>
-                    {name}
-                    {about && <small className="muted">{about}</small>}
-                  </span>
-                </label>
-              );
-            })}
+      {(["General", "Text", "Voice"] as const).map((group) => (
+        <fieldset key={group} className="switches">
+          <legend>{group}</legend>
+          {PERMISSIONS.filter((p) => p.group === group).map((p) => (
+            <label key={p.name} className="toggle">
+              <input
+                type="checkbox"
+                aria-label={p.name}
+                checked={(BigInt(permissions) & p.bit) !== 0n}
+                onChange={(e) => toggle(p.bit, e.target.checked)}
+              />
+              <span>
+                {p.name}
+                <small className="muted line">{p.about}</small>
+              </span>
+            </label>
+          ))}
         </fieldset>
       ))}
       {!role.everyone && (

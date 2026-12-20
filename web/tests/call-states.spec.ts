@@ -27,7 +27,7 @@ const channel = {
 const community = {
   name: "", root: "", channels: [channel], categories: [], members: [member(ME, "Ben"), member(ANA, "Ana")], roles: [], bans: [], invited: [],
   replicasOnHomes: false, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0,
-  permissions: 0, permissionNames: [], webhooks: [],
+  permissions: 0, webhooks: [],
 };
 
 const view = { me: ME, member: true, removed: false, reading: false, community };

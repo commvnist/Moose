@@ -11547,3 +11547,38 @@ async fn a_text_deleted_on_one_device_is_not_kept_to_send_again_on_another() {
     alongside(&mut phone, laptop.until(|e| deletes(e, &text))).await;
     assert_eq!(kept(&laptop), 0);
 }
+
+#[tokio::test]
+async fn a_member_let_back_into_a_channel_reads_what_was_said_meanwhile() {
+    let (server, owner, mut owner_peer, mut bob_peer, _) = with_bob().await;
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let create = Change::CreateChannel(pb::CreateChannel {
+        name: "plans".into(),
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, create).await;
+    let plans = admin.submit(entry).await.unwrap().sequence;
+    tokio::join!(owner_peer.ready(plans), bob_peer.ready(plans));
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let everyone = comvoip_core::community::EVERYONE;
+    let bob = bob_peer.engine.identity().to_vec();
+    let overwrite = |subject, allow, deny| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(plans)),
+            subject: Some(subject),
+            allow,
+            deny,
+        })
+    };
+    let hide = overwrite(pb::set_overwrite::Subject::Role(everyone), 0, view);
+    let entry = admin.entry(&owner.identity, hide).await;
+    let hidden = admin.submit(entry).await.unwrap().sequence;
+    alongside(&mut bob_peer, owner_peer.at_head(hidden)).await;
+    alongside(&mut bob_peer, owner_peer.send(plans, "without bob")).await;
+
+    let show = overwrite(pb::set_overwrite::Subject::Member(bob), view, 0);
+    let entry = admin.entry(&owner.identity, show).await;
+    admin.submit(entry).await.unwrap();
+    let got = alongside(&mut owner_peer, bob_peer.text(plans, "without bob")).await;
+    assert!(got.history);
+}

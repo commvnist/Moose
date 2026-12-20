@@ -2159,10 +2159,10 @@ impl Session {
     /// callStarted: Unix ms the call was seen to begin, or null}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
     /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
-    /// permissions (this member's, across the community),
-    /// permissionNames}}`; `community` is null before the log loads.
+    /// permissions (this member's, across the community)}}`; `community` is
+    /// null before the log loads.
     /// `viewers` are the members who may view the channel. See [`manage`]
-    /// for roles, overwrites and permission names.
+    /// for roles and overwrites.
     pub fn view(&self, now_ms: f64) -> String {
         let me = self.engine.identity();
         // Names as members see them: sealed names opened with the names
@@ -2296,7 +2296,6 @@ impl Session {
                 // stand while servers keep copies of a community.
                 "revealingInvites": c.revealing_invites(now).len(),
                 "permissions": c.base_permissions(&me).0,
-                "permissionNames": manage::permission_names(),
                 "webhooks": manage::webhooks(c),
             })
         });

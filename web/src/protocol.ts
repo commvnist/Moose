@@ -704,8 +704,6 @@ export interface View {
     revealingInvites: number;
     /// This member's permissions across the community.
     permissions: number;
-    /// `channel`: one overwrites can change.
-    permissionNames: { value: number; name: string; channel: boolean }[];
     webhooks: Webhook[];
   } | null;
 }

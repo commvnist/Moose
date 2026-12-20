@@ -87,7 +87,7 @@ then waiting twice as long each time, up to 30 seconds.
 
 ## Webhooks
 
-A member with Manage Channels and Send Messages in a channel opens
+A member with Manage channels and Send messages in a channel opens
 **Community settings > Webhooks**, names the webhook and picks its channel,
 and copies its URL, which is shown only then. Anyone with the URL can
 post:

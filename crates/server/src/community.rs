@@ -390,7 +390,7 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
         EntryError::NotPermitted | EntryError::Hierarchy => ApiError::not_permitted(),
         EntryError::OpensChannel => ApiError::new(
             ErrorCode::NotPermitted,
-            "That would change who can see the channel, which needs the Manage Roles permission.",
+            "That would change who can see the channel, which needs the “Manage roles” permission.",
         ),
         EntryError::Invalid("banned") => ApiError::banned(),
         EntryError::Invalid("the invite is no longer valid") => ApiError::new(

@@ -518,17 +518,6 @@ pub fn overwrites(c: &Community, channel: u64) -> Vec<Value> {
         .collect()
 }
 
-/// Every permission with the name the app shows: `[{value, name,
-/// channel}]`, `channel` true for those overwrites can change.
-pub fn permission_names() -> Vec<Value> {
-    Permissions::NAMED
-        .iter()
-        .map(|(p, name)| {
-            json!({"value": p.0, "name": name, "channel": Permissions::CHANNEL.contains(*p)})
-        })
-        .collect()
-}
-
 /// The identity key a bot card's document names.
 fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
     let card = pb::BotCard::decode(card?.body.as_slice()).ok()?;
