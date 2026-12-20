@@ -1,6 +1,6 @@
 // A call coming in, wherever the app is.
 
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { RING_MS } from "../call";
 import { PhoneIcon, PhoneOffIcon } from "../icons";
 import type { ConversationTab } from "../protocol";
@@ -8,12 +8,57 @@ import { client } from "../session";
 import { startRing } from "../sounds";
 import { Avatar } from "../ui/Avatar";
 import { calls, setRings, useCall } from "./live";
+import { useView } from "./view";
 import "../calls.css";
+
+/// Keeps the card above what people press while it shows: what stands below
+/// a log (the composer, with what is attached or replied to) and a call's
+/// controls. The card alone moves.
+function useClear() {
+  const card = useRef<HTMLElement>(null);
+  // A call that fills the window brings its controls to the foot of it.
+  useView();
+  // After every render, since the app may have opened another page.
+  useLayoutEffect(() => {
+    const at = card.current;
+    if (!at) return;
+    const logs = [...document.querySelectorAll(".messages")];
+    const controls = [...document.querySelectorAll(".stage-foot")];
+    const place = () => {
+      const own = at.getBoundingClientRect();
+      let top = innerHeight;
+      const clear = (e: Element | undefined) => {
+        const r = e?.getBoundingClientRect();
+        if (r && r.height > 0 && r.left < own.right && r.right > own.left) top = Math.min(top, r.top);
+      };
+      for (const log of logs) {
+        let below = log.nextElementSibling;
+        while (below && below.getBoundingClientRect().height === 0) below = below.nextElementSibling;
+        clear(below ?? undefined);
+      }
+      controls.forEach(clear);
+      // On a screen too low for both, the whole card shows.
+      const room = innerHeight - own.height - 2 * parseFloat(getComputedStyle(at).right);
+      at.style.setProperty("--clear", `${Math.max(0, Math.min(innerHeight - top, room))}px`);
+    };
+    place();
+    // A log gives way to whatever grows below it.
+    const size = new ResizeObserver(place);
+    for (const e of [...logs, ...controls]) size.observe(e);
+    addEventListener("resize", place);
+    return () => {
+      size.disconnect();
+      removeEventListener("resize", place);
+    };
+  });
+  return card;
+}
 
 /// A conversation's call rings for a minute after it starts, until this
 /// account joins it on any device or declines it: a direct call on any
 /// device, a group's here.
 export function Ringing({ conversations }: { conversations: ConversationTab[] }) {
+  const card = useClear();
   const live = useCall((v) => v.call?.where);
   const liveTitle = useCall((v) => v.call?.title);
   // Calls that no longer ring here, by conversation and start.
@@ -93,7 +138,7 @@ export function Ringing({ conversations }: { conversations: ConversationTab[] })
     // Not a modal dialog: it takes no focus from what the person is typing.
     <>
       {announce}
-      <section className="ringing" role="region" aria-label="Incoming call">
+      <section ref={card} className="ringing" role="region" aria-label="Incoming call">
         <div className="ringing-who">
           <Avatar name={c.kind === "group" ? c.name : caller} of={c.kind === "group" ? c.key : call.address} size="large" />
           <div>

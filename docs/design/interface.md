@@ -175,6 +175,8 @@ A call that ended by itself stays in the bar until it is closed or another start
 
 **One place at a time offers to call or join.** While the bar offers the way back to a conversation's call, its header shows no "Call" or "Join" and its log no "Call back"; while a call rings, its card alone offers to answer. A call under way is joined from the header. Otherwise the newest line of a call offers to call back; older ones are history. A line is as high with its button as without.
 
+**A ringing call's card keeps clear of what is being done.** It stands above the composer, or above a call's controls where those fill the window, by the gap it has from the window's edge, and follows them as they grow. It takes no focus and moves nothing else.
+
 **What was shown before a drop stays off after it.** When a call comes back by itself, the bar says that the camera or the shared screen is off, with one press to turn it on again. Neither starts by itself.
 
 **A call nobody answered leaves a line in its conversation**, which counts as unread for those it rang for. It is an ordinary encrypted message marked as a call's (`Text.call`), so a server can't tell it from any other, and an app that doesn't know the mark shows its words. The caller's app sends it, so none is left if that app is closed while it rings. Someone who declines a direct call tells its caller the same way; declining a group's only stops the ring.

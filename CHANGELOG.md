@@ -81,6 +81,7 @@ doesn't exist.
 - A panel of emoji, or of a person in a call, no longer opens past the
   window's edge.
 - A call left within its first minute no longer rings the person who left.
+- An incoming call no longer covers the message box and its "Send" button.
 
 ## [0.6.0] - 2026-12-20
 

@@ -803,21 +803,29 @@ button.primary.accept {
   }
 }
 
+/* Above the composer, whose height it is told (Ringing.tsx). */
 .ringing {
   position: fixed;
   right: var(--space-16);
-  bottom: var(--space-16);
+  bottom: calc(var(--space-16) + var(--clear, 0px));
   z-index: 50;
   display: flex;
   flex-direction: column;
   gap: var(--space-12);
   width: min(20rem, calc(100vw - var(--space-32)));
+  max-height: calc(100dvh - var(--space-32));
+  overflow: auto;
   padding: var(--space-16);
   background: var(--raised);
   border: 1px solid var(--line);
   border-radius: var(--corner-12);
   box-shadow: var(--shadow-overlay);
   visibility: visible;
+}
+
+/* Whom a message names is picked over the card. */
+.composer .mention-picker {
+  z-index: 51;
 }
 
 .ringing-who {
