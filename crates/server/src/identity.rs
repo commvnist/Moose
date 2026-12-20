@@ -126,8 +126,16 @@ pub async fn accept_document(
     });
     let mut known = match (known, &stored) {
         (Some(mut k), Some(s)) => {
-            // Either may be newer; the community's view pins the recovery key.
+            // Either may be newer; the community's view pins the recovery
+            // key, except an account's here: its own document does, since
+            // anyone with the identity key could join naming another.
             let _ = k.offer_document(s);
+            let held =
+                identity::verify_document(s).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+            if !k.follows_from(&held) && holds_account(pool, &held.identity_key).await? {
+                k = KnownIdentity::first_seen(s)
+                    .map_err(|e| ServerError::Corrupt(e.to_string()))?;
+            }
             k
         }
         (Some(k), None) => k,
@@ -181,6 +189,16 @@ pub async fn accept_document(
         changed = Some(signed);
     }
     Ok((newest, changed))
+}
+
+/// Whether an account here has this identity key.
+async fn holds_account(pool: &PgPool, identity_key: &PublicKey) -> Result<bool, ServerError> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+            .bind(identity_key.as_bytes().as_slice())
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 pub(crate) async fn stored_document(

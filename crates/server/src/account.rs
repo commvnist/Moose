@@ -959,6 +959,10 @@ async fn name_taken(
 /// beside the old one under another name. That happens once: an identity
 /// with two accounts left behind is refused a third.
 ///
+/// An account counts as the identity's only if the recovery key its own
+/// document names signed the change away from its key. Any other is passed
+/// over, as a stranger's.
+///
 /// An account the identity's current key holds is refused, whatever
 /// document anyone presents: the identity key alone never replaces an
 /// account's way in (a stolen device holds it), so moving back there is
@@ -984,20 +988,31 @@ async fn moving_from(
             "You already have an account here. Sign in to it instead.",
         ));
     }
-    let Some((name, key)) = held.first() else {
+    // The log pins the recovery key a member joined with, which only the
+    // identity key vouched for. The account's own document says whose
+    // recovery key may move it.
+    let mut earlier = Vec::new();
+    for (name, key) in held {
+        let stored: Vec<u8> = sqlx::query_scalar(
+            "SELECT document FROM identities WHERE identity_key = $1 FOR UPDATE",
+        )
+        .bind(&key)
+        .fetch_one(&mut *conn)
+        .await?;
+        let corrupt = |e: &dyn std::fmt::Display| ServerError::Corrupt(e.to_string());
+        let stored = Signed::decode(stored.as_slice()).map_err(|e| corrupt(&e))?;
+        let stored = identity::verify_document(&stored).map_err(|e| corrupt(&e))?;
+        if known.follows_from(&stored) {
+            earlier.push((name, stored));
+        }
+    }
+    let Some((name, document)) = earlier.first() else {
         return Ok(None);
     };
-    let stored: String =
-        sqlx::query_scalar("SELECT address FROM identities WHERE identity_key = $1 FOR UPDATE")
-            .bind(key)
-            .fetch_one(&mut *conn)
-            .await?;
-    let stored =
-        address::Address::parse(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    if *stored.host() != app.config.domain {
+    if *document.address.host() != app.config.domain {
         return Ok(Some(name.clone()));
     }
-    if held.len() > 1 {
+    if earlier.len() > 1 {
         return Err(refused(
             "You already have two accounts here from before your keys changed. Sign in to one of them instead.",
         ));
