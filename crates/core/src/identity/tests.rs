@@ -754,6 +754,15 @@ fn what_is_known_follows_only_from_a_document_whose_recovery_key_signed_it() {
     let statement = sign_rotation(&theirs, f.identity.public(), new_identity.public(), 12);
     known.offer_rotation(&statement).unwrap();
     assert!(!known.follows_from(&verify_document(&first).unwrap()));
+
+    // Nor does it once that key has named the first one: what counts is
+    // the key that signed the rotation, not the one in use since.
+    let back = sign_recovery_change(&theirs, new_identity.public(), f.recovery.public(), 13);
+    assert_eq!(
+        known.offer_recovery_change(&back),
+        Ok(Change::RecoveryChanged)
+    );
+    assert!(!known.follows_from(&verify_document(&first).unwrap()));
 }
 
 #[test]
