@@ -5769,7 +5769,16 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     await other.getByRole("button", { name: "Forgot your PIN?" }).click();
     await expect(other.getByRole("heading", { name: "Erase this device?" })).toBeVisible();
     await screen(other, "lock-2-erase");
-    await other.getByRole("button", { name: "Erase and sign in again" }).click();
+    // Erasing is offered only once the home is seen to have the account.
+    const erase = other.getByRole("button", { name: "Erase and sign in again" });
+    await other.getByLabel("Your name here").fill("nobody");
+    await other.getByRole("button", { name: "Look for my account" }).click();
+    await expect(other.getByRole("alert")).toContainText("no account named nobody");
+    await expect(erase).toHaveCount(0);
+    await other.getByRole("button", { name: "Try another name" }).click();
+    await other.getByLabel("Your name here").fill("lou");
+    await other.getByRole("button", { name: "Look for my account" }).click();
+    await erase.click();
     await expect(other.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     expect((await storeShape(other)).keys.filter((k) => k !== "key")).toEqual([]);
     expect(await keptMessages(other)).toBe(0);
@@ -6442,6 +6451,9 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     });
     await expect(page.getByRole("button", { name: "Back" })).toHaveCount(0);
     await screen(page, "lock-remote-gone");
+    const name = execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT name FROM home_accounts"]).toString().trim();
+    await page.getByLabel("Your name here").fill(name);
+    await page.getByRole("button", { name: "Look for my account" }).click();
     await page.getByRole("button", { name: "Erase and sign in again" }).click();
     await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     expect(await keptMessages(page)).toBe(0);

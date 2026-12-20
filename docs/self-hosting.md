@@ -229,11 +229,15 @@ press "Make it again…", and not to clear its data before.** Their account is
 gone from the server, with its password and passkeys, and its keys are only on
 their devices. They choose a new password, and their name, friends, servers
 and conversations come back from the device. On their other devices they then
-press "Sign in again…" and use that password.
+press "Sign in again…" and use that password. If someone took the name
+meanwhile, the account gets a number after it, and the app shows the new
+name. The same goes for someone who changed their keys after the backup.
 
 A device whose "Remote wipe" was turned on, or whose PIN was changed with it
 on, after the backup can't be unlocked any more: half of what opens it was on
-the server. Taking the restore back is the only way to open it.
+the server. Taking the restore back opens it again. Tell people not to erase
+such a device or clear its data before: it may hold the only copy of their
+account.
 
 A bot built from the Rust crate of a version before 0.7.0 can stay silent
 after a restore until you build it again.

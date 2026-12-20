@@ -179,8 +179,12 @@ export type Request =
     }
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
   /// Makes this device's account again, with the same keys, at a home that
-  /// went back to before it was made.
+  /// went back to before it was made. Answers its new address where its
+  /// name was taken.
   | { op: "signUpAgain"; password: string }
+  /// Whether this home has an account of that name, asked before a locked
+  /// device, which can't say whose it is, is erased.
+  | { op: "hasAccount"; name: string }
   /// Moving home. The two pages' workers talk over a message channel whose
   /// ends the pages pass on, so the identity never reaches either page.
   /// On the page of the account's current home: hands the identity over on

@@ -7930,6 +7930,14 @@ async function serve(request: Request): Promise<unknown> {
       }
       return null;
     }
+    case "hasAccount": {
+      const typed = request.name.trim().toLowerCase();
+      const name = typed.endsWith(`@${location.hostname}`) ? typed.slice(0, typed.lastIndexOf("@")) : typed;
+      const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" }).catch(() => null);
+      if (response?.ok) return true;
+      if (response?.status === 404 || response?.status === 400) return false;
+      throw new Problem("Can't reach your server. Check your connection and try again.");
+    }
     case "eraseDevice": {
       for (const c of allConns()) close(c);
       saved = null;

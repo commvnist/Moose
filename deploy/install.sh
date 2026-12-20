@@ -1495,7 +1495,8 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
 
 # What goes by a restore, from the two databases side by side.
 say_what_goes() { # say_what_goes <folder>
-    local messages accounts log
+    local messages accounts log locked
+    locked="$(missing_from_backup device_locks id)"
     messages="$(missing_from_backup messages id)" accounts="$(missing_from_backup home_accounts name)" log="$(missing_from_backup governance_log "encode(hash, 'hex')")"
     say ""
     say "What will be gone from the server, since $(backup_time "$1"):"
@@ -1510,6 +1511,18 @@ say_what_goes() { # say_what_goes <folder>
         say "People's apps give the changes to communities and groups back by themselves"
         say "once they connect. The messages and accounts don't come back."
     fi
+    if [ "$accounts" != 0 ]; then
+        say ""
+        say "IMPORTANT: accounts that will then exist only on their owners' devices: $accounts."
+        say "Tell those people first not to clear the app's data or erase a device."
+    fi
+    if [ "$locked" != 0 ]; then
+        say ""
+        say "IMPORTANT: devices that can't be opened any more: $locked. Remote wipe was turned on"
+        say "or the PIN changed there since, and half of their key is only on the server."
+        say "Tell people not to erase them: taking the restore back opens them again."
+    fi
+    say ""
     say "You can take the restore back the same way."
     say ""
 }
@@ -1535,6 +1548,9 @@ say_apps_give_back() {
     say "saw them join has connected. If they also made their account here since, it is"
     say "gone from the server, and its keys are only on their device. Tell them not to"
     say "clear the app's data, and to open the app and press \"Make it again\"."
+    say "If an app says its device's data can't be opened, remote wipe was turned on or"
+    say "the PIN changed there since. Tell them not to erase it: taking this restore"
+    say "back opens it again."
 }
 
 say_restored() { # say_restored <folder>

@@ -678,8 +678,98 @@ type LockedInfo = Extract<InitReply, { locked: unknown }>["locked"];
 const WARN_TRIES = 5;
 const MAX_TRIES = 10;
 
+/// Erases a device that can't be opened, once its home is seen to have the
+/// account: this may be the only device that holds it, after the home was put
+/// back to a backup from before it was made.
+function EraseDevice({ why, title, onBack }: { why: string; title: string; onBack?: () => void }) {
+  const [name, setName] = useState("");
+  // Whether the home has an account `name`; null: not asked yet.
+  const [has, setHas] = useState<boolean | null>(null);
+  const { busy, error, run } = useRun();
+  const back = onBack && (
+    <button type="button" onClick={onBack} disabled={busy}>
+      Back
+    </button>
+  );
+  return (
+    <Centered>
+      <Logo />
+      <h1>{title}</h1>
+      <p className="muted">{why}</p>
+      {has === null ? (
+        <form
+          className="stack sign-in"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (name.trim()) void run(() => client.request<boolean>({ op: "hasAccount", name }).then(setHas));
+          }}
+        >
+          <p className="muted">
+            Don't clear this browser's data yet: your account may be only on this device. First see whether your server
+            has it.
+          </p>
+          <label>
+            <span>Your name here</span>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              autoComplete="username"
+              autoCapitalize="none"
+              spellCheck={false}
+              disabled={busy}
+            />
+          </label>
+          <div className="row">
+            {back}
+            <button type="submit" className="primary" disabled={busy || !name.trim()}>
+              {busy ? "Looking…" : "Look for my account"}
+            </button>
+          </div>
+        </form>
+      ) : has ? (
+        <>
+          <p className="muted">
+            Your server has an account named {name.trim()}. Before you erase anything, sign in to it in another browser
+            or on another device, to be sure it's yours. Then erasing this one loses only messages kept nowhere else and
+            a recovery key you haven't saved.
+          </p>
+          <div className="row">
+            {back}
+            <button
+              type="button"
+              className="danger"
+              disabled={busy}
+              onClick={() => void run(() => client.request({ op: "eraseDevice" }).then(() => location.reload()))}
+            >
+              {busy ? "Erasing…" : "Erase and sign in again"}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <Notice kind="error">
+            Your server has no account named {name.trim()}. Don't clear this browser's data: it may hold the only copy of
+            your account.
+          </Notice>
+          <p className="muted">
+            If your server was just put back to a backup, ask its owner to take that back. Then this device can be opened
+            as before.
+          </p>
+          <div className="row">
+            {back}
+            <button type="button" onClick={() => setHas(null)}>
+              Try another name
+            </button>
+          </div>
+        </>
+      )}
+      {error && <Notice kind="error">{error}</Notice>}
+    </Centered>
+  );
+}
+
 /// The screen a locked device opens on: its PIN or passphrase opens it;
-/// "Forgot your PIN?" erases it, after saying what is lost.
+/// "Forgot your PIN?" leads to erasing it.
 function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -789,42 +879,11 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   }
   if (forgot || gone) {
     return (
-      <Centered>
-        <Logo />
-        <h1>{gone ? "This device's data can't be opened" : "Erase this device?"}</h1>
-        <p className="muted">
-          {gone ?? `Without your ${noun}, nothing kept on this device can be opened.`} Erasing it lets you sign in
-          again: your account, friends and servers come back, but messages kept only on this device, and a recovery key
-          you haven't saved, are gone.
-        </p>
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <div className="row">
-          {!gone && (
-            <button type="button" onClick={() => setForgot(false)} disabled={busy}>
-              Back
-            </button>
-          )}
-          <button
-            type="button"
-            className="danger"
-            disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              client
-                .request({ op: "eraseDevice" })
-                .then(() => location.reload())
-                .catch((err: Error) => {
-                  setError(err.message);
-                  setBusy(false);
-                });
-            }}
-          >
-            {busy ? "Erasing…" : "Erase and sign in again"}
-          </button>
-        </div>
-      </Centered>
+      <EraseDevice
+        why={gone ?? `Without your ${noun}, nothing kept on this device can be opened.`}
+        title={gone ? "This device's data can't be opened" : "Erase this device?"}
+        onBack={gone ? undefined : () => setForgot(false)}
+      />
     );
   }
   return (

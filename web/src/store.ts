@@ -400,10 +400,11 @@ export class RemoteWrong extends Error {
 }
 
 /// The home holds no share for this device any more: it was removed from
-/// the account, or too many wrong proofs were tried.
+/// the account, too many wrong proofs were tried, or the home was put back to
+/// before this lock was set.
 export class LockGone extends Error {
   constructor() {
-    super("This device's data can't be opened. It was removed from your account, or too many wrong PINs were tried.");
+    super("This device's data can't be opened. It was removed from your account, too many wrong PINs were tried, or your server was put back to an older backup.");
   }
 }
 

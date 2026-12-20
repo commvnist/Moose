@@ -255,7 +255,11 @@ doesn't exist.
   erasing the device's data.
 - **An account lost by putting a server back isn't lost for good.** If it was
   made after the backup, the app offers "Make it again…" on a device that has
-  it: the same account and name, with its friends, servers and conversations.
+  it: the same account, with its friends, servers and conversations, and its
+  name unless someone took that meanwhile. Then the app shows the new one.
+- **A locked device that can't be opened no longer tells you to erase it.** It
+  may hold the only copy of your account. The app first asks your server
+  whether it has the account, and offers erasing only then.
 
 ### Upgrade and operation notes
 
