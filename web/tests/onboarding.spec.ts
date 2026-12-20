@@ -3,7 +3,7 @@
 // virtual authenticator.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
@@ -540,6 +540,33 @@ function writtenBytes(page: Page) {
   );
 }
 
+/// Keeps anything from being written to `store` of the page's database
+/// `name` until `letGo`, or until the page ends.
+function holdShut(page: Page, name: string, store: string) {
+  return page.evaluate(
+    ([name, store]) =>
+      new Promise<void>((held, fail) => {
+        const request = indexedDB.open(name);
+        request.onerror = () => fail(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const records = db.transaction(store, "readwrite").objectStore(store);
+          let shut = true;
+          Object.assign(globalThis, { __letGo: () => (shut = false) });
+          const hold = () => {
+            held();
+            if (shut) records.count().onsuccess = hold;
+            else db.close();
+          };
+          records.count().onsuccess = hold;
+        };
+      }),
+    [name, store],
+  );
+}
+
+const letGo = (page: Page) => page.evaluate(() => void (globalThis as unknown as { __letGo: () => void }).__letGo());
+
 /// How many messages the page's browser keeps (sealed) for `where`: a
 /// community's host, or a conversation's key; for every place without it.
 function keptMessages(page: Page, where?: string) {
@@ -610,6 +637,19 @@ function stop(server: ChildProcess, signal: NodeJS.Signals = "SIGTERM") {
     server.once("exit", () => done());
     server.kill(signal);
   });
+}
+
+/// Serves the app's own files to the page while its server is stopped, as
+/// the service worker does, which these tests run without.
+function serveAppAlone(page: Page, origin: string) {
+  return page.context().route(
+    (url) => url.origin === origin,
+    (route) => {
+      const { pathname } = new URL(route.request().url());
+      const file = `dist${pathname === "/" ? "/index.html" : pathname}`;
+      return existsSync(file) ? route.fulfill({ path: file }) : route.abort("connectionrefused");
+    },
+  );
 }
 
 /// The document a server at `origin` serves for `name`, as base64, or the
@@ -1813,7 +1853,22 @@ test.describe.serial("a community from its setup link", () => {
     await group.getByLabel("Group name").fill("Weekend plans");
     await group.getByLabel("Bea").check();
     await screen(erin, "11a-start-group");
+    // The home keeps the invite until Bea's app has stored what it says.
+    const invited = bea.context().waitForEvent("response", {
+      predicate: async (r) => r.url().endsWith("/v1/inbox") && r.ok() && ((await r.json()) as { items: unknown[] }).items.length > 0,
+      timeout: 60_000,
+    });
+    const taken: string[] = [];
+    bea.context().on("request", (r) => {
+      if (r.method() === "DELETE" && r.url().includes("/v1/inbox/")) taken.push(r.url());
+    });
+    await holdShut(bea, "comvoip", "kv");
     await group.getByRole("button", { name: "Start group" }).click();
+    await invited;
+    await bea.waitForTimeout(1500);
+    expect(taken).toEqual([]);
+    await letGo(bea);
+    await expect.poll(() => taken.length, { timeout: 30_000 }).toBeGreaterThan(0);
     await expect(group).toHaveCount(0, { timeout: 30_000 });
     const erinGroupBox = erin.getByRole("textbox", { name: "Message Weekend plans" });
     await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Say hello!")).toBeVisible({
@@ -3416,6 +3471,9 @@ test.describe.serial("a community from its setup link", () => {
       await expect(moving.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move").first()).toBeVisible({
         timeout: 30_000,
       });
+      const oldMoss = `${domainM}:${portM}/${execFileSync("psql", [databaseUrl(dbM), "-tAc", "SELECT id FROM spaces WHERE kind = 2"]).toString().trim()}`;
+      // Shown before it is stored, and only her device has it from here on.
+      await expect.poll(() => keptMessages(moving, oldMoss), { timeout: 30_000 }).toBeGreaterThan(0);
       const reconnecting = moving.getByText(/^(You're offline\.|Connecting…)/);
       await expect(reconnecting).toHaveCount(0, { timeout: 30_000 });
       const skew = (ms: number) =>
@@ -3451,7 +3509,6 @@ test.describe.serial("a community from its setup link", () => {
         .toBe(2);
       // The old group stays listed, read-only, with what this device kept
       // of it, across a reload too.
-      const oldMoss = `${domainM}:${portM}/${execFileSync("psql", [databaseUrl(dbM), "-tAc", "SELECT id FROM spaces WHERE kind = 2"]).toString().trim()}`;
       const replaced = moving.getByRole("region", { name: "This conversation was replaced" });
       for (const reload of [false, true]) {
         if (reload) {
@@ -7051,6 +7108,49 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await screen(owner, "keyboard-shortcuts");
     await owner.keyboard.press("Escape");
     await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveCount(0);
+  });
+
+  test("a message that arrived just before the app ends is there when it opens with its server gone", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    // The store of messages is busy until the page ends, so none is written.
+    await holdShut(owner, "comvoip-history", "messages");
+    await send(reader, "just before the end");
+    await expect(general(owner).getByText("just before the end", { exact: true })).toBeVisible({ timeout: 30_000 });
+    // Sending saves the account, which counts the message as received.
+    await send(owner, "the last word");
+    await expect(owner.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await stop(server);
+    await serveAppAlone(owner, origin);
+    await owner.reload();
+    await expect(general(owner).getByText("just before the end", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await owner.context().unrouteAll();
+    server = await startServer(db, domain, port);
+    await owner.reload();
+  });
+
+  test("messages that can't be stored don't stop sending, are said to be at risk, and are there once they can be", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click({ timeout: 30_000 });
+    await gatewayOf(owner).evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (...args) {
+        if (this.name === "messages") throw new DOMException("full", "QuotaExceededError");
+        return put.apply(this, args);
+      };
+    });
+    await send(reader, "to a full disk");
+    await expect(general(owner).getByText("to a full disk", { exact: true })).toBeVisible({ timeout: 30_000 });
+    const warning = owner.getByText("New messages can't be stored on this device right now.");
+    await expect(warning).toBeVisible({ timeout: 30_000 });
+    await send(owner, "from a full disk");
+    await expect(general(reader).getByText("from a full disk", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(owner.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+
+    // Opened again, with room again.
+    await owner.reload();
+    for (const text of ["to a full disk", "from a full disk"]) {
+      await expect(general(owner).getByText(text, { exact: true })).toHaveCount(1, { timeout: 30_000 });
+    }
+    await expect(warning).toHaveCount(0);
   });
 
   test("the New line counts replies in threads but marks only the first unread message shown", async () => {
