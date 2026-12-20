@@ -800,7 +800,14 @@ async fn a_copier_whose_copy_was_taken_over_mid_request_writes_nothing() {
     let all = servers(&[A, B]).await;
     let (a, b) = (&all[0], &all[1]);
     let chat = conversation(a).await;
-    stored_traffic(a, chat.space, 100, 7).await;
+    sqlx::query(
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
+         VALUES ($1, 1, 2, 1, 0)",
+    )
+    .bind(chat.space as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
     let mut at_b_bob = bob_at_home(b, &chat).await;
     let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
 
@@ -1230,9 +1237,9 @@ async fn a_copy_whose_message_ids_are_past_what_the_server_gives_out_is_refused(
     }
 }
 
-/// While every copy place is taken, a member asking for a copy is refused
-/// before the hub's log is read: here a hub that can't be reached, which
-/// a read would report instead.
+/// While every copy place is taken, a member asking for a copy is told to
+/// ask again before the hub's log is read: here a hub that can't be
+/// reached, which a read would report instead.
 #[tokio::test]
 async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
     let all = servers(&[A, B]).await;
@@ -1245,8 +1252,9 @@ async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
         .clone()
         .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
         .unwrap();
-    let refused = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
+    let waits = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
         .await
-        .unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::RateLimited, "{refused:?}");
+        .unwrap();
+    let copying = pb::move_state::State::Copying as i32;
+    assert_eq!((waits.state, waits.space), (copying, 0));
 }

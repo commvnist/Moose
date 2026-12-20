@@ -54,16 +54,29 @@ use comvoip_core::keys::{PublicKey, Purpose};
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use crate::App;
 use crate::community::Failure;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
+use crate::limits::{Episodes, Place, Places};
 use crate::media::{CopiedFile, Noted, lacked};
 use crate::peer::{self, PullError};
 
 /// Copies one process runs at once.
 pub const COPIES_AT_ONCE: usize = 4;
+/// Of those, from one server: half, so one that answers slowly leaves
+/// places for copies from others. One person holds a single place.
+const COPIES_FROM_ONE: usize = 2;
+/// Of those, reading the log for people with no account or membership
+/// here: whether the conversation has a member at home here shows only
+/// once its log is read. The places left are for this server's own people.
+const COPIES_FOR_STRANGERS: usize = 2;
+/// How long reading the whole log may take, for this server's own people
+/// and for others: the longest log is 64 MiB.
+const LOG_WITHIN: Duration = Duration::from_secs(300);
+const LOG_WITHIN_FOR_STRANGERS: Duration = Duration::from_secs(60);
 /// A copier silent this long has stopped; the next to ask takes over.
 pub const LEASE_SECONDS: i32 = 90;
 /// How often a complete copy reads the old hub's log for the move.
@@ -83,6 +96,11 @@ const MAX_ENTRIES: u64 = 100_000;
 /// The most bytes of log a copier holds while it reads it: at
 /// `COPIES_AT_ONCE` copies, a quarter of a GiB per process.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
+/// The most groups and segments a conversation copied here may have: one
+/// segment for each time a channel moved to another group.
+const MAX_GROUP_ROWS: usize = 200_000;
+/// What a row without content of its own takes in the database.
+const ROW_BYTES: u64 = 100;
 /// The most messages a conversation copied here may have.
 const MAX_MESSAGES: u64 = 1_000_000;
 /// How long a copy may take to complete before its move: the old hub
@@ -126,6 +144,117 @@ fn refused(code: ErrorCode, message: &str) -> Failure {
     ApiError::new(code, message).into()
 }
 
+/// The places for copies (`App::copies`) by who holds them.
+pub struct CopyPlaces {
+    /// By the identity that asked, or the network peer's server key.
+    askers: Arc<Places<Vec<u8>>>,
+    servers: Arc<Places<Host>>,
+    strangers: Arc<Places<Host>>,
+    refused: Episodes<()>,
+}
+
+impl Default for CopyPlaces {
+    fn default() -> Self {
+        Self {
+            askers: Places::new(1, usize::MAX),
+            servers: Places::new(COPIES_FROM_ONE, usize::MAX),
+            strangers: Places::new(1, COPIES_FOR_STRANGERS),
+            refused: Episodes::default(),
+        }
+    }
+}
+
+/// One copy place, held from reading the conversation's log until its copy
+/// ends.
+struct CopyPlace {
+    _place: tokio::sync::OwnedSemaphorePermit,
+    _asker: Place<Vec<u8>>,
+    _server: Place<Host>,
+}
+
+/// Answers from hubs that replicas here read at once: from those that
+/// answer, and beside them from the slow ones. A file counts as
+/// `FILE_PLACES`.
+const PULLS: usize = 16;
+const PULLS_FROM_SLOW: usize = 4;
+const FILE_PLACES: u32 = 4;
+/// How far a hub may fall behind the slowest link during one visit before
+/// it counts as slow, and before the visit ends.
+pub(crate) const SLOW_AFTER: Duration = Duration::from_secs(5);
+const VISIT: Duration = Duration::from_secs(30);
+
+/// The places for what replicas here read from their hubs.
+pub struct Pulls {
+    quick: Semaphore,
+    slow: Semaphore,
+}
+
+impl Default for Pulls {
+    fn default() -> Self {
+        Self {
+            quick: Semaphore::new(PULLS),
+            slow: Semaphore::new(PULLS_FROM_SLOW),
+        }
+    }
+}
+
+/// What [`Visit::pull`] goes by.
+fn of(app: &App) -> (&Pulls, u64) {
+    (&app.pulls, app.config.slowest_link_bytes_per_second)
+}
+
+/// One replica's pass over its hub: bounded by how long the hub keeps it
+/// waiting, beyond the time its answers need on the slowest link.
+pub(crate) struct Visit {
+    slow: bool,
+    waited: std::sync::Mutex<Duration>,
+    /// The one file a hub's replicas fetch at a time.
+    files: Arc<Semaphore>,
+}
+
+impl Visit {
+    /// A visit to a hub that is `slow` or not.
+    pub fn new(slow: bool, files: Arc<Semaphore>) -> Arc<Self> {
+        Arc::new(Self {
+            slow,
+            waited: std::sync::Mutex::default(),
+            files,
+        })
+    }
+
+    /// How long the hub kept this visit waiting so far.
+    pub fn waited(&self) -> Duration {
+        *self.waited.lock().expect("visit lock")
+    }
+
+    /// Runs `pulled` once `places` of `pulls` are free, unless the hub's time
+    /// is up; `link` is the slowest link's bytes a second, `size` tells the
+    /// bytes of its answer.
+    async fn pull<T>(
+        &self,
+        (pulls, link): (&Pulls, u64),
+        places: u32,
+        pulled: impl Future<Output = Result<T, PullError>>,
+        size: impl FnOnce(&T) -> usize,
+    ) -> Result<T, PullError> {
+        if self.waited() >= VISIT {
+            return Err(PullError::Unreachable(
+                "it answered too slowly; the rest is read later".into(),
+            ));
+        }
+        let of = if self.slow { &pulls.slow } else { &pulls.quick };
+        let _places = of.acquire_many(places).await;
+        let began = std::time::Instant::now();
+        let answer = pulled.await;
+        let bytes = answer.as_ref().map_or(0, size) as f64;
+        let link = link.max(1) as f64;
+        *self.waited.lock().expect("visit lock") += began
+            .elapsed()
+            .saturating_sub(Duration::from_secs_f64(bytes / link));
+        answer
+    }
+}
+
 /// The space `from` hosts as `space`, copied here under `id` by the
 /// copier holding token `copier`: for a move, or kept as a replica.
 pub(crate) struct Source {
@@ -137,6 +266,8 @@ pub(crate) struct Source {
     /// The member's grant to copy it here, which a server that is no
     /// member's home needs at the hub.
     pub grant: Option<Signed>,
+    /// What bounds the time this hub is given, for a replica's follower.
+    pub visit: Option<Arc<Visit>>,
 }
 
 impl Source {
@@ -149,6 +280,7 @@ impl Source {
             copier: self.copier,
             replica: self.replica,
             grant: self.grant.clone(),
+            visit: None,
         }
     }
 
@@ -249,8 +381,30 @@ pub(crate) async fn start(
     // First asking: the log is read and judged now, so a refusal reaches
     // the member who asked; within a copy place, taken first, since the
     // log is held whole while it is read (who may ask for it is known
-    // only once it is).
-    let permit = copy_place(app)?;
+    // only once it is). Without one, the asker's app asks again in a few
+    // seconds, as while a copy runs.
+    let asker = session.identity.as_bytes().as_slice();
+    let known = app.community.is_member(&session.identity).await || has_account(app, asker).await?;
+    let waits = Asked {
+        id: 0,
+        stage: Stage::Copying,
+    };
+    let Some(place) = copy_place(app, asker, &from) else {
+        return Ok(waits);
+    };
+    let stranger = if known {
+        None
+    } else {
+        let Some(place) = app.copying.strangers.take(from.clone()) else {
+            return Ok(waits);
+        };
+        Some(place)
+    };
+    let within = if known {
+        LOG_WITHIN
+    } else {
+        LOG_WITHIN_FOR_STRANGERS
+    };
     let source = Source {
         id: 0,
         from,
@@ -258,10 +412,12 @@ pub(crate) async fn start(
         copier: crate::random_bytes(),
         replica,
         grant,
+        visit: None,
     };
-    let (entries, state) = read_log(app, &source, root)
+    let (entries, state) = read_log_within(app, &source, root, within)
         .await
         .map_err(|e| unread(e, &source))?;
+    drop(stranger);
     still_there(&state, &source)?;
     if !state.is_member(&session.identity) {
         return Err(ApiError::not_a_member().into());
@@ -287,7 +443,6 @@ pub(crate) async fn start(
     .fetch_all(&app.pool)
     .await
     .map_err(ServerError::from)?;
-    let asker = session.identity.as_bytes().as_slice();
     let home = homes
         .iter()
         .find(|k| k.as_slice() == asker)
@@ -310,7 +465,7 @@ pub(crate) async fn start(
             ));
         }
     };
-    begin(app, permit, account, source, &root, &state, &entries).await
+    begin(app, place, account, source, &root, &state, &entries).await
 }
 
 /// Starts keeping a replica of the conversation network peer `peer`
@@ -332,7 +487,19 @@ pub(crate) async fn keep_for_network(
         return Ok(state);
     }
     refused_lately(app, peer, space, NETWORK_REFUSAL_KEPT_SECONDS).await?;
-    let permit = copy_place(app)?;
+    let key = app.peers.key(peer, false).await.map_err(|e| {
+        tracing::info!(error = %e, peer = %peer, "a network peer's card couldn't be read for a copy");
+        refused(
+            ErrorCode::Unavailable,
+            "The conversation's server can't be reached. Try again in a minute.",
+        )
+    })?;
+    let Some(place) = copy_place(app, key.as_bytes(), peer) else {
+        return Ok(Asked {
+            id: 0,
+            stage: Stage::Copying,
+        });
+    };
     let source = Source {
         id: 0,
         from: peer.clone(),
@@ -340,8 +507,9 @@ pub(crate) async fn keep_for_network(
         copier: crate::random_bytes(),
         replica: true,
         grant: None,
+        visit: None,
     };
-    let (entries, state) = match read_log(app, &source, root).await {
+    let (entries, state) = match read_log_within(app, &source, root, LOG_WITHIN).await {
         Ok(read) => read,
         Err(e) => {
             let kept = match &e {
@@ -363,14 +531,7 @@ pub(crate) async fn keep_for_network(
             "This conversation's log doesn't name this server to keep a copy.",
         ));
     }
-    let key = app.peers.key(peer, false).await.map_err(|e| {
-        tracing::info!(error = %e, peer = %peer, "a network peer's card couldn't be read for a copy");
-        refused(
-            ErrorCode::Unavailable,
-            "The conversation's server can't be reached. Try again in a minute.",
-        )
-    })?;
-    begin(app, permit, key.as_bytes(), source, &root, &state, &entries).await
+    begin(app, place, key.as_bytes(), source, &root, &state, &entries).await
 }
 
 /// Refuses a copy of `from`'s `space` refused within the last `seconds`,
@@ -433,23 +594,43 @@ fn still_there(state: &Community, source: &Source) -> Result<(), Failure> {
     Ok(())
 }
 
-/// One of the process's copy places, which a copy holds from reading
-/// its log on.
-fn copy_place(app: &App) -> Result<tokio::sync::OwnedSemaphorePermit, Failure> {
-    app.copies.clone().try_acquire_owned().map_err(|_| {
-        refused(
-            ErrorCode::RateLimited,
-            "This server is copying several conversations now. Try again in a minute.",
-        )
+/// One of the process's copy places, for a copy from `from` that `asker`
+/// asked for, unless those they may hold are taken or all are.
+fn copy_place(app: &App, asker: &[u8], from: &Host) -> Option<CopyPlace> {
+    let asker = app.copying.askers.take(asker.to_vec())?;
+    let server = app.copying.servers.take(from.clone())?;
+    let Ok(place) = app.copies.clone().try_acquire_owned() else {
+        if app.copying.refused.first((), std::time::Instant::now()) {
+            tracing::warn!(
+                from = %from,
+                "every place for copying conversations from other servers is taken; more wait for one"
+            );
+        }
+        return None;
+    };
+    Some(CopyPlace {
+        _place: place,
+        _asker: asker,
+        _server: server,
     })
 }
 
+/// Whether `identity` has an account here.
+async fn has_account(app: &App, identity: &[u8]) -> Result<bool, ServerError> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+            .bind(identity)
+            .fetch_one(&app.pool)
+            .await?,
+    )
+}
+
 /// Starts the copy `source` names for home account `account` (or the
-/// network peer whose key that is), in the copy place `permit`, within
+/// network peer whose key that is), in the copy place `place`, within
 /// the account's 500.
 async fn begin(
     app: &Arc<App>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    place: CopyPlace,
     account: &[u8],
     source: Source,
     root: &[u8; 32],
@@ -484,7 +665,7 @@ async fn begin(
             }));
     };
     let source = Source { id, ..source };
-    tokio::spawn(run(app.clone(), source, permit));
+    tokio::spawn(run(app.clone(), source, place));
     Ok(Asked {
         id,
         stage: Stage::Copying,
@@ -586,7 +767,22 @@ async fn lacks_now(app: &App, id: u64) -> Result<bool, Failure> {
 /// Takes over copying space `id` if its copier stopped and a copy may
 /// start here now.
 pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
-    let Ok(permit) = app.copies.clone().try_acquire_owned() else {
+    let held: Option<(Vec<u8>, Option<String>)> = sqlx::query_as(
+        "SELECT creator, moved_from FROM spaces
+         WHERE id = $1 AND NOT landed AND NOT (replica AND copied_at IS NOT NULL)
+           AND (progress_at IS NULL OR progress_at < now() - make_interval(secs => $2))",
+    )
+    .bind(i(id))
+    .bind(f64::from(LEASE_SECONDS))
+    .fetch_optional(&app.pool)
+    .await?;
+    let Some((account, from)) = held else {
+        return Ok(());
+    };
+    let from = from
+        .and_then(|from| Host::parse(&from).ok())
+        .ok_or_else(|| ServerError::Corrupt(format!("space {id} moves from a bad domain")))?;
+    let Some(place) = copy_place(app, &account, &from) else {
         return Ok(());
     };
     let copier: [u8; 16] = crate::random_bytes();
@@ -612,8 +808,9 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
             copier,
             replica,
             grant: grant.and_then(|g| Signed::decode(g.as_slice()).ok()),
+            visit: None,
         };
-        tokio::spawn(run(app.clone(), source, permit));
+        tokio::spawn(run(app.clone(), source, place));
     }
     Ok(())
 }
@@ -755,6 +952,24 @@ impl From<sqlx::Error> for Copying {
     }
 }
 
+/// As [`read_log`], within `within` in all, however many answers it comes
+/// in.
+async fn read_log_within(
+    app: &App,
+    source: &Source,
+    root: [u8; 32],
+    within: Duration,
+) -> Result<(Vec<Signed>, Community), Copying> {
+    tokio::time::timeout(within, read_log(app, source, root))
+        .await
+        .unwrap_or_else(|_| {
+            let within = within.as_secs();
+            Err(Copying::Unreachable(format!(
+                "its log didn't come whole within {within} seconds"
+            )))
+        })
+}
+
 /// Reads the whole log from `source`, checking that it replays from the
 /// founding entry `root` names.
 pub(crate) async fn read_log(
@@ -804,15 +1019,18 @@ async fn pull<T: comvoip_proto::Message + Default>(
     source: &Source,
     path: &str,
 ) -> Result<T, PullError> {
-    peer::pull_granted(
+    let pulled = peer::pull_granted(
         app,
         &source.from,
         path,
         source.grant.as_ref(),
         PULL_TIMEOUT,
         PULL_BYTES,
-    )
-    .await
+    );
+    match &source.visit {
+        Some(visit) => visit.pull(of(app), 1, pulled, T::encoded_len).await,
+        None => pulled.await,
+    }
 }
 
 /// As [`pull`], for the copier: its lease renewed first, which the pull
@@ -849,7 +1067,7 @@ async fn store_entry(
 
 /// Copies space `source.id` until its move lands or the copy is dropped,
 /// holding one of the process's copy places.
-async fn run(app: Arc<App>, source: Source, _permit: tokio::sync::OwnedSemaphorePermit) {
+async fn run(app: Arc<App>, source: Source, _place: CopyPlace) {
     let mut unreachable_since: Option<std::time::Instant> = None;
     loop {
         let refusal = match copy(&app, &source).await {
@@ -1134,11 +1352,12 @@ pub(crate) async fn finish(
     app: &App,
     source: &Source,
     copied: &mut Copied,
-    checked: u64,
+    mut checked: u64,
 ) -> Result<(), Copying> {
     tokio::time::sleep(GRACE).await;
     pass(app, source, copied).await?;
-    fill_gaps(app, source, copied, checked).await?;
+    let newest = copied.messages_after;
+    fill_gaps(app, source, copied, &mut checked, newest).await?;
     fetch_lacked(app, source, copied).await?;
     land(app, source, &copied.state).await?;
     if copied.lacks {
@@ -1354,7 +1573,25 @@ pub(crate) async fn pass_groups(
     let id = source.id;
     let max_bytes = app.config.move_max_bytes;
     // The groups, as the old hub holds them now.
-    let groups: pb::PeerGroups = pull_held(app, source, copied, &source.path("groups")).await?;
+    let mut groups: pb::PeerGroups = pull_held(app, source, copied, &source.path("groups")).await?;
+    if groups.groups.len() + groups.segments.len() > MAX_GROUP_ROWS {
+        return Err(Copying::Refused(format!(
+            "it lists more than {MAX_GROUP_ROWS} groups and segments"
+        )));
+    }
+    // A channel's id is the entry that made it: only those of the log, read
+    // again if it grew meanwhile. A group is named by a channel, or by one
+    // past the highest of them and their groups.
+    let newest = |groups: &pb::PeerGroups| groups.segments.iter().map(|s| s.channel).max();
+    if newest(&groups) > Some(copied.state.head_sequence) {
+        pass_log(app, source, copied).await?;
+    }
+    let head = copied.state.head_sequence;
+    let name = |name: u64| name <= head.saturating_mul(2);
+    groups.groups.retain(|g| name(g.name));
+    groups
+        .segments
+        .retain(|s| s.channel <= head && name(s.group_name));
     let mut tx = begin_write(app, source).await?;
     let names: Vec<i64> = groups.groups.iter().map(|g| i(g.name)).collect();
     // A group gone there goes here, with its commits.
@@ -1363,39 +1600,65 @@ pub(crate) async fn pass_groups(
         .bind(&names)
         .execute(&mut *tx)
         .await?;
-    for g in &groups.groups {
-        sqlx::query(
-            "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
-               head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch",
-        )
-        .bind(i(id))
-        .bind(i(g.name))
-        .bind(i(g.epoch))
-        .bind(i(g.head_sequence))
-        .bind(i(g.start_epoch))
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query("DELETE FROM group_segments WHERE space = $1")
-        .bind(i(id))
-        .execute(&mut *tx)
-        .await?;
-    for s in &groups.segments {
-        sqlx::query(
-            "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start, ended_at_head)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(i(id))
-        .bind(i(s.channel))
-        .bind(i(s.channel_start))
-        .bind(i(s.group_name))
-        .bind(i(s.group_start))
-        .bind(s.ended.then_some(i(s.ended_at_head)))
-        .execute(&mut *tx)
-        .await?;
-    }
+    // Only what changed is written, and counted: a hub may say at every
+    // round that its groups moved.
+    let group = |f: fn(&pb::PeerGroup) -> u64| -> Vec<i64> {
+        groups.groups.iter().map(|g| i(f(g))).collect()
+    };
+    let mut written = sqlx::query(
+        "INSERT INTO groups AS held (space, channel, epoch, head_sequence, start_epoch)
+         SELECT DISTINCT ON (n) $1, n, e, h, s FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[]) AS t(n, e, h, s)
+         ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
+           head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch
+         WHERE (held.epoch, held.head_sequence, held.start_epoch)
+           <> (EXCLUDED.epoch, EXCLUDED.head_sequence, EXCLUDED.start_epoch)",
+    )
+    .bind(i(id))
+    .bind(&names)
+    .bind(group(|g| g.epoch))
+    .bind(group(|g| g.head_sequence))
+    .bind(group(|g| g.start_epoch))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let segment = |f: fn(&pb::PeerSegment) -> u64| -> Vec<i64> {
+        groups.segments.iter().map(|s| i(f(s))).collect()
+    };
+    let (channels, starts) = (segment(|s| s.channel), segment(|s| s.channel_start));
+    sqlx::query(
+        "DELETE FROM group_segments WHERE space = $1 AND (channel, channel_start) NOT IN
+           (SELECT * FROM unnest($2::bigint[], $3::bigint[]))",
+    )
+    .bind(i(id))
+    .bind(&channels)
+    .bind(&starts)
+    .execute(&mut *tx)
+    .await?;
+    let ended: Vec<Option<i64>> = groups
+        .segments
+        .iter()
+        .map(|s| s.ended.then_some(i(s.ended_at_head)))
+        .collect();
+    written += sqlx::query(
+        "INSERT INTO group_segments AS held
+           (space, channel, channel_start, group_name, group_start, ended_at_head)
+         SELECT DISTINCT ON (c, cs) $1, c, cs, n, s, e
+         FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[]) AS t(c, cs, n, s, e)
+         ON CONFLICT (space, channel, channel_start) DO UPDATE SET group_name = EXCLUDED.group_name,
+           group_start = EXCLUDED.group_start, ended_at_head = EXCLUDED.ended_at_head
+         WHERE (held.group_name, held.group_start, held.ended_at_head)
+           IS DISTINCT FROM (EXCLUDED.group_name, EXCLUDED.group_start, EXCLUDED.ended_at_head)",
+    )
+    .bind(i(id))
+    .bind(&channels)
+    .bind(&starts)
+    .bind(segment(|s| s.group_name))
+    .bind(segment(|s| s.group_start))
+    .bind(ended)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    copied.charge(max_bytes, written * ROW_BYTES, 0)?;
     tx.commit().await?;
     copied
         .commits_after
@@ -1444,7 +1707,7 @@ pub(crate) async fn pass_groups(
                 .rows_affected();
                 if stored > 0 {
                     let bytes = c.commit.len() + c.welcome.len() + c.tree.len();
-                    copied.charge(max_bytes, bytes as u64, 0)?;
+                    copied.charge(max_bytes, bytes as u64 + ROW_BYTES, 0)?;
                 }
             }
             tx.commit().await?;
@@ -1574,8 +1837,10 @@ async fn store_messages(
     }
 }
 
-/// Fetches each message the old hub lists after `after` that the copy
-/// lacks; the highest id listed. Passes read messages after the highest id
+/// Fetches each message the old hub lists after `after`, through id
+/// `through`, that the copy lacks, moving `after` along. A hub can list
+/// ids without end, so nothing past `through`, the newest copied, is asked
+/// for: later passes bring it. Passes read messages after the highest id
 /// copied, but ids come from one sequence while writes on several
 /// processes commit in any order, so a message can be stored there under
 /// a lower id after a pass read a higher one. Run for a move once the old
@@ -1584,16 +1849,17 @@ pub(crate) async fn fill_gaps(
     app: &App,
     source: &Source,
     copied: &mut Copied,
-    mut after: u64,
-) -> Result<u64, Copying> {
-    loop {
+    after: &mut u64,
+    through: u64,
+) -> Result<(), Copying> {
+    while *after < through {
         let path = format!("{}?after={after}", source.path("message-ids"));
         let page: pb::PeerMessageIds = pull_held(app, source, copied, &path).await?;
-        if page.through <= after {
-            return Ok(after);
+        if page.through <= *after {
+            return Ok(());
         }
         let ordered = page.ids.windows(2).all(|w| w[0] < w[1])
-            && page.ids.first().is_some_and(|f| *f > after)
+            && page.ids.first().is_some_and(|f| *f > *after)
             && page.ids.last() == Some(&page.through);
         if !ordered {
             return Err(Copying::Refused(
@@ -1603,15 +1869,17 @@ pub(crate) async fn fill_gaps(
         let held: Vec<i64> =
             sqlx::query_scalar("SELECT id FROM messages WHERE space = $1 AND id > $2 AND id <= $3")
                 .bind(i(source.id))
-                .bind(i(after))
+                .bind(i(*after))
                 .bind(i(page.through))
                 .fetch_all(&app.pool)
                 .await?;
         let held: std::collections::HashSet<u64> = held.into_iter().map(u).collect();
         // Each run of ids missing here, fetched as one page from the id
         // before it.
-        let mut listed = page.ids.iter().peekable();
-        while let Some(&first) = listed.next() {
+        let mut listed = page.ids.clone();
+        listed.retain(|id| *id <= through);
+        let mut listed = listed.into_iter().peekable();
+        while let Some(first) = listed.next() {
             if held.contains(&first) {
                 continue;
             }
@@ -1621,8 +1889,9 @@ pub(crate) async fn fill_gaps(
             }
             fetch_run(app, source, copied, first, run).await?;
         }
-        after = page.through;
+        *after = page.through.min(through);
     }
+    Ok(())
 }
 
 /// Fetches `run` messages from id `first` on, as the old hub lists them.
@@ -1731,16 +2000,22 @@ async fn fetch_file(
     let hex: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
     let path = source.path(&format!("blobs/{hex}"));
     let max = usize::try_from(blob.size).unwrap_or(usize::MAX);
-    let bytes = match peer::pull_bytes(
+    let pulled = peer::pull_bytes(
         app,
         &source.from,
         &path,
         source.grant.as_ref(),
         FILE_TIMEOUT,
         max,
-    )
-    .await
-    {
+    );
+    let pulled = match &source.visit {
+        Some(visit) => {
+            let _file = visit.files.acquire().await;
+            visit.pull(of(app), FILE_PLACES, pulled, Vec::len).await
+        }
+        None => pulled.await,
+    };
+    let bytes = match pulled {
         Ok(bytes) if bytes.len() as u64 == blob.size => bytes,
         Ok(_) => return Ok(Some(Lack::There("a file isn't the size listed".into()))),
         Err(PullError::Refused { code, .. }) if code == "NOT_FOUND" => {
@@ -1804,6 +2079,7 @@ pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
             copier: [0; 16],
             replica: false,
             grant: None,
+            visit: None,
         };
         match fetch_missing(app, &source, None, 0, u64::MAX).await {
             Ok(None) => {
@@ -2355,5 +2631,30 @@ pub async fn check_ready(
             tracing::info!(error = %e, to = %to, space, "a move's new server isn't ready");
             Err(not_ready())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether a visit to a hub that is `slow` or not, which kept it
+    /// waiting for `waited` already, gets an answer.
+    async fn answered(pulls: &Pulls, slow: bool, waited: Duration) -> bool {
+        let visit = Visit::new(slow, Arc::new(Semaphore::new(1)));
+        *visit.waited.lock().unwrap() = waited;
+        let pulled = visit.pull((pulls, 1000), 1, async { Ok(()) }, |()| 0);
+        let within = tokio::time::timeout(Duration::from_millis(100), pulled);
+        within.await.is_ok_and(|answer| answer.is_ok())
+    }
+
+    #[tokio::test]
+    async fn slow_hubs_take_no_place_of_the_others_and_a_visit_ends() {
+        let soon = Duration::ZERO;
+        let pulls = Pulls::default();
+        let _slow = pulls.slow.acquire_many(PULLS_FROM_SLOW as u32).await;
+        assert!(!answered(&pulls, true, soon).await);
+        assert!(answered(&pulls, false, soon).await);
+        assert!(!answered(&pulls, false, VISIT).await, "its time was up");
     }
 }

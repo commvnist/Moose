@@ -262,6 +262,10 @@ pub struct App {
     pub peers: servers::Peers,
     /// Places for copying conversations moving here (moves.rs).
     pub copies: Arc<tokio::sync::Semaphore>,
+    /// Who holds those places.
+    pub copying: moves::CopyPlaces,
+    /// Places for what replicas here read from their hubs.
+    pub pulls: moves::Pulls,
     /// The server network this server is in, if any.
     pub network: network::Network,
     /// Content-free pushes to this server's account's devices.
@@ -389,6 +393,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         server,
         peers,
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
+        copying: moves::CopyPlaces::default(),
+        pulls: moves::Pulls::default(),
         network,
         push,
         tokens,

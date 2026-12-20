@@ -1,0 +1,310 @@
+//! What one person, one network and one other server may take of this
+//! server, so that nobody's use, meant or not, stops the others'.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::kept::*;
+use common::*;
+use comvoip_core::address::Host;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+/// A channel `person` may post in, in the space `client` has open.
+async fn channel(person: &Person, client: &mut Client) -> u64 {
+    let change = Change::CreateChannel(pb::CreateChannel {
+        name: "general".into(),
+        ..Default::default()
+    });
+    let entry = client.entry(&person.identity, change).await;
+    client.submit(entry).await.unwrap().sequence
+}
+
+/// A conversation that `person`, with account `name` here, has here, open,
+/// and its channel.
+async fn own_conversation(server: &TestServer, person: &Person, name: &str) -> (Client, u64) {
+    let (mut client, _) = Client::login(server, person).await;
+    make_home_account(server, person, name).await;
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    client.open_space(space).await.unwrap();
+    let founding = found_conversation(person, pb::SpaceKind::Group);
+    client.submit(founding).await.unwrap();
+    let channel = channel(person, &mut client).await;
+    (client, channel)
+}
+
+fn upload(channel: u64, size: u64) -> pb::CreateUpload {
+    pb::CreateUpload {
+        channel,
+        size,
+        read_hash: vec![1; 32],
+        payment: None,
+    }
+}
+
+async fn create_upload(client: &mut Client, c: pb::CreateUpload) -> Result<(), pb::Error> {
+    client.request(Request::CreateUpload(c)).await.map(drop)
+}
+
+// -- Other servers ----------------------------------------------------------
+
+/// How another server misbehaves towards the one asking it.
+#[derive(Clone, Copy)]
+enum Bad {
+    /// Says how far its conversations got only after 8 seconds.
+    Slow,
+    /// Lists one more message id for ever.
+    Endless,
+    /// Sends a relay stream all but the end of the largest frame.
+    HalfFrame(&'static AtomicUsize),
+}
+
+/// Passes requests from `listener` on to `target`, but for what is `bad`.
+fn front(listener: TcpListener, target: SocketAddr, bad: Bad) {
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            tokio::spawn(passed_on(inbound, target, bad));
+        }
+    });
+}
+
+async fn passed_on(inbound: TcpStream, target: SocketAddr, bad: Bad) -> std::io::Result<()> {
+    let outbound = TcpStream::connect(target).await?;
+    let (mut from_client, to_client) = inbound.into_split();
+    let (mut from_server, mut to_server) = outbound.into_split();
+    let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
+    let back = to_client.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+            if back.lock().await.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let n = from_client.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let line = text.lines().next().unwrap_or_default();
+        match bad {
+            Bad::Slow if line.starts_with("GET /v1/peer/heads") => {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+            Bad::Endless if line.contains("/message-ids?after=") => {
+                let after = line.split("after=").nth(1).unwrap();
+                let next: u64 = after.split(' ').next().unwrap().parse::<u64>().unwrap() + 1;
+                let body = pb::PeerMessageIds {
+                    through: next,
+                    ids: vec![next],
+                }
+                .encode_to_vec();
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+                let answer = [head.into_bytes(), body].concat();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                to_client.lock().await.write_all(&answer).await?;
+                continue;
+            }
+            Bad::HalfFrame(written) if line.contains("/listen") => {
+                let mut out = to_client.lock().await;
+                out.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2000000000\r\n\r\n")
+                    .await?;
+                out.write_all(&(16u32 * 1024 * 1024).to_be_bytes()).await?;
+                for _ in 0..15 {
+                    out.write_all(&vec![7u8; 1024 * 1024]).await?;
+                }
+                drop(out);
+                written.fetch_add(1, Ordering::SeqCst);
+                while from_client.read(&mut buf).await? > 0 {}
+                return Ok(());
+            }
+            _ => {}
+        }
+        to_server.write_all(&buf[..n]).await?;
+    }
+}
+
+/// a.example, one server for each `bad` (m0.example and so on), and
+/// b.example, which reaches each of those through its front.
+async fn with_bad(bad: &[Bad]) -> Vec<TestServer> {
+    with_bad_and(bad, |_| {}).await
+}
+
+/// As [`with_bad`], with b.example configured by `configure`.
+async fn with_bad_and(
+    bad: &[Bad],
+    configure: impl Fn(&mut comvoip_server::config::Config),
+) -> Vec<TestServer> {
+    let names: Vec<String> = (0..bad.len()).map(|n| format!("m{n}.example")).collect();
+    let mut domains = vec!["a.example"];
+    domains.extend(names.iter().map(String::as_str));
+    domains.push("b.example");
+    let mut fronts = Vec::new();
+    for _ in bad {
+        fronts.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let at: Vec<SocketAddr> = fronts.iter().map(|l| l.local_addr().unwrap()).collect();
+    let last = domains.len() - 1;
+    let all = servers_each(&domains, |n, _, c| {
+        if n == last {
+            configure(c);
+            for (name, addr) in names.iter().zip(&at) {
+                let url = format!("http://{addr}").parse().unwrap();
+                c.peer_origins.insert(Host::parse(name).unwrap(), url);
+            }
+        }
+    })
+    .await;
+    for ((listener, bad), server) in fronts.into_iter().zip(bad).zip(&all[1..]) {
+        front(listener, server.addr, *bad);
+    }
+    all
+}
+
+/// Stores a message in `chat`, hosted on `server`; its id.
+async fn message(server: &TestServer, chat: &Conversation) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES ($1, $2, '\\x01', 1, '\\x02', 1700000000, false) RETURNING id",
+    )
+    .bind(chat.space as i64)
+    .bind(chat.channel as i64)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn slow_and_endless_servers_never_hold_up_copies_from_another() {
+    let all = with_bad(&[Bad::Slow, Bad::Slow, Bad::Endless]).await;
+    let (a, b) = (&all[0], &all[4]);
+    let good = conversation(a, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &good.bob, "bob@b.example").await;
+    let copy = until_kept(&mut bob, "a.example", good.space, &good.root).await;
+    for (n, m) in all[1..4].iter().enumerate() {
+        let bad = conversation(m, pb::SpaceKind::Group).await;
+        message(m, &bad).await;
+        let mut member = at_home(b, &bad.bob, &format!("m{n}@b.example")).await;
+        until_kept(&mut member, &format!("m{n}.example"), bad.space, &bad.root).await;
+    }
+    // Through the 10 seconds after which a list of ids is asked for.
+    for _ in 0..6 {
+        let id = message(a, &good).await;
+        let stored = Instant::now();
+        until("the message reaching its copy", || async {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
+            )
+            .bind(copy as i64)
+            .bind(id)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+        })
+        .await;
+        let took = stored.elapsed();
+        assert!(took < Duration::from_secs(4), "a message took {took:?}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+#[tokio::test]
+async fn strangers_never_hold_the_copy_places_of_people_here() {
+    use axum::extract::{Query, State};
+    use std::collections::HashMap;
+    // A log that comes one entry a second, for minutes.
+    let stranger = Person::new();
+    let mut log = vec![found_conversation(&stranger, pb::SpaceKind::Group)];
+    let root = entry_hash(&log[0]).to_vec();
+    for n in 1..200u64 {
+        let previous = entry_hash(log.last().unwrap());
+        let change = invite(format!("code-{n}").as_bytes());
+        log.push(sign_entry(
+            &stranger.identity,
+            n,
+            Some(previous),
+            now(),
+            change,
+        ));
+    }
+    let slowly = |State(log): State<Arc<Vec<Signed>>>, Query(q): Query<HashMap<String, usize>>| async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let at = q.get("after").map_or(0, |after| after + 1);
+        pb::PeerLog {
+            entries: log.iter().skip(at).take(2).cloned().collect(),
+            head: None,
+            attestations: vec![],
+        }
+        .encode_to_vec()
+    };
+    let fake = axum::Router::new()
+        .route("/v1/peer/spaces/{space}/log", axum::routing::get(slowly))
+        .with_state(Arc::new(log));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+    let all = servers_with(&["a.example", "b.example"], move |c| {
+        for n in 0..4 {
+            let name = Host::parse(&format!("evil{n}.example")).unwrap();
+            let url = format!("http://{addr}").parse().unwrap();
+            c.peer_origins.insert(name, url);
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    for n in 0..4 {
+        let person = Person::new();
+        let (mut client, _) = Client::login(b, &person).await;
+        let ask = pb::ClientFrame {
+            request_id: 99,
+            space: 0,
+            request: Some(Request::MoveSpace(pb::MoveSpace {
+                from: format!("evil{n}.example"),
+                space: 10,
+                root_hash: root.clone(),
+                grant: None,
+            })),
+        };
+        let ask = WsMessage::Binary(ask.encode_to_vec().into());
+        client.socket.send(ask).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    until_kept(&mut bob, "a.example", chat.space, &chat.root).await;
+}
+
+#[tokio::test]
+async fn a_copy_takes_only_the_groups_its_log_knows() {
+    let all = servers(&["a.example", "b.example"]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    sqlx::query(
+        "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
+         SELECT $1, c, 0, c, 0 FROM generate_series($2, $2 + 1000) AS c",
+    )
+    .bind(chat.space as i64)
+    .bind(chat.channel as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    let copy = until_kept(&mut bob, "a.example", chat.space, &chat.root).await;
+    let held: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT channel FROM group_segments WHERE space = $1 AND channel > $2",
+    )
+    .bind(copy as i64)
+    // Bob's invite and joining follow the channel in the log.
+    .bind(chat.channel as i64 + 2)
+    .fetch_all(&b.pool)
+    .await
+    .unwrap();
+    assert!(held.is_empty(), "{} of them are held", held.len());
+}
