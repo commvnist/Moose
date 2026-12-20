@@ -84,6 +84,7 @@ check "claim link printed" "grep -Eq 'https://$DOMAIN/claim#[a-z2-9]{32}\$' '$WO
 check "the script is kept for updates" "[ -f '$WORK/stack/install.sh' ]"
 check "secrets file is private" "[ \"\$(stat -c %a '$WORK/stack/.env')\" = 600 ]"
 check "healthz over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+check "the server raised its limit on open files" "(cd '$WORK/stack' && docker compose exec -T comvoipd cat /proc/1/limits) | awk '/^Max open files/ {exit \$4 != \$5}'"
 check "websocket upgrade through caddy" "curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://$DOMAIN/v1/gateway | grep -q 101"
 check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
 check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"

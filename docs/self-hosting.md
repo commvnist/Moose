@@ -487,9 +487,13 @@ events through Valkey, and updates keep the count.
 
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its
-limit to the most Docker allows and logs it ("open files"). The log warns
-"nearly out of open files" at four fifths of the limit; beyond it nobody
-else can connect. More processes make room.
+limit to the most Docker allows and logs it ("open files"). Where that is
+low, the log warns "nearly out of open files" at four fifths of it; beyond
+it nobody else can connect. Where it is high, as Docker usually has it,
+other limits come first and the log doesn't warn of them: one process takes
+about 28,000 connections through Caddy, and a machine with little memory
+fewer. More processes raise the first; only more memory helps with the
+second.
 
 Channels whose readers are the same people share one encryption group, so
 someone joining is added once rather than once per channel. Should that
