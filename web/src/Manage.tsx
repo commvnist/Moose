@@ -7,6 +7,7 @@
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import { full, time } from "./dates";
 import { Client } from "./client";
+import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
 import { P, permissionWords } from "./permissions";
@@ -48,7 +49,7 @@ export function can(permissions: number, bit: bigint): boolean {
 }
 
 export function act(client: Client, action: Action) {
-  return client.request({ op: "act", action });
+  return client.request<boolean>({ op: "act", action });
 }
 
 /// A value shown before the change that sets it has come back: starts as
@@ -1425,12 +1426,14 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
           {community.webhooks.map((w) => {
             const url = urlOf(w);
             const bot = w.relayBot ? community.members.find((m) => m.id === w.relayBot) : undefined;
+            const maker = community.members.find((m) => m.id === w.maker);
             return (
               <li key={w.id} className="stack">
                 <div className="row spread">
                   <span>
                     <strong>{w.name}</strong> <span className="muted">in #{channelName(w.channel)}</span>
                     {bot && <span className="muted"> · encrypted by {bot.name}</span>}
+                    {maker && <span className="muted"> · made by {maker.nickname || maker.name}</span>}
                   </span>
                   <span className="row">
                     <button
@@ -1555,13 +1558,6 @@ function Audit({ client, community }: { client: Client; community: Community }) 
 
 // -- Members ------------------------------------------------------------------
 
-const TIMEOUTS: [string, number][] = [
-  ["5 minutes", 5 * 60],
-  ["1 hour", 3600],
-  ["1 day", 86400],
-  ["1 week", 7 * 86400],
-];
-
 export function MemberCard({
   client,
   screen,
@@ -1588,8 +1584,7 @@ export function MemberCard({
   const me = screen.view?.me;
   const self = member.id === me;
   const [nickname, setNickname] = useState(member.nickname);
-  const [reason, setReason] = useState("");
-  const [length, setLength] = useState(TIMEOUTS[0][1]);
+  const [open, setOpen] = useState<"timeout" | "remove" | null>(null);
   const now = Math.floor(Date.now() / 1000);
   const timedOut = member.timeoutUntil > now;
   const assignable = community.roles.filter((r) => !r.everyone);
@@ -1687,75 +1682,32 @@ export function MemberCard({
             <h3 id="moderation-title" className="dialog-section">
               Moderation
             </h3>
-            {can(p, P.timeoutMembers) &&
-              (timedOut ? (
-                <Setting name="Time out" about="Until it ends, they can read but not send or speak.">
-                  <button onClick={() => void act(client, { kind: "timeout", member: member.id, until: 0 })}>End timeout</button>
-                </Setting>
-              ) : (
-                <div className="field-row">
-                  <label>
-                    <span>Timeout length</span>
-                    <select value={length} onChange={(e) => setLength(Number(e.target.value))}>
-                      {TIMEOUTS.map(([text, seconds]) => (
-                        <option key={seconds} value={seconds}>
-                          {text}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button
-                    onClick={async () => {
-                      const text = TIMEOUTS.find(([, s]) => s === length)?.[0] ?? "";
-                      const yes = await ask({
-                        title: `Time ${name} out for ${text}?`,
-                        about: "They can read but not send or speak.",
-                        act: "Time out",
-                      });
-                      if (!yes) return;
-                      void act(client, { kind: "timeout", member: member.id, until: Math.floor(Date.now() / 1000) + length });
-                    }}
-                  >
-                    Time out
+            {can(p, P.timeoutMembers) && (
+              <Setting name="Time out" about="Until it ends, they can read but not send or speak.">
+                {timedOut ? (
+                  <button type="button" onClick={() => void act(client, { kind: "timeout", member: member.id, until: 0 })}>
+                    End timeout
                   </button>
-                </div>
-              ))}
-            {can(p, P.kickMembers) && (
-              <Setting name="Remove from the community" about="They can come back with an invite.">
-                <button
-                  onClick={async () => {
-                    const yes = await ask({
-                      title: `Remove ${name} from ${community.name}?`,
-                      about: "They can come back with an invite.",
-                      act: "Remove",
-                    });
-                    if (!yes) return;
-                    await act(client, { kind: "kick", member: member.id });
-                    onClose();
-                  }}
-                >
-                  Remove
+                ) : (
+                  <button type="button" onClick={() => setOpen("timeout")}>
+                    Time out…
+                  </button>
+                )}
+              </Setting>
+            )}
+            {(can(p, P.kickMembers) || can(p, P.banMembers)) && (
+              <Setting
+                name={can(p, P.kickMembers) ? "Take them out" : "Keep them out"}
+                about={`${can(p, P.kickMembers) ? "Remove" : "Ban"}${can(p, P.kickMembers) && can(p, P.banMembers) ? " or ban" : ""} them, and choose what happens to their links and messages.`}
+              >
+                <button type="button" onClick={() => setOpen("remove")}>
+                  {can(p, P.kickMembers) ? "Remove…" : "Ban…"}
                 </button>
               </Setting>
             )}
-            {can(p, P.banMembers) && (
-              <form
-                className="field-row"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!(await ask({ title: `Ban ${name}?`, about: "They can't come back until unbanned.", act: "Ban" }))) return;
-                  await act(client, { kind: "ban", member: member.id, reason: reason.trim() || undefined });
-                  onClose();
-                }}
-              >
-                <label>
-                  <span>Ban reason</span>
-                  <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Optional" maxLength={512} />
-                </label>
-                <button type="submit">
-                  Ban
-                </button>
-              </form>
+            {open === "timeout" && <TimeoutDialog client={client} member={member} name={name} onClose={() => setOpen(null)} />}
+            {open === "remove" && (
+              <RemoveDialog client={client} screen={screen} community={community} member={member} name={name} onClose={() => setOpen(null)} />
             )}
           </section>
         )}

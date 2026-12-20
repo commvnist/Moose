@@ -236,6 +236,7 @@ fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permiss
         &owner,
         Change::Kick(pb::Kick {
             member: carol.id().to_vec(),
+            ..Default::default()
         }),
     );
     let readers = log.readers(channel);
@@ -421,6 +422,7 @@ fn a_removed_device_reads_nothing_sealed_after_its_removal() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     let after = log.readers(channel);
@@ -466,6 +468,7 @@ fn a_commit_that_keeps_a_device_the_log_removed_is_refused() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     let after = log.readers(channel);
@@ -1445,6 +1448,7 @@ fn a_key_a_keyring_carries_for_an_epoch_not_yet_reached_never_seals_there() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     let after = log.readers(channel);
@@ -1779,6 +1783,7 @@ fn a_commit_naming_an_older_head_than_the_groups_is_refused() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     let after = log.readers(channel);
@@ -1926,6 +1931,7 @@ fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     let after = log.readers(channel);
@@ -2174,6 +2180,7 @@ fn readers_change_with_a_kick_or_a_history_overwrite_and_not_with_a_rename() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     assert!(log.readers(channel).changed_since(&no_history));
@@ -2712,6 +2719,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     // Carol rotates to a new identity key; her devices move with it.
@@ -3472,7 +3480,10 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                     }
                 }
                 15 => match next(3) {
-                    0 => Change::Kick(pb::Kick { member }),
+                    0 => Change::Kick(pb::Kick {
+                        member,
+                        ..Default::default()
+                    }),
                     1 => Change::Ban(pb::Ban {
                         member,
                         ..Default::default()
@@ -4150,6 +4161,7 @@ fn a_welcome_hint_naming_a_head_at_which_a_member_is_not_entitled_is_refused() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     let later = log.readers(channel);
@@ -4249,6 +4261,7 @@ fn a_commit_with_a_path_after_an_add_without_one_reaches_the_added_device() {
             owner,
             Change::Kick(pb::Kick {
                 member: person.id().to_vec(),
+                ..Default::default()
             }),
         );
     };

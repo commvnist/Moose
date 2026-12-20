@@ -326,7 +326,13 @@ fn valid_invite<'a>(c: &'a Community, code_hash: &[u8], now: u64) -> Result<&'a 
         .ok_or_else(|| refused(&EntryError::NotFound("invite")))?;
     let expired = invite.expires_at != 0 && now > invite.expires_at;
     let used_up = invite.max_uses != 0 && invite.uses >= invite.max_uses;
-    if invite.revoked || expired || used_up {
+    if invite.revoked || used_up || c.maker_banned(invite) {
+        return Err(ApiError::new(
+            ErrorCode::EntryRefused,
+            "This invite no longer works. Ask for a new one.",
+        ));
+    }
+    if expired {
         return Err(refused(&EntryError::Invalid(
             "the invite is no longer valid",
         )));
@@ -2067,6 +2073,13 @@ impl CommunityService {
             c.check_new(signed)
                 .map_err(|e| Failure::from(refused(&e)))?;
         }
+        if let (false, Some(voucher)) = (
+            own,
+            relay.and_then(|r| PublicKey::from_bytes(&r.attester).ok()),
+        ) {
+            c.check_vouched(signed, &voucher)
+                .map_err(|e| Failure::from(refused(&e)))?;
+        }
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
@@ -2807,12 +2820,9 @@ impl CommunityService {
         let Some(ban) = newest_ban else { return Ok(()) };
         // A Join proving an invite's code names the invite by the code's
         // hash; an older Join shows the code itself.
-        let invite = if join.code_proof.is_empty() {
-            (!join.invite_code.is_empty()).then(|| community::invite_code_hash(&join.invite_code))
-        } else {
-            join.code_hash.as_slice().try_into().ok()
-        };
-        let invite_created = invite
+        let invite_created = community::invite_named(join)
+            .ok()
+            .flatten()
             .and_then(|hash| c.invites.get(&hash))
             .map(|i| i.created);
         match invite_created {

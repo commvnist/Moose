@@ -487,6 +487,7 @@ async fn a_member_who_loses_the_right_leaves_the_call_and_a_rejoin_is_removed_by
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     )
     .await;
@@ -575,6 +576,7 @@ async fn a_kicked_members_rejoin_is_removed_on_livekits_webhook() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     )
     .await;

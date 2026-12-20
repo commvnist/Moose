@@ -1716,6 +1716,7 @@ async fn a_kicked_member_reads_nothing_sent_after() {
             &owner.identity,
             Change::Kick(pb::Kick {
                 member: alice.id().to_vec(),
+                ..Default::default()
             }),
         )
         .await;
@@ -3546,7 +3547,13 @@ async fn take_out(
 ) -> u64 {
     let id = member.id().to_vec();
     let (by, change) = match gone {
-        Gone::Kicked => (owner, Change::Kick(pb::Kick { member: id.clone() })),
+        Gone::Kicked => (
+            owner,
+            Change::Kick(pb::Kick {
+                member: id.clone(),
+                ..Default::default()
+            }),
+        ),
         Gone::Banned => (
             owner,
             Change::Ban(pb::Ban {
@@ -4683,7 +4690,13 @@ async fn nobody_is_named_for_adding_a_returned_members_device_anew() {
         } else {
             let mut raw = Client::login(&server, &owner).await.0;
             let member = bob.id().to_vec();
-            let kick = raw.entry(&owner.identity, Change::Kick(pb::Kick { member }));
+            let kick = raw.entry(
+                &owner.identity,
+                Change::Kick(pb::Kick {
+                    member,
+                    ..Default::default()
+                }),
+            );
             let kick = kick.await;
             raw.submit(kick).await.unwrap();
         }
@@ -4836,6 +4849,7 @@ async fn a_member_manages_the_community_as_far_as_their_permissions_reach() {
     owner_peer.engine.change(
         Change::Kick(pb::Kick {
             member: bob.to_vec(),
+            ..Default::default()
         }),
         now,
     );
@@ -4902,6 +4916,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
             &owner.identity,
             Change::Kick(pb::Kick {
                 member: bob.to_vec(),
+                ..Default::default()
             }),
         )
         .await;
@@ -6726,6 +6741,7 @@ async fn a_move_signed_by_anyone_but_a_member_is_followed_by_no_one() {
     let now = owner_peer.clock();
     let kick = Change::Kick(pb::Kick {
         member: bob.id().to_vec(),
+        ..Default::default()
     });
     assert!(owner_peer.in_space(space).change(kick, now));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -8034,6 +8050,7 @@ async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
 
     let kick = Change::Kick(pb::Kick {
         member: bot.id().to_vec(),
+        ..Default::default()
     });
     assert!(owner_peer.engine.change(kick, now));
     owner_peer.run_for(Duration::from_millis(500)).await;
@@ -10624,7 +10641,13 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     let mut raw = Client::login(&server, &owner).await.0;
     let member = cleo.id().to_vec();
     let kick = raw
-        .entry(&owner.identity, Change::Kick(pb::Kick { member }))
+        .entry(
+            &owner.identity,
+            Change::Kick(pb::Kick {
+                member,
+                ..Default::default()
+            }),
+        )
         .await;
     raw.submit(kick).await.unwrap();
     together(&mut [&mut a], 2).await;

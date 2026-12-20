@@ -113,6 +113,8 @@ pub enum Field {
     RoleName,
     Nickname,
     BanReason,
+    /// Why someone was removed or timed out.
+    Reason,
     /// A member's profile (identity document and binding) behind a member
     /// key.
     Profile,
@@ -128,6 +130,7 @@ impl Field {
             Field::RoleName => b"comvoip.v1 name role",
             Field::Nickname => b"comvoip.v1 name nickname",
             Field::BanReason => b"comvoip.v1 name ban-reason",
+            Field::Reason => b"comvoip.v1 name reason",
             Field::Profile => b"comvoip.v1 name profile",
         }
     }
@@ -139,7 +142,7 @@ impl Field {
             Field::CommunityName | Field::CategoryName | Field::ChannelName | Field::RoleName => {
                 Some(100)
             }
-            Field::ChannelTopic | Field::BanReason => Some(1024),
+            Field::ChannelTopic | Field::BanReason | Field::Reason => Some(1024),
             Field::Nickname => Some(32),
             Field::Profile => None,
         }
@@ -330,6 +333,8 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
         Change::CreateRole(c) => fill(Field::RoleName, &mut c.name, &mut c.sealed_name),
         Change::EditRole(c) => fill_edit(Field::RoleName, &mut c.name, &mut c.sealed_name),
         Change::Ban(c) => fill(Field::BanReason, &mut c.reason, &mut c.sealed_reason),
+        Change::Kick(c) => fill(Field::Reason, &mut c.reason, &mut c.sealed_reason),
+        Change::Timeout(c) => fill(Field::Reason, &mut c.reason, &mut c.sealed_reason),
         Change::SetNickname(c) => fill(Field::Nickname, &mut c.nickname, &mut c.sealed_nickname),
         _ => {}
     }

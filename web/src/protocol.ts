@@ -170,6 +170,8 @@ export type Request =
   /// only for the image types shown inline. `where` is the server's host,
   /// or the conversation's key.
   | { op: "openFile"; where: string; channel: number; message: number; index: number }
+  /// Answers whether this device found nothing against it; the server may
+  /// still refuse it.
   | { op: "act"; action: Action }
   /// Reports a message of the shown community to its moderators: answers
   /// how many moderators it reached.
@@ -177,6 +179,15 @@ export type Request =
   | { op: "fetchReports" }
   | { op: "closeReport"; id: number }
   | { op: "createInvite"; hours: number; maxUses: number }
+  /// The shown community's invites, newest first: Invite[].
+  | { op: "invites" }
+  /// How many messages of `member` this account could delete, by age:
+  /// RecentMessages.
+  | { op: "recentOf"; member: string }
+  /// Removes or bans someone, and what was picked of what they leave.
+  /// Answers how many messages it deleted; what couldn't be done after the
+  /// removal itself is said on the screen.
+  | { op: "remove"; removal: Removal }
   | { op: "audit" }
   | { op: "recoverySaved" }
   /// Replaces the account's recovery key with a new one, shown for saving
@@ -401,10 +412,12 @@ export type Action =
   | { kind: "deleteRole"; role: number }
   | { kind: "setMemberRoles"; member: string; roles: number[] }
   | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
-  | { kind: "kick"; member: string }
+  | { kind: "kick"; member: string; reason?: string }
   | { kind: "ban"; member: string; reason?: string }
   | { kind: "unban"; member: string }
-  | { kind: "timeout"; member: string; until: number }
+  | { kind: "timeout"; member: string; until: number; reason?: string }
+  /// `invite`: its id.
+  | { kind: "revokeInvite"; invite: string }
   | { kind: "setNickname"; member: string; nickname: string }
   | { kind: "rename"; name: string }
   | { kind: "setVerification"; level: Verification }
@@ -435,6 +448,51 @@ export interface AutomodRule {
   links?: { allowedDomains: string[] };
   exemptRoles: number[];
   exemptChannels: number[];
+}
+
+/// An invite, as the log has it.
+export interface Invite {
+  id: string;
+  /// Hex; `makerName` as the log names them, once known.
+  maker: string;
+  makerName: string | null;
+  /// Unix seconds.
+  made: number | null;
+  /// 0: never.
+  expiresAt: number;
+  /// 0: any number.
+  maxUses: number;
+  /// Whether someone can join by it, or why not: "banned" is its maker.
+  state: "open" | "cancelled" | "banned" | "used" | "expired";
+  /// The only person it is for, hex.
+  invitee: string | null;
+  /// Who came by it, oldest first.
+  joined: { member: string; name: string | null; at: number }[];
+  /// The link itself, where this device made it: no other holds it.
+  link: string | null;
+}
+
+/// Messages of someone this account could delete, by age.
+export interface RecentMessages {
+  hour: number;
+  day: number;
+  week: number;
+}
+
+/// What removing someone does.
+export interface Removal {
+  member: string;
+  /// Else they may come back by another invite.
+  ban: boolean;
+  reason?: string;
+  /// Cancels the invite links they made.
+  invites: boolean;
+  /// Cancels the links they came in by.
+  cameBy: boolean;
+  /// Deletes the webhooks whose URL they made.
+  webhooks: boolean;
+  /// Deletes what they sent since then, Unix seconds.
+  since: number | null;
 }
 
 /// Why a message is reported.
@@ -488,6 +546,8 @@ export interface Webhook {
   relayBot: string | null;
   /// SHA-256 of its URL's token, base64url.
   tokenHash: string;
+  /// Who made its present URL, hex: they know it.
+  maker: string;
 }
 
 export type Reply =

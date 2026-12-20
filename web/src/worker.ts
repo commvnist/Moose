@@ -39,6 +39,8 @@ import init, {
   moved_document,
   new_device,
   new_identity,
+  new_invite_code,
+  invite_id,
   new_recovery_key,
   recovery_public,
   open_inbox_item,
@@ -71,9 +73,11 @@ import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
 import { UNOPENABLE, cutToSize, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { plain } from "./markdown";
+import { recentOf, remove, type Hands } from "./removal";
 import type {
   AuditEntry,
   Action,
+  Invite,
   CommunityCopies,
   ConversationCall,
   Admission,
@@ -9106,7 +9110,7 @@ function newAccount(
   let setup: string | undefined;
   let hosted: [string, SavedServer] | null = null;
   if ("claimToken" in admission) {
-    const code = b64(crypto.getRandomValues(new Uint8Array(16)));
+    const code = new_invite_code();
     const found = { name: communityName || "My community", inviteCode: code };
     intent = { found: { claimToken: admission.claimToken, ...found } };
     setup = JSON.stringify({ found });
@@ -9837,6 +9841,65 @@ function reading(request: { conversation?: string; channel: number }): Reading |
 /// Requests that begin without the engine and wait for it where they need
 /// it: what a first visit shows doesn't wait for a megabyte to arrive.
 const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen"]);
+
+/// The shown community's invites, each with its link where this device made
+/// it. Links that no longer work are forgotten.
+function invitesOf(c: Conn): Invite[] {
+  const list = JSON.parse(engineOf(c)!.invites(Date.now())) as Omit<Invite, "link">[];
+  const kept = keptOf(c);
+  const links: Record<string, string> = { ...kept?.links };
+  const standing = kept?.inviteLink;
+  const invites = list.map((i) => ({ ...i, link: links[i.id] ?? null }));
+  if (standing) {
+    const id = invite_id(new URL(standing).hash.slice(1).split(".")[0]);
+    for (const i of invites) if (i.id === id) i.link = standing;
+  }
+  const over = invites.filter((i) => i.state !== "open" && links[i.id]);
+  if (kept && over.length > 0) {
+    for (const i of over) delete links[i.id];
+    kept.links = links;
+    void persist();
+  }
+  return invites;
+}
+
+/// What removing someone from `c`'s community is done with (removal.ts).
+function handsOn(c: Conn): Hands {
+  let failures = c.screen.failures;
+  return {
+    view: () => c.screen.view,
+    invites: () => invitesOf(c),
+    act(action) {
+      const before = c.screen.failures;
+      engineOf(c)!.act(JSON.stringify(action), Date.now());
+      flush(c);
+      if (c.screen.failures === before) return;
+      failures += c.screen.failures - before;
+      throw new Problem(c.screen.notice ?? "The change couldn't be made.");
+    },
+    async settled() {
+      // As long as answers come; a server gone quiet isn't waited for.
+      let waiting = Infinity;
+      for (let quiet = 0; quiet < 100; quiet += 1) {
+        const left = engineOf(c)?.changes_waiting() ?? 0;
+        if (left === 0) break;
+        if (left < waiting) quiet = 0;
+        waiting = left;
+        await new Promise((done) => setTimeout(done, 100));
+      }
+      push();
+      if (c.screen.failures === failures) return null;
+      failures = c.screen.failures;
+      return c.screen.notice;
+    },
+    async page(channel, before) {
+      const place = placeOf(c.host, c);
+      if (place) return history!.earlier(place, channel, before, 500);
+      const held = (c.screen.messages[channel] ?? []).filter((m) => m.id < before);
+      return { messages: held, more: false };
+    },
+  };
+}
 
 async function serve(request: Request): Promise<unknown> {
   if (!BEFORE_ENGINE.has(request.op)) await ready;
@@ -10640,11 +10703,12 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "act": {
       const c = shown();
+      const { failures } = c.screen;
       c.screen.notice = null;
       engineOf(c)!.act(JSON.stringify(request.action), Date.now());
       flush(c);
       push();
-      return null;
+      return c.screen.failures === failures;
     }
     case "report": {
       const c = shown();
@@ -10673,11 +10737,7 @@ async function serve(request: Request): Promise<unknown> {
       c.screen.notice = null;
       let code: string | null = null;
       try {
-        // Where servers keep copies, a join proves the code rather than
-        // revealing it to them; the log already holds what apps before
-        // 0.3.0 refuse, so this needs no flag.
-        const keyed = (c.screen.view?.community?.replicaServers.length ?? 0) > 0;
-        code = engineOf(c)!.create_invite(request.hours, request.maxUses, Date.now(), keyed);
+        code = engineOf(c)!.create_invite(request.hours, request.maxUses, Date.now());
       } catch {
         // Refused: the engine says why in a failed event, handled below.
       }
@@ -10690,7 +10750,25 @@ async function serve(request: Request): Promise<unknown> {
       const link = at
         ? `${originOf(at.host)}/invite#${code}.${root ?? ""}.${at.space}`
         : `${originOf(c.host)}/invite#${code}${root ? `.${root}` : ""}`;
-      return withNames(link, c.screen.view);
+      const named = withNames(link, c.screen.view);
+      const kept = keptOf(c);
+      if (kept) {
+        kept.links = { ...kept.links, [invite_id(code)]: named };
+        void persist();
+      }
+      return named;
+    }
+    case "invites":
+      return invitesOf(shown());
+    case "recentOf":
+      return recentOf(handsOn(shown()), request.member, Math.floor(Date.now() / 1000));
+    case "remove": {
+      const c = shown();
+      c.screen.notice = null;
+      const { deleted, problem } = await remove(handsOn(c), request.removal);
+      c.screen.notice = problem;
+      push();
+      return deleted;
     }
     case "audit":
       return JSON.parse(engineOf(shown())!.audit()) as unknown;

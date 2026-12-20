@@ -413,6 +413,22 @@ pub fn invite_proof(code: &[u8], root: &Hash, joiner: &PublicKey, previous: &Has
         .signature
 }
 
+/// The invite a Join names, if it names one: by the code it shows, or by
+/// the hash beside the proof it carries.
+pub fn invite_named(join: &pb::Join) -> Result<Option<Hash>, EntryError> {
+    match (join.invite_code.is_empty(), join.code_proof.is_empty()) {
+        (true, true) => Ok(None),
+        (false, true) => Ok(Some(invite_code_hash(&join.invite_code))),
+        (true, false) => join
+            .code_hash
+            .as_slice()
+            .try_into()
+            .map(Some)
+            .map_err(|_| EntryError::Malformed),
+        (false, false) => Err(EntryError::Malformed),
+    }
+}
+
 fn check_text(text: &str, min: usize, max: usize, what: &'static str) -> Result<(), EntryError> {
     let length = text.chars().count();
     if length < min || length > max || text.chars().any(char::is_control) {
@@ -787,8 +803,8 @@ impl Community {
     /// version agrees on which entries stand, whichever version stored
     /// them. Everything else about the entry is [`Community::apply`]'s.
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
-        let (entry, _) = open_entry(signed)?;
-        match entry.change {
+        let (entry, author) = open_entry(signed)?;
+        match &entry.change {
             Some(PbChange::SetCommunity(c)) => {
                 // A group's members may all hold Manage Server, to name
                 // it, which must not let one of them have its messages
@@ -801,7 +817,7 @@ impl Community {
                         names_key_id: c.names_key_id.clone(),
                         ..Default::default()
                     };
-                    if c != naming {
+                    if *c != naming {
                         return Err(EntryError::Invalid(
                             "only a community has settings besides its name",
                         ));
@@ -829,10 +845,69 @@ impl Community {
                         "only a member who isn't approved or timed out can be approved",
                     ));
                 }
+                check_text(&c.reason, 0, MAX_TOPIC, "reason")?;
+            }
+            Some(
+                PbChange::Timeout(pb::Timeout { reason, .. })
+                | PbChange::Kick(pb::Kick { reason, .. }),
+            ) => {
+                check_text(reason, 0, MAX_TOPIC, "reason")?;
             }
             _ => {}
         }
-        Ok(())
+        self.check_standing(&author, entry.change.as_ref())
+    }
+
+    /// Checks an entry made before and given back now (a server restored
+    /// from a backup), as `voucher`, the member vouching for it, signs: its
+    /// author must have been entitled to it by the rules of
+    /// [`Community::check_new`] on who may let whom in, or `voucher`,
+    /// another member, must be. So nobody gets past those rules by dating
+    /// an entry back and vouching for it themselves, and a log written
+    /// before them is still given back by someone who manages it.
+    pub fn check_vouched(&self, signed: &Signed, voucher: &PublicKey) -> Result<(), EntryError> {
+        let (entry, author) = open_entry(signed)?;
+        let change = entry.change.as_ref();
+        self.check_standing(&author, change).or_else(|e| {
+            if *voucher == author {
+                return Err(e);
+            }
+            self.check_standing(voucher, change)
+        })
+    }
+
+    /// Whether `who` may let people in as `change` does, by rules the
+    /// replay doesn't know. They bind an entry where it is made (by the
+    /// server taking it, and the app before signing it): an app or server
+    /// from before a rule replays entries that break it, so refusing one
+    /// in the replay would part it from those that hold it.
+    ///
+    /// Nobody comes in by the invite of someone banned, unless who decides
+    /// on bans vouches for it.
+    fn check_standing(&self, who: &PublicKey, change: Option<&PbChange>) -> Result<(), EntryError> {
+        match change {
+            Some(PbChange::Join(c)) => {
+                let banned = invite_named(c)?
+                    .and_then(|hash| self.invites.get(&hash))
+                    .is_some_and(|invite| self.maker_banned(invite));
+                if banned
+                    && !self
+                        .base_permissions(who)
+                        .contains(Permissions::BAN_MEMBERS)
+                {
+                    return Err(EntryError::Invalid("the invite is no longer valid"));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether whoever made `invite` is banned from this community: it
+    /// lets nobody in then. A group's invites name who they are for, whom
+    /// its owner keeps out apart from who asked them in.
+    pub fn maker_banned(&self, invite: &Invite) -> bool {
+        !self.is_conversation() && self.bans.contains_key(&invite.creator)
     }
 
     fn check_automod(&self, rules: &pb::AutomodRules) -> Result<(), EntryError> {
@@ -1497,18 +1572,7 @@ impl Community {
                     return Err(EntryError::Invalid("the document is for another identity"));
                 }
                 let disputed_at = self.disputed.get(&author).copied();
-                let named = match (c.invite_code.is_empty(), c.code_proof.is_empty()) {
-                    (true, true) => None,
-                    (false, true) => Some(invite_code_hash(&c.invite_code)),
-                    (true, false) => Some(
-                        c.code_hash
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| EntryError::Malformed)?,
-                    ),
-                    (false, false) => return Err(EntryError::Malformed),
-                };
-                let invite = if let Some(hash) = named {
+                let invite = if let Some(hash) = invite_named(&c)? {
                     let invite = self
                         .invites
                         .get(&hash)
@@ -2175,6 +2239,9 @@ impl Community {
             .for_each(|c| move_overwrite(&mut c.overwrites));
         for invite in self.invites.values_mut().filter(|i| i.creator == old) {
             invite.creator = new;
+        }
+        for webhook in self.webhooks.values_mut().filter(|w| w.maker == old) {
+            webhook.maker = new;
         }
     }
 

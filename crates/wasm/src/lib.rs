@@ -908,6 +908,20 @@ pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
     Ok(servers::merge(&parse(a)?, &parse(b)?).to_string())
 }
 
+/// A new invite code, base64url, that a join proves rather than reveals.
+#[wasm_bindgen]
+pub fn new_invite_code() -> String {
+    b64(&comvoip_core::community::new_invite_code())
+}
+
+/// The id [`Session::invites`] gives the invite of `code` (base64url).
+#[wasm_bindgen]
+pub fn invite_id(code: &str) -> Result<String, JsError> {
+    Ok(b64(&comvoip_core::community::invite_code_hash(&unb64(
+        code,
+    )?)))
+}
+
 /// An account list (JSON) keyed on `key` with entry `id` added
 /// (`present`, with the fields of the JSON object `extra`) or removed at
 /// `now` (milliseconds), as JSON: see [`servers::mark_by`].
@@ -1910,11 +1924,9 @@ impl Session {
 
     /// Creates an invite that lapses after `hours` (0: never) and allows
     /// `max_uses` joins (0: any number); returns its secret code, which
-    /// the invite link carries after `#`. `keyed`: the invite carries a key
-    /// derived from its code, so a join proves the code rather than
-    /// revealing it to the servers keeping copies (apps before 0.3.0 reveal
-    /// the code, which the log refuses, so they can't join by such an
-    /// invite).
+    /// the invite link carries after `#`. A join proves the code rather
+    /// than revealing it, so nobody reading the log learns a link that
+    /// still works (apps before 0.3.0 can't join by it).
     /// Errs when the change is refused at once (the reason also comes as a
     /// `failed` event).
     pub fn create_invite(
@@ -1922,17 +1934,8 @@ impl Session {
         hours: f64,
         max_uses: f64,
         now_ms: f64,
-        keyed: bool,
     ) -> Result<String, JsError> {
-        // A keyed invite's code has the form its joiner proves rather than
-        // reveals.
-        let code = if keyed {
-            comvoip_core::community::new_invite_code()
-        } else {
-            let mut code = vec![0u8; 16];
-            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
-            code
-        };
+        let code = comvoip_core::community::new_invite_code();
         let expires_at = if hours > 0.0 {
             (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
         } else {
@@ -1943,13 +1946,9 @@ impl Session {
                 code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
                 expires_at,
                 max_uses: max_uses as u32,
-                code_key: if keyed {
-                    comvoip_core::community::invite_code_key(&code)
-                        .public()
-                        .to_vec()
-                } else {
-                    Vec::new()
-                },
+                code_key: comvoip_core::community::invite_code_key(&code)
+                    .public()
+                    .to_vec(),
                 ..Default::default()
             },
         );
@@ -1976,6 +1975,23 @@ impl Session {
             );
             self.changing().change(change, now_ms as u64)
         })
+    }
+
+    /// How many changes the server hasn't answered for yet.
+    pub fn changes_waiting(&self) -> f64 {
+        self.engine.changes_waiting() as f64
+    }
+
+    /// The community's invites, newest first, as JSON (see
+    /// [`manage::invites`]); built only when asked for, since it reads the
+    /// whole log.
+    pub fn invites(&self, now_ms: f64) -> String {
+        let names = self.names();
+        let list = self
+            .engine
+            .community()
+            .map(|c| manage::invites(c, self.engine.log(), &names, (now_ms / 1000.0) as u64));
+        Value::from(list.unwrap_or_default()).to_string()
     }
 
     /// The audit log, newest first, as JSON (see [`manage::audit`]); built

@@ -3934,6 +3934,11 @@ impl Engine {
         true
     }
 
+    /// How many changes the server hasn't answered for yet.
+    pub fn changes_waiting(&self) -> usize {
+        self.changes.len() + usize::from(self.submitting)
+    }
+
     /// When [`Engine::tick`] should next be called (Unix ms): requests
     /// are waiting for the rate allowance. None when nothing waits. Every
     /// time given is one that `tick` acts on, offline too: one it left
@@ -5699,7 +5704,9 @@ impl Engine {
     /// restart cut off part way gets only what is missing. Empty for any
     /// other intent, or before the log is known.
     fn setup_missing(&self, intent: &Intent) -> Vec<Change> {
-        use comvoip_core::community::{ChannelKind, invite_code_hash};
+        use comvoip_core::community::{
+            ChannelKind, invite_code_hash, invite_code_key, is_proven_code,
+        };
         let Some(c) = &self.community else {
             return Vec::new();
         };
@@ -5737,6 +5744,11 @@ impl Engine {
                 missing.push(Change::CreateInvite(pb::CreateInvite {
                     code_hash: code_hash.to_vec(),
                     invitee: invitee.map(|i| i.to_vec()).unwrap_or_default(),
+                    code_key: if is_proven_code(code) {
+                        invite_code_key(code).public().to_vec()
+                    } else {
+                        Vec::new()
+                    },
                     ..Default::default()
                 }));
             }

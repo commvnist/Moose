@@ -509,6 +509,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
             &owner.identity,
             Change::Kick(pb::Kick {
                 member: alice.id().to_vec(),
+                ..Default::default()
             }),
         )
         .await;

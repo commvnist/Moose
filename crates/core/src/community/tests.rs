@@ -181,6 +181,7 @@ fn overwrite(
 fn kick(member: &Person) -> PbChange {
     PbChange::Kick(pb::Kick {
         member: member.id().to_vec(),
+        ..Default::default()
     })
 }
 
@@ -2381,6 +2382,7 @@ fn approve(member: &Person, until: u64) -> PbChange {
         member: member.id().to_vec(),
         until,
         approve: true,
+        ..Default::default()
     })
 }
 
@@ -3546,4 +3548,55 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
     let leave = || PbChange::Leave(pb::Leave {});
     assert_eq!(judged(leave(), 1000), Ok(()));
     assert!(judged(leave(), 16_000).is_err());
+}
+
+// -- Who may let whom in, judged where an entry is made ---------------------
+
+#[test]
+fn nobody_new_comes_in_by_a_banned_persons_invite_though_a_log_that_holds_one_still_replays() {
+    let (owner, mod_, mallory) = (Person::new(), Person::new(), Person::new());
+    let (friend, other) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mod_);
+    log.admit(&owner, &mallory);
+    let banning = log
+        .by(&owner, role("Moderators", Permissions::BAN_MEMBERS))
+        .sequence;
+    log.by(&owner, set_roles(&mod_, &[banning]));
+    log.by(&mallory, invite(b"left behind", 0, 0));
+    log.by(&mod_, ban(&mallory));
+
+    // Refused, and no better with a vouch by the joiner, or by a member
+    // who doesn't decide on bans.
+    let joining = log.next(&friend.key, join(&friend, b"left behind"));
+    let refused = Err(EntryError::Invalid("the invite is no longer valid"));
+    assert_eq!(log.state.check_new(&joining), refused);
+    assert_eq!(log.state.check_vouched(&joining, &friend.id()), refused);
+    let mut with_member = log.clone();
+    with_member.admit(&owner, &other);
+    assert_eq!(
+        with_member.state.check_vouched(&joining, &other.id()),
+        refused
+    );
+    // Someone who does may give back a join made before this rule.
+    assert_eq!(log.state.check_vouched(&joining, &mod_.id()), Ok(()));
+
+    // A server from before this rule took it: every version replays that
+    // log to the same state.
+    let mut older = log.clone();
+    older.state.apply(&joining).unwrap();
+    older.entries.push(joining);
+    let replayed = Community::replay(&older.entries).unwrap();
+    assert_eq!(replayed.head_hash, older.state.head_hash);
+    assert!(replayed.is_member(&friend.id()));
+
+    // Unbanned, their invites let people in again unless cancelled.
+    log.by(
+        &owner,
+        PbChange::Unban(pb::Unban {
+            member: mallory.id().to_vec(),
+        }),
+    );
+    let joining = log.next(&friend.key, join(&friend, b"left behind"));
+    assert_eq!(log.state.check_new(&joining), Ok(()));
 }
