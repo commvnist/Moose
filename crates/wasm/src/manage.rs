@@ -429,7 +429,7 @@ pub fn webhooks(c: &Community) -> Vec<Value> {
 /// `state` is "open", or why nobody can join with it: "cancelled",
 /// "banned" (its maker is), "used" up or "expired". `revealing` marks one
 /// whose code its joins leave in the log. `joined` are those who came by
-/// it, oldest first.
+/// it, oldest first, under the keys they have now.
 pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Value> {
     let mut made = HashMap::new();
     let mut joined: HashMap<_, Vec<Value>> = HashMap::new();
@@ -450,6 +450,15 @@ pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Va
                         "name": names.get(&entry.author).map(|n| &n.name),
                         "at": entry.created_at,
                     }));
+                }
+            }
+            Some(Change::RotateIdentity(change)) => {
+                if let Some((old, new)) = key_change(change) {
+                    for who in joined.values_mut().flatten() {
+                        if who["member"] == hex(&old) {
+                            who["member"] = json!(hex(&new));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -530,6 +539,42 @@ pub(crate) fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
     let card = pb::BotCard::decode(card?.body.as_slice()).ok()?;
     let document = pb::IdentityDocument::decode(card.identity_document?.body.as_slice()).ok()?;
     Some(document.identity_key)
+}
+
+/// The old key and the new one of an accepted change of identity key.
+fn key_change(change: &pb::RotateIdentity) -> Option<(PublicKey, PublicKey)> {
+    let statement = change.statement.as_ref()?;
+    let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
+    let key = |bytes| PublicKey::from_bytes(bytes).ok();
+    Some((key(&named.old_identity_key)?, key(&named.new_identity_key)?))
+}
+
+/// Every key the holder of `identity` has had by `log`, the one they have
+/// now first. The log knows them also once they left or were banned.
+pub fn keys_of(log: &[Signed], identity: PublicKey) -> Vec<PublicKey> {
+    let changes: Vec<_> = log
+        .iter()
+        .filter_map(|signed| {
+            match CommunityEntry::decode(signed.body.as_slice())
+                .ok()?
+                .change?
+            {
+                Change::RotateIdentity(change) => key_change(&change),
+                _ => None,
+            }
+        })
+        .collect();
+    let now = changes.iter().fold(
+        identity,
+        |now, (old, new)| if *old == now { *new } else { now },
+    );
+    let mut keys = vec![now];
+    for (old, new) in changes.iter().rev() {
+        if keys.last() == Some(new) {
+            keys.push(*old);
+        }
+    }
+    keys
 }
 
 /// What the log last called someone.
@@ -716,5 +761,39 @@ mod tests {
 
         add_names(&mut names, &[join()]);
         assert_eq!(names[[7; 32].as_slice()].nickname, "");
+    }
+
+    #[test]
+    fn someones_keys_are_found_from_any_of_them() {
+        let key = || comvoip_core::keys::SigningKey::generate().public();
+        let [first, second, third, other, others] = [key(), key(), key(), key(), key()];
+        let change = |old: PublicKey, new: PublicKey| Signed {
+            body: CommunityEntry {
+                change: Some(Change::RotateIdentity(pb::RotateIdentity {
+                    statement: Some(Signed {
+                        body: pb::RotationStatement {
+                            old_identity_key: old.to_vec(),
+                            new_identity_key: new.to_vec(),
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        let log = [
+            change(first, second),
+            change(other, others),
+            change(second, third),
+        ];
+        for one in [first, second, third] {
+            assert_eq!(keys_of(&log, one), [third, second, first]);
+        }
+        assert_eq!(keys_of(&[], first), [first]);
     }
 }

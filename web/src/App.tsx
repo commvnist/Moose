@@ -2043,7 +2043,6 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         <ReportsDialog
           screen={screen}
           community={community}
-          members={members}
           onMember={(id) => setOpen({ dialog: "member", id })}
           onClose={close}
         />

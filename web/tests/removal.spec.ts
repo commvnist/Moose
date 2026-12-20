@@ -9,10 +9,10 @@ import { watchConsole } from "./console";
 watchConsole();
 
 /// A community with Zed ("z"), an invite link and a webhook Zed made and
-/// three messages, on a server that takes `takes` changes and then goes
+/// three messages, the first from before Zed changed keys, on a server that takes `takes` changes and then goes
 /// quiet.
 function community(takes: number) {
-  const server = { takes, refuses: "", log: [] as string[] };
+  const server = { takes, refuses: "", log: [] as string[], keys: ["z", "z before"] };
   const members = new Set(["me", "z"]);
   const bans = new Set<string>();
   const hooks = new Set([5]);
@@ -38,6 +38,7 @@ function community(takes: number) {
         },
       }) as unknown as View,
     invites: () => [{ id: "i", maker: "z", joined: [], state: cancelled ? "cancelled" : bans.has("z") ? "banned" : "open" }] as unknown as Invite[],
+    keysOf: () => server.keys,
     act(a) {
       if (a.kind === "kick" && !members.has(a.member)) throw new Error("not a member");
       queue.push(a);
@@ -52,7 +53,7 @@ function community(takes: number) {
       if (refused) queue = [];
       return { refused: queue.length ? null : refused, waiting: queue.length > 0 };
     },
-    page: async () => ({ messages: [...messages].map((id) => ({ id, channel: 1, sender: "z", serverTime: 100 })), more: false }),
+    page: async () => ({ messages: [...messages].map((id) => ({ id, channel: 1, sender: id === 1 ? "z before" : "z", serverTime: 100 })), more: false }),
   };
   return { server, hands };
 }
@@ -91,4 +92,15 @@ test("only messages known to be deleted are counted when the server refuses", as
   const { deleted, problem } = await remove(hands, all(true));
   expect(deleted).toBe(0);
   expect(problem).toBe("Too many changes today. Not done yet: 1 invite link, 1 webhook and 3 messages.");
+});
+
+test("someone who changes keys while being banned isn't said to be banned", async () => {
+  const { server, hands } = community(1);
+  const settled = hands.settled;
+  hands.settled = async () => {
+    const answer = await settled();
+    if (server.log.length) server.keys = ["z after", "z", "z before"];
+    return answer;
+  };
+  await expect(remove(hands, all(true))).rejects.toThrow("changed keys");
 });

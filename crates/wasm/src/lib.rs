@@ -1991,6 +1991,17 @@ impl Session {
         }
     }
 
+    /// Every key the holder of `identity` (hex) has had, the one they have
+    /// now first, all hex (see [`manage::keys_of`]).
+    pub fn keys_of(&self, identity: &str) -> Vec<String> {
+        let key = manage::key_hex(identity).ok();
+        let Some(key) = key.and_then(|k| PublicKey::from_bytes(&k).ok()) else {
+            return vec![identity.to_owned()];
+        };
+        let keys = manage::keys_of(self.engine.log(), key);
+        keys.iter().map(hex).collect()
+    }
+
     /// How many changes the server hasn't answered for yet.
     pub fn changes_waiting(&self) -> f64 {
         self.engine.changes_waiting() as f64
@@ -2026,14 +2037,7 @@ impl Session {
     /// `kind`, and done by or to `person` (hex) where those are given,
     /// under whichever key they held at the time.
     pub fn audit_log(&self, person: Option<String>, kind: Option<String>, limit: u32) -> String {
-        let person = person.map_or_else(Vec::new, |id| {
-            let c = self.engine.community();
-            let member = c.and_then(|c| c.members.iter().find(|(key, _)| hex(key) == id));
-            member.map_or_else(
-                || vec![id.clone()],
-                |(_, m)| m.identity.key_history().iter().map(hex).collect(),
-            )
-        });
+        let person = person.map_or_else(Vec::new, |id| self.keys_of(&id));
         let query = audit::Query {
             person,
             kind,
@@ -2264,8 +2268,11 @@ impl Session {
                     } else {
                         document.display_name.clone()
                     };
+                    let mut earlier = m.identity.key_history();
+                    earlier.retain(|key| key != id);
                     json!({
                         "id": hex(id),
+                        "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
                         "identity": hex(&document.identity_key),
                         "memberKey": member_key,
                         "name": name,

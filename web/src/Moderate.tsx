@@ -4,7 +4,7 @@
 import { useEffect, useState } from "react";
 import { time } from "./dates";
 import { Client } from "./client";
-import { act, can, type Community } from "./Manage";
+import { act, can, memberWith, type Community } from "./Manage";
 import { P } from "./permissions";
 import { FormEnd } from "./ui/FormEnd";
 import { Dialog } from "./ui/Dialog";
@@ -132,9 +132,13 @@ export function RemoveDialog({
   const mayDelete = can(p, P.manageChannels);
   const [busy, setBusy] = useState(false);
   // Held still while what is asked for is being done.
-  const inNow = community.members.some((m) => m.id === member.id);
+  const now = memberWith(community, member.id);
+  const inNow = !!now;
   const [picksBan, setBan] = useState(inNow && mayBan && (startBan || !mayRemove));
-  const bannedNow = community.bans.some((b) => b.id === member.id);
+  // The key they have now, also once they are out.
+  const [id, setId] = useState(member.id);
+  if (now && now.id !== id) setId(now.id);
+  const bannedNow = community.bans.some((b) => b.id === id);
   const [was, setWas] = useState({ here: inNow, banned: bannedNow });
   if (!busy && (was.here !== inNow || was.banned !== bannedNow)) setWas({ here: inNow, banned: bannedNow });
   const { here, banned } = was;
@@ -157,29 +161,29 @@ export function RemoveDialog({
     let gone = false;
     void Promise.all([
       client.request<Invite[]>({ op: "invites" }).catch(() => []),
-      client.request<RecentMessages>({ op: "recentOf", member: member.id }).catch(() => ({ hour: 0, day: 0, week: 0 })),
+      client.request<RecentMessages>({ op: "recentOf", member: id }).catch(() => ({ hour: 0, day: 0, week: 0 })),
     ]).then(([invites, recent]) => {
       if (!gone) setLeft({ invites, recent });
     });
     return () => {
       gone = true;
     };
-  }, [client, member.id, tries]);
+  }, [client, id, tries]);
   // Read from this device in an instant; opened before, it would grow.
   if (!left) return null;
 
   const open = left.invites.filter((i) => i.state === "open" && !i.invitee);
-  const made = left.invites.filter((i) => i.maker === member.id && !i.invitee && (i.state === "open" || i.state === "banned"));
-  const cameBy = open.filter((i) => i.maker !== member.id && i.joined.some((j) => j.member === member.id));
+  const made = left.invites.filter((i) => i.maker === id && !i.invitee && (i.state === "open" || i.state === "banned"));
+  const cameBy = open.filter((i) => i.maker !== id && i.joined.some((j) => j.member === id));
   const brought = left.invites
-    .filter((i) => i.maker === member.id)
+    .filter((i) => i.maker === id)
     .flatMap((i) => i.joined)
     .flatMap((j) => {
       const m = community.members.find((x) => x.id === j.member);
-      return m && m.id !== member.id ? [m.nickname || m.name] : [];
+      return m && m.id !== id ? [m.nickname || m.name] : [];
     });
   const others = cameBy.reduce((n, i) => n + i.joined.length - 1, 0);
-  const webhooks = community.webhooks.filter((w) => w.maker === member.id);
+  const webhooks = community.webhooks.filter((w) => w.maker === id);
   const leaves = made.length > 0 || cameBy.length > 0 || webhooks.length > 0 || left.recent.week > 0;
   const messages = (n: number) => `${n} ${n === 1 ? "message" : "messages"}`;
 
@@ -193,7 +197,7 @@ export function RemoveDialog({
     setBusy(true);
     setError(null);
     const removal: Removal = {
-      member: member.id,
+      member: id,
       ban,
       reason: reason.trim() || undefined,
       ...chosen,

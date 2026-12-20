@@ -9877,6 +9877,7 @@ function handsOn(c: Conn): Hands {
   return {
     view: () => c.screen.view,
     invites: () => invitesOf(c),
+    keysOf: (member) => engineOf(c)!.keys_of(member),
     act(action) {
       const before = c.screen.failures;
       engineOf(c)!.act(JSON.stringify(action), Date.now());
@@ -10785,6 +10786,7 @@ async function serve(request: Request): Promise<unknown> {
       const name = (id: string) => nameOf(engine, id);
       page.entries = page.entries.map((e) => ({
         ...e,
+        removed: e.removed && { id: engine.keys_of(e.removed as unknown as string)[0], name: name(e.removed as unknown as string) },
         authorName: name(e.author),
         reason: e.reason && visible(e.reason),
         parts: e.parts.map((p) => {

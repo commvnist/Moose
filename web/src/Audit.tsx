@@ -6,7 +6,7 @@ import { full, time } from "./dates";
 import { RemoveDialog } from "./Moderate";
 import { P, PERMISSIONS } from "./permissions";
 import { Notice } from "./ui/Notice";
-import { can, type Community } from "./Manage";
+import { can, memberWith, type Community } from "./Manage";
 import type { AuditKind, AuditLine, AuditPage, AuditPart, Screen } from "./protocol";
 
 const PAGE = 50;
@@ -63,7 +63,7 @@ export function Audit({ client, screen, community }: { client: Client; screen: S
   }, [client, community, person, kind, limit]);
 
   const who = (id: string, name: string | null) => {
-    const m = community.members.find((x) => x.id === id);
+    const m = memberWith(community, id);
     return (
       <strong dir="auto" title={m?.address}>
         {m ? m.nickname || m.name : (name ?? `someone (${id.slice(0, 8)})`)}
@@ -94,12 +94,11 @@ export function Audit({ client, screen, community }: { client: Client; screen: S
       <time className="muted" dateTime={new Date(e.time * 1000).toISOString()} title={full(e.time)}>
         {time(e.time)}
       </time>
-      {removes && e.removed && !community.members.some((m) => m.id === e.removed) && cleanUp(e.removed, e.parts)}
+      {removes && e.removed && !memberWith(community, e.removed.id) && cleanUp(e.removed)}
     </li>
   );
-  const cleanUp = (id: string, parts: AuditPart[]) => {
-    const named = parts.find((p) => typeof p !== "string" && "member" in p && p.member === id) as { name: string | null } | undefined;
-    const name = named?.name ?? id.slice(0, 8);
+  const cleanUp = ({ id, name: known }: { id: string; name: string | null }) => {
+    const name = known ?? id.slice(0, 8);
     return (
       <button type="button" className="link" aria-label={`Clean up after ${name}`} onClick={() => setCleaning({ id, name })}>
         Clean up…

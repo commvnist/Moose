@@ -5,7 +5,7 @@
 import { useEffect, useState } from "react";
 import { client } from "./session";
 import { full, time } from "./dates";
-import { act, can, type Community } from "./Manage";
+import { act, can, memberWith, type Community } from "./Manage";
 import { P } from "./permissions";
 import { RemoveDialog, TimeoutDialog, deleting } from "./Moderate";
 import { ask } from "./ui/ask";
@@ -74,8 +74,8 @@ function editedBy(r: Report, screen: Screen): ChatMessage | null | undefined {
 }
 
 /// Who a report is about, as they are named now, or were.
-function senderOf(r: Report, members: Map<string, Member>): string {
-  const m = r.sender ? members.get(r.sender) : undefined;
+function senderOf(r: Report, community: Community): string {
+  const m = memberWith(community, r.sender);
   return m ? m.nickname || m.name : (r.senderName ?? "Someone");
 }
 
@@ -84,13 +84,11 @@ function senderOf(r: Report, members: Map<string, Member>): string {
 export function ReportsDialog({
   screen,
   community,
-  members,
   onMember,
   onClose,
 }: {
   screen: Screen;
   community: Community;
-  members: Map<string, Member>;
   onMember: (id: string) => void;
   onClose: () => void;
 }) {
@@ -115,8 +113,8 @@ export function ReportsDialog({
                 community={community}
                 report={r}
                 channel={channelOf(r)}
-                who={senderOf(r, members)}
-                sender={r.sender ? members.get(r.sender) : undefined}
+                who={senderOf(r, community)}
+                sender={memberWith(community, r.sender)}
                 edited={editedBy(r, screen)}
                 onMember={onMember}
               />
@@ -131,11 +129,11 @@ export function ReportsDialog({
             </h3>
             <ul className="plain closed-reports">
               {closedReports.map((r) => {
-                const by = r.closedBy ? members.get(r.closedBy) : undefined;
+                const by = memberWith(community, r.closedBy);
                 return (
                   <li key={r.id}>
                     <p>
-                      <strong dir="auto">{senderOf(r, members)}</strong> <span dir="auto">{r.text || r.title || "(files only)"}</span>
+                      <strong dir="auto">{senderOf(r, community)}</strong> <span dir="auto">{r.text || r.title || "(files only)"}</span>
                     </p>
                     <small className="muted">
                       {reasonOf(r)} in #{channelOf(r)} · closed by {by ? by.nickname || by.name : (r.closedByName ?? "a moderator")},{" "}

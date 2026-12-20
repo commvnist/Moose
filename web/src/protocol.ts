@@ -650,8 +650,8 @@ export interface AuditLine {
   time: number;
   kind: AuditKind;
   parts: AuditPart[];
-  /// Whom it removed, hex, without banning them.
-  removed: string | null;
+  /// Whom it removed without banning them: the key they have now.
+  removed: { id: string; name: string | null } | null;
   reason: string | null;
 }
 
@@ -680,6 +680,8 @@ export interface Category {
 export interface Member {
   /// The key the member takes part under, hex: a member key or the identity.
   id: string;
+  /// The keys they had before it, hex: what they sent then keeps those.
+  earlier?: string[];
   /// The identity behind it, hex: `id` itself unless `memberKey`, where it
   /// is the identity the member's profile names, once one was received.
   identity: string;
