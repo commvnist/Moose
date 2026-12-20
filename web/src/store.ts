@@ -230,12 +230,16 @@ export interface Saved {
   /// friend may reach this account here and each direct conversation the
   /// old home hosted is started again here.
   movedFrom?: string;
-  /// A document of this identity naming another address, heard of from a
-  /// log or a server, which this account's home doesn't serve: followed
-  /// only once the home does, or the person says they moved.
+  /// A document of this identity that names another address or leaves this
+  /// device out, while the home has no word of a signed-in device doing so:
+  /// followed only once it has, or the person says it was them.
   heardMove?: string;
-  /// Once the account moved away: the name it has at this device's home.
+  /// Once the account moved away: the name it has at this device's home,
+  /// the document it had there last, and whether the person said on this
+  /// device that they moved it.
   nameHere?: string;
+  documentHere?: string;
+  moveMine?: boolean;
   /// On a move's new home's device: the name the account had, where it was
   /// taken there, until the person has read that.
   renamedFrom?: string;

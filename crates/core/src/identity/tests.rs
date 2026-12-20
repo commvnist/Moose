@@ -542,6 +542,38 @@ fn a_version_that_changes_the_address_says_where_it_moved_from_and_the_next_one_
     assert_eq!(verify_document(&forged), Err(IdentityError::BadAddress));
 }
 
+/// A copy of the identity key signed a version that moves the account,
+/// leaves the phone out and lists a device of its own.
+#[test]
+fn taking_a_version_back_says_again_what_the_one_before_it_said() {
+    let f = Fixture::new();
+    let (base, _, _, phone, _) = fork(&f);
+    let old = SigningKey::generate().public();
+    let base = next_document(&f.identity, &base, |c| c.revoked.push(old)).unwrap();
+    let theirs = SigningKey::generate();
+    let forged = next_document(&f.identity, &base, |c| {
+        c.address = Address::parse("alice@c.example").unwrap();
+        c.display_name = "Mallory".into();
+        revoke_device(c, &phone.public());
+        add_device(
+            c,
+            &issue_device_certificate(&f.identity, theirs.public(), "Theirs", 1),
+        );
+    })
+    .unwrap();
+    let later = next_document(&f.identity, &forged, |_| {}).unwrap();
+    let back = take_back(&f.identity, &later, &base, f.address.clone()).unwrap();
+    let (back, before) = (
+        verify_document(&back).unwrap(),
+        verify_document(&base).unwrap(),
+    );
+    assert_eq!(back.version, verify_document(&later).unwrap().version + 1);
+    assert_eq!(back.address, f.address);
+    assert_eq!(back.display_name, before.display_name);
+    assert_eq!(back.devices, before.devices);
+    assert_eq!(back.revoked, BTreeSet::from([old, theirs.public()]));
+}
+
 #[test]
 fn of_two_documents_at_one_version_a_move_wins_else_the_lower_digest() {
     let f = Fixture::new();

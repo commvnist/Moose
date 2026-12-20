@@ -3230,16 +3230,18 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
   );
 }
 
-/// A move this device heard of and its home didn't, so whoever holds a
-/// copy of the account's key could have made it up.
-function HeardMoveBanner({ address, onRefuse }: { address: string; onRefuse: () => void }) {
+/// A move no signed-in device told this device's home of, so whoever holds
+/// a copy of the account's key could have made it up. `followed`: an app up
+/// to 0.6.2 took it all the same.
+function HeardMoveBanner({ address, followed, onRefuse }: { address: string; followed?: boolean; onRefuse: () => void }) {
   const here = serverName(location.host);
   return (
     <div className="banner" role="region" aria-label="Did you move your account?">
       <p>
         <strong>Did you move your account to {address}?</strong> Something signed with your account's keys says so, but
-        your server, {here}, hasn't heard of it. Nothing has changed on this device. If it wasn't you, someone else has
-        your keys.
+        your server, {here}, has no word of it from you.{" "}
+        {followed ? "Until you answer, this device sends nothing there." : "Nothing has changed on this device."} If it
+        wasn't you, someone else has your keys.
       </p>
       <div className="row">
         <button onClick={() => client.request({ op: "followMove" })}>I moved it</button>
@@ -3249,15 +3251,50 @@ function HeardMoveBanner({ address, onRefuse }: { address: string; onRefuse: () 
   );
 }
 
-/// What this device knows of the account moving away, and the way back,
-/// which stays open once there is nothing left to say.
+/// A removal of this device that its home has no word of.
+function HeardRemovalBanner({ address, onRefuse }: { address: string | null; onRefuse: () => void }) {
+  const [deleting, setDeleting] = useState(false);
+  return (
+    <div className="banner" role="region" aria-label="Did you remove this device?">
+      <p>
+        <strong>Did you remove this device from your account?</strong> Something signed with your account's keys says so
+        {address && ` and moves the account to ${address}`}, but your server, {serverName(location.host)}, has no word of
+        it from you. Nothing was deleted here. If it wasn't you, someone else has your keys.
+      </p>
+      <div className="row">
+        <button onClick={() => setDeleting(true)}>I removed it</button>
+        <button onClick={onRefuse}>I didn't remove it</button>
+      </div>
+      {deleting && (
+        <Dialog title="Delete your account from this device?" onClose={() => setDeleting(false)}>
+          <div className="stack">
+            <p>This device is signed out, and everything it kept is deleted.</p>
+            <div className="actions">
+              <button onClick={() => setDeleting(false)}>Cancel</button>
+              <button className="primary danger" onClick={() => client.request({ op: "followMove" })}>
+                Delete
+              </button>
+            </div>
+          </div>
+        </Dialog>
+      )}
+    </div>
+  );
+}
+
+/// What this device knows of a change to the account that its person may
+/// not have made, and the way back, which stays open once there is nothing
+/// left to say.
 function MoveNotices({ home }: { home: HomeScreen | null }) {
   const [refusing, setRefusing] = useState(false);
   const refuse = () => setRefusing(true);
+  const { moved, heardMove: heard } = home ?? {};
   return (
     <>
-      {home?.moved && <MovedBanner moved={home.moved} onRefuse={refuse} />}
-      {home?.heardMove && <HeardMoveBanner address={home.heardMove} onRefuse={refuse} />}
+      {moved && !moved.unsure && <MovedBanner moved={moved} onRefuse={refuse} />}
+      {moved?.unsure && <HeardMoveBanner address={moved.address} followed onRefuse={refuse} />}
+      {heard?.removed && <HeardRemovalBanner address={heard.address} onRefuse={refuse} />}
+      {heard && !heard.removed && heard.address && <HeardMoveBanner address={heard.address} onRefuse={refuse} />}
       {refusing && <RefuseMove onClose={() => setRefusing(false)} />}
     </>
   );
@@ -3299,10 +3336,10 @@ function RefuseMove({ onClose }: { onClose: () => void }) {
     );
   }
   return (
-    <Dialog title="Keep your account where it was" onClose={onClose}>
+    <Dialog title="Keep your account here" onClose={onClose}>
       <div className="stack">
         <p>
-          Your account keeps the address it had, and your devices go on there. If you did move it yourself, close this
+          Your account keeps the address and the devices it had. If you did make the change yourself, close this
           instead.
         </p>
         {error && (
@@ -3313,7 +3350,7 @@ function RefuseMove({ onClose }: { onClose: () => void }) {
         <div className="actions">
           <button onClick={onClose}>Cancel</button>
           <button className="primary" disabled={stage === "working"} onClick={() => void keep()}>
-            Keep it where it was
+            Keep it here
           </button>
         </div>
       </div>

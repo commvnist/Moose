@@ -146,9 +146,10 @@ export type Request =
   | { op: "recoverySaved" }
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
-  /// The person moved their account, as this device heard: it follows.
+  /// The person made the change this device heard of: it follows the move,
+  /// or deletes what it kept.
   | { op: "followMove" }
-  /// They didn't: the account keeps the address it had.
+  /// They didn't: the account keeps what it had.
   | { op: "refuseMove" }
   /// Whether this device can tell its home of a move: false once its
   /// sign-in there has ended.
@@ -1004,11 +1005,13 @@ export interface HomeScreen {
   /// this device's home: the device stops writing there and shows how to
   /// sign in at the new home.
   /// Where the account moved. `untold`: its old home, this device's,
-  /// still names the old address and can't be told from here.
-  moved: { address: string; host: string; untold: boolean } | null;
-  /// Where the account moved as this device heard, though its home didn't:
-  /// the person is asked.
-  heardMove: string | null;
+  /// still names the old address and can't be told from here. `unsure`: no
+  /// signed-in device said so, so the person is asked.
+  moved: { address: string; host: string; untold: boolean; unsure: boolean } | null;
+  /// A change this device heard of and its home has no word of: the person
+  /// is asked. `address`, where it moves the account; `removed`, that it
+  /// takes this device off the account.
+  heardMove: { address: string | null; removed: boolean } | null;
   notice: string | null;
 }
 

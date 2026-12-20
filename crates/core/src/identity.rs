@@ -341,6 +341,40 @@ pub fn next_document(
     next_carrying(identity, current, change, None)
 }
 
+/// The version after `newest`, another document of `identity`, with the
+/// name, devices and removals of `kept` again, the address `address`, and
+/// the devices only `newest` lists removed. The recovery key stays as
+/// `newest` has it, since only its holder changes it.
+pub fn take_back(
+    identity: &SigningKey,
+    newest: &Signed,
+    kept: &Signed,
+    address: Address,
+) -> Result<Signed, IdentityError> {
+    let (later, held) = (verify_document(newest)?, verify_document(kept)?);
+    if held.identity_key != identity.public() {
+        return Err(IdentityError::NotCurrentIdentity);
+    }
+    let body: IdentityDocument = decode(&kept.body)?;
+    next_document(identity, newest, |content| {
+        content.address = address;
+        content.display_name = held.display_name;
+        content.devices = body.devices;
+        content.revoked = body
+            .revoked_devices
+            .iter()
+            .filter_map(|k| PublicKey::from_bytes(k).ok())
+            .collect();
+        for device in &later.devices {
+            let key = device.device_key;
+            let known = held.devices.iter().any(|d| d.device_key == key);
+            if !known && !content.revoked.contains(&key) {
+                content.revoked.push(key);
+            }
+        }
+    })
+}
+
 /// [`next_document`], also carrying `recovery_change` after the changes
 /// `current` carries, keeping the newest [`MAX_RECOVERY_CHANGES`].
 fn next_carrying(

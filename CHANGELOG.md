@@ -25,12 +25,18 @@ doesn't exist.
 ### Security
 
 - **Moving your account to another server takes a device that is signed in
-  to it.** If your app hears of a move that your server doesn't know of, it
-  asks "Did you move your account?" and changes nothing until you answer. If
-  it wasn't you, it keeps your account where it is and offers to change your
-  keys.
+  to it.** If your app hears of a move that your server has no word of from
+  such a device, it asks "Did you move your account?" and changes nothing
+  until you answer. If it wasn't you, it keeps your account and its devices
+  as they were and offers to change your keys. After a move made with version
+  0.6, your other devices ask too.
+- **Removing a device takes one that is signed in, too.** A device deletes
+  what it kept once your server says that you removed it. If it hears of a
+  removal your server has no word of, it keeps everything and asks "Did you
+  remove this device from your account?". Update your server for this: with
+  version 0.6 there, a removed device asks instead of deleting.
 - **If your account was moved without you,** "Your account moved" now has
-  "I didn't move it", which brings it back.
+  "I didn't move it", which brings it back, with the name and devices it had.
 - **Accounts are better protected when someone signs up with an invite.**
 
 ### Fixed

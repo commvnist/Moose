@@ -64,6 +64,7 @@ import init, {
   unwrap_for_recovery,
   reseal_member,
   without_device,
+  take_back,
   unwrap_for_passkey,
   unwrap_for_password,
   wrap_for_passkey,
@@ -1393,7 +1394,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         return;
       case "ownDocument":
         // A member key's own document is made here from the identity's.
-        if (!c.member) void adopt(event.document, true);
+        if (!c.member) void adopt(event.document, "heard");
         break;
       case "deviceRevoked":
         void lookForRemoval();
@@ -3305,7 +3306,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     if (callEvent(s.key, event)) continue;
     switch (event.type) {
       case "ownDocument":
-        void adopt(event.document, true);
+        void adopt(event.document, "heard");
         break;
       case "deviceRevoked":
         void lookForRemoval();
@@ -4040,7 +4041,7 @@ function homeScreen(): HomeScreen | null {
     address: info(keysOf(saved).document).address,
     displayName: info(keysOf(saved).document).displayName,
     moved: movedScreen(),
-    heardMove: saved.heardMove && moveAsked ? info(saved.heardMove).address : null,
+    heardMove: heardScreen(),
     notice: homeNotice,
   };
 }
@@ -4081,7 +4082,18 @@ function movedTo(): { address: string; host: string } | null {
 
 function movedScreen(): HomeScreen["moved"] {
   const moved = movedTo();
-  return moved && { ...moved, untold: homeUntold };
+  return moved && { ...moved, untold: homeUntold, unsure: moveUnsure && !saved?.moveMine };
+}
+
+function heardScreen(): HomeScreen["heardMove"] {
+  if (!saved?.heardMove || !moveAsked) return null;
+  const { document, deviceSeed } = keysOf(saved);
+  const heard = info(saved.heardMove);
+  const device = public_key_of(deviceSeed);
+  return {
+    address: heard.address === info(document).address ? null : heard.address,
+    removed: !heard.devices.some((d) => d.device === device),
+  };
 }
 
 // -- Friends and the inbox ------------------------------------------------------
@@ -6008,12 +6020,15 @@ async function homeDocument(name: string): Promise<string | null> {
 
 /// Takes a newer document of this identity, which another device stored
 /// at the home (a device added, say): every engine carries it to its
-/// server and log. An older one, another identity's, or one that no
-/// longer lists this device is ignored. One `heard` of, from a log or a
-/// server's word, may have been signed by whoever holds a copy of the
-/// identity key: a new address in it is followed only once the home serves
-/// it, which takes it only from a device signed in to the account.
-async function adopt(document: string, heard = false) {
+/// server and log. An older one or another identity's is ignored.
+///
+/// Whoever holds a copy of the identity key can sign one and put it in a
+/// log, or bring it to the home. So one from there ("heard" in a log or
+/// from a server, or the "home"'s) that leaves this device out, or names a
+/// new address, only counts once the home says that a device signed in to
+/// the account removed this one, or moved the account. Until then this
+/// device goes on as before and asks. The person's "own" change is taken.
+async function adopt(document: string, from: "heard" | "home" | "own" = "home") {
   if (!saved) return;
   const keys = keysOf(saved);
   let next: DocumentInfo;
@@ -6032,32 +6047,44 @@ async function adopt(document: string, heard = false) {
     return;
   }
   const listed = next.devices.some((d) => d.device === device);
-  if (
-    heard &&
-    next.address !== mine.address &&
-    (next.version === mine.version || (next.version > mine.version && listed))
-  ) {
-    await holdMove(document);
+  if (next.version < mine.version || document === keys.document) return;
+  if (!listed) {
+    if (await wasRemoved(device)) await removed();
+    else await holdMove(document);
     return;
   }
-  if (next.version === mine.version && document !== keys.document) {
+  if (next.address !== mine.address && from !== "own") {
+    const told =
+      (from === "home" && domainOf(next.address) === serverName(saved.home)) ||
+      (await accountWord("", device))?.moved_to === next.address;
+    if (!told) {
+      await holdMove(document);
+      return;
+    }
+    // Another change may have been taken meanwhile.
+    if (!saved) return;
+    if (keysOf(saved).document !== keys.document) return adopt(document, from);
+  }
+  if (next.version === mine.version) {
     await mergeFork(keys, document);
     return;
   }
-  if (next.version <= mine.version) return;
-  if (!listed) {
-    // This device's own identity signed it away.
-    await removed();
-    return;
-  }
   const name = homeName(saved);
+  if (movedTo() === null) saved.documentHere = keys.document;
   keys.document = document;
   saved.identity = JSON.stringify(keys);
   const moved = movedTo() !== null;
   if (moved) saved.nameHere = name;
-  else delete saved.nameHere;
+  else {
+    delete saved.nameHere;
+    delete saved.documentHere;
+    delete saved.moveMine;
+  }
   const held = saved.heardMove;
-  const settled = held !== undefined && (info(held).address === next.address || info(held).version < next.version);
+  const settled =
+    held !== undefined &&
+    (info(held).version < next.version ||
+      (info(held).address === next.address && info(held).devices.some((d) => d.device === device)));
   if (settled) delete saved.heardMove;
   // A recovery key shown here for saving that another device has since
   // replaced no longer works: it isn't offered any more.
@@ -6093,10 +6120,10 @@ async function adopt(document: string, heard = false) {
   if (next.recovery !== mine.recovery) void sealedAgain();
   if (moved) void tellHome();
   // What was held may be newer still, or another change at this version.
-  if (settled) await adopt(held);
+  if (settled) await adopt(held, "heard");
 }
 
-// -- A move this device hears of ------------------------------------------------
+// -- A change this device hears of ----------------------------------------------
 
 /// Whether the person is asked about `saved.heardMove`: once the home has
 /// had time to be told by the device that moved the account.
@@ -6104,9 +6131,9 @@ let moveAsked = false;
 /// How long after hearing of a move the home is asked about it, each time.
 const MOVE_LOOKS_MS = [0, 4_000, 8_000];
 
-/// Keeps a document with another address, `heard` of while the home serves
-/// the one this device has, and goes on as before: nothing follows it until
-/// the home serves it or the person says they moved.
+/// Keeps a document that moves the account or leaves this device out, and
+/// goes on as before: nothing follows it until the home says that a device
+/// signed in to the account did so, or the person does.
 async function holdMove(document: string) {
   if (!saved || saved.heardMove === document) return;
   if (saved.heardMove && info(saved.heardMove).version > info(document).version) return;
@@ -6116,46 +6143,91 @@ async function holdMove(document: string) {
   for (const wait of MOVE_LOOKS_MS) {
     await new Promise((done) => setTimeout(done, wait));
     if (saved?.heardMove !== document) return;
-    const served = await homeDocument(homeName(saved));
-    if (served) await adopt(served);
+    await lookForRemoval();
   }
   if (saved?.heardMove !== document) return;
   moveAsked = true;
   push();
 }
 
-/// The account keeps the address it had, though a document signed with its
-/// key named another: a next document names the old one again, over every
-/// copy of the other. Where the home itself was told of the move, that is
-/// this home's address.
+/// What devices signed in to the account said of it to the server at
+/// `base` ("" for the home): whether they removed `device`, and where the
+/// person moved the account. Null where the server can't be reached or, up
+/// to 0.6.2, keeps no such word.
+async function accountWord(base: string, device: string): Promise<{ removed: boolean; moved_to: string | null } | null> {
+  if (!saved) return null;
+  const { identity } = info(keysOf(saved).document);
+  try {
+    const response = await fetch(`${base}/.well-known/comvoip/word/${identity}/${device}`, { cache: "no-store" });
+    return response.ok ? await response.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/// Whether a device signed in to the account removed `device`, as the home
+/// says, or the home the person moved the account to.
+async function wasRemoved(device: string): Promise<boolean> {
+  const here = await accountWord("", device);
+  if (here?.removed) return true;
+  const domain = domainOf(here?.moved_to ?? (saved?.moveMine ? movedTo()?.address : null) ?? "");
+  if (!saved || !domain || domain === serverName(saved.home)) return false;
+  const host = hostNaming(present(saved.list).map((e) => e.server), domain) ?? domain;
+  return (await accountWord(originOf(host), device))?.removed === true;
+}
+
+/// Whether this device's sign-in at its home holds: false only once the
+/// home says that it has ended. Learns the account's name there on the way,
+/// which a device that followed a move with an app up to 0.6.2 may not know.
+async function signedInAtHome(): Promise<boolean> {
+  if (!saved?.token) return false;
+  let me: Response;
+  try {
+    me = await authed(saved.token, "GET", "/v1/account/me");
+  } catch {
+    // Out of reach, it isn't known to have ended.
+    return true;
+  }
+  if (me.ok && saved && movedTo() && !saved.nameHere) saved.nameHere = ((await me.json()) as { name: string }).name;
+  return me.status !== 401;
+}
+
+/// The person didn't make the change this device heard of, or followed: a
+/// next document, over every copy of it, says again what the account had
+/// before. That is the home's own document, or this device's where the
+/// home took the change itself.
 async function refuseMove() {
   if (!saved) return;
   const host = serverName(saved.home);
-  if (!saved.token) {
-    throw new Problem(`This device's sign-in at ${host} has ended. Sign in there in another browser: that brings your account back to it.`);
-  }
+  const live = await signedInAtHome();
+  const ended = () =>
+    new Problem(`This device's sign-in at ${host} has ended. Sign in there in another browser: that brings your account back to it.`);
+  if (!saved) return;
   const served = await homeDocument(homeName(saved));
-  if (!served || !saved?.token) throw new Problem("Can't reach your server. Check your connection and try again.");
+  if (!saved) return;
+  if (!served) throw live ? new Problem("Can't reach your server. Check your connection and try again.") : ended();
   const { identitySeed: seed, document: mine, deviceSeed } = keysOf(saved);
   const heard = saved.heardMove;
   const address = heard ? info(mine).address : `${homeName(saved)}@${host}`;
-  const back = (document: string) =>
-    info(document).address === address ? null : with_address(seed, document, address);
+  const lists = (document: string, device: string) => info(document).devices.some((d) => d.device === device);
+  const homes = info(served).address === address && lists(served, public_key_of(deviceSeed));
+  let kept = homes ? served : heard ? mine : (saved.documentHere ?? served);
   const version = (document: string) => info(document).version;
-  const base = [mine, served, ...(heard ? [heard] : [])].reduce((a, b) => (version(b) > version(a) ? b : a));
-  let next = back(base) ?? base;
-  if (base === heard) {
-    // Devices only that document lists came with it.
-    const known = [...info(served).devices, ...info(mine).devices].map((d) => d.device);
-    for (const { device } of info(heard).devices) {
-      if (!known.includes(device) && device !== public_key_of(deviceSeed)) next = without_device(seed, next, device);
-    }
+  const newest = [served, mine, ...(heard ? [heard] : [])].reduce((a, b) => (version(b) > version(a) ? b : a));
+  // One the person did remove since stays removed.
+  for (const { device } of info(kept).devices) {
+    if (!lists(newest, device) && (await wasRemoved(device))) kept = without_device(seed, kept, device);
   }
-  // Further ahead than one version, the home takes it as this device signs
-  // in there.
-  if (version(next) === version(served) + 1) next = await storeDocument(saved.token, next, back);
+  let next = take_back(seed, newest, kept, address);
+  // Only a sign-in that holds gives the home an address again. Further
+  // ahead than one version, the home takes it as this device connects.
+  if (!live && info(served).address !== address) throw ended();
+  if (live && saved?.token && version(next) === version(served) + 1) {
+    next = await storeDocument(saved.token, next, (current) => take_back(seed, current, kept, address));
+  }
+  if (!saved) return;
   delete saved.heardMove;
-  await adopt(next);
+  await adopt(next, "own");
   await persist();
   push();
 }
@@ -6163,12 +6235,20 @@ async function refuseMove() {
 /// Whether this device's home, which the account left, still names the old
 /// address though this device tried to tell it.
 let homeUntold = false;
+/// Whether nobody signed in to the account said that it moved: this device
+/// then followed on a log's word, with an app up to 0.6.2.
+let moveUnsure = false;
 
 /// Tells the home the account left where it went, so it sends people there.
 /// It takes that only from a device signed in to the account: each server
 /// is told as this device connects, and the home here too, by the account's
 /// session. Looked at again each time the app starts.
 async function tellHome() {
+  if (saved?.moveMine && saved.token) {
+    // The account's other devices here follow on this word.
+    const { address } = info(keysOf(saved).document);
+    await authed(saved.token, "PUT", "/v1/account/move", { address }).catch(() => undefined);
+  }
   const told = async () => {
     const served = saved && (await homeDocument(homeName(saved)));
     if (!served || !saved || !movedTo()) return null;
@@ -6184,6 +6264,8 @@ async function tellHome() {
   }
   const last = await told();
   homeUntold = last !== null && !last.done;
+  const word = saved && (await accountWord("", public_key_of(keysOf(saved).deviceSeed)));
+  if (word) moveUnsure = word.moved_to !== movedTo()?.address;
   push();
 }
 
@@ -6207,16 +6289,22 @@ async function mergeFork(keys: Keys, other: string) {
   }
   // The merged document follows the winner, which this device takes first.
   saved.nameHere = homeName(saved);
+  if (movedTo() === null) saved.documentHere = keys.document;
   saved.identity = JSON.stringify({ ...keys, document: other });
-  await adopt(merged);
+  await adopt(merged, "own");
 }
 
-/// A server refused this device as revoked: only the home's signed
-/// document can show it, so read that.
+/// Asks the home whether this device was removed, reads its document, and
+/// looks again at one held, which the home may have had word of since: at
+/// each start, and where a server refused this device as revoked.
 async function lookForRemoval() {
   if (!saved) return;
-  const document = await homeDocument(homeName(saved));
+  // Whatever the versions: a refusal may have put this device's document
+  // above the one the person removed it with.
+  if (await wasRemoved(public_key_of(keysOf(saved).deviceSeed))) return removed();
+  const document = saved && (await homeDocument(homeName(saved)));
   if (document) await adopt(document);
+  if (saved?.heardMove) await adopt(saved.heardMove, "heard");
 }
 
 /// This device was removed from its account, or the account's keys were
@@ -7735,7 +7823,10 @@ function handOver(port: MessagePort) {
   port.onmessage = (event: MessageEvent<{ moved?: unknown }>) => {
     clearTimeout(timer);
     port.close();
-    if (typeof event.data?.moved === "string") void adopt(event.data.moved);
+    if (typeof event.data?.moved === "string" && saved) {
+      saved.moveMine = true;
+      void adopt(event.data.moved, "own");
+    }
   };
 }
 
@@ -7914,13 +8005,18 @@ async function openAccount(): Promise<{ account: boolean }> {
   void syncVault("verified");
   void syncVault("conversations");
   void flushOutbox();
-  void homeDocument(homeName(saved))
-    .then((d) => (d ? adopt(d) : undefined))
+  void signedInAtHome()
+    .then(lookForRemoval)
     .then(() => {
       moveAsked = true;
       push();
       if (movedTo()) return tellHome();
     });
+  if (saved.token) {
+    // A home up to 0.6.2 named another device for an account moved there.
+    const device_key = public_key_of(keysOf(saved).deviceSeed);
+    void authed(saved.token, "PUT", "/v1/account/session", { device_key }).catch(() => undefined);
+  }
   void moveProfile();
   void settleRecoveryChange()
     .catch((e: unknown) => console.warn("comvoip: recovery key change unsettled:", e))
@@ -8887,10 +8983,16 @@ async function serve(request: Request): Promise<unknown> {
     case "signupOpen":
       return await signupOpen();
     case "followMove": {
-      const heard = saved?.heardMove;
-      if (!saved || !heard) return null;
+      if (!saved) return null;
+      const heard = saved.heardMove;
+      if (heard && heardScreen()?.removed) {
+        await removed();
+        return null;
+      }
       delete saved.heardMove;
-      await adopt(heard);
+      saved.moveMine = true;
+      if (heard) await adopt(heard, "own");
+      else void tellHome();
       await persist();
       push();
       return null;
@@ -8899,12 +9001,7 @@ async function serve(request: Request): Promise<unknown> {
       await refuseMove();
       return null;
     case "canTellHome":
-      if (!saved?.token) return false;
-      // Out of reach, it isn't known to have ended.
-      return await authed(saved.token, "GET", "/v1/account/me").then(
-        (r) => r.status !== 401,
-        () => true,
-      );
+      return signedInAtHome();
     case "renamedRead": {
       if (saved?.renamedFrom) {
         delete saved.renamedFrom;
