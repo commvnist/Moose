@@ -4198,7 +4198,10 @@ async fn a_text_sent_while_another_device_starts_the_group_again_is_read_there()
 async fn a_member_replacing_the_group_by_nothing_silences_it_a_minute_at_most_each_time() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let count = |p: &Peer| (p.double.commits, p.double.leases_asked);
+    let before = [count(&owner_peer), count(&bob_peer)];
     for round in 0..8 {
+        let so_far = [count(&owner_peer), count(&bob_peer)];
         meddler.replace_by_nothing(general).await;
         let text = format!("round {round}");
         let now = owner_peer.clock();
@@ -4213,7 +4216,17 @@ async fn a_member_replacing_the_group_by_nothing_silences_it_a_minute_at_most_ea
             secs += 5;
         }
         println!("round {round}: {secs} s");
+        // Whether the meddler's claim meets an app's is up to its wait. One
+        // that started the group in the last hour asks for none to meet.
+        let now = [count(&owner_peer), count(&bob_peer)];
+        for app in 0..2 {
+            let started = so_far[app].0 > before[app].0;
+            let asked = now[app].1 - so_far[app].1;
+            assert!(!started || asked == 0, "round {round}: claimed again");
+        }
     }
+    let starts = count(&owner_peer).0 + count(&bob_peer).0 - before[0].0 - before[1].0;
+    assert!(starts >= 8, "{starts} starts");
 }
 
 #[tokio::test]
