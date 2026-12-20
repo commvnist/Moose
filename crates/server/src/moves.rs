@@ -86,6 +86,10 @@ pub const LEASE_SECONDS: i32 = 90;
 /// here nor a place in its community, all together; of those, as many from
 /// one server as one account may have (`MAX_SPACES_PER_CREATOR`).
 const MAX_FOR_VISITORS: i64 = 2_000;
+/// Of those, the most not landed yet. Each may be from a server its asker
+/// runs, and all may move here at once: no more are taken than can land
+/// within a few minutes, however slowly those servers answer.
+const MAX_UNDER_WAY_FOR_VISITORS: i64 = 100;
 /// How often a complete copy reads the old hub's log for the move.
 const POLL: Duration = Duration::from_secs(2);
 /// How long after the move the copier waits before its last pass, for a
@@ -649,6 +653,7 @@ pub(crate) async fn start(
     let grant = grant
         .cloned()
         .filter(|g| own_grant(g, &session.identity, &from, space, &app.config.domain));
+    charge_to_member(app, &from, space, &session.identity).await?;
     if let Some(state) = current(app, &from, space, &root, replica).await? {
         return Ok(state);
     }
@@ -677,6 +682,9 @@ pub(crate) async fn start(
     // seconds, as while a copy runs.
     let asker = session.identity.as_bytes().as_slice();
     let known = member || has_account(app, asker).await?;
+    if !known {
+        room_for_visitor(app, &from).await?;
+    }
     let waits = Asked {
         id: 0,
         stage: Stage::Copying,
@@ -746,24 +754,82 @@ pub(crate) async fn start(
             },
         ));
     }
-    room_for_visitor(app, &session.identity, &source.from).await?;
     let account = session.identity.as_bytes().as_slice();
     begin(app, place, account, source, &root, &state, &entries).await
 }
 
-/// Refuses `asker` another copy from `from` if they are a visitor, someone
-/// with neither an account here nor a place in this server's community, and
-/// visitors' copies are as many as this server keeps. Anyone can sign in
-/// with a new identity, so what one account may hold bounds no visitor;
-/// nobody else's copies count here, nor are they refused.
-async fn room_for_visitor(app: &App, asker: &PublicKey, from: &Host) -> Result<(), Failure> {
-    if has_account(app, asker.as_bytes()).await? || app.community.is_member(asker).await {
+/// Makes the copy of `from`'s `space` that `member` asks for theirs, if it
+/// is a visitor's and they are in the conversation and known here: it has a
+/// member's turn and share from then on. Left as it is while they have
+/// another under way, or as many as one account may.
+async fn charge_to_member(
+    app: &App,
+    from: &Host,
+    space: u64,
+    member: &PublicKey,
+) -> Result<(), Failure> {
+    let copy: Option<(i64, Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT id, creator, replica FROM spaces
+         WHERE moved_from = $1 AND moved_space = $2 AND NOT landed",
+    )
+    .bind(from.to_string())
+    .bind(i(space))
+    .fetch_optional(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    let Some((id, visitor, replica)) = copy else {
+        return Ok(());
+    };
+    let key = member.as_bytes().as_slice();
+    if visitor == key
+        || !known_here(app, key, from).await?
+        || known_here(app, &visitor, from).await?
+    {
         return Ok(());
     }
+    // Its log is read whole: one at a time for each who asks.
+    let Some(_one) = app.copying.askers.take(key.to_vec()) else {
+        return Ok(());
+    };
+    let log = replay(app, u(id), i64::MAX).await?;
+    if !log.is_some_and(|state| state.is_member(member)) {
+        return Ok(());
+    }
+    let charged = sqlx::query(
+        "UPDATE spaces SET creator = $2 WHERE id = $1 AND NOT landed AND creator = $3
+           AND (SELECT count(*) FROM spaces WHERE creator = $2 AND replica = $4) < $5",
+    )
+    .bind(id)
+    .bind(key)
+    .bind(&visitor)
+    .bind(replica)
+    .bind(crate::spaces::MAX_SPACES_PER_CREATOR)
+    .execute(&app.pool)
+    .await;
+    match charged {
+        // `spaces_one_copy`: they have another under way.
+        Err(e)
+            if e.as_database_error()
+                .is_some_and(|d| d.is_unique_violation()) =>
+        {
+            Ok(())
+        }
+        charged => charged.map(drop).map_err(|e| ServerError::from(e).into()),
+    }
+}
+
+/// Refuses a visitor, someone with neither an account here nor a place in
+/// this server's community, another copy from `from` while visitors' copies
+/// are as many as this server keeps, or as it has under way. Anyone can sign
+/// in with a new identity, so what one account may hold bounds no visitor;
+/// nobody else's copies count here, nor are they refused.
+async fn room_for_visitor(app: &App, from: &Host) -> Result<(), Failure> {
     // Not by who has a stored identity: those of new people are kept for a
     // few only (identity.rs), and the others' copies count all the same.
-    let mut copies: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
-        "SELECT creator, count(*), count(*) FILTER (WHERE moved_from = $1) FROM spaces
+    let mut copies: Vec<(Vec<u8>, i64, i64, i64)> = sqlx::query_as(
+        "SELECT creator, count(*), count(*) FILTER (WHERE moved_from = $1),
+                count(*) FILTER (WHERE NOT landed AND NOT (replica AND copied_at IS NOT NULL))
+         FROM spaces
          WHERE moved_from IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = creator)
          GROUP BY creator",
@@ -778,10 +844,16 @@ async fn room_for_visitor(app: &App, asker: &PublicKey, from: &Host) -> Result<(
         .collect();
     let members = app.community.members_of(&askers).await;
     copies.retain(|(key, ..)| !members.iter().any(|m| m.as_bytes().as_slice() == key));
-    let room = |copies: &[(Vec<u8>, i64, i64)]| {
-        let all: i64 = copies.iter().map(|(_, all, _)| all).sum();
-        let from_one: i64 = copies.iter().map(|(.., from_one)| from_one).sum();
-        all < MAX_FOR_VISITORS && from_one < crate::spaces::MAX_SPACES_PER_CREATOR
+    let room = |copies: &[(Vec<u8>, i64, i64, i64)]| {
+        let (mut all, mut from_one, mut under_way) = (0, 0, 0);
+        for (_, held, from_there, copying) in copies {
+            all += held;
+            from_one += from_there;
+            under_way += copying;
+        }
+        all < MAX_FOR_VISITORS
+            && from_one < crate::spaces::MAX_SPACES_PER_CREATOR
+            && under_way < MAX_UNDER_WAY_FOR_VISITORS
     };
     if !room(&copies) {
         // A network peer's copies are charged to its key. One whose card
@@ -795,10 +867,10 @@ async fn room_for_visitor(app: &App, asker: &PublicKey, from: &Host) -> Result<(
     if room(&copies) {
         return Ok(());
     }
-    tracing::info!(from = %from, "a copy was refused: people with no account here have as many, in all or from that server, as this server keeps for them");
+    tracing::info!(from = %from, "a copy was refused: people with no account here have as many, in all, under way or from that server, as this server takes for them");
     Err(refused(
         ErrorCode::RateLimited,
-        "This server keeps no more conversations for people without an account here. A member who has one can ask instead.",
+        "This server takes no more conversations for people without an account here for now. A member who has one can ask instead.",
     ))
 }
 
@@ -988,19 +1060,31 @@ async fn peer_key(app: &App, peer: &Host) -> Option<PublicKey> {
     app.peers.key(peer, false).await.ok()
 }
 
-/// A copy place for one already begun from `from`, charged to `account`, as
-/// [`copy_place`] gives them: known here is who has an account or is in this
-/// server's community, and `from` itself where it is a network peer.
-async fn place_again(
-    app: &App,
-    account: &[u8],
-    from: &Host,
-) -> Result<Option<CopyPlace>, ServerError> {
-    let mut known = has_account(app, account).await?;
-    if let (false, Ok(key)) = (known, PublicKey::from_bytes(account)) {
-        known = app.community.is_member(&key).await || peer_key(app, from).await == Some(key);
+/// Whether `account`, which a copy from `from` is charged to, is known here:
+/// someone with an account or in this server's community, or `from` itself
+/// where it is a network peer.
+async fn known_here(app: &App, account: &[u8], from: &Host) -> Result<bool, ServerError> {
+    if has_account(app, account).await? {
+        return Ok(true);
     }
-    Ok(copy_place(app, account, from, known))
+    let Ok(key) = PublicKey::from_bytes(account) else {
+        return Ok(false);
+    };
+    Ok(app.community.is_member(&key).await || peer_key(app, from).await == Some(key))
+}
+
+/// A copy place for copy `id` from `from`, already begun, as [`copy_place`]
+/// gives them to whom it is charged to now ([`charge_to_member`]).
+async fn place_again(app: &App, id: u64, from: &Host) -> Result<Option<CopyPlace>, ServerError> {
+    let account: Option<Vec<u8>> = sqlx::query_scalar("SELECT creator FROM spaces WHERE id = $1")
+        .bind(i(id))
+        .fetch_optional(&app.pool)
+        .await?;
+    let Some(account) = account else {
+        return Ok(None);
+    };
+    let known = known_here(app, &account, from).await?;
+    Ok(copy_place(app, &account, from, known))
 }
 
 /// Starts the copy `source` names for `account`, who asked for it (or the
@@ -1043,8 +1127,7 @@ async fn begin(
             }));
     };
     let source = Source { id, ..source };
-    let account = account.to_vec();
-    tokio::spawn(run(app.clone(), source, Some(place), account, false));
+    tokio::spawn(run(app.clone(), source, Some(place), false));
     Ok(Asked {
         id,
         stage: Stage::Copying,
@@ -1116,6 +1199,7 @@ async fn current(
     let stage = if landed {
         Stage::Landed
     } else {
+        app.waited.heard_of(from);
         resume(app, id).await?;
         if copied && (replica || !lacks_now(app, id, from).await?) {
             Stage::Ready
@@ -1153,8 +1237,8 @@ async fn lacks_now(app: &App, id: u64, from: &Host) -> Result<bool, Failure> {
 /// Takes over copying space `id` if its copier stopped and a copy may
 /// start here now.
 pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
-    let held: Option<(Vec<u8>, Option<String>, bool)> = sqlx::query_as(
-        "SELECT creator, moved_from, copied_at IS NOT NULL OR ready_at IS NOT NULL FROM spaces
+    let held: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT moved_from, copied_at IS NOT NULL OR ready_at IS NOT NULL FROM spaces
          WHERE id = $1 AND NOT landed AND NOT (replica AND copied_at IS NOT NULL)
            AND (progress_at IS NULL OR progress_at < now() - make_interval(secs => $2))",
     )
@@ -1162,13 +1246,13 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
     .bind(f64::from(LEASE_SECONDS))
     .fetch_optional(&app.pool)
     .await?;
-    let Some((account, from, complete)) = held else {
+    let Some((from, complete)) = held else {
         return Ok(());
     };
     let from = from
         .and_then(|from| Host::parse(&from).ok())
         .ok_or_else(|| ServerError::Corrupt(format!("space {id} moves from a bad domain")))?;
-    let place = place_again(app, &account, &from).await?;
+    let place = place_again(app, id, &from).await?;
     if place.is_none() && !complete {
         return Ok(());
     }
@@ -1197,7 +1281,7 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
             grant: grant.and_then(|g| Signed::decode(g.as_slice()).ok()),
             visit: None,
         };
-        tokio::spawn(run(app.clone(), source, place, account, complete));
+        tokio::spawn(run(app.clone(), source, place, complete));
     }
     Ok(())
 }
@@ -1328,6 +1412,10 @@ impl From<PullError> for Copying {
     fn from(e: PullError) -> Self {
         match e {
             PullError::Unreachable(e) => Copying::Unreachable(e),
+            // Too much was asked of it for now: it gives the rest later.
+            PullError::Refused { ref code, .. } if code == "RATE_LIMITED" => {
+                Copying::Unreachable(e.to_string())
+            }
             refused @ PullError::Refused { .. } => Copying::Refused(refused.to_string()),
         }
     }
@@ -1483,7 +1571,7 @@ async fn store_entry(
 }
 
 /// Copies space `source.id` until its move lands or the copy is dropped, in
-/// `place`, one of the process's copy places, for `account`. Once its hub
+/// `place`, one of the process's copy places. Once its hub
 /// kept it waiting too long while others wait for a place, it leaves its own
 /// to them, and goes on from what is stored when its turn comes again.
 ///
@@ -1491,17 +1579,11 @@ async fn store_entry(
 /// it reads only its log, and then it is the conversation, closed to
 /// everyone until it lands, which reads what it lacks in turns of its own
 /// ([`Landings`]).
-async fn run(
-    app: Arc<App>,
-    source: Source,
-    mut place: Option<CopyPlace>,
-    account: Vec<u8>,
-    mut complete: bool,
-) {
+async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut complete: bool) {
     let mut unreachable_since: Option<Instant> = None;
     loop {
         if place.is_none() && !complete {
-            place = wait_for_place(&app, &source, &account).await;
+            place = wait_for_place(&app, &source).await;
             if place.is_none() {
                 tracing::info!(from = %source.from, space = source.id, "a copy landed, was dropped or was taken over elsewhere; its copier here stops");
                 return;
@@ -1565,7 +1647,7 @@ async fn run(
 
 /// The copy place `source`'s copy goes on in, once it is its turn, its lease
 /// renewed while it waits; `None` once the copy is no longer this copier's.
-async fn wait_for_place(app: &App, source: &Source, account: &[u8]) -> Option<CopyPlace> {
+async fn wait_for_place(app: &App, source: &Source) -> Option<CopyPlace> {
     loop {
         let held = sqlx::query(
             "UPDATE spaces SET progress_at = now() WHERE id = $1 AND NOT landed AND copier = $2",
@@ -1577,7 +1659,7 @@ async fn wait_for_place(app: &App, source: &Source, account: &[u8]) -> Option<Co
         if held.is_ok_and(|r| r.rows_affected() == 0) {
             return None;
         }
-        match place_again(app, account, &source.from).await {
+        match place_again(app, source.id, &source.from).await {
             Ok(None) => {}
             Ok(place) => return place,
             Err(e) => {
@@ -1774,7 +1856,9 @@ async fn copy(
     let mut copied = load(app, source.id).await?;
     if place.is_some() {
         pass(app, source, &mut copied).await?;
-        fetch_lacked(app, source, &mut copied).await?;
+        if !copied.named() {
+            fetch_lacked(app, source, &mut copied).await?;
+        }
         if source
             .visit
             .as_ref()
@@ -2365,10 +2449,15 @@ async fn store_messages(
     if page.blobs.is_empty() {
         return Ok(());
     }
+    if copied.named() {
+        // The conversation is closed until it lands: its files come last
+        // (`finish`), once everything else is here.
+        copied.lacks = true;
+        return Ok(());
+    }
     match fetch_missing(app, source, Some(copied), after, page.through).await? {
-        // A replica's later messages are worth keeping without a file, and a
-        // copy its move names is the conversation now.
-        Some(why) if source.replica || copied.named() => {
+        // A replica's later messages are worth keeping without a file.
+        Some(why) if source.replica => {
             if !copied.lacks {
                 tracing::warn!(?why, from = %source.from, space = source.id, "a copy goes on without some of its files; they are tried again until it has them");
             }
@@ -2471,7 +2560,18 @@ pub(crate) enum Lack {
     Here(&'static str),
     /// Its hub didn't give it, though it answers otherwise.
     There(String),
+    /// Too much was asked of its hub for now: what the copy lacks is asked
+    /// for again after this long.
+    Later(Duration),
 }
+
+/// How long a hub that was asked for too much is left alone where it names
+/// no time.
+const LATER: Duration = Duration::from_secs(10);
+/// The longest [`fetch_lacking`] waits for such hubs before it asks again,
+/// and how often it goes round in its hour.
+const MAX_LATER: Duration = Duration::from_secs(60);
+const FETCH_ROUNDS: usize = 10;
 
 impl Lack {
     /// What a copy comes to that its move doesn't name yet: its hub still
@@ -2481,6 +2581,9 @@ impl Lack {
         match self {
             Lack::Here(reason) => Copying::TooLarge(reason),
             Lack::There(why) => Copying::Unreachable(why),
+            Lack::Later(wait) => Copying::Unreachable(format!(
+                "too much was asked of it for now; it gives more in {wait:?}"
+            )),
         }
     }
 }
@@ -2520,6 +2623,9 @@ pub(crate) async fn fetch_missing(
             };
             if let Some(why) = fetched {
                 tracing::debug!(?why, from = %source.from, space = source.id, message = blob.message, "a copied message still lacks one of its files");
+                if let Lack::Later(_) = why {
+                    return Ok(Some(why));
+                }
                 lack = Some(why);
             }
         }
@@ -2580,7 +2686,18 @@ async fn fetch_file(
             app.media.not_missing(source.id, &blob.id).await?;
             return Ok(None);
         }
+        Err(PullError::Refused {
+            code, retry_after, ..
+        }) if code == "RATE_LIMITED" => {
+            let wait = retry_after.map_or(LATER, Duration::from_secs);
+            return Ok(Some(Lack::Later(wait)));
+        }
         Err(e @ PullError::Refused { .. }) => return Ok(Some(Lack::There(e.to_string()))),
+        // A conversation whose move names this server isn't kept closed for
+        // a file its hub takes too long over.
+        Err(e) if named && source.visit.as_ref().is_some_and(|v| v.over()) => {
+            return Ok(Some(Lack::There(e.to_string())));
+        }
         Err(e) => {
             // Unless it is the hub that doesn't answer, not the file.
             let _: pb::PeerGroups = pull(app, source, &source.path("groups")).await?;
@@ -2624,46 +2741,73 @@ async fn given_way(
 /// the server they came from: one that failed over holds what its replica
 /// lacked, and one that moved what was sent just before it and found no
 /// room. Their old hub keeps them for a week after it learns of the move.
-/// Each space once an hour, by one process.
+/// Each space once an hour, by one process; where the old server was asked
+/// for too much for now, again once the others had their turn.
 pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
-    for id in app.media.hosted_lacking().await? {
-        let claimed: Option<(String, i64)> = sqlx::query_as(
-            "UPDATE spaces SET progress_at = now() WHERE id = $1 AND landed AND moved_from IS NOT NULL
-               AND (progress_at IS NULL OR progress_at < now() - interval '50 minutes')
-             RETURNING moved_from, moved_space",
-        )
-        .bind(id)
-        .fetch_optional(&app.pool)
-        .await?;
-        let Some((from, space)) = claimed else {
-            continue;
-        };
-        let from = Host::parse(&from)
-            .map_err(|_| ServerError::Corrupt(format!("space {id} came from a bad domain")))?;
-        let source = Source {
-            id: u(id),
-            from,
-            space: u(space),
-            copier: [0; 16],
-            replica: false,
-            grant: None,
-            // Another conversation's files never wait for a slow hub's.
-            visit: Some(Visit::new(Pace::Slow, Vec::new())),
-        };
-        match fetch_missing(app, &source, None, 0, u64::MAX).await {
-            Ok(None) => {
-                tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
-            }
-            Ok(Some(why)) => {
-                tracing::warn!(?why, from = %source.from, space = id, "a conversation hosted here still lacks files its old server has; trying again in an hour");
-            }
-            Err(Copying::Server(e)) => return Err(e),
-            Err(e) => {
-                tracing::warn!(error = %e, from = %source.from, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");
+    let mut ids = app.media.hosted_lacking().await?;
+    for _ in 0..FETCH_ROUNDS {
+        let (mut later, mut wait) = (Vec::new(), LATER);
+        for id in ids {
+            if let Some(named) = fetch_hosted(app, id).await? {
+                later.push(id);
+                wait = wait.max(named.min(MAX_LATER));
             }
         }
+        if later.is_empty() {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        ids = later;
     }
     Ok(())
+}
+
+/// [`fetch_lacking`] for space `id`; how long its old server wants to be
+/// left alone before it gives more, if it does.
+async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerError> {
+    let claimed: Option<(String, i64)> = sqlx::query_as(
+        "UPDATE spaces SET progress_at = now() WHERE id = $1 AND landed AND moved_from IS NOT NULL
+           AND (progress_at IS NULL OR progress_at < now() - interval '50 minutes')
+         RETURNING moved_from, moved_space",
+    )
+    .bind(id)
+    .fetch_optional(&app.pool)
+    .await?;
+    let Some((from, space)) = claimed else {
+        return Ok(None);
+    };
+    let from = Host::parse(&from)
+        .map_err(|_| ServerError::Corrupt(format!("space {id} came from a bad domain")))?;
+    let source = Source {
+        id: u(id),
+        from,
+        space: u(space),
+        copier: [0; 16],
+        replica: false,
+        grant: None,
+        // Another conversation's files never wait for a slow hub's.
+        visit: Some(Visit::new(Pace::Slow, Vec::new())),
+    };
+    match fetch_missing(app, &source, None, 0, u64::MAX).await {
+        Ok(None) => {
+            tracing::info!(from = %source.from, space = id, "a conversation hosted here has all the files its old server still had");
+        }
+        Ok(Some(Lack::Later(wait))) => {
+            sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1")
+                .bind(id)
+                .execute(&app.pool)
+                .await?;
+            return Ok(Some(wait));
+        }
+        Ok(Some(why)) => {
+            tracing::warn!(?why, from = %source.from, space = id, "a conversation hosted here still lacks files its old server has; trying again in an hour");
+        }
+        Err(Copying::Server(e)) => return Err(e),
+        Err(e) => {
+            tracing::warn!(error = %e, from = %source.from, space = id, "a conversation hosted here lacks files, and its old server can't be read; trying again in an hour");
+        }
+    }
+    Ok(None)
 }
 
 /// The member of this server's community copy `id` is charged to, if one is.

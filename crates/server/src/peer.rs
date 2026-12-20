@@ -260,6 +260,7 @@ impl PeerHeader {
                 return Err(unknown("a peer request its sender's key didn't sign"));
             }
         }
+        app.waited.heard_of(&self.from);
         Ok(self.from.clone())
     }
 }
@@ -832,6 +833,8 @@ pub enum PullError {
         domain: String,
         code: String,
         message: String,
+        /// In how many seconds to ask again, if it named a time.
+        retry_after: Option<u64>,
     },
 }
 
@@ -871,7 +874,7 @@ pub async fn pull_bytes(
 ) -> Result<Vec<u8>, PullError> {
     let signature = sign(app, domain, "GET", path, &[], now_seconds());
     let grant = grant.map(|g| B64.encode(g.encode_to_vec()));
-    let (status, body) = app
+    let answer = app
         .peers
         .get(
             domain,
@@ -883,16 +886,25 @@ pub async fn pull_bytes(
         )
         .await
         .map_err(PullError::Unreachable)?;
+    let status = answer.status;
     if status != reqwest::StatusCode::OK {
-        let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(&body).ok();
+        let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(&answer.body).ok();
         return Err(match refusal {
             Some(r) => PullError::Refused {
                 domain: domain.to_string(),
                 code: r.code,
                 message: r.message,
+                retry_after: answer.retry_after,
+            },
+            // As a proxy before it answers.
+            None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
+                domain: domain.to_string(),
+                code: "RATE_LIMITED".into(),
+                message: format!("{path} answered {status}"),
+                retry_after: answer.retry_after,
             },
             None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
         });
     }
-    Ok(body)
+    Ok(answer.body)
 }

@@ -69,6 +69,10 @@ const SLOW_FOR: Duration = Duration::from_secs(600);
 const HEADS_PAGE: usize = 100;
 /// The longest wait before a hub that failed is asked again.
 const MOST_BACKOFF: Duration = Duration::from_secs(300);
+/// How soon after it failed a hub may be asked again once something says it
+/// is back, so that nobody's word has this server ask it more often than it
+/// asks a hub that answers.
+const AGAIN: Duration = Duration::from_secs(2);
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the files a replica lacks are tried again, at most, while this
 /// server has no room for them, which asks nothing of its hub. Those its hub
@@ -101,6 +105,30 @@ pub async fn ask(
     })
 }
 
+/// The hubs this process waits for before it asks them again, and whether
+/// something said since that one is back: a request it signed, or someone's
+/// app asking for a copy from it.
+#[derive(Default)]
+pub struct Waited(std::sync::Mutex<HashMap<Host, bool>>);
+
+impl Waited {
+    /// Notes that `hub` may be back.
+    pub fn heard_of(&self, hub: &Host) {
+        if let Some(back) = self.0.lock().expect("waited lock").get_mut(hub) {
+            *back = true;
+        }
+    }
+
+    /// Waits for `hubs` from now on; those of the ones before that may be
+    /// back.
+    fn wait_for(&self, hubs: HashSet<Host>) -> HashSet<Host> {
+        let waited = hubs.into_iter().map(|hub| (hub, false)).collect();
+        let before = std::mem::replace(&mut *self.0.lock().expect("waited lock"), waited);
+        let back = before.into_iter().filter(|(_, back)| *back);
+        back.map(|(hub, _)| hub).collect()
+    }
+}
+
 /// Replicas a move named, landing here, which the follower leaves alone.
 type Landing = Arc<std::sync::Mutex<HashSet<u64>>>;
 
@@ -119,6 +147,7 @@ struct Followed {
     /// When the files it lacks are tried again.
     fetch_at: Instant,
     failures: u32,
+    failed_at: Instant,
     retry_at: Option<Instant>,
     /// How far the hub said it got when last asked, if it said.
     head: Option<pb::PeerHead>,
@@ -181,7 +210,13 @@ impl Followed {
     fn failed(&mut self, now: Instant) {
         self.failures = self.failures.saturating_add(1);
         let wait = Duration::from_secs(1 << self.failures.min(9)).min(MOST_BACKOFF);
+        self.failed_at = now;
         self.retry_at = Some(now + wait);
+    }
+
+    /// Its hub may be back: asked again soon, whatever the wait was.
+    fn again(&mut self) {
+        self.retry_at = self.retry_at.map(|at| at.min(self.failed_at + AGAIN));
     }
 }
 
@@ -295,21 +330,26 @@ impl Follower {
         let followed = &mut self.followed;
         // Takes those whose lease lapsed, renews its own once a third of the
         // lease has passed, and reads the rest of its own as they are.
-        let claimed: Vec<(i64, String, i64, i64, Vec<u8>)> = sqlx::query_as(
+        // Its hub asked lately whether the copy is complete, as it does
+        // before it takes a move here: nobody can write until that lands.
+        let claimed: Vec<(i64, String, i64, i64, Vec<u8>, bool)> = sqlx::query_as(
             "WITH taken AS (
                  UPDATE spaces SET copier = $1, progress_at = now()
                  WHERE replica AND NOT landed AND copied_at IS NOT NULL
                    AND (progress_at IS NULL
                         OR progress_at < now() - make_interval(
                                secs => CASE WHEN copier = $1 THEN $2 / 3 ELSE $2 END))
-                 RETURNING id, moved_from, moved_space, replica_checked, creator)
-             SELECT id, moved_from, moved_space, replica_checked, creator FROM taken
+                 RETURNING id, moved_from, moved_space, replica_checked, creator, ready_at)
+             SELECT id, moved_from, moved_space, replica_checked, creator,
+                    coalesce(ready_at > now() - make_interval(secs => $3), false) FROM taken
              UNION
-             SELECT id, moved_from, moved_space, replica_checked, creator FROM spaces
+             SELECT id, moved_from, moved_space, replica_checked, creator,
+                    coalesce(ready_at > now() - make_interval(secs => $3), false) FROM spaces
              WHERE replica AND NOT landed AND copied_at IS NOT NULL AND copier = $1",
         )
         .bind(token.as_slice())
         .bind(f64::from(moves::LEASE_SECONDS))
+        .bind(app.config.move_answer_window.as_secs_f64())
         .fetch_all(&app.pool)
         .await?;
         // One landing here is no longer followed.
@@ -323,19 +363,24 @@ impl Follower {
         let ids: BTreeSet<u64> = claimed.iter().map(|c| c.0 as u64).collect();
         // Another process took over one whose lease lapsed here.
         followed.retain(|id, _| ids.contains(id));
-        for (id, from, space, checked, account) in claimed {
+        for (id, from, space, checked, account, moving) in claimed {
             let id = id as u64;
             let Ok(from) = Host::parse(&from) else {
                 tracing::error!(space = id, "a replica follows a bad domain; left alone");
                 continue;
             };
             if let Some(f) = followed.get_mut(&id) {
+                // A member may have taken a visitor's over.
+                f.account = account;
                 // A failover elsewhere pointed the copy at its new hub
                 // (failover.rs).
                 if f.source.from != from || f.source.space != space as u64 {
                     f.source = f.source.at(from, space as u64);
                     f.reached = None;
                     f.retry_at = None;
+                }
+                if moving {
+                    f.again();
                 }
                 continue;
             }
@@ -370,6 +415,7 @@ impl Follower {
                     counted_at: now,
                     fetch_at: now,
                     failures: 0,
+                    failed_at: now,
                     retry_at: None,
                     head: None,
                     due: false,
@@ -396,6 +442,15 @@ impl Follower {
         });
 
         // What each hub holds now, asked once for up to 100 of its spaces.
+        let waiting = self.followed.values().filter(|f| f.retry_at.is_some());
+        let back = app
+            .waited
+            .wait_for(waiting.map(|f| f.source.from.clone()).collect());
+        for f in self.followed.values_mut() {
+            if back.contains(&f.source.from) {
+                f.again();
+            }
+        }
         let now = Instant::now();
         let mut by_hub: HashMap<Host, Vec<u64>> = HashMap::new();
         for (id, f) in self.followed.iter() {
@@ -647,6 +702,7 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             f.fetch_at = Instant::now()
                 + match lack {
                     Some(Lack::There(_)) => every,
+                    Some(Lack::Later(wait)) => wait.max(Duration::from_secs(1)).min(every),
                     // Many take long to go through, even for nothing.
                     _ => FETCH_EVERY.min(every).max(began.elapsed() * 20),
                 };

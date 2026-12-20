@@ -288,6 +288,8 @@ pub struct App {
     pub copying: moves::CopyPlaces,
     /// Places for what replicas here read from their hubs.
     pub pulls: moves::Pulls,
+    /// The hubs replicas here wait for.
+    pub waited: replicas::Waited,
     /// The server network this server is in, if any.
     pub network: network::Network,
     /// Content-free pushes to this server's account's devices.
@@ -429,6 +431,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
         copying: moves::CopyPlaces::default(),
         pulls: moves::Pulls::default(),
+        waited: replicas::Waited::default(),
         network,
         push,
         tokens,

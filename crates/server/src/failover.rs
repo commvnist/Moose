@@ -292,13 +292,13 @@ async fn others_out_of_reach(
             .await;
         let out_of_reach = match &answer {
             Err(_) => true,
-            Ok((status, _))
-                if matches!(status.as_u16(), 502..=504) =>
+            Ok(answer)
+                if matches!(answer.status.as_u16(), 502..=504) =>
             {
                 true
             }
-            Ok((status, body)) if *status == reqwest::StatusCode::OK => {
-                pb::PeerReach::decode(body.as_slice()).is_ok_and(|r| r.out_of_reach)
+            Ok(answer) if answer.status == reqwest::StatusCode::OK => {
+                pb::PeerReach::decode(answer.body.as_slice()).is_ok_and(|r| r.out_of_reach)
             }
             Ok(_) => false,
         };
@@ -306,7 +306,7 @@ async fn others_out_of_reach(
             tracing::info!(
                 home = %home,
                 hub = %old_hub.domain,
-                answer = ?answer.as_ref().map(|(status, _)| status.as_u16()),
+                answer = ?answer.as_ref().map(|a| a.status.as_u16()),
                 "another member's home didn't show the hub out of reach; a failover within the weekly limit isn't taken"
             );
         }
@@ -517,13 +517,14 @@ async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> 
             )
             .await
         {
-            Ok((status, body)) if status == reqwest::StatusCode::OK => {
-                pb::PeerReach::decode(body.as_slice()).map_or_else(|_| Vec::new(), |r| r.reports)
+            Ok(answer) if answer.status == reqwest::StatusCode::OK => {
+                pb::PeerReach::decode(answer.body.as_slice())
+                    .map_or_else(|_| Vec::new(), |r| r.reports)
             }
             answer => {
                 tracing::info!(
                     server = %other,
-                    answer = ?answer.as_ref().map(|(status, _)| status.as_u16()),
+                    answer = ?answer.as_ref().map(|a| a.status.as_u16()),
                     "a server the log names gave no reachability reports for a failover"
                 );
                 Vec::new()

@@ -12,6 +12,7 @@ use common::kept::*;
 use common::*;
 use comvoip_core::address::Host;
 use comvoip_core::community::{FAILOVER_AFTER_SECONDS, open_entry, sign_reachability};
+use comvoip_server::servers::Answer;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -1055,10 +1056,10 @@ async fn a_home_answers_whether_it_reaches_a_hub_only_to_another_members_home() 
                 .unwrap()
         }
     };
-    let (status, body) = ask(a).await;
+    let Answer { status, body, .. } = ask(a).await;
     assert_eq!(status.as_u16(), 200);
     assert!(!pb::PeerReach::decode(body.as_slice()).unwrap().out_of_reach);
-    let (status, _) = ask(c).await;
+    let Answer { status, .. } = ask(c).await;
     assert_eq!(status.as_u16(), 404);
 }
 

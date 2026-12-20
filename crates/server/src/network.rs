@@ -42,6 +42,7 @@ use crate::account::Failure;
 use crate::config::{Config, NetworkConfig};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
+use crate::servers::Answer;
 use crate::{App, community, moves, peer};
 
 /// How often a server that joined a network reads its list again.
@@ -233,7 +234,7 @@ impl Network {
         let (Some((id, key)), Some(keeper)) = (&self.id, &self.keeper) else {
             return Ok(());
         };
-        let (status, body) = app
+        let Answer { status, body, .. } = app
             .peers
             .get_public(
                 keeper,

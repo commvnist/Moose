@@ -412,6 +412,11 @@ enum Bad {
     Counted(&'static AtomicUsize),
     /// Sends a relay stream all but the end of the largest frame.
     HalfFrame(&'static AtomicUsize),
+    /// Refuses the first five requests for files for now, naming a second to
+    /// wait.
+    Busy(&'static AtomicUsize),
+    /// Never answers a request for a file.
+    NoFile,
 }
 
 /// Passes requests from `listener` on to `target`, but for what is `bad`.
@@ -465,6 +470,18 @@ async fn passed_on(inbound: TcpStream, target: SocketAddr, bad: Bad) -> std::io:
             }
             Bad::Counted(asked) if line.contains("/message-ids?after=") => {
                 asked.fetch_add(1, Ordering::SeqCst);
+            }
+            Bad::NoFile if line.contains("/blobs/") => continue,
+            Bad::Busy(asked)
+                if line.contains("/blobs/") && asked.fetch_add(1, Ordering::SeqCst) < 5 =>
+            {
+                let body = r#"{"code":"RATE_LIMITED","message":"Slow down.","reference":""}"#;
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\ncontent-length: {length}\r\n\r\n{body}"
+                );
+                to_client.lock().await.write_all(answer.as_bytes()).await?;
+                continue;
             }
             Bad::HalfFrame(written) if line.contains("/listen") => {
                 let mut out = to_client.lock().await;
@@ -520,6 +537,106 @@ async fn with_bad_and(
         front(listener, server.addr, *bad);
     }
     all
+}
+
+/// A copy asks again for a file soon after its hub, asked for too much for
+/// now, says when.
+#[tokio::test]
+async fn a_file_its_hub_refuses_for_now_is_asked_for_again_when_it_says() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let all = with_bad(&[Bad::Busy(&ASKED)]).await;
+    let (m, b) = (&all[1], &all[2]);
+    let chat = conversation(m, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    until_kept(&mut bob, "m0.example", chat.space, &chat.root).await;
+    message_with_file(m, &chat).await;
+    until("the copy having the file", || async {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blobs WHERE complete)")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+}
+
+/// A conversation lands where its move says though the old server never
+/// sends a file that came just before it.
+#[tokio::test]
+async fn a_moved_conversation_lands_without_a_file_its_old_server_never_sends() {
+    let all = with_bad(&[Bad::NoFile]).await;
+    let (m, b) = (&all[1], &all[2]);
+    let mut chat = conversation(m, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let began = Instant::now();
+    let at_b = loop {
+        bob.space = 0;
+        let ask = Request::MoveSpace(pb::MoveSpace {
+            from: "m0.example".into(),
+            space: chat.space,
+            root_hash: chat.root.clone(),
+            grant: None,
+        });
+        match bob.request(ask).await.unwrap() {
+            Reply::MoveState(s) if s.state == pb::move_state::State::Ready as i32 => break s.space,
+            other => assert!(began.elapsed() < Duration::from_secs(30), "{other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let change = Change::HubMove(pb::HubMove {
+        space: at_b,
+        to_domain: "b.example".into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: chat.at_a_alice.entries().await.unwrap().len() as u64 - 1,
+        reachability: vec![],
+    });
+    let moved = chat.at_a_alice.entry(&chat.alice.identity, change).await;
+    chat.at_a_alice.submit(moved).await.unwrap();
+    message_with_file(m, &chat).await;
+
+    let moved = Instant::now();
+    while !sqlx::query_scalar::<_, bool>("SELECT landed FROM spaces WHERE id = $1")
+        .bind(at_b as i64)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+    {
+        let waited = moved.elapsed();
+        assert!(
+            waited < Duration::from_secs(90),
+            "still closed after {waited:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let messages: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE space = $1")
+        .bind(at_b as i64)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(messages, 1);
+}
+
+/// Stores a message that carries a file in `chat`, hosted on `server`, both
+/// at once.
+async fn message_with_file(server: &TestServer, chat: &Conversation) {
+    std::fs::write(
+        server.app.config.media_dir.join("07".repeat(16)),
+        [7, 1, 2, 3],
+    )
+    .unwrap();
+    sqlx::query(
+        "WITH m AS (
+             INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+             VALUES ($1, $2, '\\x01', 1, '\\x02', 1700000000, false) RETURNING id)
+         INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash,
+                            complete, message, attached_at, created_at)
+         SELECT $3, $1, $2, '\\x01', 4, '\\x00', 0, sha256('\\x03'), true, id, 1700000001, 1700000000 FROM m",
+    )
+    .bind(chat.space as i64)
+    .bind(chat.channel as i64)
+    .bind([7u8; 16].as_slice())
+    .execute(&server.pool)
+    .await
+    .unwrap();
 }
 
 /// Stores a message in `chat`, hosted on `server`; its id.

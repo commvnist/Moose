@@ -166,6 +166,13 @@ doesn't exist.
   give it the changes it lost and set the encryption of channels and calls
   up again; before, channels stayed silent. Restoring a server isn't supported until
   it has its own part of this, which is still to come.
+- **A conversation copied to another server no longer loses files** when
+  the copy is interrupted or the server is short of room. Missing files are
+  fetched later, and a conversation doesn't move to a copy that still lacks
+  some.
+- **A conversation moved off a server that was just down is open again
+  within seconds.** It could stay closed for up to five minutes, the longer
+  the server had been away.
 - A message the app refused (a rule, slow mode, a pause) said "Sending"
   for ever. It says "Not sent" and keeps its words.
 - Two messages with the same words are told apart while they are sent.
@@ -214,6 +221,10 @@ doesn't exist.
   changed app could do so, and only leaving and joining again helped. The
   app now finds its own way back in within seconds, in channels that at
   most 64 devices read and where its owner may write.
+- **Someone without an account on a server can no longer use up another
+  member's allowance for copies there.** The app also gets a file from the
+  conversation it belongs to now, even when another one lists the same
+  file.
 
 ### Upgrade and operation notes
 
