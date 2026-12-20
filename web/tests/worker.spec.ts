@@ -370,6 +370,50 @@ test("signing in goes on without kept messages when another account's can't be d
   expect(await accountWarning(next)).not.toContain("can't be stored");
 });
 
+/// Has the next start delete the kept messages before it opens any, and a
+/// tab of `page` keep them open, so that it can't.
+const forgetHeld = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        const store = indexedDB.open("comvoip");
+        store.onsuccess = () => {
+          const put = store.result.transaction("kv", "readwrite").objectStore("kv").put(true, "forgetting");
+          put.onsuccess = () => {
+            store.result.close();
+            const asked = indexedDB.open("comvoip-history");
+            asked.onsuccess = () => {
+              (globalThis as any).held = asked.result;
+              resolve();
+            };
+          };
+        };
+      }),
+  );
+
+test("what is received while no messages can be kept waits beside the account, less what is deleted, for the next start", async ({ context }) => {
+  await device(context);
+  const holder = await context.newPage();
+  await holder.goto(origin);
+  await forgetHeld(holder);
+  const app = await tab(context);
+  expect(await accountWarning(app)).toContain("kept until the app is opened again");
+  const reaction = { reaction: { target: 2, emoji: "👍", remove: false }, targetRef: "r2" };
+  await says(app, HOME, { space: "7", events: [message(1, "kept"), message(2, "deleted"), message(3, "👍", reaction)] });
+  await says(app, HOME, { space: "7", events: [{ type: "deleted", channel: 1, id: 2 }] });
+  await save(app);
+  // Opened again where it couldn't be kept: it still waits.
+  await app.page.close();
+  const again = await tab(context);
+  expect(await accountWarning(again)).toContain("can't be stored");
+  await save(again);
+  await again.page.close();
+  await holder.close();
+  const next = await tab(context);
+  expect(await accountWarning(next)).not.toContain("can't be stored");
+  expect(await keeps(next)).toEqual(["kept"]);
+});
+
 test("the person is told once that drafts and messages not sent couldn't be opened", async ({ context }) => {
   await device(context);
   const before = await tab(context);

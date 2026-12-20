@@ -683,6 +683,8 @@ export class Store {
 
   /// The kept history opened with this store.
   private history: History | null = null;
+  /// What waits for a history while none opens.
+  private held: Held | null = null;
   /// The mark of the account saved last while `UNKEPT` goes with it.
   private carrying: string | null = null;
   /// Hears that something that didn't open was set aside.
@@ -1134,7 +1136,7 @@ export class Store {
       const name = this.account();
       const at = ACCOUNT.indexOf(name);
       // Both read before anything is awaited, so that they agree.
-      const unkept = this.history?.unwritten() ?? [];
+      const unkept = (this.held ?? this.history)?.unwritten() ?? [];
       const [sealed, rest] = await Promise.all([
         seal(this.key!, saved),
         unkept.length > 0 ? seal(this.key!, unkept) : null,
@@ -1164,7 +1166,7 @@ export class Store {
       if (!of) return;
       const name = this.account();
       const at = ACCOUNT.indexOf(name);
-      const unkept = this.history?.unwritten() ?? [];
+      const unkept = (this.held ?? this.history)?.unwritten() ?? [];
       const rest = unkept.length > 0 ? await seal(this.key!, unkept) : null;
       await this.guarded(this.lock?.generation ?? null, (s) => {
         const account = s.get(name);
@@ -1236,6 +1238,7 @@ export class Store {
     this.lock = null;
     this.history?.end();
     this.history = null;
+    this.held = null;
     this.carrying = null;
     await this.finishForgetting().catch((error: unknown) => {
       console.error("comvoip: the messages kept aren't deleted yet; the next start goes on with it:", error);
@@ -1388,6 +1391,14 @@ export class Store {
     // What the app ended before writing.
     history.hand(await this.unkept());
     return history;
+  }
+
+  /// Keeps what is received while no history opens, beside the account,
+  /// until one does at a later start. `left`: with what the last start left
+  /// waiting for the same account, which would be lost at the next save.
+  async hold(left: boolean): Promise<Held> {
+    this.held = new Held(left ? await this.unkept() : []);
+    return this.held;
   }
 
   private async unkept(): Promise<Unwritten[]> {
@@ -1638,6 +1649,67 @@ const weight = (each: Unwritten) => ("keep" in each ? JSON.stringify(each.keep).
 /// How long until what couldn't be written is tried again; doubled each
 /// time up to the second.
 const KEEP_AGAIN_MS = [2_000, 60_000] as const;
+
+/// Messages received while no history is open, in the order they came,
+/// with deletions applied as the history applies them. All go with each
+/// save of the account, so at most `UNWRITTEN_MAX`: past it the oldest go.
+export class Held {
+  private all: Unwritten[] = [];
+  private size = 0;
+
+  constructor(left: Unwritten[]) {
+    for (const each of left) this.add(each);
+  }
+
+  keep(place: Place, message: KeptMessage) {
+    this.add({ place, keep: message });
+  }
+
+  drop(place: Place, channel: number, id: number) {
+    this.dropping({ place, channel, drop: id, answers: false });
+  }
+
+  /// As `History.dropAnswered`: the edits and reactions naming it go too.
+  dropAnswered(place: Place, channel: number, id: number) {
+    this.dropping({ place, channel, drop: id, answers: true });
+  }
+
+  forget(where: string) {
+    this.keepOnly((each) => each.place.where !== where);
+  }
+
+  unwritten(): Unwritten[] {
+    return this.all;
+  }
+
+  /// The deletion stays among the rest: a history kept from before may
+  /// hold the message.
+  private dropping(d: Dropping) {
+    const here = (each: Unwritten): each is Keeping =>
+      "keep" in each && each.place.where === d.place.where && each.place.root === d.place.root && each.keep.channel === d.channel;
+    const ref = this.all.find((each): each is Keeping => here(each) && each.keep.id === d.drop)?.keep.ref;
+    const naming = (m: KeptMessage) =>
+      d.answers && (m.edit?.target === d.drop || m.reaction?.target === d.drop) && (ref === undefined || m.targetRef === ref);
+    this.keepOnly((each) => !here(each) || (each.keep.id !== d.drop && !naming(each.keep)));
+    this.add(d);
+  }
+
+  private keepOnly(wanted: (each: Unwritten) => boolean) {
+    this.all = this.all.filter(wanted);
+    this.size = this.all.reduce((sum, each) => sum + weight(each), 0);
+  }
+
+  private add(each: Unwritten) {
+    this.all.push(each);
+    this.size += weight(each);
+    let gone = 0;
+    while (this.size > UNWRITTEN_MAX) {
+      this.size -= weight(this.all.shift()!);
+      gone += 1;
+    }
+    if (gone > 0) console.error(`comvoip: ${gone} received messages had no room to wait for a history; the oldest went`);
+  }
+}
 
 /// A place to search, and the channels of it whose messages may be shown
 /// (those still there that this member may view).
