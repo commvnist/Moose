@@ -2607,11 +2607,14 @@ async function search(where: string, conversation: boolean, k: Keeper | null | u
   // What automod hides is found only by those who may show it.
   const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
   const session = k?.session;
+  // Gone from view already, and found again only if the server refuses.
+  const queued = JSON.parse((k && sessionIn(k)?.deletions_queued()) || "[]") as [number, number][];
+  const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));
   return history.search(
     [{ ...place, channels }],
     query,
     SEARCH_LIMIT,
-    (h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text),
+    (h) => !deleting.has(`${h.channel}:${h.id}`) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
   );
 }
 
