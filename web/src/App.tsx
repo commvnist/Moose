@@ -49,9 +49,9 @@ import {
   CreateChannel,
   InviteDialog,
   MemberCard,
+  RoleTag,
   act,
   can,
-  colorOf,
   slowmodeText,
   type Community,
   Setting,
@@ -1992,9 +1992,10 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
 function memberGroups(community: Community, channel: Channel | null) {
   const listed = community.members.filter((m) => !channel?.viewers || channel.viewers.includes(m.id));
   const hoisted = community.roles.filter((r) => r.hoist && !r.everyone);
-  const groups: { key: string; title: string; members: Member[] }[] = hoisted.map((r) => ({
+  const groups: { key: string; title: string; role?: Role; members: Member[] }[] = hoisted.map((r) => ({
     key: `r${r.id}`,
     title: r.name,
+    role: r,
     members: [],
   }));
   const online: Member[] = [];
@@ -2029,11 +2030,10 @@ function MemberList({
       {groups.map((g) => (
         <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
           <h3>
-            {g.title} — {g.members.length}
+            {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
           </h3>
           <ul>
             {g.members.map((m) => {
-              const color = roleColor(community.roles, m.roles);
               return (
                 <li key={m.id}>
                   <button
@@ -2049,7 +2049,6 @@ function MemberList({
                         owner
                       </span>
                     )}
-                    {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
                   </button>
                 </li>
               );
@@ -2059,14 +2058,6 @@ function MemberList({
       ))}
     </>
   );
-}
-
-/// The colour of a member's highest coloured role, shown as a dot beside
-/// their name rather than as the name's colour, which a chosen colour
-/// could make unreadable.
-function roleColor(roles: { id: number; color: number }[], held: number[]): string | null {
-  const top = roles.find((r) => r.color && held.includes(r.id));
-  return top ? colorOf(top.color) : null;
 }
 
 /// A member's name, with their status line beneath it where their profile

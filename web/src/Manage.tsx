@@ -606,6 +606,17 @@ function roleName(r: Role | undefined): string {
   return r.everyone ? "@everyone" : r.name;
 }
 
+/// A role by its name, with a bar in its colour before it: never a dot,
+/// which says that someone is there or something waits.
+export function RoleTag({ role }: { role: Role }) {
+  return (
+    <span className="role-tag">
+      <span className="swatch" ref={(el) => el?.style.setProperty("--swatch", colorOf(role.color))} />
+      <span>{roleName(role)}</span>
+    </span>
+  );
+}
+
 // -- Community settings -------------------------------------------------------
 
 export function CommunitySettings({
@@ -987,8 +998,7 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
           {community.roles.map((r) => (
             <li key={r.id}>
               <button className={r.id === selected ? "role-item active" : "role-item"} aria-current={r.id === selected} onClick={() => setSelected(r.id)}>
-                <span className="swatch" ref={(el) => el?.style.setProperty("--swatch", colorOf(r.color))} />
-                {roleName(r)}
+                <RoleTag role={r} />
               </button>
             </li>
           ))}
@@ -1001,8 +1011,9 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
   );
 }
 
-export function colorOf(color: number): string {
-  return color ? `#${color.toString(16).padStart(6, "0")}` : "var(--muted)";
+/// A role's colour; grey until one is chosen.
+function colorOf(color: number): string {
+  return color ? `#${color.toString(16).padStart(6, "0")}` : "#99aab5";
 }
 
 function RoleEditor({ client, screen, community, role }: { client: Client; screen: Screen; community: Community; role: Role }) {
@@ -1011,7 +1022,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
   const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
   const form = useId();
   const [draft, setDraft] = useState<{ name?: string; color?: string }>({});
-  const before = { name: role.name, color: role.color ? colorOf(role.color) : "#99aab5" };
+  const before = { name: role.name, color: colorOf(role.color) };
   const { name, color } = { ...before, ...draft };
   const groups: [string, (bit: bigint) => boolean][] = [
     ["General", (b) => b < 1n << 16n],
@@ -1590,18 +1601,21 @@ export function MemberCard({
             {assignable.map((r) => (
               <label key={r.id} className="toggle">
                 <input type="checkbox" checked={held.includes(r.id)} onChange={(e) => setRole(r.id, e.target.checked)} />
-                <span>{r.name}</span>
+                <RoleTag role={r} />
               </label>
             ))}
           </fieldset>
         )}
         {!can(p, P.manageRoles) && member.roles.length > 0 && (
-          <p>
-            {member.roles
-              .map((id) => community.roles.find((r) => r.id === id)?.name)
-              .filter(Boolean)
-              .join(", ")}
-          </p>
+          <ul className="role-tags" aria-label="Roles">
+            {community.roles
+              .filter((r) => member.roles.includes(r.id))
+              .map((r) => (
+                <li key={r.id}>
+                  <RoleTag role={r} />
+                </li>
+              ))}
+          </ul>
         )}
         <Told fresh notice={screen.notice} />
         {!self && !member.owner && (can(p, P.timeoutMembers) || can(p, P.kickMembers) || can(p, P.banMembers)) && (

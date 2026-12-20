@@ -1203,14 +1203,6 @@ textarea:focus-visible {
   opacity: 0.65;
 }
 
-.member .swatch {
-  margin-left: auto;
-}
-
-.member .badge + .swatch {
-  margin-left: 0;
-}
-
 .member .verified {
   margin-left: calc(-1 * var(--space-4));
 }
@@ -1783,7 +1775,7 @@ label.toggle input[type="radio"]::after {
   }
 }
 
-label.toggle span {
+label.toggle > span:not(.role-tag) {
   display: flex;
   flex-direction: column;
 }
@@ -1817,12 +1809,35 @@ label.toggle span {
   }
 }
 
+/* A role's colour is a bar before its name: a dot would say that someone
+   is there. */
+.role-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+}
+
+.role-tag > :last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .swatch {
-  width: 0.625rem;
-  height: 0.625rem;
-  border-radius: 50%;
-  background: var(--swatch, var(--muted));
+  width: var(--space-4);
+  height: 1em;
+  border-radius: var(--corner-6);
+  background: var(--swatch);
   flex: none;
+}
+
+.role-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-16);
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .role-list {
