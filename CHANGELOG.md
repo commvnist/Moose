@@ -129,8 +129,9 @@ doesn't exist.
   back,** replies in threads too, where its owner may read older messages.
   Someone who has them must be online; until then the app says once that
   they can't be read and asks again now and then, however long it stays
-  open. No single member can keep such a message from someone; at most they
-  can delay it by some minutes.
+  open. A member who takes such requests on without giving the keys can
+  delay a message, by an hour or so while the app stays open, but can't
+  keep it from someone for good.
 - **Apps get over a server that was put back to an older backup.** They
   give it the changes it lost and set the encryption of channels and calls
   up again; before, channels stayed silent. Restoring a server isn't supported until
