@@ -711,7 +711,9 @@ export class Calls {
         if (this.sends(live)) {
           await participant.setMicrophoneEnabled(true);
           const track = published();
-          if (track) track.mediaStreamTrack.enabled = true;
+          // The talk key may have been let go meanwhile.
+          if (!this.sends(live)) this.silence(live);
+          else if (track) track.mediaStreamTrack.enabled = true;
         }
         if (state.canSpeak && !state.muted) await this.denoise(live, false);
         if (this.sends(live)) state.talking = true;
