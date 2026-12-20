@@ -231,6 +231,17 @@ pull() { # pull [--policy missing]
 start() { # start [what to tell on failure]
     compose up -d --wait --wait-timeout 180 >/dev/null \
         || fail "The server didn't start. See 'cd $DIR && docker compose logs'.${1:+ $1}"
+    use_file caddy Caddyfile /etc/caddy/Caddyfile "$@"
+    use_file livekit livekit.yaml /etc/livekit.yaml "$@"
+}
+
+# Compose starts a container again when compose.yaml changes, not when a
+# file it reads does, and that file was replaced, so the container still
+# holds the earlier one.
+use_file() { # use_file <service> <file in $DIR> <the file in the container> [what to tell on failure]
+    compose exec -T "$1" cat "$3" </dev/null 2>/dev/null | cmp -s - "$DIR/$2" && return 0
+    compose up -d --wait --wait-timeout 60 --no-deps --force-recreate "$1" >/dev/null \
+        || fail "$1 didn't start with the new $2. See 'cd $DIR && docker compose logs $1'.${4:+ $4}"
 }
 
 # The backups updates take, oldest first: $DIR/backups/<UTC time>.

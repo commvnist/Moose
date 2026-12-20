@@ -8,6 +8,36 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Security
+
+- **Caddy no longer logs who made a request that failed, or its address.**
+  Whenever the server was away for a moment, as at each update, or someone
+  closed the app during a download, Caddy wrote down that person's network
+  address and the whole address they asked for. That could hold a webhook's
+  secret or the token that lets someone into a call. The hosting guide said
+  that none of this was logged. Only someone with root on the machine, or
+  whom you sent a log, could read it. The lines now say only what failed and
+  why; messages about certificates stay.
+
+### Upgrade and operation notes
+
+- **Old Caddy logs are deleted by the update,** which starts Caddy in a new
+  container. If you changed only the server image instead of running
+  `install.sh --update`, take this release's `compose.yaml` and `Caddyfile`
+  too, then run this, which also deletes the old log:
+
+  ```sh
+  cd /opt/comvoip && sudo docker compose up -d --force-recreate --no-deps caddy
+  ```
+
+  Delete any copies of the log you made or sent to someone, and what another
+  program collected from Docker.
+- **Give each webhook a new address** if it was in use before this release:
+  Community settings > Webhooks > New URL, then put the new one where the old
+  one was. Call tokens need nothing: they run out by themselves.
+- **Going back to 0.6.0 brings the old logging back,** since it also puts the
+  old `Caddyfile` back.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

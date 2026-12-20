@@ -126,9 +126,12 @@ end-to-end encrypted: the server can't read them.
 ## What the server keeps about people
 
 By default the server keeps as little as it can about who uses it. It writes
-no client's network address to its logs or its database (Caddy writes no
-access log either), and when someone deletes a friend request or invite
-from their inbox, it forgets who sent it. Its rate limits by network address
+no client's network address to its logs or its database, and when someone
+deletes a friend request or invite from their inbox, it forgets who sent it.
+Caddy keeps no log of visits. It notes a request only when it fails on the
+way, as while the server restarts: when, which method, and what went wrong,
+never who asked or the address asked for. Servers before 0.6.1 noted those
+too; see the [changelog](../CHANGELOG.md) for clearing them. Its rate limits by network address
 live in memory only and reset when it restarts. Your database backups hold
 what the database held when they were taken, so rotate them.
 
@@ -459,8 +462,8 @@ stranding the ones that exist.
 Posts to a webhook reach the server unencrypted and wait in its database
 for a member's app, or the webhook's bot, to encrypt them into the
 channel: at most 100 per webhook, for at most a day. The server never logs
-a webhook URL, whose last part is its secret. A reverse proxy in front of
-the server may log request paths: the bundled Caddy doesn't, but if you
-put another proxy in front, keep it from logging `/v1/hooks/` paths. The
+a webhook URL, whose last part is its secret, and from 0.6.1 on neither does
+the bundled Caddy. If you put another proxy in front, keep it from logging
+`/v1/hooks/` paths, and the `access_token` in `/livekit/` ones. The
 limits on webhook posts (30 a minute each, bursts of 10) and bot messages
 (1 a second, bursts of 10) are counted per server process.

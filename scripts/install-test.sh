@@ -95,6 +95,18 @@ check "a media cap is set from the disk" "grep -Eq '^COMVOIP_MEDIA_MAX_GB=[1-9][
 check "the media volume belongs to the server's user" "[ \"\$(cd '$WORK/stack' && docker compose exec -T comvoipd stat -c %u /var/lib/comvoip/media)\" = 10001 ]"
 first="$(grep -Eo 'claim#[a-z2-9]+' "$WORK/out2")"
 
+# With the server and LiveKit away, Caddy logs each request it couldn't
+# hand on: the reason, but neither who asked nor the address they asked
+# for, which ends in a webhook's secret or carries a call's token.
+(cd "$WORK/stack" && docker compose stop -t 1 comvoipd livekit >/dev/null 2>&1)
+curl -sk -o /dev/null -A secret-agent -d hello "https://$DOMAIN/v1/hooks/42/secret-hook" || true
+curl -sk -o /dev/null -A secret-agent "https://$DOMAIN/livekit/rtc/v1?access_token=secret-token" || true
+curl -sk -o /dev/null --http1.1 -A secret-agent -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "https://$DOMAIN/livekit/rtc?access_token=secret-token" || true
+(cd "$WORK/stack" && docker compose logs --no-log-prefix caddy > "$WORK/caddy.log" 2>&1 && docker compose start livekit comvoipd >/dev/null 2>&1)
+check "caddy logs what it couldn't hand on, and why" "grep '\"method\":\"POST\"' '$WORK/caddy.log' | grep -q 'no upstreams available' && grep '\"method\":\"GET\"' '$WORK/caddy.log' | grep -q 'lookup livekit\|dial tcp'"
+check "caddy logs its certificate" "grep -q 'certificate obtained successfully' '$WORK/caddy.log'"
+check "caddy's log names no address, secret or token" "! grep -Eq 'secret-|remote_|client_ip|User-Agent|\"uri\"' '$WORK/caddy.log'"
+
 # Running it again shows a fresh link while the server isn't set up, and
 # downloads nothing it already has (the test image exists only here).
 COMVOIP_DIR="$WORK/stack" COMVOIP_PULL= sh deploy/install.sh "$DOMAIN" > "$WORK/out3" 2>&1
@@ -186,6 +198,7 @@ cp -r deploy "$WORK/src"
 echo '# changed' >> "$WORK/src/Caddyfile"
 sleep 1 # a backup's name is its second
 COMVOIP_SOURCE="$WORK/src" COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6a" 2>&1 || { cat "$WORK/out6a"; exit 1; }
+check "caddy runs with the Caddyfile the update brought" "(cd '$WORK/stack' && docker compose exec -T caddy cat /etc/caddy/Caddyfile) | grep -qx '# changed'"
 check "an update to the image running with changed files keeps the image" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/image\" ]"
 # An update to another image (the test image, relabelled).
 printf 'FROM %s\nLABEL comvoip.test=next\n' "$IMAGE" | docker build --quiet -t comvoip:test-next - >/dev/null
