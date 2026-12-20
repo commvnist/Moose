@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, State};
@@ -28,6 +28,7 @@ use crate::account::Failure;
 use crate::config::Config;
 use crate::error::ServerError;
 use crate::gateway::client_ip;
+use crate::limits::{Episodes, Limiter};
 use crate::{App, community};
 
 /// How long a card read from another server is used before it is read
@@ -341,6 +342,55 @@ pub struct Peers {
     cards: Mutex<HashMap<Host, (Card, Instant)>>,
     /// Domains whose card read failed, and when.
     failed: Mutex<HashMap<Host, Instant>>,
+    strangers: Strangers,
+}
+
+/// What requests that nothing yet shows to be from a server may make this
+/// one read: cards of names it never read one from. The wide network keeps
+/// one hoster's customer from using up what there is for everyone.
+struct Strangers {
+    by_site: Limiter<String>,
+    by_wide_network: Limiter<String>,
+    all: Limiter<()>,
+    refused: Episodes<()>,
+    /// The names being read now.
+    reading: Mutex<HashMap<Host, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl Strangers {
+    /// Held while `domain`'s card is read for a stranger.
+    fn reading(&self, domain: &Host) -> Arc<tokio::sync::Mutex<()>> {
+        let mut reading = self.reading.lock().expect("reading lock");
+        if let Some(one) = reading.get(domain).and_then(Weak::upgrade) {
+            return one;
+        }
+        reading.retain(|_, one| one.strong_count() > 0);
+        let one = Arc::default();
+        reading.insert(domain.clone(), Arc::downgrade(&one));
+        one
+    }
+}
+
+impl Default for Strangers {
+    fn default() -> Self {
+        Self {
+            // A home is one name at one address, but a hoster may run many
+            // at one: thirty, and ten a minute.
+            by_site: Limiter::new(10.0 / 60.0, 30.0),
+            by_wide_network: Limiter::new(1.0, 200.0),
+            // After a restart every home is new: 500 at once.
+            all: Limiter::new(5.0, 500.0),
+            refused: Episodes::default(),
+            reading: Mutex::default(),
+        }
+    }
+}
+
+/// Why another server's key can't be had for a request.
+pub enum NoKey {
+    /// The sender had too many names looked up: seconds to wait.
+    Limited(u64),
+    Unread(PeerError),
 }
 
 impl Peers {
@@ -362,7 +412,56 @@ impl Peers {
             origins,
             cards: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
+            strangers: Strangers::default(),
         }
+    }
+
+    /// As [`Peers::key`], for a request from `ip` that says it is from
+    /// `domain`, or names it: a name no card was read from lately is read
+    /// within what strangers may have read.
+    pub async fn key_for(
+        &self,
+        domain: &Host,
+        again: bool,
+        ip: IpAddr,
+    ) -> Result<PublicKey, NoKey> {
+        let known = || {
+            self.cards.lock().expect("cards lock").contains_key(domain)
+                || self.failed_lately(domain)
+        };
+        if known() {
+            return self.key(domain, again).await.map_err(NoKey::Unread);
+        }
+        // Read once for all who ask meanwhile: a server's first requests
+        // often come together.
+        let reading = self.strangers.reading(domain);
+        let _one = reading.lock().await;
+        if !known() {
+            let now = Instant::now();
+            let s = &self.strangers;
+            s.by_site
+                .take(&crate::community::site(ip), now)
+                .and_then(|()| s.by_wide_network.take(&crate::community::wide(ip), now))
+                .and_then(|()| s.all.take(&(), now))
+                .map_err(|wait| {
+                    if s.refused.first((), now) {
+                        tracing::warn!(
+                            from = crate::community::site(ip),
+                            "a network named more servers unknown here than are looked up for one; more are refused for now"
+                        );
+                    }
+                    NoKey::Limited(wait)
+                })?;
+        }
+        self.key(domain, again).await.map_err(NoKey::Unread)
+    }
+
+    /// Whether reading `domain`'s card failed in the last minute.
+    fn failed_lately(&self, domain: &Host) -> bool {
+        let failed = self.failed.lock().expect("failed lock");
+        failed
+            .get(domain)
+            .is_some_and(|at| at.elapsed() < FAILURE_KEPT)
     }
 
     /// `domain`'s server key, from its card: the one read within the hour,
@@ -381,13 +480,7 @@ impl Peers {
                 return Ok(card);
             }
         }
-        let failed_at = self
-            .failed
-            .lock()
-            .expect("failed lock")
-            .get(domain)
-            .copied();
-        if failed_at.is_some_and(|at| at.elapsed() < FAILURE_KEPT) {
+        if self.failed_lately(domain) {
             return Err(PeerError {
                 domain: domain.to_string(),
                 cause: "its last read failed under a minute ago; not read again yet".into(),
@@ -410,8 +503,13 @@ impl Peers {
         };
         self.failed.lock().expect("failed lock").remove(domain);
         let mut cards = self.cards.lock().expect("cards lock");
-        if cards.len() >= CARDS_KEPT {
-            cards.clear();
+        // The ones read longest ago go, so names without end don't push out
+        // the cards of every server in use.
+        if cards.len() >= CARDS_KEPT && !cards.contains_key(domain) {
+            let mut read: Vec<Instant> = cards.values().map(|(_, at)| *at).collect();
+            let (_, oldest, _) = read.select_nth_unstable(CARDS_KEPT / 8);
+            let oldest = *oldest;
+            cards.retain(|_, (_, at)| *at > oldest);
         }
         cards.insert(domain.clone(), (card.clone(), Instant::now()));
         Ok(card)

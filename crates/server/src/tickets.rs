@@ -42,6 +42,7 @@ use serde_json::json;
 use crate::account::Failure;
 use crate::calls::{self, TOKEN_SECONDS};
 use crate::gateway::client_ip;
+use crate::servers::NoKey;
 use crate::{App, community};
 
 /// How far a presentation's time may be from this server's clock.
@@ -179,9 +180,12 @@ pub async fn redeem(
     // 4. Signed by the issuer, as its card says.
     let key = app
         .peers
-        .key(&issuer, false)
+        .key_for(&issuer, false, ip)
         .await
-        .map_err(|e| unavailable(&e.to_string()))?;
+        .map_err(|e| match e {
+            NoKey::Limited(wait) => Failure::limited(wait),
+            NoKey::Unread(e) => unavailable(&e.to_string()),
+        })?;
     if key.verify(Purpose::CallTicket, &signed_ticket).is_err() {
         // Its key may have changed since its card was read.
         let again = app

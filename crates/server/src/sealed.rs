@@ -139,7 +139,11 @@ async fn entitled(
                     .await
                     .contains(Permissions::ATTACH_FILES)
         }
-        Class::Control => community.is_reader(channel, &session.device),
+        // Signed in while timed out, so what they store is counted.
+        Class::Control => {
+            community.is_reader(channel, &session.device)
+                && !community.timed_out(&session.identity, now).await
+        }
         Class::Upload => {
             channel == 0
                 && community
@@ -424,6 +428,7 @@ pub async fn post(
                     &app.delivery,
                     community,
                     crate::media::Uploader::Sealed(&app.tokens),
+                    true,
                     &c,
                     now,
                 )

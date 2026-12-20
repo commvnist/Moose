@@ -1,4 +1,4 @@
-//! Token-bucket rate limits.
+//! Token-bucket rate limits, places held at once, and what is told of them.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -311,6 +311,35 @@ impl<K: Eq + Hash> Drop for Place<K> {
     }
 }
 
+/// How long after the last refusal a spell of them is over.
+const EPISODE_OVER: Duration = Duration::from_secs(3600);
+
+/// Spells of refusals by key, so each is told of once, as it starts: one
+/// ends when nothing was refused for an hour.
+pub struct Episodes<K>(Mutex<HashMap<K, Instant>>);
+
+impl<K> Default for Episodes<K> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl<K: Eq + Hash> Episodes<K> {
+    /// Notes a refusal of `key`'s at `now`; whether it starts a spell.
+    pub fn first(&self, key: K, now: Instant) -> bool {
+        let over = |at: &Instant| now.saturating_duration_since(*at) >= EPISODE_OVER;
+        let mut last = self.0.lock().expect("episodes lock");
+        // Only so many are told apart: a flood of keys is one spell.
+        if last.len() >= 1000 && !last.contains_key(&key) {
+            last.retain(|_, at| !over(at));
+            if last.len() >= 1000 {
+                return false;
+            }
+        }
+        last.insert(key, now).is_none_or(|at| over(&at))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +443,18 @@ mod tests {
         // Idle long enough, every bucket is dropped.
         limiter.take(&"d", at(40.0)).unwrap();
         assert_eq!(limiter.len(), 1);
+    }
+
+    #[test]
+    fn a_spell_of_refusals_is_told_of_once_and_again_after_a_quiet_hour() {
+        let start = Instant::now();
+        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        let told = Episodes::default();
+        assert!(told.first("a", at(0)));
+        assert!(told.first("b", at(1)));
+        assert!(!told.first("a", at(50)));
+        assert!(!told.first("a", at(100)), "still the same spell");
+        assert!(told.first("a", at(160)));
     }
 
     #[test]

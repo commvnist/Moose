@@ -7,8 +7,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use common::kept::{bring, stored_file};
 use common::*;
 use comvoip_core::address::Host;
+use comvoip_server::media::{CopiedFile, Noted};
 use comvoip_server::peer::{self, PullError};
 
 const A: &str = "a.example";
@@ -344,7 +346,7 @@ async fn a_conversation_moves_back_to_the_server_it_left() {
     let log = at_b_bob.entries().await.unwrap();
     assert_eq!(at_a_alice.entries().await.unwrap(), log);
     assert_eq!(messages(a, back).await, messages(b, id).await);
-    let files: Vec<i64> = sqlx::query_scalar("SELECT space FROM blobs")
+    let files: Vec<i64> = sqlx::query_scalar("SELECT space FROM blobs WHERE NOT doomed")
         .fetch_all(&a.pool)
         .await
         .unwrap();
@@ -399,13 +401,7 @@ async fn a_copy_takes_no_file_of_another_conversation() {
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
     };
-    assert!(
-        a.app
-            .media
-            .store_copy(other, &listed, &[1; 4], None)
-            .await
-            .unwrap()
-    );
+    bring(a, other, &listed, &[1; 4]).await;
     let holder: i64 =
         sqlx::query_scalar("SELECT space FROM blobs WHERE id = decode(repeat('07', 16), 'hex')")
             .fetch_one(&a.pool)
@@ -655,6 +651,35 @@ async fn a_copy_whose_log_is_too_many_bytes_is_refused() {
     assert_eq!(copies, 0);
 }
 
+/// An old hub that answers everything but one file doesn't hold its copy
+/// open here, and with it a copy place, for longer than one that is silent.
+#[tokio::test]
+async fn a_copy_whose_old_hub_never_gives_a_file_is_given_up() {
+    let all = servers_with(&[A, B], |c| c.move_wait = Duration::from_secs(3)).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let file = a.app.config.media_dir.join("07".repeat(16));
+    std::fs::write(file, [7]).unwrap();
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM spaces WHERE moved_from IS NOT NULL")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+        > 0
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the copy wasn't given up within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// A copy answered for as complete whose old hub then stops answering is
 /// kept, in case the move it let through names it, and is dropped once
 /// the old hub, which deletes its own copy a week after a move, has had a
@@ -804,7 +829,14 @@ async fn a_copier_whose_copy_was_taken_over_mid_request_writes_nothing() {
     let all = servers(&[A, B]).await;
     let (a, b) = (&all[0], &all[1]);
     let chat = conversation(a).await;
-    stored_traffic(a, chat.space, 100, 7).await;
+    sqlx::query(
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
+         VALUES ($1, 1, 2, 1, 0)",
+    )
+    .bind(chat.space as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
     let mut at_b_bob = bob_at_home(b, &chat).await;
     let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
 
@@ -1071,13 +1103,7 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
     };
-    assert!(
-        a.app
-            .media
-            .store_copy(other, &listed, &[1; 4], None)
-            .await
-            .unwrap()
-    );
+    bring(a, other, &listed, &[1; 4]).await;
     let file: (i64, Option<i64>) = sqlx::query_as(
         "SELECT space, message FROM blobs WHERE id = decode(repeat('07', 16), 'hex')",
     )
@@ -1095,13 +1121,7 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
         .execute(&a.pool)
         .await
         .unwrap();
-    let media = &a.app.media;
-    assert!(
-        media
-            .store_copy(other, &listed, &[1; 4], None)
-            .await
-            .unwrap()
-    );
+    bring(a, other, &listed, &[1; 4]).await;
     let file: (i64, Option<i64>) = sqlx::query_as(
         "SELECT space, message FROM blobs WHERE id = decode(repeat('07', 16), 'hex')",
     )
@@ -1118,11 +1138,13 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     let all = servers(&[A]).await;
     let a = &all[0];
     let chat = conversation(a).await;
-    stored_traffic(a, chat.space, 100, 7).await;
-    // The earlier copy is deleted as drop_copy deletes it: row, then messages.
+    stored_file(a, chat.space).await;
+    // The earlier copy is deleted as drop_copy deletes it: row, then messages;
+    // all in one, so the sweep at the server's start can't come between.
+    let mut tx = a.pool.begin().await.unwrap();
     sqlx::query("DELETE FROM spaces WHERE id = $1")
         .bind(chat.space as i64)
-        .execute(&a.pool)
+        .execute(&mut *tx)
         .await
         .unwrap();
     for t in [
@@ -1134,7 +1156,7 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     ] {
         sqlx::query(t)
             .bind(chat.space as i64)
-            .execute(&a.pool)
+            .execute(&mut *tx)
             .await
             .unwrap();
     }
@@ -1146,7 +1168,7 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     .bind(other as i64)
     .bind(chat.bob.id().as_bytes().as_slice())
     .bind([1u8; 32].as_slice())
-    .execute(&a.pool)
+    .execute(&mut *tx)
     .await
     .unwrap();
     sqlx::query(
@@ -1155,7 +1177,7 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     )
     .bind(other as i64)
     .bind([1u8; 32].as_slice())
-    .execute(&a.pool).await.unwrap();
+    .execute(&mut *tx).await.unwrap();
     let listed = pb::PeerBlob {
         id: vec![7; 16],
         channel: 5,
@@ -1166,13 +1188,12 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
     };
-    assert!(
-        a.app
-            .media
-            .store_copy(other, &listed, &[1; 4], None)
-            .await
-            .unwrap()
-    );
+    let media = &a.app.media;
+    let noted = media.note_missing(&mut tx, other, &listed).await;
+    assert_eq!(noted.unwrap(), Noted::Missing);
+    tx.commit().await.unwrap();
+    let stored = media.store_copy(other, &listed, &[1; 4], None).await;
+    assert_eq!(stored.unwrap(), CopiedFile::Stored);
     let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
         .fetch_all(&a.pool)
         .await
@@ -1245,9 +1266,9 @@ async fn a_copy_whose_message_ids_are_past_what_the_server_gives_out_is_refused(
     }
 }
 
-/// While every copy place is taken, a member asking for a copy is refused
-/// before the hub's log is read: here a hub that can't be reached, which
-/// a read would report instead.
+/// While every copy place is taken, a member asking for a copy is told to
+/// ask again before the hub's log is read: here a hub that can't be
+/// reached, which a read would report instead.
 #[tokio::test]
 async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
     let all = servers(&[A, B]).await;
@@ -1260,8 +1281,9 @@ async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
         .clone()
         .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
         .unwrap();
-    let refused = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
+    let waits = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
         .await
-        .unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::RateLimited, "{refused:?}");
+        .unwrap();
+    let copying = pb::move_state::State::Copying as i32;
+    assert_eq!((waits.state, waits.space), (copying, 0));
 }

@@ -24,22 +24,25 @@
 //!
 //! A hub that refuses or doesn't answer is tried again with a growing
 //! wait, up to 5 minutes; the copy is kept, since keeping it through its
-//! hub's loss is what it is for.
+//! hub's loss is what it is for. Hubs are asked and read each on their
+//! own, and the slow ones share a few places apart (`moves::Visit`), so
+//! none holds up the copies from the rest.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use comvoip_core::address::Host;
 use comvoip_core::community::Community;
 use comvoip_proto::v1::{self as pb, ErrorCode};
-use futures_util::StreamExt;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinError, JoinSet};
 
 use crate::community::Failure;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
-use crate::moves::{self, Copied, Copying, Source, Stage};
-use crate::peer;
+use crate::moves::{self, Copied, Copying, Pace, Source, Stage, Visit};
+use crate::peer::{self, PullError};
 use crate::{App, failover};
 
 /// How often each process asks the hubs it follows how far they got.
@@ -47,13 +50,29 @@ pub const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 /// Messages stored at a hub this long ago are in its list of ids for
 /// good: a write let past its checks commits within it.
 const SETTLE: Duration = Duration::from_secs(10);
-/// Replicas one process pulls at once.
-const AT_ONCE: usize = 16;
+/// Replicas one process pulls at once from one hub, and from a slow one.
+const FROM_ONE: usize = 4;
+const FROM_SLOW: usize = 1;
+/// Replicas one process pulls at once of those charged to one account (a
+/// member's, or a network peer's), by how their hubs answered: so one
+/// person's many names for one slow server hold few places. Those of hubs
+/// not proven yet and of the slow are counted apart, and share the slow
+/// places.
+fn of_one(pace: Pace) -> usize {
+    if pace == Pace::Quick { 2 } else { 1 }
+}
+
+/// How long a hub that answered slowly counts as slow; it is proven quick
+/// again by its next visit after.
+const SLOW_FOR: Duration = Duration::from_secs(600);
 /// Spaces in one question to a hub.
 const HEADS_PAGE: usize = 100;
 /// The longest wait before a hub that failed is asked again.
 const MOST_BACKOFF: Duration = Duration::from_secs(300);
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the files a replica lacks are tried again, at most: without
+/// room for one, its hub isn't asked.
+const FETCH_EVERY: Duration = Duration::from_secs(60);
 
 /// Answers `KeepReplica`: starts the copy on first asking, and says how
 /// far it got.
@@ -82,22 +101,28 @@ pub async fn ask(
 }
 
 /// Replicas a move named, landing here, which the follower leaves alone.
-type Landing = Arc<std::sync::Mutex<std::collections::HashSet<u64>>>;
+type Landing = Arc<std::sync::Mutex<HashSet<u64>>>;
 
 /// A replica this process follows.
 struct Followed {
     source: Source,
     copied: Copied,
+    /// The account it is charged to, or the network peer whose key that is.
+    account: Vec<u8>,
     /// When a pass took messages up to an id: ids up to the newest one
     /// older than `SETTLE` are checked against the hub's list.
     marks: VecDeque<(Instant, u64)>,
     /// Every message the hub listed up to this id is held here.
     checked: u64,
     counted_at: Instant,
+    /// When the files it lacks were last tried.
+    fetched_at: Instant,
     failures: u32,
     retry_at: Option<Instant>,
-    /// How far the hub said it got this round, if it said.
+    /// How far the hub said it got when last asked, if it said.
     head: Option<pb::PeerHead>,
+    /// Whether it waits for its turn to be pulled (`Hub::due`).
+    due: bool,
     /// Whether the hub answered when last asked, as noted for failover
     /// (`spaces.hub_unreachable_since`); unknown until first asked.
     reached: Option<bool>,
@@ -137,6 +162,11 @@ impl Followed {
         (now.duration_since(at) >= SETTLE && id > self.checked).then_some(id)
     }
 
+    /// Whether it lacks files that are due another try.
+    fn lacks_due(&self, app: &App) -> bool {
+        self.copied.lacks && self.fetched_at.elapsed() >= FETCH_EVERY.min(app.config.recount_every)
+    }
+
     fn failed(&mut self, now: Instant) {
         self.failures = self.failures.saturating_add(1);
         let wait = Duration::from_secs(1 << self.failures.min(9)).min(MOST_BACKOFF);
@@ -144,176 +174,402 @@ impl Followed {
     }
 }
 
+/// A hub replicas here follow.
+#[derive(Default)]
+struct Hub {
+    /// Questions about its heads not answered yet.
+    asking: usize,
+    /// Replicas being pulled from it, and those whose turn is to come.
+    pulling: usize,
+    due: VecDeque<u64>,
+    slow_since: Option<Instant>,
+    files: Option<Arc<Semaphore>>,
+}
+
+impl Hub {
+    fn slow(&self) -> bool {
+        self.slow_since.is_some_and(|at| at.elapsed() < SLOW_FOR)
+    }
+
+    /// Notes that hub `name` kept this server waiting for `waited`.
+    fn waited(&mut self, app: &App, name: &Host, waited: Duration) {
+        if waited < moves::SLOW_AFTER {
+            return;
+        }
+        if !self.slow() {
+            tracing::warn!(hub = %name, "a server whose conversations are copied here answers slowly; its copies wait for their own places, and the others go on");
+        }
+        self.slow_since = Some(Instant::now());
+        app.pulls.prove(name, false);
+    }
+}
+
+/// What is pulled for one account.
+#[derive(Default)]
+struct Account {
+    pulling: HashMap<Pace, usize>,
+    /// The one file of theirs fetched at a time.
+    files: Option<Arc<Semaphore>>,
+    /// The hubs where one of theirs waits for another to end.
+    held_up: HashSet<Host>,
+}
+
+/// What a task of the follower's came to.
+enum Done {
+    /// How far the hub said those replicas got, and how long it took.
+    Heads(Vec<u64>, Result<pb::PeerHeads, PullError>, Duration),
+    /// The replica if it is still followed, and how long its hub kept it
+    /// waiting.
+    Step(Option<Box<Followed>>, Duration),
+}
+
+/// What a task of the follower's is for.
+struct Task {
+    hub: Host,
+    /// The replica it pulls, the account that is charged to, and its pace.
+    pulls: Option<(u64, Vec<u8>, Pace)>,
+}
+
+/// What this process follows, and what it is doing for it.
+struct Follower {
+    app: Arc<App>,
+    token: [u8; 16],
+    landing: Landing,
+    followed: HashMap<u64, Followed>,
+    hubs: HashMap<Host, Hub>,
+    accounts: HashMap<Vec<u8>, Account>,
+    work: JoinSet<Done>,
+    tasks: HashMap<tokio::task::Id, Task>,
+}
+
 /// Follows every complete replica whose lease lapsed or is this process's,
 /// every second, for as long as the server runs.
 pub async fn follow(app: Arc<App>) {
-    let token: [u8; 16] = crate::random_bytes();
-    let landing = Landing::default();
-    let mut followed: HashMap<u64, Followed> = HashMap::new();
+    let mut follower = Follower {
+        app,
+        token: crate::random_bytes(),
+        landing: Landing::default(),
+        followed: HashMap::new(),
+        hubs: HashMap::new(),
+        accounts: HashMap::new(),
+        work: JoinSet::new(),
+        tasks: HashMap::new(),
+    };
     let mut tick = tokio::time::interval(FOLLOW_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
-        if let Err(e) = round(&app, &token, &landing, &mut followed).await {
-            tracing::warn!(error = %e, "following replicas failed; retrying in a second");
+        tokio::select! {
+            _ = tick.tick() => {
+                if let Err(e) = follower.claim().await {
+                    tracing::warn!(error = %e, "following replicas failed; retrying in a second");
+                }
+            }
+            Some(done) = follower.work.join_next_with_id() => follower.done(done).await,
         }
     }
 }
 
-/// One round: takes each replica's lease, asks each hub how far it got,
-/// and pulls those behind.
-async fn round(
-    app: &Arc<App>,
-    token: &[u8; 16],
-    landing: &Landing,
-    followed: &mut HashMap<u64, Followed>,
-) -> Result<(), ServerError> {
-    // Takes those whose lease lapsed, renews its own once a third of the
-    // lease has passed, and reads the rest of its own as they are.
-    let claimed: Vec<(i64, String, i64, i64)> = sqlx::query_as(
-        "WITH taken AS (
-             UPDATE spaces SET copier = $1, progress_at = now()
-             WHERE replica AND NOT landed AND copied_at IS NOT NULL
-               AND (progress_at IS NULL
-                    OR progress_at < now() - make_interval(
-                           secs => CASE WHEN copier = $1 THEN $2 / 3 ELSE $2 END))
-             RETURNING id, moved_from, moved_space, replica_checked)
-         SELECT id, moved_from, moved_space, replica_checked FROM taken
-         UNION
-         SELECT id, moved_from, moved_space, replica_checked FROM spaces
-         WHERE replica AND NOT landed AND copied_at IS NOT NULL AND copier = $1",
-    )
-    .bind(token.as_slice())
-    .bind(f64::from(moves::LEASE_SECONDS))
-    .fetch_all(&app.pool)
-    .await?;
-    // One landing here is no longer followed.
-    let claimed: Vec<_> = {
-        let landing = landing.lock().expect("landing lock");
-        claimed
-            .into_iter()
-            .filter(|c| !landing.contains(&(c.0 as u64)))
-            .collect()
-    };
-    let ids: BTreeSet<u64> = claimed.iter().map(|c| c.0 as u64).collect();
-    // Another process took over one whose lease lapsed here.
-    followed.retain(|id, _| ids.contains(id));
-    for (id, from, space, checked) in claimed {
-        let id = id as u64;
-        let Ok(from) = Host::parse(&from) else {
-            tracing::error!(space = id, "a replica follows a bad domain; left alone");
-            continue;
+impl Follower {
+    /// Takes each replica's lease, and asks each hub not asked already how
+    /// far it got.
+    async fn claim(&mut self) -> Result<(), ServerError> {
+        let app = self.app.clone();
+        let app = &app;
+        let token = self.token;
+        let pulled: HashSet<u64> = self
+            .tasks
+            .values()
+            .filter_map(|t| t.pulls.as_ref().map(|(id, ..)| *id))
+            .collect();
+        let followed = &mut self.followed;
+        // Takes those whose lease lapsed, renews its own once a third of the
+        // lease has passed, and reads the rest of its own as they are.
+        let claimed: Vec<(i64, String, i64, i64, Vec<u8>)> = sqlx::query_as(
+            "WITH taken AS (
+                 UPDATE spaces SET copier = $1, progress_at = now()
+                 WHERE replica AND NOT landed AND copied_at IS NOT NULL
+                   AND (progress_at IS NULL
+                        OR progress_at < now() - make_interval(
+                               secs => CASE WHEN copier = $1 THEN $2 / 3 ELSE $2 END))
+                 RETURNING id, moved_from, moved_space, replica_checked, creator)
+             SELECT id, moved_from, moved_space, replica_checked, creator FROM taken
+             UNION
+             SELECT id, moved_from, moved_space, replica_checked, creator FROM spaces
+             WHERE replica AND NOT landed AND copied_at IS NOT NULL AND copier = $1",
+        )
+        .bind(token.as_slice())
+        .bind(f64::from(moves::LEASE_SECONDS))
+        .fetch_all(&app.pool)
+        .await?;
+        // One landing here is no longer followed.
+        let claimed: Vec<_> = {
+            let landing = self.landing.lock().expect("landing lock");
+            claimed
+                .into_iter()
+                .filter(|c| !landing.contains(&(c.0 as u64)))
+                .collect()
         };
-        if let Some(f) = followed.get_mut(&id) {
-            // A failover elsewhere pointed the copy at its new hub
-            // (failover.rs).
-            if f.source.from != from || f.source.space != space as u64 {
-                f.source = f.source.at(from, space as u64);
-                f.reached = None;
-                f.retry_at = None;
-            }
-            continue;
-        }
-        let source = Source {
-            id,
-            from,
-            space: space as u64,
-            copier: *token,
-            replica: true,
-            grant: None,
-        };
-        let copied = match moves::load(app, id).await {
-            Ok(copied) => copied,
-            Err(e) => {
-                tracing::error!(error = %e, space = id, "a replica couldn't be read back; trying again in a second");
+        let ids: BTreeSet<u64> = claimed.iter().map(|c| c.0 as u64).collect();
+        // Another process took over one whose lease lapsed here.
+        followed.retain(|id, _| ids.contains(id));
+        for (id, from, space, checked, account) in claimed {
+            let id = id as u64;
+            let Ok(from) = Host::parse(&from) else {
+                tracing::error!(space = id, "a replica follows a bad domain; left alone");
+                continue;
+            };
+            if let Some(f) = followed.get_mut(&id) {
+                // A failover elsewhere pointed the copy at its new hub
+                // (failover.rs).
+                if f.source.from != from || f.source.space != space as u64 {
+                    f.source = f.source.at(from, space as u64);
+                    f.reached = None;
+                    f.retry_at = None;
+                }
                 continue;
             }
-        };
-        let now = Instant::now();
-        followed.insert(
-            id,
-            Followed {
-                marks: VecDeque::from([(now, copied.messages_after)]),
-                source,
-                copied,
-                checked: checked as u64,
-                counted_at: now,
-                failures: 0,
-                retry_at: None,
-                head: None,
-                reached: None,
-            },
-        );
-    }
-    if !app.config.replicas {
-        for (_, f) in followed.drain() {
-            tracing::info!(
-                space = f.source.id,
-                "replicas are off here; a replica is deleted"
+            if pulled.contains(&id) {
+                continue;
+            }
+            let source = Source {
+                id,
+                from,
+                space: space as u64,
+                copier: token,
+                replica: true,
+                grant: None,
+                visit: None,
+            };
+            let copied = match moves::load(app, id).await {
+                Ok(copied) => copied,
+                Err(e) => {
+                    tracing::error!(error = %e, space = id, "a replica couldn't be read back; trying again in a second");
+                    continue;
+                }
+            };
+            let now = Instant::now();
+            followed.insert(
+                id,
+                Followed {
+                    marks: VecDeque::from([(now, copied.messages_after)]),
+                    source,
+                    copied,
+                    account,
+                    checked: checked as u64,
+                    counted_at: now,
+                    fetched_at: now,
+                    failures: 0,
+                    retry_at: None,
+                    head: None,
+                    due: false,
+                    reached: None,
+                },
             );
-            moves::drop_copy(app, &f.source).await;
         }
-        return Ok(());
+        if !app.config.replicas {
+            for (_, f) in followed.drain() {
+                tracing::info!(
+                    space = f.source.id,
+                    "replicas are off here; a replica is deleted"
+                );
+                moves::drop_copy(app, &f.source).await;
+            }
+            return Ok(());
+        }
+
+        self.hubs.retain(|name, hub| {
+            hub.asking > 0
+                || hub.pulling > 0
+                || hub.slow()
+                || followed.values().any(|f| f.source.from == *name)
+        });
+
+        // What each hub holds now, asked once for up to 100 of its spaces.
+        let now = Instant::now();
+        let mut by_hub: HashMap<Host, Vec<u64>> = HashMap::new();
+        for (id, f) in self.followed.iter() {
+            if f.retry_at.is_none_or(|at| at <= now) {
+                by_hub.entry(f.source.from.clone()).or_default().push(*id);
+            }
+        }
+        for (name, ids) in by_hub {
+            let hub = self.hubs.entry(name.clone()).or_default();
+            if hub.asking > 0 {
+                continue;
+            }
+            for page in ids.chunks(HEADS_PAGE) {
+                hub.asking += 1;
+                let spaces: Vec<String> = page
+                    .iter()
+                    .map(|id| self.followed[id].source.space.to_string())
+                    .collect();
+                let path = format!("/v1/peer/heads?spaces={}", spaces.join(","));
+                let (app, to, page) = (self.app.clone(), name.clone(), page.to_vec());
+                let task = self.work.spawn(async move {
+                    let asked = Instant::now();
+                    let heads = peer::pull(&app, &to, &path, PULL_TIMEOUT, 1 << 20).await;
+                    Done::Heads(page, heads, asked.elapsed())
+                });
+                let hub = name.clone();
+                self.tasks.insert(task.id(), Task { hub, pulls: None });
+            }
+        }
+        Ok(())
     }
 
-    // What each hub holds now, asked once for up to 100 of its spaces.
-    let now = Instant::now();
-    let mut by_hub: HashMap<Host, Vec<u64>> = HashMap::new();
-    for (id, f) in followed.iter() {
-        if f.retry_at.is_none_or(|at| at <= now) {
-            by_hub.entry(f.source.from.clone()).or_default().push(*id);
+    /// Takes in what a task came to, and starts what is due at its hub.
+    async fn done(&mut self, done: Result<(tokio::task::Id, Done), JoinError>) {
+        let id = match &done {
+            Ok((id, _)) => *id,
+            Err(e) => e.id(),
+        };
+        let Some(Task { hub: name, pulls }) = self.tasks.remove(&id) else {
+            return;
+        };
+        let app = self.app.clone();
+        let hub = self.hubs.entry(name.clone()).or_default();
+        // The hubs where something may be due now.
+        let mut next = HashSet::from([name.clone()]);
+        match &pulls {
+            Some((_, account, pace)) => {
+                hub.pulling -= 1;
+                next.extend(self.ended(account, *pace));
+            }
+            None => hub.asking -= 1,
+        }
+        let hub = self.hubs.entry(name.clone()).or_default();
+        match done {
+            Ok((_, Done::Heads(page, heads, waited))) => {
+                hub.waited(&app, &name, waited);
+                self.heads(&name, &page, heads).await;
+            }
+            Ok((_, Done::Step(kept, waited))) => {
+                hub.waited(&app, &name, waited);
+                if let Some(f) = kept {
+                    if waited < moves::SLOW_AFTER && f.failures == 0 && !hub.slow() {
+                        app.pulls.prove(&name, true);
+                    }
+                    self.followed.insert(f.source.id, *f);
+                }
+            }
+            // Read back from what is stored, at the next claim.
+            Err(e) => {
+                tracing::error!(error = %e, hub = %name, space = pulls.map(|(id, ..)| id), "following a replica stopped; taken up again in a second");
+            }
+        }
+        for name in next {
+            self.pull(&name);
         }
     }
-    let mut due = Vec::new();
-    for (hub, ids) in by_hub {
-        for page in ids.chunks(HEADS_PAGE) {
-            let spaces: Vec<String> = page
-                .iter()
-                .map(|id| followed[id].source.space.to_string())
-                .collect();
-            let path = format!("/v1/peer/heads?spaces={}", spaces.join(","));
-            let heads = peer::pull::<pb::PeerHeads>(app, &hub, &path, PULL_TIMEOUT, 1 << 20).await;
-            for id in page {
-                let f = followed.get_mut(id).expect("listed above");
-                let reached = !matches!(heads, Err(peer::PullError::Unreachable(_)));
-                if f.reached != Some(reached) {
-                    failover::note_reachable(app, *id, reached).await;
-                    f.reached = Some(reached);
+
+    /// Notes that a pull for `account` at `pace` ended: the hubs where
+    /// another of theirs waited for one to.
+    fn ended(&mut self, account: &[u8], pace: Pace) -> HashSet<Host> {
+        let Some(theirs) = self.accounts.get_mut(account) else {
+            return HashSet::new();
+        };
+        if let Some(n) = theirs.pulling.get_mut(&pace) {
+            *n -= 1;
+        }
+        let held_up = std::mem::take(&mut theirs.held_up);
+        if held_up.is_empty() && theirs.pulling.values().all(|n| *n == 0) {
+            self.accounts.remove(account);
+        }
+        held_up
+    }
+
+    /// Notes what hub `name` answered about the heads of `ids`, and which
+    /// of them are due to be pulled.
+    async fn heads(&mut self, name: &Host, ids: &[u64], heads: Result<pb::PeerHeads, PullError>) {
+        let now = Instant::now();
+        for id in ids {
+            // One being pulled, or pointed at another hub since, isn't here.
+            let Some(f) = self.followed.get_mut(id).filter(|f| f.source.from == *name) else {
+                continue;
+            };
+            let reached = !matches!(heads, Err(PullError::Unreachable(_)));
+            if f.reached != Some(reached) {
+                failover::note_reachable(&self.app, *id, reached).await;
+                f.reached = Some(reached);
+            }
+            let behind = match &heads {
+                Ok(h) => {
+                    // Left out: its hub doesn't name this server for
+                    // it now; a whole pass says why.
+                    f.head = h.heads.iter().find(|h| h.space == f.source.space).cloned();
+                    f.head.as_ref().is_none_or(|h| f.behind(h))
                 }
-                let behind = match &heads {
-                    Ok(h) => {
-                        // Left out: its hub doesn't name this server for
-                        // it now; a whole pass says why.
-                        f.head = h.heads.iter().find(|h| h.space == f.source.space).cloned();
-                        f.head.as_ref().is_none_or(|h| f.behind(h))
+                Err(e) => {
+                    if f.failures == 0 {
+                        tracing::info!(error = %e, hub = %name, space = id, "a replica's hub didn't answer; trying again later");
                     }
-                    Err(e) => {
-                        if f.failures == 0 {
-                            tracing::info!(error = %e, hub = %hub, space = id, "a replica's hub didn't answer; trying again later");
-                        }
-                        f.failed(now);
-                        continue;
-                    }
-                };
-                if behind
-                    || f.settled(now).is_some()
-                    || f.counted_at.elapsed() >= app.config.recount_every
-                {
-                    due.push(*id);
+                    f.failed(now);
+                    continue;
                 }
+            };
+            let wanted = behind
+                || f.settled(now).is_some()
+                || f.counted_at.elapsed() >= self.app.config.recount_every
+                || f.lacks_due(&self.app);
+            if wanted && !f.due {
+                f.due = true;
+                let hub = self.hubs.entry(name.clone()).or_default();
+                hub.due.push_back(*id);
             }
         }
     }
-    let taken: Vec<Followed> = due.iter().filter_map(|id| followed.remove(id)).collect();
-    let kept: Vec<Option<Followed>> = futures_util::stream::iter(taken)
-        .map(|f| step(app, landing, f))
-        .buffer_unordered(AT_ONCE)
-        .collect()
-        .await;
-    for f in kept.into_iter().flatten() {
-        followed.insert(f.source.id, f);
+
+    /// Starts pulling what is due from hub `name`, within its places and
+    /// those of the accounts it is charged to.
+    fn pull(&mut self, name: &Host) {
+        let Some(hub) = self.hubs.get_mut(name) else {
+            return;
+        };
+        let (pace, places) = if hub.slow() {
+            (Pace::Slow, FROM_SLOW)
+        } else if self.app.pulls.proven(name) {
+            (Pace::Quick, FROM_ONE)
+        } else {
+            (Pace::New, FROM_SLOW)
+        };
+        for _ in 0..hub.due.len() {
+            if hub.pulling >= places {
+                return;
+            }
+            let Some(id) = hub.due.pop_front() else {
+                return;
+            };
+            let Some(f) = self.followed.get(&id) else {
+                continue;
+            };
+            let account = self.accounts.entry(f.account.clone()).or_default();
+            let pulling = account.pulling.entry(pace).or_default();
+            if *pulling >= of_one(pace) {
+                account.held_up.insert(name.clone());
+                hub.due.push_back(id);
+                continue;
+            }
+            *pulling += 1;
+            let one = |files: &mut Option<Arc<Semaphore>>| {
+                files
+                    .get_or_insert_with(|| Arc::new(Semaphore::new(1)))
+                    .clone()
+            };
+            let visit = Visit::new(pace, vec![one(&mut hub.files), one(&mut account.files)]);
+            let mut f = self.followed.remove(&id).expect("just found");
+            f.due = false;
+            f.source.visit = Some(visit.clone());
+            let pulls = Some((id, f.account.clone(), pace));
+            let (app, landing) = (self.app.clone(), self.landing.clone());
+            let task = self.work.spawn(async move {
+                let kept = step(&app, &landing, f).await;
+                Done::Step(kept.map(Box::new), visit.waited())
+            });
+            hub.pulling += 1;
+            let hub = name.clone();
+            self.tasks.insert(task.id(), Task { hub, pulls });
+        }
     }
-    Ok(())
 }
 
 /// Pulls what replica `f` lacks and acts on what its log now says; the
@@ -357,7 +613,7 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             _ => moves::pass(app, &f.source, &mut f.copied).await?,
         }
         if let Some(settled) = f.settled(now) {
-            moves::fill_gaps(app, &f.source, &mut f.copied, f.checked).await?;
+            moves::fill_gaps(app, &f.source, &mut f.copied, &mut f.checked, settled).await?;
             sqlx::query(
                 "UPDATE spaces SET replica_checked = $2 WHERE id = $1 AND NOT landed AND copier = $3",
             )
@@ -366,7 +622,10 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             .bind(f.source.copier.as_slice())
             .execute(&app.pool)
             .await?;
-            f.checked = settled;
+        }
+        if f.lacks_due(app) {
+            moves::fetch_lacked(app, &f.source, &mut f.copied).await?;
+            f.fetched_at = Instant::now();
         }
         Ok::<_, Copying>(())
     };

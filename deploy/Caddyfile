@@ -51,6 +51,15 @@
 		respond 404
 	}
 	# LiveKit's signalling; call media goes to it directly, on 7881 and 7882.
+	# Apps only connect to it. Its other requests come from the server,
+	# inside the deployment, and one left unfinished here would stay.
+	@livekit_writes {
+		path /livekit/*
+		method POST PUT PATCH DELETE
+	}
+	handle @livekit_writes {
+		respond 405
+	}
 	handle_path /livekit/* {
 		reverse_proxy livekit:7880
 	}

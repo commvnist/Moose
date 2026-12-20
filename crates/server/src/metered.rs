@@ -6,28 +6,50 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
+use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 /// No limit: what every connection starts with.
 const UNLIMITED: usize = usize::MAX;
 
-/// The bytes one connection may still read.
-pub struct Allowance(AtomicUsize);
+/// The bytes one connection may still read, and whether it was cut.
+pub struct Allowance {
+    left: AtomicUsize,
+    cut: AtomicBool,
+    /// The task that serves the connection.
+    served: AtomicWaker,
+}
 
 impl Allowance {
     /// From now, at most `bytes` more; past them every read fails.
     pub fn limit(&self, bytes: usize) {
-        self.0.store(bytes, Ordering::Relaxed);
+        self.left.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Ends the connection, though its peer may not be reading: what is
+    /// read or written next fails.
+    pub fn cut(&self) {
+        self.cut.store(true, Ordering::Release);
+        self.served.wake();
+    }
+
+    /// Fails once the connection was cut; else its task is woken when it is.
+    fn check(&self, cx: &Context<'_>) -> io::Result<()> {
+        self.served.register(cx.waker());
+        if self.cut.load(Ordering::Acquire) {
+            return Err(io::Error::other("ended to make room for others"));
+        }
+        Ok(())
     }
 
     /// No limit from now.
     pub fn lift(&self) {
-        self.0.store(UNLIMITED, Ordering::Relaxed);
+        self.left.store(UNLIMITED, Ordering::Relaxed);
     }
 }
 
@@ -66,7 +88,11 @@ impl axum::serve::Listener for Listener {
         if let Err(e) = io.set_nodelay(true) {
             tracing::debug!(error = %e, "could not turn off TCP's delay on a connection");
         }
-        let allowance = Arc::new(Allowance(AtomicUsize::new(UNLIMITED)));
+        let allowance = Arc::new(Allowance {
+            left: AtomicUsize::new(UNLIMITED),
+            cut: AtomicBool::new(false),
+            served: AtomicWaker::new(),
+        });
         self.allowances
             .0
             .lock()
@@ -113,7 +139,8 @@ impl AsyncRead for Metered {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let left = this.allowance.0.load(Ordering::Relaxed);
+        this.allowance.check(cx)?;
+        let left = this.allowance.left.load(Ordering::Relaxed);
         if left == UNLIMITED {
             return Pin::new(&mut this.io).poll_read(cx, buf);
         }
@@ -128,7 +155,7 @@ impl AsyncRead for Metered {
         // Spent from what is left, unless lifted meanwhile.
         let _ = this
             .allowance
-            .0
+            .left
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |l| {
                 (l != UNLIMITED).then(|| l.saturating_sub(n))
             });
@@ -142,7 +169,9 @@ impl AsyncWrite for Metered {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+        let this = self.get_mut();
+        this.allowance.check(cx)?;
+        Pin::new(&mut this.io).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -150,7 +179,9 @@ impl AsyncWrite for Metered {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        this.allowance.check(cx)?;
+        Pin::new(&mut this.io).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {

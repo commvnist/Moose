@@ -175,7 +175,7 @@ impl Network {
     }
 
     /// Whether the list this server holds names `host`.
-    fn lists(&self, host: &Host) -> bool {
+    pub fn lists(&self, host: &Host) -> bool {
         self.held
             .read()
             .expect("network lock")

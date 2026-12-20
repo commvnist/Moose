@@ -1887,3 +1887,46 @@ async fn a_founding_server_refuses_a_failover_whose_server_kept_reaching_it() {
         .await;
     at_a_owner.submit(next).await.unwrap();
 }
+
+/// A conversation taken over by a replica that lacked a file has it from
+/// the old hub once that answers again, which keeps it for a week.
+#[tokio::test]
+async fn a_replica_that_took_over_lacking_a_file_has_it_from_the_old_hub_once_back() {
+    let (all, cut) = three().await;
+    let (a, b) = (&all[0], &all[1]);
+    let Split {
+        chat,
+        mut at_b_bob,
+        at_b,
+        ..
+    } = split_conversation(&all).await;
+    sqlx::query("UPDATE media_usage SET bytes = 1::bigint << 50")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    stored_file(a, chat.space).await;
+    until("the replica's later messages", || async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM messages WHERE id > 100)")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    cut.send_replace(true);
+    until_out_of_reach(b, at_b).await;
+    at_b_bob.open_space(at_b).await.unwrap();
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved).await.unwrap();
+    // Its sweep leaves what is still to be fetched.
+    b.app.media.sweep(now()).await.unwrap();
+    assert!(!file_of(b).exists());
+
+    sqlx::query("UPDATE media_usage SET bytes = 0")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    cut.send_replace(false);
+    assert!(!tell_until_answered(b, at_b, A).await);
+    comvoip_server::moves::fetch_lacking(&b.app).await.unwrap();
+    assert_eq!(holds_file(b).await, Some((at_b, Some(100))));
+}

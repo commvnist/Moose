@@ -1960,9 +1960,9 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
             }),
         )
         .await;
-    // Gone at once, though its file waits for the sweep.
+    // Gone at once, though its file waits for a sweep, the process's at its
+    // start or the one below.
     assert_eq!(fetch(&server, &blob, &file.secret(), None).await.0, 404);
-    assert_eq!(media_bytes(&server).await, file.sealed.len() as i64);
     // Never attached again, even before the sweep.
     let err = client
         .send_files(channel, group.epoch(), vec![blob.clone()])
@@ -1970,14 +1970,23 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotFound);
 
-    assert_eq!(server.app.media.sweep(now()).await.unwrap(), 1);
-    assert!(!stored.exists());
-    assert_eq!(media_bytes(&server).await, 0);
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
+    server.app.media.sweep(now()).await.unwrap();
+    let started = std::time::Instant::now();
+    let left = async || {
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        (stored.exists(), rows, media_bytes(&server).await)
+    };
+    while left().await != (false, 0, 0) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "still there: {:?}",
+            left().await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -2013,6 +2022,9 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
     let (server, owner, mut client) = founded().await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let file = File::of(&[5; 1000]);
+    let dir = &server.app.config.media_dir;
+    let files = || std::fs::read_dir(dir).unwrap().count();
+    let before = files();
     let ready = client.create_upload(file.create(channel)).await.unwrap();
     let mut longer = file.sealed.clone();
     longer.push(0);
@@ -2025,8 +2037,7 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
     };
     assert_eq!(put(&server, &wrong, file.sealed.clone()).await, 401);
     // A cut-off or refused body leaves nothing behind.
-    let dir = &server.app.config.media_dir;
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    assert_eq!(files(), before);
     assert_eq!(put(&server, &ready, file.sealed.clone()).await, 204);
     assert_eq!(put(&server, &ready, file.sealed.clone()).await, 401);
     assert_eq!(
@@ -4262,7 +4273,8 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
             }),
         )
         .await;
-    // Timed out: she reads (control tokens) but may not send, nor upload.
+    // Timed out: she may not send, nor upload, and her control messages go
+    // signed in, so they are counted.
     let asked = [
         (Class::Send, channel, 2),
         (Class::SendFiles, channel, 2),
@@ -4272,7 +4284,7 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
     let (_, tokens) = fetch_tokens(&mut carol_client, &asked).await;
     assert_eq!(
         tokens.iter().map(Vec::len).collect::<Vec<_>>(),
-        [0, 0, 2, 0]
+        [0, 0, 0, 0]
     );
     // Someone who isn't a member gets none.
     let (mut outsider_client, _) = Client::login(&server, &outsider).await;
@@ -4309,6 +4321,75 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
             .await
             .unwrap_err();
         assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+}
+
+#[tokio::test]
+async fn a_timed_out_member_stores_little_that_nobody_sees() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut owner_client).await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let carol = Person::new();
+    let (mut carol_client, _) = Client::login(&server, &carol).await;
+    let carol_join = carol_client
+        .entry(&carol.identity, join(&carol, b"welcome"))
+        .await;
+    carol_client.submit(carol_join).await.unwrap();
+    let head = owner_client
+        .submit_change(
+            &owner.identity,
+            Change::Timeout(pb::Timeout {
+                member: carol.id().to_vec(),
+                until: now() + 600,
+                ..Default::default()
+            }),
+        )
+        .await;
+    carol_client
+        .publish_packages(vec![device(&carol).key_package().unwrap()])
+        .await
+        .unwrap();
+    let package = owner_client
+        .claim_package(&carol.device.public())
+        .await
+        .unwrap();
+    let entries = owner_client.entries().await.unwrap();
+    commit_to(
+        &mut owner_client,
+        &me,
+        &mut group,
+        channel,
+        &readers_at(&entries, channel, head),
+        &[(carol.device.public(), package)].into_iter().collect(),
+    )
+    .await;
+    let epoch = group.epoch();
+    let control = |bytes: usize| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![5; bytes],
+            control: true,
+            ..Default::default()
+        })
+    };
+    // The keys her devices ask for and answer with still go,
+    for _ in 0..31 {
+        carol_client.request(control(64 * 1024)).await.unwrap();
+    }
+    // and not much more; the others are not held back.
+    let mut refused = None;
+    for _ in 0..20 {
+        refused = carol_client.request(control(4 * 1024)).await.err();
+        if refused.is_some() {
+            break;
+        }
+    }
+    assert_eq!(code(&refused.unwrap()), ErrorCode::RateLimited);
+    for _ in 0..40 {
+        owner_client.request(control(64 * 1024)).await.unwrap();
     }
 }
 

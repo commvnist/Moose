@@ -193,6 +193,21 @@ pub async fn take(
         waived,
         "a conversation whose hub was out of reach failed over to its replica here"
     );
+    match app.media.lacking(conversation.space()).await {
+        Ok((0, ..)) => {}
+        Ok((files, bytes, _)) => {
+            tracing::error!(
+                space = conversation.space(),
+                files,
+                bytes,
+                from = %old_hub.domain,
+                "the conversation that failed over here lacks files; they are fetched hourly once its old server is back, which keeps them for a week: make room for files now"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, space = conversation.space(), "which files a conversation that failed over here lacks couldn't be read");
+        }
+    }
     Ok(accepted)
 }
 

@@ -15,6 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::kept::*;
 use common::*;
 use comvoip_core::address::Host;
+use comvoip_server::media::CopiedFile;
 use comvoip_server::peer;
 
 const A: &str = "a.example";
@@ -400,13 +401,12 @@ async fn no_hub_can_tell_the_id_a_file_is_kept_under_beside_anothers() {
             .await
             .unwrap();
         }
-        let media = &server.app.media;
         for id in [vec![7; 16]].into_iter().chain(learnt.clone()) {
             listed.id = id;
-            assert!(media.store_copy(21, &listed, &[21; 4], None).await.unwrap());
+            bring(server, 21, &listed, &[21; 4]).await;
         }
         listed.id = vec![7; 16];
-        assert!(media.store_copy(22, &listed, &[22; 4], None).await.unwrap());
+        bring(server, 22, &listed, &[22; 4]).await;
         learnt = sqlx::query_scalar("SELECT id FROM blobs WHERE space = 22")
             .fetch_all(&server.pool)
             .await
@@ -447,6 +447,9 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
     };
+    for space in [21, 22] {
+        note(a, space, &listed).await;
+    }
     // Each in turn has written the bytes it was sent, and waits for the
     // total, the first ahead of the second.
     let mut held = a.pool.begin().await.unwrap();
@@ -478,7 +481,7 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
     }
     held.commit().await.unwrap();
     for copy in copies {
-        assert!(copy.await.unwrap());
+        assert_eq!(copy.await.unwrap(), CopiedFile::Stored);
     }
     let (space, _) = holds_file(a).await.unwrap();
     assert_eq!(std::fs::read(file_of(a)).unwrap(), [space as u8; 4]);
@@ -487,4 +490,104 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
         let bytes = axum::body::to_bytes(served, 4).await.unwrap();
         assert_eq!(bytes, [space as u8; 4][..]);
     }
+}
+
+/// Reads from `server`'s database how many files its spaces' messages hold.
+async fn files_held(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM blobs WHERE complete AND message IS NOT NULL")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// A copy stopped between a message and its file (a restart, an error)
+/// goes on with the file, though what it stored says it has the message.
+#[tokio::test]
+async fn a_copy_stopped_at_a_file_goes_on_with_it() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    stored_file(a, chat.space).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    for stop in [
+        "CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'stopped'; END $$",
+        "CREATE TRIGGER stop BEFORE INSERT OR UPDATE ON blobs FOR EACH ROW
+         WHEN (NEW.complete) EXECUTE FUNCTION stop()",
+    ] {
+        sqlx::query(stop).execute(&b.pool).await.unwrap();
+    }
+    ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    until("the copier stopping", || async {
+        b.app.copies.available_permits() == comvoip_server::moves::COPIES_AT_ONCE
+    })
+    .await;
+
+    for resumed in [
+        "DROP TRIGGER stop ON blobs",
+        "UPDATE spaces SET progress_at = NULL",
+    ] {
+        sqlx::query(resumed).execute(&b.pool).await.unwrap();
+    }
+    comvoip_server::moves::sweep(&b.app).await.unwrap();
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM spaces")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    until_complete(b, copy as u64).await;
+    assert_eq!(holds_file(b).await, Some((copy as u64, Some(100))));
+}
+
+/// A replica goes on past a file its server has no room for, and
+/// the conversation moves there only once it has the file too: the old hub
+/// deletes its own a week later.
+#[tokio::test]
+async fn a_replica_that_lacks_a_file_takes_no_move_before_it_has_it() {
+    let all = servers_with(&[A, B], |c| c.recount_every = Duration::from_secs(1)).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let at_b = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    // Its 4 bytes fit in the cap, but not in what one server's copies may
+    // take of the 6 bytes left.
+    sqlx::query("UPDATE media_usage SET bytes = 19999999994")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    stored_file(a, chat.space).await;
+    until("the replica's later messages", || async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM messages WHERE id > 100)")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+
+    let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root).await;
+    assert_eq!(code(&asked.unwrap_err()), ErrorCode::Unavailable);
+    let base_sequence = chat.at_a_alice.head().await.sequence;
+    let moved = Change::HubMove(pb::HubMove {
+        space: at_b,
+        to_domain: B.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence,
+        reachability: vec![],
+    });
+    let moved = chat.at_a_alice.entry(&chat.alice.identity, moved).await;
+    let early = chat.at_a_alice.submit(moved.clone()).await;
+    early.expect_err("the old hub took a move to a copy that lacks a file");
+    assert_eq!(files_held(b).await, 0);
+
+    sqlx::query("UPDATE media_usage SET bytes = 0")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    until("the file being fetched", || async {
+        files_held(b).await == 1
+    })
+    .await;
+    chat.at_a_alice.submit(moved).await.unwrap();
+    assert_eq!(holds_file(b).await, Some((at_b, Some(100))));
 }

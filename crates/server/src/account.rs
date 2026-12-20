@@ -8,7 +8,7 @@
 //!
 //! JSON over HTTPS. Binary fields are unpadded base64url.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -43,7 +43,7 @@ use crate::error::{ApiError, ServerError};
 use crate::gateway::{client_ip, now_seconds};
 use crate::identity::{LoginError, accept_document};
 use crate::json::Json;
-use crate::limits::Limiter;
+use crate::limits::{Episodes, Limiter};
 use crate::spaces::Lookup;
 use crate::{App, community, db, random_bytes};
 
@@ -80,8 +80,7 @@ pub struct Accounts {
     /// `WRONG_PASSWORDS_PER_NAME` an hour, far past an owner's own
     /// mistakes, so guesses spread over many sites stay bounded.
     failed_by_name: Limiter<String>,
-    /// Accounts made by open sign-up per client network: 3 an hour.
-    open_by_network: Limiter<String>,
+    open: OpenSignUps,
 }
 
 impl Accounts {
@@ -120,7 +119,7 @@ impl Accounts {
                 WRONG_PASSWORDS_PER_NAME / 3600.0,
                 WRONG_PASSWORDS_PER_NAME,
             ),
-            open_by_network: Limiter::new(3.0 / 3600.0, 3.0),
+            open: OpenSignUps::default(),
         })
     }
 }
@@ -591,8 +590,51 @@ fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure
         .map_err(Failure::limited)
 }
 
-/// Open sign-ups per client network, counted once a name is found free,
-/// so trying taken names costs nothing.
+/// Open sign-ups, counted once a name is found free, so trying taken names
+/// costs nothing. Invites, the setup link and moves never count.
+struct OpenSignUps {
+    /// Per site, an IPv6 /56 or an IPv4 address: what one home or office
+    /// is given, so more /64s make no more accounts.
+    by_site: Limiter<String>,
+    /// Per hoster's or provider's network, so nobody renting many sites
+    /// there uses up what the server takes from everyone.
+    by_wide_network: Limiter<String>,
+    all: Limiter<()>,
+    refused: Episodes<()>,
+}
+
+impl Default for OpenSignUps {
+    fn default() -> Self {
+        Self {
+            by_site: Limiter::new(3.0 / 3600.0, 3.0),
+            by_wide_network: Limiter::new(50.0 / 3600.0, 100.0),
+            // A server just made public may be found by hundreds at once;
+            // 6,000 a day after that.
+            all: Limiter::new(250.0 / 3600.0, 500.0),
+            refused: Episodes::default(),
+        }
+    }
+}
+
+impl OpenSignUps {
+    fn take(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        self.by_site.take(&community::site(ip), now)?;
+        let wide = community::wide(ip);
+        let taken = self
+            .by_wide_network
+            .take(&wide, now)
+            .and_then(|()| self.all.take(&(), now));
+        if taken.is_err() && self.refused.first((), now) {
+            tracing::warn!(
+                from = wide,
+                "open sign-ups come faster than this server takes them; more are asked to wait. Invites still work; if nobody expects this many, turn off COMVOIP_OPEN_SIGNUP"
+            );
+        }
+        taken
+    }
+}
+
+/// Refuses an open sign-up past [`OpenSignUps`]' bounds.
 fn limit_open(
     app: &App,
     peer: SocketAddr,
@@ -604,8 +646,8 @@ fn limit_open(
     }
     let ip = client_ip(app.config.behind_proxy, peer, headers);
     app.accounts
-        .open_by_network
-        .take(&community::prefix(ip), Instant::now())
+        .open
+        .take(ip, Instant::now())
         .map_err(Failure::limited)
 }
 
@@ -1241,8 +1283,14 @@ enum WayIn<'a> {
     Password(Vec<u8>),
 }
 
+/// Sessions an account keeps: far more than anyone's browsers and devices.
+const MAX_SESSIONS: i64 = 50;
+
 /// Makes a session for `name`, naming the device that signed in when the
-/// client said which.
+/// client said which. Past `MAX_SESSIONS` those of devices the account
+/// doesn't list end first, then those that would lapse first, which went
+/// unused longest: so someone who only knows the password signs none of the
+/// person's own devices out.
 async fn new_session(
     conn: &mut sqlx::PgConnection,
     name: &str,
@@ -1257,9 +1305,65 @@ async fn new_session(
     .bind(name)
     .bind(SESSION_DAYS)
     .bind(device.map(|d| d.to_vec()))
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM account_sessions WHERE name = $1")
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await?;
+    if sessions > MAX_SESSIONS {
+        let listed = listed_devices(conn, name).await?;
+        sqlx::query(
+            "DELETE FROM account_sessions WHERE token_hash IN (
+                 SELECT token_hash FROM account_sessions WHERE name = $1
+                 ORDER BY token_hash = $3 DESC, coalesce(device_key = ANY($4), false) DESC,
+                          expires_at DESC, created_at DESC OFFSET $2)",
+        )
+        .bind(name)
+        .bind(MAX_SESSIONS)
+        .bind(Sha256::digest(token).as_slice())
+        .bind(listed)
+        .execute(&mut *conn)
+        .await?;
+        static TOLD: std::sync::LazyLock<crate::limits::Episodes<String>> =
+            std::sync::LazyLock::new(Default::default);
+        if TOLD.first(name.to_owned(), Instant::now()) {
+            tracing::warn!(
+                account = name,
+                "an account signed in on more than 50 devices and browsers; those unused longest are signed out"
+            );
+        }
+    }
     Ok(B64.encode(token))
+}
+
+/// The keys of the devices `name`'s identity document lists.
+async fn listed_devices(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    let stored: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1",
+    )
+    .bind(name)
+    .fetch_optional(conn)
+    .await?;
+    let Some(stored) = stored else {
+        return Ok(Vec::new());
+    };
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let known =
+        KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let document = known.document();
+    Ok(document
+        .devices
+        .iter()
+        .map(|d| d.device_key)
+        .filter(|d| !document.revoked.contains(d))
+        .map(|d| d.to_vec())
+        .collect())
 }
 
 /// The account a bearer token signs in, renewing it for another 30 days,

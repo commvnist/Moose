@@ -34,10 +34,13 @@ pub mod push;
 pub mod relay;
 pub mod replicas;
 pub mod reports;
+pub mod requests;
 pub mod sealed;
 pub mod servers;
+pub mod shares;
 pub mod spaces;
 pub mod tickets;
+mod turns;
 pub mod web;
 pub mod webhooks;
 
@@ -241,6 +244,10 @@ pub struct App {
     /// Posts to each incoming webhook.
     pub webhook_posts: Limiter<u64>,
 
+    /// The documents kept of people new here.
+    pub newcomers: identity::Newcomers,
+    /// The bytes held of what this server relays for its own people.
+    pub relay_room: relay::Room,
     /// Streams of conversations hosted here that members' homes hold open
     /// (relay.rs).
     pub relay_streams: std::sync::Mutex<relay::Streams>,
@@ -262,6 +269,10 @@ pub struct App {
     pub peers: servers::Peers,
     /// Places for copying conversations moving here (moves.rs).
     pub copies: Arc<tokio::sync::Semaphore>,
+    /// Who holds those places.
+    pub copying: moves::CopyPlaces,
+    /// Places for what replicas here read from their hubs.
+    pub pulls: moves::Pulls,
     /// The server network this server is in, if any.
     pub network: network::Network,
     /// Content-free pushes to this server's account's devices.
@@ -378,6 +389,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
         webhook_posts: webhooks::post_limits(),
 
+        newcomers: identity::Newcomers::default(),
+        relay_room: relay::Room::default(),
         relay_streams: std::sync::Mutex::new(relay::Streams::default()),
         stopping: tokio::sync::watch::channel(false).0,
         accounts,
@@ -389,6 +402,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         server,
         peers,
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
+        copying: moves::CopyPlaces::default(),
+        pulls: moves::Pulls::default(),
         network,
         push,
         tokens,
@@ -399,6 +414,11 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
 
 pub fn router(app: Arc<App>) -> Router {
     let web = web::routes(&app.config);
+    let underway = requests::Underway::new(
+        requests::MOST,
+        app.config.behind_proxy,
+        app.allowances.clone(),
+    );
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
         .route("/healthz", get(health))
@@ -579,6 +599,9 @@ pub fn router(app: Arc<App>) -> Router {
     // A request whose body stops arriving ends, whoever sent it: a
     // handler reading it holds nothing for longer.
     all.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(BODY_IDLE))
+        .layer(axum::middleware::from_fn(move |request, next| {
+            requests::limited(underway.clone(), request, next)
+        }))
 }
 
 /// How long a request's body may go without a byte arriving.
@@ -645,6 +668,26 @@ async fn health(State(app): State<Arc<App>>) -> StatusCode {
     }
 }
 
+/// Deletes the identity documents and report keys kept for people and
+/// devices no space here lists: none while a space stored here can't be
+/// read, since those it lists would go too.
+pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
+    let spaces = app.spaces.all_stored().await?;
+    // With the members other processes took in since.
+    app.community.sync().await?;
+    for space in &spaces {
+        space.sync().await?;
+    }
+    let listing: Vec<&community::CommunityService> = spaces
+        .iter()
+        .map(|space| &**space)
+        .chain([&app.community])
+        .collect();
+    identity::expire(&app.pool, &listing).await?;
+    reports::expire_keys(&app.pool, &listing).await?;
+    Ok(())
+}
+
 /// Serves until the listener fails or `shutdown` completes, and runs the
 /// hourly expiry of old network prefixes, sessions and ceremonies meanwhile.
 pub async fn serve(
@@ -658,6 +701,7 @@ pub async fn serve(
     let expiring = app.clone();
     let expiry = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let mut told: Option<std::time::Instant> = None;
         loop {
             tick.tick().await;
             if let Err(e) = expiring.community.expire().await {
@@ -704,9 +748,18 @@ pub async fn serve(
                     tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
                 }
             }
-            // Last, so files of messages expired above go this hour.
+            // After those, so files of messages expired above go this hour.
             if let Err(e) = expiring.media.sweep(gateway::now_seconds()).await {
                 tracing::warn!(error = %e, "deleting unused files failed; retrying in an hour");
+            }
+            if let Err(e) = forget_unlisted(&expiring).await {
+                tracing::warn!(error = %e, "identity documents and report keys nobody here lists are kept, since a conversation here couldn't be read or they couldn't be deleted; retrying in an hour");
+            }
+            if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 3600)) {
+                told = Some(std::time::Instant::now());
+                if let Err(e) = expiring.media.shares.tell().await {
+                    tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
+                }
             }
         }
     });
@@ -719,6 +772,17 @@ pub async fn serve(
             tick.tick().await;
             if let Err(e) = moves::sweep(&copying).await {
                 tracing::warn!(error = %e, "resuming copies of moving conversations failed; retrying in 90 seconds");
+            }
+        }
+    });
+    // Apart from the hourly upkeep, which no slow old hub may hold up.
+    let fetching = app.clone();
+    let lacking = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            if let Err(e) = moves::fetch_lacking(&fetching).await {
+                tracing::warn!(error = %e, "fetching files conversations hosted here lack failed; retrying in an hour");
             }
         }
     });
@@ -764,6 +828,7 @@ pub async fn serve(
     bus::leave(&app_for_leave).await;
     expiry.abort();
     copies.abort();
+    lacking.abort();
     replicas.abort();
     telling.abort();
     networking.abort();
