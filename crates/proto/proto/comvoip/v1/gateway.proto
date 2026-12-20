@@ -505,6 +505,9 @@ message SendMessage {
   // SEND tokens pay for. SEND_SIGNED_IN when the server knows which device
   // sent one named: only that device's member deletes it, signed in.
   repeated Deletion deletes = 61;
+  // It shows nothing (it only carries a key), so it wakes no device. A
+  // server from before this wakes them as for any message.
+  bool quiet = 52;
 }
 
 // One message to delete, shown to be the sender's by the secret its
@@ -918,8 +921,9 @@ message WebhookPost {
 // ask for posts (GetWebhookPosts).
 message WebhookPostsWaiting {}
 
-// Space 0, to the recipient's signed-in devices: their home inbox
-// changed; fetch it (GET /v1/inbox).
+// Space 0, to the account's signed-in devices: their home inbox, vault or
+// identity document changed; fetch them (GET /v1/inbox,
+// GET /v1/account/vault, GET /.well-known/comvoip/id/{name}).
 message InboxChanged {}
 
 // Members only: who has a device connected now. Presence events keep the

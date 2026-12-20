@@ -29,8 +29,21 @@ const store = localSettings<Record<string, PersonVolume>>("comvoip.callVolumes",
   return kept;
 });
 
+/// People never heard, whatever their volume: those blocked (Blocking.tsx).
+let silenced: ReadonlySet<string> = new Set();
+const onSilence = new Set<() => void>();
+
+export function silence(people: ReadonlySet<string>) {
+  if (people === silenced) return;
+  silenced = people;
+  for (const listener of onSilence) listener();
+}
+
+export const isSilenced = (identity: string | null | undefined): boolean => !!identity && silenced.has(identity);
+
 export function personVolume(identity: string | null): PersonVolume {
-  return (identity && store.get()[identity]) || DEFAULT;
+  const chosen = (identity && store.get()[identity]) || DEFAULT;
+  return isSilenced(identity) ? { ...chosen, muted: true } : chosen;
 }
 
 /// Changes how `identity` plays here.
@@ -45,7 +58,14 @@ export function setPersonVolume(identity: string, change: Partial<PersonVolume>)
 }
 
 export const usePersonVolumes = store.use;
-export const onPersonVolumes = store.subscribe;
+export function onPersonVolumes(listener: () => void): () => void {
+  onSilence.add(listener);
+  const stop = store.subscribe(listener);
+  return () => {
+    onSilence.delete(listener);
+    stop();
+  };
+}
 
 /// One person's voice, played through its media element up to full volume
 /// and through a gain node above it, since an element can't play louder.

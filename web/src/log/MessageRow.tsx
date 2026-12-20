@@ -3,6 +3,7 @@
 // by itself whether anything of it changed.
 
 import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BlockButton } from "../Blocking";
 import { CallLine } from "../calls/CallStart";
 import {
   ClockIcon,
@@ -28,7 +29,7 @@ import { Attached, FileCard } from "./Files";
 import type { FileRef } from "./opened";
 
 /// What a member may do with a message, as bits.
-export const MAY = { react: 1, reply: 2, thread: 4, edit: 8, pin: 16, report: 32, remove: 64, person: 128, own: 256, here: 512 } as const;
+export const MAY = { react: 1, reply: 2, thread: 4, edit: 8, pin: 16, report: 32, remove: 64, person: 128, own: 256, here: 512, block: 1024 } as const;
 
 /// What "Delete" does to a message: `own` ones for everyone or from this
 /// device, as one chooses; others' as a moderator does, else only here.
@@ -325,7 +326,7 @@ export function NotSent({
 
 /// What can be done with a message: shown on the row pointed at, tapped or
 /// reached with the keyboard, and made only then.
-function RowTools({ k, shown, name, may, pinned, actions, open }: RowProps & { open?: "react" | "delete" }) {
+function RowTools({ k, shown, name, address, may, pinned, actions, open }: RowProps & { open?: "react" | "delete" }) {
   const message = shown.message;
   const [picking, setPicking] = useState(open === "react");
   const [deleting, setDeleting] = useState(open === "delete");
@@ -394,6 +395,13 @@ function RowTools({ k, shown, name, may, pinned, actions, open }: RowProps & { o
         )}
       {Boolean(may & MAY.report) &&
         tool("Report message", "Report message", <FlagIcon size={16} />, () => actions.report(shown, name))}
+      {Boolean(may & MAY.block) && (
+        <BlockButton
+          className="icon-button small message-action"
+          tabIndex={-1}
+          person={{ identity: message.sender, name, address }}
+        />
+      )}
       {removal && (
         <DeleteButton
           how={removal}

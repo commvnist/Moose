@@ -8,7 +8,7 @@ let common: Promise<Set<string>> | null = null;
 /// The 10,000 most common passwords (src/passwords/README.md), loaded once,
 /// when first needed.
 function commonPasswords(): Promise<Set<string>> {
-  common ??= import("./passwords/common.txt?raw").then((m) => new Set(m.default.split("\n").filter(Boolean)));
+  common ??= import("./passwords/common.txt?raw").then((m) => new Set(m.default.split(/\r?\n/).filter(Boolean)));
   return common;
 }
 

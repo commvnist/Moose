@@ -3,7 +3,8 @@
 // page can obtain and which it hands straight to the worker.
 
 import type { Change } from "./changes";
-import type { ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
+import type { PlaceEntry } from "./levels";
+import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
 export const GROUP_SIZE = 10;
@@ -27,6 +28,10 @@ export interface Handover {
   friends: FriendEntry[];
   /// Absent from a page of a release before contact verification.
   verified?: VerifiedEntry[];
+  /// Absent from a page of a release before blocking.
+  blocked?: BlockedEntry[];
+  /// Absent from a page of a release before levels by place.
+  places?: PlaceEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -38,7 +43,10 @@ export interface Handover {
 }
 
 export type Request =
-  | { op: "init" }
+  /// `step`: the place this page's history entry names (steps.ts).
+  | { op: "init"; step?: string }
+  /// Keeps where the person is, by that step.
+  | { op: "remember"; step: string; place: Spot }
   /// Opens a locked device with its PIN or passphrase, or its passkey's
   /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
@@ -247,7 +255,7 @@ export type Request =
   | { op: "forget"; host: string }
   /// Shows Home: friends, requests and conversations; `conversation` opens
   /// one there.
-  | { op: "home"; conversation?: string }
+  | { op: "home"; conversation?: string | null }
   /// What the page shows: the channel of the server shown (`place` its
   /// host) or the conversation shown (`place` its key), and whether the
   /// page is seen. Messages shown while it is seen are read.
@@ -255,14 +263,18 @@ export type Request =
   /// The account's warning came on screen.
   | { op: "warningSeen"; warning: string }
   /// Changes this device's notification settings.
-  | { op: "notify"; on?: boolean; text?: boolean; host?: string; level?: WakeLevel }
+  | { op: "notify"; on?: boolean; text?: boolean }
+  /// Sets what `place` (levels.ts) notifies of, on all the account's
+  /// devices: what is given changes. `until` as `PlaceEntry.until`.
+  | { op: "place"; place: string; level?: WakeLevel | null; until?: number | null }
   /// The home's key for push subscriptions, base64url.
   | { op: "pushKey" }
   /// The browser's push subscription, made with `pushKey`, or why there
   /// is none.
   | { op: "pushSubscription"; subscription: { endpoint: string; p256dh: string; auth: string } | null; problem?: string }
-  /// Sends a friend request to an address such as `bo@chat.example`.
-  | { op: "addFriend"; address: string }
+  /// Sends a friend request to an address such as `bo@chat.example`, only
+  /// if it is that of `identity` (hex) where that is given.
+  | { op: "addFriend"; address: string; identity?: string }
   /// Accepts or declines a friend request waiting in the inbox.
   | { op: "answerRequest"; id: number; accept: boolean }
   | { op: "removeFriend"; identity: string }
@@ -316,10 +328,10 @@ export type Request =
   | { op: "lastRead"; channel: number; conversation?: string }
   /// Shows only the newest messages of `channel` again.
   | { op: "latest"; channel: number; conversation?: string }
-  /// Searches the messages this device kept of the community shown, or of
-  /// a conversation: answers a `SearchResult`, or null where this device
-  /// keeps no messages.
-  | { op: "search"; query: string; conversation?: string }
+  /// Searches the messages this device kept of the community shown, of a
+  /// conversation, or of all of them (`everywhere`): answers a
+  /// `SearchReply`, or null where this device keeps no messages.
+  | { op: "search"; query: string; conversation?: string; everywhere: boolean; limit: number }
   /// Shows the kept messages of `channel` around message `id`: answers
   /// whether it is now shown.
   | { op: "showFrom"; channel: number; id: number; conversation?: string }
@@ -334,7 +346,18 @@ export type Request =
   | { op: "checkContactCode"; identity: string; code: string }
   | { op: "setVerified"; identity: string; verified: boolean }
   | { op: "keyChangeSeen"; identity: string }
+  /// Blocks someone, or takes it back, on every device of the account;
+  /// `identity` is a hex key they are known by. They aren't told.
+  | { op: "block"; identity: string; name: string; address?: string }
+  | { op: "unblock"; identity: string }
   | { op: "removeDevice"; device: string }
+  /// Takes this device off the account and deletes all it kept; `anyway`:
+  /// even where the home can't be told, which then still lists it.
+  | { op: "signOutHere"; anyway: boolean }
+  /// Puts password `next` in place of `current`.
+  | { op: "changePassword"; current: string; next: string }
+  /// This device's answer to password changes: they were the person's own.
+  | { op: "passwordChangeSeen"; ids: number[] }
   /// What a key change must make: a new password when the account has one.
   | { op: "keyChangeNeeds" }
   /// Starts a key change: checks the recovery key and asks the home for
@@ -590,6 +613,9 @@ export interface View {
     name: string;
     /// The founding entry's hash, base64url: invite links carry it.
     root: string;
+    /// The key its names are sealed with, base64url, which invite links
+    /// carry after the `#`; null while this device lacks it.
+    namesKey: string | null;
     channels: Channel[];
     categories: Category[];
     members: Member[];
@@ -693,10 +719,12 @@ export interface ChatMessage {
 /// declined it.
 export type CallNote = "missed" | "declined";
 
-/// Unread messages in a channel, and how many of them mention this member.
+/// Unread messages in a channel, and how many of them mention this member
+/// or answer in a thread they follow. In a muted one they don't make it unread.
 export interface Badge {
   count: number;
   mentions: number;
+  muted?: boolean;
 }
 
 /// A message as replies and pins name it: its server id and its
@@ -815,6 +843,8 @@ export interface ServerTab {
   unread: boolean;
   /// Unread messages that mention this member, in all its channels.
   mentions: number;
+  /// It notifies of something, so one new there is heard.
+  heard: boolean;
   /// The account lives here.
   home: boolean;
   /// The account is a member of the community here, as far as this device
@@ -895,6 +925,9 @@ export interface Screen {
   /// People this account verified, and the key changes of friends and
   /// verified people not yet acknowledged.
   contacts: Contacts;
+  blocked: Blocked;
+  /// The levels and mutes chosen, by place (levels.ts); none that ended.
+  places: Record<string, PlaceChoice>;
   home: HomeScreen | null;
   notify: NotifyState | null;
   /// Copies of the community shown on its server's network, offered to a
@@ -906,12 +939,19 @@ export interface Screen {
 /// What notifies a device about a server's messages.
 export type WakeLevel = "all" | "mentions" | "none";
 
+/// A place's own choice: `muted` as `PlaceEntry.until`, null while it isn't.
+export interface PlaceChoice {
+  level: WakeLevel | null;
+  muted: number | null;
+}
+
 /// This device's notification settings.
 export interface NotifyState {
   on: boolean;
   /// Notifications show the message's text.
   text: boolean;
-  /// By server host; a server not listed is "mentions".
+  /// By server host, the level where nothing is chosen in a channel; a
+  /// server not listed is "mentions".
   levels: Record<string, WakeLevel>;
   /// Pushes reach this device with the app closed, or why they don't
   /// (null while unasked).
@@ -925,6 +965,13 @@ export interface Contacts {
   /// Hex identity keys.
   verified: string[];
   changed: KeyChange[];
+}
+
+/// People this account blocked.
+export interface Blocked {
+  /// Every hex key they are known by, as members are named.
+  keys: string[];
+  people: { identity: string; name: string; address?: string; since: number }[];
 }
 
 /// A person's identity key changed: shown until acknowledged.
@@ -969,6 +1016,8 @@ export interface FriendRequest {
   /// The inbox item's id.
   id: number;
   identity: string;
+  /// `identity` in hex, as members are named.
+  hex: string;
   address: string;
   name: string;
   sentAt: number;
@@ -985,6 +1034,10 @@ export interface ConversationTab {
   /// Its unread messages, and those that mention this member.
   count: number;
   mentions: number;
+  /// Muted: its messages make it neither unread nor heard.
+  muted: boolean;
+  /// It notifies of every message, so one new there is heard.
+  heard: boolean;
   /// Its call, while one is under way.
   call: ConversationCall | null;
 }
@@ -1012,6 +1065,8 @@ export interface ConversationScreen {
   key: string;
   name: string;
   kind: "direct" | "group";
+  /// In a direct conversation: the hex key of the other person, blocked.
+  blocked: string | null;
   connection: Connection;
   view: View | null;
   messages: Record<number, ChatMessage[]>;
@@ -1095,6 +1150,10 @@ export interface HomeScreen {
   /// this device's home: the device stops writing there and shows how to
   /// sign in at the new home.
   moved: { address: string; host: string } | null;
+  /// The password changes another device made that this one hasn't
+  /// answered: the last one's time and device, by the name that device gave
+  /// itself (empty: none; null: it isn't on the account's list).
+  passwordChanged: { ids: number[]; at: number; device: string | null } | null;
   notice: string | null;
 }
 
@@ -1148,7 +1207,41 @@ export type Push =
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.
-export type InitReply = { account: boolean } | { locked: LockedWays };
+/// A kept message that matched, with what is shown beside it.
+export interface FoundMessage extends SearchHit {
+  /// `where` is a conversation, not a community.
+  conversation: boolean;
+  /// The community's or conversation's name.
+  place: string;
+  channelName: string | null;
+  /// Who sent it, and the webhook it is a relayed post of.
+  name: string;
+  relayed: string | null;
+}
+
+export interface SearchReply extends SearchResult {
+  hits: FoundMessage[];
+  /// The time of the oldest message looked through, if any.
+  since: number | null;
+  /// The account has other devices, which may keep other messages.
+  others: boolean;
+}
+
+export type InitReply = Opened | { locked: LockedWays };
+
+/// `kept`: what this device remembers of where the person was.
+export type Opened = { account: boolean; kept?: Remembered };
+
+/// What the app shows: a community's channel, or Home with a conversation
+/// (null: friends).
+export type Spot = { host: string; channel: number } | { conversation: string | null };
+
+export interface Remembered {
+  /// The place to open at.
+  place: Spot | null;
+  /// Places by the id the page's history names them by, oldest first.
+  steps: [string, Spot][];
+}
 
 /// The ways a locked device opens: its PIN's kind, and its passkey's
 /// credential and the lock's salt (base64url).

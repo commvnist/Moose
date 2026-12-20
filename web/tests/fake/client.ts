@@ -159,6 +159,8 @@ const shown = (m: Kept): ChatMessage => ({
 });
 
 const screen: Screen = {
+  blocked: { keys: [], people: [] },
+  places: {},
   host: location.host,
   servers: [
     { host: location.host, name: "Perf", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true },
@@ -172,6 +174,7 @@ const screen: Screen = {
     community: {
       name: "Perf",
       root: "root",
+      namesKey: null,
       channels: [channel(1, "general"), channel(2, "design")],
       categories: [],
       members,

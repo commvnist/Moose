@@ -135,6 +135,42 @@ doesn't exist.
   the sender of, the app asks first.
 - **"Remove from this device"** takes any message out of view on one device
   alone. Nobody else is told.
+- **Block someone,** from their card, a message, a friend request or your
+  friends list. What they write, their reactions and their profile are
+  hidden, their calls don't ring and you don't hear them in shared ones.
+  They aren't told. Your other devices take it up when their app is next
+  open. While the app is closed, a notification can still come from what
+  they write or mention you in, in places you share; it doesn't name them.
+  The list is under Settings › Blocked, which also says what blocking can't
+  do.
+- **Mute a channel, conversation or community,** for 1 hour, 8 hours or
+  until you unmute it, and choose what a channel or group notifies you of.
+  Right-click it, press and hold it, press Shift F10 on it, or use the bell
+  at the top. It holds on all your devices, as the level of each community
+  under Settings › Notifications now does; one whose app is closed takes it
+  up when it is next opened. While the app is closed, a channel notifies as
+  its community does, and until a timed mute ends what arrives is listed
+  without a sound.
+- **Answers in your threads notify you:** those you started or wrote in.
+  The bell in a thread turns it on or off there.
+- **Write to a fellow member from their card:** "Message" for a friend, else
+  "Add friend". Their picture and name beside a message open the card.
+- **It opens where you left it:** the same channel or conversation, which
+  your device keeps sealed. The browser's back and forward move between the
+  places you were in; on a phone, back leads from a channel to the list.
+- **Search says how far it looked:** back to the oldest message this device
+  keeps, and that another of your devices may have older ones. "Look in all
+  your places" searches every community and conversation at once, and more
+  than 50 matches can be shown.
+- **Sign out of this device,** under Settings › Account or Devices. It says
+  what is deleted here and what stays, offers to save a recovery key only
+  this device has, and takes the device off your account's list.
+- **Change your password,** under Settings › Account, with the one you have
+  now. Your other devices stay signed in. Each is told when it was changed
+  and what the device that did it calls itself, by a notification and in the
+  app, until you answer there; if it wasn't you, change your keys from that
+  notice. It needs a home server of this version, and a device on an older
+  one isn't told.
 
 ### Changed
 
@@ -155,6 +191,18 @@ doesn't exist.
 - **Conversations stand in the order of their last message.**
 - **On a phone, what you can do with a message opens below it,** and no
   longer over the words above. "Jump to present" covers no words either.
+- **Your devices keep up with each other.** A friend added, a server joined,
+  someone blocked or a device removed on one device shows on the others at
+  once, not when they are next opened. It needs a server of this version.
+- **Notifications on a locked phone name no place** where this device has an
+  app lock and "Show message text" is off.
+- **An account's first device goes by its real name,** such as "Chrome on
+  Windows", where it was called "Browser". Like your other devices' names,
+  it is part of your public identity, which anyone who knows your address
+  can read. Accounts made before keep that name.
+- **Names show at once.** Who joins by a link made from now on sees what the
+  channels are called straight away, and a new group shows its own name
+  before anyone writes in it. The servers still can't read either.
 - **Settings keep still.** Your own settings, a community's and a channel's
   open in one window that stays the same size, with its sections in a list
   at the left. On a phone they fill the screen: the list first, then a
@@ -267,6 +315,11 @@ doesn't exist.
 - **Everyone in a large community is notified.** In a community of
   thousands, a message for everyone reached only some of those whose app
   was closed.
+- **A new conversation or community notifies you from the start.** One you
+  began, joined or were added to while the app was open sent nothing to the
+  closed app until the app had been opened once more. The same held for a
+  conversation or community that had moved to another server, and for a
+  device you had just signed in on.
 - **A copy of a conversation no longer waits for another server that is
   slow.** Copies from servers that answer go on meanwhile.
 - **A conversation that moves while a server is copying it is followed

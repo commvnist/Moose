@@ -6,11 +6,13 @@ import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNo
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
 import { date } from "./dates";
+import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
 import { originOf, serverName } from "./links";
 import { Setting } from "./Manage";
 import { CustomEmojiSettings } from "./MessageParts";
+import { claimedName } from "./names";
 import { NotificationSettings } from "./notify";
 import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
 import { passwordProblem } from "./password";
@@ -25,6 +27,7 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
 import { SaveRecoveryKey } from "./Setup";
+import { ChangePassword, SignOut } from "./SignIn";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 
@@ -32,7 +35,7 @@ import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 /// them again.
 export const LOCK_CHANGED = "comvoip-lock-changed";
 
-type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "emoji" | "shortcuts";
+type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "blocked" | "emoji" | "shortcuts";
 
 /// Where the settings are open: at a section, at none yet (null), or not.
 let openAt: Name | null | undefined;
@@ -76,7 +79,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
       body: (
         <>
           {ofHome((h) => (
-            <Devices home={h} />
+            <Devices home={h} screen={screen} />
           ))}
           <DeviceLock />
         </>
@@ -95,6 +98,7 @@ export function OwnSettings({ screen }: { screen: Screen }) {
     },
     { id: "voice", name: "Voice and video", body: <VoiceSettingsSection /> },
     ...(home || canPreview ? [{ id: "messages", name: "Messages", body: <Messages home={home} /> }] : []),
+    { id: "blocked", name: "Blocked", body: <BlockedPeople screen={screen} /> },
     { id: "emoji", name: "Emoji", body: <CustomEmojiSettings /> },
     // Not where there are no keys to press.
     ...(matchMedia("(any-pointer: fine)").matches ? [{ id: "shortcuts", name: "Shortcuts", body: <ShortcutsList /> }] : []),
@@ -123,7 +127,7 @@ export function useRun() {
 // -- Account --------------------------------------------------------------------
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
-  const [open, setOpen] = useState<"save" | "recovery" | "keys" | "move" | null>(null);
+  const [open, setOpen] = useState<"save" | "recovery" | "keys" | "move" | "password" | "out" | null>(null);
   const [copied, setCopied] = useState(false);
   const close = () => setOpen(null);
   return (
@@ -142,20 +146,27 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         </button>
       </Setting>
       <p className="muted">Friends add you with it. Its server keeps your sign-in and your saved lists.</p>
+      <Setting name="Password" about="What you sign in with on a new device.">
+        <button type="button" aria-label="Change password…" onClick={() => setOpen("password")}>
+          Change…
+        </button>
+      </Setting>
       <h4 className="dialog-section">Keys</h4>
-      <Setting
-        name="Recovery key"
-        about={
-          screen.recovery
-            ? "Not saved yet. You need it to lock out a lost device that someone else may be using."
-            : "Locks out a lost device that someone else may be using."
-        }
-      >
-        {screen.recovery && (
+      {screen.recovery && (
+        <Setting name="Recovery key" about="Not saved yet. You need it to lock out a lost device that someone else may be using.">
           <button type="button" aria-label="Save recovery key…" onClick={() => setOpen("save")}>
             Save…
           </button>
-        )}
+        </Setting>
+      )}
+      <Setting
+        name={screen.recovery ? "New recovery key" : "Recovery key"}
+        about={
+          screen.recovery
+            ? "If someone else may have seen this one. It stops working."
+            : "Locks out a lost device that someone else may be using. Replace it if you lost it."
+        }
+      >
         <button type="button" aria-label="Replace recovery key…" onClick={() => setOpen("recovery")}>
           Replace…
         </button>
@@ -171,9 +182,17 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
           Move…
         </button>
       </Setting>
+      <h4 className="dialog-section">This device</h4>
+      <Setting name="Sign out" about="Deletes what is kept here. Your account stays.">
+        <button type="button" aria-label="Sign out of this device…" onClick={() => setOpen("out")}>
+          Sign out…
+        </button>
+      </Setting>
       {open === "recovery" && <NewRecoveryKey client={client} holdsCurrent={screen.recovery != null} onMade={() => setOpen("save")} onClose={close} />}
       {open === "save" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
+      {open === "password" && <ChangePassword home={home} onClose={close} />}
+      {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
       {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
     </>
   );
@@ -264,7 +283,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
 
 /// Locks out every other device, for one that may be in someone else's
 /// hands: new keys, a new passkey or password in place of every old one.
-function ChangeKeys({ onClose }: { onClose: () => void }) {
+export function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
   const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
@@ -365,7 +384,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
         )}
         <FormEnd
           action="Change keys"
-          busy={stage === "passkey" ? "Waiting for your passkey…" : stage === "working" ? "Changing keys…" : busy && "Change keys"}
+          busy={stage === "passkey" ? "Waiting…" : stage === "working" ? "Changing keys…" : busy && "Change keys"}
           disabled={!needs || !recovery.trim()}
           onCancel={onClose}
         />
@@ -376,7 +395,8 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
 
 // -- Devices --------------------------------------------------------------------
 
-function Devices({ home }: { home: HomeScreen }) {
+function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
+  const [leaving, setLeaving] = useState(false);
   const [linking, setLinking] = useState(false);
   const { busy, error, run } = useRun();
   return (
@@ -385,21 +405,26 @@ function Devices({ home }: { home: HomeScreen }) {
         {home.devices.map((d) => (
           <li key={d.device}>
             <span className="who">
-              <strong>{d.label || "Unnamed device"}</strong>
+              <strong>{claimedName(d.label) || "Unnamed device"}</strong>
               <small className="muted">
                 Added {date(d.issuedAt)}
                 {d.current ? " · This device" : ""}
               </small>
             </span>
+            {d.current && (
+              <button type="button" aria-label="Sign out of this device…" onClick={() => setLeaving(true)}>
+                Sign out…
+              </button>
+            )}
             {!d.current && (
               <button
                 className="icon-button small"
-                aria-label={`Remove ${d.label || "Unnamed device"}`}
+                aria-label={`Remove ${claimedName(d.label) || "Unnamed device"}`}
                 title="Remove device"
                 disabled={busy}
                 onClick={async () => {
                   const yes = await ask({
-                    title: `Remove ${d.label || "Unnamed device"} from your account?`,
+                    title: `Remove ${claimedName(d.label) || "Unnamed device"} from your account?`,
                     about: "It's signed out everywhere and deletes what it kept.",
                     act: "Remove",
                   });
@@ -419,6 +444,7 @@ function Devices({ home }: { home: HomeScreen }) {
         </button>
       </Setting>
       {linking && <LinkDevice onClose={() => setLinking(false)} />}
+      {leaving && <SignOut home={home} screen={screen} onClose={() => setLeaving(false)} />}
     </>
   );
 }

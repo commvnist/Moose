@@ -346,7 +346,7 @@ export function NewRecoveryKey({
         )}
         <FormEnd
           action="Make a new key"
-          busy={busy && "Making a new key…"}
+          busy={busy && "Making it…"}
           disabled={!holdsCurrent && !current.trim()}
           onCancel={onClose}
         />

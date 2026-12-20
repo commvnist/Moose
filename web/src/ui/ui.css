@@ -73,6 +73,22 @@
   background: var(--sunken);
 }
 
+/* With the button that answers it. */
+.notice.answered {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+}
+
+.notice.answered > span {
+  flex: 1 1 16rem;
+}
+
+.notice.answered > button {
+  color: var(--text);
+}
+
 /* Over the composer, as wide as it. */
 .conversation > .notice,
 .friends-body > .notice {

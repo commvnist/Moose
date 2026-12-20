@@ -18,6 +18,7 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
+import { BlockedMessages } from "../Blocking";
 import { day, full } from "../dates";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { DeletedRow } from "../Deleting";
@@ -34,6 +35,9 @@ import { dayOf, groupedWith, rowKey } from "./rows";
 export interface Entry {
   shown: Shown;
   state?: State;
+  /// Stands for these messages in a row, from people blocked: it is the
+  /// first of them.
+  blocked?: number[];
 }
 
 export interface MessagesHandle {
@@ -70,6 +74,8 @@ export interface Common {
   pinned?: Set<number>;
   /// Replies under each root, by id; none in a thread.
   counts?: Map<number, number>;
+  /// Who is blocked; unset where no one can be from here.
+  blocked?: ReadonlySet<string>;
   actions: RowActions;
 }
 
@@ -105,6 +111,7 @@ export function rowOf({ shown, state }: Entry, common: Common) {
     if (common.reportAs !== undefined && !mine) may |= MAY.report;
     if (common.canDelete) may |= MAY.remove;
     if (common.takesBack && message.ref) may |= mine && message.webhook == null ? MAY.own | MAY.here : MAY.here;
+    if (common.blocked && !mine && !hook && !common.blocked.has(message.sender)) may |= MAY.block;
   }
   if (!shown.gone && common.people && sender && !sender.former && !hook) may |= MAY.person;
   return {
@@ -159,6 +166,7 @@ export function Messages({
   onFar,
   onLatest,
   onWrite,
+  onOpenBlocked,
   onDrag,
 }: {
   ref?: Ref<MessagesHandle>;
@@ -186,6 +194,8 @@ export function Messages({
   onLatest: () => void;
   /// A key was typed among the messages that belongs in the composer.
   onWrite: () => void;
+  /// Shows messages from people blocked after all.
+  onOpenBlocked: (ids: number[]) => void;
   onDrag?: { onDragOver: (e: React.DragEvent<HTMLElement>) => void; onDrop: (e: React.DragEvent<HTMLElement>) => void };
 }) {
   const { actions } = common;
@@ -204,7 +214,7 @@ export function Messages({
     return 0;
   };
   const keyOf = (id: number) => {
-    const m = entries.find((e) => e.shown.message.id === id);
+    const m = entries.find((e) => e.shown.message.id === id || e.blocked?.includes(id));
     return m ? rowKey(m.shown.message) : null;
   };
 
@@ -225,7 +235,7 @@ export function Messages({
   const seen = useRef<string | undefined>(undefined);
   if (!away) seen.current = keys.at(-1);
   const at = seen.current === undefined ? -1 : keys.lastIndexOf(seen.current);
-  const unseen = away && at >= 0 ? keys.length - 1 - at : 0;
+  const unseen = away && at >= 0 ? entries.slice(at + 1).filter((e) => !e.blocked).length : 0;
   const toEnd = useCallback(() => {
     log.current?.toEnd();
     onLatest();
@@ -351,7 +361,7 @@ export function Messages({
     if (!plainKey || e.key.length !== 1 || !on) return;
     // Letters act on the message the keyboard is on; any other key, and one
     // typed after a press, is the start of a message.
-    if (keyed && i >= 0) {
+    if (keyed && i >= 0 && !entries[i].blocked) {
       const entry = entries[i];
       const { may } = rowOf(entry, common);
       const letter = e.key.toLowerCase();
@@ -464,7 +474,7 @@ export function Messages({
   const [heard, setHeard] = useState("");
   const newest = useRef<number | null>(null);
   useEffect(() => {
-    const entry = entries.findLast((e) => e.shown.message.id);
+    const entry = entries.findLast((e) => e.shown.message.id && !e.blocked);
     const message = entry?.shown.message;
     const before = newest.current;
     newest.current = message?.id ?? before;
@@ -491,15 +501,16 @@ export function Messages({
     if (!props || props.state !== entry.state) told.set(entry.shown, (props = rowOf(entry, common_)));
     return props;
   };
-  const lastCall = useMemo(() => entries.findLast((e) => e.shown.message.call)?.shown.message.id, [entries]);
+  const lastCall = useMemo(() => entries.findLast((e) => e.shown.message.call && !e.blocked)?.shown.message.id, [entries]);
   const row = (i: number) => {
     const entry = entries[i];
     const message = entry.shown.message;
     const above = entries[i - 1]?.shown.message;
+    const blocked = entry.blocked;
     const parted = missing.hole?.index === i;
     const newDay = !above || parted || dayOf(above.serverTime) !== dayOf(message.serverTime);
     const isNew = message.id !== 0 && message.id === newFrom;
-    const grouped = !!above && !parted && !isNew && !(thread !== undefined && i === 1) && groupedWith(above, entry.shown);
+    const grouped = !!above && !parted && !isNew && !(thread !== undefined && i === 1) && !blocked && !entries[i - 1].blocked && groupedWith(above, entry.shown);
     const key = keys[i];
     return (
       <div key={key} data-key={key} className={grouped ? "log-row" : "log-row first"}>
@@ -518,28 +529,40 @@ export function Messages({
             <span aria-hidden="true">New</span>
           </div>
         )}
-        <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
-          {entry.shown.gone || message.deleting ? (
-            <DeletedRow
-              k={key}
-              id={message.id}
-              waiting={!entry.shown.gone}
-              replies={rowFor(entry).may & MAY.thread ? rowFor(entry).replies : 0}
-              stop={key === stop}
-              onThread={actions.openThread}
-            />
-          ) : (
-            <MessageRow
-              {...rowFor(entry)}
-              grouped={grouped}
-              callLast={message.id === lastCall}
-              focused={message.id !== 0 && message.id === focused}
-              stop={key === stop}
-              tools={key === tools && ((tapped?.key === key && tapped.open) || true)}
-              editing={key === editing}
-            />
-          )}
-        </ErrorBoundary>
+        {blocked ? (
+          <BlockedMessages
+            count={blocked.length}
+            stop={key === stop}
+            onShow={() => {
+              onOpenBlocked(blocked);
+              // The button goes; its row, then the first of them, has focus.
+              requestAnimationFrame(() => log.current?.focus(key));
+            }}
+          />
+        ) : (
+          <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
+            {entry.shown.gone || message.deleting ? (
+              <DeletedRow
+                k={key}
+                id={message.id}
+                waiting={!entry.shown.gone}
+                replies={rowFor(entry).may & MAY.thread ? rowFor(entry).replies : 0}
+                stop={key === stop}
+                onThread={actions.openThread}
+              />
+            ) : (
+              <MessageRow
+                {...rowFor(entry)}
+                grouped={grouped}
+                callLast={message.id === lastCall}
+                focused={message.id !== 0 && message.id === focused}
+                stop={key === stop}
+                tools={key === tools && ((tapped?.key === key && tapped.open) || true)}
+                editing={key === editing}
+              />
+            )}
+          </ErrorBoundary>
+        )}
       </div>
     );
   };

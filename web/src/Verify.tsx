@@ -39,18 +39,20 @@ export function VerifiedBadge({ identity, contacts }: { identity: string; contac
 /// acknowledges it.
 export function KeyChangeNotice({ client, change }: { client: Client; change: KeyChange }) {
   return (
-    <div className="notice warning key-change" role="status">
-      <span>
-        {change.name}'s safety number changed. This happens when they change their keys, or when someone else is
-        trying to pose as them.{" "}
-        {change.hold
-          ? `You verified ${change.name} before, so sending is paused. Check the new number with them, or continue.`
-          : `Check it with them if it matters.`}
-      </span>
-      <button type="button" onClick={() => void client.request({ op: "keyChangeSeen", identity: change.identity })}>
-        {change.hold ? "Continue" : "OK"}
-      </button>
-    </div>
+    <Notice
+      kind="warning"
+      action={
+        <button type="button" onClick={() => void client.request({ op: "keyChangeSeen", identity: change.identity })}>
+          {change.hold ? "Continue" : "OK"}
+        </button>
+      }
+    >
+      {change.name}'s safety number changed. This happens when they change their keys, or when someone else is trying to
+      pose as them.{" "}
+      {change.hold
+        ? `You verified ${change.name} before, so sending is paused. Check the new number with them, or continue.`
+        : `Check it with them if it matters.`}
+    </Notice>
   );
 }
 

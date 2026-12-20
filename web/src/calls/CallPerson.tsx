@@ -3,6 +3,7 @@
 // and how loud they play here.
 
 import { memo, useId, useRef, useState } from "react";
+import { useBlocked } from "../Blocking";
 import type { CallParticipant, CallStats, Quality } from "../callState";
 import { MAX_VOLUME, setPersonVolume, usePersonVolumes } from "../callVolume";
 import { MicOffIcon } from "../icons";
@@ -114,6 +115,7 @@ function PersonMenu({ person, identity, name }: { person: CallParticipant; ident
   const [open, setOpen] = useState(false);
   const volumes = usePersonVolumes();
   const chosen = volumes[identity] ?? { volume: 1, muted: false };
+  const blocked = useBlocked().has(identity);
   const button = useRef<HTMLButtonElement>(null);
   const id = useId();
   const percent = Math.round(chosen.volume * 100);
@@ -132,7 +134,7 @@ function PersonMenu({ person, identity, name }: { person: CallParticipant; ident
       >
         <span>
           {name}
-          {(chosen.muted || chosen.volume !== 1) && <small> {chosen.muted ? "(muted for you)" : `(${percent}%)`}</small>}
+          {(blocked || chosen.muted || chosen.volume !== 1) && <small> {blocked ? "(blocked)" : chosen.muted ? "(muted for you)" : `(${percent}%)`}</small>}
         </span>
       </button>
       {open && (

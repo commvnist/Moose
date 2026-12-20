@@ -299,8 +299,17 @@ async fn a_mention_wakes_an_offline_device_and_a_plain_message_does_not() {
 }
 
 #[tokio::test]
-async fn at_level_all_every_message_wakes() {
+async fn at_level_all_every_message_wakes_but_one_that_shows_nothing() {
     let mut c = community(pb::WakeLevel::All).await;
+    let quiet = pb::SendMessage {
+        channel: c.general,
+        epoch: c.epoch,
+        envelope: vec![1, 2, 3],
+        quiet: true,
+        ..Default::default()
+    };
+    c.at_bea.request(Request::SendMessage(quiet)).await.unwrap();
+    c.erin_browser.none().await;
     send(&mut c.at_bea, c.general, c.epoch, None).await;
     assert_eq!(c.erin_browser.next().await["k"], "all");
 }

@@ -787,7 +787,7 @@ test.describe.serial("a community from its setup link", () => {
     await screen(owner, "1a-invite");
     // The link names the community's root, so no server can pass off
     // another community as this one.
-    expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#[\\w-]+\\.[\\w-]{43}$`));
+    expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#[\\w-]+\\.[\\w-]{43}\\.[\\w-]{43}$`));
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(log(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
     await send(owner, "the club starts here");
@@ -1108,7 +1108,7 @@ test.describe.serial("a community from its setup link", () => {
     // by the words the edit took out; picking it shows it.
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("first");
-    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await expect(search.getByRole("status")).toContainText("Nothing found here since");
     await find("chapter");
     await expect(matches).toHaveCount(1);
     await expect(matches.first()).toContainText("second chapter");
@@ -1448,6 +1448,9 @@ test.describe.serial("a community from its setup link", () => {
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
     await nav.getByRole("button", { name: "general", exact: true }).click();
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
+    await expect(log(erin).getByText("for all the notes")).toBeVisible();
+    // The device writes down where she is in a moment; nothing shows when.
+    await erin.waitForTimeout(500);
     await erin.reload();
     await expect(log(erin).getByText("for all the notes")).toBeVisible({ timeout: 30_000 });
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
@@ -1684,7 +1687,7 @@ test.describe.serial("a community from its setup link", () => {
 
   test("an invite whose community the server doesn't serve joins nothing", async () => {
     // The same server and code, naming another community's root.
-    const forged = goInvite.replace(/\.[\w-]+$/, `.${"A".repeat(43)}`);
+    const forged = goInvite.replace(/(#[\w-]+\.)[\w-]+/, `$1${"A".repeat(43)}`);
     expect(forged).not.toBe(goInvite);
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
@@ -1702,7 +1705,7 @@ test.describe.serial("a community from its setup link", () => {
     // 43 characters, but the last one sets bits past the root's 32 bytes.
     ["with a mangled root", `${"A".repeat(42)}B`],
   ]) test(`an invite link ${what} says so, and the app still starts`, async () => {
-    const cut = goInvite.replace(/\.[\w-]+$/, `.${root}`);
+    const cut = goInvite.replace(/(#[\w-]+\.).+$/, `$1${root}`);
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(cut);
@@ -1892,7 +1895,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // A refused join to the server hosting a conversation leaves the
     // conversation going.
-    const forged = goInvite.replace(/\.[\w-]+$/, `.${"A".repeat(43)}`);
+    const forged = goInvite.replace(/(#[\w-]+\.)[\w-]+/, `$1${"A".repeat(43)}`);
     await erinRail.getByRole("button", { name: "Add a server" }).click();
     await erin.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
     await erin.getByRole("button", { name: "Continue" }).click();
@@ -2802,9 +2805,9 @@ test.describe.serial("a community from its setup link", () => {
 
     // The account goes on, with new keys, in her community and in both
     // conversations, the one hosted on Erin's server too.
-    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
     // What she was writing is still there, kept under the new keys.
     await bea.reload();
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click({ timeout: 60_000 });
     await expect(box(bea)).toHaveValue("half a thought", { timeout: 60_000 });
     await send(bea, "said after the key change");
     await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
@@ -2972,6 +2975,8 @@ test.describe.serial("a community from its setup link", () => {
       })
       .toBe(2);
     await bea.reload();
+    // It opens where she left it, on Home.
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click({ timeout: 30_000 });
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
 
@@ -3434,7 +3439,7 @@ test.describe.serial("a community from its setup link", () => {
       // friends list hasn't arrived, and is replaced once it has.
       await toHome(moving);
       await expect(chatsOf(moving).getByRole("button", { name: /^Moss talk/ })).toBeVisible({ timeout: 60_000 });
-      await expect(chatsOf(moving).getByRole("button", { name: "chat", exact: true })).toHaveCount(2);
+      await expect(chatsOf(moving).getByRole("button", { name: /^(Fay|Gus)/ })).toHaveCount(2);
       hideFriends = false;
       await moving.reload();
 
@@ -4814,7 +4819,7 @@ test("a community moves to a server keeping its copy, its members follow it, and
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
     const oldInvite = await newInvite(alice, origin(x));
-    expect(oldInvite).toMatch(new RegExp(`^${origin(x)}/invite#[\\w-]+\\.[\\w-]{43}$`));
+    expect(oldInvite).toMatch(new RegExp(`^${origin(x)}/invite#[\\w-]+\\.[\\w-]{43}\\.[\\w-]{43}$`));
 
     const bob = await browserFor();
     await joinByInvite(bob, oldInvite, "Bob");
@@ -4839,10 +4844,10 @@ test("a community moves to a server keeping its copy, its members follow it, and
     // makes an account there by it, and reads what was said before the
     // move.
     const hubOrigin = `http://${y.domain}`;
-    expect(await newInvite(alice, hubOrigin)).toMatch(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+$`));
+    expect(await newInvite(alice, hubOrigin)).toMatch(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`));
     const carol = await browserFor();
     await carol.goto(oldInvite);
-    await expect(carol).toHaveURL(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+$`), { timeout: 30_000 });
+    await expect(carol).toHaveURL(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`), { timeout: 30_000 });
     // Opened again at its port, which a page here can't do without (the
     // routes above carry requests, not a page's own origin).
     await joinByInvite(carol, carol.url().replace(hubOrigin, origin(y)), "Carol");
@@ -5757,7 +5762,7 @@ test("a member searches the messages their device kept, finds files by name, nev
     await expect(log(erin).getByText("a secret pancake plan")).toHaveCount(0, { timeout: 30_000 });
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("pancake");
-    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await expect(search.getByRole("status")).toContainText("Nothing found here since");
     await expect.poll(() => indexedWords(erin), { timeout: 10_000 }).not.toContain("pancake");
     expect(await indexedWords(erin)).toContain("crepes");
     await search.getByRole("button", { name: "Close" }).click();
@@ -5784,7 +5789,7 @@ test("a member searches the messages their device kept, finds files by name, nev
     await erin.getByRole("button", { name: "general", exact: true }).click();
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("hidden");
-    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await expect(search.getByRole("status")).toContainText("Nothing found here since");
     await search.getByRole("button", { name: "Close" }).click();
 
     // A match older than what the channel shows is shown from what the
@@ -6028,7 +6033,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     // The browser keeps no key that opens anything, and nothing sealed
     // under the one it made.
     // What was queued beside the state joins it within moments.
-    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2"]);
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
     expect(shape.lock).not.toContain("rekeying");
@@ -6373,7 +6378,7 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
     await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
-    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2"]);
     expect((await storeShape(page)).cryptoKeys).toEqual([]);
     await reopened();
     await expect(page.getByLabel(/^Your (PIN|passphrase)$/)).toHaveCount(0);
@@ -6599,7 +6604,7 @@ test("moderators set automod and slow mode, members report a message, and modera
     await ben.getByRole("button", { name: "Search messages" }).click();
     const benSearch = ben.getByRole("dialog", { name: "Search Garden club" });
     await benSearch.getByRole("searchbox", { name: "Search messages" }).fill("tomatoes");
-    await expect(benSearch.getByRole("status")).toHaveText("No messages found.", { timeout: 30_000 });
+    await expect(benSearch.getByRole("status")).toContainText("Nothing found here since", { timeout: 30_000 });
     await benSearch.getByRole("button", { name: "Close" }).click();
     await ada.reload();
     await log(ada).locator(".message", { hasText: hidden }).getByRole("button", { name: "Show" }).click({ timeout: 60_000 });

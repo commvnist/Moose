@@ -82,9 +82,9 @@ In the `comvoip` database's `kv` store:
 | key | before any lock (today) | once a lock was first turned on |
 |---|---|---|
 | `key` | the non-extractable storage key | deleted once re-keying ends |
-| `account`, `signing-in` | sealed under `key` | deleted once re-keying ends |
+| `account`, `signing-in`, `desk` (the last place) | sealed under `key` | deleted once re-keying ends |
 | `lock` | absent | `{v: 1, generation, ways, idle, server?, stale?, rekeying?}`, in the clear |
-| `account@2`, `signing-in@2` | absent | sealed under `K` |
+| `account@2`, `signing-in@2`, `desk@2` | absent | sealed under `K` |
 | `drafts`, then `drafts@2` | what is written and not sent, messages on their way and those that failed to send included, with the identity that wrote it, sealed under `key` | sealed again under `K`, and the old one deleted, as the account is |
 | `lock-auths@2` | absent | each way's `auth` with that way's salt (a proof is used only for the way whose salt it carries), and the last failure count seen, sealed under `K` |
 
@@ -100,9 +100,9 @@ In the `comvoip` database's `kv` store:
 Re-keying, at the first lock only (the old key is non-extractable and can't be wrapped):
 1. Make `K` and the wrap; with remote wipe on, store the share at the home (`PUT`) and seal the wrap again under it.
 2. In one transaction: write `lock` with `rekeying` holding the old key and a new `generation`. Then write the history database's `generation`. From here every read tries `K`, then the old key.
-3. Seal `account`, `signing-in` and `drafts` again under `K` as `account@2`, `signing-in@2`, `drafts@2`.
+3. Seal `account`, `signing-in`, `desk` and `drafts` again under `K` as `account@2`, `signing-in@2`, `desk@2`, `drafts@2`.
 4. Seal every kept message again, 500 at a time: a batch is read, opened with the old key (rows that open under `K` are already done), sealed under `K`, and put back in a transaction that writes only rows still holding what was read.
-5. Delete `key`, `account`, `signing-in`, `drafts` and `rekeying`.
+5. Delete `key`, `account`, `signing-in`, `desk`, `drafts` and `rekeying`.
 
 A start that finds `rekeying` unlocks, writes the history database's `generation` again, and resumes at step 3; every step is safe to repeat. Every write of the account or of messages reads `generation` in its own transaction and aborts when it changed, so a tab opened before the change reloads (R10). A tab of a release from before this change writes `account` under the old key, which the new release ignores and deletes once a lock exists: its unsaved changes since the lock are lost, as after any reload, and the engine catches up from its servers.
 

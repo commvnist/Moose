@@ -168,7 +168,7 @@ pub fn suggest_name(display_name: &str) -> String {
 }
 
 /// A new identity for `name@host` shown as `display_name`, with this
-/// browser as its first device. Returns JSON: `identitySeed`,
+/// browser as its first device, named `label`. Returns JSON: `identitySeed`,
 /// `deviceSeed`, `recovery` (the recovery key to show for
 /// saving), `document` and `certificate` (encoded, signed).
 #[wasm_bindgen]
@@ -176,18 +176,15 @@ pub fn new_identity(
     display_name: &str,
     name: &str,
     host: &str,
+    label: &str,
     now_ms: f64,
 ) -> Result<String, JsError> {
     let address = Address::parse(&format!("{name}@{host}")).map_err(err)?;
     let identity = SigningKey::generate();
     let device = SigningKey::generate();
     let recovery = RecoveryKey::generate();
-    let certificate = issue_device_certificate(
-        &identity,
-        device.public(),
-        "Browser",
-        (now_ms / 1000.0) as u64,
-    );
+    let certificate =
+        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
     let document = sign_document(
         &identity,
         &DocumentContent {
@@ -1465,6 +1462,12 @@ impl Session {
         self.engine.disconnected();
     }
 
+    /// Whether this space's log lists this device: until it does, the
+    /// server refuses its wakes.
+    pub fn lists_this_device(&self) -> bool {
+        self.engine.log_lists_this_device()
+    }
+
     /// Asks this space's server to wake this device through its home
     /// while it isn't connected: `token` base64url from the home's
     /// `POST /v1/push/tokens` (empty stops it), `level` "all",
@@ -1605,7 +1608,8 @@ impl Session {
     /// send_placed takes them (`thread` as `{id, hash}`; for a reaction or
     /// edit, the thread of the message it names); an emoji is
     /// `{name, type, image}` and a preview `{url, title, description, site,
-    /// imageType, image}`, bytes base64url. A message the engine refuses
+    /// imageType, image}`, bytes base64url. `quiet: true` is for one that
+    /// shows nothing, which wakes no device. A message the engine refuses
     /// gets a failed event. `sendId` (16 random bytes, base64url) makes
     /// later tries of it one message: those have the same one, and `again`.
     /// Answers the `ref` its message event has once it
@@ -1674,6 +1678,7 @@ impl Session {
         let (channel, now_ms) = (channel as Id, now_ms as u64);
         let content = pb::Content { kind: Some(kind) };
         let reference = match m["sendId"].as_str() {
+            None if m["quiet"] == json!(true) => self.engine.send_quietly(channel, content, now_ms),
             None => self.engine.send_content(channel, content, thread, now_ms),
             Some(id) => {
                 let id = unb64(id)?
@@ -2537,7 +2542,9 @@ fn event_json(event: &Event) -> Value {
         Event::UploadRefused { handle, message } => {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
         }
-        Event::WakeRefused { message } => json!({"type": "wakeRefused", "message": message}),
+        Event::WakeRefused { message, again } => {
+            json!({"type": "wakeRefused", "message": message, "again": again})
+        }
         Event::DeletedRoot {
             channel,
             id,

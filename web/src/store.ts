@@ -9,7 +9,8 @@
 // is kept only wrapped, under a key a PIN or passphrase gives (through
 // Argon2id), so a copy opens nothing without it (docs/design/0003).
 
-import type { ChatMessage, Draft, FileInfo, PendingMessage, Request } from "./protocol";
+import type { PlaceEntry } from "./levels";
+import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
 import { emptied } from "./deletions";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
@@ -123,6 +124,21 @@ export interface VerifiedEntry {
   changedTo?: string | null;
 }
 
+/// Someone this account blocked, as the vault item `blocked` every device
+/// of the account shares holds it: blocked while `addedAt` is later than
+/// `removedAt`.
+export interface BlockedEntry {
+  /// The key they were blocked under, hex: their identity, or the key of a
+  /// community they are in where only that was known.
+  identity: string;
+  name: string;
+  address?: string;
+  /// The other keys they are known by, hex, as learnt since.
+  also?: string[];
+  addedAt: number;
+  removedAt?: number;
+}
+
 /// A friend's or a verified person's identity key that a log moved to
 /// another key, shown until the person acknowledges it. Keys base64url.
 export interface KeyNotice {
@@ -214,6 +230,11 @@ export interface Saved {
   recoveryMadeAt: number;
   friends: FriendEntry[];
   verified: VerifiedEntry[];
+  blocked: BlockedEntry[];
+  /// What each place notifies of.
+  places: PlaceEntry[];
+  /// The threads this account wrote in, as `threadPlace`, newest last.
+  inThreads?: string[];
   /// Key changes of friends and verified people, shown until
   /// acknowledged and kept a while after, so each is noted once.
   keyNotices: KeyNotice[];
@@ -273,6 +294,8 @@ export interface Saved {
 
 /// This device's notification settings, and the wake tokens it gave each
 /// server or conversation (base64url), by host or conversation key.
+/// `levels` are those chosen before the account kept them (`places`), and
+/// count where it holds none.
 export interface SavedNotify {
   on: boolean;
   text: boolean;
@@ -310,6 +333,8 @@ export function socialDefaults() {
   return {
     friends: [] as FriendEntry[],
     verified: [] as VerifiedEntry[],
+    blocked: [] as BlockedEntry[],
+    places: [] as PlaceEntry[],
     keyNotices: [] as KeyNotice[],
     conversations: [] as ConversationEntry[],
     spaces: {} as Record<string, SavedSpace>,
@@ -604,6 +629,7 @@ const ACCOUNT = ["account", "account@2"] as const;
 /// Beside each, the texts queued since it was written (`Beside`).
 const QUEUED = { account: "account-queued", "account@2": "account@2-queued" } as const;
 const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
+const DESK = ["desk", "desk@2"] as const;
 /// What is written and not sent, under names of its own: an app from before
 /// drafts were kept neither reads nor writes them.
 const DRAFTS = ["drafts", "drafts@2"] as const;
@@ -1083,7 +1109,7 @@ export class Store {
     const unkept = await call<Unkept | undefined>(this.db, "readonly", (s) => s.get(UNKEPT[0]));
     const rest = unkept && (await unseal<Unwritten[]>(old, unkept).catch(() => null));
     const parts = await this.handedParts(UNKEPT[0], old);
-    for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS]) {
+    for (const [before, after] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) {
       const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch(async (error: unknown) => {
@@ -1334,7 +1360,7 @@ export class Store {
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DRAFTS, ...UNKEPT, "lock", AUTHS]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
       return s.put(true, FORGETTING);
@@ -1421,6 +1447,21 @@ export class Store {
     } else {
       await this.write(name, value);
     }
+  }
+
+  /// Where the person was.
+  async loadDesk(): Promise<Remembered | null> {
+    return this.read<Remembered>(DESK);
+  }
+
+  /// Changes the desk as last stored, which another tab may have written.
+  changeDesk(change: (desk: Remembered | null) => Remembered): Promise<void> {
+    return this.exclusive(async () => {
+      // What doesn't open is a place forgotten: the next one replaces it.
+      const { value } = await this.opened<Remembered>(DESK);
+      const sealed = await seal(this.key!, change(value?.value ?? null));
+      await this.guarded(this.lock?.generation ?? null, (s) => s.put(sealed, this.lock ? DESK[1] : DESK[0]));
+    });
   }
 
   /// What `of` left written and unsent. Throws where that can't be told, so
@@ -2007,6 +2048,23 @@ export class History {
   /// that `shows`, as `SearchIndex.search` says.
   search(places: SearchPlace[], query: string, limit: number, shows: (hit: SearchHit) => boolean): Promise<SearchResult> {
     return this.index.search(places, query, limit, shows);
+  }
+
+  /// The time of the oldest message kept in `places`.
+  async oldest(places: SearchPlace[]): Promise<number | null> {
+    const firsts = await transaction(this.db, "readonly", (tx) =>
+      Promise.all(
+        places.flatMap(({ where, root, channels }) =>
+          channels.map((channel) =>
+            request<IDBCursorWithValue | null>(
+              tx.objectStore(MESSAGES).openCursor(IDBKeyRange.bound([where, root, channel], [where, root, channel, []])),
+            ).then((at) => (at?.value as Row | undefined)?.t ?? Infinity),
+          ),
+        ),
+      ),
+    );
+    const time = Math.min(...firsts, Infinity);
+    return time === Infinity ? null : time;
   }
 
   /// Seals every kept message again under `key` (from `previous`), for

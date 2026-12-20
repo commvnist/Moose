@@ -1569,6 +1569,8 @@ export function MemberCard({
   member,
   onClose,
   profile,
+  first,
+  between,
 }: {
   client: Client;
   screen: Screen;
@@ -1577,6 +1579,10 @@ export function MemberCard({
   onClose: () => void;
   /// Their picture and what their profile says, shown first.
   profile?: ReactNode;
+  /// What most open the card for, over the rest.
+  first?: ReactNode;
+  /// What this account can do about them for itself, whatever its roles.
+  between?: ReactNode;
 }) {
   const p = community.permissions;
   const me = screen.view?.me;
@@ -1601,14 +1607,15 @@ export function MemberCard({
   }
 
   return (
-    <Dialog title={name} onClose={onClose} start="dialog">
+    <Dialog title={name} mark={member.owner && <span className="badge">owner</span>} onClose={onClose} start="dialog">
       <div className="stack">
         {profile}
         <p className="muted">
-          {member.address}
-          {member.owner && " · Owner"} · {member.online ? "Online" : "Offline"}
+          {member.address} · {member.online ? "Online" : "Offline"}
+          <VerifiedBadge identity={member.id} contacts={screen.contacts} />
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
+        {!self && first}
         {!self && (
           <Setting
             name="Encryption"
@@ -1620,6 +1627,7 @@ export function MemberCard({
             </button>
           </Setting>
         )}
+        {!self && between}
         {verifying && (
           <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}
@@ -1644,7 +1652,7 @@ export function MemberCard({
           >
             <label>
               <span>Nickname</span>
-              <input value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder={member.name} maxLength={64} />
+              <input value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder={member.name} maxLength={32} />
             </label>
             <button type="submit" disabled={nickname.trim() === member.nickname}>
               Save

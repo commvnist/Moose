@@ -66,6 +66,7 @@ const screen = {
   },
   messages: {}, former: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1, 2], earlier: [], spans: {}, reports: [],
   inviteLink: null, callCheck: false, recovery: null, warning: null, notice: null, halted: null, banner: null, failures: 0,
+  blocked: { keys: [], people: [] }, places: {},
   atHome: false, contacts: { verified: [], changed: [] }, notify: null, copies: null,
   home: {
     friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [],

@@ -463,8 +463,9 @@ pub enum Event {
     /// The server refused upload `handle`, saying why.
     UploadRefused { handle: u64, message: String },
     /// The server refused this device's `SetWake`, saying why: it gives
-    /// this device no wakes until it connects again.
-    WakeRefused { message: String },
+    /// this device no wakes until it connects again, or `again`, until the
+    /// space's move there has landed.
+    WakeRefused { message: String, again: bool },
     /// The open reports this device holds, newest first, each opened and
     /// checked ([`Engine::fetch_reports`]).
     Reports(Vec<Report>),
@@ -918,6 +919,9 @@ struct Queued {
     /// start).
     signing: Signing,
     pay: Pay,
+    /// It shows nothing, so the server wakes no one for it. Not kept over a
+    /// restart.
+    quiet: bool,
 }
 
 impl Queued {
@@ -937,6 +941,7 @@ impl Queued {
             deletes: Vec::new(),
             signing: Signing::Never,
             pay: Pay::Control,
+            quiet: false,
         }
     }
 
@@ -966,6 +971,7 @@ impl Queued {
             deletes: Vec::new(),
             signing: Signing::Never,
             pay: Pay::Control,
+            quiet: false,
         }
     }
 
@@ -1072,6 +1078,7 @@ impl Queued {
                 .iter()
                 .filter_map(|d| Some((d.id, d.message_ref.as_slice().try_into().ok()?)))
                 .collect(),
+            quiet: false,
         }
     }
 }
@@ -3250,6 +3257,21 @@ impl Engine {
         })
     }
 
+    /// Sends `content`, which shows nothing, for what every sealed message
+    /// carries (the names key): no device is woken for it.
+    /// Returns its reference.
+    pub fn send_quietly(&mut self, channel: Id, content: pb::Content, now_ms: u64) -> [u8; 16] {
+        self.set_time(now_ms);
+        let mut queued = Queued::new(content);
+        queued.quiet = true;
+        let reference = self.reference_of(&queued);
+        match rich::check(&queued.content) {
+            Ok(()) => self.queue_text(channel, queued),
+            Err(problem) => self.fail(Some(channel), problem),
+        }
+        reference
+    }
+
     /// Deletes this member's own message for everyone: `named` holds the
     /// message's id and [`Message::reference`], then those of its edits,
     /// which the server can't tell belong to it. A sealed message tells
@@ -4679,7 +4701,10 @@ impl Engine {
             Pending::RemoveUpload => {}
             // A server that doesn't take it (an older one) gives this
             // device no wakes until it connects again.
-            Pending::SetWake => self.events.push(Event::WakeRefused { message: e.message }),
+            Pending::SetWake => self.events.push(Event::WakeRefused {
+                message: e.message,
+                again: matches!(code, ErrorCode::SpaceMoved | ErrorCode::SpaceMoving),
+            }),
             // Sent again on the next connection.
             Pending::ReportKey => {}
             Pending::Reports | Pending::CloseReport => self.fail(None, e.message),
@@ -5751,7 +5776,7 @@ impl Engine {
     }
 
     /// The log's document of this identity lists this device.
-    fn log_lists_this_device(&self) -> bool {
+    pub fn log_lists_this_device(&self) -> bool {
         self.community
             .as_ref()
             .and_then(|c| c.members.get(&self.identity()))
@@ -7313,6 +7338,7 @@ impl Engine {
         }
         let control = matches!(next, Outgoing::Control(_));
         let pins = matches!(next, Outgoing::Pins(_));
+        let quiet = matches!(next, Outgoing::Text(text) if text.quiet);
         let thread = match next {
             Outgoing::Text(text) => text.thread().map_or(0, |t| t.id),
             _ => 0,
@@ -7451,6 +7477,7 @@ impl Engine {
                 attachments,
                 wake: wake_hints,
                 webhook_post,
+                quiet,
                 payment,
                 attach_secrets: Vec::new(),
                 delete_tag,

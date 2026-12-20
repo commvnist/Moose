@@ -18,6 +18,7 @@ const names = {
   ScreenShare: "screen-share", ScreenShareOff: "screen-share-off", Maximize: "maximize", Flag: "flag",
   ShieldCheck: "shield-check", ScanQrCode: "scan-qr-code",
   Pin: "pin", PinOff: "pin-off", Thread: "messages-square", Forum: "message-square-text",
+  Ban: "ban", Bell: "bell", BellOff: "bell-off",
   Reply: "reply", SmilePlus: "smile-plus", Smile: "smile", Pencil: "pencil",
   PhoneMissed: "phone-missed", Minimize: "minimize", ChevronUp: "chevron-up", ChevronDown: "chevron-down",
   Clock: "clock", Play: "play", Ellipsis: "ellipsis", ArrowDown: "arrow-down",

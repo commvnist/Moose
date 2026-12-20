@@ -35,6 +35,7 @@ const screen = {
   servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true }],
   connection: "online", view, messages: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1], earlier: [], spans: {}, reports: [],
   inviteLink: null, callCheck: false, recovery: null, warning: null, notice: null, halted: null, banner: null, failures: 0,
+  blocked: { keys: [], people: [] }, places: {},
   atHome: true, contacts: { verified: [], changed: [] }, notify: null, copies: null,
   home: {
     friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ben@here.example", displayName: "Ben", moved: null, notice: null,
