@@ -320,6 +320,8 @@ impl Follower {
                 continue;
             };
             if let Some(f) = followed.get_mut(&id) {
+                // A member may have taken a visitor's over.
+                f.account = account;
                 // A failover elsewhere pointed the copy at its new hub
                 // (failover.rs).
                 if f.source.from != from || f.source.space != space as u64 {

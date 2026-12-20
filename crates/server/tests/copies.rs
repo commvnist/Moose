@@ -624,6 +624,27 @@ async fn copies_asked_for_without_an_account_are_bounded_together_and_charged_to
         .unwrap();
     assert_eq!(charged, [chat.alice.id().as_bytes().to_vec()]);
 
+    let other = conversation(c, pb::SpaceKind::Group).await;
+    let document = other.alice.document_at("alice@a.example", 1);
+    let (mut at_b_other, _) = Client::login_with(b, &other.alice, document).await;
+
+    // 100 others' copies on their way from servers of their own.
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root, progress_at)
+         SELECT n, sha256(int8send(n)), 1, false, n || '.example', n, sha256(int8send(n)), now()
+         FROM generate_series(1, 100) n",
+    )
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    let refused = ask_move(&mut at_b_other, C, other.space, &other.root).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::RateLimited);
+    sqlx::query("DELETE FROM spaces WHERE moved_from <> $1")
+        .bind(A)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+
     // 500 others' copies from one server, each of another identity whose
     // document isn't kept here, as past the first new people of a site.
     sqlx::query(
@@ -634,17 +655,68 @@ async fn copies_asked_for_without_an_account_are_bounded_together_and_charged_to
     .execute(&b.pool)
     .await
     .unwrap();
-    let other = conversation(c, pb::SpaceKind::Group).await;
     let document = other.bob.document_at("bob@b.example", 1);
     let (mut at_b_bob, _) = Client::login_with(b, &other.bob, document).await;
     make_home_account(b, &other.bob, "other").await;
-    let document = other.alice.document_at("alice@a.example", 1);
-    let (mut at_b_other, _) = Client::login_with(b, &other.alice, document).await;
     let refused = ask_move(&mut at_b_other, C, other.space, &other.root).await;
     assert_eq!(code(&refused.unwrap_err()), ErrorCode::RateLimited);
     ask_move(&mut at_b_bob, C, other.space, &other.root)
         .await
         .unwrap();
+}
+
+/// A copy someone without an account here asked for becomes a member's once
+/// they ask for it too: one who is in the conversation, and has no other
+/// under way.
+#[tokio::test]
+async fn a_visitors_copy_becomes_the_members_who_asks_for_it_too() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let eve = Person::new();
+    let mut at_b_eve = at_home(b, &eve, "eve@b.example").await;
+    let document = chat.alice.document_at("alice@a.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(b, &chat.alice, document).await;
+    ask_move(&mut at_b_alice, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    let charged = async || {
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT creator FROM spaces WHERE moved_from = $1")
+            .bind(A)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    };
+    let (alice, bob) = (chat.alice.id(), chat.bob.id());
+
+    ask_move(&mut at_b_eve, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    assert_eq!(charged().await, alice.as_bytes());
+
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         VALUES (70, $1, 1, false, 'other.example', 1, $2)",
+    )
+    .bind(bob.as_bytes().as_slice())
+    .bind([7u8; 32].as_slice())
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    assert_eq!(charged().await, alice.as_bytes());
+
+    sqlx::query("DELETE FROM spaces WHERE id = 70")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    assert_eq!(charged().await, bob.as_bytes());
 }
 
 /// Two conversations here hold a file of one id: each is read by the
