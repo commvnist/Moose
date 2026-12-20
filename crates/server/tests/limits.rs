@@ -50,6 +50,104 @@ async fn create_upload(client: &mut Client, c: pb::CreateUpload) -> Result<(), p
     client.request(Request::CreateUpload(c)).await.map(drop)
 }
 
+// -- File space -------------------------------------------------------------
+
+#[tokio::test]
+async fn an_account_takes_a_share_of_the_file_space_and_never_the_community_s() {
+    let (server, owner, mut community) = founded_with(|c| c.media_max_gb = 1).await;
+    let general = channel(&owner, &mut community).await;
+    // 805 MB may be used outside the community, 604 MB of it by people who
+    // aren't members. Such an account holds at most a quarter of what it
+    // leaves free there.
+    let mut held = 0_i64;
+    for n in 0..8 {
+        let person = Person::new();
+        let (mut client, chat) = own_conversation(&server, &person, &format!("p{n}")).await;
+        let mut own = 0_i64;
+        for _ in 0..20 {
+            match create_upload(&mut client, upload(chat, 20_000_000)).await {
+                Ok(_) => own += 20_000_000,
+                Err(e) => {
+                    assert_eq!(code(&e), ErrorCode::Unavailable);
+                    assert!(
+                        e.message.starts_with("You've used your share"),
+                        "{}",
+                        e.message
+                    );
+                    break;
+                }
+            }
+        }
+        assert!(own > 0, "account {n} could keep no file at all");
+        held += own;
+        assert!(own <= (604_000_000 - held) / 4, "account {n} holds {own}");
+    }
+    // However many they are, a member of the community has room there,
+    let grow = "UPDATE blobs SET size = size + $1 WHERE id = (SELECT id FROM blobs LIMIT 1)";
+    sqlx::query(grow)
+        .bind(604_000_000 - held)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media_usage SET bytes = 604000000")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let (mut late, theirs) = own_conversation(&server, &Person::new(), "late").await;
+    let e = create_upload(&mut late, upload(theirs, 1_000)).await;
+    assert_eq!(
+        e.unwrap_err().message,
+        "This server is out of space for files."
+    );
+    let (mut mine, chat) = own_conversation(&server, &owner, "owner").await;
+    for _ in 0..4 {
+        create_upload(&mut mine, upload(chat, 20_000_000))
+            .await
+            .unwrap();
+    }
+    // and whatever is kept outside it, the community has its quarter.
+    sqlx::query(grow)
+        .bind(200_000_000_i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let e = create_upload(&mut mine, upload(chat, 1_000))
+        .await
+        .unwrap_err();
+    assert_eq!(e.message, "This server is out of space for files.");
+    for _ in 0..2 {
+        let file = upload(general, 99_000_000);
+        create_upload(&mut community, file).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn copies_from_one_server_leave_room_for_another_s() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.media_max_gb = 1;
+        // Nothing follows the copy below, whose server doesn't exist.
+        c.hub_moves = false;
+        c.replicas = false;
+    })
+    .await;
+    // A conversation copied from b.test, with 400 MB of files: more than
+    // is left free of the 604 MB outside the community for copies.
+    sqlx::raw_sql(
+        "INSERT INTO spaces (id, creator, kind, landed, replica, moved_from, moved_space)
+         VALUES (7, decode(repeat('01', 32), 'hex'), 2, false, true, 'b.test', 7);
+         INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                            read_hash, complete, created_at)
+         VALUES (decode(repeat('07', 16), 'hex'), 7, 1, '\\x02', 400000000, '\\x00', 0,
+                 decode(repeat('00', 32), 'hex'), true, 0);
+         UPDATE media_usage SET bytes = 400000000",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    assert!(!server.app.media.takes_copies("b.test", 0).await.unwrap());
+    assert!(server.app.media.takes_copies("c.test", 0).await.unwrap());
+}
+
 // -- Other servers ----------------------------------------------------------
 
 /// How another server misbehaves towards the one asking it.

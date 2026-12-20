@@ -424,6 +424,7 @@ pub async fn post(
                     &app.delivery,
                     community,
                     crate::media::Uploader::Sealed(&app.tokens),
+                    true,
                     &c,
                     now,
                 )

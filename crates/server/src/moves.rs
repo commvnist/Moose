@@ -378,6 +378,12 @@ pub(crate) async fn start(
         ));
     }
     refused_lately(app, &from, space, REFUSAL_KEPT_SECONDS).await?;
+    if !app.media.takes_copies(&from.to_string(), 0).await? {
+        return Err(refused(
+            ErrorCode::Unavailable,
+            "This server has no room for more conversations from that server.",
+        ));
+    }
     // First asking: the log is read and judged now, so a refusal reaches
     // the member who asked; within a copy place, taken first, since the
     // log is held whole while it is read (who may ask for it is known
@@ -1953,6 +1959,9 @@ pub(crate) async fn fetch_missing(
     after: u64,
     through: u64,
 ) -> Result<Option<Lack>, Copying> {
+    // Once the move names this server, its old hub deletes what it has: only
+    // the cap holds then.
+    let named = copied.is_none_or(Copied::named);
     let (mut lack, mut after) = (None, after);
     loop {
         let missing = app.media.missing(source.id, after, through).await?;
@@ -1970,7 +1979,7 @@ pub(crate) async fn fetch_missing(
                         .await?;
                 }
             }
-            if let Some(why) = fetch_file(app, source, blob).await? {
+            if let Some(why) = fetch_file(app, source, blob, named).await? {
                 let file: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
                 tracing::warn!(?why, from = %source.from, space = source.id, message = blob.message, file, "a copied message still lacks one of its files");
                 if let Lack::There(_) = why {
@@ -1983,18 +1992,20 @@ pub(crate) async fn fetch_missing(
     }
 }
 
-/// Fetches one file a copy lacks; why it still does, if so.
+/// Fetches one file a copy lacks; why it still does, if so. `named` says
+/// whether the conversation's move names this server.
 async fn fetch_file(
     app: &App,
     source: &Source,
     blob: &pb::PeerBlob,
+    named: bool,
 ) -> Result<Option<Lack>, Copying> {
     if blob.size > app.media.max_sealed() {
         return Ok(Some(Lack::Here(FILE_TOO_LARGE)));
     }
     let given_way = given_way(app, source, blob).await?;
     // One passing from a space here takes no room.
-    if given_way.is_none() && !app.media.has_room(blob.size).await? {
+    if given_way.is_none() && !takes(app, source, blob.size, named).await? {
         return Ok(Some(Lack::Here(OUT_OF_SPACE)));
     }
     let hex: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
@@ -2030,6 +2041,14 @@ async fn fetch_file(
         CopiedFile::Stored | CopiedFile::NotMissing => None,
         CopiedFile::NoRoom => Some(Lack::Here(OUT_OF_SPACE)),
     })
+}
+
+/// Whether there is room now for `size` more bytes of `source`'s files: in
+/// the cap, and unless the conversation's move names this server (`named`:
+/// its old hub deletes what it has), within its hub's share.
+async fn takes(app: &App, source: &Source, size: u64, named: bool) -> Result<bool, ServerError> {
+    let from = source.from.to_string();
+    Ok(app.media.has_room(size).await? && (named || app.media.takes_copies(&from, size).await?))
 }
 
 /// The space here file `blob` may pass from once its bytes came: the one
