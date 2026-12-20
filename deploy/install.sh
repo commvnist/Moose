@@ -19,7 +19,8 @@
 #                   folder on GitHub)
 #   COMVOIP_TLS     public (default) or internal, Caddy's own CA, for tests;
 #                   kept in .env
-#   COMVOIP_PULL    never: use images already on this machine (for tests)
+#   COMVOIP_PULL    never: use images already on this machine, built or
+#                   loaded here
 #   COMVOIP_PUBLIC_IP  the address clients send call media to (default the
 #                   address the domain points at); kept in .env
 # The server's own settings are in .env: `moose set` lists and changes them.
@@ -767,9 +768,10 @@ keep_image() { # keep_image <the backup's folder>
     id="$(image_of comvoipd)" || return 0
     [ -f "$GOOD/ran" ] && [ "$id" = "$(cat "$GOOD/image")" ] || return 0
     cp "$GOOD/version" "$1/version"
-    # By its registry digest, which can be pulled again once gone here;
-    # else (an image built here) by a tag that keeps it.
-    digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null | grep -v '^comvoip-' | sed -n 1p)"
+    # By its registry digest, which can be pulled again once gone here; else
+    # (an image built or loaded here, whose name has no registry or account)
+    # by a tag that keeps it.
+    digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null | grep / | sed -n 1p)"
     if [ -z "$digest" ]; then
         digest="comvoip-backup:$BACKUP"
         docker tag "$id" "$digest" >> "$LOG" 2>&1 || return 0
