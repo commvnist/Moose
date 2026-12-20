@@ -251,6 +251,12 @@ test("a message its sender deletes leaves no words on the disk, also where it co
   expect(await keeps(next)).toEqual(["", "said after"]);
 });
 
+test("trying again a message that is no longer here says so", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await expect(ask(one, { op: "sendAgain", key: "gone meanwhile" })).rejects.toThrow("no longer here to send");
+});
+
 test("a device that keeps no messages keeps none of those it shows", async ({ context }) => {
   await device(context);
   const one = await tab(context, "/src/worker.ts?keeps-none");

@@ -90,7 +90,8 @@ doesn't exist.
   tones.
 - **A message that couldn't be sent stays where it is,** with all its words,
   "Try again" and "Remove", and so does a forum post. Both, and what still
-  waits for a connection, are there after a restart too.
+  waits for a connection, are there after a restart too. "Try again" says
+  why when the message can't go.
 - **Files to send show what they are,** and can be dropped anywhere on the
   conversation. Of more than 10 the first 10 are kept.
 - **Search, pins and quoted messages go to the message,** however far back
@@ -175,8 +176,9 @@ doesn't exist.
 ### Changed
 
 - **What you read stays where it is,** whatever arrives, loads or changes
-  size around it. A conversation of 100,000 messages scrolls as a short one
-  does, and the scroll bar stands for all of it.
+  size around it, and a message you press stays under the pointer until you
+  let go. A conversation of 100,000 messages scrolls as a short one does, and
+  the scroll bar stands for all of it.
 - **Your message shows as you press Enter,** with a clock if it takes more
   than a second to reach the server.
 - **The messages are one stop of the Tab key.** The arrows go from one to

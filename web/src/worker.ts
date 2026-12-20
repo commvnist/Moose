@@ -4303,7 +4303,11 @@ async function retrySend(key: string) {
   const sent = outgoing.get(key);
   const screen = sent && sessionOf(sent.where)?.screen;
   const pending = screen?.pending.find((p) => p.key === key);
-  if (!sent?.files || !pending || !pending.failed) return;
+  // A press is always answered: by sending, or by saying why not.
+  if (!sent || !pending) throw new Problem("This message is no longer here to send. Write it again.");
+  if (!sent.files) throw new Problem("Its files are no longer here. Write it again, with them.");
+  // On its way already: shown so.
+  if (!pending.failed) return push();
   pending.failed = false;
   push();
   if (!(await claim(key))) {
