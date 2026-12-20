@@ -634,3 +634,61 @@ async fn copies_asked_for_without_an_account_are_bounded_together_and_charged_to
         .await
         .unwrap();
 }
+
+/// Two conversations here hold a file of one id: each is read by the
+/// conversation the app names, and looking for files that aren't here is limited per network,
+/// reading those that are isn't.
+#[tokio::test]
+async fn a_file_is_read_from_the_conversation_the_app_names() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    let listed = pb::PeerBlob {
+        id: vec![7; 16],
+        channel: 5,
+        uploader: vec![7; 32],
+        size: 4,
+        read_hash: comvoip_core::attachment::read_hash(b"secret").to_vec(),
+        message: 100,
+        attached_at: 1_700_000_001,
+        created_at: 1_700_000_000,
+    };
+    for space in [21u8, 22] {
+        sqlx::query(
+            "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+             VALUES ($1, $2, 1, true, 'b.example', $1, $3)",
+        )
+        .bind(i64::from(space))
+        .bind(Person::new().id().as_bytes().as_slice())
+        .bind([space; 32].as_slice())
+        .execute(&a.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+             VALUES (100, $1, 5, '\\x01', 2, '\\x01', 1700000000, false)",
+        )
+        .bind(i64::from(space))
+        .execute(&a.pool)
+        .await
+        .unwrap();
+        bring(a, space.into(), &listed, &[space; 4]).await;
+    }
+    let read = async |at: SocketAddr, path: String| {
+        reqwest::Client::new()
+            .get(format!("http://{at}/v1/media/{path}"))
+            .bearer_auth(URL_SAFE_NO_PAD.encode(b"secret"))
+            .send()
+            .await
+            .unwrap()
+    };
+    let file = "07".repeat(16);
+    for space in [21u8, 22] {
+        let named = read(a.addr, format!("{file}?space={space}")).await;
+        assert_eq!(named.bytes().await.unwrap(), [space; 4][..]);
+    }
+
+    let many = futures_util::future::join_all((0..200).map(|_| read(a.addr, "08".repeat(16))));
+    assert!(many.await.iter().any(|r| r.status() == 429));
+    let named = read(a.addr, format!("{file}?space=22")).await;
+    assert_eq!(named.status(), 200);
+}

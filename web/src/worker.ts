@@ -3072,6 +3072,8 @@ function removeBlob(u: Upload) {
 async function fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
   const f = fileSecrets.get(where, channel, message, index);
   const host = where.includes("/") ? hostOf(where) : where;
+  // Its server may keep another conversation's file of the same id too.
+  const named = where.includes("/") ? `?space=${spaceOf(where)}` : "";
   if (!f) throw new Problem(UNOPENABLE);
   let expected: number;
   try {
@@ -3081,7 +3083,7 @@ async function fetchFile(where: string, channel: number, message: number, index:
   }
   let response: Response;
   try {
-    response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}`, {
+    response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
       headers: { authorization: `Bearer ${f.readSecret}` },
       cache: "no-store",
     });
@@ -3129,7 +3131,7 @@ function openSpace(key: string) {
   const kept = saved.spaces[key];
   if (!kept) return;
   const host = hostOf(key);
-  const space = kept.at?.space ?? key.slice(key.lastIndexOf("/") + 1);
+  const space = spaceOf(key);
   const c = connFor(host);
   const s: Space = {
     key,
@@ -4893,6 +4895,11 @@ setInterval(() => void placeConversations(), PLACEMENT_TICK_MS);
 /// its log moved it to.
 function hostOf(key: string): string {
   return saved?.spaces[key]?.at?.host ?? key.slice(0, key.lastIndexOf("/"));
+}
+
+/// The id conversation `key` has at its host.
+function spaceOf(key: string): string {
+  return saved?.spaces[key]?.at?.space ?? key.slice(key.lastIndexOf("/") + 1);
 }
 
 // -- Replicas on members' homes -----------------------------------------------------

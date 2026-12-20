@@ -231,6 +231,9 @@ pub struct App {
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
+    /// Files asked for that aren't here, per client network: 2 a second,
+    /// 60 at once. Each is looked for in every copied conversation.
+    pub missing_files: Limiter<String>,
     /// Other servers' requests per sending network, before their
     /// signature is checked (which may read the sender's card).
     pub peer_ip_limits: Limiter<String>,
@@ -383,6 +386,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
         device_lock_limits: Limiter::new(60.0 / 3600.0, 60.0),
         probe_limits: Limiter::new(2.0, 60.0),
+        missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
