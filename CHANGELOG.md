@@ -144,6 +144,10 @@ doesn't exist.
   was closed.
 - **A copy of a conversation no longer waits for another server that is
   slow.** Copies from servers that answer go on meanwhile.
+- **A conversation that moves while a server is copying it is followed
+  there.** The copy stayed with the old server for up to an hour, or for
+  good if that server was gone, and showed the conversation as it was when
+  it moved.
 - **When a server can't do something, the app says what to do next.** In a
   few places it showed only a number, such as "The server answered 429",
   and waits were given in seconds even where they took hours.
@@ -164,8 +168,8 @@ doesn't exist.
   keep it from someone for good.
 - **Apps get over a server that was put back to an older backup.** They
   give it the changes it lost and set the encryption of channels and calls
-  up again; before, channels stayed silent. Restoring a server isn't supported until
-  it has its own part of this, which is still to come.
+  up again; before, channels stayed silent. Restoring a server isn't
+  supported until it has its own part of this, which is still to come.
 - **A conversation copied to another server no longer loses files** when
   the copy is interrupted or the server is short of room. Missing files are
   fetched later, and a conversation doesn't move to a copy that still lacks
@@ -226,6 +230,11 @@ doesn't exist.
   - **Moving a conversation to another server** can take longer while that
     server copies others. It is refused if its files don't fit there, and
     nothing is lost: it stays where it was.
+  - **Large changes to a conversation on another server,** such as adding
+    many people at once, go through your own server. Where too many arrive
+    together there, one may be refused and can be sent again in a moment.
+  - **Joining a call on another server** can be refused for a moment with
+    "Too many people are joining calls at once. Try again in a moment."
 - **An account stays signed in on at most 50 devices and browsers.** Past
   that, the one unused longest is signed out, first among those that
   aren't in your list of devices.
@@ -254,6 +263,10 @@ doesn't exist.
 - **Limits on requests.** Each server process works on 5,000 requests at
   once, and 2,000 from one network (an IPv4 address or IPv6 /56). The log
   says when requests start being ended. These numbers can't be set.
+  Changes over 1 MiB that members send through their own servers share
+  64.5 MiB of memory. At most 20 people from one server, and 200 in all,
+  wait to join a call that way. `docs/design/0013-limits.md` lists every
+  limit, what it holds back and what happens when it is full.
 - **Limits on open sign-ups,** with `COMVOIP_OPEN_SIGNUP` on: 3 an hour
   from one network, and 500 at once and 250 an hour in all. If the log
   says that more are asked to wait and you don't expect so many, turn it
