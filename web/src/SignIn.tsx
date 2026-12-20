@@ -51,16 +51,19 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
           you.
         </p>
         {screen.recovery && (
-          <Notice kind="warning" still>
+          <Notice
+            kind="warning"
+            still
+            action={
+              <button type="button" disabled={busy} onClick={() => setSaving(true)}>
+                Save recovery key…
+              </button>
+            }
+          >
             {alone
               ? "You haven't saved your recovery key, and it is only on this device. If you lose your password or passkey too, your account is lost."
               : "You haven't saved your recovery key, and it is only on this device. Without it you can't lock out a lost device."}
           </Notice>
-        )}
-        {screen.recovery && (
-          <button type="button" className="aside" disabled={busy} onClick={() => setSaving(true)}>
-            Save recovery key…
-          </button>
         )}
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd
@@ -152,7 +155,7 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
         <p className="fine">If someone may have used your old password, change your keys too, under Account.</p>
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd
-          action="Change password"
+          action="Change"
           busy={busy && "Changing…"}
           disabled={!needs || !current || !next}
           onCancel={onClose}

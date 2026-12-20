@@ -151,19 +151,21 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         </button>
       </Setting>
       <h4 className="dialog-section">Keys</h4>
-      <Setting
-        name="Recovery key"
-        about={
-          screen.recovery
-            ? "Not saved yet. You need it to lock out a lost device that someone else may be using."
-            : "Locks out a lost device that someone else may be using."
-        }
-      >
-        {screen.recovery && (
+      {screen.recovery && (
+        <Setting name="Recovery key" about="Not saved yet. You need it to lock out a lost device that someone else may be using.">
           <button type="button" aria-label="Save recovery key…" onClick={() => setOpen("save")}>
             Save…
           </button>
-        )}
+        </Setting>
+      )}
+      <Setting
+        name={screen.recovery ? "New recovery key" : "Recovery key"}
+        about={
+          screen.recovery
+            ? "If someone else may have seen this one. It stops working."
+            : "Locks out a lost device that someone else may be using. Replace it if you lost it."
+        }
+      >
         <button type="button" aria-label="Replace recovery key…" onClick={() => setOpen("recovery")}>
           Replace…
         </button>
@@ -381,7 +383,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
         )}
         <FormEnd
           action="Change keys"
-          busy={stage === "passkey" ? "Waiting for your passkey…" : stage === "working" ? "Changing keys…" : busy && "Change keys"}
+          busy={stage === "passkey" ? "Waiting…" : stage === "working" ? "Changing keys…" : busy && "Change keys"}
           disabled={!needs || !recovery.trim()}
           onCancel={onClose}
         />

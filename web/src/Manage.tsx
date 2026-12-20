@@ -1607,12 +1607,12 @@ export function MemberCard({
   }
 
   return (
-    <Dialog title={name} onClose={onClose} start="dialog">
+    <Dialog title={name} mark={member.owner && <span className="badge">owner</span>} onClose={onClose} start="dialog">
       <div className="stack">
         {profile}
         <p className="muted">
-          {member.address}
-          {member.owner && " · Owner"} · {member.online ? "Online" : "Offline"}
+          {member.address} · {member.online ? "Online" : "Offline"}
+          <VerifiedBadge identity={member.id} contacts={screen.contacts} />
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
         {!self && first}

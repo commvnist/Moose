@@ -23,6 +23,7 @@ let opener: Element | null = null;
 /// read before it is filled in. Closed, it gives focus back to what opened it.
 export function Dialog({
   title,
+  mark,
   onClose,
   onBack,
   children,
@@ -32,6 +33,8 @@ export function Dialog({
   asks,
 }: {
   title: string;
+  /// A badge beside the title, for what its name alone doesn't say.
+  mark?: ReactNode;
   onClose: () => void;
   /// Shows an arrow before the title, which leads one step back.
   onBack?: () => void;
@@ -121,6 +124,7 @@ export function Dialog({
           </button>
         )}
         <h2 id={titleId}>{title}</h2>
+        {mark}
         <button type="button" className="icon-button close" onClick={onClose} aria-label="Close" title="Close">
           <CloseIcon size={20} />
         </button>

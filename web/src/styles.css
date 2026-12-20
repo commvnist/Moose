@@ -1175,6 +1175,16 @@ button.primary.danger {
   padding: var(--space-16) var(--space-24) var(--space-12);
 }
 
+/* Beside the name it says something of, as in the members list. */
+.dialog-header h2:has(+ .badge) {
+  flex: 0 1 auto;
+}
+
+.dialog-header .badge {
+  flex: none;
+  margin: 0 auto 0 0;
+}
+
 .dialog-header h2 {
   flex: 1;
   min-width: 0;
@@ -2201,22 +2211,6 @@ ul.reports {
   margin: 0 auto;
   border-radius: var(--corner-8);
   background: var(--stage);
-}
-
-/* A word of warning with its answer, over the composer. */
-.notice.key-change {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-8) var(--space-12);
-}
-
-.key-change span {
-  flex: 1 1 16rem;
-}
-
-.key-change button {
-  color: var(--text);
 }
 
 /* Threads, pins and forum channels. */

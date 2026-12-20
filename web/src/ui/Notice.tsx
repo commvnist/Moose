@@ -14,10 +14,29 @@ type Kind =
   | "info";
 
 /// `still` is for what was already so when the screen opened: shown, but
-/// not read out as news.
-export function Notice({ kind, still, children }: { kind: Kind; still?: boolean; children: ReactNode }) {
+/// not read out as news. `action` is the button that answers it.
+export function Notice({
+  kind,
+  still,
+  action,
+  children,
+}: {
+  kind: Kind;
+  still?: boolean;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  const role = still ? undefined : kind === "error" ? "alert" : "status";
+  if (action) {
+    return (
+      <div className={`notice answered ${kind}`} role={role}>
+        <span>{children}</span>
+        {action}
+      </div>
+    );
+  }
   return (
-    <p className={`notice ${kind}`} role={still ? undefined : kind === "error" ? "alert" : "status"}>
+    <p className={`notice ${kind}`} role={role}>
       {children}
     </p>
   );
