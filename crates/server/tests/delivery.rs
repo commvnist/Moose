@@ -2739,12 +2739,31 @@ async fn claim(client: &mut Client, group: u64, head: u64) -> Result<u64, pb::Er
         .request(Request::ClaimCommit(pb::ClaimCommit {
             group,
             head_sequence: head,
+            restart_at: 0,
         }))
         .await
         .map(|r| match r {
             Reply::CommitLease(l) => l.expires_at,
             other => panic!("unexpected reply {other:?}"),
         })
+}
+
+async fn claim_restart(
+    client: &mut Client,
+    group: u64,
+    head: u64,
+    at: u64,
+) -> Result<pb::CommitLease, pb::Error> {
+    let claim = pb::ClaimCommit {
+        group,
+        head_sequence: head,
+        restart_at: at,
+    };
+    let reply = client.request(Request::ClaimCommit(claim)).await;
+    reply.map(|r| match r {
+        Reply::CommitLease(l) => l,
+        other => panic!("unexpected reply {other:?}"),
+    })
 }
 
 fn text_channel(name: &str) -> Change {
@@ -3127,6 +3146,39 @@ async fn a_replaced_groups_segment_ends_at_the_replacing_commits_head() {
         segments(&mut client, channel).await,
         vec![(1, channel, 1, later), (at + 1, channel, at + 1, 0)]
     );
+}
+
+#[tokio::test]
+async fn one_device_claims_the_start_of_a_group_whose_head_is_committed() {
+    let (server, owner, mut owner_client) = founded_per_channel().await;
+    let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
+    let (_bob, mut bob_client) = joined(&server, &owner, &mut owner_client, b"bob").await;
+    let head_now = owner_client.head().await.sequence;
+    let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
+    let commit = pb::SubmitCommit {
+        channel,
+        epoch: 1,
+        commit: spare_commit(&me, &mut group, &readers),
+        head_sequence: head_now,
+        ..Default::default()
+    };
+    owner_client.commit(commit).await.unwrap();
+    let err = claim(&mut bob_client, channel, head_now).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+
+    let err = claim_restart(&mut bob_client, channel, head_now, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleEpoch);
+    let bobs = claim_restart(&mut bob_client, channel, head_now, 2)
+        .await
+        .unwrap();
+    assert!(!bobs.other);
+    let seen = claim_restart(&mut owner_client, channel, head_now, 2)
+        .await
+        .unwrap();
+    assert!(seen.other);
+    assert_eq!(seen.expires_at, bobs.expires_at);
 }
 
 #[tokio::test]

@@ -13,7 +13,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys, MoveStage, Notice, Trust, rich};
+use comvoip_client::{
+    Engine, Event, Intent, Keys, MoveStage, Notice, Place, Restored, Trust, rich,
+};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
 use comvoip_core::attachment;
@@ -2176,7 +2178,11 @@ fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
 
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
-/// newest}`, `{type: "message", channel, id,
+/// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
+/// "contested", by}` (`by`, the members who list this device, only with
+/// "contested"), `{type: "takenOut", channels, by, times}`,
+/// `{type: "restored", state: "over" | "settingUp" | "joinLost" |
+/// "differs"}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
 /// channel, message}` or `{type: "notice", notice: "hidingChanges" |
 /// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
@@ -2186,6 +2192,30 @@ fn event_json(event: &Event) -> Value {
         Event::SignedIn { member } => json!({"type": "signedIn", "member": member}),
         Event::CommunityChanged => json!({"type": "changed"}),
         Event::ChannelReady { channel } => json!({"type": "ready", "channel": channel}),
+        Event::Place { channel, place } => match place {
+            Place::In => json!({"type": "place", "channel": channel, "place": "in"}),
+            Place::Out => json!({"type": "place", "channel": channel, "place": "out"}),
+            Place::Waiting => {
+                json!({"type": "place", "channel": channel, "place": "waiting"})
+            }
+            Place::Contested { by } => json!({
+                "type": "place",
+                "channel": channel,
+                "place": "contested",
+                "by": by.iter().map(hex).collect::<Vec<_>>(),
+            }),
+        },
+        Event::Restored(state) => json!({"type": "restored", "state": match state {
+            Restored::Over => "over",
+            Restored::SettingUp => "settingUp",
+            Restored::JoinLost => "joinLost",
+            Restored::Differs => "differs",
+        }}),
+        Event::TakenOut {
+            channels,
+            by,
+            times,
+        } => json!({"type": "takenOut", "channels": channels, "by": hex(by), "times": times}),
         Event::HistoryRead { channel, newest } => {
             json!({"type": "historyRead", "channel": channel, "newest": newest})
         }

@@ -1,0 +1,617 @@
+//! This device's place in a channel's group, when the log gives it one and
+//! no group holds it: how long it waits to be added before it starts the
+//! group again, and how often it may.
+
+use super::*;
+use crate::sealed::random_below;
+
+/// The most devices a group may have for one that waited in vain to start
+/// it again: past this, everyone fetching a new group costs more than the
+/// device's place is worth.
+pub(crate) const RESTART_DEVICES: usize = 64;
+/// How long a device that a change took out waits for a welcome before it
+/// starts the group again: this, and up to as much again at random, so that
+/// of several taken out at once one starts it. A member who returned is
+/// taken out and added again a moment later.
+const TAKEN_OUT_WAIT_MS: u64 = 3_000;
+const TAKEN_OUT_SPREAD_MS: u64 = 3_000;
+/// The same for a device no group ever held: the devices ranked to add it
+/// take their turns first ([`TURN_WAIT_MS`]).
+const NOT_ADDED_WAIT_MS: u64 = 45_000;
+const NOT_ADDED_SPREAD_MS: u64 = 15_000;
+/// The least time between one start of a slot's group and the next. The
+/// last is short on purpose: a member who keeps putting every device out
+/// silences the channel for that long each time.
+const RESTART_WAITS_MS: [u64; 5] = [0, 5_000, 15_000, 30_000, 60_000];
+/// The waits begin anew once this long passed without a start.
+const RESTARTS_FORGOTTEN_MS: u64 = 60 * 60 * 1000;
+
+/// How long a device is out before the person is told: most are back
+/// sooner.
+const TOLD_AFTER_MS: u64 = 10_000;
+/// How long before they are told that it waits for someone else.
+const WAITING_AFTER_MS: u64 = 5 * 60 * 1000;
+/// How often within a day one member's app may take this device out before
+/// the person is told by whom: once can be a fault that is gone.
+const TAKEN_OUT_TOLD: usize = 2;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// What keeps this device out of a channel it may read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    /// Nothing, as far as the person need know.
+    #[default]
+    In,
+    /// It has no place in the channel's group for now, and is getting one.
+    Out,
+    /// Nor has it got one in minutes: somebody in the channel has to be
+    /// online to let it in.
+    Waiting,
+    /// Members' apps can't tell whose device it is, so none lets it in: the
+    /// members `by` list it as theirs. Once one is removed, or with `by`
+    /// empty, where they are gone, this member reads here again by leaving
+    /// and joining again.
+    Contested { by: Vec<PublicKey> },
+}
+
+/// How often the wait is saved while it lasts, so that an app opened for
+/// half a minute at a time gets to its end.
+const SAVED_EACH_MS: u64 = 5_000;
+/// Past this the wait is over, and no longer saved.
+const SAVED_UP_TO_MS: u64 = NOT_ADDED_WAIT_MS + NOT_ADDED_SPREAD_MS;
+
+/// How long this device has been out of a slot's group. Only time on a
+/// connection to the hub counts, where a member could have added it, over
+/// all of them: the sum of the earlier ones is each channel's
+/// [`Channel::out_ms`].
+#[derive(Default)]
+pub(crate) struct Outside {
+    /// Since when, on this connection.
+    since: Option<u64>,
+    /// How long it was out when it last started the group again: the next
+    /// wait counts from there.
+    started: u64,
+    /// It starts the group again once it has been out this long.
+    start_at: Option<u64>,
+    /// When the wait is saved next, or there is more to tell.
+    pub(crate) look_at: Option<u64>,
+    /// Who took this device out without a reason in the log, and when.
+    taken: Vec<(PublicKey, u64)>,
+    /// Told once this device is back: by whom, and how often.
+    untold: Option<(PublicKey, usize)>,
+}
+
+/// The starts of a slot's group by this device, lately.
+#[derive(Default)]
+pub(crate) struct Restarts {
+    count: usize,
+    last_ms: u64,
+}
+
+impl Restarts {
+    /// When the next start may be.
+    fn next(&self) -> u64 {
+        self.last_ms + RESTART_WAITS_MS[self.count.min(RESTART_WAITS_MS.len() - 1)]
+    }
+
+    /// Whether this device started the group lately.
+    fn lately(&self, now: u64) -> bool {
+        self.count > 0 && now < self.last_ms + RESTARTS_FORGOTTEN_MS
+    }
+
+    /// Counts a start at `now`, or says when the next may be.
+    fn start(&mut self, now: u64) -> Result<(), u64> {
+        if !self.lately(now) {
+            self.count = 0;
+        }
+        let at = self.next();
+        if now < at {
+            return Err(at);
+        }
+        self.count += 1;
+        self.last_ms = now;
+        Ok(())
+    }
+}
+
+impl Engine {
+    /// Whether `readers` hold this device as this identity's.
+    pub(crate) fn holds_me(&self, readers: &Readers) -> bool {
+        readers.devices.get(&self.device.device_key()) == Some(&self.identity())
+    }
+
+    /// Whether another member lists this device as theirs. Members' apps may
+    /// then disagree on whose it is, for good, so one that starts a group
+    /// only has it replaced: this device starts none.
+    pub(crate) fn contested(&self) -> bool {
+        self.community
+            .as_ref()
+            .is_some_and(|c| self.contenders(c).next().is_some())
+    }
+
+    /// The other members of `c` who list this device as theirs.
+    fn contenders<'a>(&self, c: &'a Community) -> impl Iterator<Item = PublicKey> + use<'a> {
+        let (me, device) = (self.identity(), self.device.device_key());
+        c.members.iter().filter_map(move |(who, member)| {
+            let listed = &member.identity.document().devices;
+            (*who != me && listed.iter().any(|d| d.device_key == device)).then_some(*who)
+        })
+    }
+
+    /// Whether another member listed this device as theirs at the log entry
+    /// `sequence` or has since.
+    fn contested_since(&self, sequence: u64) -> bool {
+        let device = self.device.device_key();
+        // Its key in any other field, which a member can write into a name
+        // or a topic, lists nothing.
+        let lists = |entry: &Signed| {
+            entry.body.windows(32).any(|w| w == device.as_bytes())
+                && carried_document(entry).is_some_and(|d| {
+                    d.devices.iter().any(|d| d.device_key == device)
+                        && !self.is_or_was_mine(d.identity_key)
+                })
+        };
+        let after = usize::try_from(sequence).map_or(usize::MAX, |s| s.saturating_add(1));
+        let (until, since) = self.log.split_at(after.min(self.log.len()));
+        since.iter().any(lists)
+            || (until.iter().any(lists)
+                && Community::replay(until).is_ok_and(|c| self.contenders(&c).next().is_some()))
+    }
+
+    /// Whether `key` is this member's identity key, or one the log replaced
+    /// by it.
+    fn is_or_was_mine(&self, mut key: PublicKey) -> bool {
+        let me = self.identity();
+        for entry in &self.log {
+            if key == me {
+                break;
+            }
+            if let Some(Change::RotateIdentity(r)) = decode_entry(entry).and_then(|e| e.change)
+                && let Some(named) = r
+                    .statement
+                    .and_then(|s| pb::RotationStatement::decode(s.body.as_slice()).ok())
+                && named.old_identity_key == key.to_vec()
+                && let Ok(new) = PublicKey::from_bytes(&named.new_identity_key)
+            {
+                key = new;
+            }
+        }
+        key == me
+    }
+
+    /// The connection to the hub ended: the time until the next doesn't
+    /// count as waited.
+    pub(crate) fn outside_paused(&mut self) {
+        let slots: Vec<Id> = self.slots.keys().copied().collect();
+        for slot in slots {
+            let waited = self.out_ms(slot);
+            for channel in self.slot_channels(slot) {
+                if let Some(ch) = self.channels.get_mut(&channel) {
+                    ch.out_ms = waited;
+                }
+            }
+            let out = &mut self.slots.get_mut(&slot).expect("present").outside;
+            out.since = None;
+            out.look_at = None;
+        }
+    }
+
+    /// A group holds this device, or the log gives it no place in one: the
+    /// next time it is out counts from nothing.
+    pub(crate) fn outside_ended(&mut self, slot: Id) {
+        for channel in self.slot_channels(slot) {
+            if let Some(ch) = self.channels.get_mut(&channel) {
+                self.unsaved |= ch.out_ms > 0;
+                ch.out_ms = 0;
+            }
+        }
+        if let Some(s) = self.slots.get_mut(&slot) {
+            let out = &mut s.outside;
+            out.since = None;
+            out.started = 0;
+            out.start_at = None;
+            out.look_at = None;
+            s.restart_from = None;
+        }
+    }
+
+    /// This member is out of the community: so for every slot.
+    pub(crate) fn all_outside_ended(&mut self) {
+        let slots: Vec<Id> = self.slots.keys().copied().collect();
+        for slot in slots {
+            self.outside_ended(slot);
+        }
+    }
+
+    /// How long this device has been out of the slot's group.
+    fn out_ms(&self, slot: Id) -> u64 {
+        let channels = self.slot_channels(slot);
+        let before = channels
+            .iter()
+            .filter_map(|c| self.channels.get(c))
+            .map(|ch| ch.out_ms)
+            .max();
+        let since = self.slots.get(&slot).and_then(|s| s.outside.since);
+        before.unwrap_or(0) + since.map_or(0, |at| self.now_ms.saturating_sub(at))
+    }
+
+    /// How long this device has waited to be added to `channel`'s group, as
+    /// the state keeps it.
+    pub(crate) fn waited_ms(&self, channel: Id) -> u64 {
+        let Some(slot) = self.slot_of(channel) else {
+            return 0;
+        };
+        let started = self.slots.get(&slot).map_or(0, |s| s.outside.started);
+        self.out_ms(slot).saturating_sub(started)
+    }
+
+    /// A change took this device out of `group`, though `readers`, those at
+    /// the change's own head, hold it: it keeps the keys it held.
+    pub(crate) fn taken_out(&mut self, group: &Group, readers: &Readers) {
+        Self::keep_keys(&mut self.channels, group);
+        if readers.devices.len() > RESTART_DEVICES {
+            // Kept to read by, and no reason to start a group this large.
+            for channel in group.channels() {
+                self.channels.entry(channel).or_default().inherited = true;
+            }
+        }
+    }
+
+    /// `by`'s commit took this device out of the slot's group, which stood at
+    /// the log entry `before`, though the log entitles it: kept to tell the
+    /// person, unless there was a reason. A member who came back since has
+    /// their devices added anew, and an app may take a device that another
+    /// member lists for that member's.
+    pub(crate) fn note_taken_out(&mut self, slot: Id, by: PublicKey, before: u64) {
+        let me = self.identity();
+        let returned = self
+            .community
+            .as_ref()
+            .and_then(|c| c.members.get(&me))
+            .is_none_or(|m| m.joined_sequence > before);
+        if by == me || returned || self.contested_since(before) {
+            return;
+        }
+        let now = self.now_ms;
+        let out = &mut self.slots.entry(slot).or_default().outside;
+        out.taken.retain(|(_, at)| now < at + DAY_MS);
+        out.taken.push((by, now));
+        let times = out.taken.iter().filter(|(who, _)| *who == by).count();
+        if times >= TAKEN_OUT_TOLD {
+            out.untold = Some((by, times));
+        }
+    }
+
+    /// This device is out of the slot's group: counts for how long, tells
+    /// what keeps it out of the channels, if that changed, and sets when to
+    /// look again.
+    fn still_outside(&mut self, slot: Id) {
+        let by: Vec<PublicKey> = self
+            .community
+            .iter()
+            .flat_map(|c| self.contenders(c))
+            .collect();
+        // Once that member is gone, the device stays nobody's to the server
+        // and the others' apps until its own joins again, whatever this app
+        // makes of it.
+        let me = self.identity();
+        let community = self.community.as_ref();
+        let joined = community
+            .and_then(|c| c.members.get(&me))
+            .map(|m| m.joined_sequence);
+        let contested = self.contested() || joined.is_some_and(|at| self.contested_since(at));
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        s.outside.since.get_or_insert(now);
+        let out_ms = self.out_ms(slot);
+        let waited = self.waited_ms(self.lead(slot));
+        self.unsaved |= (SAVED_EACH_MS..=SAVED_UP_TO_MS).contains(&waited);
+        let next = [
+            (out_ms < TOLD_AFTER_MS).then(|| TOLD_AFTER_MS - out_ms),
+            (out_ms < WAITING_AFTER_MS).then(|| WAITING_AFTER_MS - out_ms),
+            (waited < SAVED_UP_TO_MS).then(|| SAVED_EACH_MS - waited % SAVED_EACH_MS),
+        ];
+        let s = self.slots.entry(slot).or_default();
+        s.outside.look_at = next.into_iter().flatten().min().map(|after| now + after);
+        let place = if contested {
+            Place::Contested { by }
+        } else if out_ms < TOLD_AFTER_MS {
+            Place::In
+        } else if out_ms < WAITING_AFTER_MS {
+            Place::Out
+        } else {
+            Place::Waiting
+        };
+        for channel in self.slot_channels(slot) {
+            self.set_place(channel, &place);
+        }
+    }
+
+    fn set_place(&mut self, channel: Id, place: &Place) {
+        let ch = self.channels.entry(channel).or_default();
+        if ch.place != *place {
+            ch.place = place.clone();
+            self.events.push(Event::Place {
+                channel,
+                place: place.clone(),
+            });
+        }
+    }
+
+    /// Looks at each slot whose time to has come.
+    pub(crate) fn look_outside(&mut self) {
+        let now = self.now_ms;
+        let due = |s: &Slot| s.outside.look_at.is_some_and(|at| now >= at);
+        let slots: Vec<Id> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| due(s))
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in slots {
+            self.still_outside(slot);
+        }
+    }
+
+    /// The log moved: who lists this device may have changed.
+    pub(crate) fn tell_contested(&mut self) {
+        let told = |c: &Id| {
+            self.channels
+                .get(c)
+                .is_some_and(|ch| matches!(ch.place, Place::Contested { .. }))
+        };
+        let community = self.community.as_ref();
+        let listed = community.is_some_and(|c| self.contenders(c).next().is_some());
+        let slots: Vec<Id> = self
+            .slots
+            .iter()
+            .filter(|(slot, s)| {
+                (listed && s.group.is_none()) || self.slot_channels(**slot).iter().any(told)
+            })
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in slots {
+            let channels = self.slot_channels(slot);
+            if channels.iter().any(|&c| self.can_read(c)) {
+                self.still_outside(slot);
+            } else {
+                self.tell_unlisted(&channels);
+            }
+        }
+    }
+
+    /// The log gives this device no place in `channels`. Where this member
+    /// may view one and lists the device, that is because another member
+    /// listed it: once they are gone, apps give it to nobody until this
+    /// member comes back.
+    pub(crate) fn tell_unlisted(&mut self, channels: &[Id]) {
+        if !self.log_lists_this_device() {
+            return;
+        }
+        let me = self.identity();
+        let by: Vec<PublicKey> = self
+            .community
+            .iter()
+            .flat_map(|c| self.contenders(c))
+            .collect();
+        for &channel in channels {
+            let known = self.current_readers(channel).is_some();
+            let views = self.community.as_ref().is_some_and(|c| {
+                c.channel_permissions(&me, channel, self.now)
+                    .contains(Permissions::VIEW_CHANNEL)
+            });
+            if known && views {
+                self.set_place(channel, &Place::Contested { by: by.clone() });
+            }
+        }
+    }
+
+    /// The slot's group holds this device and follows the log.
+    pub(crate) fn inside(&mut self, slot: Id) {
+        let channels = self.slot_channels(slot);
+        for &channel in &channels {
+            self.set_place(channel, &Place::In);
+        }
+        self.outside_ended(slot);
+        self.lost_no_more(slot);
+        let untold = self
+            .slots
+            .get_mut(&slot)
+            .and_then(|s| s.outside.untold.take());
+        if let Some((by, times)) = untold {
+            self.events.push(Event::TakenOut {
+                channels,
+                by,
+                times,
+            });
+        }
+    }
+
+    /// No welcome the server holds opens for this device, and no group holds
+    /// it. It starts the slot's group again once it waited to be added, if
+    /// it may: the fetch this comes after was the last look for a welcome.
+    pub(crate) fn outside(&mut self, slot: Id) {
+        if self.is_reading() {
+            // A replica adds nobody and takes no group: the wait goes on
+            // once the hub is back.
+            return self.idle(slot);
+        }
+        self.still_outside(slot);
+        let may = self.may_commit(slot) && !self.contested();
+        let readers = self
+            .readers_with_me(self.lead(slot))
+            .filter(|r| may && self.holds_me(r));
+        let Some(devices) = readers.map(|r| r.devices.len()) else {
+            return self.idle(slot);
+        };
+        // A group that went on without this device may hold it nowhere, and
+        // perhaps no one.
+        let taken_out = self.slot_channels(slot).iter().any(|c| {
+            self.channels.get(c).is_some_and(|ch| {
+                !ch.kept_keys.is_empty() && !ch.inherited && (ch.left_out || !self.shared())
+            })
+        });
+        // No other device may read here, so none will ever add this one: an
+        // identity that was the channel's only reader moved to new keys,
+        // say.
+        let alone = devices == 1;
+        if !taken_out && devices > RESTART_DEVICES {
+            return self.idle(slot);
+        }
+        let (now, out_ms) = (self.now_ms, self.out_ms(slot));
+        let s = self.slots.entry(slot).or_default();
+        let started = s.outside.started;
+        let at = *s.outside.start_at.get_or_insert_with(|| {
+            started
+                + if taken_out {
+                    TAKEN_OUT_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS)
+                } else {
+                    NOT_ADDED_WAIT_MS + random_below(NOT_ADDED_SPREAD_MS)
+                }
+        });
+        if out_ms < at && !alone {
+            s.turn_at = Some(now + (at - out_ms));
+            return self.idle(slot);
+        }
+        // Started at the epoch the next page gives.
+        s.orphan = true;
+        self.get_commits(slot, 0, 1, false);
+    }
+
+    /// Whether this device starts the slot's group again now, at epoch
+    /// `at`: once the server told it that no other device is doing so. One
+    /// that is gets a minute, once until a group holds this device again,
+    /// whatever epochs pass meanwhile; then this device starts it all the
+    /// same, and the server orders one group. After a start within the last
+    /// hour it asks for nothing: a member who keeps replacing the group
+    /// could claim it each time as well, and double every wait.
+    pub(crate) fn claim_restart(&mut self, slot: Id, at: u64) -> Turn {
+        if self.contested() {
+            return Turn::Later;
+        }
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            return Turn::Later;
+        };
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        // Nothing is claimed that can't be used at once.
+        let from = s.restart_from.unwrap_or(0).max(s.restarts.next());
+        if now < from {
+            s.turn_at = Some(from);
+            return Turn::Later;
+        }
+        if s.restart_from.is_some() || s.restarts.lately(now) {
+            return Turn::Now;
+        }
+        self.request(
+            Pending::RestartLease { slot },
+            Request::ClaimCommit(pb::ClaimCommit {
+                group: slot,
+                head_sequence: readers.head.sequence,
+                restart_at: at,
+            }),
+        );
+        Turn::Claiming
+    }
+
+    /// The server answered the claim to start the slot's group again:
+    /// another device holds it (`other`), or this one goes on, after a look
+    /// at what the group has become meanwhile.
+    pub(crate) fn restart_claimed(&mut self, slot: Id, other: bool) {
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        if other {
+            let from = now + LEASE_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS);
+            s.restart_from = Some(from);
+            s.turn_at = Some(from);
+        } else {
+            s.restart_from = Some(now);
+            s.again = true;
+        }
+        self.idle(slot);
+    }
+
+    /// Whether this device may start the slot's group again now; if only
+    /// later, it looks again then.
+    pub(crate) fn may_restart(&mut self, slot: Id) -> bool {
+        if self.contested() {
+            return false;
+        }
+        let (now, out_ms) = (self.now_ms, self.out_ms(slot));
+        let s = self.slots.entry(slot).or_default();
+        match s.restarts.start(now) {
+            Ok(()) => {
+                s.outside.started = out_ms;
+                s.outside.start_at = None;
+                true
+            }
+            Err(at) => {
+                s.turn_at = Some(at);
+                false
+            }
+        }
+    }
+}
+
+/// The identity document a log entry brings into the log, if any: a
+/// founder's, a joiner's, a member's newer one or a bot's.
+fn carried_document(entry: &Signed) -> Option<Document> {
+    let document = match decode_entry(entry)?.change? {
+        Change::Found(c) => c.owner_document,
+        Change::Join(c) => c.identity_document,
+        Change::UpdateIdentity(c) => c.document,
+        Change::RotateIdentity(c) => c.new_document,
+        Change::AddBot(pb::AddBot { card, .. }) | Change::EditBot(pb::EditBot { card, .. }) => {
+            pb::BotCard::decode(card?.body.as_slice())
+                .ok()?
+                .identity_document
+        }
+        _ => None,
+    };
+    comvoip_core::identity::verify_document(&document?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{T0, engine};
+    use comvoip_core::address::Address;
+    use comvoip_core::identity::{
+        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+    };
+
+    #[test]
+    fn only_another_members_document_lists_a_device() {
+        let mut e = engine();
+        let device = e.device.device_key();
+        let other = SigningKey::generate();
+        let theirs = sign_document(
+            &other,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("other@home.example").unwrap(),
+                display_name: "Other".into(),
+                devices: vec![issue_device_certificate(&other, device, "Theirs", 1)],
+                revoked: vec![],
+                version: 1,
+            },
+        );
+        let update = |document: &Signed| {
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(document.clone()),
+            })
+        };
+        let nickname = Change::SetNickname(pb::SetNickname {
+            member: other.public().to_vec(),
+            nickname: "\u{2026}".into(),
+            sealed_nickname: device.to_vec(),
+        });
+        // Another member's app may post this member's newer document.
+        let own = update(&e.keys.document);
+        for (change, listed) in [(nickname, false), (own, false), (update(&theirs), true)] {
+            let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
+            e.log = vec![entry(0, Change::Leave(pb::Leave {})), entry(1, change)];
+            assert_eq!(e.contested_since(0), listed, "{:?}", e.log[1]);
+        }
+    }
+}

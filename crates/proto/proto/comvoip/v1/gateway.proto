@@ -576,10 +576,16 @@ message GroupBehind {
 message ClaimCommit {
   uint64 group = 1;
   uint64 head_sequence = 2;
+  // Not 0: the device starts the group again at this epoch, the group's
+  // newest (STALE_EPOCH otherwise), which no log head shows. While another
+  // device holds the group, the answer is its lease, marked `other`.
+  // Servers before this field answer as for any change.
+  uint64 restart_at = 3;
 }
 
 message CommitLease {
   uint64 expires_at = 1; // unix seconds
+  bool other = 2; // another device's, on a claim with restart_at
 }
 
 // A text channel's segments: the groups its epochs ran in, oldest first.

@@ -117,6 +117,25 @@ doesn't exist.
 - **When a server can't do something, the app says what to do next.** In a
   few places it showed only a number, such as "The server answered 429",
   and waits were given in seconds even where they took hours.
+- **An app that lost its place in a channel gets back in by itself** after
+  about a minute, even with nobody else online: after its data was lost,
+  say, or a long time away. The limits are the same.
+- **An app whose messages the server can't take for now asks less and
+  less often.** It tried hundreds of times a minute, on the app's battery
+  and the server's time. It goes on as soon as something changes.
+- **An open app rests while it has no connection,** and in a call nobody
+  else has joined yet. It could keep the processor busy all the time.
+- **What was said while an app was out of a channel is read once it is
+  back,** replies in threads too, where its owner may read older messages.
+  Someone who has them must be online; until then the app says once that
+  they can't be read and asks again now and then, however long it stays
+  open. A member who takes such requests on without giving the keys can
+  delay a message, by an hour or so while the app stays open, but can't
+  keep it from someone for good.
+- **Apps get over a server that was put back to an older backup.** They
+  give it the changes it lost and set the encryption of channels and calls
+  up again; before, channels stayed silent. Restoring a server isn't supported until
+  it has its own part of this, which is still to come.
 
 ### Security
 
@@ -152,6 +171,10 @@ doesn't exist.
 - **An account stays signed in on at most 50 devices and browsers.** Past
   that, the one unused longest is signed out, first among those that
   aren't in your list of devices.
+- **Nobody can shut a member out of a channel for good.** A member with a
+  changed app could do so, and only leaving and joining again helped. The
+  app now finds its own way back in within seconds, in channels that at
+  most 64 devices read and where its owner may write.
 
 ### Upgrade and operation notes
 

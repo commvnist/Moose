@@ -727,7 +727,8 @@ impl Delivery {
     }
 
     /// Takes the change `group` needs at `head` for the asking device for
-    /// [`COMMIT_LEASE_SECONDS`], unless another device holds it.
+    /// [`COMMIT_LEASE_SECONDS`], unless another device holds it; or the
+    /// group itself, to start it again at `restart_at`.
     pub async fn claim_commit(
         &self,
         community: &CommunityService,
@@ -758,16 +759,22 @@ impl Delivery {
             )
             .into());
         }
-        // A change the group already carries needs no one.
-        let committed: Option<i64> = sqlx::query_scalar(
-            "SELECT head_sequence FROM groups WHERE space = $1 AND channel = $2",
+        let restarts = c.restart_at != 0;
+        let committed: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT epoch, head_sequence FROM groups WHERE space = $1 AND channel = $2",
         )
         .bind(sp(community))
         .bind(i(c.group))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        if committed.is_some_and(|h| u(h) >= c.head_sequence) {
+        if restarts {
+            let epoch = committed.map_or(0, |(epoch, _)| u(epoch));
+            if epoch != c.restart_at {
+                return Err(stale_epoch(epoch).into());
+            }
+        } else if committed.is_some_and(|(_, head)| u(head) >= c.head_sequence) {
+            // A change the group already carries needs no one.
             return Err(ApiError::new(
                 ErrorCode::AlreadyDone,
                 "This change has already been made. The app will fetch it.",
@@ -800,7 +807,10 @@ impl Delivery {
         .await
         .map_err(ServerError::from)?;
         if taken.is_some() {
-            return Ok(pb::CommitLease { expires_at });
+            return Ok(pb::CommitLease {
+                expires_at,
+                other: false,
+            });
         }
         let held: Option<(i64, Vec<u8>)> = sqlx::query_as(
             "SELECT expires_at, device_key FROM commit_leases WHERE space = $1 AND group_name = $2",
@@ -814,7 +824,10 @@ impl Delivery {
         let lapses = u(lapses);
         if holder == session.device.as_bytes() {
             if lapses > now {
-                return Ok(pb::CommitLease { expires_at: lapses });
+                return Ok(pb::CommitLease {
+                    expires_at: lapses,
+                    other: false,
+                });
             }
             let turn = lapses + COMMIT_LEASE_SECONDS;
             return Err(ApiError::new(
@@ -822,6 +835,12 @@ impl Delivery {
                 format!("Your claim lapsed; other devices may make this change until {turn}."),
             )
             .into());
+        }
+        if restarts {
+            return Ok(pb::CommitLease {
+                expires_at: lapses,
+                other: true,
+            });
         }
         Err(ApiError::new(
             ErrorCode::AlreadyDone,

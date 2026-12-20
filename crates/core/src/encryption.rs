@@ -236,6 +236,19 @@ pub struct Readers {
     pub history: BTreeSet<PublicKey>,
 }
 
+/// What a page of another member's keys brought
+/// ([`Device::accept_keyring_page`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyringTaken {
+    /// How many keys were new.
+    pub added: usize,
+    /// The epochs they are offered for.
+    pub epochs: BTreeSet<u64>,
+    /// The lowest epoch the page reached: the sender may hold keys below
+    /// it. 0 when nothing was left out.
+    pub reached: u64,
+}
+
 impl Readers {
     /// Whether these readers differ from `earlier` in the devices entitled
     /// or the identities allowed history: whether the entries between the
@@ -1021,13 +1034,14 @@ impl Device {
     /// Applies another member's commit, if the head it names is no older
     /// than the group's, replays in this device's log, and entitles every
     /// device of the resulting group. `readers` must answer only for the
-    /// head it is given, never for an older one.
+    /// head it is given, never for an older one. Returns the identity whose
+    /// device made the commit.
     pub fn process_commit(
         &self,
         group: &mut Group,
         commit: &[u8],
         readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
-    ) -> Result<(), EncryptionError> {
+    ) -> Result<PublicKey, EncryptionError> {
         let message =
             MlsMessageIn::tls_deserialize_exact(commit).map_err(|_| EncryptionError::Malformed)?;
         let protocol = message
@@ -1039,6 +1053,16 @@ impl Device {
             .map_err(mls)?;
         // Verified: inside the committer's signature, which OpenMLS checked.
         let aad = processed.aad().to_vec();
+        let Sender::Member(leaf) = *processed.sender() else {
+            return Err(EncryptionError::Malformed);
+        };
+        let committer = group
+            .mls
+            .member_at(leaf)
+            .ok_or(EncryptionError::Malformed)?;
+        let (by, _) = self
+            .verified
+            .leaf_owner(&committer.credential, &committer.signature_key)?;
         let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
             return Err(EncryptionError::Malformed);
         };
@@ -1092,7 +1116,7 @@ impl Device {
         if group.mls.is_active() {
             group.keep_epoch_key(&self.provider)?;
         }
-        Ok(())
+        Ok(by)
     }
 
     /// Seals `content` in the channel the group is named by, at its
@@ -1141,6 +1165,11 @@ impl Device {
         let epoch = carried
             .epoch_at(group.epoch())
             .ok_or(EncryptionError::NotCarried(channel))?;
+        // Its only key here would be one kept from the group it replaces,
+        // which devices this group leaves out may hold.
+        if group.unformed() {
+            return Err(EncryptionError::NoEpochKey(epoch));
+        }
         let key = carried
             .first_key(epoch)
             .ok_or(EncryptionError::NoEpochKey(epoch))?;
@@ -1301,7 +1330,8 @@ impl Device {
     /// claim it first. Then the [`UNCLAIMED_ANSWERS`] devices ranked first
     /// by SHA-256(seal key ‖ device key), among the devices `readers` lets
     /// read history other than the requester's and those of the members
-    /// named, answer it anyway, rather than every reader.
+    /// named, answer it anyway, at once. They may be offline: the client
+    /// has every other reader answer later if none did.
     pub fn answers_claimed_request(&self, request: &Opened, readers: &Readers) -> bool {
         let Some(pb::content::Kind::KeyringRequest(ask)) = &request.content.kind else {
             return false;
@@ -1349,6 +1379,18 @@ impl Device {
         delivery: &Opened,
         readers: &Readers,
     ) -> Result<usize, EncryptionError> {
+        let taken = self.accept_keyring_page(group, secret, delivery, readers)?;
+        Ok(taken.added)
+    }
+
+    /// [`Device::accept_keyring`], answering what the page brought.
+    pub fn accept_keyring_page(
+        &self,
+        group: &mut Group,
+        secret: &KeyringSecret,
+        delivery: &Opened,
+        readers: &Readers,
+    ) -> Result<KeyringTaken, EncryptionError> {
         let Some(pb::content::Kind::KeyringDelivery(d)) = &delivery.content.kind else {
             return Err(EncryptionError::Malformed);
         };
@@ -1377,7 +1419,13 @@ impl Device {
             .channels
             .get_mut(&delivery.channel)
             .ok_or(EncryptionError::NotCarried(delivery.channel))?;
-        let mut added = 0;
+        // A page ends early only where the next epoch's keys didn't fit.
+        let full = keyring.keys.len() + MAX_HELD > MAX_KEYRING_KEYS;
+        let mut taken = KeyringTaken::default();
+        if full {
+            let lowest = keyring.keys.iter().map(|k| k.epoch).min();
+            taken.reached = lowest.unwrap_or(0);
+        }
         for k in keyring.keys {
             let key: [u8; 32] = k
                 .key
@@ -1388,10 +1436,11 @@ impl Device {
                 continue;
             }
             if carried.offer(k.epoch, delivery.identity, key) {
-                added += 1;
+                taken.added += 1;
+                taken.epochs.insert(k.epoch);
             }
         }
-        Ok(added)
+        Ok(taken)
     }
 
     /// The whole MLS store, for the caller to keep encrypted at rest.
@@ -1574,6 +1623,14 @@ pub struct CallKey {
 
 /// The secret half of a keyring request; used once.
 pub struct KeyringSecret(x25519_dalek::StaticSecret);
+
+impl KeyringSecret {
+    /// Whether `delivery` says it answers this secret's request, whether or
+    /// not it holds anything that can be used.
+    pub fn asked_for(&self, delivery: &pb::KeyringDelivery) -> bool {
+        x25519_dalek::PublicKey::from(&self.0).as_bytes() == delivery.request_seal_key.as_slice()
+    }
+}
 
 /// One device's view of a group: the text channels it carries, each with
 /// the keys this device holds for it by channel epoch (those of earlier
@@ -2198,6 +2255,14 @@ impl Group {
             .unwrap_or_default()
     }
 
+    /// Whether a key of `channel` is held, or was offered, for `epoch`: one
+    /// to try on a message of that epoch.
+    pub fn has_key_for(&self, channel: Id, epoch: u64) -> bool {
+        self.channels
+            .get(&channel)
+            .is_some_and(|c| c.keys.contains_key(&epoch) || c.candidates.contains_key(&epoch))
+    }
+
     /// Whether a confirmed key of `channel` is held for `epoch`
     /// ([`HeldKey::vouched_by`]): a message of that epoch that fails to
     /// open with it is no sign of a wrong key.
@@ -2223,13 +2288,17 @@ impl Group {
             .collect()
     }
 
-    /// The oldest epoch of `channel` this device holds a key for or was
-    /// offered one for: where a request for older keys starts.
-    pub fn oldest_key_epoch(&self, channel: Id) -> Option<u64> {
+    /// The epoch of `channel` since which this device holds every key, or
+    /// was offered one: where a request for older keys starts. It may hold
+    /// older ones still, from before a time the group went on without it.
+    pub fn keys_unbroken_since(&self, channel: Id) -> Option<u64> {
         let c = self.channels.get(&channel)?;
-        let held = c.keys.keys().next();
-        let offered = c.candidates.keys().next();
-        held.into_iter().chain(offered).min().copied()
+        let held = |e: &u64| c.keys.contains_key(e) || c.candidates.contains_key(e);
+        let newest = c.epoch_at(self.epoch()).filter(held).or_else(|| {
+            let newest = [c.keys.keys().next_back(), c.candidates.keys().next_back()];
+            newest.into_iter().flatten().max().copied()
+        })?;
+        (0..=newest).rev().take_while(held).last()
     }
 
     /// Applies this device's own commit once the server has ordered it.
@@ -2262,6 +2331,11 @@ impl Group {
             .map_err(mls)
     }
 
+    /// Whether the group replaces another and has made no commit yet.
+    fn unformed(&self) -> bool {
+        self.start > 0 && self.mls.epoch().as_u64() == 0
+    }
+
     /// Takes the new epoch's key and each carried channel's key from it.
     fn keep_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
         self.refresh_epoch_key(provider)?;
@@ -2275,8 +2349,7 @@ impl Group {
         // which are never kept. A replacing group's first epoch holds only
         // its creator and shares its epoch with the group it replaces: it
         // gets no key, so nothing is sealed there.
-        if self.call || !self.mls.is_active() || (self.start > 0 && self.mls.epoch().as_u64() == 0)
-        {
+        if self.call || !self.mls.is_active() || self.unformed() {
             return Ok(());
         }
         let key = self
@@ -2927,10 +3000,9 @@ impl ReaderTracker {
 /// entry and the sealing around it, a keyring always fits a sealed message.
 pub const MAX_KEYRING_KEYS: usize = 800;
 
-/// The most devices that answer a keyring request asked again whose claim
-/// another device holds ([`Device::answers_claimed_request`]): more than
-/// one, so a device offline doesn't leave it unanswered, and never every
-/// reader.
+/// The most devices that answer at once a keyring request asked again whose
+/// claim another device holds ([`Device::answers_claimed_request`]), and
+/// never every reader.
 pub const UNCLAIMED_ANSWERS: usize = 2;
 
 /// The keys of the newest epochs below `before` (none: no bound), at most

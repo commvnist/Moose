@@ -180,6 +180,9 @@ message ChannelGroup {
   // not from the channel moving between groups: with shared groups, only
   // then may this device start a group for the channel.
   bool left_out = 12;
+  // How long this device, connected, has waited for a member to add it to
+  // the channel's group, before it starts the group again.
+  uint64 waited_seconds = 13;
   // Every other kept key, as CarriedChannel.more_keys, whose epoch_keys
   // and more_keys these are written as.
   repeated HeldKey more_keys = 91;

@@ -1,0 +1,476 @@
+//! A server that went back: its database was restored from a backup older
+//! than what this device holds. It then lacks changes it once accepted, and
+//! its groups stand at steps this device left behind, or, so that no step
+//! is given out twice, at steps far ahead. This device gives the changes
+//! back, and takes its groups for lost, so that the slot's group is
+//! started again ([`Engine::outside`]).
+
+use comvoip_core::community::{Hash, entry_hash, sign_vouch};
+use comvoip_core::encryption::Group;
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
+
+use crate::sealed::random_below;
+use crate::{
+    BTreeSet, Candidate, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Pending,
+    decode_entry,
+};
+
+/// The changes are given back after up to this long, at random, so that of
+/// many members connecting at once most find it done.
+const GIVE_BACK_SPREAD_MS: u64 = 3_000;
+/// The waits after answers in a row that put a change off (the server
+/// failing, or still collecting changes).
+const GIVE_BACK_WAITS_MS: [u64; 6] = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
+/// The waits between looks whether another member's app gave this member's
+/// join back.
+const JOIN_WAITS_MS: [u64; 4] = [5_000, 10_000, 30_000, 60_000];
+/// A server moves the steps of its groups on by more than this after a
+/// restore. No device falls this far behind by being away.
+const STEPS_JUMPED: u64 = 1 << 19;
+
+/// What a restored server's older copy means for this community here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Restored {
+    /// Nothing, or nothing any more.
+    #[default]
+    Over,
+    /// Changes are being given back and groups started again: texts wait.
+    SettingUp,
+    /// The server doesn't know this member joined: another member's app has
+    /// to give the join back, as nobody vouches for their own.
+    JoinLost,
+    /// The server has taken other changes than this log holds. Nothing is
+    /// given back or started here, as following the server could undo a
+    /// removal.
+    Differs,
+}
+
+/// How this engine's log and groups compare with the server's.
+#[derive(Default)]
+pub(crate) struct Restoring {
+    told: Restored,
+    /// Changes the server lacks, being given back on this connection.
+    giving: Option<Giving>,
+    /// The server doesn't know this member's join: when to look again.
+    join_at: Option<u64>,
+    /// How often it was looked for.
+    join_looks: usize,
+    differs: bool,
+    /// The slots whose group the server lost, until a group holds this
+    /// device there again.
+    lost: BTreeSet<Id>,
+}
+
+struct Giving {
+    /// The sequence of the next entry to give back.
+    next: u64,
+    /// The first this device doesn't vouch for: what its log gained since
+    /// it connected came from the server.
+    end: u64,
+    /// When it goes; `None` while the answer is awaited.
+    at: Option<u64>,
+    /// Answers in a row that put it off.
+    put_off: usize,
+    /// The server takes the next entry not from this member, and perhaps
+    /// from another, whose app holds it too: only looked for then.
+    left: bool,
+}
+
+impl Restoring {
+    /// What was under way ends with the connection: the next one compares
+    /// the logs afresh.
+    pub(crate) fn disconnected(&mut self) {
+        self.giving = None;
+        self.join_at = None;
+    }
+}
+
+impl Engine {
+    /// The server's log ended at `head` as this device connected: whether
+    /// it went back behind this log, or took other changes.
+    pub(crate) fn compare_heads(&mut self, head: Option<&pb::Head>) {
+        self.restoring.disconnected();
+        self.restoring.differs = false;
+        let (Some(c), Some(head)) = (&self.community, head) else {
+            return;
+        };
+        // A replica lags by design, and a hub the log names elsewhere is
+        // followed there.
+        if self.is_reading()
+            || self.moved_away().is_some()
+            || head.root_hash != c.root_hash.to_vec()
+        {
+            return;
+        }
+        let ours = usize::try_from(head.sequence)
+            .ok()
+            .and_then(|s| self.log.get(s));
+        let Some(ours) = ours else {
+            return;
+        };
+        if entry_hash(ours).as_slice() != head.hash.as_slice() {
+            self.restoring.differs = true;
+        } else if head.sequence < c.head_sequence {
+            self.restoring.giving = Some(Giving {
+                next: head.sequence + 1,
+                end: c.head_sequence + 1,
+                at: Some(self.now_ms + random_below(GIVE_BACK_SPREAD_MS)),
+                put_off: 0,
+                left: false,
+            });
+        }
+    }
+
+    /// Whether the server went back to before this member joined, rather
+    /// than them being removed since. Looks again later then.
+    pub(crate) fn join_lost(&mut self) -> bool {
+        let me = self.identity();
+        let lost = self.restoring.giving.is_some()
+            && self.community.as_ref().is_some_and(|c| c.is_member(&me));
+        if lost {
+            self.restoring.giving = None;
+            let wait = JOIN_WAITS_MS[self.restoring.join_looks.min(JOIN_WAITS_MS.len() - 1)];
+            self.restoring.join_looks += 1;
+            self.restoring.join_at = Some(self.now_ms + wait);
+        }
+        lost
+    }
+
+    /// Looks whether the server knows this member's join by now.
+    pub(crate) fn look_for_join(&mut self) {
+        let after = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        self.request(
+            Pending::LostJoin,
+            Request::GetEntries(pb::GetEntries {
+                after,
+                from_start: false,
+                limit: ENTRIES_PAGE,
+            }),
+        );
+    }
+
+    /// The server still refuses this member.
+    pub(crate) fn join_still_lost(&mut self) {
+        let wait = JOIN_WAITS_MS[self.restoring.join_looks.min(JOIN_WAITS_MS.len() - 1)];
+        self.restoring.join_looks += 1;
+        self.restoring.join_at = Some(self.now_ms + wait);
+    }
+
+    /// The server knows this member again.
+    pub(crate) fn join_found(&mut self, e: pb::Entries) {
+        self.restoring.join_looks = 0;
+        self.compare_heads(e.head.as_ref());
+        self.member = true;
+        self.events.push(Event::SignedIn { member: true });
+        self.ask_names();
+        self.ask_posts();
+        self.entries(e);
+    }
+
+    /// Whether changes are being given back: until that is done, the server
+    /// takes no group and no change built on this log.
+    pub(crate) fn giving_back(&self) -> bool {
+        self.restoring.giving.is_some()
+    }
+
+    /// Whether the server's log holds other changes than this one, so that
+    /// what is built on either is refused by those who follow the other.
+    pub(crate) fn log_differs(&self) -> bool {
+        self.restoring.differs
+    }
+
+    pub(crate) fn found_to_differ(&mut self) {
+        self.restoring.differs = true;
+        self.restoring.giving = None;
+        self.tell_restored();
+    }
+
+    pub(crate) fn restoring_wakeup(&self) -> Option<u64> {
+        let giving = self.restoring.giving.as_ref().and_then(|g| g.at);
+        giving.into_iter().chain(self.restoring.join_at).min()
+    }
+
+    pub(crate) fn restoring_tick(&mut self) {
+        let now = self.now_ms;
+        if !self.signed_in {
+            return;
+        }
+        if self.restoring.join_at.is_some_and(|at| now >= at) {
+            self.restoring.join_at = None;
+            self.look_for_join();
+        }
+        let due = |g: &Giving| g.at.is_some_and(|at| now >= at);
+        if self.restoring.giving.as_ref().is_some_and(due) {
+            self.give_back_next();
+        }
+    }
+
+    /// Gives the server the next change it lacks, vouched for by this
+    /// member, or looks whether another member's app did; with none left,
+    /// goes on as any connection does.
+    fn give_back_next(&mut self) {
+        let Some(giving) = &mut self.restoring.giving else {
+            return;
+        };
+        giving.at = None;
+        if giving.left {
+            return self.fetch_entries();
+        }
+        let sequence = giving.next;
+        let next = usize::try_from(sequence)
+            .ok()
+            .filter(|_| sequence < giving.end)
+            .and_then(|s| self.log.get(s));
+        let (Some(entry), Some(community)) = (next.cloned(), &self.community) else {
+            self.restoring.giving = None;
+            return self.fetch_entries();
+        };
+        let hash: Hash = entry_hash(&entry);
+        let vouch = sign_vouch(&self.keys.identity, community, sequence, hash, self.now);
+        self.request(
+            Pending::GiveBack,
+            Request::SubmitEntry(pb::SubmitEntry {
+                entry: Some(entry),
+                claim_token: String::new(),
+                relay: Some(pb::Relay {
+                    attester: self.keys.identity.public().to_vec(),
+                    attestation: Some(vouch),
+                }),
+                key_packages: None,
+            }),
+        );
+    }
+
+    pub(crate) fn given_back(&mut self) {
+        if let Some(giving) = &mut self.restoring.giving {
+            giving.next += 1;
+            giving.put_off = 0;
+            self.give_back_next();
+        }
+    }
+
+    pub(crate) fn give_back_refused(&mut self, code: ErrorCode) {
+        let Some(giving) = &mut self.restoring.giving else {
+            return;
+        };
+        match code {
+            // Another member's app gave it back first, or the server took
+            // another change there: its log says which.
+            ErrorCode::StaleHead => self.fetch_entries(),
+            // Says nothing of the server's log: this member may be no
+            // member there yet, or may not vouch for this entry.
+            ErrorCode::EntryRefused
+            | ErrorCode::NotPermitted
+            | ErrorCode::NotAMember
+            | ErrorCode::BadSignature
+            | ErrorCode::Malformed
+            | ErrorCode::TooLarge => {
+                giving.left = true;
+                self.put_giving_off();
+            }
+            _ => self.put_giving_off(),
+        }
+    }
+
+    /// Nothing came of the last try: the next is later.
+    fn put_giving_off(&mut self) {
+        if let Some(giving) = &mut self.restoring.giving {
+            let wait = GIVE_BACK_WAITS_MS[giving.put_off.min(GIVE_BACK_WAITS_MS.len() - 1)];
+            giving.put_off += 1;
+            giving.at = Some(self.now_ms + wait);
+        }
+    }
+
+    /// The server didn't say where its log ends: asked again later, if
+    /// giving back goes on from there.
+    pub(crate) fn giving_look_failed(&mut self) {
+        if self
+            .restoring
+            .giving
+            .as_ref()
+            .is_some_and(|g| g.at.is_none())
+        {
+            self.put_giving_off();
+        }
+    }
+
+    /// The server's log ends at `head`, while changes are given back: goes
+    /// on from there. Whether the rest of catching up waits for that.
+    pub(crate) fn give_back_from(&mut self, head: Option<&pb::Head>) -> bool {
+        let Some(giving) = &mut self.restoring.giving else {
+            return false;
+        };
+        let Some(head) = head else {
+            return true;
+        };
+        let ours = usize::try_from(head.sequence)
+            .ok()
+            .and_then(|s| self.log.get(s));
+        if ours.is_none_or(|o| entry_hash(o).as_slice() != head.hash.as_slice()) {
+            self.found_to_differ();
+            return false;
+        }
+        if head.sequence + 1 >= giving.end {
+            self.restoring.giving = None;
+            return false;
+        }
+        if giving.at.is_none() {
+            if head.sequence + 1 > giving.next {
+                giving.next = head.sequence + 1;
+                giving.put_off = 0;
+                giving.left = false;
+                self.give_back_next();
+            } else {
+                self.put_giving_off();
+            }
+        }
+        true
+    }
+
+    /// The server sent `entry`, whose sequence this log holds already or
+    /// goes on from: whether it follows another log.
+    pub(crate) fn other_log(&self, entry: &Signed) -> bool {
+        let Some(e) = decode_entry(entry) else {
+            return false;
+        };
+        let Ok(sequence) = usize::try_from(e.sequence) else {
+            return false;
+        };
+        let own = match (self.log.get(sequence), &e.change) {
+            (Some(own), _) => entry_hash(own) != entry_hash(entry),
+            // A conversation's split is settled by its own rule.
+            (None, Some(Change::HubMove(_))) => false,
+            (None, _) if sequence == self.log.len() => self
+                .log
+                .last()
+                .is_some_and(|last| entry_hash(last).as_slice() != e.previous_hash.as_slice()),
+            _ => false,
+        };
+        own && comvoip_core::community::open_entry(entry).is_ok()
+    }
+
+    /// Whether the server lost the slot's group: `page`, its commits from
+    /// this device's step on, names a step the group is past, or one that
+    /// nobody reached commit by commit.
+    pub(crate) fn group_lost(&self, slot: Id, page: &pb::Commits) -> bool {
+        // A replica is only behind its hub.
+        if self.is_reading() {
+            return false;
+        }
+        let Some(s) = self.slots.get(&slot) else {
+            return false;
+        };
+        let Some(group) = s.group.as_ref().filter(|_| !s.unordered) else {
+            return false;
+        };
+        let at = group.epoch();
+        page.epoch < at
+            || (page.epoch - at >= STEPS_JUMPED && page.commits.iter().all(|c| c.epoch > at))
+    }
+
+    /// Lets go of a group the server lost, keeping its keys. Where another
+    /// device started it again, `candidates` let this one in.
+    pub(crate) fn let_go_of_lost(
+        &mut self,
+        slot: Id,
+        candidates: Vec<Candidate>,
+    ) -> Result<(), ClientError> {
+        let s = self.slots.entry(slot).or_default();
+        s.sent_commit = None;
+        let groups: Vec<Group> = s
+            .group
+            .take()
+            .into_iter()
+            .chain(s.previous.take())
+            .collect();
+        for group in groups {
+            Self::keep_keys(&mut self.channels, &group);
+            group.delete(&self.device)?;
+        }
+        self.unready(slot);
+        self.restoring.lost.insert(slot);
+        self.tell_restored();
+        self.try_welcomes(slot, candidates);
+        Ok(())
+    }
+
+    /// A group holds this device in the slot again.
+    pub(crate) fn lost_no_more(&mut self, slot: Id) {
+        if self.restoring.lost.remove(&slot) {
+            self.tell_restored();
+        }
+    }
+
+    /// Tells the person what a restore means here, if that changed.
+    pub(crate) fn tell_restored(&mut self) {
+        // A slot that ended, or whose channels this member may no longer
+        // read, gets no group back. While the groups are being named
+        // nothing says which slots there are.
+        if self.naming.is_none() {
+            let mut lost = std::mem::take(&mut self.restoring.lost);
+            lost.retain(|&slot| self.slot_channels(slot).iter().any(|&c| self.can_read(c)));
+            self.restoring.lost = lost;
+        }
+        let out = !self.member && !self.removed;
+        let r = &self.restoring;
+        let state = if r.differs {
+            Restored::Differs
+        } else if out && (r.join_at.is_some() || r.join_looks > 0) {
+            Restored::JoinLost
+        } else if r.giving.is_some() || !r.lost.is_empty() {
+            Restored::SettingUp
+        } else {
+            Restored::Over
+        };
+        if state != r.told {
+            self.restoring.told = state;
+            self.events.push(Event::Restored(state));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{T0, engine};
+
+    #[test]
+    fn a_restore_is_over_once_nothing_is_left_to_wait_for() {
+        // Nobody but the server knows that the join was given back.
+        let mut e = engine();
+        e.restoring.join_looks = 2;
+        e.tell_restored();
+        assert_eq!(e.restoring.told, Restored::JoinLost);
+        e.ready(pb::Ready {
+            member: true,
+            ..Default::default()
+        });
+        assert_eq!(e.restoring.told, Restored::Over);
+
+        // A channel deleted, or closed to this member, before its group
+        // was started again.
+        e.restoring.told = Restored::SettingUp;
+        e.restoring.lost.insert(7);
+        e.tell_restored();
+        assert_eq!(e.restoring.told, Restored::Over);
+    }
+
+    #[test]
+    fn nothing_of_a_restore_is_due_while_offline() {
+        let mut e = engine();
+        e.signed_in = true;
+        e.restoring.giving = Some(Giving {
+            next: 1,
+            end: 3,
+            at: Some(T0 + 1_000),
+            put_off: 0,
+            left: false,
+        });
+        e.restoring.join_at = Some(T0 + 1_000);
+        assert_eq!(e.next_wakeup(), Some(T0 + 1_000));
+        e.disconnected();
+        e.tick(T0 + 2_000);
+        let next = e.next_wakeup();
+        assert!(next.is_none_or(|at| at > T0 + 2_000), "{next:?}");
+    }
+}

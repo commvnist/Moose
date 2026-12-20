@@ -918,7 +918,7 @@ impl Newcomers {
         self.dave
             .accept_keyring(&mut self.dave_group, &dave_secret, &delivery, &self.readers)
             .unwrap();
-        self.dave_group.oldest_key_epoch(self.dave_group.name())
+        self.dave_group.keys_unbroken_since(self.dave_group.name())
     }
 }
 
@@ -1013,6 +1013,32 @@ fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() 
         body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
         "before bob"
     );
+}
+
+#[test]
+fn however_many_keys_one_member_makes_up_the_right_one_is_tried_and_held() {
+    for after in [false, true] {
+        let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+        let old_epoch = n.old_epoch;
+        let (secret, ask, request) = n.bob_asks();
+        if after {
+            assert!(n.owner_answers(&secret, &request) >= 1);
+        }
+        for made_up in 1..=20 {
+            n.carol_answers(&secret, &ask, [made_up; 32]);
+        }
+        if !after {
+            assert!(n.owner_answers(&secret, &request) >= 1);
+        }
+        assert_eq!(
+            body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+            "before bob"
+        );
+        assert_eq!(
+            held_keys(&n.bob_group, old_epoch),
+            vec![confirmed(n.owner_group.epoch_keys())[&old_epoch]]
+        );
+    }
 }
 
 #[test]
@@ -3333,6 +3359,61 @@ fn a_group_replacing_another_opens_what_it_sealed_and_counts_its_epochs_on() {
     assert_eq!(body(&new.open(&after).unwrap()), "after");
     // The old group can't open what the new one sealed.
     assert!(old.open(&after).is_err());
+}
+
+#[test]
+fn a_group_replacing_another_seals_only_under_keys_of_its_own() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut old, _) = group_of(&owner, &[&bob], &readers);
+    assert_eq!(old.epoch(), 1);
+
+    // Until its first commit its only key is the replaced group's.
+    let mut new = owner_device.create_group(1, 1, readers.head).unwrap();
+    new.adopt_keys(old.epoch_keys());
+    assert_eq!(
+        owner_device.seal(&new, text("x"), None, 1).unwrap_err(),
+        EncryptionError::NoEpochKey(1)
+    );
+
+    // After it, a key kept for the number it reached is not used either.
+    owner_device
+        .reconcile(&mut new, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    new.merge_own_commit(&owner_device).unwrap();
+    let kept = vec![HeldKey::confirmed(new.epoch(), [0x42; 32])];
+    new.adopt_keys(kept.clone());
+    old.adopt_keys(kept);
+    let sealed = owner_device.seal(&new, text("y"), None, 2).unwrap();
+    assert_eq!(body(&new.open(&sealed).unwrap()), "y");
+    assert!(old.open(&sealed).is_err());
+}
+
+#[test]
+fn older_keys_are_asked_for_from_the_newest_gap_in_those_held() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let (_, mut group, _) = group_of(&owner, &[&bob], &log.readers(channel));
+    let channel = group.name();
+    let now = group.epoch();
+    // Kept from before the group went on without this device.
+    group.carry(channel, 10, now, Vec::new());
+    let kept = |epochs: &[u64]| {
+        epochs
+            .iter()
+            .map(|&e| HeldKey::confirmed(e, [1; 32]))
+            .collect()
+    };
+    group.adopt_channel_keys(channel, kept(&[3, 4, 5, 9]));
+    assert_eq!(group.keys_unbroken_since(channel), Some(9));
+    group.adopt_channel_keys(channel, kept(&[6, 7, 8]));
+    assert_eq!(group.keys_unbroken_since(channel), Some(3));
 }
 
 #[test]
