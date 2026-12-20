@@ -103,6 +103,8 @@ async fn an_account_takes_a_share_of_the_file_space_and_never_the_community_s() 
         .execute(&server.pool)
         .await
         .unwrap();
+    let shares = &server.app.media.shares;
+    shares.read(Duration::ZERO).await.unwrap();
     let (mut late, theirs) = own_conversation(&server, &Person::new(), "late").await;
     let e = create_upload(&mut late, upload(theirs, 1_000)).await;
     assert_eq!(
@@ -121,6 +123,7 @@ async fn an_account_takes_a_share_of_the_file_space_and_never_the_community_s() 
         .execute(&server.pool)
         .await
         .unwrap();
+    shares.read(Duration::ZERO).await.unwrap();
     let e = create_upload(&mut mine, upload(chat, 1_000))
         .await
         .unwrap_err();
@@ -140,22 +143,99 @@ async fn copies_from_one_server_leave_room_for_another_s() {
         c.replicas = false;
     })
     .await;
-    // A conversation copied from b.test, with 400 MB of files: more than
-    // is left free of the 604 MB outside the community for copies.
+    // A conversation copied from b.test, with 340 MB of files: more than
+    // is left free of the 562 MB outside the community for copies.
     sqlx::raw_sql(
         "INSERT INTO spaces (id, creator, kind, landed, replica, moved_from, moved_space)
          VALUES (7, decode(repeat('01', 32), 'hex'), 2, false, true, 'b.test', 7);
          INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
                             read_hash, complete, created_at)
-         VALUES (decode(repeat('07', 16), 'hex'), 7, 1, '\\x02', 400000000, '\\x00', 0,
+         VALUES (decode(repeat('07', 16), 'hex'), 7, 1, '\\x02', 340000000, '\\x00', 0,
                  decode(repeat('00', 32), 'hex'), true, 0);
-         UPDATE media_usage SET bytes = 400000000",
+         UPDATE media_usage SET bytes = 340000000",
     )
     .execute(&server.pool)
     .await
     .unwrap();
-    assert!(!server.app.media.takes_copies("b.test", 0).await.unwrap());
-    assert!(server.app.media.takes_copies("c.test", 0).await.unwrap());
+    let media = &server.app.media;
+    media.shares.read(Duration::ZERO).await.unwrap();
+    assert!(!media.takes_copies("b.test", None, 0).await.unwrap());
+    assert!(media.takes_copies("c.test", None, 0).await.unwrap());
+    // For a member of the community, they may use what is kept for members.
+    let member = Person::new().id();
+    let for_member = media.takes_copies("b.test", Some(&member), 0);
+    assert!(for_member.await.unwrap());
+}
+
+/// A server whose conversations held more than their part of the cap when
+/// the parts came goes on taking files for a month, then no more.
+#[tokio::test]
+async fn files_over_their_part_before_there_was_one_are_refused_a_month_later() {
+    let (mut server, _, _community) = founded_with(|c| c.media_max_gb = 1).await;
+    let db = server.pool.clone();
+    let someone = Person::new();
+    let (mut client, chat) = own_conversation(&server, &someone, "someone").await;
+    sqlx::query(
+        "WITH sent AS (
+             INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+             VALUES ($1, $2, '\\x01', 1, '\\x02', 1700000000, false) RETURNING id)
+         INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                            read_hash, complete, created_at, attached_at, message)
+         SELECT decode(repeat('07', 16), 'hex'), $1, $2, $3, 900000000, '\\x00', 1,
+                decode(repeat('00', 32), 'hex'), true, 0, 1, id FROM sent",
+    )
+    .bind(client.space as i64)
+    .bind(chat as i64)
+    .bind(someone.id().as_bytes().as_slice())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE media_usage SET bytes = 900000000")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.app.media.shares.read(Duration::ZERO).await.unwrap();
+    create_upload(&mut client, upload(chat, 10_000_000))
+        .await
+        .unwrap();
+    // Of what is left now, nobody takes more than a share.
+    let e = create_upload(&mut client, upload(chat, 40_000_000)).await;
+    assert!(e.unwrap_err().message.starts_with("You've used your share"));
+
+    let space = client.space;
+    let month_ago = comvoip_server::gateway::now_seconds() - 31 * 24 * 3600;
+    let since = server.app.config.media_dir.join(".parts-since");
+    assert!(since.exists());
+    stop(&mut server);
+    let server = TestServer::start_configured(db, |c| {
+        c.media_max_gb = 1;
+        std::fs::write(c.media_dir.join(".parts-since"), month_ago.to_string()).unwrap();
+    })
+    .await;
+    let (mut client, _) = Client::login(&server, &someone).await;
+    client.open_space(space).await.unwrap();
+    let e = create_upload(&mut client, upload(chat, 1_000)).await;
+    assert_eq!(
+        e.unwrap_err().message,
+        "This server is out of space for files."
+    );
+}
+
+#[tokio::test]
+async fn an_upload_takes_more_of_the_hour_s_allowance_as_space_runs_out() {
+    let (server, owner, mut community) = founded_with(|c| c.media_max_gb = 20).await;
+    let general = channel(&owner, &mut community).await;
+    let file = || upload(general, 20_000_000);
+    for used in [0, 19_900_000_000_i64] {
+        sqlx::query("UPDATE media_usage SET bytes = $1")
+            .bind(used)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        create_upload(&mut community, file()).await.unwrap();
+    }
+    let e = create_upload(&mut community, file()).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::RateLimited);
 }
 
 // -- Pushes -----------------------------------------------------------------

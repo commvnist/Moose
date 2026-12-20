@@ -165,6 +165,16 @@ server is out of space for files, and text keeps working. To allow more
 (after adding disk space, say), raise it in `.env` and run the update
 command; the installer keeps the value you set.
 
+A quarter of the cap is kept for your community's channels, and a quarter
+of the rest for your members' conversations. Files in conversations are
+refused once their part is full. Raise the cap if your people mostly write
+each other directly. Of what is left, no one person or other server takes
+more than a share. If your conversations already held more than their
+part when you updated to 0.7, their files are still taken for 30 days,
+and the log says each day how many are left. In the last quarter of the
+cap, the 1 GB of files each person may start an hour shrinks as space
+runs out.
+
 ## Notifications
 
 Members turn notifications on in the app's Settings. With the app closed,

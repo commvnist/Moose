@@ -378,7 +378,10 @@ pub(crate) async fn start(
         ));
     }
     refused_lately(app, &from, space, REFUSAL_KEPT_SECONDS).await?;
-    if !app.media.takes_copies(&from.to_string(), 0).await? {
+    let member = app.community.is_member(&session.identity).await;
+    let charged = member.then_some(&session.identity);
+    let from_there = from.to_string();
+    if !app.media.takes_copies(&from_there, charged, 0).await? {
         return Err(refused(
             ErrorCode::Unavailable,
             "This server has no room for more conversations from that server.",
@@ -390,7 +393,7 @@ pub(crate) async fn start(
     // only once it is). Without one, the asker's app asks again in a few
     // seconds, as while a copy runs.
     let asker = session.identity.as_bytes().as_slice();
-    let known = app.community.is_member(&session.identity).await || has_account(app, asker).await?;
+    let known = member || has_account(app, asker).await?;
     let waits = Asked {
         id: 0,
         stage: Stage::Copying,
@@ -744,7 +747,7 @@ async fn current(
         Stage::Landed
     } else {
         resume(app, id).await?;
-        if copied && (replica || !lacks_now(app, id).await?) {
+        if copied && (replica || !lacks_now(app, id, from).await?) {
             Stage::Ready
         } else {
             Stage::Copying
@@ -753,9 +756,9 @@ async fn current(
     Ok(Some(Asked { id, stage }))
 }
 
-/// Whether copy `id` lacks files, refused where this server can't take
-/// them as it is.
-async fn lacks_now(app: &App, id: u64) -> Result<bool, Failure> {
+/// Whether `id`, a copy from `from`, lacks files, refused where this server
+/// can't take them as it is.
+async fn lacks_now(app: &App, id: u64, from: &Host) -> Result<bool, Failure> {
     let lacking = app.media.lacking(id).await;
     let (files, bytes, largest) = lacking.map_err(ServerError::from)?;
     if files == 0 {
@@ -764,7 +767,14 @@ async fn lacks_now(app: &App, id: u64) -> Result<bool, Failure> {
     if largest > app.media.max_sealed() {
         return Err(refused(ErrorCode::NotPermitted, FILE_TOO_LARGE));
     }
-    if !app.media.has_room(bytes).await.map_err(ServerError::from)? {
+    let charged = charged_member(app, id).await?;
+    let from = from.to_string();
+    if !app.media.has_room(bytes).await.map_err(ServerError::from)?
+        || !app
+            .media
+            .takes_copies(&from, charged.as_ref(), bytes)
+            .await?
+    {
         return Err(refused(ErrorCode::Unavailable, OUT_OF_SPACE));
     }
     Ok(true)
@@ -2005,7 +2015,7 @@ async fn fetch_file(
     }
     let given_way = given_way(app, source, blob).await?;
     // One passing from a space here takes no room.
-    if given_way.is_none() && !takes(app, source, blob.size, named).await? {
+    if given_way.is_none() && !takes_file(app, source, blob.size, named).await? {
         return Ok(Some(Lack::Here(OUT_OF_SPACE)));
     }
     let hex: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
@@ -2041,14 +2051,6 @@ async fn fetch_file(
         CopiedFile::Stored | CopiedFile::NotMissing => None,
         CopiedFile::NoRoom => Some(Lack::Here(OUT_OF_SPACE)),
     })
-}
-
-/// Whether there is room now for `size` more bytes of `source`'s files: in
-/// the cap, and unless the conversation's move names this server (`named`:
-/// its old hub deletes what it has), within its hub's share.
-async fn takes(app: &App, source: &Source, size: u64, named: bool) -> Result<bool, ServerError> {
-    let from = source.from.to_string();
-    Ok(app.media.has_room(size).await? && (named || app.media.takes_copies(&from, size).await?))
 }
 
 /// The space here file `blob` may pass from once its bytes came: the one
@@ -2112,6 +2114,39 @@ pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
         }
     }
     Ok(())
+}
+
+/// The member of this server's community copy `id` is charged to, if one is.
+async fn charged_member(app: &App, id: u64) -> Result<Option<PublicKey>, ServerError> {
+    let account: Option<Vec<u8>> = sqlx::query_scalar("SELECT creator FROM spaces WHERE id = $1")
+        .bind(i(id))
+        .fetch_optional(&app.pool)
+        .await?;
+    let Some(account) = account.and_then(|a| PublicKey::from_bytes(&a).ok()) else {
+        return Ok(None);
+    };
+    let member = app.community.is_member(&account).await;
+    Ok(member.then_some(account))
+}
+
+/// Counts a file of `size` bytes as held by copy `source`, if this server
+/// has room for it now. Once its move names this server (`named`), its old
+/// hub deletes what it has: only the cap holds then.
+async fn takes_file(
+    app: &App,
+    source: &Source,
+    size: u64,
+    named: bool,
+) -> Result<bool, ServerError> {
+    if !app.media.has_room(size).await? {
+        return Ok(false);
+    }
+    if named {
+        return Ok(true);
+    }
+    let charged = charged_member(app, source.id).await?;
+    let from = source.from.to_string();
+    app.media.take_copy(&from, charged.as_ref(), size).await
 }
 
 /// Replaces the copy's attestations with those the old hub holds that

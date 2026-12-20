@@ -38,7 +38,8 @@ use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
 use crate::identity::Session;
-use crate::limits::{Episodes, Limiter};
+use crate::limits::Limiter;
+use crate::shares::{Holder, NoRoom, Shares};
 
 /// Files a message may carry.
 pub const MAX_ATTACHMENTS: usize = 10;
@@ -55,26 +56,6 @@ pub const ATTACH_WITHIN_SECONDS: u64 = 23 * 3600;
 /// small: 1 GiB.
 const ALLOWANCE_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// The part of the cap files outside this server's community leave to it:
-/// a quarter, so an owner whose people mostly write each other directly
-/// still has most of the cap for that.
-const COMMUNITY_PART: u64 = 4;
-/// The part of the rest kept for members of the community, so accounts
-/// anyone may open, or another server's copies, never leave them nothing
-/// for their conversations: a quarter.
-const MEMBERS_PART: u64 = 4;
-/// What one member of the community may hold outside it, as a multiple of
-/// what is free there then: one alone up to four fifths of it, two up to
-/// 4/9 each.
-const MEMBER_HOLDS: f64 = 4.0;
-/// The same for someone who isn't a member (anyone who signed up, or a
-/// contact from another server), of what isn't kept for members: a fifth
-/// alone, 2 GB at the default cap, and twenty such accounts together leave
-/// a sixth.
-const OTHER_HOLDS: f64 = 0.25;
-/// As `OTHER_HOLDS`, for all copies of conversations from one other server,
-/// which may be the home of many people here: half alone.
-const SERVER_HOLDS: f64 = 1.0;
 /// The owner is told once the files fill this much of the cap, and again
 /// only after they filled less than `QUIET_AGAIN` of it.
 const NEARLY_FULL: f64 = 0.8;
@@ -104,38 +85,15 @@ pub struct Media {
     cap: u64,
     /// Upload bytes each identity may still start, per process.
     allowance: Limiter<PublicKey>,
+    /// What one holds at most, refilled each hour.
+    per_hour: f64,
     /// This server's alone, the same in each of its processes
     /// ([`Media::beside`]).
     secret: [u8; 32],
-    /// Who was refused for holding their share, so the owner is told once.
-    refused: Episodes<String>,
+    /// What files outside the community may take of the cap.
+    pub shares: Arc<Shares>,
     /// Whether the owner was told that the cap is nearly full.
     nearly_full: AtomicBool,
-}
-
-/// Whose files outside the community are counted together.
-enum Holder<'a> {
-    /// What this person uploaded; whether they are in the community.
-    Person(&'a PublicKey, bool),
-    /// The files in copies from this server, as it sent them.
-    Server(&'a str),
-}
-
-impl std::fmt::Display for Holder<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Person(p, _) => write!(f, "person {}", hex(p.as_bytes())),
-            Self::Server(s) => write!(f, "server {s}"),
-        }
-    }
-}
-
-/// Why a file outside the community isn't taken.
-enum NoRoom {
-    /// Everything there is used.
-    Full,
-    /// The holder's share is.
-    Share,
 }
 
 /// What [`Media::note_missing`] did with a file.
@@ -194,7 +152,7 @@ pub(crate) fn blob_id(hex: &str) -> Option<[u8; 16]> {
     Some(id)
 }
 
-fn hex(id: &[u8]) -> String {
+pub(crate) fn hex(id: &[u8]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -270,6 +228,7 @@ impl Media {
                 dir.display()
             )));
         }
+        let shares = Shares::new(pool.clone(), &dir, cap).await?;
         let per_hour = ALLOWANCE_BYTES.max(2.0 * max_sealed as f64);
         Ok(Self {
             pool,
@@ -279,7 +238,8 @@ impl Media {
             cap,
             secret,
             allowance: Limiter::new(per_hour / 3600.0, per_hour),
-            refused: Episodes::default(),
+            per_hour,
+            shares,
             nearly_full: AtomicBool::new(false),
         })
     }
@@ -313,95 +273,28 @@ impl Media {
             .is_ok()
     }
 
-    /// Whether `size` more bytes outside the community fit beside what is
-    /// there, and within what `holder` may hold of it. Read without the
-    /// `media_usage` row's lock, which would make every upload wait for the
-    /// sum: uploads started at the same moment may pass together, within
-    /// the hourly allowance and the uploads a person may have waiting.
-    async fn room_outside(
+    /// Whether `size` more bytes of copies from `from` fit within the share
+    /// they may hold; `account` is the member of the community the copy is
+    /// charged to, if one is.
+    pub async fn takes_copies(
         &self,
-        holder: Holder<'_>,
+        from: &str,
+        account: Option<&PublicKey>,
         size: u64,
-    ) -> Result<Result<(), NoRoom>, ServerError> {
-        let mut cap = self.cap - self.cap / COMMUNITY_PART;
-        if !matches!(holder, Holder::Person(_, true)) {
-            cap -= cap / MEMBERS_PART;
-        }
-        let holds = match holder {
-            Holder::Person(_, true) => MEMBER_HOLDS,
-            Holder::Person(_, false) => OTHER_HOLDS,
-            Holder::Server(_) => SERVER_HOLDS,
-        };
-        // Most uploads stop here: were every file here this holder's, they
-        // would still be within their share.
-        let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
-            .fetch_one(&self.pool)
-            .await?;
-        // What would stay free, of the cap too: the community may have
-        // filled more than the part kept for it.
-        let free = |all: u64| {
-            cap.saturating_sub(all)
-                .min(self.cap.saturating_sub(used as u64))
-                .checked_sub(size)
-        };
-        let fits = |own: u64, all: u64| {
-            free(all).is_some_and(|free| own.saturating_add(size) as f64 <= free as f64 * holds)
-        };
-        if fits(used as u64, used as u64) {
-            return Ok(Ok(()));
-        }
-        // A copied file never had an upload token; who the other server
-        // says uploaded it is only its word.
-        let (person, server) = match &holder {
-            Holder::Person(p, _) => (Some(p.as_bytes().as_slice()), None),
-            Holder::Server(s) => (None, Some(*s)),
-        };
-        let (own, all): (i64, i64) = sqlx::query_as(
-            "SELECT coalesce(sum(b.size) FILTER (WHERE
-                 (b.token_expires <> 0 AND b.uploader = $1)
-                 OR (b.token_expires = 0 AND s.moved_from = $2)), 0)::bigint,
-               coalesce(sum(b.size), 0)::bigint
-             FROM blobs b LEFT JOIN spaces s ON s.id = b.space
-             WHERE b.space <> 0 AND NOT b.removed AND NOT b.doomed",
-        )
-        .bind(person)
-        .bind(server)
-        .fetch_one(&self.pool)
-        .await?;
-        if fits(own as u64, all as u64) {
-            return Ok(Ok(()));
-        }
-        let full = free(all as u64).is_none();
-        let whose = if full {
-            String::new()
-        } else {
-            holder.to_string()
-        };
-        if self.refused.first(whose.clone(), Instant::now()) {
-            if full {
-                tracing::warn!(
-                    used = all,
-                    of = cap,
-                    "files outside the community are refused: the media cap (COMVOIP_MEDIA_MAX_GB) has no room left for them beside what is kept for the community and its members"
-                );
-            } else {
-                tracing::warn!(
-                    holder = whose,
-                    holds = own,
-                    used = all,
-                    of = cap,
-                    "files outside the community are refused for one holder, who has their share of what is left; raise COMVOIP_MEDIA_MAX_GB for more room"
-                );
-            }
-        }
-        Ok(Err(if full { NoRoom::Full } else { NoRoom::Share }))
+    ) -> Result<bool, ServerError> {
+        let from = Holder::Server(from, account);
+        self.shares.fit(&from, size).await
     }
 
-    /// Whether `size` more bytes of copies from `from` fit within the share
-    /// they may hold.
-    pub async fn takes_copies(&self, from: &str, size: u64) -> Result<bool, ServerError> {
-        let from = Holder::Server(from);
-        Ok(self.room_outside(from, size).await?.is_ok())
+    /// As [`Media::takes_copies`], and counts them as held there.
+    pub async fn take_copy(
+        &self,
+        from: &str,
+        account: Option<&PublicKey>,
+        size: u64,
+    ) -> Result<bool, ServerError> {
+        let from = Holder::Server(from, account);
+        Ok(self.shares.take(&from, size).await?.is_ok())
     }
 
     /// Tells the owner, once, that `used` bytes nearly fill the cap.
@@ -478,7 +371,7 @@ impl Media {
             && community.space() != 0
         {
             let holder = Holder::Person(&session.identity, member);
-            if let Err(no) = self.room_outside(holder, c.size).await? {
+            if let Err(no) = self.shares.take(&holder, c.size).await? {
                 let why = match no {
                     NoRoom::Full => OUT_OF_SPACE,
                     NoRoom::Share => SHARE_USED,
@@ -528,7 +421,11 @@ impl Media {
         }
         if let Uploader::Signed(session) = who {
             self.allowance
-                .take_amount(&session.identity, std::time::Instant::now(), c.size as f64)
+                .take_amount(
+                    &session.identity,
+                    Instant::now(),
+                    self.costs(c.size, used as u64),
+                )
                 .map_err(|wait| {
                     ApiError::new(
                         ErrorCode::RateLimited,
@@ -570,6 +467,15 @@ impl Media {
             token,
             attach_secret,
         })
+    }
+
+    /// What an upload of `size` takes of an allowance: more as the cap's
+    /// last quarter fills, so that no one fills it by themselves in hours,
+    /// but never more than a whole one.
+    fn costs(&self, size: u64, used: u64) -> f64 {
+        let last = self.cap as f64 / 4.0;
+        let free = self.cap.saturating_sub(used).max(1) as f64;
+        (size as f64 * (last / free).max(1.0)).min(self.per_hour)
     }
 
     fn too_large(&self) -> ApiError {
@@ -1091,8 +997,8 @@ impl Media {
         .map(|_| ())
     }
 
-    /// Whether there is room for a file of `size` now; [`Media::store_copy`]
-    /// decides.
+    /// Whether the cap has room for a file of `size` now;
+    /// [`Media::store_copy`] decides.
     pub async fn has_room(&self, size: u64) -> Result<bool, sqlx::Error> {
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
             .fetch_one(&self.pool)

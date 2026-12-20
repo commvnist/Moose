@@ -37,6 +37,7 @@ pub mod reports;
 pub mod requests;
 pub mod sealed;
 pub mod servers;
+pub mod shares;
 pub mod spaces;
 pub mod tickets;
 mod turns;
@@ -700,6 +701,7 @@ pub async fn serve(
     let expiring = app.clone();
     let expiry = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let mut told: Option<std::time::Instant> = None;
         loop {
             tick.tick().await;
             if let Err(e) = expiring.community.expire().await {
@@ -752,6 +754,12 @@ pub async fn serve(
             }
             if let Err(e) = forget_unlisted(&expiring).await {
                 tracing::warn!(error = %e, "identity documents and report keys nobody here lists are kept, since a conversation here couldn't be read or they couldn't be deleted; retrying in an hour");
+            }
+            if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 3600)) {
+                told = Some(std::time::Instant::now());
+                if let Err(e) = expiring.media.shares.tell().await {
+                    tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
+                }
             }
         }
     });

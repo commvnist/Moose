@@ -550,7 +550,9 @@ async fn a_replica_that_lacks_a_file_takes_no_move_before_it_has_it() {
     let mut chat = conversation(a, pb::SpaceKind::Group).await;
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
     let at_b = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
-    sqlx::query("UPDATE media_usage SET bytes = 1::bigint << 50")
+    // Its 4 bytes fit in the cap, but not in what one server's copies may
+    // take of the 6 bytes left.
+    sqlx::query("UPDATE media_usage SET bytes = 19999999994")
         .execute(&b.pool)
         .await
         .unwrap();
