@@ -2690,27 +2690,17 @@ async fn a_move_proof_is_refused_unless_a_member_signed_it_for_this_name_just_no
     let http = Http::new(&server);
     let bob = Person::new();
     let current = alice.document(1, vec![]);
-    let at = now();
+    let bobs = bob.document(1, vec![]);
+    // Each is signed as it is sent: a slow run must not age it.
     let cases = [
-        (
-            "a non-member",
-            move_proof(&bob, &bob.document(1, vec![]), "alice", at),
-        ),
-        (
-            "another identity's signature",
-            move_proof(&bob, &current, "alice", at),
-        ),
-        ("another name", move_proof(&alice, &current, "alicia", at)),
-        (
-            "over 5 minutes old",
-            move_proof(&alice, &current, "alice", at - 301),
-        ),
-        (
-            "over 5 minutes ahead",
-            move_proof(&alice, &current, "alice", at + 301),
-        ),
+        ("a non-member", &bob, &bobs, "alice", 0),
+        ("another identity's signature", &bob, &current, "alice", 0),
+        ("another name", &alice, &current, "alicia", 0),
+        ("over 5 minutes old", &alice, &current, "alice", -301),
+        ("over 5 minutes ahead", &alice, &current, "alice", 330),
     ];
-    for (case, admission) in cases {
+    for (case, signer, document, name, off) in cases {
+        let admission = move_proof(signer, document, name, now().saturating_add_signed(off));
         let refused = password_register_start(&http, "alice", "pw", admission).await;
         let refused = refused.err().unwrap_or_else(|| panic!("{case}: started"));
         assert_eq!(
@@ -2720,13 +2710,13 @@ async fn a_move_proof_is_refused_unless_a_member_signed_it_for_this_name_just_no
         );
     }
 
-    // A proof made just under 5 minutes ago starts; a finish whose
+    // A proof made under 5 minutes ago starts; a finish whose
     // document is another identity's makes nothing.
     let (started, state) = password_register_start(
         &http,
         "alice",
         "pw",
-        move_proof(&alice, &current, "alice", at - 295),
+        move_proof(&alice, &current, "alice", now() - 270),
     )
     .await
     .unwrap();
@@ -2953,6 +2943,30 @@ async fn a_sign_in_is_checked_against_a_document_stored_while_it_ran() {
         (served.version, served.recovery.sign_key.to_vec()),
         (2, new_recovery.public().sign_key)
     );
+}
+
+#[tokio::test]
+async fn a_member_without_an_account_signs_in_by_the_recovery_key_they_joined_with() {
+    let (server, _owner, _client) = founded_with_invite(b"welcome", 0).await;
+    let alice = Person::new();
+    // Signing in before joining stores a document naming another recovery
+    // key than the one the community's log then holds.
+    let before = document_listing(&alice, "alice@elsewhere.example", 1, &[], &alice.recovery);
+    let (mut client, signed_in) = Client::login_with(&server, &alice, before).await;
+    signed_in.unwrap();
+    let joined = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::from_seed(&alice.device.to_seed()),
+        recovery: RecoveryKey::generate(),
+    };
+    let entry = client
+        .entry(&joined.identity, join(&joined, b"welcome"))
+        .await;
+    client.submit(entry).await.unwrap();
+
+    let newer = document_listing(&joined, "alice@elsewhere.example", 9, &[], &joined.recovery);
+    let (_, signed_in) = Client::login_with(&server, &joined, newer).await;
+    signed_in.unwrap();
 }
 
 #[tokio::test]
