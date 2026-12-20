@@ -1,0 +1,901 @@
+// Your own settings: one frame with a list of sections, opened from your
+// name at the sidebar's foot and, on a phone, from your picture in the top
+// bar.
+
+import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { WorkerError } from "./client";
+import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
+import { CopyIcon, TrashIcon } from "./icons";
+import { ShortcutsList } from "./Keyboard";
+import { originOf, serverName } from "./links";
+import { Setting } from "./Manage";
+import { CustomEmojiSettings } from "./MessageParts";
+import { NotificationSettings } from "./notify";
+import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
+import { passwordProblem } from "./password";
+import { PasswordHint } from "./PasswordHint";
+import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
+import { NewRecoveryKey, ProfileSettings } from "./profiles";
+import type { HomeScreen, LockState, Screen, ServerTab } from "./protocol";
+import { client, profiles } from "./session";
+import { play, setSoundSettings, useSoundSettings } from "./sounds";
+import { ask } from "./ui/ask";
+import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice, say } from "./ui/Notice";
+import { SettingsSurface, type Section } from "./ui/SettingsSurface";
+import { Choice, VoiceSettingsSection } from "./VoiceSettings";
+
+/// Told when this device's lock settings change, so the idle lock reads
+/// them again.
+export const LOCK_CHANGED = "comvoip-lock-changed";
+
+type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "emoji" | "shortcuts";
+
+/// Where the settings are open: at a section, at none yet (null), or not.
+let openAt: Name | null | undefined;
+const listeners = new Set<() => void>();
+const put = (next: typeof openAt) => {
+  openAt = next;
+  for (const listener of listeners) listener();
+};
+
+/// Opens your settings, from wherever this is called, at `section` if named.
+export function openSettings(section: Name | null = null) {
+  put(section);
+}
+
+/// Shown while `openSettings` has them open; once, beside the app's pages,
+/// so they stay when a pane is hidden.
+export function OwnSettings({ screen }: { screen: Screen }) {
+  const at = useSyncExternalStore(
+    (changed) => {
+      listeners.add(changed);
+      return () => {
+        listeners.delete(changed);
+      };
+    },
+    () => openAt,
+  );
+  if (at === undefined) return null;
+  const { home } = screen;
+  const ofHome = (body: (home: HomeScreen) => ReactNode) =>
+    home ? body(home) : <p className="muted">This shows once your home server can be reached.</p>;
+  const sections: Section[] = [
+    {
+      id: "profile",
+      name: "Profile",
+      body: ofHome((h) => <ProfileSettings client={client} profiles={profiles} address={h.address} displayName={h.displayName} />),
+    },
+    { id: "account", name: "Account", body: ofHome((h) => <AccountSettings home={h} screen={screen} />) },
+    {
+      id: "devices",
+      name: "Devices",
+      body: (
+        <>
+          {ofHome((h) => (
+            <Devices home={h} />
+          ))}
+          <DeviceLock />
+        </>
+      ),
+    },
+    { id: "appearance", name: "Appearance", body: <Appearance /> },
+    {
+      id: "notifications",
+      name: "Notifications",
+      body: (
+        <>
+          <NotificationSettings client={client} />
+          <Sounds />
+        </>
+      ),
+    },
+    { id: "voice", name: "Voice and video", body: <VoiceSettingsSection /> },
+    ...(home || canPreview ? [{ id: "messages", name: "Messages", body: <Messages home={home} /> }] : []),
+    { id: "emoji", name: "Emoji", body: <CustomEmojiSettings /> },
+    // Not where there are no keys to press.
+    ...(matchMedia("(any-pointer: fine)").matches ? [{ id: "shortcuts", name: "Shortcuts", body: <ShortcutsList /> }] : []),
+  ];
+  return <SettingsSurface title="Settings" sections={sections} start={at} onClose={() => put(undefined)} />;
+}
+
+/// Runs what a button asks for, one at a time, and keeps what went wrong.
+function useRun() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function run(action: () => Promise<unknown>) {
+    setError(null);
+    setBusy(true);
+    try {
+      await action();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return { busy, error, run };
+}
+
+// -- Account --------------------------------------------------------------------
+
+function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
+  const [open, setOpen] = useState<"recovery" | "keys" | "move" | null>(null);
+  const [copied, setCopied] = useState(false);
+  const close = () => setOpen(null);
+  return (
+    <>
+      <Setting name="Your address" about={home.address}>
+        <button
+          type="button"
+          aria-label="Copy your address"
+          onClick={async () => {
+            await navigator.clipboard?.writeText(home.address).catch(() => undefined);
+            setCopied(true);
+          }}
+        >
+          <CopyIcon size={16} />
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </Setting>
+      <p className="muted">Friends add you with it. Its server keeps your sign-in and your saved lists.</p>
+      <h4 className="dialog-section">Keys</h4>
+      <Setting name="Recovery key" about="Locks out a lost device that someone else may be using.">
+        <button type="button" aria-label="Replace recovery key…" onClick={() => setOpen("recovery")}>
+          Replace…
+        </button>
+      </Setting>
+      <Setting name="Account keys" about="Change them if someone may have copied a device's files.">
+        <button type="button" aria-label="Change keys…" onClick={() => setOpen("keys")}>
+          Change…
+        </button>
+      </Setting>
+      <h4 className="dialog-section">Home server</h4>
+      <Setting name="Move home" about="Take your account to another server you're a member of.">
+        <button type="button" aria-label="Move home…" onClick={() => setOpen("move")}>
+          Move…
+        </button>
+      </Setting>
+      {open === "recovery" && <NewRecoveryKey client={client} holdsCurrent={screen.recovery != null} onClose={close} />}
+      {open === "keys" && <ChangeKeys onClose={close} />}
+      {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
+    </>
+  );
+}
+
+/// Starts a move to the server at `host` from this page: opens its page,
+/// and once that page says it is ready, hands this worker one end of a
+/// channel and that page the other, for the identity to cross. Returns
+/// false when the browser blocked the window.
+function startMove(host: string): boolean {
+  const origin = originOf(host);
+  const opened = window.open(`${origin}/move`, "_blank");
+  if (!opened) return false;
+  const listener = (event: MessageEvent<{ type?: string }>) => {
+    if (event.source !== opened || event.origin !== origin || event.data?.type !== "comvoip-move-ready") return;
+    window.removeEventListener("message", listener);
+    const channel = new MessageChannel();
+    void client.request({ op: "moveHandover", port: channel.port1 }, [channel.port1]);
+    opened.postMessage({ type: "comvoip-move" }, origin, [channel.port2]);
+  };
+  window.addEventListener("message", listener);
+  return true;
+}
+
+/// Moving this account to another server whose community it belongs to.
+function MoveHome({ address, servers, onClose }: { address: string; servers: ServerTab[]; onClose: () => void }) {
+  const [error, setError] = useState<string | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
+  const [from] = useState(address);
+  // The identity goes only to a server whose community this account is
+  // known to be in: that server checks membership only once it holds it.
+  const others = servers.filter((s) => s.host !== location.host && s.member);
+  function moveTo(host: string) {
+    setError(null);
+    if (!startMove(host)) {
+      setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
+      return;
+    }
+    setOpened(host);
+  }
+  if (address !== from) {
+    return (
+      <Dialog title="Move home" onClose={onClose}>
+        <p role="status">Your account moved. It's {address} now.</p>
+        <FormEnd action="Done" onAction={onClose} />
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog title="Move home" onClose={onClose}>
+      {opened ? (
+        <div className="stack">
+          <p role="status">Finish in the window that opened: choose how you'll sign in at {serverName(opened)}.</p>
+          <FormEnd action="Done" onAction={onClose} />
+        </div>
+      ) : (
+        <div className="stack">
+          <p className="muted">
+            Your account moves to a server whose community you're a member of. Your friends, servers and conversations
+            come along, and your devices follow.
+          </p>
+          {others.length === 0 ? (
+            <p>Join the community of the server you want as your home first, from its invite link.</p>
+          ) : (
+            <ul className="people">
+              {others.map((s) => (
+                <li key={s.host}>
+                  <span className="who">
+                    <strong>{s.name ?? serverName(s.host)}</strong>
+                    <small className="muted">{serverName(s.host)}</small>
+                  </span>
+                  <button type="button" onClick={() => moveTo(s.host)}>
+                    Make this my home
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {others.length === 0 && <FormEnd action="Done" onAction={onClose} />}
+        </div>
+      )}
+      {error && (
+        <Notice kind="error">{error}</Notice>
+      )}
+    </Dialog>
+  );
+}
+
+/// Locks out every other device, for one that may be in someone else's
+/// hands: new keys, a new passkey or password in place of every old one.
+function ChangeKeys({ onClose }: { onClose: () => void }) {
+  const [recovery, setRecovery] = useState("");
+  const [password, setPassword] = useState("");
+  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
+  const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
+      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
+      .catch((e: Error) => setError(e.message));
+  }, []);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!needs) return;
+    setError(null);
+    const problem = needs.password ? await passwordProblem(password, needs.names) : null;
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    setStage("working");
+    try {
+      const options = await client.request<Parameters<typeof makePasskey>[0] | null>({
+        op: "changeKeysStart",
+        recovery,
+        passkey: needs.passkey,
+        password: needs.password ? password : null,
+      });
+      let passkey = null;
+      if (needs.passkey && options) {
+        setStage("passkey");
+        passkey = await makePasskey(options);
+        setStage("working");
+      }
+      await client.request({ op: "changeKeysFinish", passkey });
+      onClose();
+      say("Your keys were changed. Every other device was signed out and deletes what it kept.");
+    } catch (e) {
+      setStage("form");
+      if (e instanceof NoPrf) {
+        // A password replaces the passkey this browser can't use.
+        setNeeds({ ...needs, password: true, passkey: false });
+        setError("Your browser's passkeys can't protect an encrypted account here. Choose a password instead.");
+      } else if (e instanceof Cancelled) {
+        setError("The passkey prompt was closed. Try again.");
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  const busy = stage !== "form";
+  return (
+    <Dialog title="Change keys" onClose={onClose}>
+      <form onSubmit={submit} className="stack">
+        <p>
+          If a device you no longer have may be in someone else's hands, change your keys. Every other device is
+          signed out and deletes what it kept, and your old passkeys and password stop working: you make new ones now.
+        </p>
+        {needs?.passkey && (
+          <p className="muted">
+            If your passkeys sync through an account someone else could open, such as a keychain on a stolen phone,
+            secure that account too: it will hold your new passkey as well.
+          </p>
+        )}
+        <label>
+          <span>Recovery key</span>
+          <input
+            value={recovery}
+            onChange={(e) => setRecovery(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
+            autoFocus data-autofocus
+          />
+          <small className="muted">
+            You need your recovery key to change keys. Without it, remove the device and change your passkey
+            provider's and password's own security.
+          </small>
+        </label>
+        {needs?.password && (
+          <label>
+            <span>New password</span>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="At least 12 characters"
+              autoComplete="new-password"
+              aria-describedby="changed-password-hint"
+              disabled={busy}
+            />
+            <PasswordHint id="changed-password-hint" password={password} names={needs.names} />
+          </label>
+        )}
+        {error && (
+          <Notice kind="error">{error}</Notice>
+        )}
+        <FormEnd
+          action="Change keys"
+          busy={stage === "passkey" ? "Waiting for your passkey…" : stage === "working" ? "Changing keys…" : busy && "Change keys"}
+          disabled={!needs || !recovery.trim()}
+          onCancel={onClose}
+        />
+      </form>
+    </Dialog>
+  );
+}
+
+// -- Devices --------------------------------------------------------------------
+
+function Devices({ home }: { home: HomeScreen }) {
+  const [linking, setLinking] = useState(false);
+  const { busy, error, run } = useRun();
+  return (
+    <>
+      <ul className="people" aria-label="Your devices">
+        {home.devices.map((d) => (
+          <li key={d.device}>
+            <span className="who">
+              <strong>{d.label || "Unnamed device"}</strong>
+              <small className="muted">
+                Added {new Date(d.issuedAt * 1000).toLocaleDateString(undefined, { dateStyle: "medium" })}
+                {d.current ? " · This device" : ""}
+              </small>
+            </span>
+            {!d.current && (
+              <button
+                className="icon-button small"
+                aria-label={`Remove ${d.label || "Unnamed device"}`}
+                title="Remove device"
+                disabled={busy}
+                onClick={async () => {
+                  const yes = await ask({
+                    title: `Remove ${d.label || "Unnamed device"} from your account?`,
+                    about: "It's signed out everywhere and deletes what it kept.",
+                    act: "Remove",
+                  });
+                  if (yes) void run(() => client.request({ op: "removeDevice", device: d.device }));
+                }}
+              >
+                <TrashIcon size={16} />
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {error && <Notice kind="error">{error}</Notice>}
+      <Setting name="Link a device" about='On the new device, open this site and choose "Use a signed-in device".'>
+        <button type="button" aria-label="Link a device…" onClick={() => setLinking(true)}>
+          Link…
+        </button>
+      </Setting>
+      {linking && <LinkDevice onClose={() => setLinking(false)} />}
+    </>
+  );
+}
+
+/// Adds a new device to this account from the link it shows under "Use a
+/// signed-in device", once the code it shows is typed here.
+export function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
+  const [text, setText] = useState(link ?? "");
+  const [address, setAddress] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [stage, setStage] = useState<"form" | "working" | "done" | "ended">("form");
+  const [error, setError] = useState<string | null>(null);
+
+  async function open(from: string) {
+    setError(null);
+    setStage("working");
+    try {
+      const accepted = await client.request<{ address: string }>({ op: "linkAccept", link: from });
+      setAddress(accepted.address);
+      setStage("form");
+    } catch (e) {
+      setError((e as Error).message);
+      setStage("form");
+    }
+  }
+  useEffect(() => {
+    // Opened on the next turn, so a mount that is undone at once (as React's
+    // development checks do) opens nothing.
+    const opening = link ? setTimeout(() => void open(link), 0) : undefined;
+    return () => {
+      clearTimeout(opening);
+      void client.request({ op: "linkCancel" });
+    };
+    // Opens the link it was given once; the dialog's own form does the rest.
+  }, []);
+
+  async function confirmCode(event: FormEvent) {
+    event.preventDefault();
+    setError(null);
+    setStage("working");
+    try {
+      await client.request({ op: "linkConfirm", code });
+      setStage("done");
+    } catch (e) {
+      setError((e as Error).message);
+      setCode("");
+      setStage(e instanceof WorkerError && e.code === "LINK_ENDED" ? "ended" : "form");
+    }
+  }
+
+  const busy = stage === "working";
+  return (
+    <Dialog title="Link a device" onClose={onClose}>
+      {stage === "done" ? (
+        <>
+          <p role="status">The new device is signed in as {address}.</p>
+          <FormEnd action="Done" onAction={onClose} />
+        </>
+      ) : stage === "ended" ? (
+        <>
+          <Notice kind="error">{error}</Notice>
+          <FormEnd action="Done" onAction={onClose} />
+        </>
+      ) : address === null ? (
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void open(text);
+          }}
+        >
+          <p className="muted">
+            On the new device, open this site and choose "Use a signed-in device". Scan the QR code it shows with
+            this device's camera, or paste its link here.
+          </p>
+          <label>
+            <span>Link from the new device</span>
+            <input value={text} onChange={(e) => setText(e.target.value)} disabled={busy} autoFocus data-autofocus />
+          </label>
+          {error && (
+            <Notice kind="error">{error}</Notice>
+          )}
+          <FormEnd action="Continue" busy={busy && "Opening…"} disabled={!text.trim()} onCancel={onClose} />
+        </form>
+      ) : (
+        <form className="stack" onSubmit={confirmCode}>
+          <p className="link-warning" role="note">
+            <strong>Only continue if the new device is in front of you.</strong> It will be signed in as {address},
+            with your conversations and friends. Never type a code that someone sends or reads to you.
+          </p>
+          <label>
+            <span>Code shown on the new device</span>
+            <input
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 4))}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              disabled={busy}
+              autoFocus data-autofocus
+            />
+          </label>
+          {error && (
+            <Notice kind="error">{error}</Notice>
+          )}
+          <FormEnd action="Link device" busy={busy && "Linking…"} disabled={code.length !== 4} onCancel={onClose} />
+        </form>
+      )}
+    </Dialog>
+  );
+}
+
+/// Whether this device's stored keys are locked, and setting, changing
+/// or turning off the lock: a PIN or passphrase, a passkey, or both (the
+/// PIN then the fallback). Changing it asks for the current PIN or
+/// passkey, so an unlocked device left alone doesn't give its lock away.
+function DeviceLock() {
+  const [state, setState] = useState<LockState | null>(null);
+  const [offered, setOffered] = useState(false);
+  const [mode, setMode] = useState<"pin" | "passkey" | "removePasskey" | "remote" | "off" | null>(null);
+  const [current, setCurrent] = useState("");
+  const [pin, setPin] = useState("");
+  const [again, setAgain] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // With both ways set, the passkey can prove the change instead of the PIN.
+  const [byPasskey, setByPasskey] = useState(false);
+  const read = () => client.request<LockState>({ op: "lockState" }).then(setState, () => setState(null));
+  useEffect(() => {
+    void read();
+    void passkeysLikely().then(setOffered);
+  }, []);
+  if (!state) return null;
+  const locked = state.pin || !!state.passkey;
+  const setIdle = (idle: number | null) => {
+    client
+      .request({ op: "lockIdle", idle })
+      .then(() => {
+        setState({ ...state, idle });
+        dispatchEvent(new Event(LOCK_CHANGED));
+      })
+      .catch((err: Error) => setError(err.message));
+  };
+  const close = () => {
+    setMode(null);
+    setCurrent("");
+    setPin("");
+    setAgain("");
+    setError(null);
+    setByPasskey(false);
+  };
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mode === "pin" && pin !== again) {
+      setError("The two don't match.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      // The proof first: the PIN when one is set, else the passkey.
+      const proof =
+        state.pin && !byPasskey
+          ? { pin: current }
+          : state.passkey
+            ? { prf: await lockPasskeyPrf(state.passkey.credentialId, state.passkey.salt) }
+            : undefined;
+      let passkey: { credentialId: string; salt: string; prf: string } | "keep" | null = state.passkey ? "keep" : null;
+      if (mode === "passkey") {
+        // A wrong proof is refused before the browser makes a passkey.
+        if (proof) await client.request({ op: "lockCheck", current: proof });
+        const salt = lockSalt();
+        passkey = { ...(await makeLockPasskey(salt)), salt };
+      } else if (mode === "removePasskey" || mode === "off") {
+        passkey = null;
+      }
+      const next = mode === "pin" ? { pin } : mode === "off" ? null : state.pin ? ("keep" as const) : null;
+      await client.request({
+        op: "lockSet",
+        current: proof,
+        pin: next,
+        passkey,
+        ...(mode === "remote" ? { remote: !state.remote } : {}),
+      });
+      await read();
+      dispatchEvent(new Event(LOCK_CHANGED));
+      close();
+    } catch (err) {
+      setError(
+        err instanceof Cancelled ? "The passkey wasn't used. Nothing changed." : (err as Error).message,
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  const form = mode && (
+    <form onSubmit={(e) => void submit(e)} className="stack">
+      {mode === "pin" && (
+        <p className="muted">
+          Use a PIN of at least 6 digits, or a passphrase of at least 8 characters. A passphrase is much harder to
+          guess for someone who copies this device's files. If you forget it, this device has to be erased and signed in
+          again.
+        </p>
+      )}
+      {mode === "remote" && (
+        <p className="muted">
+          {state.remote
+            ? "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check."
+            : "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once this device is removed from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached."}
+        </p>
+      )}
+      {mode === "passkey" && (
+        <p className="muted">
+          Your browser makes a passkey for this device's lock and asks for it each time the app opens.
+          {state.pin ? " Your PIN or passphrase stays as the other way in." : " If you lose it, this device has to be erased and signed in again."}
+        </p>
+      )}
+      {state.pin && !byPasskey ? (
+        <label>
+          <span>Current PIN or passphrase</span>
+          <input
+            type="password"
+            value={current}
+            onChange={(e) => setCurrent(e.target.value)}
+            autoComplete="current-password"
+            disabled={busy}
+          />
+        </label>
+      ) : (
+        state.passkey && <p className="muted">You'll be asked for your passkey first.</p>
+      )}
+      {state.pin && state.passkey && !byPasskey && (
+        <button type="button" className="link" onClick={() => setByPasskey(true)} disabled={busy}>
+          Use your passkey instead
+        </button>
+      )}
+      {mode === "pin" && (
+        <>
+          <label>
+            <span>{state.pin ? "New PIN or passphrase" : "PIN or passphrase"}</span>
+            <input
+              type="password"
+              value={pin}
+              onChange={(e) => setPin(e.target.value)}
+              autoComplete="new-password"
+              disabled={busy}
+            />
+          </label>
+          <label>
+            <span>Again</span>
+            <input
+              type="password"
+              value={again}
+              onChange={(e) => setAgain(e.target.value)}
+              autoComplete="new-password"
+              disabled={busy}
+            />
+          </label>
+        </>
+      )}
+      {error && (
+        <Notice kind="error">{error}</Notice>
+      )}
+      <FormEnd
+        action={
+          mode === "off"
+            ? "Turn off"
+            : mode === "remote"
+              ? state.remote
+                ? "Turn off remote wipe"
+                : "Turn on remote wipe"
+              : mode === "removePasskey"
+                ? "Remove"
+                : mode === "passkey"
+                  ? locked
+                    ? "Add passkey"
+                    : "Lock with a passkey"
+                  : state.pin
+                    ? "Change"
+                    : locked
+                      ? "Add"
+                      : "Lock"
+        }
+        busy={busy && "Saving…"}
+        danger={mode === "off" || mode === "removePasskey" || (mode === "remote" && state.remote)}
+        disabled={(state.pin && !byPasskey && !current) || (mode === "pin" && (!pin || !again))}
+        onCancel={close}
+      />
+    </form>
+  );
+  const ways =
+    state.pin && state.passkey
+      ? "a passkey, with your PIN or passphrase as the other way in"
+      : state.passkey
+        ? "a passkey"
+        : "a PIN or passphrase";
+  return (
+    <>
+      <h4 className="dialog-section">Lock this device</h4>
+      {form ??
+        (locked ? (
+          <>
+            <p className="muted">
+              This device is locked with {ways}. It's asked for each time the app opens, before anything kept here can
+              be read.
+            </p>
+            {state.remote && (
+              <p className="muted">
+                Remote wipe is on: your home server keeps a share this device needs to unlock, which goes when this device
+                is removed from your account.
+              </p>
+            )}
+            <label>
+              <span>Lock again after</span>
+              <select
+                value={state.idle === null ? "close" : String(state.idle)}
+                onChange={(e) => setIdle(e.target.value === "close" ? null : Number(e.target.value))}
+              >
+                <option value="5">5 minutes without use</option>
+                <option value="15">15 minutes without use</option>
+                <option value="60">1 hour without use</option>
+                <option value="close">Only when the app closes</option>
+              </select>
+              <small className="muted">
+                While locked, the app connects to nothing: calls don't ring and messages wait until you unlock. Never
+                during a call.
+              </small>
+            </label>
+            {error && (
+              <Notice kind="error">{error}</Notice>
+            )}
+            <Setting name="PIN or passphrase" about={state.pin ? "Opens the app." : "Another way in, beside your passkey."}>
+              <button type="button" aria-label={state.pin ? "Change PIN or passphrase…" : "Add a PIN or passphrase…"} onClick={() => setMode("pin")}>
+                {state.pin ? "Change…" : "Add…"}
+              </button>
+            </Setting>
+            {state.passkey && state.pin && (
+              <Setting name="Passkey" about="Opens the app, with your PIN or passphrase as the other way in.">
+                <button type="button" aria-label="Remove the passkey…" onClick={() => setMode("removePasskey")}>
+                  Remove…
+                </button>
+              </Setting>
+            )}
+            {!state.passkey && offered && (
+              <Setting name="Passkey" about="Your fingerprint, face or security key, as another way in.">
+                <button type="button" aria-label="Add a passkey…" onClick={() => setMode("passkey")}>
+                  Add…
+                </button>
+              </Setting>
+            )}
+            {(state.remote || state.remoteOffered) && (
+              <Setting name="Remote wipe" about="Once this device is removed from your account, it can't be unlocked.">
+                <button type="button" aria-label={state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"} onClick={() => setMode("remote")}>
+                  {state.remote ? "Turn off…" : "Turn on…"}
+                </button>
+              </Setting>
+            )}
+            <Setting name="Lock" about="The app opens without asking once it's off.">
+              <button type="button" aria-label="Turn off the lock…" onClick={() => setMode("off")}>
+                Turn off…
+              </button>
+            </Setting>
+          </>
+        ) : (
+          <>
+            <p className="muted">
+              Ask for a PIN, a passphrase or a passkey each time the app opens, so a copy of this device's files opens
+              nothing without it.
+            </p>
+            {offered && (
+              <Setting name="Passkey" about="Your fingerprint, face or security key.">
+                <button type="button" aria-label="Lock with a passkey…" onClick={() => setMode("passkey")}>
+                  Lock…
+                </button>
+              </Setting>
+            )}
+            <Setting name="PIN or passphrase" about="Typed each time the app opens.">
+              <button type="button" aria-label="Lock with a PIN or passphrase…" onClick={() => setMode("pin")}>
+                Lock…
+              </button>
+            </Setting>
+          </>
+        ))}
+    </>
+  );
+}
+
+// -- Appearance -----------------------------------------------------------------
+
+const THEMES: { value: Theme; name: string }[] = [
+  { value: "system", name: "System" },
+  { value: "light", name: "Light" },
+  { value: "dark", name: "Dark" },
+];
+const SIZES: { value: TextSize; name: string }[] = [
+  { value: "small", name: "Small" },
+  { value: "normal", name: "Normal" },
+  { value: "large", name: "Large" },
+  { value: "largest", name: "Largest" },
+];
+
+function Appearance() {
+  const { theme, text } = useAppearance();
+  return (
+    <>
+      <Choice
+        label="Theme"
+        about="System follows this device, day and night."
+        name="theme"
+        value={theme}
+        options={THEMES}
+        onChange={(next) => setAppearance({ theme: next })}
+      />
+      <Choice
+        label="Text size"
+        about="Buttons and spaces grow with it. It adds to the size your browser is set to."
+        name="text-size"
+        value={text}
+        options={SIZES}
+        onChange={(next) => setAppearance({ text: next })}
+      />
+      <p className="fine">Kept on this device.</p>
+    </>
+  );
+}
+
+// -- Sounds, beside the notifications ---------------------------------------------
+
+function Sounds() {
+  const sounds = useSoundSettings();
+  return (
+    <>
+      <h4 className="dialog-section">Sounds</h4>
+      <label className="toggle">
+        <input type="checkbox" checked={sounds.effects} onChange={(e) => setSoundSettings({ effects: e.target.checked })} />
+        <span>
+          <strong>Sound effects</strong>
+          <small className="muted">
+            A soft chime for messages that arrive while you're elsewhere, and sounds for calls, mute and deafen.
+          </small>
+        </span>
+      </label>
+      <label className="toggle">
+        <input type="checkbox" checked={sounds.ring} onChange={(e) => setSoundSettings({ ring: e.target.checked })} />
+        <span>
+          <strong>Ring for incoming calls</strong>
+          <small className="muted">Plays while a friend or a group is calling you.</small>
+        </span>
+      </label>
+      <Setting name="Sample" about="A new message, as it sounds on this device.">
+        <button type="button" aria-label="Play a sample" disabled={!sounds.effects} onClick={() => play("messageIn")}>
+          Play
+        </button>
+      </Setting>
+      <p className="fine">Kept on this device.</p>
+    </>
+  );
+}
+
+// -- Messages -------------------------------------------------------------------
+
+function Messages({ home }: { home: HomeScreen | null }) {
+  const previews = usePreviewSetting();
+  const { busy, error, run } = useRun();
+  return (
+    <>
+      {canPreview && (
+        <label className="toggle">
+          <input type="checkbox" checked={previews} onChange={(e) => setPreviewSetting(e.target.checked)} />
+          <span>
+            <strong>Link previews</strong>
+            <small className="muted">
+              This device fetches the links you write and sends a preview, encrypted, with your message. The sites see
+              this device's address; the people reading never fetch anything. Kept on this device.
+            </small>
+          </span>
+        </label>
+      )}
+      {home && (
+        <label className="toggle">
+          <input
+            type="checkbox"
+            checked={home.dmsAtHome}
+            disabled={busy}
+            onChange={(e) => void run(() => client.request({ op: "settings", dmsAtHome: e.target.checked }))}
+          />
+          <span>
+            <strong>Keep direct messages on my server</strong>
+            <small className="muted">New direct conversations go on your server instead of your friend's.</small>
+          </span>
+        </label>
+      )}
+      {error && <Notice kind="error">{error}</Notice>}
+    </>
+  );
+}

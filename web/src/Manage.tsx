@@ -4,7 +4,7 @@
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
 
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import { Client } from "./client";
 import { ShieldCheckIcon } from "./icons";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
@@ -12,6 +12,7 @@ import { Choice } from "./VoiceSettings";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
 import type {
@@ -61,17 +62,6 @@ export function can(permissions: number, bit: bigint): boolean {
   return (p & P.administrator) !== 0n || (p & bit) !== 0n;
 }
 
-/// Whether the member may open the community's settings at all.
-export function mayManage(permissions: number): boolean {
-  return (
-    can(permissions, P.manageServer) ||
-    can(permissions, P.manageRoles) ||
-    can(permissions, P.banMembers) ||
-    can(permissions, P.manageChannels) ||
-    can(permissions, P.viewAuditLog)
-  );
-}
-
 export function act(client: Client, action: Action) {
   return client.request({ op: "act", action });
 }
@@ -93,7 +83,7 @@ function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
 
 /// A row of a dialog: what it is at the left, and what can be done about
 /// it, one or two buttons, at the right.
-export function Setting({ name, about, children }: { name: string; about?: string; children: ReactNode }) {
+export function Setting({ name, about, children }: { name: string; about?: string; children?: ReactNode }) {
   return (
     <div className="setting">
       <span>
@@ -102,64 +92,6 @@ export function Setting({ name, about, children }: { name: string; about?: strin
       </span>
       {children}
     </div>
-  );
-}
-
-// -- Tabs ---------------------------------------------------------------------
-
-/// Tabs with their panel, as the ARIA tabs pattern has them: arrow keys,
-/// Home and End move between tabs.
-function Tabs<T extends string>({
-  tabs,
-  value,
-  onChange,
-  children,
-}: {
-  tabs: [T, string][];
-  value: T;
-  onChange: (t: T) => void;
-  children: ReactNode;
-}) {
-  const id = useId();
-  const refs = useRef<Record<string, HTMLButtonElement | null>>({});
-  function onKey(e: KeyboardEvent) {
-    const i = tabs.findIndex(([t]) => t === value);
-    const to =
-      e.key === "ArrowRight" ? (i + 1) % tabs.length
-      : e.key === "ArrowLeft" ? (i - 1 + tabs.length) % tabs.length
-      : e.key === "Home" ? 0
-      : e.key === "End" ? tabs.length - 1
-      : -1;
-    if (to < 0) return;
-    e.preventDefault();
-    onChange(tabs[to][0]);
-    refs.current[tabs[to][0]]?.focus();
-  }
-  return (
-    <>
-      <div role="tablist" className="tabs" onKeyDown={onKey}>
-        {tabs.map(([t, text]) => (
-          <button
-            key={t}
-            ref={(el) => {
-              refs.current[t] = el;
-            }}
-            role="tab"
-            id={`${id}-${t}`}
-            aria-selected={value === t}
-            aria-controls={`${id}-panel`}
-            tabIndex={value === t ? 0 : -1}
-            className={value === t ? "tab active" : "tab"}
-            onClick={() => onChange(t)}
-          >
-            {text}
-          </button>
-        ))}
-      </div>
-      <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${value}`}>
-        {children}
-      </div>
-    </>
   );
 }
 
@@ -399,11 +331,6 @@ export function ChannelSettings({
   channel: Channel;
   onClose: () => void;
 }) {
-  type Tab = "overview" | "permissions";
-  const tabs: [Tab, string][] = [];
-  if (can(community.permissions, P.manageChannels)) tabs.push(["overview", "Overview"]);
-  if (can(community.permissions, P.manageRoles)) tabs.push(["permissions", "Permissions"]);
-  const [tab, setTab] = useState<Tab>(tabs[0]?.[0] ?? "overview");
   const voice = channel.kind === "voice";
   // What was changed here and not yet saved; the rest follows the channel,
   // so saving never puts back what someone else changed meanwhile.
@@ -471,96 +398,103 @@ export function ChannelSettings({
     await act(client, { kind: "setOverwrite", channel: channel.id, role: everyone.id, allow: Number(allow), deny: Number(deny) });
   }
 
-  const title = `Edit ${voice ? "" : "#"}${channel.name}`;
-  return (
-    <Dialog title={title} onClose={onClose} wide>
-      <Tabs tabs={tabs} value={tab} onChange={setTab}>
-        {tab === "overview" ? (
-          <div className="stack">
-            <form className="stack" onSubmit={save}>
-              <label>
-                <span>Channel name</span>
-                <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
-              </label>
-              {!voice && (
-                <label>
-                  <span>Topic</span>
-                  <input value={topic} onChange={(e) => setDraft({ ...draft, topic: e.target.value })} maxLength={1024} placeholder="What's this channel about?" />
-                </label>
-              )}
-              {!voice && (
-                <label>
-                  <span>Slow mode</span>
-                  <select value={slowmode} onChange={(e) => setDraft({ ...draft, slowmode: Number(e.target.value) })}>
-                    {SLOWMODES.map(([text, seconds]) => (
-                      <option key={seconds} value={seconds}>
-                        {text}
-                      </option>
-                    ))}
-                  </select>
-                  <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
-                </label>
-              )}
-              {community.categories.length > 0 && (
-                <CategorySelect categories={community.categories} value={category} onChange={(next) => {
-                    setDraft({ ...draft, category: next });
-                    setChosen(null);
-                  }}
-                />
-              )}
-              {others.length > 0 && (
-                <PositionSelect
-                  others={others.map((c) => ({ id: c.id, name: c.kind === "voice" ? c.name : `#${c.name}` }))}
-                  value={to}
-                  onChange={setChosen}
-                />
-              )}
-              <Told fresh notice={screen.notice} />
-              <FormEnd action="Save" disabled={!clean || !changed} />
-            </form>
-            <div className="stack apart">
-              <Setting name="Delete channel" about={voice ? undefined : "Its messages go with it."}>
-                <button
-                  type="button"
-                  className="danger"
-                  aria-label="Delete channel"
-                  onClick={async () => {
-                    const yes = await ask({
-                      title: `Delete ${voice ? "" : "#"}${channel.name}?`,
-                      about: voice ? "It can't be brought back." : "Its messages go with it, and can't be brought back.",
-                      act: "Delete",
-                    });
-                    if (!yes) return;
-                    await act(client, { kind: "deleteChannel", channel: channel.id });
-                    onClose();
-                  }}
-                >
-                  Delete
-                </button>
-              </Setting>
-            </div>
-          </div>
-        ) : (
-          <div className="stack">
-            {channel.synced && (
-              <p className="muted">
-                This channel follows its category's permissions. Changing them here gives it its own, starting from the category's.
-              </p>
-            )}
-            <label className="toggle">
-              <input type="checkbox" checked={isPrivate} onChange={(e) => void setPrivate(e.target.checked)} />
-              <span>
-                <strong>Private channel</strong>
-                <small className="muted">Only the roles and members you allow below can see it.</small>
-              </span>
-            </label>
-            <Told fresh notice={screen.notice} />
-            <Overwrites client={client} screen={screen} community={community} channel={channel} />
-          </div>
+  const form = useId();
+  const overview = (
+    <>
+      <form id={form} className="stack" onSubmit={(e) => void save(e)}>
+        <label>
+          <span>Channel name</span>
+          <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
+        </label>
+        {!voice && (
+          <label>
+            <span>Topic</span>
+            <input value={topic} onChange={(e) => setDraft({ ...draft, topic: e.target.value })} maxLength={1024} placeholder="What's this channel about?" />
+          </label>
         )}
-      </Tabs>
-    </Dialog>
+        {!voice && (
+          <label>
+            <span>Slow mode</span>
+            <select value={slowmode} onChange={(e) => setDraft({ ...draft, slowmode: Number(e.target.value) })}>
+              {SLOWMODES.map(([text, seconds]) => (
+                <option key={seconds} value={seconds}>
+                  {text}
+                </option>
+              ))}
+            </select>
+            <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
+          </label>
+        )}
+        {community.categories.length > 0 && (
+          <CategorySelect categories={community.categories} value={category} onChange={(next) => {
+              setDraft({ ...draft, category: next });
+              setChosen(null);
+            }}
+          />
+        )}
+        {others.length > 0 && (
+          <PositionSelect
+            others={others.map((c) => ({ id: c.id, name: c.kind === "voice" ? c.name : `#${c.name}` }))}
+            value={to}
+            onChange={setChosen}
+          />
+        )}
+        <Told fresh notice={screen.notice} />
+        <SectionEnd
+          form={form}
+          changed={changed}
+          disabled={!clean}
+          onUndo={() => {
+            setDraft({});
+            setChosen(null);
+          }}
+        />
+      </form>
+      <div className="apart">
+        <Setting name="Delete channel" about={voice ? undefined : "Its messages go with it."}>
+          <button
+            type="button"
+            className="danger"
+            aria-label="Delete channel"
+            onClick={async () => {
+              const yes = await ask({
+                title: `Delete ${voice ? "" : "#"}${channel.name}?`,
+                about: voice ? "It can't be brought back." : "Its messages go with it, and can't be brought back.",
+                act: "Delete",
+              });
+              if (!yes) return;
+              await act(client, { kind: "deleteChannel", channel: channel.id });
+              onClose();
+            }}
+          >
+            Delete
+          </button>
+        </Setting>
+      </div>
+    </>
   );
+  const permissions = (
+    <>
+      {channel.synced && (
+        <p className="muted">
+          This channel follows its category's permissions. Changing them here gives it its own, starting from the category's.
+        </p>
+      )}
+      <label className="toggle">
+        <input type="checkbox" checked={isPrivate} onChange={(e) => void setPrivate(e.target.checked)} />
+        <span>
+          <strong>Private channel</strong>
+          <small className="muted">Only the roles and members you allow below can see it.</small>
+        </span>
+      </label>
+      <Told fresh notice={screen.notice} />
+      <Overwrites client={client} screen={screen} community={community} channel={channel} />
+    </>
+  );
+  const sections: Section[] = [];
+  if (can(community.permissions, P.manageChannels)) sections.push({ id: "overview", name: "Overview", body: overview });
+  if (can(community.permissions, P.manageRoles)) sections.push({ id: "permissions", name: "Permissions", body: permissions });
+  return <SettingsSurface title={`${voice ? "" : "#"}${channel.name}`} sections={sections} onClose={onClose} />;
 }
 
 type Setting = "allow" | "inherit" | "deny";
@@ -674,63 +608,84 @@ function roleName(r: Role | undefined): string {
 
 // -- Community settings -------------------------------------------------------
 
-type SettingsTab = "overview" | "moderation" | "roles" | "bans" | "bots" | "webhooks" | "audit";
-
 export function CommunitySettings({
   client,
   screen,
   community,
+  onLeave,
   onClose,
 }: {
   client: Client;
   screen: Screen;
   community: Community;
+  /// Left out for its owner, who can't leave it.
+  onLeave?: () => void;
   onClose: () => void;
 }) {
   const p = community.permissions;
-  const tabs: [SettingsTab, string][] = [];
-  if (can(p, P.manageServer)) tabs.push(["overview", "Overview"]);
-  if (can(p, P.manageServer)) tabs.push(["moderation", "Moderation"]);
-  if (can(p, P.manageRoles)) tabs.push(["roles", "Roles"]);
-  if (can(p, P.banMembers)) tabs.push(["bans", "Bans"]);
-  if (can(p, P.manageServer)) tabs.push(["bots", "Bots"]);
-  if (can(p, P.manageChannels)) tabs.push(["webhooks", "Webhooks"]);
-  if (can(p, P.viewAuditLog)) tabs.push(["audit", "Audit log"]);
-  const [tab, setTab] = useState<SettingsTab>(tabs[0]?.[0] ?? "overview");
-  return (
-    <Dialog title="Community settings" onClose={onClose} wide>
-      <Tabs tabs={tabs} value={tab} onChange={setTab}>
-        {tab === "overview" && <Overview client={client} screen={screen} community={community} />}
-        {tab === "moderation" && <Moderation client={client} screen={screen} community={community} />}
-        {tab === "roles" && <Roles client={client} screen={screen} community={community} />}
-        {tab === "bans" && <Bans client={client} screen={screen} community={community} />}
-        {tab === "bots" && <Bots client={client} screen={screen} community={community} />}
-        {tab === "webhooks" && <Webhooks client={client} screen={screen} community={community} />}
-        {tab === "audit" && <Audit client={client} community={community} />}
-      </Tabs>
-    </Dialog>
-  );
+  const part = { client, screen, community };
+  const sections: Section[] = [{ id: "overview", name: "Overview", body: <Overview {...part} onLeave={onLeave} /> }];
+  const add = (bit: bigint, id: string, name: string, body: ReactNode) => can(p, bit) && sections.push({ id, name, body });
+  add(P.manageServer, "moderation", "Moderation", <Moderation {...part} />);
+  add(P.manageRoles, "roles", "Roles", <Roles {...part} />);
+  add(P.banMembers, "bans", "Bans", <Bans {...part} />);
+  add(P.manageServer, "bots", "Bots", <Bots {...part} />);
+  add(P.manageChannels, "webhooks", "Webhooks", <Webhooks {...part} />);
+  add(P.viewAuditLog, "audit", "Audit log", <Audit client={client} community={community} />);
+  return <SettingsSurface title="Community settings" sections={sections} onClose={onClose} />;
 }
 
-function Overview({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
-  const [name, setName] = useState(community.name);
+/// What the community is, for every member, and the way out of it.
+function Overview({
+  client,
+  screen,
+  community,
+  onLeave,
+}: {
+  client: Client;
+  screen: Screen;
+  community: Community;
+  onLeave?: () => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const name = draft ?? community.name;
+  const changed = name.trim() !== community.name;
+  const form = useId();
+  const manages = can(community.permissions, P.manageServer);
   return (
     <>
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (name.trim() && name.trim() !== community.name) void act(client, { kind: "rename", name: name.trim() });
-        }}
-      >
-        <label>
-          <span>Community name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
-        </label>
-        <Told fresh notice={screen.notice} />
-        <FormEnd action="Save" disabled={!name.trim() || name.trim() === community.name} />
-      </form>
-      {screen.copies && <Copies client={client} copies={screen.copies} />}
+      {manages ? (
+        <form
+          id={form}
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (name.trim() && changed) void act(client, { kind: "rename", name: name.trim() });
+          }}
+        >
+          <label>
+            <span>Community name</span>
+            <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
+          </label>
+          <Told fresh notice={screen.notice} />
+          <SectionEnd form={form} changed={changed} disabled={!name.trim()} onUndo={() => setDraft(null)} />
+        </form>
+      ) : (
+        <>
+          <Setting name="Community name" about={community.name} />
+          <Setting name="Members" about={String(community.members.length)} />
+        </>
+      )}
+      {manages && screen.copies && <Copies client={client} copies={screen.copies} />}
+      {onLeave && (
+        <div className="apart">
+          <Setting name="Leave community" about="The messages your devices kept of it are deleted.">
+            <button type="button" className="danger" aria-label={`Leave ${community.name}`} onClick={onLeave}>
+              Leave
+            </button>
+          </Setting>
+        </div>
+      )}
     </>
   );
 }
@@ -757,7 +712,7 @@ function Copies({ client, copies }: { client: Client; copies: CommunityCopies })
   };
   return (
     <section className="stack" aria-label="Copies on other servers">
-      <h3 className="dialog-section">Copies on other servers</h3>
+      <h4 className="dialog-section">Copies on other servers</h4>
       {copies.named.length > 0 ? (
         <div className="row">
           <p>Copies of this community's history are kept on: {copies.named.join(", ")}.</p>
@@ -893,7 +848,7 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
   const ready = name.trim() && (kind === "links" || listOf(terms).length > 0);
   return (
     <section className="stack" aria-labelledby="automod-title">
-      <h3 id="automod-title" className="dialog-section">Automod</h3>
+      <h4 id="automod-title" className="dialog-section">Automod</h4>
       <p className="muted">
         Every member's app refuses to send a message a rule matches, and hides one that arrives anyway. Members who can manage
         messages are exempt. Terms match whole words; put * at a term's start or end to match more letters there. In languages
@@ -943,7 +898,7 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
       )}
       {rules.length < 10 && (
         <form className="stack" onSubmit={add}>
-          <h3 className="dialog-section">Add a rule</h3>
+          <h4 className="dialog-section">Add a rule</h4>
           <label>
             <span>Rule name</span>
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="No spam links" />
@@ -1054,8 +1009,10 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
   const [permissions, setPermissions] = useLocal(role.permissions, screen.failures);
   const [hoist, setHoist] = useLocal(role.hoist, screen.failures);
   const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
-  const [name, setName] = useState(role.name);
-  const [color, setColor] = useState(role.color ? colorOf(role.color) : "#99aab5");
+  const form = useId();
+  const [draft, setDraft] = useState<{ name?: string; color?: string }>({});
+  const before = { name: role.name, color: role.color ? colorOf(role.color) : "#99aab5" };
+  const { name, color } = { ...before, ...draft };
   const groups: [string, (bit: bigint) => boolean][] = [
     ["General", (b) => b < 1n << 16n],
     ["Text", (b) => b >= 1n << 16n && b < 1n << 32n],
@@ -1072,6 +1029,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
       {!role.everyone && (
         <>
           <form
+            id={form}
             className="field-row"
             onSubmit={(e) => {
               e.preventDefault();
@@ -1085,10 +1043,15 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
           >
             <label>
               <span>Role name</span>
-              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+              <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
             </label>
-            <input type="color" value={color} onChange={(e) => setColor(e.target.value)} aria-label="Role colour" />
-            <button type="submit">Save</button>
+            <input type="color" value={color} onChange={(e) => setDraft({ ...draft, color: e.target.value })} aria-label="Role colour" />
+            <SectionEnd
+              form={form}
+              changed={name.trim() !== before.name || color !== before.color}
+              disabled={!name.trim()}
+              onUndo={() => setDraft({})}
+            />
           </form>
           <label className="toggle">
             <input
@@ -1445,7 +1408,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
           setName("");
         }}
       >
-        <h3 className="dialog-section">Create a webhook</h3>
+        <h4 className="dialog-section">Create a webhook</h4>
         <label>
           <span>Webhook name</span>
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />

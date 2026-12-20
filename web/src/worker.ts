@@ -8526,7 +8526,6 @@ async function serve(request: Request): Promise<unknown> {
       } finally {
         change.password?.registration.free();
       }
-      homeNotice = "Your keys were changed. Every other device was signed out and deletes what it kept.";
       push();
       return null;
     }

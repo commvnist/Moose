@@ -1221,7 +1221,7 @@ textarea:focus-visible {
     padding: var(--space-8);
     border-right: none;
     border-bottom: 1px solid var(--line);
-    overflow-x: auto;
+    overflow: visible;
   }
 
   .server {
@@ -1239,9 +1239,26 @@ textarea:focus-visible {
   }
 }
 
-@media (min-width: 37.5625em) {
-  .narrow-settings {
-    display: none;
+/* Your own picture, at the end of a phone's top bar: your settings. */
+.server.own {
+  display: none;
+}
+
+@media (max-width: 37.5em) {
+  /* The servers scroll between Home and your picture, which stay. */
+  .rail > ul {
+    min-width: 0;
+    overflow-x: auto;
+    padding: var(--space-4);
+    margin: calc(-1 * var(--space-4));
+  }
+
+  .server.own {
+    display: grid;
+    place-items: center;
+    margin-left: auto;
+    background: none;
+    box-shadow: none;
   }
 }
 
@@ -1602,36 +1619,6 @@ button.primary.danger {
   gap: var(--space-4);
 }
 
-/* More tabs than a phone is wide scroll sideways. */
-.tabs {
-  display: flex;
-  gap: var(--space-4);
-  overflow-x: auto;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: var(--space-16);
-}
-
-.tab {
-  flex: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  background: none;
-  color: var(--muted);
-  padding: var(--space-8) var(--space-12);
-}
-
-/* Within the tab, since the strip that scrolls cuts off what is outside. */
-.tab:focus-visible {
-  outline-offset: -2px;
-}
-
-.tab.active {
-  color: var(--text);
-  border-bottom-color: var(--accent);
-  font-weight: var(--strong);
-}
-
 fieldset {
   min-width: 0;
   border: none;
@@ -1882,6 +1869,8 @@ label.toggle span {
 
 .segmented label {
   position: relative;
+  display: grid;
+  align-content: center;
   padding: var(--space-4) var(--space-8);
   font-size: var(--text-xs);
   line-height: var(--line-xs);
@@ -2473,11 +2462,6 @@ ul.reports {
 
 .add-friend > button {
   padding-block: var(--space-8);
-}
-
-/* Buttons under a list or a paragraph. */
-.friends-body section > * + .row {
-  margin-top: var(--space-12);
 }
 
 .people {
@@ -3346,9 +3330,10 @@ img.avatar {
 .profile-picture-row > .stack {
   display: flex;
   flex-direction: column;
-  width: var(--action);
+  min-width: var(--action);
   margin-left: auto;
   text-align: center;
+  white-space: nowrap;
 }
 
 .profile-picture-row .button-like {

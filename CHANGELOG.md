@@ -8,6 +8,42 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Added
+
+- **Appearance.** Settings › Appearance chooses light, dark or what your
+  device uses, and the size of text. The size your browser is set to counts
+  too.
+
+### Changed
+
+- **Settings keep still.** Your own settings, a community's and a channel's
+  open in one window that stays the same size, with its sections in a list
+  at the left. On a phone they fill the screen: the list first, then a
+  section. What you typed stays while you look at another section, and
+  closing with something unsaved asks first.
+- **Everything about your account is in Settings.** Your devices, linking
+  one, changing keys, moving home and where direct messages are kept moved
+  there from the Friends page, which now holds friends only. On a phone,
+  your picture at the top opens Settings from everywhere.
+- **Community settings open for every member.** Leaving the community is
+  there, and no longer beside its name.
+- **Questions before something is lost say what follows,** in the app's own
+  window, with "Cancel" chosen. "Kick" is now "Remove".
+- **Forms end alike:** "Cancel", then the main button, as wide as each
+  other.
+- **Easier to hit and to see.** On a touch screen every button can be hit
+  on 44 pixels. Fields have a stronger outline, and high contrast modes
+  show what is chosen.
+
+### Fixed
+
+- A dialog no longer leaves the app stuck when its window is narrowed or a
+  phone is turned.
+- Search, the quick switcher and the dialogs that create something start in
+  their first field.
+- A panel of emoji, or of a person in a call, no longer opens past the
+  window's edge.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

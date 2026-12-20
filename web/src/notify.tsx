@@ -166,7 +166,6 @@ export function NotificationSettings({ client }: { client: Client }) {
   const hint = !notify?.on && !blocked && supported;
   return (
     <>
-      <h3 className="dialog-section">Notifications</h3>
       <label className="toggle">
         <input
           type="checkbox"

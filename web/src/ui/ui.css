@@ -162,6 +162,147 @@ small.warning {
   }
 }
 
+/* -- Settings -------------------------------------------------------------- */
+
+/* One size whatever it shows, so nothing under the pointer moves. */
+.dialog.surface {
+  width: min(55rem, calc(100vw - var(--space-32)));
+  height: min(40rem, calc(100dvh - 4rem));
+  max-height: none;
+}
+
+.settings-surface {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+}
+
+.settings-surface > nav {
+  width: 12.5rem;
+  padding: var(--space-16) var(--space-12);
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  overflow-y: auto;
+}
+
+.settings-surface > nav ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+button.surface-item {
+  width: 100%;
+  justify-content: space-between;
+  padding: var(--space-4) var(--space-12);
+  border: none;
+  background: none;
+  color: var(--muted);
+  text-align: left;
+}
+
+@media (hover: hover) {
+  button.surface-item:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+
+button.surface-item.active,
+button.surface-item.active:hover:not(:disabled) {
+  background: var(--chosen);
+  color: var(--text);
+  font-weight: var(--strong);
+}
+
+.surface-pane {
+  grid-column: -2 / -1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.surface-pane[hidden] {
+  display: none;
+}
+
+.surface-section {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: var(--space-16) var(--space-24) var(--space-24);
+}
+
+.surface-section > h3 {
+  margin-bottom: var(--space-16);
+  font-size: var(--text-xl);
+  line-height: var(--line-xl);
+  font-weight: var(--strong);
+}
+
+.surface-section > h3:focus {
+  outline: none;
+}
+
+.surface-foot:not(:empty) {
+  flex: none;
+  /* As the section above it, whose scrollbar keeps its own room. */
+  overflow: hidden;
+  scrollbar-gutter: stable;
+  padding: var(--space-12) var(--space-24);
+  border-top: 1px solid var(--line);
+}
+
+/* Rows reach past the text by their own padding, so what is in them lines
+   up with what is above and below. */
+.surface-section .people {
+  margin-inline: calc(-1 * var(--space-8));
+}
+
+@media (max-width: 37.5em) {
+  .dialog.surface {
+    width: 100vw;
+    max-width: none;
+    height: 100dvh;
+    margin: 0;
+    border: none;
+    border-radius: 0;
+  }
+
+  .settings-surface {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-surface > nav {
+    width: auto;
+    padding: var(--space-8);
+    border-right: none;
+    background: none;
+  }
+
+  button.surface-item {
+    padding: var(--space-8) var(--space-16);
+    color: var(--text);
+  }
+
+  button.surface-item .icon {
+    color: var(--muted);
+  }
+
+  .surface-section,
+  .surface-foot:not(:empty) {
+    scrollbar-gutter: auto;
+  }
+}
+
 /* -- Under a finger --------------------------------------------------------- */
 
 /* Every target is 44 high and wide, and fields hold text of 16px or more,
@@ -302,6 +443,7 @@ small.warning {
    line, and what is a picture keeps its colours. */
 @media (forced-colors: active) {
   .channel.active,
+  .surface-item.active,
   .server.active,
   .role-item.active,
   .segmented label.on,

@@ -1,8 +1,8 @@
 // Profiles: the pictures, status lines and descriptions people share with
-// whoever reads their messages, and the dialogs that change this account's
-// own profile and recovery key.
+// whoever reads their messages, and where this account's own profile and
+// recovery key are changed.
 
-import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useId, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Client } from "./client";
 import { Dialog } from "./ui/Dialog";
 import { Avatar } from "./ui/Avatar";
@@ -14,6 +14,7 @@ import {
 } from "./protocol";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
+import { SectionEnd } from "./ui/SettingsSurface";
 
 /// A profile as shown: its picture as an object URL.
 export interface Shown {
@@ -133,49 +134,57 @@ async function shrinkPicture(file: File): Promise<{ bytes: Uint8Array; type: str
   throw new Error("That picture couldn't be made small enough. Try another.");
 }
 
-/// Changes this account's display name, picture, status line and
-/// description.
-export function EditProfile({
+/// This account's display name, picture, status line and description: a
+/// section of the settings.
+export function ProfileSettings({
   client,
   profiles,
   address,
   displayName,
-  onClose,
 }: {
   client: Client;
   profiles: Profiles;
   address: string;
   displayName: string;
-  onClose: () => void;
 }) {
-  const current = useProfile(profiles, address);
-  const [name, setName] = useState(displayName);
-  const [status, setStatus] = useState(current?.profile.status ?? "");
-  const [about, setAbout] = useState(current?.profile.about ?? "");
-  const [picture, setPicture] = useState<{ bytes: Uint8Array; type: string } | null>(
-    current?.profile.picture && current.profile.pictureType
-      ? { bytes: current.profile.picture, type: current.profile.pictureType }
-      : null,
-  );
+  const shown = useProfile(profiles, address);
+  const kept = {
+    name: displayName,
+    status: shown?.profile.status ?? "",
+    about: shown?.profile.about ?? "",
+    picture:
+      shown?.profile.picture && shown.profile.pictureType
+        ? { bytes: shown.profile.picture, type: shown.profile.pictureType }
+        : null,
+  };
+  // What was changed here and not yet saved; the rest follows the profile,
+  // which another device may change meanwhile.
+  const [draft, setDraft] = useState<Partial<typeof kept>>({});
+  const { name, status, about, picture } = { ...kept, ...draft };
+  const changed =
+    name.trim() !== kept.name ||
+    status.trim() !== kept.status ||
+    about.trim() !== kept.about ||
+    !sameBytes(picture?.bytes ?? null, kept.picture?.bytes ?? null);
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const form = useId();
 
+  const mine = draft.picture;
   useEffect(() => {
-    if (!picture) {
-      setPreview(null);
-      return;
-    }
-    const url = URL.createObjectURL(new Blob([picture.bytes as Uint8Array<ArrayBuffer>], { type: picture.type }));
+    if (!mine) return;
+    const url = URL.createObjectURL(new Blob([mine.bytes as Uint8Array<ArrayBuffer>], { type: mine.type }));
     setPreview(url);
     return () => URL.revokeObjectURL(url);
-  }, [picture]);
+  }, [mine]);
 
   async function choose(file: File | undefined) {
     if (!file) return;
     setError(null);
     try {
-      setPicture(await shrinkPicture(file));
+      const next = await shrinkPicture(file);
+      setDraft((d) => ({ ...d, picture: next }));
     } catch (e) {
       setError((e as Error).message);
     }
@@ -183,7 +192,7 @@ export function EditProfile({
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || !changed || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -195,70 +204,79 @@ export function EditProfile({
         picture: picture?.bytes ?? null,
         pictureType: picture?.type ?? null,
       });
-      onClose();
     } catch (e) {
       setError((e as Error).message);
+    } finally {
       setBusy(false);
     }
   }
 
   return (
-    <Dialog title="Your profile" onClose={onClose}>
-      <form className="stack" onSubmit={save}>
-        <div className="profile-picture-row">
-          <Avatar name={name} of={address} size="large" picture={preview} />
-          <div className="stack">
-            <label className="button-like">
-              <span>{picture ? "Change picture" : "Add a picture"}</span>
-              <input
-                type="file"
-                accept="image/*"
-                className="visually-hidden"
-                disabled={busy}
-                onChange={(e) => void choose(e.target.files?.[0])}
-              />
-            </label>
-            {picture && (
-              <button type="button" className="link" disabled={busy} onClick={() => setPicture(null)}>
-                Remove picture
-              </button>
-            )}
-          </div>
+    <form className="stack" id={form} onSubmit={(e) => void save(e)}>
+      <div className="profile-picture-row">
+        <Avatar name={name} of={address} size="large" picture={mine === undefined ? shown?.picture : mine && preview} />
+        <div className="stack">
+          <label className="button-like">
+            <span>{picture ? "Change picture" : "Add a picture"}</span>
+            <input
+              type="file"
+              accept="image/*"
+              className="visually-hidden"
+              disabled={busy}
+              onChange={(e) => {
+                void choose(e.target.files?.[0]);
+                // The same file can be chosen again after "Undo changes".
+                e.target.value = "";
+              }}
+            />
+          </label>
+          {picture && (
+            <button type="button" className="link" disabled={busy} onClick={() => setDraft({ ...draft, picture: null })}>
+              Remove picture
+            </button>
+          )}
         </div>
-        <label>
-          <span>Display name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} disabled={busy} />
-        </label>
-        <label>
-          <span>Status</span>
-          <input
-            value={status}
-            onChange={(e) => setStatus(e.target.value)}
-            maxLength={PROFILE_STATUS_MAX}
-            placeholder="What are you up to?"
-            disabled={busy}
-          />
-        </label>
-        <label>
-          <span>About you</span>
-          <textarea
-            value={about}
-            onChange={(e) => setAbout(e.target.value)}
-            maxLength={PROFILE_ABOUT_MAX}
-            rows={4}
-            disabled={busy}
-          />
-        </label>
-        <p className="fine">
-          Your picture, status and description are end-to-end encrypted: only people who can read your messages see
-          them. Your display name is public, so people can find you by your address.
-        </p>
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <FormEnd action="Save" busy={busy && "Saving…"} disabled={!name.trim()} onCancel={onClose} />
-      </form>
-    </Dialog>
+      </div>
+      <label>
+        <span>Display name</span>
+        <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={64} disabled={busy} />
+      </label>
+      <label>
+        <span>Status</span>
+        <input
+          value={status}
+          onChange={(e) => setDraft({ ...draft, status: e.target.value })}
+          maxLength={PROFILE_STATUS_MAX}
+          placeholder="What are you up to?"
+          disabled={busy}
+        />
+      </label>
+      <label>
+        <span>About you</span>
+        <textarea
+          value={about}
+          onChange={(e) => setDraft({ ...draft, about: e.target.value })}
+          maxLength={PROFILE_ABOUT_MAX}
+          rows={4}
+          disabled={busy}
+        />
+      </label>
+      <p className="fine">
+        Your picture, status and description are end-to-end encrypted: only people who can read your messages see them.
+        Your display name is public, so people can find you by your address.
+      </p>
+      {error && <Notice kind="error">{error}</Notice>}
+      <SectionEnd
+        form={form}
+        changed={changed}
+        busy={busy}
+        disabled={!name.trim()}
+        onUndo={() => {
+          setDraft({});
+          setError(null);
+        }}
+      />
+    </form>
   );
 }
 
@@ -327,7 +345,7 @@ export function NewRecoveryKey({
         <FormEnd
           action="Make a new recovery key"
           busy={busy && "Making a new key…"}
-          disabled={(!holdsCurrent && !current.trim())}
+          disabled={!holdsCurrent && !current.trim()}
           onCancel={onClose}
         />
       </form>

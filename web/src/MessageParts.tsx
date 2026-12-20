@@ -331,9 +331,8 @@ export function CustomEmojiSettings() {
 
   return (
     <>
-      <h3 className="dialog-section">Custom emoji</h3>
       <p className="fine">
-        Write <code>:name:</code> to use one. It travels inside each message that uses it, encrypted, so everyone sees it.
+        Write <code>:name:</code> to use one. It travels inside each message that uses it, encrypted, so everyone sees it. Kept on this device.
       </p>
       {custom.length > 0 && (
         <ul className="emoji-list" aria-label="Your custom emoji">

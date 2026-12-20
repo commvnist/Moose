@@ -10,11 +10,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 const [dir, out] = process.argv.slice(2);
 const names = {
-  Settings: "settings", LogOut: "log-out", Trash: "trash-2", FolderPlus: "folder-plus", Speaker: "volume-2",
+  Settings: "settings", Trash: "trash-2", FolderPlus: "folder-plus", Speaker: "volume-2",
  Hash: "hash", Plus: "plus", Close: "x", Home: "house", Mic: "mic", MicOff: "mic-off",
   Headphones: "headphones", HeadphonesOff: "headphone-off", Video: "video", VideoOff: "video-off", Phone: "phone",
   PhoneOff: "phone-off", Paperclip: "paperclip", Send: "send-horizontal", Lock: "lock", Users: "users",
-  Download: "download", File: "file", Copy: "copy", ChevronLeft: "chevron-left", Search: "search",
+  Download: "download", File: "file", Copy: "copy", ChevronLeft: "chevron-left", ChevronRight: "chevron-right", Search: "search",
   ScreenShare: "screen-share", ScreenShareOff: "screen-share-off", Maximize: "maximize", Flag: "flag",
   ShieldCheck: "shield-check", ScanQrCode: "scan-qr-code",
   Pin: "pin", PinOff: "pin-off", Thread: "messages-square", Forum: "message-square-text",

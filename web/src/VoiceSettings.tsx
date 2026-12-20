@@ -162,7 +162,6 @@ export function VoiceSettingsSection() {
   const setTalkKey = (talkKey: string | null) => setVoiceSettings({ talkKey });
   return (
     <>
-      <h3 className="dialog-section">Voice and video</h3>
       <Choice
         label="Noise suppression"
         about={about}
@@ -359,6 +358,8 @@ function MicrophoneTest({ deviceId, onNamed }: { deviceId: string | null; onName
   const [error, setError] = useState<string | null>(null);
   const bar = useRef<HTMLSpanElement>(null);
   const [level, setLevel] = useState(0);
+  // Left with its section, it doesn't start by itself on the way back.
+  useEffect(() => () => setTesting(false), []);
   useEffect(() => {
     if (!testing) return;
     let stopped = false;

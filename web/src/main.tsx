@@ -1,4 +1,5 @@
 import { StrictMode, useEffect, useState } from "react";
+import "./appearance";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { AppFailed, ErrorBoundary } from "./ErrorBoundary";

@@ -115,8 +115,9 @@ up, file limits, and running several server processes.
     and choose a password (or **Use a passkey instead**). That server
     becomes your home. On a server whose owner turned on open sign-up,
     **Create an account** on its front page does the same with no invite.
-  - **Settings** (the gear beside your name) edits your profile and makes a
-    new recovery key.
+  - **Settings** (the gear beside your name, or your picture at the top on a
+    phone) edits your profile, lists your devices and makes a new
+    recovery key.
   - Already have an account on another server? On the invite page, enter
     your address (`you@your.server`); you join from your own server's app.
   - Add a friend by their address under **Home**; join more servers with

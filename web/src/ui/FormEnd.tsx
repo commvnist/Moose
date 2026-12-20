@@ -20,6 +20,7 @@ export function FormEnd({
   disabled,
   danger,
   quiet,
+  form,
   onAction,
   onCancel,
   cancel = "Cancel",
@@ -33,6 +34,8 @@ export function FormEnd({
   danger?: boolean;
   /// Something above it is the screen's main button.
   quiet?: boolean;
+  /// The form it ends, by id, when it stands outside of it.
+  form?: string;
   /// Left out, the button sends the form it ends.
   onAction?: () => void;
   onCancel?: () => void;
@@ -47,6 +50,7 @@ export function FormEnd({
       )}
       <button
         type={onAction ? "button" : "submit"}
+        form={form}
         className={quiet ? undefined : danger ? "primary danger" : "primary"}
         disabled={disabled || !!busy}
         onClick={onAction}
