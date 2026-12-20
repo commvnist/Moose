@@ -131,18 +131,42 @@ impl Engine {
     /// Whether another member listed this device as theirs at the log entry
     /// `sequence` or has since.
     fn contested_since(&self, sequence: u64) -> bool {
-        let (me, device) = (self.identity(), self.device.device_key());
-        // The only way into the log for its key is an entry that lists it,
-        // or ceases to.
-        let names = |entry: &Signed| {
+        let device = self.device.device_key();
+        // Its key in any other field, which a member can write into a name
+        // or a topic, lists nothing.
+        let lists = |entry: &Signed| {
             entry.body.windows(32).any(|w| w == device.as_bytes())
-                && decode_entry(entry).is_some_and(|e| e.author != me.to_vec())
+                && carried_document(entry).is_some_and(|d| {
+                    d.devices.iter().any(|d| d.device_key == device)
+                        && !self.is_or_was_mine(d.identity_key)
+                })
         };
         let after = usize::try_from(sequence).map_or(usize::MAX, |s| s.saturating_add(1));
         let (until, since) = self.log.split_at(after.min(self.log.len()));
-        since.iter().any(names)
-            || (until.iter().any(names)
+        since.iter().any(lists)
+            || (until.iter().any(lists)
                 && Community::replay(until).is_ok_and(|c| self.contenders(&c).next().is_some()))
+    }
+
+    /// Whether `key` is this member's identity key, or one the log replaced
+    /// by it.
+    fn is_or_was_mine(&self, mut key: PublicKey) -> bool {
+        let me = self.identity();
+        for entry in &self.log {
+            if key == me {
+                break;
+            }
+            if let Some(Change::RotateIdentity(r)) = decode_entry(entry).and_then(|e| e.change)
+                && let Some(named) = r
+                    .statement
+                    .and_then(|s| pb::RotationStatement::decode(s.body.as_slice()).ok())
+                && named.old_identity_key == key.to_vec()
+                && let Ok(new) = PublicKey::from_bytes(&named.new_identity_key)
+            {
+                key = new;
+            }
+        }
+        key == me
     }
 
     /// The connection to the hub ended: the time until the next doesn't
@@ -461,6 +485,69 @@ impl Engine {
                 s.turn_at = Some(at);
                 false
             }
+        }
+    }
+}
+
+/// The identity document a log entry brings into the log, if any: a
+/// founder's, a joiner's, a member's newer one or a bot's.
+fn carried_document(entry: &Signed) -> Option<Document> {
+    let document = match decode_entry(entry)?.change? {
+        Change::Found(c) => c.owner_document,
+        Change::Join(c) => c.identity_document,
+        Change::UpdateIdentity(c) => c.document,
+        Change::RotateIdentity(c) => c.new_document,
+        Change::AddBot(pb::AddBot { card, .. }) | Change::EditBot(pb::EditBot { card, .. }) => {
+            pb::BotCard::decode(card?.body.as_slice())
+                .ok()?
+                .identity_document
+        }
+        _ => None,
+    };
+    comvoip_core::identity::verify_document(&document?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{T0, engine};
+    use comvoip_core::address::Address;
+    use comvoip_core::identity::{
+        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+    };
+
+    #[test]
+    fn only_another_members_document_lists_a_device() {
+        let mut e = engine();
+        let device = e.device.device_key();
+        let other = SigningKey::generate();
+        let theirs = sign_document(
+            &other,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("other@home.example").unwrap(),
+                display_name: "Other".into(),
+                devices: vec![issue_device_certificate(&other, device, "Theirs", 1)],
+                revoked: vec![],
+                version: 1,
+            },
+        );
+        let update = |document: &Signed| {
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(document.clone()),
+            })
+        };
+        let nickname = Change::SetNickname(pb::SetNickname {
+            member: other.public().to_vec(),
+            nickname: "\u{2026}".into(),
+            sealed_nickname: device.to_vec(),
+        });
+        // Another member's app may post this member's newer document.
+        let own = update(&e.keys.document);
+        for (change, listed) in [(nickname, false), (own, false), (update(&theirs), true)] {
+            let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
+            e.log = vec![entry(0, Change::Leave(pb::Leave {})), entry(1, change)];
+            assert_eq!(e.contested_since(0), listed, "{:?}", e.log[1]);
         }
     }
 }
