@@ -2729,6 +2729,9 @@ pub struct ReplayBenchmark {
     pub restored_ms: f64,
 }
 
+mod lengths;
+pub use lengths::check_lengths;
+
 mod bots;
 pub use bots::{
     Bot, Card, MAX_BOT_NAME, MAX_BOTS, MAX_COMMANDS, MAX_WEBHOOKS, MAX_WEBHOOKS_PER_CHANNEL,

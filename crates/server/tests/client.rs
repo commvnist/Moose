@@ -8633,3 +8633,63 @@ async fn a_head_too_far_past_the_servers_is_marked_without_asking_the_sender() {
         server_head
     );
 }
+
+/// A member whose changes the server slows down: the app offers the next
+/// one again until it is taken, saying nothing, and their messages go
+/// meanwhile.
+#[tokio::test]
+async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let code = b"bob";
+    let mut admin = Client::login(&server, &owner).await.0;
+    let invited = admin.entry(&owner.identity, invite(code)).await;
+    admin.submit(invited).await.unwrap();
+    let nickname = |n: usize| {
+        Change::SetNickname(pb::SetNickname {
+            member: bob.id().to_vec(),
+            nickname: format!("n{n}"),
+            ..Default::default()
+        })
+    };
+    // Spent so long ago, by the server's clock, that room for one entry
+    // more (after 216 s) comes in a few seconds.
+    let made = now();
+    let then = made - 206;
+    let log = &server.app.community;
+    let mut changes = std::iter::once(join(&bob, code)).chain((0..300).map(nickname));
+    loop {
+        let change = changes.next().expect("300 entries at once were taken");
+        let head = log.head().await.unwrap();
+        let previous = Some(head.hash.try_into().unwrap());
+        let entry = sign_entry(&bob.identity, head.sequence + 1, previous, made, change);
+        let (id, device) = (bob.id(), bob.device.public());
+        let submitted = log.submit(&id, &device, &entry, "", None, None, None, then);
+        match submitted.await {
+            Ok(_) => {}
+            Err(comvoip_server::community::Failure::Refused(e))
+                if e.code == ErrorCode::RateLimited =>
+            {
+                break;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    owner_peer.send(general, "welcome").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
+    let head = log.head().await.unwrap().sequence;
+    bob_peer.at_head(head).await;
+    assert!(bob_peer.engine.change(nickname(999), now_ms()));
+    bob_peer.send(general, "still here").await;
+    alongside(&mut bob_peer, owner_peer.text(general, "still here")).await;
+    assert_eq!(
+        log.head().await.unwrap().sequence,
+        head,
+        "precondition: the change had to wait"
+    );
+    bob_peer.at_head(head + 1).await;
+    let failed = |e: &Event| matches!(e, Event::Failed { .. });
+    assert!(!bob_peer.events.iter().any(failed));
+}

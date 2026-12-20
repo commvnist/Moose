@@ -6,6 +6,7 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
+pub mod budget;
 pub mod bus;
 pub mod calls;
 pub mod community;
@@ -21,6 +22,7 @@ pub mod inbox;
 pub mod json;
 pub mod limits;
 pub mod link;
+pub mod log_allowance;
 pub mod media;
 pub mod metered;
 pub mod moves;
