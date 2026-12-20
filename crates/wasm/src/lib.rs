@@ -13,7 +13,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys, MoveStage, Notice, Place, Trust, rich};
+use comvoip_client::{
+    Engine, Event, Intent, Keys, MoveStage, Notice, Place, Restored, Trust, rich,
+};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
 use comvoip_core::attachment;
@@ -2179,7 +2181,8 @@ fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
 /// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
 /// "contested", by}` (`by`, the members who list this device, only with
 /// "contested"), `{type: "takenOut", channels, by, times}`,
-/// `{type: "message", channel, id,
+/// `{type: "restored", state: "over" | "settingUp" | "joinLost" |
+/// "differs"}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
 /// channel, message}` or `{type: "notice", notice: "hidingChanges" |
 /// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
@@ -2202,6 +2205,12 @@ fn event_json(event: &Event) -> Value {
                 "by": by.iter().map(hex).collect::<Vec<_>>(),
             }),
         },
+        Event::Restored(state) => json!({"type": "restored", "state": match state {
+            Restored::Over => "over",
+            Restored::SettingUp => "settingUp",
+            Restored::JoinLost => "joinLost",
+            Restored::Differs => "differs",
+        }}),
         Event::TakenOut {
             channels,
             by,

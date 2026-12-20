@@ -378,6 +378,7 @@ impl Engine {
             self.set_place(channel, &Place::In);
         }
         self.outside_ended(slot);
+        self.lost_no_more(slot);
         let untold = self
             .slots
             .get_mut(&slot)

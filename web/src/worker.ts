@@ -1156,6 +1156,11 @@ type EngineEvent =
   /// theirs (none: they did, and this member has to join again).
   | { type: "place"; channel: number; place: "in" | "out" | "waiting" }
   | { type: "place"; channel: number; place: "contested"; by: string[] }
+  /// The server was restored from an older backup: "settingUp" while changes
+  /// are given back and groups started again, "joinLost" while it doesn't know
+  /// this member joined, "differs" where it has taken other changes since,
+  /// "over" once none of that holds.
+  | { type: "restored"; state: "over" | "settingUp" | "joinLost" | "differs" }
   /// This device is back in `channels`, which the app of `by` took it out
   /// of `times` times within a day without a reason.
   | { type: "takenOut"; channels: number[]; by: string; times: number }

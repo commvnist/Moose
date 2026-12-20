@@ -16,6 +16,7 @@ pub mod mentions;
 mod moderation;
 mod place;
 mod placement;
+mod restored;
 pub mod rich;
 mod sealed;
 mod trust;
@@ -30,6 +31,8 @@ pub use comvoip_core::gossip::Trust;
 pub use moderation::{Report, Reported};
 pub use place::Place;
 use place::{Outside, Restarts};
+pub use restored::Restored;
+use restored::Restoring;
 use trust::Attestations;
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
@@ -159,6 +162,12 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// Those of `commits` that brought a welcome.
+    fn among(commits: &[pb::GroupCommit]) -> Vec<Self> {
+        let welcoming = commits.iter().filter(|c| c.has_welcome);
+        welcoming.filter_map(Self::of).collect()
+    }
+
     fn of(commit: &pb::GroupCommit) -> Option<Self> {
         let (group, _) = commit_frame(&commit.commit)?;
         Some(Self {
@@ -340,6 +349,9 @@ pub enum Event {
         by: PublicKey,
         times: usize,
     },
+    /// The server was restored from an older backup: what that means here,
+    /// whenever it changes.
+    Restored(Restored),
     /// A page of a channel's history was read, its messages (those that
     /// opened) shown before this. `newest` is the newest message id the
     /// page held, opened or not; `None` for an empty page.
@@ -622,6 +634,10 @@ enum Pending {
     Submit(Signed),
     /// An entry the server lacked, given back with a vouch.
     Relay(Signed),
+    /// A change a restored server lost, given back ([`restored`]).
+    GiveBack,
+    /// Whether a restored server knows this member again.
+    LostJoin,
     Attestations,
     Attest(Signed),
     Presence,
@@ -1176,6 +1192,7 @@ pub struct Engine {
     /// raised as [`Event::OwnDocument`] for the app to merge.
     offered_fork: Option<[u8; 32]>,
     gossip: Gossip,
+    restoring: Restoring,
     attestations: Attestations,
     /// The round trips the member devices shared, to place the hub by.
     measured: placement::Measured,
@@ -1278,6 +1295,7 @@ impl Engine {
             offered_version: 0,
             offered_fork: None,
             gossip: Gossip::default(),
+            restoring: Restoring::default(),
             attestations: Attestations::default(),
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
@@ -3208,6 +3226,7 @@ impl Engine {
             .iter()
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .chain(self.catch_up_wakeup())
+            .chain(self.restoring_wakeup())
             .chain(self.trust_wakeup())
             .chain(self.calls_wakeup())
             .chain(self.names_retry_at)
@@ -3227,6 +3246,7 @@ impl Engine {
             self.events.push(Event::CommunityChanged);
         }
         self.catch_up_tick();
+        self.restoring_tick();
         self.attest_if_due();
         self.calls_tick();
         if self.names_retry_at.is_some_and(|at| self.now_ms >= at) {
@@ -3640,6 +3660,8 @@ impl Engine {
                 self.after_entry(changed);
             }
             (Pending::Relay(entry), Reply::EntryAccepted(_)) => self.relayed(&entry),
+            (Pending::GiveBack, Reply::EntryAccepted(_)) => self.given_back(),
+            (Pending::LostJoin, Reply::Entries(e)) => self.join_found(e),
             (Pending::Attestations, Reply::Attestations(a)) => self.stored_attestations(a),
             (Pending::Presence, Reply::Online(o)) => {
                 // The server answers between events on this connection:
@@ -4032,6 +4054,8 @@ impl Engine {
             Pending::PinLists { .. } => {}
             Pending::Welcome { slot, rest, .. } => self.try_welcomes(slot, rest),
             Pending::Relay(entry) => self.relay_refused(&entry, code),
+            Pending::GiveBack => self.give_back_refused(code),
+            Pending::LostJoin => self.join_still_lost(),
             // Asked again on the next connection; a refused attestation is
             // made again at the next hourly one or on reconnecting.
             Pending::Attestations => self.attestations_failed(),
@@ -4200,6 +4224,7 @@ impl Engine {
             self.offered_lost_branch(side);
         }
         self.signed_in = true;
+        self.compare_heads(ready.head.as_ref());
         if ready.shared_groups != self.shared() {
             if self.log.is_empty() {
                 // Nothing replayed yet: the tracker's skip before this
@@ -4218,9 +4243,14 @@ impl Engine {
         }
         // Signing in where this device last read the community as a
         // member, with no join under way, means it was removed meanwhile.
-        if !ready.member && self.community.is_some() && matches!(self.intent, Intent::SignIn) {
+        if !ready.member
+            && self.community.is_some()
+            && matches!(self.intent, Intent::SignIn)
+            && !self.join_lost()
+        {
             self.removed = true;
         }
+        self.tell_restored();
         self.member = ready.member;
         self.events.push(Event::SignedIn {
             member: ready.member,
@@ -4417,7 +4447,7 @@ impl Engine {
     }
 
     fn submit_next(&mut self) {
-        if self.submitting || self.fetching_entries {
+        if self.submitting || self.fetching_entries || self.giving_back() {
             return;
         }
         let Some(change) = self.changes.pop_front() else {
@@ -4520,6 +4550,10 @@ impl Engine {
         {
             return;
         }
+        if self.give_back_from(e.head.as_ref()) {
+            return;
+        }
+        self.tell_restored();
         self.caught_up();
         self.fetched_for_catch_up();
     }
@@ -4982,6 +5016,9 @@ impl Engine {
             return Vec::new();
         };
         let next = decoded.sequence;
+        if next <= sequence && !self.log_differs() && self.other_log(entry) {
+            self.found_to_differ();
+        }
         if next < sequence {
             return Vec::new();
         }
@@ -5355,10 +5392,11 @@ impl Engine {
     }
 
     /// Whether this device may send in a channel the slot carries, and so
-    /// move its group; a replica's it never moves.
+    /// move its group; a replica's it never moves, nor one whose followers
+    /// go by another log.
     fn may_commit(&self, slot: Id) -> bool {
         let channels = self.slot_channels(slot);
-        !self.is_reading() && channels.into_iter().any(|c| self.may_send(c))
+        !self.is_reading() && !self.log_differs() && channels.into_iter().any(|c| self.may_send(c))
     }
 
     /// The `group` a request about the slot names: 0 (the channel's own)
@@ -5378,7 +5416,7 @@ impl Engine {
     /// Brings the group in `slot` in step with the server and the log,
     /// then sends what is queued. One step runs at a time per slot.
     fn sync_slot(&mut self, slot: Id) {
-        if !self.member || !self.signed_in {
+        if !self.member || !self.signed_in || self.giving_back() {
             return;
         }
         // Voice channels carry no messages; their call keys come later.
@@ -5505,14 +5543,12 @@ impl Engine {
                 self.get_commits(slot, page.epoch - WELCOME_SEARCH, 0, true);
                 return Ok(());
             }
-            let candidates: Vec<Candidate> = page
-                .commits
-                .iter()
-                .filter(|c| c.has_welcome)
-                .filter_map(Candidate::of)
-                .collect();
-            self.try_welcomes(slot, candidates);
+            self.try_welcomes(slot, Candidate::among(&page.commits));
             return Ok(());
+        }
+        if self.group_lost(slot, &page) {
+            let candidates = Candidate::among(&page.commits);
+            return self.let_go_of_lost(slot, candidates);
         }
         let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
         let mut last = None;
@@ -5696,8 +5732,9 @@ impl Engine {
     /// they commit at once, since the claim is keyed by log head, which
     /// the refused commit already covers.
     fn my_turn(&mut self, slot: Id, claim: bool) -> Turn {
-        // A replica takes no commit, whatever is queued for the hub.
-        if self.sending(slot) && !self.is_reading() {
+        // A replica takes no commit, whatever is queued for the hub, and a
+        // hub with another log none built on this one.
+        if self.sending(slot) && !self.is_reading() && !self.log_differs() {
             return Turn::Now;
         }
         // A reader who may send in none of the group's channels never

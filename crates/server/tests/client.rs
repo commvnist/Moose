@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::*;
 use comvoip_client::{
-    Engine, Event, Intent, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place, ThreadRef,
-    Trust, rich,
+    Engine, Event, Intent, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place, Restored,
+    ThreadRef, Trust, rich,
 };
 use tokio::sync::mpsc;
 
@@ -632,10 +632,16 @@ impl Peer {
         let deadline = tokio::time::Instant::now() + wait;
         while tokio::time::Instant::now() < deadline {
             self.flush().await;
-            let Ok(message) = tokio::time::timeout_at(deadline, self.socket.next()).await else {
-                return;
-            };
+            let wakeup = self.engine.next_wakeup().map_or(deadline, |at| {
+                let wait = Duration::from_millis(at.saturating_sub(self.clock()));
+                deadline.min(tokio::time::Instant::now() + wait)
+            });
+            let message = tokio::time::timeout_at(wakeup, self.socket.next()).await;
             let now = self.clock();
+            let Ok(message) = message else {
+                self.engine.tick(now);
+                continue;
+            };
             match message {
                 Some(Ok(WsMessage::Binary(bytes))) => self.engine.receive(&bytes, now).unwrap(),
                 Some(Ok(WsMessage::Close(_)) | Err(_)) | None => {
@@ -9293,4 +9299,229 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
     bob_peer.at_head(head + 1).await;
     let failed = |e: &Event| matches!(e, Event::Failed { .. });
     assert!(!bob_peer.events.iter().any(failed));
+}
+
+// -- A server restored from an older backup -----------------------------------------
+
+/// The server's tables as they are now, kept in a schema of their own.
+async fn back_up(server: &TestServer) {
+    let mut db = server.pool.acquire().await.unwrap();
+    for sql in [
+        "CREATE SCHEMA bak",
+        "DO $$ DECLARE t text; BEGIN
+           FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+             EXECUTE format('CREATE TABLE bak.%I AS TABLE public.%I', t, t);
+           END LOOP; END $$",
+    ] {
+        sqlx::query(sql).execute(&mut *db).await.unwrap();
+    }
+}
+
+/// Puts those back, as a restore does: message ids go on past all given
+/// out, one-time key packages are gone, and the steps of groups move on by
+/// `steps`. Then the server starts again.
+async fn put_back(server: TestServer, steps: i64) -> TestServer {
+    let mut db = server.pool.acquire().await.unwrap();
+    for sql in [
+        "SET session_replication_role = replica",
+        "DO $$ DECLARE t text; BEGIN
+           FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'bak' LOOP
+             EXECUTE format('DELETE FROM public.%I', t);
+             EXECUTE format('INSERT INTO public.%I SELECT * FROM bak.%I', t, t);
+           END LOOP; END $$",
+        "SELECT setval('messages_id_seq', nextval('messages_id_seq') + (1 << 24))",
+        "DELETE FROM key_packages WHERE NOT last_resort",
+        "DELETE FROM commit_leases",
+        "SET session_replication_role = DEFAULT",
+    ] {
+        sqlx::query(sql).execute(&mut *db).await.unwrap();
+    }
+    sqlx::query("UPDATE groups SET epoch = epoch + $1")
+        .bind(steps)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    drop(db);
+    server.restart_with(|_| {}).await
+}
+
+/// Runs `peers` side by side for `secs`, connecting again when closed.
+async fn together(peers: &mut [&mut Peer], secs: u64) {
+    let wait = Duration::from_secs(secs);
+    let all = peers.iter_mut().map(|p| p.run_through_closes(wait));
+    futures_util::future::join_all(all).await;
+}
+
+/// Connects `peer`'s engine again, its events so far forgotten.
+async fn back(server: &TestServer, mut peer: Peer) -> Peer {
+    peer.engine.disconnected();
+    Peer::connect_engine(server, peer.engine, Double::default()).await
+}
+
+fn told_of_restore(peer: &Peer) -> Vec<Restored> {
+    let told = peer.events.iter().filter_map(|e| match e {
+        Event::Restored(state) => Some(*state),
+        _ => None,
+    });
+    told.collect()
+}
+
+async fn group_step(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT epoch FROM groups WHERE space = 0")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// Cleo joins and people talk after the backup, which a server that moves
+/// the steps of its groups on puts back, and one that doesn't.
+#[tokio::test]
+async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
+    for (shared, steps) in [(true, 1 << 20), (false, 1 << 20), (true, 0), (false, 0)] {
+        println!("shared: {shared}, steps: {steps}");
+        let (server, _owner, mut a, mut b, general) = match shared {
+            true => with_bob().await,
+            false => with_bob_per_channel().await,
+        };
+        back_up(&server).await;
+        let mut c = Peer::of(&server, &Person::new(), joining()).await;
+        together(&mut [&mut a, &mut b, &mut c], 2).await;
+        a.send(general, "lost").await;
+        together(&mut [&mut a, &mut b, &mut c], 1).await;
+        assert!(c.heard("lost"));
+        a.engine.disconnected();
+        a.engine.send_text(general, "queued", a.clock());
+        // Saved as the app saves it: a join is over once it landed.
+        let state = c.engine.snapshot();
+        let mut c = Peer {
+            engine: Engine::restore(&state, DOMAIN).unwrap(),
+            ..c
+        };
+        c.socket.close(None).await.unwrap();
+
+        let server = put_back(server, steps).await;
+        let before = group_step(&server).await;
+        let mut c = back(&server, c).await;
+        assert!(!c.engine.is_removed());
+        let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
+        together(&mut [&mut a, &mut b, &mut c], 12).await;
+        a.engine.send_text(general, "from a", a.clock());
+        b.engine.send_text(general, "from b", b.clock());
+        c.engine.send_text(general, "from c", c.clock());
+        together(&mut [&mut a, &mut b, &mut c], 10).await;
+
+        for (name, peer) in [("a", &a), ("b", &b), ("c", &c)] {
+            for text in ["from a", "from b", "from c"] {
+                assert!(peer.heard(text), "{name}, {text}: {:?}", peer.events);
+            }
+            assert!(!peer.engine.is_removed());
+            assert_eq!(told_of_restore(peer).last(), Some(&Restored::Over));
+        }
+        assert_eq!(told_of_restore(&a)[0], Restored::SettingUp);
+        assert_eq!(told_of_restore(&c)[0], Restored::JoinLost);
+        let queued = |e: &&Event| matches!(e, Event::Message(m) if m.text == "queued");
+        assert_eq!(b.events.iter().filter(queued).count(), 1);
+        let made = group_step(&server).await - before;
+        assert!((1..=3).contains(&made), "{made} new steps");
+    }
+}
+
+/// Only texts are lost: nobody has anything to give back.
+#[tokio::test]
+async fn members_talk_again_once_the_server_lost_texts_alone() {
+    let (server, _owner, mut a, mut b, general) = with_bob().await;
+    back_up(&server).await;
+    a.send(general, "lost").await;
+    together(&mut [&mut a, &mut b], 1).await;
+    let server = put_back(server, 1 << 20).await;
+    let before = group_step(&server).await;
+    let mut a = back(&server, a).await;
+    together(&mut [&mut a], 8).await;
+    a.send(general, "alone").await;
+    let mut b = back(&server, b).await;
+    together(&mut [&mut a, &mut b], 2).await;
+    a.send(general, "both").await;
+    together(&mut [&mut a, &mut b], 1).await;
+    assert!(b.heard("both"), "{:?}", b.events);
+    assert_eq!(group_step(&server).await - before, 1, "started once in all");
+}
+
+/// The owner kicked Cleo after the backup; before the owner's app is back,
+/// someone new joins the restored server.
+#[tokio::test]
+async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
+    let (server, owner, mut a, mut b, general) = with_bob().await;
+    let cleo = Person::new();
+    let mut c = Peer::of(&server, &cleo, joining()).await;
+    together(&mut [&mut a, &mut b, &mut c], 2).await;
+    back_up(&server).await;
+    let mut raw = Client::login(&server, &owner).await.0;
+    let member = cleo.id().to_vec();
+    let kick = raw
+        .entry(&owner.identity, Change::Kick(pb::Kick { member }))
+        .await;
+    raw.submit(kick).await.unwrap();
+    together(&mut [&mut a], 2).await;
+    let server = put_back(server, 1 << 20).await;
+    let mut n = Peer::of(&server, &Person::new(), joining()).await;
+    together(&mut [&mut n], 1).await;
+
+    let mut a = back(&server, a).await;
+    a.engine.send_text(general, "for nobody", a.clock());
+    for _ in 0..20 {
+        together(&mut [&mut a, &mut n], 1).await;
+        a.clock_ahead_ms += 180_000;
+    }
+    assert_eq!(told_of_restore(&a), [Restored::Differs]);
+    assert_eq!(a.double.commits, 0);
+    assert!(!n.heard("for nobody"));
+    let community = a.engine.community().unwrap();
+    assert!(!community.is_member(&cleo.id()), "the kick stands here");
+}
+
+/// As [`history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it`],
+/// from a replica a step behind its hub's group.
+#[tokio::test]
+async fn texts_are_read_from_a_replica_that_lags_behind_the_group() {
+    let (mut all, _alice, mut alice_a, bob, mut bob_a, space, chat) =
+        conversation_across_homes().await;
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "one", now);
+    alongside(&mut alice_a, bob_a.text_in(space, chat, "one")).await;
+    let mut engine = bob_a.take_space(space);
+    drop(bob_a);
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "two", now);
+    let two = alice_a.text_in(space, chat, "two").await.id;
+
+    let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
+    make_home_account(&all[1], &bob, "bob").await;
+    let root = engine.root_hash().unwrap();
+    let replica = bob_b.replica_ready(HOME_A, space, root).await;
+    let held = "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)";
+    for tries in 0.. {
+        let held = sqlx::query_scalar(held)
+            .bind(replica as i64)
+            .bind(two as i64);
+        if held.fetch_one(&all[1].pool).await.unwrap() {
+            break;
+        }
+        assert!(tries < 200, "the replica didn't follow");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for sql in [
+        "DELETE FROM group_commits c USING groups g WHERE c.space = $1 AND g.space = $1
+           AND c.channel = g.channel AND c.epoch = g.epoch - 1",
+        "UPDATE groups SET epoch = epoch - 1 WHERE space = $1",
+    ] {
+        let done = sqlx::query(sql).bind(replica as i64).execute(&all[1].pool);
+        assert_eq!(done.await.unwrap().rows_affected(), 1);
+    }
+    let _ = all[0].stop.take().unwrap().send(());
+    all[0].task.abort();
+
+    engine.read_at(HOME_B, replica).unwrap();
+    engine.open_space(bob_b.clock());
+    bob_b.spaces.push(engine);
+    bob_b.text_in(replica, chat, "two").await;
 }
