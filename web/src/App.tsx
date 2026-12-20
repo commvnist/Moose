@@ -48,7 +48,6 @@ import {
   CommunitySettings,
   CreateCategory,
   CreateChannel,
-  InviteDialog,
   MemberCard,
   RoleTag,
   act,
@@ -82,9 +81,11 @@ import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from 
 import { FriendSetting } from "./Befriend";
 import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
+import { InviteDialog } from "./Invites";
 import { SetupCard } from "./Setup";
 import { deleting } from "./Moderate";
 import { ReportDialog, ReportsDialog } from "./Reports";
+import { WaitingDialog, waitingIn } from "./Waiting";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { P } from "./permissions";
 import { plain } from "./markdown";
@@ -1623,6 +1624,7 @@ type Open =
   | { dialog: "members" }
   | { dialog: "search" }
   | { dialog: "reports" }
+  | { dialog: "waiting" }
   | { dialog: "report"; message: ChatMessage; name: string }
   | null;
 
@@ -1783,6 +1785,8 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const mutedChannel = (id: number) => (screen.places[channelPlace(screen.host, id)]?.muted ?? null) !== null;
   const close = () => setOpen(null);
   openReport = (message, name) => setOpen({ dialog: "report", message, name });
+  const approves = community.verification === "approval" && can(community.permissions, P.timeoutMembers);
+  const waiting = approves ? waitingIn(community).length : 0;
   const banners = (
     <>
       <ConnectionBanner connection={screen.connection} />
@@ -1799,7 +1803,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             <SettingsIcon size={16} />
           </button>
         </header>
-        {(can(community.permissions, P.createInvite) || community.moderates) && (
+        {(can(community.permissions, P.createInvite) || approves || community.moderates) && (
           <ul className="sidebar-actions">
             {can(community.permissions, P.createInvite) && (
               <li className="channel-row">
@@ -1808,6 +1812,22 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                     <UsersIcon size={16} />
                   </span>
                   <span className="channel-name">Invite people</span>
+                </button>
+              </li>
+            )}
+            {approves && (
+              <li className="channel-row">
+                <button className={waiting ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "waiting" })}>
+                  <span className="sigil" aria-hidden="true">
+                    <ShieldCheckIcon size={16} />
+                  </span>
+                  <span className="channel-name">New members</span>
+                  {waiting > 0 && (
+                    <>
+                      <span className="visually-hidden">{` (${waiting} waiting)`}</span>
+                      <Count n={waiting} />
+                    </>
+                  )}
                 </button>
               </li>
             )}
@@ -2025,6 +2045,9 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           onMember={(id) => setOpen({ dialog: "member", id })}
           onClose={close}
         />
+      )}
+      {open?.dialog === "waiting" && (
+        <WaitingDialog screen={screen} community={community} onMember={(id) => setOpen({ dialog: "member", id })} onClose={close} />
       )}
       {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
       {open?.dialog === "createChannel" && (
@@ -3381,7 +3404,7 @@ function Conversation({
                     : channel.canSend
                       ? `Message ${here}`
                       : heldBack === "approval"
-                        ? "A moderator must approve you"
+                        ? "Waiting for a moderator"
                         : heldBack === "wait" && verifyWait > 0
                           ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
                           : "You can't send messages here"
@@ -3447,6 +3470,9 @@ function Conversation({
             </ul>
           )}
         </Dialog>
+      )}
+      {heldBack === "approval" && !channel.canSend && (
+        <p className="slowmode muted">You can read now. You can write once a moderator approves you. They can see that you're waiting.</p>
       )}
       {maySend && channel.slowmode > 0 && (
         <p className="slowmode muted" role="status">

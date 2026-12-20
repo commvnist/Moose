@@ -1,5 +1,5 @@
 // Managing a community: channels and categories, roles, members, channel
-// permissions, invites, bans and the audit log. Every change goes to the
+// permissions, bans and the audit log. Invites are in Invites.tsx. Every change goes to the
 // worker as an action; the worker signs it and the community applies it
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
@@ -7,6 +7,7 @@
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import { full, time } from "./dates";
 import { Client } from "./client";
+import { CopyLink, Invites } from "./Invites";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
@@ -648,6 +649,7 @@ export function CommunitySettings({
   const sections: Section[] = [{ id: "overview", name: "Overview", body: <Overview {...part} onLeave={onLeave} /> }];
   const add = (bit: bigint, id: string, name: string, body: ReactNode) => can(p, bit) && sections.push({ id, name, body });
   add(P.manageServer, "moderation", "Moderation", <Moderation {...part} />);
+  if (can(p, P.createInvite) || can(p, P.manageServer)) sections.push({ id: "invites", name: "Invites", body: <Invites {...part} /> });
   add(P.manageRoles, "roles", "Roles", <Roles {...part} />);
   add(P.banMembers, "bans", "Bans", <Bans {...part} />);
   add(P.manageServer, "bots", "Bots", <Bots {...part} />);
@@ -1713,125 +1715,5 @@ export function MemberCard({
         )}
       </div>
     </Dialog>
-  );
-}
-
-// -- Invites ------------------------------------------------------------------
-
-const EXPIRY: [string, number][] = [
-  ["1 hour", 1],
-  ["1 day", 24],
-  ["7 days", 7 * 24],
-  ["Never", 0],
-];
-const USES: [string, number][] = [
-  ["No limit", 0],
-  ["1 use", 1],
-  ["5 uses", 5],
-  ["10 uses", 10],
-  ["25 uses", 25],
-  ["100 uses", 100],
-];
-
-/// `standing` is the link the community was founded with, which doesn't
-/// lapse; anyone may also make a link that lapses or allows a set number
-/// of joins.
-export function InviteDialog({
-  client,
-  screen,
-  standing,
-  onClose,
-}: {
-  client: Client;
-  screen: Screen;
-  standing: string | null;
-  onClose: () => void;
-}) {
-  const [hours, setHours] = useState(7 * 24);
-  const [uses, setUses] = useState(0);
-  // The link, and the failures counted when it was made: a later failure
-  // may be the server refusing it, so the link is no longer offered.
-  const [made, setMade] = useState<{ link: string; failures: number } | null>(null);
-  const shown = made && made.failures === screen.failures ? made.link : null;
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  async function make() {
-    setBusy(true);
-    setError(null);
-    try {
-      const link = await client.request<string>({ op: "createInvite", hours, maxUses: uses });
-      setMade({ link, failures: screen.failures });
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Dialog title="Invite people" onClose={onClose}>
-      <div className="stack">
-        {standing && (
-          <>
-            <p className="muted">Send this link to people you want in the community. It doesn't expire.</p>
-            <CopyLink link={standing} label="Community invite link" main={!shown} />
-          </>
-        )}
-        {standing && <h3 className="dialog-section">Make a link that expires</h3>}
-        <div className="field-pair">
-          <label>
-            <span>Expires after</span>
-            <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
-              {EXPIRY.map(([text, h]) => (
-                <option key={h} value={h}>
-                  {text}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span>Can be used</span>
-            <select value={uses} onChange={(e) => setUses(Number(e.target.value))}>
-              {USES.map(([text, n]) => (
-                <option key={n} value={n}>
-                  {text}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <Told fresh notice={screen.notice} />
-        {shown && <CopyLink link={shown} label="Invite link" main />}
-        <FormEnd
-          action="Create link"
-          busy={busy && "Making a link…"}
-          quiet={!!(standing || shown)}
-          onAction={() => void make()}
-          onCancel={standing || shown ? undefined : onClose}
-        />
-      </div>
-    </Dialog>
-  );
-}
-
-/// `main` marks the link the dialog was opened for, so its button is the
-/// dialog's main one.
-function CopyLink({ link, label, main = false }: { link: string; label: string; main?: boolean }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="row">
-      <input readOnly value={link} aria-label={label} onFocus={(e) => e.target.select()} />
-      <button
-        className={main ? "primary" : undefined}
-        onClick={async () => {
-          await navigator.clipboard?.writeText(link).catch(() => undefined);
-          setCopied(true);
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </button>
-    </div>
   );
 }

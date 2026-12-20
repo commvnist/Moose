@@ -1948,6 +1948,26 @@ blockquote.reported button.link {
   border-top: 1px solid var(--line);
 }
 
+/* What is said under a name in a list. */
+.line {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.links {
+  gap: var(--space-12);
+}
+
+.links > li + li {
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--line);
+}
+
+button.link.start {
+  align-self: start;
+  padding-inline: 0;
+}
+
 .narrow-only {
   display: none;
   font-size: var(--text-sm);
