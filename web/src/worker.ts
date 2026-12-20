@@ -6228,8 +6228,10 @@ async function inboxOnce() {
   const { items } = (await response.json()) as { items: { id: number; item: string }[] };
   pruneAsked();
   let handled = 0;
-  const drop = (id: number) => {
+  // What the item changed here is saved first: the home has the only copy.
+  const drop = async (id: number) => {
     handled += 1;
+    await persist();
     return account("DELETE", `/v1/inbox/${id}`);
   };
   type Opened = {
@@ -8978,6 +8980,7 @@ async function serve(request: Request): Promise<unknown> {
         );
         enqueue(who.address, who.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome });
       }
+      await persist();
       await account("DELETE", `/v1/inbox/${request_.id}`);
       requests = requests.filter((r) => r !== request_);
       push();

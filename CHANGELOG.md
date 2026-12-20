@@ -172,6 +172,8 @@ doesn't exist.
   couldn't store them, could be missing on it while their server was out of
   reach, and for good once it was gone. They are there when the app opens
   again, and it says so when storing keeps failing.
+- A friend's answer or an invitation to a conversation could be lost when the
+  app was closed the moment it came.
 - Two messages with the same words are told apart while they are sent.
 - **Messages are sent sooner.** The app asked the server a question and
   saved everything it holds before each one. It now sends at once, and

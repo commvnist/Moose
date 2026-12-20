@@ -541,7 +541,7 @@ function writtenBytes(page: Page) {
 }
 
 /// Keeps anything from being written to `store` of the page's database
-/// `name` until the page ends.
+/// `name` until `letGo`, or until the page ends.
 function holdShut(page: Page, name: string, store: string) {
   return page.evaluate(
     ([name, store]) =>
@@ -549,10 +549,14 @@ function holdShut(page: Page, name: string, store: string) {
         const request = indexedDB.open(name);
         request.onerror = () => fail(request.error);
         request.onsuccess = () => {
-          const records = request.result.transaction(store, "readwrite").objectStore(store);
+          const db = request.result;
+          const records = db.transaction(store, "readwrite").objectStore(store);
+          let shut = true;
+          Object.assign(globalThis, { __letGo: () => (shut = false) });
           const hold = () => {
             held();
-            records.count().onsuccess = hold;
+            if (shut) records.count().onsuccess = hold;
+            else db.close();
           };
           records.count().onsuccess = hold;
         };
@@ -560,6 +564,8 @@ function holdShut(page: Page, name: string, store: string) {
     [name, store],
   );
 }
+
+const letGo = (page: Page) => page.evaluate(() => void (globalThis as unknown as { __letGo: () => void }).__letGo());
 
 /// How many messages the page's browser keeps (sealed) for `where`: a
 /// community's host, or a conversation's key; for every place without it.
@@ -1847,7 +1853,22 @@ test.describe.serial("a community from its setup link", () => {
     await group.getByLabel("Group name").fill("Weekend plans");
     await group.getByLabel("Bea").check();
     await screen(erin, "11a-start-group");
+    // The home keeps the invite until Bea's app has stored what it says.
+    const invited = bea.context().waitForEvent("response", {
+      predicate: async (r) => r.url().endsWith("/v1/inbox") && r.ok() && ((await r.json()) as { items: unknown[] }).items.length > 0,
+      timeout: 60_000,
+    });
+    const taken: string[] = [];
+    bea.context().on("request", (r) => {
+      if (r.method() === "DELETE" && r.url().includes("/v1/inbox/")) taken.push(r.url());
+    });
+    await holdShut(bea, "comvoip", "kv");
     await group.getByRole("button", { name: "Start group" }).click();
+    await invited;
+    await bea.waitForTimeout(1500);
+    expect(taken).toEqual([]);
+    await letGo(bea);
+    await expect.poll(() => taken.length, { timeout: 30_000 }).toBeGreaterThan(0);
     await expect(group).toHaveCount(0, { timeout: 30_000 });
     const erinGroupBox = erin.getByRole("textbox", { name: "Message Weekend plans" });
     await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Say hello!")).toBeVisible({
