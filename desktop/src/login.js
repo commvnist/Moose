@@ -7,6 +7,21 @@
 export const LOGIN_ARG = "--hidden";
 
 /**
+ * A kept autostart entry brought up to date: an update can move the program
+ * (another version's AppImage, another folder). What the person or their
+ * desktop set in it, such as switching it off, stays.
+ * @param {string} kept
+ * @param {string} program
+ * @returns {string | null}
+ */
+export function refreshedEntry(kept, program) {
+  const now = autostartEntry(program);
+  if (!now) return null;
+  const line = (/** @type {string} */ key) => now.split("\n").find((l) => l.startsWith(key)) ?? "";
+  return kept.replace(/^Name=.*$/m, () => line("Name=")).replace(/^Exec=.*$/m, () => line("Exec="));
+}
+
+/**
  * The autostart entry that runs `program` at login, or null for a path
  * an entry can't hold (a line break). The path is quoted by the Desktop
  * Entry rules: `"`, `` ` ``, `$` and `\` escaped inside double quotes, then

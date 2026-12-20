@@ -32,6 +32,9 @@ electronFuses:
   grantFileProtocolExtraPrivileges: false
 win:
   target: nsis
+  # As it was first called, so pinned shortcuts, the login entry and Windows'
+  # own permissions still find the program after an update.
+  executableName: ComVOIP
 nsis:
   oneClick: true
   perMachine: false

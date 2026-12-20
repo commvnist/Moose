@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const N = ["com", "voip"].join("");
 const M = ["Com", "VOIP"].join("");
+const ID = `io.github.commvnist.${N}`;
 const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 
 /// What is signed, hashed, derived from or bound into a cipher: exactly
@@ -40,7 +41,7 @@ const KEPT = {
   "crates/server/src/peer.rs": [`"${N}-peer"`, `"${N}-grant"`],
   "crates/server/src/servers.rs": [`"/.well-known/${N}/server"`],
   "crates/server/src/network.rs": [`"${N}-network:"`, `"/.well-known/${N}/network"`],
-  "crates/bot/src/lib.rs": [`X-${M}-Signature: `],
+  "crates/bot/src/lib.rs": [`"x-${N}-signature"`],
   "crates/core/src/keys.rs": [`"${N}-verify:1:"`],
   "crates/proto/src/lib.rs": [`${N}.v1`],
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
@@ -61,9 +62,14 @@ const KEPT = {
   "web/sw/sw.js": [`\`${N}-\${RELEASE}\``, `startsWith("${N}-")`, `"${N}-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],
   // The apps: another id is another app beside the first, without its data.
-  "android/native/app/build.gradle": [`applicationId "io.github.commvnist.${N}"`],
-  "android/capacitor.config.json": [`"appId": "io.github.commvnist.${N}"`],
+  "android/native/app/build.gradle": [`applicationId "${ID}"`],
+  "android/capacitor.config.json": [`"appId": "${ID}"`],
   "android/native/app/src/main/AndroidManifest.xml": [`android:scheme="${N}"`],
+  // The desktop app's: Electron names its data folder and its keychain
+  // entry after `productName` here, and Linux its package after `name`.
+  "desktop/package.json": [`"name": "${N}-desktop"`, `"productName": "${M}"`, `"desktopName": "${N}.desktop"`],
+  "desktop/electron-builder.yml": [`appId: ${ID}\n`, `executableName: ${M}\n`, `schemes: [${N}]`],
+  "desktop/src/main.js": [`"${ID}"`, `"electron.app.${M}"`, `"${N}.desktop"`, `scheme: "${N}"`],
   // A server's own: another name starts an empty database, or none.
   "deploy/compose.yaml": [
     `name: ${N}\n`,

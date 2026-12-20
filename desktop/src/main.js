@@ -27,12 +27,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP } from "./name.js";
-import { autostartEntry, LOGIN_ARG } from "./login.js";
+import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+/// The app's id on Windows, the same as the installer's (electron-builder.yml
+/// `appId`): its notifications show the installed shortcut's name and icon.
+const WINDOWS_ID = "io.github.commvnist.comvoip";
+/// What versions up to 0.6.0 were called among Windows' login programs.
+const OLD_LOGIN_NAME = "electron.app.ComVOIP";
 const SETUP_URL = "comvoip://setup/index.html";
 
 const TYPES = {
@@ -166,6 +171,28 @@ function setCloseToTray(/** @type {boolean} */ on) {
 const autostartPath = () =>
   path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "autostart", "comvoip.desktop");
 
+/// An AppImage runs from a temporary mount; APPIMAGE names the file.
+const programPath = () => process.env.APPIMAGE || process.execPath;
+
+/// Brings the entry that opens the app at login up to date, if there is one:
+/// an update can leave it naming a program that has moved, or a former name.
+async function refreshLogin() {
+  try {
+    if (process.platform === "win32") {
+      const old = app.getLoginItemSettings().launchItems.find((item) => item.name === OLD_LOGIN_NAME);
+      if (!old) return;
+      app.setLoginItemSettings({ openAtLogin: true, enabled: old.enabled, args: [LOGIN_ARG] });
+      app.setLoginItemSettings({ openAtLogin: false, name: OLD_LOGIN_NAME });
+    } else if (process.platform === "linux" && existsSync(autostartPath())) {
+      const kept = await readFile(autostartPath(), "utf8");
+      const entry = refreshedEntry(kept, programPath());
+      if (entry && entry !== kept) await writeFile(autostartPath(), entry);
+    }
+  } catch (error) {
+    console.error(`couldn't bring the entry that opens the app at login up to date: ${error}`);
+  }
+}
+
 /// Whether the app opens (in the tray) when the person logs in.
 function opensAtLogin() {
   if (process.platform === "linux") return existsSync(autostartPath());
@@ -179,8 +206,7 @@ async function setOpenAtLogin(/** @type {boolean} */ on) {
     } else if (!on) {
       await rm(autostartPath(), { force: true });
     } else {
-      // An AppImage runs from a temporary mount; APPIMAGE names the file.
-      const entry = autostartEntry(process.env.APPIMAGE || process.execPath);
+      const entry = autostartEntry(programPath());
       if (!entry) throw new Error("the app's path can't be written in an autostart entry");
       await mkdir(path.dirname(autostartPath()), { recursive: true });
       await writeFile(autostartPath(), entry);
@@ -487,6 +513,7 @@ function linkIn(/** @type {readonly string[]} */ argv) {
 
 protocol.registerSchemesAsPrivileged([{ scheme: "comvoip", privileges: { standard: true, secure: true } }]);
 app.enableSandbox();
+if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId(WINDOWS_ID);
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -621,6 +648,10 @@ if (!app.requestSingleInstanceLock()) {
   app
     .whenReady()
     .then(async () => {
+      // Electron has named the data folder and the keychain entry after
+      // package.json's `productName` by now, which stays as it was so that an
+      // update finds both. What people see from here on is the app's name.
+      app.setName(APP);
       await serveApp(session.defaultSession);
       // Previews are fetched by Node, apart from the app's session, so no
       // site sees the app's cookies or keeps any of its own.
@@ -639,6 +670,7 @@ if (!app.requestSingleInstanceLock()) {
         return makePreview(direct, link);
       });
       await loadState();
+      if (app.isPackaged) await refreshLogin();
       // Windows takes the scheme at run time; macOS and Linux from the
       // installed app's description (electron-builder.yml `protocols`).
       if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("comvoip");
