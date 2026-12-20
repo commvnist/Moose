@@ -33,14 +33,14 @@ const view = { me: ME, member: true, removed: false, reading: false, community }
 const screen = {
   host: "here.example",
   servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true }],
-  connection: "online", view, messages: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1], earlier: [], reports: [],
+  connection: "online", view, messages: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1], earlier: [], spans: {}, reports: [],
   inviteLink: null, callCheck: false, recovery: null, warning: null, notice: null, halted: null, banner: null, failures: 0,
   atHome: true, contacts: { verified: [], changed: [] }, notify: null, copies: null,
   home: {
     friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ben@here.example", displayName: "Ben", moved: null, notice: null,
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null }],
     conversation: {
-      key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], earlier: [],
+      key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], earlier: [], spans: {},
       notice: null, banner: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],
       homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null,
     },
@@ -55,7 +55,7 @@ const worker = `
   onmessage = ({ data: { id, request } }) => {
     test.postMessage(request);
     postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
-    if (request.op === "init") postMessage({ type: "screen", screen: ${JSON.stringify(screen)} });
+    if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
   };`;
 
 /// LiveKit as far as call.ts uses it. `lk.hold` keeps it from connecting,
