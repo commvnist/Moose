@@ -220,6 +220,15 @@ test("mute and deafen hold from the press on, whatever the connection does", asy
   await mute.click();
   await expect.poll(() => heard(app)).toBe(true);
 
+  // LiveKit gets it back, but not the microphone.
+  await app.lk((lk) => {
+    lk.room.handlers.SignalReconnecting();
+    lk.microphone.stop();
+    lk.room.localParticipant.trackPublications.delete("microphone");
+    lk.room.handlers.Reconnected();
+  });
+  await expect.poll(() => heard(app), "heard again after a reconnection that lost the microphone").toBe(true);
+
   // While the app waits to join again by itself.
   await app.lk((lk) => { lk.room.handlers.Disconnected(9); });
   await expect(state).toContainText("try 1");

@@ -86,6 +86,8 @@ doesn't exist.
 - An incoming call no longer covers the message box and its "Send" button.
 - "Mute" and "Deafen" work at any moment of a call, also while it connects
   or reconnects, and stay on once it is connected.
+- If strong noise suppression fails during a call, others still hear you,
+  without it, and the app says so.
 - A call says "Connected" only once people can hear each other.
 - People no longer stay shown in a call after the call server crashed. They
   go once their app has been closed for a few minutes.

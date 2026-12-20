@@ -231,6 +231,9 @@ interface Live {
   /// The microphone as captured, held here so it can be silenced while
   /// LiveKit is still publishing it, or publishing it again.
   captured: LocalAudioTrack | null;
+  /// The noise filter failed here: the microphone goes without it until
+  /// the setting changes or the call is joined again.
+  unfiltered: boolean;
   meterTimer: ReturnType<typeof setInterval> | null;
   measuring: boolean;
   /// Made on first use: boosted voices and this device's level meter.
@@ -304,7 +307,10 @@ export class Calls {
 
   /// Applies a change to the voice settings to the call under way.
   private async settingsChanged(live: Live, was: VoiceSettings, now: VoiceSettings) {
-    if (now.noise !== was.noise) void this.microphone(live, () => this.denoise(live, true));
+    if (now.noise !== was.noise) {
+      live.unfiltered = false;
+      void this.microphone(live, () => this.denoise(live, true));
+    }
     if (now.mode !== was.mode) {
       live.talkHeld = false;
       void this.syncMicrophone(live);
@@ -465,6 +471,7 @@ export class Calls {
       joined: false,
       microphone: Promise.resolve(),
       captured: null,
+      unfiltered: false,
       meterTimer: null,
       measuring: false,
       context: null,
@@ -694,6 +701,8 @@ export class Calls {
         // Waits while LiveKit publishes it again after a new connection.
         if (!published() && live.captured) await participant.setMicrophoneEnabled(false);
         if (state.canSpeak && !state.muted && !published()) {
+          live.captured?.stop();
+          live.captured = null;
           const track = await live.lk.createLocalAudioTrack(microphoneOptions());
           live.captured = track;
           try {
@@ -788,21 +797,42 @@ export class Calls {
 
   /// Brings the microphone in line with the noise setting: the browser's
   /// processing, by capturing again with its options when `recapture`, and
-  /// RNNoise on or off. A filter that fails to start leaves the
-  /// microphone as captured, and says so.
+  /// RNNoise on or off. A filter that fails leaves the microphone as
+  /// captured, and says so; a microphone that can't be captured again is
+  /// muted.
   private async denoise(live: Live, recapture: boolean) {
     const track = live.room?.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
     if (!track) return;
-    const strong = voiceSettings().noise === "strong";
     try {
       if (recapture) await track.restartTrack(microphoneOptions());
-      if (strong && !track.getProcessor()) await track.setProcessor(new NoiseFilter());
+    } catch (e) {
+      console.error("the microphone couldn't be captured again", e);
+      live.state.muted = true;
+      this.silence(live);
+      this.error = "Your microphone isn't available.";
+      this.changed();
+      return;
+    }
+    const strong = voiceSettings().noise === "strong" && !live.unfiltered;
+    const filter = new NoiseFilter((e) => {
+      this.unfilter(live, e);
+      void this.microphone(live, () => this.denoise(live, false));
+    });
+    try {
+      if (strong && !track.getProcessor()) await track.setProcessor(filter);
       if (!strong && track.getProcessor()) await track.stopProcessor();
     } catch (e) {
-      console.error("the noise setting couldn't be applied to the microphone", e);
-      this.error = "Noise suppression couldn't start on this device.";
-      this.changed();
+      this.unfilter(live, e);
     }
+  }
+
+  /// Goes on without the noise filter, which failed with `e`.
+  private unfilter(live: Live, e: unknown) {
+    console.error("the noise filter failed; the microphone goes without it", e);
+    live.unfiltered = true;
+    if (this.live !== live) return;
+    this.error = "Noise suppression isn't working. Others hear you without it.";
+    this.changed();
   }
 
   /// Starts or stops sharing a screen. The browser asks which screen,
@@ -1000,6 +1030,8 @@ export class Calls {
         live.state.status = "connected";
         this.notice(live, "Reconnected.");
         this.changed();
+        // LiveKit says nothing if it couldn't publish the microphone again.
+        void this.syncMicrophone(live).then(() => this.changed());
       })
       .on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
         if (this.live !== live) return;
