@@ -1977,6 +1977,19 @@ impl Session {
         })
     }
 
+    /// The name the log last had for `identity` (hex), also once they left.
+    pub fn name_of(&self, identity: &str) -> Option<String> {
+        let id =
+            comvoip_core::keys::PublicKey::from_bytes(&manage::key_hex(identity).ok()?).ok()?;
+        match self.engine.member_profile(&id) {
+            Some(behind) => Some(behind.display_name.clone()),
+            None => self
+                .names()
+                .get(id.as_bytes().as_slice())
+                .map(|n| n.name.clone()),
+        }
+    }
+
     /// How many changes the server hasn't answered for yet.
     pub fn changes_waiting(&self) -> f64 {
         self.engine.changes_waiting() as f64
@@ -2562,6 +2575,8 @@ fn event_json(event: &Event) -> Value {
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
                 "edits": r.reported.as_ref().and_then(|m| m.edits).map(|(id, r)| json!({"id": id, "ref": b64(&r)})),
                 "problem": r.problem,
+                "closedAt": r.closed.as_ref().map(|c| c.0),
+                "closedBy": r.closed.as_ref().and_then(|c| c.1).map(|k| hex(&k)),
             })).collect::<Vec<_>>(),
         }),
         Event::Reported {

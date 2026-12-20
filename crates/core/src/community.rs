@@ -82,6 +82,8 @@ pub enum EntryError {
     NotAMember,
     #[error("the author lacks the permission to do this")]
     NotPermitted,
+    #[error("this would change who can see the channel, which needs the Manage Roles permission")]
+    OpensChannel,
     #[error("the author's highest role is not above the target")]
     Hierarchy,
     #[error("no such {0}")]
@@ -883,7 +885,10 @@ impl Community {
     /// in the replay would part it from those that hold it.
     ///
     /// Nobody comes in by the invite of someone banned, unless who decides
-    /// on bans vouches for it.
+    /// on bans vouches for it. Moving a channel between categories, or
+    /// setting it to follow its category, changes who can see it as setting
+    /// its overwrites does, and needs the same: Manage Roles, a place above
+    /// each role and member it touches, and what it changes held.
     fn check_standing(&self, who: &PublicKey, change: Option<&PbChange>) -> Result<(), EntryError> {
         match change {
             Some(PbChange::Join(c)) => {
@@ -896,6 +901,40 @@ impl Community {
                         .contains(Permissions::BAN_MEMBERS)
                 {
                     return Err(EntryError::Invalid("the invite is no longer valid"));
+                }
+                Ok(())
+            }
+            Some(PbChange::EditChannel(c)) => {
+                let Some(channel) = self.channels.get(&c.channel) else {
+                    return Ok(());
+                };
+                let mut moved = channel.clone();
+                if let Some(category) = c.category {
+                    moved.category = (category != 0).then_some(category);
+                }
+                if let Some(synced) = c.synced_with_category {
+                    moved.synced = synced;
+                }
+                let (before, after) = (self.overwrites_of(channel), self.overwrites_of(&moved));
+                if before == after {
+                    return Ok(());
+                }
+                self.require(who, Permissions::MANAGE_ROLES)
+                    .map_err(|_| EntryError::OpensChannel)?;
+                for subject in before.keys().chain(after.keys()) {
+                    let was = before.get(subject).copied().unwrap_or_default();
+                    let is = after.get(subject).copied().unwrap_or_default();
+                    if was == is {
+                        continue;
+                    }
+                    let changed = (was.allow.0 ^ is.allow.0) | (was.deny.0 ^ is.deny.0);
+                    self.require_grantable(who, Permissions::from_bits(changed))?;
+                    match subject {
+                        Subject::Role(EVERYONE) => {}
+                        Subject::Role(role) => self.require_role_below(who, *role)?,
+                        Subject::Member(member) if member == who => {}
+                        Subject::Member(member) => self.require_above(who, member)?,
+                    }
                 }
                 Ok(())
             }

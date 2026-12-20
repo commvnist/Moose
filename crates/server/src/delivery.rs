@@ -349,13 +349,17 @@ fn not_yours() -> ApiError {
 /// Removes what is left of the messages their senders deleted in `space`:
 /// message `id`, or every one for 0. The envelope and files go, except
 /// while a report of the message is open, whose evidence they are; the row
-/// goes too, unless it roots a thread with replies.
+/// goes too, unless it roots a thread with replies. Closed reports of such
+/// a message go first: they would list it with nothing left to show.
 pub(crate) async fn clear_deleted(
     conn: &mut sqlx::PgConnection,
     space: i64,
     id: i64,
 ) -> Result<(), sqlx::Error> {
     for sql in [
+        "DELETE FROM reports r USING messages m
+         WHERE r.space = $1 AND m.space = r.space AND m.id = r.message AND ($2 = 0 OR m.id = $2)
+           AND m.deleted_hash IS NOT NULL AND r.closed_at IS NOT NULL",
         "DELETE FROM messages m
          WHERE m.space = $1 AND ($2 = 0 OR m.id = $2) AND m.deleted_hash IS NOT NULL
            AND NOT HELD

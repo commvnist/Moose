@@ -1918,6 +1918,24 @@ ul.reports {
   gap: var(--space-16);
 }
 
+blockquote.reported button.link {
+  padding: 0;
+  min-height: 0;
+  color: inherit;
+}
+
+/* One line each: who, and what it said. */
+.closed-reports {
+  gap: var(--space-12);
+}
+
+.closed-reports p {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Four buttons: two by two where they don't fit one line. */
 @media (max-width: 43.75em) {
   .report .actions > button {

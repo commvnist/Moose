@@ -24,6 +24,13 @@ function ReasonField({ value, onChange }: { value: string; onChange: (value: str
   );
 }
 
+/// Asks before deleting someone's message.
+export const deleting = (sender: string) => ({
+  title: `Delete this message from ${sender}?`,
+  about: "It goes for everyone, and can't be brought back.",
+  act: "Delete",
+});
+
 const people = (n: number) => `${n} ${n === 1 ? "person" : "people"}`;
 
 /// "Ann", "Ann and Bo", "Ann, Bo and 3 others".
@@ -41,9 +48,22 @@ const TIMEOUTS: [string, number][] = [
   ["1 week", WEEK],
 ];
 
-export function TimeoutDialog({ client, member, name, onClose }: { client: Client; member: Member; name: string; onClose: () => void }) {
+export function TimeoutDialog({
+  client,
+  member,
+  name,
+  about = "",
+  onClose,
+}: {
+  client: Client;
+  member: Member;
+  name: string;
+  /// What the reason starts as.
+  about?: string;
+  onClose: () => void;
+}) {
   const [length, setLength] = useState(TIMEOUTS[0][1]);
-  const [reason, setReason] = useState("");
+  const [reason, setReason] = useState(about);
   return (
     <Dialog title={`Time out ${name}`} onClose={onClose}>
       <form
@@ -85,8 +105,8 @@ export function RemoveDialog({
   member,
   name,
   ban: startBan = false,
-  about,
-  onDone,
+  about = "",
+  report,
   onClose,
 }: {
   client: Client;
@@ -95,9 +115,10 @@ export function RemoveDialog({
   member: Member;
   name: string;
   ban?: boolean;
-  /// What to start the reason with.
+  /// What the reason starts as.
   about?: string;
-  onDone?: () => void;
+  /// Closes the report this answers, offered with the rest.
+  report?: () => Promise<unknown>;
   onClose: () => void;
 }) {
   const p = community.permissions;
@@ -105,13 +126,14 @@ export function RemoveDialog({
   const mayRemove = can(p, P.kickMembers);
   const mayCancel = can(p, P.manageServer);
   const [ban, setBan] = useState(mayBan && (startBan || !mayRemove));
-  const [reason, setReason] = useState(about ?? "");
+  const [reason, setReason] = useState(about);
   // What was picked against what each starts at: ticked for a ban, as
   // what could bring them back or go on for them.
   const [picked, setPicked] = useState<{ made?: boolean; cameBy?: boolean; webhooks?: boolean }>({});
   const on = { made: picked.made ?? ban, cameBy: picked.cameBy ?? ban, webhooks: picked.webhooks ?? ban };
   const [since, setSince] = useState(0);
   const [left, setLeft] = useState<{ invites: Invite[]; recent: RecentMessages } | null>(null);
+  const [closing, setClosing] = useState(!!report);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -160,7 +182,7 @@ export function RemoveDialog({
     try {
       const deleted = await client.request<number>({ op: "remove", removal });
       say(`${name} was ${ban ? "banned" : "removed"}${deleted ? `, and ${messages(deleted)} deleted` : ""}.`);
-      onDone?.();
+      if (closing) void report?.();
       onClose();
     } catch (e) {
       setError((e as Error).message);
@@ -275,6 +297,17 @@ export function RemoveDialog({
           </section>
         )}
         {brought.length > 0 && <Notice kind="info" still>{`${listed(brought)} joined by their links, and ${brought.length === 1 ? "stays" : "stay"}.`}</Notice>}
+        {report && (
+          <fieldset className="choice stack">
+            <legend className="visually-hidden">The report</legend>
+            <label>
+              <input type="checkbox" checked={closing} onChange={(e) => setClosing(e.target.checked)} />
+              <span>
+                <strong>Close the report</strong>
+              </span>
+            </label>
+          </fieldset>
+        )}
         {error ? <Notice kind="error">{error}</Notice> : <Told fresh notice={screen.notice} />}
         <FormEnd action={ban ? "Ban" : "Remove"} danger busy={busy && (ban ? "Banning…" : "Removing…")} onCancel={onClose} />
       </form>

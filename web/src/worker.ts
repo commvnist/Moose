@@ -524,6 +524,7 @@ function emptyScreen(host: string): Screen {
     banner: null,
     failures: 0,
     reports: null,
+    closedReports: [],
     atHome: false,
     home: null,
     notify: null,
@@ -1896,7 +1897,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         changed = true;
         break;
       case "reports":
-        screen.reports = event.reports;
+        {
+          const name = (id: string | null) => (id ? (engineOf(c)?.name_of(id) ?? null) : null);
+          const all = event.reports.map((r) => ({ ...r, senderName: name(r.sender), closedByName: name(r.closedBy) }));
+          screen.reports = all.filter((r) => r.closedAt === null);
+          screen.closedReports = all.filter((r) => r.closedAt !== null);
+        }
         changed = true;
         break;
       case "reported":

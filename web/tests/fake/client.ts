@@ -217,6 +217,7 @@ const screen: Screen = {
   banner: null,
   failures: 0,
   reports: null,
+  closedReports: [],
   atHome: false,
   contacts: { verified: [], changed: [] },
   home: null,

@@ -518,6 +518,12 @@ export interface Report {
   /// `ref`.
   edits: { id: number; ref: string } | null;
   problem: string | null;
+  /// When it was closed, Unix seconds, and by whom; null while open.
+  closedAt: number | null;
+  closedBy: string | null;
+  /// As the log names them, also once they left.
+  senderName: string | null;
+  closedByName: string | null;
 }
 
 export interface ChannelGrant {
@@ -982,6 +988,8 @@ export interface Screen {
   failures: number;
   /// Open reports for this moderator, newest first; null until fetched.
   reports: Report[] | null;
+  /// Those closed, newest first, until 30 days after they were filed.
+  closedReports: Report[];
   /// Home is shown in place of a server.
   atHome: boolean;
   /// People this account verified, and the key changes of friends and

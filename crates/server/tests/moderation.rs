@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use comvoip_core::permissions::Permissions;
 use comvoip_core::report::report_key;
 
 // -- Helpers ----------------------------------------------------------------
@@ -78,7 +79,7 @@ impl Client {
 
     async fn reports(&mut self) -> Vec<pb::Report> {
         match self
-            .request(Request::GetReports(pb::GetReports {}))
+            .request(Request::GetReports(pb::GetReports { closed: false }))
             .await
             .unwrap()
         {
@@ -313,7 +314,7 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
     let err = outsider_client.report_keys(channel).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
 
-    let message = owner_client
+    let message = alice_client
         .send_text(channel, epoch, vec![1; 32], false, vec![])
         .await
         .unwrap()
@@ -354,7 +355,7 @@ async fn a_report_reaches_only_moderator_devices_and_goes_when_closed_or_its_mes
         (report.channel, report.message, report.epoch),
         (channel, message, epoch)
     );
-    assert_eq!(report.sender_device, owner.device.public().to_vec());
+    assert_eq!(report.sender_device, alice.device.public().to_vec());
     assert_eq!(report.sealed, vec![9; 64]);
     // A member who moderates nothing lists none, and can't close it.
     assert!(alice_client.reports().await.is_empty());
@@ -393,7 +394,7 @@ async fn a_member_files_at_most_ten_reports_an_hour_and_reports_go_after_thirty_
     let (server, owner, mut owner_client) = founded().await;
     let (channel, _alice, mut alice_client, epoch) =
         shared_channel(&server, &owner, &mut owner_client, 0).await;
-    let message = owner_client
+    let message = alice_client
         .send_text(channel, epoch, vec![1; 32], false, vec![])
         .await
         .unwrap()
@@ -648,13 +649,20 @@ async fn a_reported_message_its_sender_deletes_is_hidden_and_kept_until_the_repo
         .report(channel, message, &[&owner])
         .await
         .unwrap();
+    // A reply keeps the message's place once its evidence goes.
+    let reply = pb::SendMessage {
+        thread: message,
+        ..tagged([2; 32])
+    };
+    owner_client.place(channel, epoch, reply).await.unwrap();
     alice_client
         .delete(channel, epoch, message, [1; 32])
         .await
         .unwrap();
 
     let page = alice_client.page(channel, true).await;
-    assert!(page.iter().all(|m| m.id != message), "still served");
+    let served = |m: &pb::StoredMessage| m.id == message && !m.envelope.is_empty();
+    assert!(!page.iter().any(served), "still served");
     let err = owner_client
         .report(channel, message, &[&owner])
         .await
@@ -665,7 +673,18 @@ async fn a_reported_message_its_sender_deletes_is_hidden_and_kept_until_the_repo
     assert_eq!(reports[0].envelope, vec![7; 32]);
     let close = Request::CloseReport(pb::CloseReport { id: reports[0].id });
     owner_client.ok(close).await.unwrap();
-    assert!(!ids(&server).await.contains(&message));
+    let kept: Vec<u8> = sqlx::query_scalar("SELECT envelope FROM messages WHERE id = $1")
+        .bind(message as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(kept.is_empty());
+    // Nor is the closed report listed with nothing left to show.
+    let closed = Request::GetReports(pb::GetReports { closed: true });
+    match owner_client.request(closed).await.unwrap() {
+        Reply::Reports(r) => assert!(r.reports.is_empty(), "{r:?}"),
+        other => panic!("unexpected reply {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -953,4 +972,71 @@ async fn a_text_is_stored_though_another_member_deleted_one_under_its_send_id() 
         .unwrap();
     assert!(own.deleted.is_empty());
     assert!(ids(&server).await.contains(&own.id));
+}
+
+#[tokio::test]
+async fn who_wrote_a_message_neither_sees_nor_closes_reports_of_it_and_others_see_who_closed_one() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, alice, mut alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let role = owner_client
+        .submit_change(
+            &owner.identity,
+            Change::CreateRole(pb::CreateRole {
+                name: "Moderators".into(),
+                permissions: Permissions::MANAGE_MESSAGES.0,
+                ..Default::default()
+            }),
+        )
+        .await;
+    owner_client
+        .submit_change(
+            &owner.identity,
+            Change::SetMemberRoles(pb::SetMemberRoles {
+                member: alice.id().to_vec(),
+                roles: vec![role],
+            }),
+        )
+        .await;
+    for (person, client) in [(&owner, &mut owner_client), (&alice, &mut alice_client)] {
+        client.ok(set_key(person, &person.device)).await.unwrap();
+    }
+    let message = alice_client
+        .send_text(channel, epoch, vec![1; 32], false, vec![])
+        .await
+        .unwrap()
+        .id;
+
+    // An app that seals a copy to its author all the same: they get none.
+    owner_client
+        .report(channel, message, &[&owner, &alice])
+        .await
+        .unwrap();
+    let id = owner_client.reports().await[0].id;
+    assert!(alice_client.reports().await.is_empty());
+    let close = Request::CloseReport(pb::CloseReport { id });
+    let err = alice_client.ok(close.clone()).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    // Nor is one taken that would reach nobody else.
+    let err = owner_client
+        .report(channel, message, &[&alice])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+
+    owner_client.ok(close).await.unwrap();
+    assert!(owner_client.reports().await.is_empty());
+    let all = async |client: &mut Client| match client
+        .request(Request::GetReports(pb::GetReports { closed: true }))
+        .await
+        .unwrap()
+    {
+        Reply::Reports(r) => r.reports,
+        other => panic!("unexpected reply {other:?}"),
+    };
+    let closed = all(&mut owner_client).await;
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].closed_by, owner.id().to_vec());
+    assert!(closed[0].closed_at > 0);
+    assert!(all(&mut alice_client).await.is_empty());
 }

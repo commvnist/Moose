@@ -388,6 +388,10 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
         ),
         EntryError::NotAMember => ApiError::not_a_member(),
         EntryError::NotPermitted | EntryError::Hierarchy => ApiError::not_permitted(),
+        EntryError::OpensChannel => ApiError::new(
+            ErrorCode::NotPermitted,
+            "That would change who can see the channel, which needs the Manage Roles permission.",
+        ),
         EntryError::Invalid("banned") => ApiError::banned(),
         EntryError::Invalid("the invite is no longer valid") => ApiError::new(
             ErrorCode::EntryRefused,
@@ -1524,6 +1528,31 @@ impl CommunityService {
                 let d = m.identity.document();
                 d.devices.iter().any(|x| x.device_key == *device) && !d.revoked.contains(device)
             })
+    }
+
+    /// The member whose document lists `device`, revoked or not.
+    pub async fn holder_of(&self, device: &[u8]) -> Option<PublicKey> {
+        let guard = self.state.read().await;
+        guard.as_ref()?.members.iter().find_map(|(id, m)| {
+            let d = m.identity.document();
+            let listed = d.devices.iter().map(|x| &x.device_key).chain(&d.revoked);
+            listed
+                .into_iter()
+                .any(|k| k.as_bytes().as_slice() == device)
+                .then_some(*id)
+        })
+    }
+
+    /// Every device member `identity` has or had, as its document lists
+    /// them.
+    pub async fn devices_ever(&self, identity: &PublicKey) -> Vec<Vec<u8>> {
+        let guard = self.state.read().await;
+        let Some(m) = guard.as_ref().and_then(|c| c.members.get(identity)) else {
+            return Vec::new();
+        };
+        let d = m.identity.document();
+        let listed = d.devices.iter().map(|x| &x.device_key).chain(&d.revoked);
+        listed.map(|k| k.to_vec()).collect()
     }
 
     /// Whether `device` belongs to a member now.

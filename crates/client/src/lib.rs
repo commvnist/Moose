@@ -162,6 +162,10 @@ const WRONG_COMMUNITY: &str = "This server isn't serving the community your invi
 fn change_refused(e: &EntryError) -> String {
     match e {
         EntryError::NotPermitted => "You don't have permission to do that.".into(),
+        EntryError::OpensChannel => {
+            "That would change who can see the channel, which needs the Manage Roles permission."
+                .into()
+        }
         EntryError::Hierarchy => {
             "Your highest role has to be above theirs (and above any role you give or take).".into()
         }
@@ -8570,6 +8574,8 @@ mod tests {
                 ),
                 sender_device: device.public().to_vec(),
                 epoch: 3,
+                closed_at: 0,
+                closed_by: Vec::new(),
                 envelope: Vec::new(),
             }
         };

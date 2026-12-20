@@ -6503,27 +6503,32 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(ben.getByText(/Slow mode: you can send again in \d+ seconds\./)).toBeVisible();
     await expect(ben.getByRole("button", { name: "Send" })).toBeDisabled();
 
-    // Ben reports a message of Ada's that she edited; she sees the edit as
-    // she wrote it, and deleting it from the report deletes the message.
-    await send(ada, "buy my seeds");
-    const adaBox = ada.getByRole("textbox", { name: "Message #general" });
-    await expect(log(ada).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
-    await expect(ada.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    await adaBox.press("ArrowUp");
-    const editing = ada.getByRole("textbox", { name: "Edit your message" });
+    // Ada reports a message Ben edited; she sees the edit as he wrote it,
+    // and deleting it from the report deletes the message.
+    await ada.getByRole("button", { name: "Edit #general" }).click();
+    await ada.getByLabel("Slow mode").selectOption({ label: "Off" });
+    await ada.getByRole("button", { name: "Save" }).click();
+    await ada.getByRole("button", { name: "Close" }).click();
+    await expect(ben.getByText("Slow mode is on: one message every 1 minute.")).toHaveCount(0, { timeout: 30_000 });
+    await send(ben, "buy my seeds");
+    const benBox = ben.getByRole("textbox", { name: "Message #general" });
+    await expect(log(ben).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
+    await expect(ben.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await benBox.press("ArrowUp");
+    const editing = ben.getByRole("textbox", { name: "Edit your message" });
     await expect(editing).toHaveValue("buy my seeds");
     await editing.fill("buy my seeds at seeds.example");
     await editing.press("Enter");
-    const said = log(ben).locator(".message", { hasText: "buy my seeds at seeds.example" });
+    const said = log(ada).locator(".message", { hasText: "buy my seeds at seeds.example" });
     await expect(said.getByText("(edited)")).toBeVisible({ timeout: 30_000 });
     await said.hover();
     await said.getByRole("button", { name: "Report message" }).click();
-    const dialog = ben.getByRole("dialog", { name: "Report message" });
+    const dialog = ada.getByRole("dialog", { name: "Report message" });
     await expect(dialog.getByText("Moderators will see this message and your reason, but not who reported it.")).toBeVisible();
     await dialog.getByLabel("Anything moderators should know (optional)").fill("posted in every channel");
-    await screen(ben, "report-dialog");
+    await screen(ada, "report-dialog");
     await dialog.getByRole("button", { name: "Send report" }).click();
-    await expect(ben.getByText("Reported to the moderators.")).toBeVisible({ timeout: 30_000 });
+    await expect(ada.getByText("Reported to the moderators.")).toBeVisible({ timeout: 30_000 });
 
     await expect(ada.getByRole("button", { name: "Reports (1)" })).toBeVisible({ timeout: 30_000 });
     await ada.getByRole("button", { name: "Reports (1)" }).click();

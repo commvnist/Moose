@@ -1820,7 +1820,11 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::GetReports(_) => match app.reports.list(community, session, now_seconds()).await {
+        Request::GetReports(g) => match app
+            .reports
+            .list(community, session, &g, now_seconds())
+            .await
+        {
             Ok(reports) => to.reply(id, Reply::Reports(reports)),
             Err(f) => to.failure(id, f),
         },
