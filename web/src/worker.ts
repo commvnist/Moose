@@ -176,6 +176,7 @@ import {
   type BlockedEntry,
 } from "./store";
 import { legible } from "./legible";
+import { Views } from "./views";
 import { end, Saver, type Keep } from "./saver";
 import { passwordProblem } from "./password";
 import { noAnswer, refusalOf } from "./refusal";
@@ -280,6 +281,7 @@ let history: History | null = null;
 /// the next start's.
 let held: Held | null = null;
 let saved: Saved | null = null;
+const views = new Views(viewOf, (session) => session.view_pending());
 const saver = new Saver(
   {
     save: async (texts) => {
@@ -1241,8 +1243,9 @@ function after(c: Conn) {
 }
 
 function afterOwn(c: Conn, session: Session) {
-  const { frames, sealed, events: json, keep, queued, logMoved } = session.take() as Taken & { sealed: Sealed[] };
+  const { frames, sealed, events: json, keep, queued, logMoved, viewMoved } = session.take() as Taken & { sealed: Sealed[] };
   const events = JSON.parse(json) as EngineEvent[];
+  views.gave(session, events, viewMoved);
   const ws = c.socket;
   saver.took(
     session,
@@ -1331,6 +1334,7 @@ interface Taken {
   keep: Keep;
   queued: Uint8Array[];
   logMoved: boolean;
+  viewMoved: boolean;
 }
 
 /// Puts the state of `session`, the engine at `place`, in `kept`, for the
@@ -1950,7 +1954,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   const engine = engineOf(c);
   if (!changed || !engine) return;
   const wasOut = screen.view?.removed === true;
-  screen.view = viewOf(engine);
+  screen.view = views.after(engine, screen.view);
   // The page says why this account is out, in place of the engine's words.
   if (screen.view.removed && !wasOut && events.some((e) => e.type === "failed" && e.channel === null)) screen.notice = null;
   // A leave the server refused: a later removal is someone else's doing.
@@ -4654,8 +4658,9 @@ function afterSpace(c: Conn, s: Space) {
 
 /// Sends, saves and shows what `session`, the engine of `s`, gives.
 function spaceGave(c: Conn, s: Space, session: Session) {
-  const { frames, events: json, keep, queued, logMoved } = session.take() as Taken;
+  const { frames, events: json, keep, queued, logMoved, viewMoved } = session.take() as Taken;
   const events = JSON.parse(json) as EngineEvent[];
+  views.gave(session, events, viewMoved);
   const ws = c.socket;
   saver.took(
     session,
@@ -4834,7 +4839,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   reached.delete(events);
   if (!changed || !s.session || !saved || !kept) return;
   const wasOut = screen.view?.removed === true;
-  screen.view = viewOf(s.session);
+  screen.view = views.after(s.session, screen.view);
   if (screen.view.removed && !wasOut) s.inIt = false;
   notePeople(s);
   wakeDue(s.key, s, true);

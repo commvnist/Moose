@@ -919,6 +919,10 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
             alice_peer.step(deadline).await;
         }
         assert_eq!(alice_peer.engine.take_keep(), Keep::State);
+        assert!(
+            alice_peer.engine.take_names_moved(),
+            "names shown as before"
+        );
         alice_peer.text(general, "hello alice").await
     });
     assert_eq!(got.1.sender, owner.id());

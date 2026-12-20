@@ -618,6 +618,27 @@ test("a community followed elsewhere starts again when its engine breaks, and go
   expect([await sends(app, HOME), await connections(app, HUB)]).toEqual([["to the community"], hub]);
 });
 
+test("a community followed elsewhere is shown as it is when its connection is lost and the server here says something", async ({ context }) => {
+  await device(context, true);
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  await says(app, HUB, { space: "9", events: [{ type: "signedIn", member: true }] });
+  const shown = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).screen.view?.reading ?? null, HOME);
+  // Its session reads no more once the connection is lost, which it gives
+  // only when next taken.
+  await app.worker.evaluate((home) => {
+    const { session } = (globalThis as any).inside.conns.get(home).community;
+    const view = JSON.parse(session.view());
+    session.disconnected = () => {
+      session.view = () => JSON.stringify({ ...view, reading: "no more" });
+      session.view_pending = () => true;
+    };
+  }, HOME);
+  await app.worker.evaluate((hub) => (globalThis as any).sockets.findLast((s: any) => s.host === hub).onclose({ code: 1006, reason: "" }), HUB);
+  await says(app, HOME, { space: "", events: [{ type: "failed", channel: null, message: "Slow down." }] });
+  await expect.poll(shown).toBe("no more");
+});
+
 test("a move still reaches the new server when the old one is signed in to again meanwhile", async ({ context }) => {
   await device(context);
   const app = await tab(context);

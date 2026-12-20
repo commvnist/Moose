@@ -1478,6 +1478,9 @@ pub struct Engine {
     /// answered: the app saves the engine then, so a reload while the
     /// community's servers can't be reached finds the log it showed.
     log_moved: bool,
+    /// A names key or a member's profile came since
+    /// [`Engine::take_names_moved`].
+    names_moved: bool,
 }
 
 impl Engine {
@@ -1574,6 +1577,7 @@ impl Engine {
             out: Vec::new(),
             events: Vec::new(),
             log_moved: false,
+            names_moved: false,
         })
     }
 
@@ -2707,6 +2711,18 @@ impl Engine {
         self.is_member() && self.setup_missing(intent).is_empty()
     }
 
+    /// Whether what names are shown by changed since the last call: a
+    /// message may bring it, with no event of its own.
+    pub fn take_names_moved(&mut self) -> bool {
+        std::mem::take(&mut self.names_moved)
+    }
+
+    /// Whether what names are shown by, or an event not yet taken, may have
+    /// changed what is shown since the last [`Engine::take`].
+    pub fn view_may_have_moved(&self) -> bool {
+        self.names_moved || !self.events.is_empty()
+    }
+
     /// Frames to send, in order, and events to show, since the last call.
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         (
@@ -2760,6 +2776,7 @@ impl Engine {
                 self.names_keys.remove(0);
             }
             self.names_keys.push(key);
+            self.names_moved = true;
             self.keep(Keep::State);
         }
     }
@@ -2874,6 +2891,7 @@ impl Engine {
         }
         self.member_profiles
             .insert(member, (plain.to_vec(), document));
+        self.names_moved = true;
         self.keep(Keep::State);
     }
 
