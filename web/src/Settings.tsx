@@ -282,7 +282,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
 
 /// Locks out every other device, for one that may be in someone else's
 /// hands: new keys, a new passkey or password in place of every old one.
-function ChangeKeys({ onClose }: { onClose: () => void }) {
+export function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
   const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);

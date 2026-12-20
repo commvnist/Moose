@@ -8,6 +8,7 @@ import {
   type FormEvent,
   type RefObject,
 } from "react";
+import { PasswordChanged } from "./AccountNotices";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
 import { CallSide } from "./calls/CallStage";
@@ -1391,6 +1392,7 @@ function Shell({
   }, [join, link]);
   return (
     <div className="shell">
+      {screen.home?.passwordChanged && <PasswordChanged change={screen.home.passwordChanged} />}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
         <Home home={screen.home} screen={screen} />

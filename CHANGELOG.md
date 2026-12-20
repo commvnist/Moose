@@ -162,8 +162,10 @@ doesn't exist.
   what is deleted here and what stays, offers to save a recovery key only
   this device has, and takes the device off your account's list.
 - **Change your password,** under Settings › Account, with the one you have
-  now. Your other devices stay signed in unless you choose to sign them
-  out. It needs a home server of this version.
+  now. Your other devices stay signed in. Each is told when it was changed
+  and on which device, by a notification and in the app, until you answer
+  there; if it wasn't you, change your keys from that notice. It needs a
+  home server of this version, and a device on an older one isn't told.
 
 ### Changed
 

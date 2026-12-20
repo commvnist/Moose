@@ -1748,6 +1748,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (c.via === null && c.host === saved?.home) {
           void syncInbox();
           void readVault();
+          void readNotices();
           void startDms();
         }
         changed = true;
@@ -1787,6 +1788,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "inboxChanged":
         void syncInbox();
         void readVault();
+        void readNotices();
         void lookForRemoval();
         break;
       case "changed":
@@ -5344,6 +5346,7 @@ function homeScreen(): HomeScreen | null {
     address: info(keysOf(saved).document).address,
     displayName: info(keysOf(saved).document).displayName,
     moved: movedTo(),
+    passwordChanged: passwordChanged(saved),
     notice: homeNotice,
   };
 }
@@ -7871,7 +7874,7 @@ async function signOutHere(anyway: boolean) {
 
 /// Changes the account's password: proves the current one to the home and
 /// wraps the vault key, which stays, under the new one.
-async function changePassword(current: string, next: string, signOutOthers: boolean) {
+async function changePassword(current: string, next: string) {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change your password.");
   const { token, vaultKey } = saved;
   const problem = await passwordProblem(next, ownNames(saved));
@@ -7909,13 +7912,54 @@ async function changePassword(current: string, next: string, signOutOthers: bool
     login.free();
     registration.free();
   }
-  if (!signOutOthers || !saved) return;
-  const own = public_key_of(keysOf(saved).deviceSeed);
+}
+
+interface AccountNotice {
+  id: number;
+  kind: string;
+  device_key: string | null;
+  at: number;
+}
+
+/// What other devices did to the account that this one hasn't answered,
+/// the newest first, as the home last said.
+let accountNotices: AccountNotice[] = [];
+/// Answered here, so a reading on its way then doesn't bring them back.
+const answeredNotices = new Set<number>();
+
+/// Reads them: at each sign-in, and when the home says something of the
+/// account's changed. A home of an older version has none to tell.
+async function readNotices() {
+  if (!saved?.token || movedTo()) return;
   try {
-    await adopt(await withoutDevices(token, (d) => d !== own));
+    const response = await account("GET", "/v1/account/notices");
+    if (!response.ok) return;
+    accountNotices = ((await response.json()) as { notices: AccountNotice[] }).notices;
+    push();
   } catch (error) {
-    console.warn("comvoip: the other devices weren't signed out:", error);
-    throw new Problem("Your password was changed, but your other devices couldn't be signed out. Remove them under Devices.");
+    console.warn("comvoip: the account's notices weren't read:", error);
+  }
+}
+
+function passwordChanged(state: Saved): HomeScreen["passwordChanged"] {
+  const changes = accountNotices.filter((n) => n.kind === "password" && !answeredNotices.has(n.id));
+  if (changes.length === 0) return null;
+  const [last] = changes;
+  const by = devices(state).find((d) => d.device === last.device_key);
+  // An account's first device is named "Browser", whatever browser it is.
+  const name = by && (by.label === "Browser" ? "a browser" : by.label || "an unnamed device");
+  return { ids: changes.map((n) => n.id), at: last.at, device: name ?? null };
+}
+
+async function passwordChangeSeen(ids: number[]) {
+  for (const id of ids) answeredNotices.add(id);
+  push();
+  try {
+    await refusal(await account("POST", "/v1/account/notices/seen", { ids }));
+  } catch (error) {
+    for (const id of ids) answeredNotices.delete(id);
+    push();
+    throw error;
   }
 }
 
@@ -10385,7 +10429,10 @@ async function serve(request: Request): Promise<unknown> {
       await signOutHere(request.anyway);
       return null;
     case "changePassword":
-      await changePassword(request.current, request.next, request.signOutOthers);
+      await changePassword(request.current, request.next);
+      return null;
+    case "passwordChangeSeen":
+      await passwordChangeSeen(request.ids);
       return null;
     case "removeDevice": {
       if (!saved) return null;

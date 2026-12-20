@@ -131,10 +131,11 @@ async function asset(request) {
 // -- Pushes ----------------------------------------------------------------------
 //
 // A push carries no message: only `{t, k}`, the wake token's id and what
-// kind of thing arrived ("message", "mention" or "all"), padded to one
-// size. The app keeps each token id's place and its name in the
-// `comvoip-push` database (worker.ts, nameToken); the notification names
-// that place, and opening it opens the app, which reads the message.
+// kind of thing arrived ("message", "mention", "all", or "account" for a
+// changed password), padded to one size. The app keeps each token id's
+// place and its name in the `comvoip-push` database (worker.ts, nameToken);
+// the notification names that place, and opening it opens the app, which
+// reads the message.
 
 self.addEventListener("push", (event) => {
   event.waitUntil(showPush(event));
@@ -152,6 +153,17 @@ async function showPush(event) {
   // The app is open and looked at: it shows what arrived itself.
   if (windows.some((w) => w.visibilityState === "visible" && w.focused)) return;
   const where = typeof wake.t === "string" ? await placeOf(wake.t) : null;
+  if (wake.k === "account") {
+    // Its own tag: a message's notification must not take its place.
+    await self.registration.showNotification("Your password was changed", {
+      body: "Not you? Open Moose now.",
+      tag: "comvoip-account",
+      icon: "/icon-192.png",
+      badge: "/badge.png",
+      data: null,
+    });
+    return;
+  }
   const title = wake.k === "mention" ? "You were mentioned" : "New message";
   const body = where ? `In ${where.name}` : "Open Moose to read it.";
   await self.registration.showNotification(title, {

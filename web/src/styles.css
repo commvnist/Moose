@@ -65,6 +65,15 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   height: 100%;
 }
 
+/* A banner about the account, over the rail and every page. */
+.shell:has(> .banner) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.shell > .banner {
+  grid-column: 1 / -1;
+}
+
 .app {
   display: grid;
   grid-template-columns: minmax(0, min(15rem, 40vw)) minmax(0, 1fr) 15rem;
@@ -839,6 +848,10 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto 1fr;
     min-height: 0;
+  }
+
+  .shell:has(> .banner) {
+    grid-template-rows: auto auto minmax(0, 1fr);
   }
 
   .rail,

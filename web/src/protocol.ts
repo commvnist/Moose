@@ -355,7 +355,9 @@ export type Request =
   /// even where the home can't be told, which then still lists it.
   | { op: "signOutHere"; anyway: boolean }
   /// Puts password `next` in place of `current`.
-  | { op: "changePassword"; current: string; next: string; signOutOthers: boolean }
+  | { op: "changePassword"; current: string; next: string }
+  /// This device's answer to password changes: they were the person's own.
+  | { op: "passwordChangeSeen"; ids: number[] }
   /// What a key change must make: a new password when the account has one.
   | { op: "keyChangeNeeds" }
   /// Starts a key change: checks the recovery key and asks the home for
@@ -1148,6 +1150,10 @@ export interface HomeScreen {
   /// this device's home: the device stops writing there and shows how to
   /// sign in at the new home.
   moved: { address: string; host: string } | null;
+  /// The password changes another device made that this one hasn't
+  /// answered: the last one's time and device, as that device is named in
+  /// the account's list (null: it isn't on it).
+  passwordChanged: { ids: number[]; at: number; device: string | null } | null;
   notice: string | null;
 }
 

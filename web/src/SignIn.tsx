@@ -83,7 +83,6 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
   const [needs, setNeeds] = useState<{ password: boolean; names: string[] } | null>(null);
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
-  const [out, setOut] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -98,9 +97,9 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
     try {
       const problem = next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
       if (problem) throw new Error(problem);
-      await client.request({ op: "changePassword", current, next, signOutOthers: out });
+      await client.request({ op: "changePassword", current, next });
       onClose();
-      say(out ? "Your password was changed, and your other devices were signed out." : "Your password was changed.");
+      say("Your password was changed.");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
@@ -143,16 +142,10 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
           />
           <PasswordHint id="next-password-hint" password={next} names={needs?.names ?? []} />
         </label>
-        {others(home) > 0 && (
-          <label className="toggle">
-            <input type="checkbox" checked={out} onChange={(e) => setOut(e.target.checked)} disabled={busy} />
-            <span>
-              <strong>Sign out my other devices</strong>
-              <small className="muted">They delete what they kept, and need the new password.</small>
-            </span>
-          </label>
-        )}
-        <p className="fine">If someone may have used your old password, change your keys too, under Account.</p>
+        <p className="fine">
+          {others(home) > 0 && "Your other devices stay signed in, and each is told of the change. "}
+          If someone may have used your old password, change your keys too, under Account.
+        </p>
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd
           action="Change"
