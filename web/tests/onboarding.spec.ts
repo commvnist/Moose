@@ -57,6 +57,12 @@ async function closeSettings(page: Page) {
   await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Close" }).click();
 }
 
+/// Waits until a dialog just closed has taken its entry out of the page's
+/// history: a reload in the same moment would be called off.
+async function dialogGone(page: Page) {
+  await page.waitForFunction(() => !(history.state as { layers?: number } | null)?.layers);
+}
+
 function databaseUrl(db: string): string {
   return `${process.env.COMVOIP_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`;
 }
@@ -673,6 +679,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
     await check.getByRole("button", { name: "Done" }).click();
     await expect(setup).toHaveCount(0);
+    await dialogGone(owner);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await expect(setup).toHaveCount(0);
@@ -787,6 +794,7 @@ test.describe.serial("a community from its setup link", () => {
     await screen(erin, "3c-settings");
     await effects.uncheck();
     await settings.getByRole("button", { name: "Close" }).click();
+    await dialogGone(erin);
 
     // After a reload the device picks up where it was: same identity,
     // history from the server, and it can still send.
@@ -855,6 +863,7 @@ test.describe.serial("a community from its setup link", () => {
     chooser = owner.waitForEvent("filechooser");
     await owner.getByRole("button", { name: "Attach files" }).click();
     await (await chooser).setFiles({ name: "broken.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(10) });
+    await expect(chips.getByText("broken.bin")).toBeVisible();
     await box.fill("with the broken file");
     await box.press("Enter");
     await expect(owner.getByRole("button", { name: "Sending after upload…" })).toBeDisabled();
@@ -1561,9 +1570,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(join.getByRole("alert")).toContainText("That invite link is incomplete");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
     await join.getByRole("button", { name: "Cancel" }).click();
-    // The dialog's entry in the history goes first: a reload in the same
-    // moment would be called off.
-    await owner.waitForFunction(() => !(history.state as { layers?: number } | null)?.layers);
+    await dialogGone(owner);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
@@ -2043,8 +2050,10 @@ test.describe.serial("a community from its setup link", () => {
     await signIn(tablet);
     await expect(log(tablet).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await closeSettings(bea);
+    await dialogGone(bea);
     await phoneContext.close();
     await tabletContext.close();
   });
@@ -2092,7 +2101,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByRole("alert")).toContainText("That code doesn't match either. Nothing was sent");
     await expect(dialog.getByLabel("Code shown on the new device")).toHaveCount(0);
     await dialog.getByRole("button", { name: "Close" }).click();
-    await expect(fresh.getByRole("status")).toHaveText("Waiting for your other device…");
+    await expect(fresh.getByRole("status").filter({ hasText: "Waiting for your other device…" })).toBeVisible();
     await expect(devices.getByRole("listitem")).toHaveCount(4);
 
     // A new link, opened on her first browser as a scanned QR code would
@@ -2180,8 +2189,9 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(bea).getByText("Bea on a linked device")).toBeVisible({ timeout: 60_000 });
     await screen(fresh, "14-linked-device");
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
+    await closeSettings(bea);
     await context.close();
   });
 
@@ -2698,8 +2708,10 @@ test.describe.serial("a community from its setup link", () => {
     // kept the keys it held, though every other device of hers is gone.
     await expect(log(tablet).getByText("first stone")).toBeVisible({ timeout: 60_000 });
     await home(bea);
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await closeSettings(bea);
+    await dialogGone(bea);
     await phoneContext.close();
 
     // The new passkey opens her account too, where nothing of hers is kept;
@@ -5295,9 +5307,9 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await profile.getByLabel("Status").fill("Out sailing");
     await profile.getByLabel("About you").fill("Keeps the light on.");
     await screen(alice, "21-edit-profile");
-    const save = alice.getByRole("button", { name: "Save", exact: true });
-    await save.click();
-    await expect(save).toHaveCount(0, { timeout: 30_000 });
+    await alice.getByRole("button", { name: "Save", exact: true }).click();
+    // It says "Saving…" until the server has it.
+    await expect(alice.getByRole("button", { name: /^(Save|Saving…)$/ })).toHaveCount(0, { timeout: 30_000 });
     await closeSettings(alice);
     // The server holds the profile only sealed, at one padded size.
     const stored = sql("SELECT encode(sealed, 'escape') FROM profiles");
@@ -5472,6 +5484,7 @@ test("a member searches the messages their device kept, finds files by name, nev
       )
       .toBe(1);
     await search.getByRole("button", { name: "Close" }).click();
+    await dialogGone(erin);
     // The first start after them shows them all; the next shows only the
     // newest.
     await erin.reload();
@@ -5798,6 +5811,7 @@ test("a device's lock changes or turns off only with its current PIN, and what i
       timeout: 30_000,
     });
     await search.getByRole("button", { name: "Close" }).click();
+    await dialogGone(page);
     await page.reload();
     await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
     await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
@@ -6265,6 +6279,7 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     const settings = page.getByRole("dialog", { name: "Settings" });
     const openSettings = () => settingsOf(page, "Devices");
     const locked = async () => {
+      await dialogGone(page);
       await page.reload();
       await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
     };
@@ -6451,7 +6466,7 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
     await settings.getByLabel("PIN or passphrase").fill("246810");
     await settings.getByLabel("Again").fill("246810");
     await settings.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(settings.getByText(/with your PIN or passphrase as the other way in/)).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByText(/^This device is locked with a passkey, with your PIN or passphrase/)).toBeVisible({ timeout: 30_000 });
     // The PIN changes, proven by the passkey; the new PIN's proof isn't kept.
     await crash(true);
     await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
