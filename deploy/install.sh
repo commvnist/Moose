@@ -1261,6 +1261,24 @@ prepare_version() { # prepare_version <backup>
     TO="$(version_of "$image")"
 }
 
+# A restore moves each group's step on by 2^20 and more (db.rs, `MOVE_STEPS`),
+# and the first app of 0.7.0 or later to open it starts it again there. The
+# apps before that can't, and would go on sending what nobody can read.
+ask_about_waiting() {
+    local waiting answer
+    case "$TO" in 0.[0-6].*) ;; *) return 0 ;; esac
+    waiting="$(query "SELECT count(*) FROM groups WHERE epoch - start_epoch >= 1048576")" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
+    [ "$waiting" != 0 ] || return 0
+    say ""
+    say "Since the restore nobody has opened $waiting of the channels and conversations"
+    say "here. On $TO people can't read what is new in those: only 0.7.0 and later can set"
+    say "their encryption up again. So first let someone who is in them open the app and"
+    say "wait a minute, or go back and update again later."
+    [ -z "$yes" ] || return 0
+    answer="$(ask "Go back all the same? Type yes:")" || fail "This needs an answer typed at a terminal, or --yes. $SAFE"
+    [ "$answer" = yes ] || fail "Not done. $SAFE"
+}
+
 rollback() { # rollback [<backup>] [--with-data] [--yes]
     local from with_data yes a domain was
     from="" with_data="" yes=""
@@ -1291,6 +1309,7 @@ rollback() { # rollback [<backup>] [--with-data] [--yes]
     else
         say "Going back from $was to $TO, which ran on $(backup_time "$DIR/backups/$from")."
         say "Messages, files and settings stay as they are now."
+        ask_about_waiting
         ROLLBACK="$from"
         apply_next "$domain" "Going back to $TO"
     fi

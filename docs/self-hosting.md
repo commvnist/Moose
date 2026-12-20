@@ -149,6 +149,10 @@ says so and leaves the server as it was. Then you can go back with that
 version's own database, by adding `--with-data`. That is a restore: read
 "Putting a backup back" first.
 
+Going back to a version before 0.7.0 soon after a restore: channels and
+conversations nobody has opened since the restore would stay silent there.
+The rollback counts them and asks first.
+
 ## Backups
 
 Your server backs itself up each night at about 3:30, and before each
