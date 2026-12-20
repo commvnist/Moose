@@ -4,7 +4,7 @@
 // signalling marks it encrypted; a track marked unencrypted is passed on
 // as it arrives. The call server could therefore flip a member's mark and
 // have its own frames play under that member's name until the app next
-// notices. Every member of a ComVOIP call encrypts what it sends, so here
+// notices. Every member of a Hemstow call encrypts what it sends, so here
 // each received frame must decrypt with the call's keys or it is dropped;
 // LiveKit still passes on empty frames and its fixed blank frames (an 8x8
 // black VP8 keyframe, 2x2 H.264, Opus silence) carrying the trailer the

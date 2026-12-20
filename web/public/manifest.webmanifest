@@ -1,7 +1,7 @@
 {
-  "name": "ComVOIP",
-  "short_name": "ComVOIP",
-  "description": "End-to-end encrypted chat and calls for your community.",
+  "name": "Hemstow",
+  "short_name": "Hemstow",
+  "description": "A home for your people, kept private.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

@@ -3,6 +3,8 @@
 // doesn't cover: an XDG autostart entry
 // (https://specifications.freedesktop.org/autostart-spec/latest/).
 
+import { APP } from "./name.js";
+
 /// The argument the app is started with at login: it opens in the tray.
 export const LOGIN_ARG = "--hidden";
 
@@ -36,7 +38,7 @@ export function autostartEntry(program) {
   return [
     "[Desktop Entry]",
     "Type=Application",
-    "Name=ComVOIP",
+    `Name=${APP}`,
     `Exec="${quoted}" ${LOGIN_ARG}`,
     "X-GNOME-Autostart-enabled=true",
     "",

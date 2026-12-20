@@ -201,11 +201,11 @@ export async function makeLockPasskey(salt: string): Promise<LockKey> {
   try {
     created = (await navigator.credentials.create({
       publicKey: {
-        rp: { name: "ComVOIP" },
+        rp: { name: "Hemstow" },
         user: {
           id: crypto.getRandomValues(new Uint8Array(16)),
           name: "This device's lock",
-          displayName: "ComVOIP lock for this device",
+          displayName: "Hemstow lock for this device",
         },
         challenge: crypto.getRandomValues(new Uint8Array(32)),
         pubKeyCredParams: [

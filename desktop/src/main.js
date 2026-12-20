@@ -1,5 +1,5 @@
 // @ts-check
-// The ComVOIP desktop app. It shows the web app from its own files under
+// The Hemstow desktop app. It shows the web app from its own files under
 // the address of the server it talks to, so the page works exactly as on
 // the website while its code comes from this package, never from a server
 // (docs/adr/0001-technology-stack.md, "the end-to-end guarantee").

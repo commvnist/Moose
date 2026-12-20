@@ -3,7 +3,7 @@
   "productName": "ComVOIP",
   "desktopName": "comvoip.desktop",
   "version": "0.6.0",
-  "description": "ComVOIP for Windows, macOS and Linux",
+  "description": "Hemstow for Windows, macOS and Linux",
   "license": "AGPL-3.0-or-later",
   "private": true,
   "type": "module",

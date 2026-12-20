@@ -1435,7 +1435,7 @@ test.describe.serial("a community from its setup link", () => {
     );
     await owner.goto(goInvite);
     await expect(owner.getByRole("heading", { name: "Go club" })).toBeVisible();
-    await owner.getByRole("button", { name: "Already have a ComVOIP account?" }).click();
+    await owner.getByRole("button", { name: "Already have a Hemstow account?" }).click();
     await owner.getByLabel("Your address").fill("ada@localhost");
     await owner.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
@@ -3826,7 +3826,7 @@ test("a conversation's call runs on the server nearest its callers, which admits
       (route) => route.fulfill({ status: 503 }),
     );
     await hana.page.goto(invite);
-    await hana.page.getByRole("button", { name: "Already have a ComVOIP account?" }).click();
+    await hana.page.getByRole("button", { name: "Already have a Hemstow account?" }).click();
     await hana.page.getByLabel("Your address").fill(`hana@${domainH}`);
     await hana.page.getByRole("button", { name: "Continue" }).click();
     const join = hana.page.getByRole("dialog", { name: "Join Valley" });
@@ -6718,7 +6718,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await owner.getByRole("button", { name: "Create channel" }).last().click();
     const notes = owner.getByRole("button", { name: "notes", exact: true });
     await expect(notes).toBeVisible({ timeout: 30_000 });
-    await expect(owner).toHaveTitle("#general · Reading room – ComVOIP");
+    await expect(owner).toHaveTitle("#general · Reading room – Hemstow");
 
     await box(owner).fill("half a thought about @Max");
     await notes.click();

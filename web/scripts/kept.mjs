@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 const N = ["com", "voip"].join("");
 const M = ["Com", "VOIP"].join("");
 const ID = `io.github.commvnist.${N}`;
+const JAVA = `android/native/app/src/main/java/io/github/commvnist/${N}`;
 const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 
 /// What is signed, hashed, derived from or bound into a cipher: exactly
@@ -65,6 +66,9 @@ const KEPT = {
   "android/native/app/build.gradle": [`applicationId "${ID}"`],
   "android/capacitor.config.json": [`"appId": "${ID}"`],
   "android/native/app/src/main/AndroidManifest.xml": [`android:scheme="${N}"`],
+  // The servers saved in the Android app, and the links it opens.
+  [`${JAVA}/Servers.java`]: [`getSharedPreferences("${N}"`],
+  [`${JAVA}/Routes.java`]: [`"${N}".equalsIgnoreCase(`],
   // The desktop app's: Electron names its data folder and its keychain
   // entry after `productName` here, and Linux its package after `name`.
   "desktop/package.json": [`"name": "${N}-desktop"`, `"productName": "${M}"`, `"desktopName": "${N}.desktop"`],

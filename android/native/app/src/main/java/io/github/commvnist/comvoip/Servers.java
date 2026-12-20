@@ -30,7 +30,7 @@ final class Servers {
                 if (origin != null && origin.equals(Routes.appOrigin(origin))) out.add(origin);
             }
         } catch (JSONException e) {
-            android.util.Log.e("ComVOIP", "the saved servers can't be read; starting without them", e);
+            android.util.Log.e("Hemstow", "the saved servers can't be read; starting without them", e);
         }
         return out;
     }

@@ -1,7 +1,7 @@
 # Installers for Windows (NSIS), macOS (DMG) and Linux (AppImage, deb).
 # `npm run dist` builds the app's files into web/ first.
 appId: io.github.commvnist.comvoip
-productName: ComVOIP
+productName: Hemstow
 # Releases are uploaded by hand for now; nothing is published from a build.
 publish: null
 directories:
@@ -16,7 +16,7 @@ files:
 # Invite and setup links as comvoip://<server>/invite#…, registered with
 # macOS and Linux here and by the app itself on Windows (src/main.js).
 protocols:
-  - name: ComVOIP link
+  - name: Hemstow link
     schemes: [comvoip]
 # Only this package's own code runs: no Node options or inspector from the
 # environment, no running as plain Node, and the app loaded only from its
@@ -47,10 +47,10 @@ mac:
   entitlementsInherit: build/entitlements.mac.plist
   # What macOS shows when a call first asks for the microphone or camera.
   extendInfo:
-    NSMicrophoneUsageDescription: ComVOIP uses the microphone in calls.
-    NSCameraUsageDescription: ComVOIP uses the camera in calls when you turn it on.
+    NSMicrophoneUsageDescription: Hemstow uses the microphone in calls.
+    NSCameraUsageDescription: Hemstow uses the camera in calls when you turn it on.
 linux:
   target: [AppImage, deb]
   category: Network;Chat
-  maintainer: ComVOIP
+  maintainer: Hemstow
   syncDesktopName: true
