@@ -24,8 +24,8 @@ const AHEAD = 1.5;
 const BEHIND = 0.75;
 /// Rows added in one frame beyond those the screen needs, and the time, in
 /// milliseconds, they may take: a slow device adds fewer at once.
-const PER_FRAME = 6;
-const BUDGET = 5;
+const PER_FRAME = 3;
+const BUDGET = 3;
 /// Screens from what isn't held at which it is asked for.
 const ASK = 4;
 /// The tallest that what isn't held makes the list, whatever the history.
@@ -126,8 +126,9 @@ export function Log({
     drew: 0,
     /// Drawing ahead until there is enough of it again.
     filling: true,
-    /// What drawing one row takes here, in milliseconds, by the last ones.
-    cost: 1,
+    /// What drawing one row takes here, in milliseconds, by the last ones:
+    /// as slow as can be until it is known.
+    cost: BUDGET,
     /// The list's height and scroll position as last written.
     total: 0,
     put: -1,
