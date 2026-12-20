@@ -1923,8 +1923,10 @@ impl CommunityService {
         }
         // Limits on moderation settings bind entries made now; a relayed
         // entry was taken by its rules when made, and replay skips what
-        // breaks them.
-        if own {
+        // breaks them. Replay takes a conversation's settings, though, and
+        // an author may vouch for a backdated entry of their own, so there
+        // a relayed entry is checked too.
+        if own || c.is_conversation() {
             c.check_new(signed)
                 .map_err(|e| Failure::from(refused(&e)))?;
         }

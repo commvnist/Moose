@@ -778,25 +778,37 @@ impl Community {
         .then_some(m.joined_sequence)
     }
 
-    /// Checks an entry's moderation fields against their limits. These
-    /// are judged only where an entry is made (the server taking a
-    /// submission, an app before signing one): replay skips a field that
-    /// breaks them, as releases that predate the field do, so every
+    /// Checks an entry's moderation fields against their limits, and that
+    /// a conversation's settings change only its name. These are judged
+    /// only where an entry is made (the server taking a submission, an app
+    /// before signing one): replay skips a moderation field that breaks
+    /// them, as releases that predate the field do, and takes a
+    /// conversation's other settings, as every release does, so every
     /// version agrees on which entries stand, whichever version stored
     /// them. Everything else about the entry is [`Community::apply`]'s.
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
         let (entry, _) = open_entry(signed)?;
         match entry.change {
             Some(PbChange::SetCommunity(c)) => {
-                if let Some(level) = c.verification_level {
-                    if self.is_conversation() {
+                // A group's members may all hold Manage Server, to name
+                // it, which must not let one of them have its messages
+                // expire: whatever isn't its name is refused, a setting
+                // added later too.
+                if self.is_conversation() {
+                    let naming = pb::SetCommunity {
+                        name: c.name.clone(),
+                        sealed_name: c.sealed_name.clone(),
+                        names_key_id: c.names_key_id.clone(),
+                        ..Default::default()
+                    };
+                    if c != naming {
                         return Err(EntryError::Invalid(
-                            "only a community has a verification level",
+                            "only a community has settings besides its name",
                         ));
                     }
-                    if level_of(level).is_none() {
-                        return Err(EntryError::Invalid("unknown verification level"));
-                    }
+                }
+                if c.verification_level.is_some_and(|l| level_of(l).is_none()) {
+                    return Err(EntryError::Invalid("unknown verification level"));
                 }
                 if let Some(rules) = &c.automod {
                     self.check_automod(rules)?;

@@ -28,6 +28,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   one step at a time.
 - **On a phone, tapping a message shows its actions** instead of every
   message showing all of them, and a conversation's header fits the screen.
+- **A conversation's settings hold its name and nothing else.** Servers
+  and apps refuse a change that sets how long a conversation's messages
+  are kept, who may join it, an icon or automod rules. The app never
+  offered these for a conversation, but a changed one could set them.
 
 ## [0.5.1] - 2026-12-19
 
