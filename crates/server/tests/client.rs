@@ -8280,6 +8280,37 @@ async fn a_webhook_post_shows_once_when_two_member_apps_may_relay_it() {
     assert_eq!((again(&owner_peer), again(&alice_peer)), (0, 0));
 }
 
+/// Whoever made a webhook knows its URL: it stops with their ban, also
+/// where the one banning may not delete webhooks, and starts again for
+/// whoever gives it a new one.
+#[tokio::test]
+async fn a_webhook_takes_no_posts_while_its_maker_is_banned() {
+    use sha2::Digest;
+    let (server, owner, owner_peer, general) = set_up_with_bots().await;
+    drop(owner_peer);
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let mallory = Person::new();
+    let (mut theirs, _) = Client::login(&server, &mallory).await;
+    submitted(&mut theirs, &mallory, join(&mallory, b"welcome")).await;
+    let manage = comvoip_core::permissions::Permissions::MANAGE_CHANNELS.0;
+    given_role(&mut admin, &owner, &mallory, manage).await;
+    let hook = submitted(&mut theirs, &mallory, create_webhook(general, b"theirs")).await;
+    let post = r#"{"content":"hi"}"#;
+    assert_eq!(post_hook(&server, hook, b"theirs", post).await, 204);
+    let ban = Change::Ban(pb::Ban {
+        member: mallory.id().to_vec(),
+        ..Default::default()
+    });
+    submitted(&mut admin, &owner, ban).await;
+    assert_eq!(post_hook(&server, hook, b"theirs", post).await, 404);
+    let rotate = Change::RotateWebhook(pb::RotateWebhook {
+        webhook: hook,
+        token_hash: sha2::Sha256::digest(b"new").to_vec(),
+    });
+    submitted(&mut admin, &owner, rotate).await;
+    assert_eq!(post_hook(&server, hook, b"new", post).await, 204);
+}
+
 #[tokio::test]
 async fn a_webhook_named_for_a_bot_is_relayed_by_the_bot_alone() {
     use sha2::Digest;

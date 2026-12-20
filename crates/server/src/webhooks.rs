@@ -104,7 +104,9 @@ pub async fn post(
         .community
         .inspect(|c| {
             let w = c.webhooks.get(&webhook)?;
-            same_hash(&w.token_hash, &hash).then(|| (w.channel, c.relayers(webhook, now)))
+            // One whose maker is banned takes nothing, like their invites.
+            (same_hash(&w.token_hash, &hash) && !c.bans.contains_key(&w.maker))
+                .then(|| (w.channel, c.relayers(webhook, now)))
         })
         .await
         .flatten();

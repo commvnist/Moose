@@ -99,16 +99,17 @@ curl -X POST -H 'content-type: application/json' \
 
 Slack's `{"text": "..."}` works too. The server answers 204 when it took
 the post, 400 for an empty or malformed body or one over 4,000
-characters, 404 for an unknown webhook or a wrong token, 413 for a body
-over 16 KiB, 410 once the community moved to another server (webhooks
-don't follow a move; posts still waiting then are deleted after a day),
-and 429 (with `Retry-After`) past 10 posts in a burst or 30 a minute, or
-while 100 posts wait.
+characters, 404 for an unknown webhook, a wrong token or a webhook whose
+maker is banned, 413 for a body over 16 KiB, 410 once the community moved
+to another server (webhooks don't follow a move; posts still waiting then
+are deleted after a day), and 429 (with `Retry-After`) past 10 posts in a
+burst or 30 a minute, or while 100 posts wait.
 
 The post waits on the server, unencrypted, until a member's app that may
 send in the channel is online and encrypts it into the channel, shown
 under the webhook's name with "relayed by" that member. Name a bot as the
 webhook's encrypter instead, and only that bot relays it. A post nobody
 relays within a day is deleted. **New URL** replaces the URL (the old one
-stops working at once); **Delete** ends the webhook, and its waiting posts
-are deleted within the hour.
+stops working at once), and makes whoever chose it the webhook's maker, so
+it also starts one again that stopped with a ban; **Delete** ends the
+webhook, and its waiting posts are deleted within the hour.
