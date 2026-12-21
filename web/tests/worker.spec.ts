@@ -464,6 +464,16 @@ test("a message its sender deletes while none can be kept is not there at the ne
   expect(await keeps(next)).toEqual(["", "said after"]);
 });
 
+test("an edit the engine refuses at once is answered with its refusal", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await one.worker.evaluate((room) => {
+    const { session } = (globalThis as any).inside.sessionOf(room);
+    session.send_content = () => void (session.events = [{ type: "failed", channel: 1, message: "That is too long.", unsent: null }]);
+  }, ROOM);
+  await expect(ask(one, { op: "edit", channel: 1, target: 1, targetRef: "r1", text: "longer" })).rejects.toThrow("That is too long.");
+});
+
 test("a message whose file is gone isn't sent without it", async ({ context }) => {
   await device(context);
   const app = await tab(context);

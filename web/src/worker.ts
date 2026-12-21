@@ -4435,7 +4435,7 @@ function uploadsFor(where: string): UploadChip[] {
 function sessionOf(where: string): {
   session: Session;
   host: string;
-  screen: { pending: PendingMessage[]; notice: string | null };
+  screen: { pending: PendingMessage[]; notice: string | null; failures: number };
   flush(): void;
 } | null {
   if (where.includes("/")) {
@@ -10571,6 +10571,20 @@ function handsOn(c: Conn): Hands {
   };
 }
 
+/// Has the engine shown on `screen` send what `send` gives it, and throws
+/// its refusal, so the page keeps the words. What the server refuses later
+/// shows as its notice.
+function orRefused(screen: { notice: string | null; failures: number }, send: () => void) {
+  screen.notice = null;
+  const before = screen.failures;
+  send();
+  if (screen.failures === before) return;
+  const why = screen.notice;
+  screen.notice = null;
+  push();
+  throw new Problem(why ?? "That couldn't be sent. Try again.");
+}
+
 async function serve(request: Request): Promise<unknown> {
   if (!BEFORE_ENGINE.has(request.op)) await ready;
   switch (request.op) {
@@ -10969,9 +10983,10 @@ async function serve(request: Request): Promise<unknown> {
               previews: request.previews ?? [],
             };
       const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
-      target.screen.notice = null;
-      target.session.send_content(request.channel, JSON.stringify({ ...message, thread }), Date.now());
-      target.flush();
+      orRefused(target.screen, () => {
+        target.session.send_content(request.channel, JSON.stringify({ ...message, thread }), Date.now());
+        target.flush();
+      });
       push();
       return null;
     }
@@ -11009,9 +11024,10 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "command": {
       const c = shown();
-      c.screen.notice = null;
-      c.session!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
-      after(c);
+      orRefused(c.screen, () => {
+        c.session!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
+        after(c);
+      });
       push();
       return null;
     }
@@ -11401,9 +11417,10 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "report": {
       const c = shown();
-      c.screen.notice = null;
-      c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
-      after(c);
+      orRefused(c.screen, () => {
+        c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
+        after(c);
+      });
       push();
       return null;
     }

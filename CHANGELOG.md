@@ -23,6 +23,10 @@ doesn't exist.
   answer.** The app stayed on "Loading…" until the browser gave up. It now
   waits a moment, shows what this device keeps, and connects as soon as it
   knows that your account's keys are still the same.
+- **What you wrote stays when it can't be handed over.** An edit, a bot's
+  command or a report that failed at once was gone without a word. The app
+  now says why and keeps the text to send again. A reaction or a pin that
+  fails is said too.
 
 ## [0.8.0] - 2026-12-21
 

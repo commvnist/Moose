@@ -43,7 +43,7 @@ export interface RowActions {
   reply(m: Shown): void;
   openThread(id: number): void;
   edit(key: string | null): void;
-  saveEdit(m: Shown, text: string, previews: LinkPreview[]): void;
+  saveEdit(m: Shown, text: string, previews: LinkPreview[]): Promise<void>;
   pin(m: ChatMessage): void;
   report(m: Shown, name: string): void;
   remove(m: Shown, name: string, how: Removal): void;

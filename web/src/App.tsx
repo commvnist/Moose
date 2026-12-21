@@ -127,6 +127,7 @@ import type {
   Former,
   Member,
   PendingMessage,
+  Request,
   Role,
   Screen,
   ServerTab,
@@ -2865,6 +2866,12 @@ function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose
 /// render, and the memoized message list keeps its rows.
 const NO_WEBHOOKS: Webhook[] = [];
 
+/// Makes a request of the person's that holds no words of theirs, and says
+/// so where it fails.
+function tell(request: Request) {
+  client.request(request).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
+}
+
 function Conversation({
   channel,
   screen,
@@ -3077,7 +3084,7 @@ function Conversation({
   const files = screen.uploads.filter((u) => u.channel === channel.id);
 
   function setPins(next: ThreadRef[]) {
-    void client.request({ op: "setPins", channel: channel.id, pins: next });
+    tell({ op: "setPins", channel: channel.id, pins: next });
   }
 
   function unpin(id: number) {
@@ -3248,7 +3255,7 @@ function Conversation({
 
   function react(m: Shown, emoji: string, custom: CustomEmoji | undefined, remove: boolean) {
     if (!m.message.ref) return;
-    void client.request({
+    tell({
       op: "react",
       ...place,
       target: m.message.id,
@@ -3260,24 +3267,24 @@ function Conversation({
     });
   }
 
-  function saveEdit(m: Shown, text: string, previews: LinkPreview[]) {
+  /// Its editor stays open, with the words, until the edit is taken.
+  async function saveEdit(m: Shown, text: string, previews: LinkPreview[]) {
     const ref = m.message.ref;
-    setEditing(null);
-    composer.current?.focus();
-    if (!ref || text === m.text) return;
-    // Emoji the message already carried stay usable in its new text.
-    const custom = library();
-    const usable = [...m.emoji.filter((e) => !custom.some((c) => c.name === e.name)), ...custom];
-    void client.request({
-      op: "edit",
-      ...place,
-      target: m.message.id,
-      targetRef: ref,
-      text,
-      emoji: named(text, usable),
-      previews,
-      ...(m.message.thread ? { thread: m.message.thread } : {}),
-    });
+    if (ref && text !== m.text) {
+      // Emoji the message already carried stay usable in its new text.
+      const custom = library();
+      const usable = [...m.emoji.filter((e) => !custom.some((c) => c.name === e.name)), ...custom];
+      await client.request({
+        op: "edit",
+        ...place,
+        target: m.message.id,
+        targetRef: ref,
+        text,
+        emoji: named(text, usable),
+        previews,
+        ...(m.message.thread ? { thread: m.message.thread } : {}),
+      });
+    }
   }
 
   function editLast(): boolean {
@@ -3622,7 +3629,7 @@ function Conversation({
           onCommand={(c, args) => {
             list.current?.toEnd();
             play("messageOut");
-            void client.request({ op: "command", channel: channel.id, bot: c.bot, name: c.name, args });
+            return client.request({ op: "command", channel: channel.id, bot: c.bot, name: c.name, args });
           }}
           onEditLast={editLast}
         />
