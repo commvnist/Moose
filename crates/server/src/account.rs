@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_core::account::Suite;
+use moose_core::account::{Suite, verify_session_proof};
 use moose_core::address;
 use moose_core::community::{Hash, invite_code_hash};
 use moose_core::identity::{self, IdentityError, KnownIdentity};
@@ -2242,14 +2242,21 @@ pub struct SessionDevice {
     pub device_key: String,
 }
 
+/// Whether the session showed that it holds its device's key.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SessionProved {
+    pub proved: bool,
+}
+
 /// `PUT /v1/account/session`: names the device the asking session is of,
-/// which the account's document must list. A server up to 0.6.2 named
+/// which the account's document must list, and answers whether the session
+/// showed that it holds that device's key. A server up to 0.6.2 named
 /// another for an account that moved here.
 pub async fn session_put(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(body): Json<SessionDevice>,
-) -> Result<StatusCode, Failure> {
+) -> Result<Json<SessionProved>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let device = device_key(Some(&body.device_key))?.ok_or_else(Failure::malformed)?;
     let mut tx = app.pool.begin().await?;
@@ -2269,20 +2276,106 @@ pub async fn session_put(
             "Your account doesn't list this device. Sign in again on it.",
         ));
     }
-    sqlx::query("UPDATE account_sessions SET device_key = $2 WHERE token_hash = $1")
-        .bind(bearer_hash(&headers)?)
-        .bind(device.to_vec())
-        .execute(&mut *tx)
-        .await?;
+    // A proof was of the key named before.
+    let proved = sqlx::query_scalar(
+        "UPDATE account_sessions
+         SET device_key = $2,
+             proved_device = CASE WHEN proved_device = $2 AND device_key = $2 THEN $2 END
+         WHERE token_hash = $1 RETURNING proved_device IS NOT NULL",
+    )
+    .bind(bearer_hash(&headers)?)
+    .bind(device.to_vec())
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
+    Ok(Json(SessionProved { proved }))
+}
+
+/// The device's signature for its session
+/// (`moose_core::account::sign_session_proof`), unpadded base64url.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SessionProof {
+    pub signature: String,
+}
+
+/// `PUT /v1/account/session/proof`: shows that the asking session holds the
+/// key of the device it names. That key is public, so a sign-in naming it
+/// shows nothing. Sending it again changes nothing.
+pub async fn session_prove(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SessionProof>,
+) -> Result<StatusCode, Failure> {
+    signed_in(&app.pool, &headers).await?;
+    let session = bearer_hash(&headers)?;
+    let signature = decode_b64(&body.signature)?;
+    let not_shown = || {
+        Failure::bad_request(
+            "This device couldn't show that it's the one signed in. Sign in again on it.",
+        )
+    };
+    let named: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
+            .bind(&session)
+            .fetch_optional(&app.pool)
+            .await?
+            .flatten();
+    let device = named
+        .and_then(|k| PublicKey::from_bytes(&k).ok())
+        .ok_or_else(not_shown)?;
+    verify_session_proof(&device, &signature, &app.config.domain, &session)
+        .map_err(|_| not_shown())?;
+    // Only while the session still names that device.
+    let proved = sqlx::query(
+        "UPDATE account_sessions SET proved_device = $2 WHERE token_hash = $1 AND device_key = $2",
+    )
+    .bind(&session)
+    .bind(device.to_vec())
+    .execute(&app.pool)
+    .await?;
+    if proved.rows_affected() == 0 {
+        return Err(not_shown());
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The device of the asking session, where the session showed that it holds
+/// that device's key and the stored document lists it.
+async fn proved_device(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    headers: &HeaderMap,
+) -> Result<Option<Vec<u8>>, Failure> {
+    let device: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT proved_device FROM account_sessions
+         WHERE token_hash = $1 AND proved_device = device_key",
+    )
+    .bind(bearer_hash(headers)?)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(device) = device else {
+        return Ok(None);
+    };
+    let listed = listed_devices(conn, name).await?;
+    Ok(listed.contains(&device).then_some(device))
+}
+
+/// The refusal of what only a device of the account may ask.
+fn not_a_proved_device(what: &str) -> Failure {
+    Failure::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        &format!(
+            "Only a device on this account can {what}. Update the app and open it again, or sign in again on this device."
+        ),
+    )
 }
 
 /// The most devices of one account kept as removed.
 const MAX_REMOVED: i64 = 1000;
 
 /// `POST /v1/account/remove-device`: the person removes a device, as
-/// another one signed in to the account says. A device deletes what it
+/// another one says that is on the account and showed it holds its key. A device deletes what it
 /// kept on this word alone: a document that leaves it out, whoever stored
 /// it, only signs it out. The account's document changes separately, and
 /// may leave the device out already.
@@ -2295,17 +2388,20 @@ pub async fn remove_device(
     let device = device_key(Some(&body.device_key))?.ok_or_else(Failure::malformed)?;
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
-    let (identity, asking, kept): (Vec<u8>, Option<Vec<u8>>, i64) = sqlx::query_as(
+    // The password alone, or another device's public key, asks for nothing
+    // that can't be undone.
+    let asking = proved_device(&mut tx, &name, &headers)
+        .await?
+        .ok_or_else(|| not_a_proved_device("remove another"))?;
+    let (identity, kept): (Vec<u8>, i64) = sqlx::query_as(
         "SELECT a.identity_key,
-                (SELECT device_key FROM account_sessions WHERE token_hash = $2),
                 (SELECT count(*) FROM removed_devices r WHERE r.identity_key = a.identity_key)
          FROM home_accounts a WHERE a.name = $1",
     )
     .bind(&name)
-    .bind(bearer_hash(&headers)?)
     .fetch_one(&mut *tx)
     .await?;
-    if asking.is_some_and(|a| a == device.to_vec()) {
+    if asking == device.to_vec() {
         return Err(Failure::bad_request("This is the device you're using."));
     }
     if kept >= MAX_REMOVED {

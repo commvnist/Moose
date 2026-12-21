@@ -3252,6 +3252,30 @@ async fn word(
     said.json().await.unwrap()
 }
 
+/// Shows the home that `token`'s session holds the key of `device`.
+async fn prove(http: &Http, token: &str, device: &SigningKey) -> u16 {
+    prove_by(http, token, device, DOMAIN, token).await
+}
+
+/// As [`prove`], with a signature for the session of `signed` at `domain`.
+async fn prove_by(
+    http: &Http,
+    token: &str,
+    device: &SigningKey,
+    domain: &str,
+    signed: &str,
+) -> u16 {
+    let signature = moose_core::account::sign_session_proof(
+        device,
+        &moose_core::address::Host::parse(domain).unwrap(),
+        &B64.decode(signed).unwrap(),
+    );
+    let body = json!({ "signature": B64.encode(signature) });
+    http.put_as("/v1/account/session/proof", token, body)
+        .await
+        .status
+}
+
 async fn remove_device(http: &Http, token: &str, device: &PublicKey) -> u16 {
     let request = http
         .client
@@ -3279,6 +3303,7 @@ async fn only_the_removal_of_a_device_by_name_from_a_signed_in_one_tells_it_to_d
     let owner = Person::new();
     let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
     let token = made.body["token"].as_str().unwrap();
+    assert_eq!(prove(&http, token, &owner.device).await, 204);
     let here = format!("owner@{DOMAIN}");
     let key = || SigningKey::generate().public();
     let (phone, tablet, lost) = (key(), key(), key());
@@ -3349,6 +3374,70 @@ async fn only_the_removal_of_a_device_by_name_from_a_signed_in_one_tells_it_to_d
         204
     );
     assert!(word(&http, &owner, &lost).await.removed);
+}
+
+/// A sign-in names its device's key, which is public: it asks for a removal
+/// only once it signed with that key, for its own session here, and only as
+/// a device the account lists.
+#[tokio::test]
+async fn only_a_listed_device_that_showed_its_key_removes_another() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    let (phone, tablet) = (SigningKey::generate(), SigningKey::generate());
+    let sign_in = async |device: Option<&SigningKey>| {
+        let device = device.map(|d| B64.encode(d.public().to_vec()));
+        token_of(&password_login_naming(&http, "owner", "pw", device).await)
+    };
+    let listing = document_listing(
+        &owner,
+        &format!("owner@{DOMAIN}"),
+        2,
+        &[phone.public(), tablet.public()],
+        &owner.recovery,
+    );
+    assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
+    let target = owner.device.public();
+
+    let nameless = sign_in(None).await;
+    assert_eq!(remove_device(&http, &nameless, &target).await, 403);
+    assert_eq!(prove(&http, &nameless, &phone).await, 400);
+    // The phone's key named, and not held.
+    let claimed = sign_in(Some(&phone)).await;
+    let stranger = SigningKey::generate();
+    let theirs = sign_in(Some(&stranger)).await;
+    assert_eq!(prove(&http, &claimed, &stranger).await, 400);
+    // Signed by the phone, for another session of its own or another server.
+    let phones = sign_in(Some(&phone)).await;
+    let other = prove_by(&http, &claimed, &phone, DOMAIN, &phones).await;
+    assert_eq!(other, 400);
+    let elsewhere = prove_by(&http, &claimed, &phone, "other.example", &claimed).await;
+    assert_eq!(elsewhere, 400);
+    assert_eq!(remove_device(&http, &claimed, &target).await, 403);
+    // Its own key held, which the account doesn't list.
+    assert_eq!(prove(&http, &theirs, &stranger).await, 204);
+    assert_eq!(remove_device(&http, &theirs, &target).await, 403);
+    // One key held, then another named.
+    assert_eq!(prove(&http, &phones, &phone).await, 204);
+    let name = async |device: &SigningKey| {
+        let body = json!({ "device_key": B64.encode(device.public().to_vec()) });
+        let reply = http.put_as("/v1/account/session", &phones, body).await;
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        reply.body["proved"].as_bool().unwrap()
+    };
+    assert!(name(&phone).await);
+    assert!(!name(&tablet).await);
+    assert_eq!(remove_device(&http, &phones, &target).await, 403);
+    assert!(!name(&phone).await);
+    assert!(!word(&http, &owner, &target).await.removed);
+
+    // The person's laptop, once it showed its key, removes a lost phone.
+    assert_eq!(remove_device(&http, &laptop, &phone.public()).await, 403);
+    assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+    assert_eq!(remove_device(&http, &laptop, &phone.public()).await, 204);
+    assert!(word(&http, &owner, &phone.public()).await.removed);
 }
 
 /// The account's devices take another address only on the word of one that
@@ -3491,7 +3580,7 @@ async fn an_account_that_moved_here_is_followed_when_it_moves_on() {
     };
     assert_eq!(name_device(SigningKey::generate().public()).await, 400);
     assert_eq!(move_on(second, 4).await, first);
-    assert_eq!(name_device(phone[0]).await, 204);
+    assert_eq!(name_device(phone[0]).await, 200);
     assert_eq!(move_on(second, 4).await, second);
 }
 

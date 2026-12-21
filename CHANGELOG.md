@@ -15,6 +15,9 @@ doesn't exist.
   memory.
 - **A notification that fails no longer writes the device's push address
   to the server's log.** The push service's host is still named.
+- **Removing a device takes another device of yours, not only your
+  password.** A device now shows its server that it holds its own key.
+  Apps from before this can't remove a device until they are updated.
 
 ## [0.8.0] - 2026-12-21
 

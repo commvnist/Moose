@@ -15,7 +15,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use moose_proto::v1::Signed;
@@ -75,6 +75,42 @@ pub fn verify_move_proof(
         signature: signature.to_vec(),
     };
     identity.verify(Purpose::MoveProof, &signed).map(|_| ())
+}
+
+/// What a device signs to show that it holds the key its account session
+/// names, which is public: the session's server, that key and the SHA-256
+/// of the session's bearer token, which is how the server keeps it. So the
+/// signature proves that key for that session there, and nothing else. A
+/// host holds no NUL and the rest is of fixed length.
+fn session_proof_body(server: &Host, device: &PublicKey, token_hash: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(server.as_str().len() + 65);
+    body.extend_from_slice(server.as_str().as_bytes());
+    body.push(0);
+    body.extend_from_slice(device.as_bytes());
+    body.extend_from_slice(token_hash);
+    body
+}
+
+/// Signs the proof (see [`session_proof_body`]) for the session at `server`
+/// whose bearer token is `token`; returns the 64-byte signature.
+pub fn sign_session_proof(device: &SigningKey, server: &Host, token: &[u8]) -> Vec<u8> {
+    let body = session_proof_body(server, &device.public(), &Sha256::digest(token));
+    device.sign(Purpose::SessionProof, body).signature
+}
+
+/// Checks that `device` signed the proof for the session at `server` whose
+/// bearer token hashes to `token_hash`.
+pub fn verify_session_proof(
+    device: &PublicKey,
+    signature: &[u8],
+    server: &Host,
+    token_hash: &[u8],
+) -> Result<(), KeyError> {
+    let signed = Signed {
+        body: session_proof_body(server, device, token_hash),
+        signature: signature.to_vec(),
+    };
+    device.verify(Purpose::SessionProof, &signed).map(|_| ())
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
