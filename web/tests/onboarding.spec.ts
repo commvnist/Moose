@@ -124,20 +124,65 @@ async function exhaustSignIns(port: number) {
   throw new Error("the server never refused a sign-in for its rate");
 }
 
-/// Runs `during` while the server at `port` refuses this machine's sign-ins
-/// for their rate. It allows another each second, so they are used up until
-/// `during` is over, however long a page takes.
-async function whileSignInsAreRefused(port: number, during: () => Promise<void>) {
-  await exhaustSignIns(port);
+/// Whether the server at `port` refused a bare sign-in for its rate (close
+/// code 1013), rather than taking one from this machine's allowance.
+function signInRefused(port: number): Promise<boolean> {
+  return new Promise((done) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/gateway`);
+    ws.binaryType = "arraybuffer";
+    // ClientFrame { request_id: 1, auth: {} }
+    ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
+    ws.onclose = (event) => done(event.code === 1013);
+    setTimeout(() => ws.close(), 5_000);
+  });
+}
+
+/// Sign-ins the engine worker of `cuttable` holds, by page.
+const holds = new Map<Page | BrowserContext, string>();
+type Holding = { __gateway: { hold: string | null; held: unknown[]; pass(): void } };
+
+/// Runs `during` while the server at `port` refuses `page`'s sign-ins for
+/// their rate. The page's engine worker (`cuttable`) holds each of them
+/// until a sign-in of the test's own has just taken the last of this
+/// machine's allowance, which grows back by one in half a second: the
+/// page's comes with none left, however slowly anything runs.
+async function whileSignInsAreRefused(page: Page, port: number, during: () => Promise<void>) {
+  const hold = `:${port}/`;
+  holds.set(page, hold);
+  const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()));
+  // A worker served before `cuttable` has no gateway to hold; `during`
+  // then reloads the page into one that reads the hold as it starts.
+  await engine()?.evaluate((h) => {
+    const gateway = (globalThis as Partial<Holding>).__gateway;
+    if (gateway) gateway.hold = h;
+  }, hold);
   let over = false;
-  const usedUp = (async () => {
-    while (!over) await exhaustSignIns(port);
+  const passing = (async () => {
+    while (!over) {
+      const worker = engine();
+      const held = await worker?.evaluate(() => (globalThis as unknown as Holding).__gateway.held.length).catch(() => 0);
+      if (!worker || !held) {
+        await new Promise((wait) => setTimeout(wait, 50));
+        continue;
+      }
+      await exhaustSignIns(port);
+      while (await signInRefused(port));
+      await worker.evaluate(() => (globalThis as unknown as Holding).__gateway.pass()).catch(() => {});
+    }
   })();
   try {
     await during();
   } finally {
     over = true;
-    await usedUp;
+    await passing;
+    holds.delete(page);
+    await engine()
+      ?.evaluate(() => {
+        const gateway = (globalThis as unknown as Holding).__gateway;
+        gateway.hold = null;
+        gateway.pass();
+      })
+      .catch(() => {});
   }
 }
 
@@ -425,10 +470,13 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// `__gateway.mute` is set, the server is heard but nothing sent reaches it.
 /// Connections whose address holds one of the strings in `self.__away`,
 /// set before it runs, never open. The worker's clock runs
-/// `__gateway.skew` milliseconds off.
+/// `__gateway.skew` milliseconds off. While `__gateway.hold` is set, the
+/// first frame of each connection whose address holds it, its sign-in,
+/// waits in `held` for `pass()`; it starts as `self.__hold`.
 const GATEWAY_CUT = `(() => {
   const Original = WebSocket;
   const sockets = new Set();
+  const begun = new WeakSet();
   const now = Date.now.bind(Date);
   Date.now = () => now() + self.__gateway.skew;
   self.__gateway = {
@@ -439,6 +487,13 @@ const GATEWAY_CUT = `(() => {
     /// Connections opened since mark() whose sends mute dropped.
     dropped: new Set(),
     old: new Set(),
+    hold: self.__hold,
+    held: [],
+    pass() {
+      const held = this.held;
+      this.held = [];
+      for (const [socket, data] of held) if (socket.readyState === 1) Original.prototype.send.call(socket, data);
+    },
     mark() {
       this.old = new Set(sockets);
       this.dropped.clear();
@@ -461,6 +516,11 @@ const GATEWAY_CUT = `(() => {
       });
     }
     send(data) {
+      if (sockets.has(this) && !begun.has(this)) {
+        begun.add(this);
+        const hold = self.__gateway.hold;
+        if (hold && this.url.includes(hold)) return void self.__gateway.held.push([this, data]);
+      }
       if (sockets.has(this) && self.__gateway.mute && !self.__gateway.old.has(this)) self.__gateway.dropped.add(this);
       if (sockets.has(this) && (self.__gateway.cut || self.__gateway.mute)) return;
       super.send(data);
@@ -498,7 +558,7 @@ async function cuttable(page: Page | BrowserContext, away: string[] = []) {
     await route.fulfill({
       status: response.status(),
       headers,
-      body: `self.__away = ${JSON.stringify(away)};` + GATEWAY_CUT + (await response.text()),
+      body: `self.__away = ${JSON.stringify(away)}; self.__hold = ${JSON.stringify(holds.get(page) ?? null)};` + GATEWAY_CUT + (await response.text()),
     });
   });
 }
@@ -1723,13 +1783,16 @@ test.describe.serial("a community from its setup link", () => {
   });
 
   test("a server that turns sign-ins away for their rate is tried again, and nothing is kept once cancelled", async () => {
+    await cuttable(owner);
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(goInvite);
     await owner.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
     await expect(join).toContainText("has 1 member");
-    await whileSignInsAreRefused(PORT_B, async () => {
+    await whileSignInsAreRefused(owner, PORT_B, async () => {
       await join.getByRole("button", { name: "Join Go club" }).click();
       await expect(join.getByRole("status")).toContainText("Many people are joining from your network. Trying again…", {
         timeout: 30_000,
@@ -5066,8 +5129,11 @@ test("a member reads a community from its network's copy while its server is sto
     expect(Number(count(y, "SELECT count(*) FROM identities WHERE address LIKE 'm-%@member.invalid'"))).toBeGreaterThanOrEqual(2);
 
     // Alice's app still signs in at x, her home, for what it hosts there
-    // besides the community; refused that sign-in, it says so.
-    await whileSignInsAreRefused(x.port, async () => {
+    // besides the community; refused that sign-in, it says so. Her page
+    // takes the engine that can hold its sign-in only now, at the reload:
+    // with it from the start, the move above never landed.
+    await cuttable(alice);
+    await whileSignInsAreRefused(alice, x.port, async () => {
       await alice.reload();
       await expect(alice.getByRole("alert").filter({ hasText: `${x.domain} refused this device's sign-in` })).toContainText(
         "Slow down",
