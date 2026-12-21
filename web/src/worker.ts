@@ -1855,7 +1855,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           void syncInbox();
           void readVault();
           void readNotices();
-          void startDms();
+          void startDms().catch((error: unknown) => console.warn("moose: direct conversations not started yet:", error));
         }
         changed = true;
         break;
@@ -6159,7 +6159,7 @@ let startingDms: Promise<void> = Promise.resolve();
 /// Starts the direct conversations this side is to host and hasn't yet:
 /// after befriending, and again each time the home server is reached.
 function startDms(): Promise<void> {
-  startingDms = startingDms.then(async () => {
+  const done = startingDms.then(async () => {
     if (!saved || movedTo()) return;
     await settleMove();
     for (const identity of [...saved.dmsToStart]) {
@@ -6181,7 +6181,10 @@ function startDms(): Promise<void> {
       await persist();
     }
   });
-  return startingDms;
+  // One that fails, as a save does while the storage is full, holds up none
+  // after it; whoever asked for it hears of it.
+  startingDms = done.catch(() => undefined);
+  return done;
 }
 
 /// On a move's new home's device, once signed in there: lets every friend

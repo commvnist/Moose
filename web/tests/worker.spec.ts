@@ -30,7 +30,7 @@ globalThis.WebSocket = class {
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, keepOpen, kept: () => history };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, keepOpen, kept: () => history };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1078,4 +1078,22 @@ test("a conversation relayed through the home can name the servers in a network 
   // The first ask reads that server's list; one after it has it.
   await expect(async () => void (await ask(app, { op: "setNetworkCopies", key: FAR, on: true }))).toPass({ timeout: 10_000 });
   expect(await sent()).toContain('{"names":["peer.example"],"drops":[]}');
+});
+
+test("a save that fails once doesn't stop later direct conversations from starting", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const start = (full: boolean) =>
+    app.worker.evaluate(async (full) => {
+      const { inside } = globalThis as any;
+      const { save } = inside.saver;
+      if (full) inside.saver.save = () => Promise.reject(new DOMException("The quota has been exceeded.", "QuotaExceededError"));
+      // No longer a friend, so it is done once that is saved.
+      inside.saved().dmsToStart = ["someone"];
+      const how = await inside.startDms().then(() => "done", (e: Error) => e.name);
+      inside.saver.save = save;
+      return [how, inside.saved().dmsToStart];
+    }, full);
+  expect((await start(true))[0], "whoever asked hears of it").toBe("QuotaExceededError");
+  expect(await start(false)).toEqual(["done", []]);
 });

@@ -17,6 +17,8 @@ doesn't exist.
   instead of staying on "Connecting…".
 - Copies on the servers in a network can be turned on and off again for a
   conversation your own server passes on.
+- New friends get their conversation again after this device's storage was
+  full for a moment. Until now none started until the app was reloaded.
 
 ## [0.8.0] - 2026-12-21
 
