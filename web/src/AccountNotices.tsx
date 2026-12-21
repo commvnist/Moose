@@ -1,5 +1,6 @@
-// What someone did to the account, told on every other device until that
-// device answers: whoever learned the password could have done it.
+// What someone did to the account, told on every other device still signed
+// in until that device answers: whoever learned the password could have
+// done it.
 
 import { useState } from "react";
 import { clock, full, sameDay, time } from "./dates";
@@ -33,6 +34,7 @@ export function PasswordChanged({ change }: { change: NonNullable<HomeScreen["pa
           </>
         )}
         Not you? Change your keys: that signs out every other device and ends that password. You need your recovery key.
+        Without it, remove every device you don't know under Settings › Devices.
       </p>
       <div className="row">
         <button type="button" onClick={() => void answer()}>

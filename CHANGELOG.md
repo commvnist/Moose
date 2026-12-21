@@ -199,11 +199,12 @@ doesn't exist.
   what is deleted here and what stays, offers to save a recovery key only
   this device has, and takes the device off your account's list.
 - **Change your password,** under Settings › Account, with the one you have
-  now. Your other devices stay signed in. Each is told when it was changed
-  and what the device that did it calls itself, by a notification and in the
-  app, until you answer there; if it wasn't you, change your keys from that
-  notice. It needs a home server of this version, and a device on an older
-  one isn't told.
+  now. Your other devices stay signed in, and each one still signed in is
+  told when it was changed and what the device that did it calls itself, by
+  a notification and in the app, until you answer there. If it wasn't you,
+  change your keys from that notice, which needs your recovery key; without
+  it, remove every device you don't know under Settings › Devices. It needs
+  a home server of this version, and a device on an older one isn't told.
 - **Remove or ban someone with what they leave behind.** One dialog cancels
   their invite links, deletes their webhooks and their messages of the last
   hour, day or week, and says what each does. When the connection is lost
