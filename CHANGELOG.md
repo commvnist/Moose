@@ -10,6 +10,12 @@ doesn't exist.
 
 ### Fixed
 
+- **Deleted files no longer pile up in the nightly backups** until the
+  server's disk is full. The oldest backups now lose their files, and keep
+  the database, when files that members deleted take more than a quarter of
+  `MOOSE_MEDIA_MAX_GB` or the disk is nearly full. The newest backup and
+  the one `moose rollback` uses stay whole. `moose doctor` shows how much
+  room it is, and `moose restore` says when a backup has no files any more.
 - **On Android, an invite link in a message asks before it opens.** It used
   to leave the page you were on, and end a call, at once.
 - **A link pasted into a message can't hold up the desktop app any more.**

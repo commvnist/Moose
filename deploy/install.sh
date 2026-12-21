@@ -259,8 +259,8 @@ ensure_env() { # ensure_env <domain> <file>
 }
 
 # How many gigabytes of files members may store: half the space free now
-# where Docker keeps its volumes (at least 1), so files never fill the disk
-# the database writes to.
+# where Docker keeps its volumes (at least 1). The rest is for the database,
+# and for what backups keep of files members deleted (bound_old_files).
 media_cap() {
     local root free gb
     root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || :)"
@@ -699,7 +699,8 @@ recover() {
 # 0.6.2 and earlier have media.tar), files.list (their sizes), .env, the files of STACK, and image and
 # version (what ran, if it ran well). Files never change once stored, so a
 # backup links to those the volume or the last backup has where it can, and
-# takes next to no room.
+# takes next to no room until members delete some. An older one whose files/
+# was deleted to save room has the file files-not-kept.
 
 # Complete ones, oldest first. One being made is called <time>.part.
 backups() {
@@ -828,6 +829,7 @@ last_other_version() {
 # Deletes backups past their time. Kept are those of the last 24 hours, the
 # newest of each of the last 7 days and 4 weeks that have one, and the
 # newest of an earlier version that ran well, which `rollback` goes back to.
+# Then takes files/ from the oldest left, if they take too much room.
 drop_old_backups() {
     local other days weeks last_day last_week a_day_ago b day week wanted
     other="$(last_other_version)"
@@ -844,6 +846,68 @@ drop_old_backups() {
         rm -rf "${DIR:?}/backups/${b:?}"
         docker rmi "moose-backup:$b" >/dev/null 2>&1 || :
     done
+    bound_old_files
+}
+
+# What backups hold of files members have deleted since: those the newest
+# one doesn't have. Prints their size in KB, then the backups to take files/
+# from, oldest first, to have at most <kB> of them and <kB> more free disk.
+# Never named are the newest, the one `rollback` goes back to, and any that
+# would free nothing because these two hold the same.
+old_files() { # old_files <kB they may take> <kB the disk lacks>
+    local all b
+    all="$(backups)"
+    for b in $all; do
+        [ ! -d "$DIR/backups/$b/files" ] || find "$DIR/backups/$b/files" -type f -printf "%k $b %P\n"
+    done | awk -v may="$1" -v lacks="$2" -v newest="$(printf '%s\n' "$all" | tail -n 1)" -v other="$(last_other_version)" '
+        # By name: a file has one for good, also where a copy has no links.
+        { b = $2; name = substr($0, length($1 " " $2) + 2); size[name] = $1 }
+        b == newest { live[name]; next }
+        b == other { stays[name]; next }
+        { if (!(b in files)) order[++n] = b; held[b, ++files[b]] = name; holders[name]++ }
+        END {
+            for (i in size) if (!(i in live)) old += size[i]
+            printf "%.0f\n", old
+            for (k = 1; k <= n && (old > may + 0 || lacks > 0); k++) {
+                frees = 0
+                for (j = 1; j <= files[order[k]]; j++) {
+                    i = held[order[k], j]
+                    if ((i in live) || (i in stays)) continue
+                    frees = 1
+                    if (--holders[i] == 0) { old -= size[i]; lacks -= size[i] }
+                }
+                if (frees) print order[k]
+            }
+        }'
+}
+
+# Deleting files makes room for new ones, but the backups keep the old: with
+# no bound, members who delete and send again would fill the disk. So they
+# may take a quarter of what members' files may, and none of the last tenth
+# of the disk.
+bound_old_files() {
+    local cap lacks b dropped
+    cap="$(setting MOOSE_MEDIA_MAX_GB)"
+    case "$cap" in '' | *[!0-9]*) cap=20 ;; esac
+    # To the shell a number that starts with 0 is octal, and 08 none at all.
+    cap="${cap#"${cap%%[!0]*}"}"
+    lacks="$(df -Pk "$DIR/backups" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $2 / 10 - $4 }')"
+    dropped=0
+    for b in $(old_files $((${cap:-0} * 1000000000 / 4 / 1024)) "${lacks:-0}" | sed 1d); do
+        # First, so that a backup cut off half way isn't taken for damaged.
+        date -u +%FT%TZ > "$DIR/backups/$b/files-not-kept"
+        rm -rf "${DIR:?}/backups/${b:?}/files"
+        dropped=$((dropped + 1))
+    done
+    [ "$dropped" = 0 ] || ok "To save room, members' files were taken out of $dropped older backup$(s_if "$dropped"). The databases stay"
+}
+
+# How many of the files a backup names are neither in it nor on this server.
+files_gone() { # files_gone <the backup's folder>
+    local f
+    [ -f "$1/files.list" ] || { echo 0; return; }
+    { for f in "$1/files" "$(files_folder)"; do [ ! -d "$f" ] || (cd "$f" && find . -type f -printf '%s %P\n'); done; echo; cat "$1/files.list"; } \
+        | awk '!named && $0 == "" { named = 1; next } !named { here[$0]; next } !($0 in here) { n++ } END { print n + 0 }'
 }
 
 # ---- Putting a database back ----
@@ -920,13 +984,20 @@ put_files_back() { # put_files_back <the backup's folder>
     chown -R --reference="$to" "$to"
 }
 
-# Checks that a backup is whole, before anything is done with it.
+# Checks that a backup is whole, before anything is done with it. Sets
+# NO_FILES if members' files were taken out of it to save room. A copy made
+# elsewhere before that still has them, whatever its mark says.
 check_backup() { # check_backup <its folder>
     [ -s "$1/postgres.dump" ] && [ -s "$1/.env" ] || fail "$1 isn't a backup of a server: it has no postgres.dump or .env. Copied with scp or rsync, names that start with a dot may have stayed behind. $SAFE"
     [ ! -f "$1/SHA256SUMS" ] || (cd "$1" && sha256sum -c --quiet SHA256SUMS) >> "$LOG" 2>&1 \
         || fail "The backup $1 is damaged: its files aren't what they were when it was made. Use another one. $SAFE"
-    [ ! -f "$1/files.list" ] || list_files "$1" 2>> "$LOG" | cmp -s - "$1/files.list" \
-        || fail "The backup $1 isn't whole: some of members' files are missing from it or cut short. Copy it again or use another one. $SAFE"
+    NO_FILES=""
+    if [ -f "$1/files.list" ] && ! list_files "$1" 2>> "$LOG" | cmp -s - "$1/files.list"; then
+        [ -f "$1/files-not-kept" ] \
+            || fail "The backup $1 isn't whole: some of members' files are missing from it or cut short. Copy it again or use another one. $SAFE"
+        NO_FILES="$(files_gone "$1")"
+        warn "Members' files weren't kept in this backup, to save room. Of those it names, $NO_FILES aren't on this server either: messages come back without them"
+    fi
     [ ! -f "$1/media.tar" ] || tar -tf "$1/media.tar" > /dev/null 2>> "$LOG" || fail "The backup $1 is damaged: media.tar can't be read. Use another one. $SAFE"
 }
 
@@ -1439,7 +1510,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check]
     esac
     doing "Checking the backup"
     check_backup "$folder"
-    ok "The backup is whole: $(backup_time "$folder")"
+    ok "The backup${NO_FILES:+'s database} is whole: $(backup_time "$folder")"
     domain="$(setting MOOSE_DOMAIN "$folder/.env")"
     installed="$(setting MOOSE_DOMAIN)"
     [ -z "$installed" ] || [ "$domain" = "$installed" ] || fail "This backup is of $domain, and the server here is $installed. $SAFE"
@@ -1949,7 +2020,7 @@ look_at_clock() {
 }
 
 look_at_backups() {
-    local last age
+    local last age old without b
     last="$(backups | tail -n 1)"
     if [ -z "$last" ]; then
         wrong "There's no backup" "Make one: sudo $MOOSE backup"
@@ -1958,6 +2029,10 @@ look_at_backups() {
     age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
     if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
     else ok "The last backup is from $(backup_time "$DIR/backups/$last"). Kept on this machine: $(backups | wc -l)"; fi
+    old="$(old_files 0 0 | sed -n 1p)"
+    [ "$old" = 0 ] || ok "Backups hold $((old / 1024)) MB of files that members deleted since"
+    without="$(for b in $(backups); do [ ! -f "$DIR/backups/$b/files-not-kept" ] || echo "$b"; done | wc -l)"
+    [ "$without" = 0 ] || ok "To save room, $without older backup$(s_if "$without") hold$([ "$without" != 1 ] || printf s) no files of members, only the database"
     look_at_copies
 }
 

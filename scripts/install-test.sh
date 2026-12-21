@@ -54,7 +54,8 @@ cleanup() {
     # Also when a test left .env without a setting compose.yaml requires.
     docker compose -p moose down -v >/dev/null 2>&1 || true
     docker rm -f moose-dns-check moose-port-check moose-test-port >/dev/null 2>&1 || true
-    docker images -q moose-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
+    # By name: by its id, the image under test would go with it.
+    docker images --format '{{.Repository}}:{{.Tag}}' moose-backup | xargs -r docker rmi >/dev/null 2>&1 || true
     docker rmi moose:test-next moose:test-broken moose:test-old moose-good:latest >/dev/null 2>&1 || true
     sed -i "/ $DOMAIN\$/d; / away.moose.test\$/d" /etc/hosts
     forget_moose
@@ -374,6 +375,22 @@ MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$(basename "$backup
 check "the same backup put back twice doesn't number messages alike" "[ \"\$(query 'SELECT last_value FROM messages_id_seq')\" -gt '$first' ]"
 check "a restore keeps what there was" "grep -q 'To take this restore back: sudo .*moose restore $(basename "$kept")' '$WORK/outb3' && [ '$kept' != '$backup' ]"
 check "healthz after a restore" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+
+# Members who send files and delete them again: the backups may keep a
+# quarter of the 3 GB files may take, so two of these three, besides the
+# newest backup's own.
+media="$(docker volume inspect -f '{{.Mountpoint}}' moose_media)"
+for n in 1 2 3 4; do
+    fallocate -l 300M "$media/deleted$n"
+    moose_here backup > "$WORK/outk" 2>&1 || { cat "$WORK/outk"; exit 1; }
+    rm "$media/deleted$n"
+    [ "$n" != 1 ] || oldest="$(newest)"
+    sleep 1
+done
+check "old backups give up deleted files past their share, oldest first" "[ ! -e '$oldest/files' ] && [ -s '$oldest/postgres.dump' ] && [ \"\$(ls -d '$WORK'/stack/backups/*Z/files/deleted* | wc -l)\" = 3 ] && [ -f '$(newest)/files/deleted4' ]"
+check "doctor says how much they hold" "moose_here doctor | grep -q 'Backups hold 600 MB of files that members deleted'"
+moose_here restore "$(basename "$oldest")" --yes > "$WORK/outk2" 2>&1 || { cat "$WORK/outk2"; exit 1; }
+check "a restore says when a backup's files weren't kept" "grep -q \"weren't kept in this backup.* 1 aren't on this server\" '$WORK/outk2' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
 # The server set up again from a backup, as on a new machine.
 cp -a "$backup" "$WORK/copy"

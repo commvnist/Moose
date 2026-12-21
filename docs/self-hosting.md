@@ -106,9 +106,10 @@ Some settings people look for (all are [below](#every-setting)):
   address with people you know.
 - **Bigger files:** `sudo moose set MOOSE_MAX_FILE_MB=200`.
 - **More room for files:** `sudo moose set MOOSE_MEDIA_MAX_GB=50`. The
-  installer allows half of the disk space that is free when it installs, so
-  files never fill the disk the database needs. At the limit, members are
-  told the server is out of space for files, and text keeps working.
+  installer allows half of the disk space that is free when it installs, and
+  leaves the rest to the database and the [backups](#backups), which keep
+  some of the files members delete. At the limit, members are told the server
+  is out of space for files, and text keeps working.
   A quarter of the limit is kept for your community's channels, and a
   quarter of the rest for your members' conversations. Files in
   conversations are refused once their part is full, so raise the limit if
@@ -164,11 +165,19 @@ Your server backs itself up each night at about 3:30, and before each
 update. Each backup is a folder in `/opt/moose/backups`, readable only by
 root and named by its time (UTC). It holds the database, members' files,
 `.env` with the server's secrets, and which version ran. It is read back
-once it is written. Files that didn't change are stored once, however many
-backups hold them.
+once it is written. Files are stored once, however many backups hold them.
 
 Kept are all backups of the last 24 hours, the newest of each of the last 7
 days and 4 weeks, and the newest of an earlier version, for `rollback`.
+
+Files that members delete stay in the backups made before, and go on taking
+room. When they take more than a quarter of `MOOSE_MEDIA_MAX_GB`, or less than
+a tenth of the disk is free, the oldest backups lose their files and keep only
+the database. The newest backup and the one `rollback` goes back to always
+keep theirs, so when members delete very much at once, those two can still take
+as much again as the files did. `sudo moose doctor` says how much it is, and
+`restore` says when a backup has no files any more: the messages come back,
+with those files that are still on the server.
 
 **These are on the same disk as the server.** If the disk or the machine
 goes, so do they. Copy them elsewhere too, with a line like this in
