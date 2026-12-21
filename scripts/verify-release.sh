@@ -19,7 +19,7 @@ signers="$(pwd)/deploy/release-signers"
 ssh-keygen -Y verify -f "$signers" -I releases@moose -n moose-release \
     -s "$dir/SHA256SUMS.sig" < "$dir/SHA256SUMS"
 (cd "$dir" && sha256sum --strict -c SHA256SUMS)
-for f in RELEASE comvoipd-linux-amd64 comvoip-web.tar.gz; do
+for f in RELEASE moosed-linux-amd64 moose-web.tar.gz; do
     grep -q "  $f\$" "$dir/SHA256SUMS" || { echo "SHA256SUMS doesn't list $f." >&2; exit 1; }
 done
 commit="$(sed -n 's/^commit \([0-9a-f]*\)$/\1/p' "$dir/RELEASE")"
@@ -31,7 +31,7 @@ if [ "$rebuild" = yes ]; then
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
     sh scripts/release-build.sh "$commit" "$work"
-    for f in comvoipd-linux-amd64 comvoip-web.tar.gz; do
+    for f in moosed-linux-amd64 moose-web.tar.gz; do
         if cmp -s "$dir/$f" "$work/$f"; then
             echo "$f: rebuilt from source to the same bytes."
         else

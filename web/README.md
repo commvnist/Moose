@@ -2,7 +2,7 @@
 
 The browser app: the invite page, one-step sign-up, the chat and calls. The client
 engine runs as WebAssembly in a worker that holds the keys; the page asks it
-for what to show. `comvoipd` serves the built app from `MOOSE_WEB_DIR`
+for what to show. `moosed` serves the built app from `MOOSE_WEB_DIR`
 (the image puts it at `/usr/share/moose/web`).
 
 Needs Node 22, the `wasm32-unknown-unknown` Rust target and

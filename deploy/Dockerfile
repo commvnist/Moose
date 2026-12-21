@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # The ComVOIP server image. Build from the repository root:
-#   docker build -f deploy/Dockerfile -t comvoip .
+#   docker build -f deploy/Dockerfile -t moose .
 # Behind a TLS-intercepting proxy, pass its CA bundle:
 #   docker build --secret id=cacert,src=/path/to/ca.pem -f deploy/Dockerfile .
 #
@@ -19,7 +19,7 @@ RUN --mount=type=secret,id=cacert,required=false \
     --mount=type=cache,target=/src/target \
     if [ -f /run/secrets/cacert ]; then export CARGO_HTTP_CAINFO=/run/secrets/cacert; fi; \
     cargo build --release --locked -p moose-server \
-    && cp target/release/comvoipd /comvoipd
+    && cp target/release/moosed /moosed
 
 # The engine as WebAssembly for the web app, with the wasm-bindgen CLI at
 # the version Cargo.lock pins.
@@ -49,7 +49,7 @@ RUN npx tsc --noEmit && npx vite build && sh scripts/compress.sh
 # names sorted, owners and times fixed (to the commit's time).
 ARG SOURCE_DATE_EPOCH=0
 RUN tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-      -C dist -cf - . | gzip -9 -n > /comvoip-web.tar.gz
+      -C dist -cf - . | gzip -9 -n > /moose-web.tar.gz
 
 # The server makes no outbound TLS connections, so the image needs no CA
 # certificates; it runs as an unprivileged user with no home or shell.
@@ -60,21 +60,21 @@ USER 10001:10001
 ENV MOOSE_LISTEN=0.0.0.0:8080
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=6s --start-period=20s --retries=3 \
-    CMD ["/usr/local/bin/comvoipd", "healthcheck"]
-ENTRYPOINT ["/usr/local/bin/comvoipd"]
+    CMD ["/usr/local/bin/moosed", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/moosed"]
 CMD ["serve"]
 
 # A binary already built on the host (same glibc or older), for local tests:
 #   docker build --target prebuilt -f deploy/Dockerfile .
 FROM runtime AS prebuilt
-COPY --chmod=0755 target/release/comvoipd /usr/local/bin/comvoipd
+COPY --chmod=0755 target/release/moosed /usr/local/bin/moosed
 
 FROM runtime AS release
 COPY --from=web /src/web/dist /usr/share/moose/web
-COPY --from=build --chmod=0755 /comvoipd /usr/local/bin/comvoipd
+COPY --from=build --chmod=0755 /moosed /usr/local/bin/moosed
 
 # A release's files, for `docker build --target artifacts --output
 # type=local,dest=<dir>`: the server for linux/amd64 and the web app.
 FROM scratch AS artifacts
-COPY --from=build /comvoipd /comvoipd-linux-amd64
-COPY --from=web /comvoip-web.tar.gz /comvoip-web.tar.gz
+COPY --from=build /moosed /moosed-linux-amd64
+COPY --from=web /moose-web.tar.gz /moose-web.tar.gz

@@ -12,8 +12,8 @@ release, or made by `scripts/release.sh`):
 
 | File | What it is |
 | --- | --- |
-| `comvoipd-linux-amd64` | the server, as the image runs it |
-| `comvoip-web.tar.gz` | the web app the server serves |
+| `moosed-linux-amd64` | the server, as the image runs it |
+| `moose-web.tar.gz` | the web app the server serves |
 | `RELEASE` | the version and the commit the files were built from |
 | `SHA256SUMS` | the SHA-256 of the three files above |
 | `SHA256SUMS.sig` | `SHA256SUMS` signed with the release key |
@@ -61,16 +61,16 @@ its image:
 
 ```sh
 id=$(docker create "$MOOSE_IMAGE")
-docker cp "$id:/usr/local/bin/comvoipd" - | tar -xO | sha256sum
+docker cp "$id:/usr/local/bin/moosed" - | tar -xO | sha256sum
 docker rm "$id"
 ```
 
-The hash must equal `comvoipd-linux-amd64`'s in `SHA256SUMS`. To check
+The hash must equal `moosed-linux-amd64`'s in `SHA256SUMS`. To check
 the web app the image serves against the release's:
 
 ```sh
 mkdir web-release web-image
-tar -xzf comvoip-web.tar.gz -C web-release
+tar -xzf moose-web.tar.gz -C web-release
 id=$(docker create "$MOOSE_IMAGE")
 docker cp "$id:/usr/share/moose/web/." web-image
 docker rm "$id"
@@ -98,7 +98,7 @@ diff -r web-release web-image && echo "The same web app."
    its maker.
 
 The server image is built from the same commit (`docker build -f
-deploy/Dockerfile --target release`); its `comvoipd` and web files are
+deploy/Dockerfile --target release`); its `moosed` and web files are
 the ones the `artifacts` stage writes.
 
 To replace the release key, list the new key in `deploy/release-signers`

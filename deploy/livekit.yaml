@@ -19,7 +19,7 @@ redis:
 webhook:
   api_key: moose
   urls:
-    - http://comvoipd:8080/v1/livekit/webhook
+    - http://moosed:8080/v1/livekit/webhook
 # Errors only: at warn level LiveKit logs participants and their addresses.
 logging:
   level: error

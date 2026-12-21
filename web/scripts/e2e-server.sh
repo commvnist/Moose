@@ -2,7 +2,7 @@
 # Starts a server for the browser tests on a fresh database, serving a
 # copy of the built app in web/dist. E2E_DOMAIN, E2E_PORT and E2E_DB name a second
 # server (browsers take any *.localhost to be this machine). Needs MOOSE_TEST_DATABASE_URL (a PostgreSQL
-# server the tests may create databases on) and target/debug/comvoipd.
+# server the tests may create databases on) and target/debug/moosed.
 set -eu
 cd "$(dirname "$0")/../.."
 : "${MOOSE_TEST_DATABASE_URL:?set it to a PostgreSQL URL the tests may create databases on}"
@@ -27,4 +27,4 @@ if [ -n "${E2E_LIVEKIT_PORT:-}" ]; then
   export MOOSE_LIVEKIT_API_KEY=moose
   export MOOSE_LIVEKIT_API_SECRET=e2e-livekit-secret-of-at-least-32-characters
 fi
-exec target/debug/comvoipd serve
+exec target/debug/moosed serve

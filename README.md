@@ -10,7 +10,7 @@ command, and one account can join any number of servers run by different
 people.
 
 It has a web app, a desktop app (Windows, macOS and Linux, built with
-Electron) and an Android app (built with Capacitor). The server, `comvoipd`,
+Electron) and an Android app (built with Capacitor). The server, `moosed`,
 is written in Rust and runs beside PostgreSQL, Valkey, LiveKit (for calls)
 and Caddy (for HTTPS).
 
@@ -105,7 +105,7 @@ sudo moose update
 (On a server installed with 0.6.2 or earlier, `moose` is there from its
 second update on; until then, `sudo sh /opt/moose/install.sh --update`.)
 
-The server runs the image `ghcr.io/commvnist/comvoip:latest` by default.
+The server runs the image `ghcr.io/commvnist/moose:latest` by default.
 To stay on one release instead, see
 [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
@@ -224,7 +224,7 @@ cd native && ./gradlew --no-daemon testDebugUnitTest assembleDebug
 ### Server image and install test
 
 ```sh
-docker build -f deploy/Dockerfile -t comvoip .
+docker build -f deploy/Dockerfile -t moose .
 cargo build --release --locked -p moose-server
 sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
 ```

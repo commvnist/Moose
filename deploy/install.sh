@@ -12,7 +12,7 @@
 #
 # Settings for the script itself, all optional:
 #   MOOSE_DIR     where the server's files live (default /opt/moose)
-#   MOOSE_IMAGE   the server image (default ghcr.io/commvnist/comvoip:latest);
+#   MOOSE_IMAGE   the server image (default ghcr.io/commvnist/moose:latest);
 #                   kept in .env
 #   MOOSE_SOURCE  where the files of STACK below and this script come from:
 #                   a URL or a folder (default this repository's deploy
@@ -123,7 +123,7 @@ image_of() { docker inspect -f '{{.Image}}' "$(container "$1")" 2>/dev/null; } #
 
 version_of() { # version_of <image>: 0.6.2, say
     local v
-    v="$(docker run --rm --network none "$1" version 2>/dev/null | sed -n 's/^comvoipd //p')" || v=""
+    v="$(docker run --rm --network none "$1" version 2>/dev/null | sed -n 's/^moosed //p')" || v=""
     printf '%s' "${v:-an unknown version}"
 }
 
@@ -187,7 +187,7 @@ tidy_up() {
 # Sets what a failure says as long as nothing was changed.
 untouched() {
     SAFE="Nothing was changed."
-    ! is_healthy "$(container comvoipd)" || SAFE="Nothing was changed, and your server runs on as it was."
+    ! is_healthy "$(container moosed)" || SAFE="Nothing was changed, and your server runs on as it was."
 }
 
 need_server() {
@@ -293,12 +293,12 @@ name_unknown_settings() { # name_unknown_settings <the folder .env is in>
 # nothing.
 check_settings() {
     local said why
-    if said="$(compose_next run --rm --no-deps -T comvoipd check-config 2>&1)"; then return 0; fi
+    if said="$(compose_next run --rm --no-deps -T moosed check-config 2>&1)"; then return 0; fi
     printf '%s\n' "$said" >> "$LOG"
     # A server from before 0.7.0 reads its settings first and then doesn't
     # know the command, which answers the question too.
     case "$said" in *'unknown command'*) BEFORE_070=1; return 0 ;; esac
-    why="$(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)"
+    why="$(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)"
     [ -z "$why" ] || fail "The settings can't work: $why. $SAFE"
     fail "The server's program couldn't be run to check the settings. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
 }
@@ -572,12 +572,12 @@ use_file() { # use_file <service> <file in $DIR> <the file in the container>
 why_not() {
     local s c said code silent
     silent=""
-    for s in postgres valkey livekit comvoipd caddy; do
+    for s in postgres valkey livekit moosed caddy; do
         c="$(container "$s")"
         [ -n "$c" ] || continue
         ! is_healthy "$c" || continue
         said="$(docker logs --tail 60 "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' \
-            | grep -i 'error\|fatal\|panic\|comvoipd: ' | last_line | sed "s/^[0-9][0-9TZ:.-]* *//; s/^$s: //")"
+            | grep -i 'error\|fatal\|panic\|moosed: ' | last_line | sed "s/^[0-9][0-9TZ:.-]* *//; s/^$s: //")"
         [ -z "$said" ] || { printf '%s: %s' "$s" "$said"; return; }
         code="$(docker inspect -f '{{.State.ExitCode}}' "$c" 2>/dev/null)"
         [ "${code:-0}" = 0 ] || silent="${silent:-$s stops as it starts, with exit code $code, and gives no reason.}"
@@ -591,9 +591,9 @@ why_not() {
 # seen running well.
 save_good() {
     local c id f
-    c="$(container comvoipd)"
+    c="$(container moosed)"
     [ -n "$c" ] || return 0
-    id="$(image_of comvoipd)"
+    id="$(image_of moosed)"
     rm -rf "${GOOD:?}.part"
     mkdir -m 700 "$GOOD.part"
     for f in $STATE; do [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$GOOD.part/$f"; done
@@ -666,7 +666,7 @@ good_files() {
 }
 
 image_name() { # image_name <compose|compose_next>: the server image it names
-    "$1" config comvoipd 2>/dev/null | sed -n '/^  comvoipd:$/,/^  [^ ]/s/^    image: //p' | head -n 1
+    "$1" config moosed 2>/dev/null | sed -n '/^  moosed:$/,/^  [^ ]/s/^    image: //p' | head -n 1
 }
 
 # A change cut off half way (a power cut, a killed script) left files of
@@ -799,7 +799,7 @@ take_backup() {
 # back never lands on one that didn't.
 keep_image() { # keep_image <the backup's folder>
     local id digest
-    id="$(image_of comvoipd)" || return 0
+    id="$(image_of moosed)" || return 0
     [ -f "$GOOD/ran" ] && [ "$id" = "$(cat "$GOOD/image")" ] || return 0
     cp "$GOOD/version" "$1/version"
     # By its registry digest, which can be pulled again once gone here; else
@@ -903,7 +903,7 @@ swap_back() {
     rm -f "${DIR:?}/.restoring"
 }
 
-stop_server() { containers comvoipd | xargs -r docker stop -t 30 >> "$LOG" 2>&1 || :; }
+stop_server() { containers moosed | xargs -r docker stop -t 30 >> "$LOG" 2>&1 || :; }
 
 # Puts a backup's files back beside those there now. None are deleted:
 # what the database doesn't name, the server leaves alone.
@@ -989,7 +989,7 @@ name_command() {
 # one's names, ports and volumes, and would be laid hands on.
 refuse_second_server() {
     local c theirs name good
-    c="$(container comvoipd)"
+    c="$(container moosed)"
     if [ -n "$c" ]; then
         theirs="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$c")"
         name="$(running_domain)"
@@ -1030,7 +1030,7 @@ last_backup_text() {
 # The domain the server runs under now, whatever .env says by now.
 running_domain() {
     local c
-    c="$(container comvoipd)"
+    c="$(container moosed)"
     [ -z "$c" ] || docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^MOOSE_DOMAIN=//p'
 }
 
@@ -1097,7 +1097,7 @@ finish_install() { # finish_install <domain>
 run_installed() { # run_installed <domain> [restored]
     doing "Starting the server"
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
-    ok "Server $(version_of "$(image_of comvoipd)") runs"
+    ok "Server $(version_of "$(image_of moosed)") runs"
     doing "Waiting for its HTTPS certificate (up to 2 minutes)"
     wait_https "$1" 120 || fail "The server runs, but https://$1 doesn't work yet: $(why_no_https) Check that ports 80 and 443 are open to the internet. $SAFE"
     say_https "$1"
@@ -1110,7 +1110,7 @@ run_installed() { # run_installed <domain> [restored]
 show_claim_link() { # show_claim_link <domain>
     local status link
     status=0
-    link="$(docker exec "$(container comvoipd)" comvoipd claim-link 2>> "$LOG")" || status=$?
+    link="$(docker exec "$(container moosed)" moosed claim-link 2>> "$LOG")" || status=$?
     say ""
     case "$status" in
         0)
@@ -1152,7 +1152,7 @@ differs() {
         [ "$(docker inspect -f '{{.Image}}' "$c")" = "$(image_id "$(docker inspect -f '{{.Config.Image}}' "$c")")" ] || return 0
     done
     n="$(setting MOOSE_PROCESSES "$NEXT/.env")"
-    [ "$(containers comvoipd | wc -l)" = "${n:-1}" ] || return 0
+    [ "$(containers moosed | wc -l)" = "${n:-1}" ] || return 0
     return 1
 }
 
@@ -1161,7 +1161,7 @@ differs() {
 brings_software() {
     local f
     for f in $STACK; do cmp -s "$NEXT/$f" "$DIR/$f" || return 0; done
-    [ "$(image_id "$(image_name compose_next)")" != "$(image_of comvoipd)" ]
+    [ "$(image_id "$(image_name compose_next)")" != "$(image_of moosed)" ]
 }
 
 # Checks next/, backs up if it brings other software, and puts it to work.
@@ -1834,7 +1834,7 @@ look_at_change() {
 look_at_parts() {
     local s c what well
     well=0
-    for s in postgres:database valkey:"link between server processes" livekit:"call server" comvoipd:server caddy:"web server (HTTPS)"; do
+    for s in postgres:database valkey:"link between server processes" livekit:"call server" moosed:server caddy:"web server (HTTPS)"; do
         what="${s#*:}" s="${s%%:*}"
         c="$(container "$s")"
         if [ -z "$c" ]; then
@@ -1853,12 +1853,12 @@ look_at_parts() {
 # The server's side: what it finds when it uses each of them.
 look_at_server() {
     local c said name value errors
-    c="$(container comvoipd)"
+    c="$(container moosed)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
-    said="$(docker exec "$c" comvoipd status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
+    said="$(docker exec "$c" moosed status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
     case "$said" in
         *'unknown command'*)
-            attention "This version ($(version_of "$(image_of comvoipd)")) can't say how its database and calls are" "0.7.0 and later can: sudo $MOOSE update"
+            attention "This version ($(version_of "$(image_of moosed)")) can't say how its database and calls are" "0.7.0 and later can: sudo $MOOSE update"
             return ;;
     esac
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
@@ -1997,9 +1997,9 @@ look_at_settings() {
     if [ "$(stat -c %a "$DIR/.env")" != 600 ]; then attention "Others on this machine can read the server's secrets in $DIR/.env" "Close it: sudo chmod 600 $DIR/.env"; fi
     said="$(name_unknown_settings "$DIR")"
     [ -z "$said" ] || { ASIDE=$((ASIDE + $(printf '%s\n' "$said" | wc -l))); say "$said"; }
-    if ! said="$(compose run --rm --no-deps -T comvoipd check-config 2>&1)"; then
+    if ! said="$(compose run --rm --no-deps -T moosed check-config 2>&1)"; then
         case "$said" in *'unknown command'*) return 0 ;; esac
-        wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)" "Change them with sudo $MOOSE set"
+        wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)" "Change them with sudo $MOOSE set"
     fi
 }
 
@@ -2008,15 +2008,15 @@ logs() { # logs [-f] [<part>]
     local a follow part c
     need_tools
     need_server
-    follow="" part=comvoipd
+    follow="" part=moosed
     for a in "$@"; do
         case "$a" in
             -f | --follow) follow=-f ;;
-            server) part=comvoipd ;;
+            server) part=moosed ;;
             database) part=postgres ;;
             calls) part=livekit ;;
             https) part=caddy ;;
-            comvoipd | postgres | livekit | caddy | valkey) part="$a" ;;
+            moosed | postgres | livekit | caddy | valkey) part="$a" ;;
             *) fail "There are logs of: server, calls, database, https. For example: sudo $MOOSE logs calls" ;;
         esac
     done

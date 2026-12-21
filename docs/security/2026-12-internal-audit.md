@@ -81,7 +81,7 @@ fix** (makes failure likelier), **Suggestion**.
 - No sign-out that removes the current device; users can't list or end other sessions; sign-in events aren't logged.
 - Keys on desktop and Android are not in the OS keystore (another branch is adding this).
 - Android release builds are debuggable and debug-signed; desktop installers are unsigned.
-- `install.sh --update` checks no signature: it fetches the stack's files from `main` and pulls `ghcr.io/commvnist/comvoip:latest` and the other images by tag, as root; the server image's digest isn't in a release's `SHA256SUMS`. The Android Gradle wrapper sets no `distributionSha256Sum`.
+- `install.sh --update` checks no signature: it fetches the stack's files from `main` and pulls `ghcr.io/commvnist/moose:latest` and the other images by tag, as root; the server image's digest isn't in a release's `SHA256SUMS`. The Android Gradle wrapper sets no `distributionSha256Sum`.
 - Server text is shown as the app's own words in some errors.
 - Header read timeouts rely on the reverse proxy (Caddy).
 - Build-time `tar` advisories (GHSA, `tar` <= 8.0.1) under the desktop's electron-builder: no fix within its version range as of 2026-12-19 (`app-builder-lib` 26.18.1, the newest on 2026-12-19, still asks for `tar` ^7.5.7); it only unpacks the tool's own packages. Android's Capacitor CLI was in the same state until 2026-12-19, when Capacitor 9.2.0 (`tar` ^8.0.2) cleared it; `npm audit` for `android/` finds nothing.

@@ -7,8 +7,8 @@
 # key is the private half of an SSH key listed in deploy/release-signers
 # (default ~/.ssh/moose-release). Needs git, docker with buildx, and
 # ssh-keygen. The files go to dist/release/<version>/:
-#   comvoipd-linux-amd64   the server
-#   comvoip-web.tar.gz     the web app the server serves
+#   moosed-linux-amd64   the server
+#   moose-web.tar.gz     the web app the server serves
 #   RELEASE                the version and the commit they were built from
 #   SHA256SUMS             the three files' SHA-256
 #   SHA256SUMS.sig         SHA256SUMS signed with the release key
@@ -46,13 +46,13 @@ out="$root/dist/release/$version"
 rm -rf "$out"
 mkdir -p "$out"
 sh scripts/release-build.sh "$commit" "$out"
-printf 'ComVOIP %s\ncommit %s\n' "$version" "$commit" > "$out/RELEASE"
-(cd "$out" && sha256sum RELEASE comvoipd-linux-amd64 comvoip-web.tar.gz > SHA256SUMS)
+printf 'Moose %s\ncommit %s\n' "$version" "$commit" > "$out/RELEASE"
+(cd "$out" && sha256sum RELEASE moosed-linux-amd64 moose-web.tar.gz > SHA256SUMS)
 ssh-keygen -Y sign -q -f "$key" -n moose-release "$out/SHA256SUMS"
 
 # The tag, signed by the same key; `git tag -v` checks it against
 # deploy/release-signers (see docs/releases.md).
-git -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c user.signingkey="$key" tag -s "$version" -m "ComVOIP $version" "$commit"
+git -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c user.signingkey="$key" tag -s "$version" -m "Moose $version" "$commit"
 
 echo "Built and signed $version ($commit) in $out:"
 cat "$out/SHA256SUMS"

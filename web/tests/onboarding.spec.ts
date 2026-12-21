@@ -80,7 +80,7 @@ function databaseUrl(db: string): string {
 
 /// The setup link of the server at `origin`, named `domain`, on `db`.
 function setupLink(db = DB, domain = "localhost", origin = ORIGIN): string {
-  const out = execFileSync("../target/debug/comvoipd", ["claim-link"], {
+  const out = execFileSync("../target/debug/moosed", ["claim-link"], {
     env: {
       ...process.env,
       MOOSE_DATABASE_URL: databaseUrl(db),
@@ -707,7 +707,7 @@ function mediaDir(db: string): string {
 /// Starts a server a test starts and stops itself, at `domain`, listening
 /// on `port`, once it answers; `env` adds to or overrides its settings.
 async function startServer(db: string, domain: string, port: number, env: Record<string, string> = {}): Promise<ChildProcess> {
-  const server = spawn("../target/debug/comvoipd", ["serve"], {
+  const server = spawn("../target/debug/moosed", ["serve"], {
     env: {
       ...process.env,
       MOOSE_DATABASE_URL: databaseUrl(db),
@@ -4802,7 +4802,7 @@ test("a conversation keeps copies on its server's network once a member turns th
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
       env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
@@ -4889,7 +4889,7 @@ test("a community moves to a server keeping its copy, its members follow it, and
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
       env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
@@ -5042,7 +5042,7 @@ test("a member reads a community from its network's copy while its server is sto
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
       env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
@@ -5261,7 +5261,7 @@ test("an admin's app fails a community over to its network's copy while its serv
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
       env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
@@ -5431,7 +5431,7 @@ test("a member whose home keeps no copy reads a conversation from its server's n
   const servers = [await startServer(x.db, x.domain, x.port, keeps), await startServer(y.db, y.domain, y.port, peers)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
       env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()

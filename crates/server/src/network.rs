@@ -95,7 +95,7 @@ pub fn id_of(config: &Config, key: &PublicKey) -> Option<String> {
     }
 }
 
-/// The invite to the network this server keeps, for `comvoipd
+/// The invite to the network this server keeps, for `moosed
 /// network-invite`; `None` where it keeps none.
 pub async fn invite(config: &Config) -> Result<Option<String>, ServerError> {
     if !matches!(config.network, Some(NetworkConfig::Keep(_))) {

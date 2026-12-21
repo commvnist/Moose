@@ -1,4 +1,4 @@
-//! Events to connected devices, and their fan-out between `comvoipd`
+//! Events to connected devices, and their fan-out between `moosed`
 //! processes that serve one community, through Valkey.
 //!
 //! Every process publishes the events it creates and delivers those that
@@ -768,7 +768,7 @@ pub async fn connection_opened(app: &Arc<App>, identity: PublicKey) {
     }
 }
 
-/// Whether the Valkey at `url` answers, for `comvoipd status`.
+/// Whether the Valkey at `url` answers, for `moosed status`.
 pub async fn ping(url: &str) -> Result<(), String> {
     let answer = async {
         let mut connection = redis::Client::open(url)?

@@ -53,7 +53,7 @@ function opened(app: ElectronApplication): Promise<string[]> {
 
 /// The setup link of the server at `origin`, named `domain`, on `db`.
 function setupLink(db = DB, domain = "localhost", origin = ORIGIN): string {
-  const out = execFileSync("../target/debug/comvoipd", ["claim-link"], {
+  const out = execFileSync("../target/debug/moosed", ["claim-link"], {
     env: {
       ...process.env,
       MOOSE_DATABASE_URL: `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`,

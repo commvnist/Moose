@@ -188,8 +188,8 @@ jobs:
           target: release
           push: true
           tags: |
-            ghcr.io/commvnist/comvoip:${{ steps.tag.outputs.name }}
-            ghcr.io/commvnist/comvoip:${{ github.sha }}
+            ghcr.io/commvnist/moose:${{ steps.tag.outputs.name }}
+            ghcr.io/commvnist/moose:${{ github.sha }}
       # Self-hosters pull without signing in: fail here, not in their
       # installs, if the published image can't be pulled that way.
-      - run: docker logout ghcr.io && docker pull ghcr.io/commvnist/comvoip:${{ github.sha }}
+      - run: docker logout ghcr.io && docker pull ghcr.io/commvnist/moose:${{ github.sha }}

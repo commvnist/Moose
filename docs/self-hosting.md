@@ -369,7 +369,7 @@ rebuild it yourself, and compare the server in your image with it.
 Not yet: an update checks no signature. It runs, as root, the
 `install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
 `main` when it runs, and the images their tags name then:
-`ghcr.io/commvnist/comvoip:latest` (the newest build of `main`) and the
+`ghcr.io/commvnist/moose:latest` (the newest build of `main`) and the
 Postgres, Valkey and Caddy images by their tags. The server image isn't
 among the files a release signs (its digest isn't in `SHA256SUMS`), so
 [releases.md](releases.md) can check the server binary inside it, but not
@@ -377,14 +377,14 @@ the image. To choose what runs, pin a release (see "Pinning a release").
 
 ### Pinning a release
 
-By default the server runs `ghcr.io/commvnist/comvoip:latest`, the newest
+By default the server runs `ghcr.io/commvnist/moose:latest`, the newest
 build of `main`, and each update moves to it. A published release also has
-an image under its version, such as `ghcr.io/commvnist/comvoip:v0.7.0`.
+an image under its version, such as `ghcr.io/commvnist/moose:v0.7.0`.
 
 **Check first that the release is published.** This page names v0.7.0 ahead
 of that: when 0.7.0 was merged it had no tag and no image, and the commands
 below fail until it has both. It is published once
-`docker pull ghcr.io/commvnist/comvoip:v0.7.0` works and `v0.7.0` is among
+`docker pull ghcr.io/commvnist/moose:v0.7.0` works and `v0.7.0` is among
 the repository's tags.
 
 A release's image expects the `compose.yaml` of the same release, so pin
@@ -392,7 +392,7 @@ both: `MOOSE_IMAGE` names the image, and `MOOSE_SOURCE` the release's
 `deploy` folder to take the stack's files from. To install a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy/install.sh | sudo MOOSE_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy/install.sh | sudo MOOSE_IMAGE=ghcr.io/commvnist/moose:v0.7.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy sh -s chat.example.org
 ```
 
 The installer keeps `MOOSE_IMAGE` in `/opt/moose/.env`; it doesn't keep
@@ -400,7 +400,7 @@ The installer keeps `MOOSE_IMAGE` in `/opt/moose/.env`; it doesn't keep
 already installed, or to move to a later release, give both:
 
 ```sh
-sudo MOOSE_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy moose update
+sudo MOOSE_IMAGE=ghcr.io/commvnist/moose:v0.7.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy moose update
 ```
 
 To follow `main` again, delete the `MOOSE_IMAGE` line from

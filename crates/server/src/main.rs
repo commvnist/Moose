@@ -1,16 +1,16 @@
-//! `comvoipd`: the server. `comvoipd claim-link` prints a fresh link that
-//! finishes setting the server up; `comvoipd network-invite` prints the
+//! `moosed`: the server. `moosed claim-link` prints a fresh link that
+//! finishes setting the server up; `moosed network-invite` prints the
 //! invite to the server network this server keeps (`MOOSE_NETWORK_SERVERS`);
-//! `comvoipd check-config` says whether the settings can work, changing
+//! `moosed check-config` says whether the settings can work, changing
 //! nothing (the installer asks before it applies them);
-//! `comvoipd status` says how the server stands (`moose doctor` asks);
-//! `comvoipd healthcheck` exits 0 when the running server answers its
-//! health check (for container health checks); `comvoipd help` lists these.
+//! `moosed status` says how the server stands (`moose doctor` asks);
+//! `moosed healthcheck` exits 0 when the running server answers its
+//! health check (for container health checks); `moosed help` lists these.
 
 use moose_server::config::Config;
 
 const USAGE: &str = "\
-usage: comvoipd [command]
+usage: moosed [command]
 
 commands:
   serve           run the server (the default)
@@ -42,7 +42,7 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         Some("version" | "-V" | "--version") => {
-            println!("comvoipd {}", env!("CARGO_PKG_VERSION"));
+            println!("moosed {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
         }
         _ => {}
@@ -50,7 +50,7 @@ async fn main() -> std::process::ExitCode {
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("comvoipd: {e}");
+            eprintln!("moosed: {e}");
             return std::process::ExitCode::from(2);
         }
     };
@@ -68,7 +68,7 @@ async fn main() -> std::process::ExitCode {
         }
         Some("healthcheck") => healthcheck(&config).await,
         Some(other) => {
-            eprintln!("comvoipd: unknown command {other:?}\n\n{USAGE}");
+            eprintln!("moosed: unknown command {other:?}\n\n{USAGE}");
             std::process::ExitCode::from(2)
         }
     }
@@ -135,7 +135,7 @@ fn check_config(config: &Config) -> std::process::ExitCode {
     match moose_server::media::limits(config.max_file_mb, config.media_max_gb) {
         Ok(_) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("comvoipd: {e}");
+            eprintln!("moosed: {e}");
             std::process::ExitCode::from(2)
         }
     }
@@ -148,11 +148,11 @@ async fn claim_link(config: &Config) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Ok(None) => {
-            eprintln!("comvoipd: this server is already set up; its owner manages it from the app");
+            eprintln!("moosed: this server is already set up; its owner manages it from the app");
             std::process::ExitCode::from(3)
         }
         Err(e) => {
-            eprintln!("comvoipd: could not make a link: {e}");
+            eprintln!("moosed: could not make a link: {e}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -166,12 +166,12 @@ async fn network_invite(config: &Config) -> std::process::ExitCode {
         }
         Ok(None) => {
             eprintln!(
-                "comvoipd: this server keeps no network; list the servers to invite in MOOSE_NETWORK_SERVERS first"
+                "moosed: this server keeps no network; list the servers to invite in MOOSE_NETWORK_SERVERS first"
             );
             std::process::ExitCode::from(3)
         }
         Err(e) => {
-            eprintln!("comvoipd: could not make the invite: {e}");
+            eprintln!("moosed: could not make the invite: {e}");
             std::process::ExitCode::FAILURE
         }
     }

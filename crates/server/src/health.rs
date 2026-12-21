@@ -1,6 +1,6 @@
 //! What the server's owner should know before members notice: a disk that
 //! fills up, calls that don't work, a database out of reach. Each is logged
-//! once when it starts and once when it ends, and `comvoipd status` shows
+//! once when it starts and once when it ends, and `moosed status` shows
 //! it as it is now. `/healthz` answers strangers, and Docker and Caddy act
 //! on it, so it only says whether this process can serve.
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds a commit's release files into a directory, the same bytes from
-# any machine: comvoipd-linux-amd64 and comvoip-web.tar.gz.
+# any machine: moosed-linux-amd64 and moose-web.tar.gz.
 #
 #   scripts/release-build.sh <commit> <dir>
 #

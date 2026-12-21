@@ -79,7 +79,7 @@ const KEPT = {
     `name: moose\n`,
     `POSTGRES_USER: moose`,
     `POSTGRES_DB: moose`,
-    `\n  ${N}d:\n`,
+    `\n  moosed:\n`,
     `@postgres:5432/moose`,
     `media:/var/lib/moose/media`,
   ],

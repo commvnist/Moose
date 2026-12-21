@@ -45,8 +45,8 @@ services:
       timeout: 5s
       retries: 20
 
-  comvoipd:
-    image: ${MOOSE_IMAGE:-ghcr.io/commvnist/comvoip:latest}
+  moosed:
+    image: ${MOOSE_IMAGE:-ghcr.io/commvnist/moose:latest}
     restart: unless-stopped
     logging: *logging
     scale: ${MOOSE_PROCESSES:-1}
@@ -141,7 +141,7 @@ services:
     labels:
       moose.log: filtered
     depends_on:
-      - comvoipd
+      - moosed
       - livekit
     ports:
       - "80:80"

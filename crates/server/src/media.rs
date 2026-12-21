@@ -223,7 +223,7 @@ impl Media {
             let owner = owner_of(&dir);
             return Err(ServerError::Config(format!(
                 "files can't be written to MOOSE_MEDIA_DIR ({}, {owner}): {e}; \
-                 make it writable by the user comvoipd runs as",
+                 make it writable by the user moosed runs as",
                 dir.display()
             )));
         }

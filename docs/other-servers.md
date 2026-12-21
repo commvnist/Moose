@@ -142,7 +142,7 @@ sudo moose set MOOSE_NETWORK_SERVERS=friend.example.net,other.example.com
 then prints the network's invite and sends it to the other operators:
 
 ```sh
-cd /opt/moose && sudo docker compose exec comvoipd comvoipd network-invite
+cd /opt/moose && sudo docker compose exec moosed moosed network-invite
 ```
 
 Each other operator runs this, which asks for the invite:
