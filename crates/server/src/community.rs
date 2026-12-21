@@ -3085,6 +3085,17 @@ async fn replay(
     .bind(space as i64)
     .fetch_all(pool)
     .await?;
+    // A long log takes seconds: on a thread of its own, not one that serves.
+    tokio::task::spawn_blocking(move || replay_rows(&rows, mode))
+        .await
+        .map_err(|e| ServerError::Corrupt(format!("replaying space {space} stopped: {e}")))?
+}
+
+/// Replays `rows`, a log's entries and when each was stored.
+fn replay_rows(
+    rows: &[(Vec<u8>, i64)],
+    mode: GroupMode,
+) -> Result<(Option<Community>, Views, LogAllowance), ServerError> {
     let mut views = Views::new(mode);
     let mut allowance = LogAllowance::default();
     let Some(((first, _), rest)) = rows.split_first() else {

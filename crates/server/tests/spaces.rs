@@ -463,3 +463,52 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
     let entry = b.entry(&bob.identity, rename).await;
     b.submit(entry).await.unwrap();
 }
+
+/// A conversation whose log is being read holds up no other: its log is held
+/// back here, as a very long one is by its length.
+#[tokio::test]
+async fn a_conversation_being_loaded_holds_up_no_other() {
+    let (server, .., space) = group_with_bob().await;
+    let unloaded = space ^ 1;
+    for copy in [
+        "INSERT INTO spaces (id, creator, kind) SELECT $2, creator, kind FROM spaces WHERE id = $1",
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT $2, sequence, hash, entry FROM governance_log WHERE space = $1",
+    ] {
+        sqlx::query(copy)
+            .bind(space as i64)
+            .bind(unloaded as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    }
+    let mut held_back = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE governance_log IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held_back)
+        .await
+        .unwrap();
+    let app = server.app.clone();
+    let loading = tokio::spawn(async move { app.spaces.lookup(unloaded).await.is_ok() });
+    let within = std::time::Duration::from_secs(10);
+    let waits = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND query LIKE '%FROM governance_log%')";
+    tokio::time::timeout(within, async {
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the conversation starts loading");
+    let other = tokio::time::timeout(within, server.app.spaces.get(space)).await;
+    assert!(
+        other.is_ok(),
+        "another conversation waited for the one being loaded"
+    );
+    held_back.rollback().await.unwrap();
+    assert!(loading.await.unwrap());
+}
