@@ -2638,7 +2638,7 @@ async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused(
 
 /// `cargo test -p moose-server --release --test delivery creating_a_group_of_3000 -- --ignored --nocapture`
 #[tokio::test]
-#[ignore = "builds 3,000 key packages; run by hand with --release"]
+#[ignore = "takes minutes: run it by hand, in release, when commit parts or the limits on their size change"]
 async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
