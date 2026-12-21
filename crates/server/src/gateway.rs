@@ -1106,7 +1106,7 @@ async fn run(
                             if let Err(e) = crate::moves::resume(&app, request.space).await {
                                 tracing::warn!(error = %e, space = request.space, "resuming a conversation's copy failed");
                             }
-                            let e = ApiError::new(ErrorCode::SpaceMoving, "This conversation is moving to this server. The app will open it here in a moment.");
+                            let e = ApiError::landing();
                             tx.send(to.error(request.request_id, &e, "space landing")).await.map_err(|_| "send failed")?;
                             continue;
                         }

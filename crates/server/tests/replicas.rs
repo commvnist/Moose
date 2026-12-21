@@ -1106,3 +1106,71 @@ async fn a_damaged_replica_is_kept_while_its_hub_gives_no_log() {
     assert_eq!(sequences(&b, id).await, left);
     assert_eq!(stored(&b, id).await.len(), 1);
 }
+
+/// A conversation that moved to a home keeping a replica of it is opened
+/// there with what the replica holds when its old server goes away for good
+/// just after, and new messages come after those it holds.
+#[tokio::test]
+async fn a_replica_lands_where_its_conversation_moved_though_the_old_hub_is_gone() {
+    let (mut all, cut) = servers_linking_with(&[A, B], &[(B, A)], |_, _, c| {
+        c.move_wait = Duration::from_secs(3);
+    })
+    .await;
+    let b = all.pop().unwrap();
+    let a = &all[0];
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let mut bob = at_home(&b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    let head = chat.at_a_alice.head().await;
+    let moved = sign_entry(
+        &chat.alice.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now(),
+        Change::HubMove(pb::HubMove {
+            space: id,
+            to_domain: B.into(),
+            reason: pb::MoveReason::Manual as i32,
+            base_sequence: head.sequence,
+            reachability: vec![],
+        }),
+    );
+    chat.at_a_alice.submit(moved).await.unwrap();
+    let started = Instant::now();
+    while sequences(&b, id).await.last() != Some(&(head.sequence as i64 + 1)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the replica didn't take the move within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cut.send_replace(true);
+    // Nor is it written before it landed, by a process started meanwhile:
+    // the one landing it stopped, and its lease holds until it lapses.
+    let b = b.restart_with(|_| {}).await;
+    let document = chat.bob.document_at("bob@b.example", 1);
+    let (mut bob, _) = Client::login_with(&b, &chat.bob, document).await;
+    bob.open_space(id).await.unwrap();
+    let entry = bob.entry(&chat.bob.identity, invite(b"too soon")).await;
+    let refused = bob.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoving, "{refused:?}");
+    sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1 AND NOT landed")
+        .bind(id as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    until("the replica landing", || async {
+        sqlx::query_scalar("SELECT landed AND NOT replica FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let entry = bob.entry(&chat.bob.identity, invite(b"at b")).await;
+    bob.submit(entry).await.unwrap();
+    assert_eq!(stored(&b, id).await, stored(a, chat.space).await);
+    let highest = stored(&b, id).await.last().unwrap().0;
+    assert!(store_message(&b, id, chat.channel, b"new").await > highest);
+}

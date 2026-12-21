@@ -100,7 +100,7 @@ const POLL: Duration = Duration::from_secs(2);
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
 /// How long a copy kept because its fate couldn't be settled waits before
 /// it is tried again.
-const KEPT_SECONDS: i32 = 3600;
+pub(crate) const KEPT_SECONDS: i32 = 3600;
 /// Days a copy this server answered for as complete is kept while its old
 /// hub can't be read, so that whether a move names it isn't known: it may be
 /// the only whole copy left.
@@ -2103,18 +2103,58 @@ async fn copy_on(
             pass_log(app, source, copied).await?;
         }
     }
-    let last = match place {
-        Some(_) => source.again(),
-        None => source.landing(&app.pulls),
-    };
-    let landed = finish(app, &last, copied, 0).await;
-    if place.is_none() {
-        let over = last.visit.as_ref().is_some_and(|v| v.over());
-        if landed.is_ok() || over {
-            app.pulls.landings.note(&source.from, over);
-        }
+    match place {
+        Some(_) => finish(app, &source.again(), copied, 0).await,
+        None => finish_in_turn(app, source, copied, 0).await,
+    }
+}
+
+/// [`finish`], in the turns kept for landings.
+async fn finish_in_turn(
+    app: &App,
+    source: &Source,
+    copied: &mut Copied,
+    checked: u64,
+) -> Result<(), Copying> {
+    let last = source.landing(&app.pulls);
+    let landed = finish(app, &last, copied, checked).await;
+    let over = last.visit.as_ref().is_some_and(|v| v.over());
+    if landed.is_ok() || over {
+        app.pulls.landings.note(&source.from, over);
     }
     landed
+}
+
+/// Lands a complete replica whose stored log says that the conversation
+/// moved here, as [`run`] does a copy made for a move: with what it holds,
+/// once its old hub has been out of reach for `move_wait`.
+pub(crate) async fn land_named(
+    app: &App,
+    source: &Source,
+    copied: &mut Copied,
+    checked: u64,
+) -> Result<(), Copying> {
+    let mut unreachable_since: Option<Instant> = None;
+    loop {
+        let e = match finish_in_turn(app, source, copied, checked).await {
+            Err(e) if e.passes() || e.is_the_hubs() => e,
+            ended => return ended,
+        };
+        if matches!(e, Copying::Later(_)) {
+            unreachable_since = None;
+        }
+        let since = *unreachable_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > app.config.move_wait {
+            return land_held(app, source, &e).await;
+        }
+        tracing::info!(error = %e, from = %source.from, space = source.id, "a conversation moved here, and its old hub couldn't be read to the end; trying again");
+        progress(app, source, copied).await?;
+        let wait = match e {
+            Copying::Later(wait) => wait.clamp(Duration::from_secs(5), MAX_LATER),
+            _ => Duration::from_secs(5),
+        };
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// Lands a copy its move names: takes the last of what the old hub stored,
@@ -3197,7 +3237,7 @@ async fn id_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
 
 /// Why a copy's message ids couldn't be made this server's.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum MessageIds {
+pub enum MessageIds {
     #[error("the copy's highest message id {max} is past {ceiling}")]
     PastCeiling { max: u64, ceiling: u64 },
     #[error("{0}")]
@@ -3213,22 +3253,47 @@ impl From<sqlx::Error> for MessageIds {
 /// Moves the server's message id sequence past the ids of space `space`'s
 /// copy as it lands here, in its transaction: new messages come after
 /// them. Refused, changing nothing, where they are past [`id_ceiling`].
-pub(crate) async fn advance_message_ids(
+///
+/// No id is given twice: the sequence is only ever moved forward, and while
+/// it is, until the transaction ends, a message being stored waits for its
+/// id. It is left alone where it is past them already.
+pub async fn advance_message_ids(
     tx: &mut sqlx::PgConnection,
     space: u64,
 ) -> Result<(), MessageIds> {
-    let max: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 1) FROM messages WHERE space = $1")
+    let max: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = $1")
         .bind(i(space))
         .fetch_one(&mut *tx)
         .await?;
-    let (max, ceiling) = (u(max), id_ceiling(tx).await?);
-    if max > ceiling {
-        return Err(MessageIds::PastCeiling { max, ceiling });
+    let Some(max) = max else {
+        return Ok(());
+    };
+    let past = "SELECT last_value >= $1 AND is_called FROM messages_id_seq";
+    let given: bool = sqlx::query_scalar(past)
+        .bind(max)
+        .fetch_one(&mut *tx)
+        .await?;
+    if given {
+        return Ok(());
     }
+    let ceiling = id_ceiling(tx).await?;
+    if u(max) > ceiling {
+        return Err(MessageIds::PastCeiling {
+            max: u(max),
+            ceiling,
+        });
+    }
+    // Changes nothing but takes the sequence's lock, which `LOCK` can't:
+    // an id given between reading where it is and moving it would be given
+    // again.
+    sqlx::query("ALTER SEQUENCE messages_id_seq INCREMENT BY 1")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
-        "SELECT setval('messages_id_seq', greatest((SELECT last_value FROM messages_id_seq), $1))",
+        "SELECT setval('messages_id_seq', $1) FROM messages_id_seq
+         WHERE NOT (last_value >= $1 AND is_called)",
     )
-    .bind(i(max))
+    .bind(max)
     .execute(&mut *tx)
     .await?;
     Ok(())

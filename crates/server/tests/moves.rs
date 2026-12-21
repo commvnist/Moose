@@ -1451,3 +1451,95 @@ async fn a_conversation_lands_while_other_copies_take_every_place() {
     assert_eq!(messages(b, id).await, messages(a, chat.space).await);
     assert_eq!(b.app.media.lacking(id).await.unwrap().0, 0);
 }
+
+/// No message id is given twice while conversations land beside messages
+/// being stored, and those stored after one landed come after its own.
+#[tokio::test]
+async fn message_ids_are_given_once_while_conversations_land() {
+    let server = TestServer::start().await;
+    let pool = server.pool.clone();
+    let landing = tokio::spawn(async move {
+        for n in 0..500 {
+            let mut tx = pool.begin().await.unwrap();
+            // Every tenth one holds newer ids than were given here.
+            let held: i64 = sqlx::query_scalar(
+                "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time)
+                 SELECT CASE WHEN $1 % 10 = 0 THEN last_value + 100 ELSE -$1 END,
+                        1, 1, '\\x01', 1, '\\x', 0
+                 FROM messages_id_seq RETURNING id",
+            )
+            .bind(n + 1)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            moose_server::moves::advance_message_ids(&mut tx, 1)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM messages")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let next: i64 = sqlx::query_scalar("SELECT nextval('messages_id_seq')")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert!(next > held, "{next} was given after {held} landed");
+        }
+    });
+    let mut storing = Vec::new();
+    for _ in 0..4 {
+        let pool = server.pool.clone();
+        storing.push(tokio::spawn(async move {
+            let mut given = Vec::new();
+            for _ in 0..5000 {
+                let id: i64 = sqlx::query_scalar("SELECT nextval('messages_id_seq')")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                given.push(id);
+            }
+            given
+        }));
+    }
+    let mut given = std::collections::HashSet::new();
+    let mut twice = 0;
+    for ids in storing {
+        for id in ids.await.unwrap() {
+            twice += usize::from(!given.insert(id));
+        }
+    }
+    landing.await.unwrap();
+    assert_eq!(twice, 0, "ids given twice, of {}", given.len());
+}
+
+/// While a landing moves the id sequence, a message waits for its id.
+#[tokio::test]
+async fn an_id_waits_for_a_landing_that_moves_the_sequence() {
+    let server = TestServer::start().await;
+    let mut tx = server.pool.begin().await.unwrap();
+    let held: i64 = sqlx::query_scalar(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time)
+         SELECT last_value + 100, 1, 1, '\\x01', 1, '\\x', 0 FROM messages_id_seq RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    moose_server::moves::advance_message_ids(&mut tx, 1)
+        .await
+        .unwrap();
+    let pool = server.pool.clone();
+    let mut next = tokio::spawn(async move {
+        sqlx::query_scalar::<_, i64>("SELECT nextval('messages_id_seq')")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut next).await;
+    assert!(
+        early.is_err(),
+        "an id was given while a landing moves the sequence"
+    );
+    tx.commit().await.unwrap();
+    assert!(next.await.unwrap() > held);
+}

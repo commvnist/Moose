@@ -275,10 +275,10 @@ impl Spaces {
             return Ok(());
         }
         let ids: Vec<i64> = loaded.iter().map(|s| s.space() as i64).collect();
-        type Row = (i64, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>);
+        type Row = (i64, Option<i64>, bool, Option<Vec<u8>>, Option<Vec<u8>>);
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT s.id, (SELECT max(sequence) FROM governance_log g WHERE g.space = s.id),
-                    s.superseded, s.lost_side
+                    s.landed, s.superseded, s.lost_side
              FROM spaces s WHERE s.id = ANY($1)",
         )
         .bind(&ids)
@@ -286,16 +286,16 @@ impl Spaces {
         .await?;
         let mut superseded = HashMap::new();
         let mut lost_sides = HashMap::new();
-        let stored: HashMap<u64, Option<u64>> = rows
+        let stored: HashMap<u64, (Option<u64>, bool)> = rows
             .into_iter()
-            .map(|(id, head, side, lost)| {
+            .map(|(id, head, landed, side, lost)| {
                 if let Some(side) = side.and_then(|b| pb::Superseded::decode(b.as_slice()).ok()) {
                     superseded.insert(id as u64, side);
                 }
                 if let Some(lost) = lost.and_then(|b| pb::LostBranch::decode(b.as_slice()).ok()) {
                     lost_sides.insert(id as u64, lost.entries);
                 }
-                (id as u64, head.map(|h| h as u64))
+                (id as u64, (head.map(|h| h as u64), landed))
             })
             .collect();
         // A failover's split another process settled.
@@ -309,7 +309,10 @@ impl Spaces {
         for service in &loaded {
             let found = stored.get(&service.space());
             let synced = service
-                .sync_to(found.copied().flatten(), found.is_some())
+                .sync_to(
+                    found.and_then(|(head, _)| *head),
+                    found.map(|(_, landed)| *landed),
+                )
                 .await;
             if let Err(e) = match synced {
                 Ok(()) => service.purge_if_deleted_elsewhere().await,

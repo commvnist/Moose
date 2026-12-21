@@ -57,6 +57,14 @@ impl ApiError {
         )
     }
 
+    /// A write to, or the opening of, a conversation still moving here.
+    pub fn landing() -> Self {
+        Self::new(
+            ErrorCode::SpaceMoving,
+            "This conversation is moving to this server. The app will open it here in a moment.",
+        )
+    }
+
     /// A conversation set aside here (`ServerError::SetAside`).
     pub fn set_aside() -> Self {
         Self::new(

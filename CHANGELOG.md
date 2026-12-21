@@ -20,6 +20,9 @@ doesn't exist.
   for good is opened by the new server with what it copied. A copy that may
   be the only one left is kept for 90 days, not a week, and no longer stops
   its member from moving other conversations.
+- A conversation that moved to a server isn't written there before that
+  server has taken over from the old one, and a new message never gets the
+  number of an earlier one while a conversation is moving in.
 
 ## [0.8.0] - 2026-12-21
 
