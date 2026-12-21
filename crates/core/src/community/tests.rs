@@ -3660,6 +3660,78 @@ fn a_rotation_naming_a_member_or_ban_is_refused_though_old_logs_holding_one_repl
 }
 
 #[test]
+fn a_dispute_names_no_key_once_used_here_though_old_logs_holding_one_replay() {
+    let (owner, alice, bob) = (Person::new(), Person::new(), Person::new());
+    let (carol, dave, erin) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&alice, &bob, &carol, &dave, &erin] {
+        log.admit(&owner, person);
+    }
+    let replace_recovery = |log: &mut Log, p: &Person| {
+        let statement = sign_recovery_change(
+            &p.recovery,
+            p.id(),
+            RecoveryKey::generate().public(),
+            log.time,
+        );
+        log.by(
+            p,
+            PbChange::ChangeRecovery(pb::ChangeRecovery {
+                statement: Some(statement),
+            }),
+        );
+    };
+    // Bob left; Dave changed keys, so his first one is retired; Erin's
+    // dispute named a key nobody held, which is now disputed.
+    log.by(&bob, PbChange::Leave(pb::Leave {}));
+    let daves = SigningKey::generate();
+    let statement = sign_rotation(&dave.recovery, dave.id(), daves.public(), log.time);
+    log.try_key(&daves, rotate(statement, dave.document_by(&daves, 1)))
+        .unwrap();
+    replace_recovery(&mut log, &erin);
+    let unheld = SigningKey::generate().public();
+    let statement = sign_rotation(&erin.recovery, erin.id(), unheld, log.time);
+    assert_eq!(
+        log.by(&erin, rotate(statement, erin.document())).effect,
+        Effect::IdentityDisputed(erin.id())
+    );
+    assert!(log.state.disputed.contains_key(&unheld));
+
+    // Alice's own dispute, by the recovery key she replaced.
+    replace_recovery(&mut log, &alice);
+    fn naming(log: &mut Log, alice: &Person, named: PublicKey) -> Signed {
+        let statement = sign_rotation(&alice.recovery, alice.id(), named, log.time);
+        log.next(&alice.key, rotate(statement, alice.document()))
+    }
+    let refused = Err(EntryError::Invalid(
+        "a dispute names no key that was ever used here",
+    ));
+    for named in [bob.id(), dave.id(), unheld] {
+        let entry = naming(&mut log, &alice, named);
+        assert_eq!(log.state.check_new(&entry), refused, "{named:?}");
+        assert_eq!(log.state.check_vouched(&entry, &carol.id()), refused);
+        assert_eq!(log.state.check_vouched(&entry, &owner.id()), Ok(()));
+    }
+    let fresh = naming(&mut log, &alice, SigningKey::generate().public());
+    assert_eq!(log.state.check_new(&fresh), Ok(()));
+    // A change of keys that applies may still take a key someone left with.
+    let statement = sign_rotation(&carol.recovery, carol.id(), bob.id(), log.time);
+    let honest = log.next(&bob.key, rotate(statement, carol.document_by(&bob.key, 1)));
+    assert_eq!(log.state.check_new(&honest), Ok(()));
+
+    // A server from before this rule took one naming Bob: every version
+    // replays that log to the same state, and Bob's key is disputed.
+    let taken = naming(&mut log, &alice, bob.id());
+    let mut older = log.clone();
+    older.state.apply(&taken).unwrap();
+    older.entries.push(taken);
+    let replayed = Community::replay(&older.entries).unwrap();
+    assert_eq!(replayed.head_hash, older.state.head_hash);
+    assert_eq!(replayed.disputed, older.state.disputed);
+    assert!(replayed.disputed.contains_key(&bob.id()));
+}
+
+#[test]
 fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_still_replay() {
     use pb::set_overwrite::Target;
     let (owner, mallory, keeper) = (Person::new(), Person::new(), Person::new());

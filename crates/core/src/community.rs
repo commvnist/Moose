@@ -308,6 +308,8 @@ pub struct Community {
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
     pub removed_bots: BTreeSet<PublicKey>,
+    /// Every key that has been a member's here, a member's now included.
+    pub been_members: BTreeSet<PublicKey>,
     /// Incoming webhooks, by the sequence of the entry that created each.
     pub webhooks: BTreeMap<Id, Webhook>,
     /// The hub the latest `HubMove` named; `None` while the space is on
@@ -582,6 +584,7 @@ impl Community {
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
             removed_bots: BTreeSet::new(),
+            been_members: BTreeSet::from([author]),
             webhooks: BTreeMap::new(),
             hub: None,
             hub_moved_at: None,
@@ -936,10 +939,34 @@ impl Community {
                 let Ok(subject) = self.member_with_key(&key(&named.old_identity_key)?) else {
                     return Ok(());
                 };
-                if new != subject
-                    && (self.members.contains_key(&new) || self.bans.contains_key(&new))
-                {
+                if new == subject {
+                    return Ok(());
+                }
+                if self.members.contains_key(&new) || self.bans.contains_key(&new) {
                     return Err(EntryError::Invalid("the new key is already in use here"));
+                }
+                // A dispute marks the key it names disputed, which keeps its
+                // holder from joining by any invite made before it: it names
+                // no key a member, a bot or a rotation away (retired) ever
+                // held here, and none disputed already.
+                let Some(document) = c.new_document.as_ref() else {
+                    return Ok(());
+                };
+                let Ok(seen) = identity::verify_document(document) else {
+                    return Ok(());
+                };
+                let mut known = self.members[&subject].identity.clone();
+                known.follow_recovery_changes(&seen);
+                let disputes = matches!(
+                    known.offer_rotation(statement),
+                    Ok(identity::Change::Disputed)
+                );
+                if disputes
+                    && (self.been_members.contains(&new) || self.disputed.contains_key(&new))
+                {
+                    return Err(EntryError::Invalid(
+                        "a dispute names no key that was ever used here",
+                    ));
                 }
                 Ok(())
             }
@@ -1718,6 +1745,7 @@ impl Community {
                 if let Some(hash) = invite {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
+                self.been_members.insert(author);
                 self.members.insert(
                     author,
                     Member {
@@ -2310,6 +2338,7 @@ impl Community {
         self.retired.insert(old);
         if let Some(mut member) = self.members.remove(&old) {
             member.identity = known;
+            self.been_members.insert(new);
             self.members.insert(new, member);
         }
         if self.owner == old {

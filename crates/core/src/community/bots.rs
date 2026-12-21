@@ -266,6 +266,7 @@ impl Community {
         }
         let grants = self.grants(&cx.author, c.grants, cx.time)?;
         self.removed_bots.remove(&bot);
+        self.been_members.insert(bot);
         self.members.insert(
             bot,
             Member {
