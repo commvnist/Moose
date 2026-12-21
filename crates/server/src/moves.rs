@@ -179,6 +179,38 @@ pub struct CopyPlaces {
     strangers: Arc<Places<Host>>,
     line: std::sync::Mutex<Line>,
     refused: Episodes<()>,
+    /// Who is in the copies asked about lately ([`ready`]).
+    who: Known,
+}
+
+/// For each copy not served yet, who its log names as of an entry: read
+/// once, however often its old hub asks, and by one of those asking at a
+/// time. Those not asked about now are forgotten past `KNOWN_COPIES`.
+type Known = std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<KnownAt>>>>>;
+
+/// Who a copy's log named as of the entry of this sequence and hash. The
+/// hash tells its conversation: once a copy is deleted, another's may take
+/// its id.
+type KnownAt = (i64, moose_core::community::Hash, Arc<Who>);
+
+const KNOWN_COPIES: usize = 64;
+
+/// What of a copy's log says whether this server may host it.
+struct Who {
+    is_conversation: bool,
+    members: Vec<PublicKey>,
+    /// Whether it names this server among those keeping copies.
+    keeps: bool,
+}
+
+impl Who {
+    fn of(state: &Community, here: &Host) -> Self {
+        Self {
+            is_conversation: state.is_conversation(),
+            members: state.members.keys().copied().collect(),
+            keeps: state.replica_servers.contains(here),
+        }
+    }
 }
 
 impl Default for CopyPlaces {
@@ -189,6 +221,7 @@ impl Default for CopyPlaces {
             strangers: Places::new(1, COPIES_FOR_STRANGERS),
             line: std::sync::Mutex::default(),
             refused: Episodes::default(),
+            who: Known::default(),
         }
     }
 }
@@ -759,7 +792,7 @@ pub(crate) async fn start(
     .fetch_one(&app.pool)
     .await
     .map_err(ServerError::from)?;
-    if !at_home && !hosts_for_members(app, source.grant.is_some(), &state).await {
+    if !at_home && !hosts_for_members(app, source.grant.is_some(), state.members.keys()).await {
         return Err(refused(
             ErrorCode::NotPermitted,
             if app.config.host_for_members {
@@ -1188,11 +1221,15 @@ fn own_grant(grant: &Signed, identity: &PublicKey, from: &Host, space: u64, here
 /// community: its operator allows it, a member `granted` the copy, its
 /// community is still hosted here (once moved, the members it lists are
 /// frozen, and its hub keeps them), and every member belongs to it.
-async fn hosts_for_members(app: &App, granted: bool, state: &Community) -> bool {
+async fn hosts_for_members<'a>(
+    app: &App,
+    granted: bool,
+    members: impl IntoIterator<Item = &'a PublicKey>,
+) -> bool {
     if !app.config.host_for_members || !granted || app.community.community_moved().await.is_some() {
         return false;
     }
-    for member in state.members.keys() {
+    for member in members {
         if !app.community.is_member(member).await {
             return false;
         }
@@ -3533,19 +3570,15 @@ pub async fn ready(
 /// it hosts it for members of its community (`granted`: a member granted
 /// the copy); for a community, its log names this server to keep a copy.
 async fn still_hosts(app: &App, id: u64, head: i64, granted: bool) -> Result<bool, ServerError> {
-    let Some(state) = replay(app, id, head).await? else {
-        return Err(ServerError::Corrupt(format!(
-            "copied space {id}: the copy holds no log"
-        )));
-    };
-    if !state.is_conversation() {
+    let who = who(app, id, head).await?;
+    if !who.is_conversation {
         // A community moves only to a server keeping its copy for the
         // network, which its log names.
-        return Ok(state.replica_servers.contains(&app.config.domain));
+        return Ok(who.keeps);
     }
-    let members: Vec<&[u8]> = state
+    let members: Vec<&[u8]> = who
         .members
-        .keys()
+        .iter()
         .map(|k| k.as_bytes().as_slice())
         .collect();
     let home: bool = sqlx::query_scalar(
@@ -3554,7 +3587,46 @@ async fn still_hosts(app: &App, id: u64, head: i64, granted: bool) -> Result<boo
     .bind(&members)
     .fetch_one(&app.pool)
     .await?;
-    Ok(home || hosts_for_members(app, granted, &state).await)
+    Ok(home || hosts_for_members(app, granted, &who.members).await)
+}
+
+/// Who the log of space `id`, held here through entry `head`, names. A long
+/// log takes seconds to replay, and another server may ask as often as it
+/// likes: one served here is held replayed already.
+async fn who(app: &App, id: u64, head: i64) -> Result<Arc<Who>, ServerError> {
+    let here = &app.config.domain;
+    if let Some(service) = app.spaces.get(id).await? {
+        service.sync().await?;
+        if let Some(who) = service.inspect(|state| Who::of(state, here)).await {
+            return Ok(Arc::new(who));
+        }
+    }
+    let known = {
+        let mut copies = app.copying.who.lock().expect("known copies lock");
+        if copies.len() >= KNOWN_COPIES && !copies.contains_key(&id) {
+            copies.retain(|_, known| Arc::strong_count(known) > 1);
+        }
+        copies.entry(id).or_default().clone()
+    };
+    let mut known = known.lock().await;
+    if let Some((at, hash, who)) = known.as_ref().filter(|(at, ..)| *at >= head) {
+        let held: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT hash FROM governance_log WHERE space = $1 AND sequence = $2",
+        )
+        .bind(i(id))
+        .bind(at)
+        .fetch_optional(&app.pool)
+        .await?;
+        if held.is_some_and(|held| held == hash) {
+            return Ok(who.clone());
+        }
+    }
+    let state = replay(app, id, head)
+        .await?
+        .ok_or_else(|| ServerError::Corrupt(format!("copied space {id}: the copy holds no log")))?;
+    let who = Arc::new(Who::of(&state, here));
+    *known = Some((head, state.head_hash, who.clone()));
+    Ok(who)
 }
 
 /// Refuses a move of `conversation` made at `at` (Unix seconds) within

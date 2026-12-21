@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::kept::{bring, servers_linking_with, stored_file};
+use common::kept::{at_home, bring, servers_linking_with, stored_file, until_kept};
 use common::*;
 use moose_core::address::Host;
 use moose_server::media::{CopiedFile, Noted};
@@ -1542,4 +1542,86 @@ async fn an_id_waits_for_a_landing_that_moves_the_sequence() {
     );
     tx.commit().await.unwrap();
     assert!(next.await.unwrap() > held);
+}
+
+/// The old hub may ask whether a copy is complete as often as it likes: the
+/// copy's log is read at most once for it. Logs that can't be read any more
+/// show that none is.
+#[tokio::test]
+async fn asking_again_whether_a_copy_is_complete_reads_no_log() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let chat = conversation(a).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let copy = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let kept = conversation(c).await;
+    let mut other = at_home(b, &kept.bob, "other@b.example").await;
+    let replica = until_kept(&mut other, C, kept.space, &kept.root).await;
+    let ask = async |from: &TestServer, id: u64, space: u64| {
+        let path = format!("/v1/peer/moves/{id}?from={space}");
+        let host = Host::parse(B).unwrap();
+        peer::pull::<pb::PeerMoveReady>(&from.app, &host, &path, Duration::from_secs(10), 1 << 20)
+            .await
+    };
+    ask(a, copy, chat.space).await.unwrap();
+    sqlx::query("UPDATE governance_log SET entry = '\\x00' WHERE sequence = 1")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    ask(a, copy, chat.space).await.unwrap();
+    ask(c, replica, kept.space).await.unwrap();
+}
+
+/// Who a deleted copy's log named says nothing of the next conversation
+/// copied under its id.
+#[tokio::test]
+async fn a_deleted_copys_members_do_not_answer_for_the_next_under_its_id() {
+    let mut all = servers(&[A, B, C]).await;
+    let c = all.pop().unwrap();
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    let other = conversation(&c).await;
+    for sql in [
+        "UPDATE spaces SET id = $1 WHERE id = $2",
+        "UPDATE governance_log SET space = $1 WHERE space = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(chat.space as i64)
+            .bind(other.space as i64)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+    }
+    let c = c.restart_with(|_| {}).await;
+    let ask = async |from: &TestServer| {
+        let path = format!("/v1/peer/moves/{}?from={}", chat.space, chat.space);
+        let host = Host::parse(B).unwrap();
+        peer::pull::<pb::PeerMoveReady>(&from.app, &host, &path, Duration::from_secs(10), 1 << 20)
+            .await
+    };
+
+    // Nobody in c's conversation has an account at b by the time c asks.
+    let mut at_b_other = bob_at_home(b, &other).await;
+    let copy = until_ready(&mut at_b_other, C, chat.space, &other.root).await;
+    assert_eq!(copy, chat.space);
+    sqlx::query("DELETE FROM home_accounts")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    ask(&c).await.unwrap_err();
+    for sql in [
+        "DELETE FROM spaces WHERE id = $1",
+        "DELETE FROM governance_log WHERE space = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(copy as i64)
+            .execute(&b.pool)
+            .await
+            .unwrap();
+    }
+
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let copy = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    assert_eq!(copy, chat.space);
+    ask(a).await.unwrap();
 }
