@@ -42,6 +42,8 @@ doesn't exist.
   way fail with "The app couldn't start".
 - A setup link that was used, replaced or copied wrong is said as soon as
   it is opened, with what to do, instead of after the form is filled in.
+- "Mark as verified" can't be pressed after a scanned code that didn't
+  match.
 
 ## [0.8.0] - 2026-12-21
 

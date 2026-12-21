@@ -78,11 +78,12 @@ const screen: Screen = {
 
 const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
 
-async function open(page: Page, changed: Partial<Screen> = {}) {
+/// `answers`: what the worker answers to requests besides its first ones.
+async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}) {
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
-      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)} };
+      body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)}, ...${JSON.stringify(answers)} };
         self.asked = [];
         onmessage = ({ data: { id, request } }) => {
           self.asked.push(request.op);
@@ -296,4 +297,21 @@ test("an error in one of the worker's jobs doesn't fail the others", async ({ pa
   await page.workers()[0].evaluate(() => (self as any).answerMove({ ok: false, message: "The real answer." }));
   await expect(page.getByRole("alert")).toHaveText("The real answer.");
   await logged;
+});
+
+test("someone whose scanned code didn't match can't be marked as verified", async ({ page }) => {
+  await page.addInitScript(() => {
+    (globalThis as any).BarcodeDetector = class {
+      detect = async () => [{ rawValue: "another person's" }];
+    };
+  });
+  const bea = { identity: "bea", hex: "02".repeat(32), address: "bea@here.example", name: "Bea", conversation: null, waiting: false };
+  await open(page, { home: { ...screen.home!, friends: [bea] } }, { contactCheck: { number: "1 2 3", qr: "<svg/>" }, checkContactCode: "differs" });
+  await page.workers()[0].evaluate(() => postMessage({ type: "screen", change: { set: { atHome: true } } }));
+  await page.getByRole("button", { name: "Verify Bea" }).click();
+  const mark = page.getByRole("button", { name: "Mark as verified" });
+  await expect(mark).toBeEnabled();
+  await page.getByRole("button", { name: "Scan their code" }).click();
+  await expect(page.getByText("This code doesn't match.")).toBeVisible();
+  await expect(mark).toBeDisabled();
 });
