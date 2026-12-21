@@ -245,9 +245,10 @@ after a restore until you build it again.
 **What can be refused:** the server takes the changes back in order. It
 refuses one that lists a device belonging to another member, and no later
 change comes back past it. Its log then says "refused a change that
-lists another member's device" with `given_back=true`, the member who made
-the change and the member the device belongs to. Outside a restore, that line
-is someone trying to stop another member reading: remove the member it names.
+lists another member's device" with `given_back=true` and the community's
+number. Outside a restore, that line is someone trying to stop another
+member reading; the change was refused and nothing else changed. The log
+doesn't say who, as it keeps no one's keys.
 
 Use the command rather than `pg_restore` or a copy of the disk. A restored
 server has to skip the message numbers given out since the backup, or

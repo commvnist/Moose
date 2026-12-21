@@ -1410,7 +1410,6 @@ async fn new_session(
             std::sync::LazyLock::new(Default::default);
         if TOLD.first(name.to_owned(), Instant::now()) {
             tracing::warn!(
-                account = name,
                 "an account signed in on more than 50 devices and browsers; those unused longest are signed out"
             );
         }

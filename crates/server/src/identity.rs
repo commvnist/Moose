@@ -46,7 +46,6 @@ impl Newcomers {
         let kept = self.by_site.take(&site, now).is_ok() && self.all.take(&(), now).is_ok();
         if !kept && self.unkept.first((), now) {
             tracing::warn!(
-                from = site,
                 "more new people sign in than documents are kept for; they sign in all the same"
             );
         }
