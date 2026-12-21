@@ -740,7 +740,7 @@ pub fn with_display_name(
 }
 
 /// Whether `statement` (the bytes the home serves at
-/// `/.well-known/comvoip/rotation/{key}`, base64url) moves this device's
+/// `/.well-known/moose/rotation/{key}`, base64url) moves this device's
 /// identity away, signed by the recovery key its own `document` pins: the
 /// account's keys were changed on another device. `newer` (or "") is the
 /// home's document, whose recovery-key changes are followed first.

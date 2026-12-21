@@ -634,7 +634,7 @@ struct Forward {
 }
 
 impl Forward {
-    /// POSTs `body` signed with `X-ComVOIP-Signature: sha256=<hex HMAC>`,
+    /// POSTs `body` signed with `X-Moose-Signature: sha256=<hex HMAC>`,
     /// retried after 1, 3 and 9 s; a body that never lands is reported.
     fn send(
         &self,
@@ -654,7 +654,7 @@ impl Forward {
                     .post(&url)
                     .timeout(FORWARD_TIMEOUT)
                     .header("content-type", "application/json")
-                    .header("x-comvoip-signature", &signature)
+                    .header("x-moose-signature", &signature)
                     .body(body.clone())
                     .send()
                     .await;

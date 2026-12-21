@@ -348,7 +348,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
             let database: String = sqlx::query_scalar("SELECT current_database()")
                 .fetch_one(&pool)
                 .await?;
-            let prefix = format!("comvoip:{}:{database}:", config.domain);
+            let prefix = format!("moose:{}:{database}:", config.domain);
             let (bus, events) = bus::Bus::connect(url, prefix, EVENTS)
                 .await
                 .map_err(|e| ServerError::Valkey(e.to_string()))?;
@@ -546,12 +546,12 @@ pub fn router(app: Arc<App>) -> Router {
             put(inbox::put_contact).delete(inbox::delete_contact),
         )
         .route(
-            "/.well-known/comvoip/rotation/{key}",
+            "/.well-known/moose/rotation/{key}",
             get(account::rotation_statement)
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/word/{identity}/{device}",
+            "/.well-known/moose/word/{identity}/{device}",
             get(account::account_word).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
@@ -561,11 +561,11 @@ pub fn router(app: Arc<App>) -> Router {
             )),
         )
         .route(
-            "/.well-known/comvoip/profile/{name}",
+            "/.well-known/moose/profile/{name}",
             get(profile::get).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/id/{name}",
+            "/.well-known/moose/id/{name}",
             get(account::identity_document)
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
@@ -587,15 +587,15 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/server",
+            "/.well-known/moose/server",
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/load",
+            "/.well-known/moose/load",
             get(servers::load_card).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/network",
+            "/.well-known/moose/network",
             get(network::list).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(

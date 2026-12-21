@@ -7051,7 +7051,7 @@ fn measurements_kept(engine: &Engine) -> usize {
 /// `server`'s load card, named `domain`, checked against its server key
 /// and its clock.
 async fn load_card(server: &TestServer, domain: &str) -> pb::LoadCard {
-    let body = reqwest::get(format!("http://{}/.well-known/comvoip/load", server.addr))
+    let body = reqwest::get(format!("http://{}/.well-known/moose/load", server.addr))
         .await
         .unwrap()
         .bytes()
@@ -8464,7 +8464,7 @@ async fn forward_receiver() -> (String, mpsc::UnboundedReceiver<(String, String)
                 .lines()
                 .find_map(|l| {
                     l.to_ascii_lowercase()
-                        .starts_with("x-comvoip-signature:")
+                        .starts_with("x-moose-signature:")
                         .then(|| l.split_once(':').unwrap().1.trim().to_owned())
                 })
                 .unwrap_or_default();

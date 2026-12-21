@@ -7,7 +7,7 @@ package comvoip.v1;
 
 import "comvoip/v1/identity.proto";
 
-// GET https://{domain}/.well-known/comvoip/server answers a `Signed`
+// GET https://{domain}/.well-known/moose/server answers a `Signed`
 // ServerCard, signed by its own `server_key`. The card's key is trusted
 // because it came from `domain` over HTTPS; the signature lets a later
 // card show it was made with the same key.
@@ -29,10 +29,10 @@ message ServerAccepts {
   bool community_copies = 90;
 }
 
-// GET https://{domain}/.well-known/comvoip/network answers a `Signed`
+// GET https://{domain}/.well-known/moose/network answers a `Signed`
 // Network, the list of a server network, signed by the key its id names:
 // the server that keeps the list, whose own server key that is. A server
-// joins by its invite, `comvoip-network:{id}#{keeper domain}`, which its
+// joins by its invite, `moose-network:{id}#{keeper domain}`, which its
 // operator pastes; it is in the network while the list names it and its
 // card names the id. Servers in one network keep copies of each other's
 // conversations whose logs name them (ReplicaSet).
@@ -42,7 +42,7 @@ message Network {
   uint64 version = 3;         // Unix seconds when signed; a newer list replaces an older one
 }
 
-// GET https://{domain}/.well-known/comvoip/load answers a `Signed`
+// GET https://{domain}/.well-known/moose/load answers a `Signed`
 // LoadCard, signed by the key the server's card gives. It is measured
 // each minute; apps weighing the server as a conversation's hub count it
 // as full when its time is more than 5 minutes from theirs.

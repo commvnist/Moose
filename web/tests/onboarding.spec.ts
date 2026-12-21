@@ -750,7 +750,7 @@ function serveAppAlone(page: Page, origin: string) {
 /// The document a server at `origin` serves for `name`, as base64, or the
 /// status it answered.
 function servedDocument(origin: string, name: string) {
-  return fetch(`${origin}/.well-known/comvoip/id/${name}`).then(async (r) =>
+  return fetch(`${origin}/.well-known/moose/id/${name}`).then(async (r) =>
     r.ok ? Buffer.from(await r.arrayBuffer()).toString("base64") : `${r.status}`,
   );
 }
@@ -2061,7 +2061,7 @@ test.describe.serial("a community from its setup link", () => {
     // A request whose sender's home doesn't confirm the address it claims
     // isn't shown, and a home that never answers holds nothing else up;
     // once the home confirms it, it is shown.
-    const unconfirmed = (url: URL) => /^\/\.well-known\/comvoip\/id\/erin\d{4}$/.test(url.pathname);
+    const unconfirmed = (url: URL) => /^\/\.well-known\/moose\/id\/erin\d{4}$/.test(url.pathname);
     await bea.context().route(unconfirmed, () => new Promise<void>(() => {}));
     await sam.context().route(
       (url) => url.host === DOMAIN_B,
@@ -2841,7 +2841,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // A home can't make a device delete what it kept: a statement its own
     // recovery key didn't sign changes nothing.
-    const rotation = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/rotation/");
+    const rotation = (url: URL) => url.pathname.startsWith("/.well-known/moose/rotation/");
     await phone.route(rotation, (route) => route.fulfill({ status: 200, body: Buffer.from("not a statement of hers") }));
     await phone.reload();
     await expect(log(phone).getByText("first stone")).toBeVisible({ timeout: 60_000 });
@@ -2850,8 +2850,8 @@ test.describe.serial("a community from its setup link", () => {
     // Until told otherwise, Erin hears from Bea's home that Bea's key is
     // the one she had: as when someone holding a stolen key of a friend's
     // moves it in a log of their own, the home doesn't back the log.
-    const beaLookup = (url: URL) => url.pathname === "/.well-known/comvoip/id/bea";
-    const oldLookup = await erin.context().request.get(`http://127.0.0.1:${PORT_B}/.well-known/comvoip/id/bea`, {
+    const beaLookup = (url: URL) => url.pathname === "/.well-known/moose/id/bea";
+    const oldLookup = await erin.context().request.get(`http://127.0.0.1:${PORT_B}/.well-known/moose/id/bea`, {
       headers: { origin: ORIGIN },
     });
     expect(oldLookup.ok()).toBe(true);
@@ -4807,7 +4807,7 @@ test("a conversation keeps copies on its server's network once a member turns th
     })
       .toString()
       .trim();
-    expect(invite).toMatch(/^comvoip-network:[A-Za-z0-9_-]{43}#u\.localhost$/);
+    expect(invite).toMatch(/^moose-network:[A-Za-z0-9_-]{43}#u\.localhost$/);
     servers.push(await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_NETWORK: invite }));
     // Alice's home reads Bob's card again a minute after it found him down.
     await expect
@@ -6217,7 +6217,7 @@ test("what is said of a move fits a phone, with long names and addresses", async
     await expect(asked).toBeVisible({ timeout: 60_000 });
     await phones(laptop, asked, "53-phone-did-you-move");
     // Out of reach of its home, it can't take the account back yet.
-    const lookup = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/id/");
+    const lookup = (url: URL) => url.pathname.startsWith("/.well-known/moose/id/");
     await laptop.context().route(lookup, (route) => route.abort());
     await asked.getByRole("button", { name: "I didn't move it" }).click();
     const keep = laptop.getByRole("dialog", { name: "Keep your account here" });
@@ -6572,7 +6572,7 @@ test("new keys in a log delete nothing until a home has them from a signed-in de
     await expect(log(phone).locator(".message:not(.pending)", { hasText: "from the phone" })).toBeVisible({ timeout: 60_000 });
     // As where someone with the recovery key alone put new keys in the
     // community's log: no home of the account has them.
-    const said = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/rotation/");
+    const said = (url: URL) => url.pathname.startsWith("/.well-known/moose/rotation/");
     await phone.context().route(said, (route) => route.fulfill({ status: 404, body: "" }));
     await laptop.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
     const banner = laptop.getByRole("dialog", { name: "Save your recovery key" });

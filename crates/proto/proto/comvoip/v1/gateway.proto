@@ -926,7 +926,7 @@ message WebhookPostsWaiting {}
 
 // Space 0, to the account's signed-in devices: their home inbox, vault or
 // identity document changed; fetch them (GET /v1/inbox,
-// GET /v1/account/vault, GET /.well-known/comvoip/id/{name}).
+// GET /v1/account/vault, GET /.well-known/moose/id/{name}).
 message InboxChanged {}
 
 // Members only: who has a device connected now. Presence events keep the

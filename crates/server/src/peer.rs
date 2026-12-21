@@ -1,7 +1,7 @@
 //! Requests between servers: signing the ones this server makes, and
 //! checking the ones it answers.
 //!
-//! A request carries `ComVOIP-Peer: {from} {time} {signature}`, the
+//! A request carries `Moose-Peer: {from} {time} {signature}`, the
 //! signature by `from`'s server key over a `PeerRequest` that names both
 //! servers, the method, the path with its query, the body's SHA-256 and
 //! the time. The receiver rebuilds that from the request it got, so a
@@ -45,10 +45,10 @@ use crate::servers::NoKey;
 use crate::{App, community};
 
 /// The header a server's request is signed in.
-pub const HEADER: &str = "comvoip-peer";
+pub const HEADER: &str = "moose-peer";
 /// The header a member's `CopyGrant` travels in, for a server that is no
 /// member's home.
-pub const GRANT_HEADER: &str = "comvoip-grant";
+pub const GRANT_HEADER: &str = "moose-grant";
 /// The longest a `CopyGrant` may run: a copy may take 6 hours, and one
 /// whose move is unsettled is read again for a week.
 pub const GRANT_FOR: u64 = 8 * 24 * 3600;
@@ -80,7 +80,7 @@ fn request_body(
     .encode_to_vec()
 }
 
-/// The `ComVOIP-Peer` header value for this server's request to `to`.
+/// The `Moose-Peer` header value for this server's request to `to`.
 pub fn sign(app: &App, to: &Host, method: &str, path: &str, body: &[u8], time: u64) -> String {
     let from = &app.config.domain;
     let signed = app.server.sign(
@@ -144,7 +144,7 @@ pub async fn authenticate(
     Ok(from)
 }
 
-/// A request's `ComVOIP-Peer` header, read, and signed within
+/// A request's `Moose-Peer` header, read, and signed within
 /// `SIGNED_WITHIN` of now: who says they sent the request, which only
 /// [`PeerHeader::verify`] confirms, over its body.
 pub struct PeerHeader {
@@ -185,7 +185,7 @@ pub async fn key_of(
 impl PeerHeader {
     pub fn read(headers: &HeaderMap, ip: IpAddr) -> Result<PeerHeader, Failure> {
         let malformed =
-            || Failure::bad_request("A server's request carried no valid ComVOIP-Peer header.");
+            || Failure::bad_request("A server's request carried no valid Moose-Peer header.");
         let value = headers
             .get(HEADER)
             .and_then(|v| v.to_str().ok())
@@ -300,7 +300,7 @@ async fn served(app: &App, space: u64) -> Result<Option<Served<'_>>, Failure> {
 /// The space `space` if it is here and its log names `peer` in a role
 /// (the home of one of a conversation's members, or a server keeping
 /// copies that shares a network with this one), or `grant` (the
-/// `ComVOIP-Grant` header's) lets `peer` copy it. A server named to keep
+/// `Moose-Grant` header's) lets `peer` copy it. A server named to keep
 /// copies stays named after the member who named it leaves: outside this
 /// server's network it is served nothing.
 pub async fn space_naming<'a>(
@@ -352,7 +352,7 @@ pub async fn granted(
         && conversation.is_member(&member).await
 }
 
-/// The `ComVOIP-Grant` header's grant, if it carries one; a header that
+/// The `Moose-Grant` header's grant, if it carries one; a header that
 /// isn't one counts as none.
 fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
     let value = headers.get(GRANT_HEADER)?.to_str().ok()?;

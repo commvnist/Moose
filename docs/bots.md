@@ -76,7 +76,7 @@ there is refused, as the community's webhooks are (410, below).
 - **Rust:** the `comvoip-bot` crate's `run` function is the same loop.
 - **Any HTTP service:** `--forward https://example.com/hook` POSTs each
   message and command as JSON, signed with the header
-  `X-ComVOIP-Signature: sha256=<hex>`, the HMAC-SHA256 of the body keyed
+  `X-Moose-Signature: sha256=<hex>`, the HMAC-SHA256 of the body keyed
   with the 32 bytes `comvoip-bot forward-secret` prints as hex (decode the
   hex first). Check it before trusting
   a body. A POST that fails is tried again after 1, 3 and 9 seconds, then

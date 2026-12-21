@@ -114,7 +114,7 @@ no traffic passed on by other servers, run
 
 Apps move a conversation by themselves to the server nearest its members
 once it has been clearly nearer for a day, among the servers that would take
-it. Your server publishes how busy it is at `/.well-known/comvoip/load` (the
+it. Your server publishes how busy it is at `/.well-known/moose/load` (the
 share of CPU it left unused over the last minute, signed with its server
 key), and apps pass it over while it has less than a tenth spare.
 

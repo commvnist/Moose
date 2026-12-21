@@ -161,7 +161,7 @@ echo COMVOIP_PROCESSES=2 >> "$WORK/stack/.env"
 check "two server processes run" "[ \"\$(cd '$WORK/stack' && docker compose ps -q comvoipd | wc -l)\" = 2 ]"
 processes() {
     (cd "$WORK/stack" && docker compose exec -T valkey sh -c \
-        'valkey-cli zcard "$(valkey-cli --scan --pattern "comvoip:*:processes" | head -n 1)"')
+        'valkey-cli zcard "$(valkey-cli --scan --pattern "moose:*:processes" | head -n 1)"')
 }
 # Each process registers at its first beat, within 5 seconds.
 check "both share events through valkey" "for i in \$(seq 20); do [ \"\$(processes)\" = 2 ] && exit 0; sleep 1; done; processes; exit 1"

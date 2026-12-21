@@ -381,7 +381,7 @@ fn network(
             .ok_or_else(|| {
                 ConfigError::Invalid(
                     JOIN,
-                    "not an invite: paste the comvoip-network:… line the keeping server's operator gave".into(),
+                    "not an invite: paste the moose-network:… line the keeping server's operator gave".into(),
                 )
             }),
         (Some(servers), None) => {

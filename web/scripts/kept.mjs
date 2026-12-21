@@ -37,20 +37,20 @@ const PROTOCOL = [
 const KEPT = {
   // Between servers, and between app and server.
   "crates/server/src/lib.rs": ["rotation/{key}", "profile/{name}", "id/{name}", "server", "load", "network"]
-    .map((path) => `"/.well-known/${N}/${path}"`)
-    .concat(`"${N}:{}:{database}:"`),
-  "crates/server/src/peer.rs": [`"${N}-peer"`, `"${N}-grant"`],
-  "crates/server/src/servers.rs": [`"/.well-known/${N}/server"`],
-  "crates/server/src/network.rs": [`"${N}-network:"`, `"/.well-known/${N}/network"`],
-  "crates/bot/src/lib.rs": [`"x-${N}-signature"`],
+    .map((path) => `"/.well-known/moose/${path}"`)
+    .concat(`"moose:{}:{database}:"`),
+  "crates/server/src/peer.rs": [`"moose-peer"`, `"moose-grant"`],
+  "crates/server/src/servers.rs": [`"/.well-known/moose/server"`],
+  "crates/server/src/network.rs": [`"moose-network:"`, `"/.well-known/moose/network"`],
+  "crates/bot/src/lib.rs": [`"x-moose-signature"`],
   "crates/core/src/keys.rs": [`"moose-verify:1:"`],
   "crates/proto/src/lib.rs": [`${N}.v1`],
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
-    .map((path) => `/.well-known/${N}/${path}`)
+    .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs, and the notifications' names.
     .concat(`"${N}-lock"`, `"${N}-push"`),
-  "web/src/App.tsx": [`"${N}-move"`, `"${N}-move-ready"`],
-  "web/src/Settings.tsx": [`"${N}-move"`, `"${N}-move-ready"`],
+  "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
+  "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
   "web/src/store.ts": [`"${N}"`, `"${N}-history"`, `"${N}-search"`, `"${N}-push"`, `"${N}-search-index"`],
   "web/src/voice.ts": [`"${N}.voice"`],

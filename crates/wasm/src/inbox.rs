@@ -137,7 +137,7 @@ pub fn open_inbox_item(item: &str) -> Result<String, JsError> {
     .to_string())
 }
 
-/// A server card as `/.well-known/comvoip/server` serves it, signed by the
+/// A server card as `/.well-known/moose/server` serves it, signed by the
 /// key it gives, as JSON `{domain, calls, members, communityCopies}`: the
 /// server's name, whether it runs calls for spaces hosted elsewhere,
 /// whether it hosts conversations for the members of its community, and
@@ -158,8 +158,8 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
     .to_string())
 }
 
-/// A load card as `/.well-known/comvoip/load` serves it, checked against
-/// the key `server_card` (as `/.well-known/comvoip/server` serves it)
+/// A load card as `/.well-known/moose/load` serves it, checked against
+/// the key `server_card` (as `/.well-known/moose/server` serves it)
 /// gives, as JSON `{domain, at, cpuSparePct}`.
 #[wasm_bindgen]
 pub fn load_card(card: &[u8], server_card: &[u8]) -> Result<String, JsError> {
@@ -182,7 +182,7 @@ pub fn load_card(card: &[u8], server_card: &[u8]) -> Result<String, JsError> {
     .to_string())
 }
 
-/// An identity document as a home server's `/.well-known/comvoip/id/{name}`
+/// An identity document as a home server's `/.well-known/moose/id/{name}`
 /// serves it, checked, as JSON `{identity, hex, address, name}`.
 #[wasm_bindgen]
 pub fn identity_of(document: &[u8]) -> Result<String, JsError> {

@@ -721,7 +721,7 @@ async fn identity_documents_are_public_for_home_accounts_only() {
 
     let response = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/owner", http.base))
+        .get(format!("{}/.well-known/moose/id/owner", http.base))
         .send()
         .await
         .unwrap();
@@ -734,7 +734,7 @@ async fn identity_documents_are_public_for_home_accounts_only() {
 
     let missing = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/nobody", http.base))
+        .get(format!("{}/.well-known/moose/id/nobody", http.base))
         .send()
         .await
         .unwrap();
@@ -1083,7 +1083,7 @@ async fn an_identity_document_is_found_by_its_name_in_any_letter_case() {
     password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
     let response = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/Owner", http.base))
+        .get(format!("{}/.well-known/moose/id/Owner", http.base))
         .send()
         .await
         .unwrap();
@@ -1297,7 +1297,7 @@ async fn put_identity(http: &Http, token: &str, document: &pb::Signed) -> HttpRe
 async fn served_document(http: &Http, name: &str) -> comvoip_core::identity::Document {
     let bytes = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/{name}", http.base))
+        .get(format!("{}/.well-known/moose/id/{name}", http.base))
         .send()
         .await
         .unwrap()
@@ -1936,7 +1936,7 @@ async fn changing_keys_replaces_every_way_in_and_moves_the_account_to_the_new_id
     let served = http
         .client
         .get(format!(
-            "{}/.well-known/comvoip/rotation/{}",
+            "{}/.well-known/moose/rotation/{}",
             http.base,
             B64.encode(owner.id().as_bytes())
         ))
@@ -1952,7 +1952,7 @@ async fn changing_keys_replaces_every_way_in_and_moves_the_account_to_the_new_id
     let none = http
         .client
         .get(format!(
-            "{}/.well-known/comvoip/rotation/{}",
+            "{}/.well-known/moose/rotation/{}",
             http.base,
             B64.encode(new.id().as_bytes())
         ))
@@ -2786,7 +2786,7 @@ async fn a_move_proof_is_refused_unless_a_member_signed_it_for_this_name_just_no
     );
     let missing = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/alice", http.base))
+        .get(format!("{}/.well-known/moose/id/alice", http.base))
         .send()
         .await
         .unwrap();
@@ -3244,7 +3244,7 @@ async fn word(
     let said = http
         .client
         .get(format!(
-            "{}/.well-known/comvoip/word/{}/{}",
+            "{}/.well-known/moose/word/{}/{}",
             http.base,
             B64.encode(person.id().to_vec()),
             B64.encode(device.to_vec()),
@@ -3787,7 +3787,7 @@ async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
     let token = made.body["token"].as_str().unwrap().to_string();
     let get = |name: &str| {
         http.client
-            .get(format!("{}/.well-known/comvoip/profile/{name}", http.base))
+            .get(format!("{}/.well-known/moose/profile/{name}", http.base))
             .send()
     };
     assert_eq!(get("owner").await.unwrap().status(), 404);

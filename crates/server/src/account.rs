@@ -2448,7 +2448,7 @@ pub struct AccountWord {
     pub version: Option<i64>,
 }
 
-/// `GET /.well-known/comvoip/word/{identity}/{device}`: what devices signed
+/// `GET /.well-known/moose/word/{identity}/{device}`: what devices signed
 /// in to the account with this identity key said of it and of that device
 /// (both keys unpadded base64url). A document alone doesn't show it: the
 /// identity key signs any. Any site may read it.
@@ -3140,7 +3140,7 @@ pub async fn rotate_finish(
 
 // -- Public identity documents --------------------------------------------
 
-/// `GET /.well-known/comvoip/rotation/{key}`: the statement that moved the
+/// `GET /.well-known/moose/rotation/{key}`: the statement that moved the
 /// identity key `key` (unpadded base64url) of an account here to another,
 /// as protobuf bytes, signed by that identity's recovery key. A device of
 /// the old key checks it against the recovery key its own document pins.
@@ -3166,7 +3166,7 @@ pub async fn rotation_statement(State(app): State<Arc<App>>, Path(key): Path<Str
     }
 }
 
-/// `GET /.well-known/comvoip/id/{name}`: the newest identity document of a
+/// `GET /.well-known/moose/id/{name}`: the newest identity document of a
 /// user whose home is this server, as protobuf bytes. Any site may read it.
 pub async fn identity_document(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
     // Names are stored lowercase; one that cannot exist is simply not found.

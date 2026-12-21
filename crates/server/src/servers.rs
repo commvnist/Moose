@@ -208,7 +208,7 @@ impl ServerIdentity {
     }
 }
 
-/// `GET /.well-known/comvoip/server`: this server's signed card. Any site
+/// `GET /.well-known/moose/server`: this server's signed card. Any site
 /// may read it.
 pub async fn card(State(app): State<Arc<App>>) -> Response {
     (
@@ -222,7 +222,7 @@ pub async fn card(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
-/// `GET /.well-known/comvoip/load`: this server's signed load card, as
+/// `GET /.well-known/moose/load`: this server's signed load card, as
 /// measured in the last minute. Any site may read it.
 pub async fn load_card(State(app): State<Arc<App>>) -> Response {
     let card = app.server.load.lock().expect("load lock").0.clone();
@@ -620,8 +620,8 @@ impl Peers {
         }
     }
 
-    /// `GET path` at `domain` with the `ComVOIP-Peer` header `signature`
-    /// (and the `ComVOIP-Grant` header `grant`, when given), under the
+    /// `GET path` at `domain` with the `Moose-Peer` header `signature`
+    /// (and the `Moose-Grant` header `grant`, when given), under the
     /// same fetch rules as cards: HTTPS to a public address (or the origin
     /// `COMVOIP_PEER_ORIGINS` names), no redirects. The whole
     /// call (connecting, the answer and its body) has `timeout`; a body
@@ -643,7 +643,7 @@ impl Peers {
         body_within(request.timeout(timeout), &url, max_bytes).await
     }
 
-    /// `POST path` at `domain` with `body` and the `ComVOIP-Peer` header
+    /// `POST path` at `domain` with `body` and the `Moose-Peer` header
     /// `signature`, under the fetch rules of [`Peers::get`] and with its
     /// bounds. Answers the status and the body.
     pub async fn post(
@@ -715,7 +715,7 @@ impl Peers {
     }
 
     async fn read(&self, domain: &Host) -> Result<Card, String> {
-        let path = "/.well-known/comvoip/server";
+        let path = "/.well-known/moose/server";
         let (client, url) = self.locate(domain, path);
         let Answer { status, body, .. } =
             body_within(client.get(&url), &url, CARD_MAX_BYTES).await?;

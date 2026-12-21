@@ -1190,7 +1190,7 @@ function MoveHere({ onDone }: { onDone: () => void }) {
       return;
     }
     const listener = (event: MessageEvent<{ type?: string }>) => {
-      if (event.source !== opener || event.data?.type !== "comvoip-move" || !event.ports[0]) return;
+      if (event.source !== opener || event.data?.type !== "moose-move" || !event.ports[0]) return;
       window.removeEventListener("message", listener);
       const port = event.ports[0];
       client
@@ -1200,7 +1200,7 @@ function MoveHere({ onDone }: { onDone: () => void }) {
     window.addEventListener("message", listener);
     // Says only that this page is ready; the identity comes on a channel
     // the opener makes, sent to this origin alone.
-    opener.postMessage({ type: "comvoip-move-ready" }, "*");
+    opener.postMessage({ type: "moose-move-ready" }, "*");
     return () => window.removeEventListener("message", listener);
   }, []);
   if (error) {

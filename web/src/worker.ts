@@ -916,7 +916,7 @@ function keepsCommunityCopies(host: string): boolean {
     void (async () => {
       let copies = kept?.copies ?? false;
       try {
-        const response = await fetch(`${originOf(host)}/.well-known/comvoip/server`, {
+        const response = await fetch(`${originOf(host)}/.well-known/moose/server`, {
           signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
         });
         if (response.ok) {
@@ -1257,7 +1257,7 @@ async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy:
 async function isThere(host: string): Promise<boolean> {
   try {
     const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
-    return (await fetch(`${originOf(host)}/.well-known/comvoip/server`, { cache: "no-store", signal })).ok;
+    return (await fetch(`${originOf(host)}/.well-known/moose/server`, { cache: "no-store", signal })).ok;
   } catch {
     return false;
   }
@@ -1610,7 +1610,7 @@ async function timeServer(
 ): Promise<{ ms: number; calls: boolean; members: boolean; card: Uint8Array } | null> {
   const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
   try {
-    const response = await fetch(`${origin}/.well-known/comvoip/server`, { signal });
+    const response = await fetch(`${origin}/.well-known/moose/server`, { signal });
     if (!response.ok) return null;
     const card = new Uint8Array(await response.arrayBuffer());
     const read = JSON.parse(server_card(card)) as { domain: string; calls: boolean; members: boolean };
@@ -5647,7 +5647,7 @@ async function lookUp(
   if (at <= 0 || !domain) throw new Problem("Enter an address such as ada@chat.example.");
   let response: Response;
   try {
-    response = await fetch(`${originOf(domain)}/.well-known/comvoip/id/${encodeURIComponent(name)}`, {
+    response = await fetch(`${originOf(domain)}/.well-known/moose/id/${encodeURIComponent(name)}`, {
       signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
     });
   } catch {
@@ -6511,8 +6511,8 @@ async function loadOf(domain: string, home: boolean): Promise<Load | null> {
     try {
       const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
       const [card, loadCard] = await Promise.all([
-        fetch(`${originOf(host)}/.well-known/comvoip/server`, { signal }),
-        fetch(`${originOf(host)}/.well-known/comvoip/load`, { signal, cache: "no-store" }),
+        fetch(`${originOf(host)}/.well-known/moose/server`, { signal }),
+        fetch(`${originOf(host)}/.well-known/moose/load`, { signal, cache: "no-store" }),
       ]);
       if (card.ok && loadCard.ok) {
         const serverCard = new Uint8Array(await card.arrayBuffer());
@@ -7878,7 +7878,7 @@ function viewOf(session: Session): View {
 /// can't be read.
 async function homeDocument(name: string): Promise<string | null> {
   try {
-    const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" });
     if (!response.ok) return null;
     return b64(new Uint8Array(await response.arrayBuffer()));
   } catch {
@@ -7894,7 +7894,7 @@ async function accountHere(name = saved && homeName(saved)): Promise<boolean | n
   if (!saved || !name) return null;
   const { identity } = info(keysOf(saved).document);
   try {
-    const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" });
     if (response.status === 404) return false;
     if (!response.ok) return null;
     return info(b64(new Uint8Array(await response.arrayBuffer()))).identity === identity;
@@ -8155,7 +8155,7 @@ async function accountWord(base: string, device: string): Promise<AccountWord | 
   if (!saved) return null;
   const { identity } = info(keysOf(saved).document);
   try {
-    const response = await fetch(`${base}/.well-known/comvoip/word/${identity}/${device}`, { cache: "no-store" });
+    const response = await fetch(`${base}/.well-known/moose/word/${identity}/${device}`, { cache: "no-store" });
     return response.ok ? await response.json() : null;
   } catch {
     return null;
@@ -8541,7 +8541,7 @@ async function passwordChangeSeen(ids: number[]) {
 // -- Changing keys ------------------------------------------------------------
 
 /// Reads whether the home moved this identity to new keys
-/// (`/.well-known/comvoip/rotation/{key}`). A statement signed by the
+/// (`/.well-known/moose/rotation/{key}`). A statement signed by the
 /// recovery key this device's own document pins means the account's keys
 /// were changed: on another device, so everything here goes; or on this
 /// one, by a finish whose answer was lost, so this device takes the new
@@ -8554,7 +8554,7 @@ async function lookForKeyChange(): Promise<boolean> {
   const old = info(document).identity;
   const here = await accountWord("", public_key_of(deviceSeed));
   for (const base of homesOf(here?.moved_to)) {
-    const response = await fetch(`${base}/.well-known/comvoip/rotation/${old}`, { cache: "no-store" }).catch(() => null);
+    const response = await fetch(`${base}/.well-known/moose/rotation/${old}`, { cache: "no-store" }).catch(() => null);
     // A 404 says nothing of this device's own change, if any: the home may
     // still be committing it. It stays kept; a later look, or the next
     // change, settles it.
@@ -9680,7 +9680,7 @@ async function readProfile(address: string) {
   profileReads.add(address);
   try {
     const response = await fetch(
-      `${originOf(domain)}/.well-known/comvoip/profile/${encodeURIComponent(address.slice(0, at))}`,
+      `${originOf(domain)}/.well-known/moose/profile/${encodeURIComponent(address.slice(0, at))}`,
       { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) },
     );
     if (response.status !== 200 && response.status !== 404) return;
@@ -9792,7 +9792,7 @@ async function moveProfile() {
   try {
     // One the new home already holds (saved on another device since) is
     // newer: the handed-over one goes.
-    const held = await fetch(`/.well-known/comvoip/profile/${encodeURIComponent(homeName(saved))}`, {
+    const held = await fetch(`/.well-known/moose/profile/${encodeURIComponent(homeName(saved))}`, {
       cache: "no-store",
     });
     if (held.status !== 200 && held.status !== 404) throw new Error(`reading the profile answered ${held.status}`);
@@ -10614,7 +10614,7 @@ async function serve(request: Request): Promise<unknown> {
     case "hasAccount": {
       const typed = request.name.trim().toLowerCase();
       const name = typed.endsWith(`@${location.hostname}`) ? typed.slice(0, typed.lastIndexOf("@")) : typed;
-      const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" }).catch(() => null);
+      const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" }).catch(() => null);
       if (response?.ok) return true;
       if (response?.status === 404 || response?.status === 400) return false;
       throw new Problem("Can't reach your server. Check your connection and try again.");

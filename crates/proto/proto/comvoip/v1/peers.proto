@@ -13,7 +13,7 @@ import "comvoip/v1/identity.proto";
 import "comvoip/v1/gateway.proto";
 
 // Signed by `from`'s server key for one request to `to`. Sent in the
-// `ComVOIP-Peer` header as `{from} {time} {signature as base64url}`; the
+// `Moose-Peer` header as `{from} {time} {signature as base64url}`; the
 // receiver rebuilds the rest from the request itself, so a signature
 // covers exactly the method, path (with its query), body and time it came
 // with. Refused PEER_CLOCK more than 5 minutes from the receiver's clock,
@@ -146,7 +146,7 @@ message PeerMoveReady {
 // Signed by `member`'s identity key, a member of the conversation `space`
 // hosted at `hub`: `to` may copy it, for a move there, until `expires`.
 // A server that is no member's home reads the conversation at its hub
-// only with one, sent as the `ComVOIP-Grant` header (base64url of the
+// only with one, sent as the `Moose-Grant` header (base64url of the
 // `Signed`), and the hub takes a move there only with one; each holds
 // only while `member` is a member. The member's app signs one with every
 // `MoveSpace`.

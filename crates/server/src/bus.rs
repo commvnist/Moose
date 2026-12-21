@@ -477,7 +477,7 @@ pub struct Bus {
     /// connection that stops answering is never replaced otherwise.
     calls: Mutex<ConnectionManager>,
     /// Key and channel names start with this, so communities may share one
-    /// Valkey: `comvoip:{domain}:{database}:`.
+    /// Valkey: `moose:{domain}:{database}:`.
     prefix: String,
     process: [u8; 16],
     process_name: String,

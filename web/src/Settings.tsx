@@ -191,11 +191,11 @@ function startMove(host: string): boolean {
   const opened = window.open(`${origin}/move`, "_blank");
   if (!opened) return false;
   const listener = (event: MessageEvent<{ type?: string }>) => {
-    if (event.source !== opened || event.origin !== origin || event.data?.type !== "comvoip-move-ready") return;
+    if (event.source !== opened || event.origin !== origin || event.data?.type !== "moose-move-ready") return;
     window.removeEventListener("message", listener);
     const channel = new MessageChannel();
     void client.request({ op: "moveHandover", port: channel.port1 }, [channel.port1]);
-    opened.postMessage({ type: "comvoip-move" }, origin, [channel.port2]);
+    opened.postMessage({ type: "moose-move" }, origin, [channel.port2]);
   };
   window.addEventListener("message", listener);
   return true;

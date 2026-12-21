@@ -1126,7 +1126,7 @@ async fn one_network_has_few_requests_waiting_for_an_unknown_server() {
     let ask = async |n: usize| {
         http.post(url(&server, "/v1/peer/spaces/1/submit"))
             .header("x-forwarded-for", format!("2a00:1450:4001:ab0{}::1", n % 8))
-            .header("comvoip-peer", format!("slow.example {} AAAA", now()))
+            .header("moose-peer", format!("slow.example {} AAAA", now()))
             .send()
             .await
             .unwrap()
@@ -1179,7 +1179,7 @@ async fn one_network_has_few_unknown_servers_looked_up() {
     let ask = async |from: &str, n: usize| {
         http.post(url(&server, "/v1/peer/spaces/1/listen"))
             .header("x-forwarded-for", from)
-            .header("comvoip-peer", format!("victim{n}.example {} AAAA", now()))
+            .header("moose-peer", format!("victim{n}.example {} AAAA", now()))
             .body("x")
             .send()
             .await

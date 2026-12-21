@@ -17,7 +17,7 @@ Usage:
   comvoip-bot run --server <domain[:port]> [--forward <url>] [--json] [--state <dir>]
       Connects and prints each message and command in the bot's channels.
       --forward POSTs each as JSON to <url>, signed with the header
-      X-ComVOIP-Signature: sha256=<hex HMAC-SHA256 of the body>.
+      X-Moose-Signature: sha256=<hex HMAC-SHA256 of the body>.
       --json prints one JSON object per line, and reads lines such as
       {\"op\":\"send\",\"channel\":12,\"text\":\"hello\"} to send.
       --gateway <url> connects to that WebSocket URL instead of
