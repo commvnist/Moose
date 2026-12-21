@@ -273,3 +273,14 @@ test("a device signed out, removed or erased leaves no setting and no push subsc
   await page.getByRole("button", { name: "Erase and sign in again" }).click();
   await gone("erased");
 });
+
+test("an error in one of the worker's jobs doesn't fail the others", async ({ page }) => {
+  await open(page, { copies: { hub: "here.example", network: [], named: ["there.example"], revealing: 0, moveTo: ["there.example"] } });
+  await page.getByRole("button", { name: "Community settings" }).click();
+  await page.getByRole("button", { name: "Move this community to there.example" }).click();
+  const logged = page.waitForEvent("console", (message) => message.text().includes("stray"));
+  await page.workers()[0].evaluate(() => void setTimeout(() => { throw new Error("stray"); }));
+  await page.workers()[0].evaluate(() => (self as any).answerMove({ ok: false, message: "The real answer." }));
+  await expect(page.getByRole("alert")).toHaveText("The real answer.");
+  await logged;
+});

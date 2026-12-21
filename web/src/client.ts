@@ -16,6 +16,8 @@ export class WorkerError extends Error {
 
 export class Client {
   private worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+  /// Whether the worker sent anything yet: its script runs.
+  private heard = false;
   private next = 1;
   private waiting = new Map<number, (reply: ReplyEnvelope["reply"]) => void>();
   private listeners = new Set<(screen: Screen) => void>();
@@ -30,6 +32,7 @@ export class Client {
 
   constructor() {
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
+      this.heard = true;
       const data = event.data;
       if ("type" in data) {
         if (data.type === "call") {
@@ -55,10 +58,15 @@ export class Client {
       this.waiting.get(data.id)?.(data.reply);
       this.waiting.delete(data.id);
     };
-    // The worker's script itself failed (an old page after an update, a
-    // blocked file): nothing will answer, so say so instead of waiting.
+    // Before the worker's first message, its script itself failed (an old
+    // page after an update, a blocked file): nothing will answer, so say so
+    // instead of waiting. After it, one job in it threw, and the rest go on.
     this.worker.onerror = (event) => {
       event.preventDefault();
+      if (this.heard) {
+        console.error("moose: an error in the worker:", event.message, `${event.filename}:${event.lineno}`);
+        return;
+      }
       for (const answer of this.waiting.values()) {
         answer({ ok: false, message: "The app couldn't start. Reload the page to try again." });
       }

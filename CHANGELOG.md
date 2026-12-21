@@ -38,6 +38,8 @@ doesn't exist.
   command or a report that failed at once was gone without a word. The app
   now says why and keeps the text to send again. A reaction or a pin that
   fails is said too.
+- An error in one part of the app no longer makes everything else under
+  way fail with "The app couldn't start".
 
 ## [0.8.0] - 2026-12-21
 
