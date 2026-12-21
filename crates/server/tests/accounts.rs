@@ -3392,6 +3392,23 @@ async fn open_sign_up_makes_accounts_without_an_invite_only_where_turned_on() {
             password_register(&http, name, "pw", &Person::new(), json!({ "open": true })).await;
         assert_eq!(taken.status, 409);
     }
+    // Kept apart from those an invite or the setup link made, as they
+    // count as members when connecting only once they join.
+    let opened: Vec<(String, bool)> =
+        sqlx::query_as("SELECT name, open_signup FROM home_accounts ORDER BY name")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    let by = |name: &str, open: bool| (name.to_string(), open);
+    assert_eq!(
+        opened,
+        [
+            by("bob", true),
+            by("carol", true),
+            by("dave", true),
+            by("owner", false)
+        ]
+    );
     let limited =
         password_register(&http, "erin", "pw", &Person::new(), json!({ "open": true })).await;
     assert_eq!((limited.status, limited.code()), (429, "RATE_LIMITED"));

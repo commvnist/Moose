@@ -110,6 +110,10 @@ const MAX_WHOLE_FRAME_BYTES: usize = 15 * 1024 * 1024;
 /// row when other entries land first; a server that keeps saying so while
 /// supplying none is past that.
 const IDENTITY_RACES: u32 = 10;
+/// How many times a join, or an account moving to new keys, is signed
+/// again for the same reason: when a link is shared, many people sign on
+/// the same head at once, and one of them gets in each time.
+const ADMISSION_RACES: u32 = 40;
 /// How long a device whose key package request found none (one listed in
 /// a document but never connected to this server) is left out of the
 /// devices to add, so each sync doesn't ask for it again.
@@ -1423,8 +1427,12 @@ pub struct Engine {
     submitting: bool,
     /// The change at the front was refused once and is being signed again.
     retried: bool,
-    /// Identity updates told STALE_HEAD in a row (see `failed`).
-    identity_races: u32,
+    /// Times in a row the entry sent last was told STALE_HEAD and is signed
+    /// again for it (see `failed`).
+    races: u32,
+    /// The key packages sent with the last entry, until the server says it
+    /// stored them: an entry that met another is sent again with the same.
+    offered: Option<pb::PublishKeyPackages>,
     fetching_entries: bool,
     /// Whether this connection has published key packages, or found the
     /// server holding enough of them.
@@ -1470,6 +1478,9 @@ pub struct Engine {
     /// answered: the app saves the engine then, so a reload while the
     /// community's servers can't be reached finds the log it showed.
     log_moved: bool,
+    /// A names key or a member's profile came since
+    /// [`Engine::take_names_moved`].
+    names_moved: bool,
 }
 
 impl Engine {
@@ -1544,7 +1555,8 @@ impl Engine {
             changes: VecDeque::new(),
             submitting: false,
             retried: false,
-            identity_races: 0,
+            races: 0,
+            offered: None,
             fetching_entries: false,
             published: false,
             packages_held: (Vec::new(), 0),
@@ -1565,6 +1577,7 @@ impl Engine {
             out: Vec::new(),
             events: Vec::new(),
             log_moved: false,
+            names_moved: false,
         })
     }
 
@@ -2698,6 +2711,18 @@ impl Engine {
         self.is_member() && self.setup_missing(intent).is_empty()
     }
 
+    /// Whether what names are shown by changed since the last call: a
+    /// message may bring it, with no event of its own.
+    pub fn take_names_moved(&mut self) -> bool {
+        std::mem::take(&mut self.names_moved)
+    }
+
+    /// Whether what names are shown by, or an event not yet taken, may have
+    /// changed what is shown since the last [`Engine::take`].
+    pub fn view_may_have_moved(&self) -> bool {
+        self.names_moved || !self.events.is_empty()
+    }
+
     /// Frames to send, in order, and events to show, since the last call.
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         (
@@ -2751,6 +2776,7 @@ impl Engine {
                 self.names_keys.remove(0);
             }
             self.names_keys.push(key);
+            self.names_moved = true;
             self.keep(Keep::State);
         }
     }
@@ -2865,6 +2891,7 @@ impl Engine {
         }
         self.member_profiles
             .insert(member, (plain.to_vec(), document));
+        self.names_moved = true;
         self.keep(Keep::State);
     }
 
@@ -4360,7 +4387,8 @@ impl Engine {
             (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
                 self.submitting = false;
                 self.retried = false;
-                self.identity_races = 0;
+                self.races = 0;
+                self.offered = None;
                 let changed = self.take_entry(&entry);
                 self.after_entry(changed);
             }
@@ -4751,11 +4779,16 @@ impl Engine {
                 // and tried again for as long as entries keep landing first
                 // (devices of one identity race to list each other); once
                 // the log holds its document, it is dropped (submit_next).
-                let racing = code == ErrorCode::StaleHead
-                    && self.member
-                    && self.identity_races < IDENTITY_RACES
-                    && matches!(open_change(&entry), Some(Change::UpdateIdentity(_)));
-                self.identity_races = if racing { self.identity_races + 1 } else { 0 };
+                // A join is signed again on the new head in the same way.
+                let tries = match open_change(&entry) {
+                    Some(Change::UpdateIdentity(_)) if self.member => IDENTITY_RACES,
+                    Some(Change::Join(_) | Change::RotateIdentity(_)) if !self.member => {
+                        ADMISSION_RACES
+                    }
+                    _ => 0,
+                };
+                let racing = code == ErrorCode::StaleHead && self.races < tries;
+                self.races = if racing { self.races + 1 } else { 0 };
                 let change =
                     open_change(&entry).filter(|_| self.member && (!self.retried || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
@@ -4766,16 +4799,8 @@ impl Engine {
                     self.retried = true;
                     self.changes.push_front(change);
                     self.fetch_entries();
-                } else if matches!(
-                    open_change(&entry),
-                    Some(Change::Join(_) | Change::RotateIdentity(_))
-                ) && !self.member
-                    && !self.retried
-                    && code == ErrorCode::StaleHead
-                {
-                    // Another entry landed between the head and the join:
-                    // sign it once more on the new head.
-                    self.retried = true;
+                } else if racing {
+                    // Another entry landed between the head and the join.
                     self.request(Pending::Head, Request::GetHead(self.head_request()));
                 } else {
                     self.retried = false;
@@ -5023,6 +5048,8 @@ impl Engine {
         self.signed_in = true;
         self.compare_heads(ready.head.as_ref());
         self.packages_held = (ready.last_resort_held, ready.key_packages_held);
+        // Sent on the last connection, they may have been stored.
+        self.offered = None;
         if ready.shared_groups != self.shared() {
             if self.log.is_empty() {
                 // Nothing replayed yet: the tracker's skip before this
@@ -5191,7 +5218,8 @@ impl Engine {
                 | Change::RotateIdentity(_),
             ) => {
                 self.published = true;
-                self.key_packages()
+                self.offered = self.key_packages();
+                self.offered.clone()
             }
             _ => None,
         };
@@ -5208,6 +5236,9 @@ impl Engine {
     }
 
     fn key_packages(&mut self) -> Option<pb::PublishKeyPackages> {
+        if let Some(refused) = self.offered.take() {
+            return Some(refused);
+        }
         let packages: Result<Vec<_>, _> = (0..KEY_PACKAGES)
             .map(|_| self.device.key_package())
             .collect();
@@ -5258,7 +5289,7 @@ impl Engine {
             // carried, go on their own. Its retry is over, so the next
             // change gets one of its own.
             self.retried = false;
-            self.identity_races = 0;
+            self.races = 0;
             self.publish_once_listed();
             return self.submit_next();
         }

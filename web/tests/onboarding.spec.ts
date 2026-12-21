@@ -1723,7 +1723,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
   });
 
-  test("a server that refuses the sign-in says why, and nothing is kept", async () => {
+  test("a server that turns sign-ins away for their rate is tried again, and nothing is kept once cancelled", async () => {
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(goInvite);
@@ -1732,7 +1732,9 @@ test.describe.serial("a community from its setup link", () => {
     await expect(join).toContainText("has 1 member");
     await whileSignInsAreRefused(PORT_B, async () => {
       await join.getByRole("button", { name: "Join Go club" }).click();
-      await expect(join.getByRole("alert")).toContainText("Slow down", { timeout: 30_000 });
+      await expect(join.getByRole("status")).toContainText("Many people are joining from your network. Trying again…", {
+        timeout: 30_000,
+      });
     });
     await join.getByRole("button", { name: "Cancel" }).click();
     await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);

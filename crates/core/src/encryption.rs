@@ -3015,9 +3015,37 @@ impl ReaderTracker {
     ) -> Vec<Id> {
         let mut changed = Vec::new();
         let mut open = OpenPermissions::default();
-        for &channel in after.channels.keys() {
+        // Channels no overwrite touches all have the readers worked out for
+        // the first of them, unless a bot's grants differ between them.
+        let alike = after.members.values().all(|m| m.bot.is_none());
+        let mut shared: Option<(Id, Readers)> = None;
+        for (&channel, c) in &after.channels {
             let tracked = self.readers.contains_key(&channel);
             if tracked && !whole(channel, tracked) {
+                continue;
+            }
+            let untouched = alike && after.overwrites_of(c).is_empty();
+            if untouched
+                && !tracked
+                && let Some((like, readers)) = &shared
+            {
+                for seen in self.seen.values_mut() {
+                    if let Some(&access) = seen.access.get(like) {
+                        seen.access.insert(channel, access);
+                    }
+                }
+                self.newest_change.insert(channel, after.head_sequence);
+                if self.history {
+                    self.changes
+                        .entry(channel)
+                        .or_default()
+                        .push(ReadersChange {
+                            sequence: after.head_sequence,
+                            ..Default::default()
+                        });
+                }
+                changed.push(channel);
+                self.readers.insert(channel, readers.clone());
                 continue;
             }
             let seen = &mut self.seen;
@@ -3055,6 +3083,9 @@ impl ReaderTracker {
                     self.changes.entry(channel).or_default().push(change);
                 }
                 changed.push(channel);
+            }
+            if untouched && shared.is_none() {
+                shared = Some((channel, now.clone()));
             }
             self.readers.insert(channel, now);
         }

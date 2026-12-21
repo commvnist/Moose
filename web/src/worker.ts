@@ -177,6 +177,7 @@ import {
 } from "./store";
 import { legible } from "./legible";
 import { matches, terms, words } from "./search";
+import { Views } from "./views";
 import { end, Saver, type Keep } from "./saver";
 import { passwordProblem } from "./password";
 import { noAnswer, refusalOf } from "./refusal";
@@ -281,6 +282,7 @@ let history: History | null = null;
 /// the next start's.
 let held: Held | null = null;
 let saved: Saved | null = null;
+const views = new Views(viewOf, (session) => session.view_pending());
 const saver = new Saver(
   {
     save: async (texts) => {
@@ -514,6 +516,7 @@ function emptyScreen(host: string): Screen {
     signIn: null,
     notice: null,
     halted: null,
+    joinWaits: null,
     banner: null,
     failures: 0,
     reports: null,
@@ -555,8 +558,9 @@ interface Conn extends Wakeful {
   halted: boolean;
   /// A Leave was sent; once it lands the server is forgotten.
   leaving: boolean;
-  /// A join waiting to settle: answered once a member, or on failure.
-  joining: { resolve: () => void; reject: (e: Problem) => void } | null;
+  /// A join waiting to settle: answered once a member, or on failure. Until
+  /// `until` (Unix ms) one that gets no connection is tried again.
+  joining: { resolve: () => void; reject: (e: Problem) => void; until: number } | null;
   /// Signed in at least once: the server may hold this device's join, so
   /// a lost connection no longer means the join never started.
   reached: boolean;
@@ -565,6 +569,8 @@ interface Conn extends Wakeful {
   inSince: number;
   /// Signed in on the current connection, so conversations can open.
   signedIn: boolean;
+  /// The server had no place for the current connection, or the last one.
+  turnedAway: boolean;
   /// When a connection last failed, and last signed in.
   failedAt: number;
   signedInAt: number;
@@ -1121,12 +1127,10 @@ function setConnection(c: Conn, connection: Connection) {
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
+  c.turnedAway = false;
   setConnection(c, "connecting");
   const ws = new WebSocket(socketUrl(c.host));
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => {
-    c.backoff = 1000;
-  };
   ws.onmessage = (event) => {
     if (!c.session || c.socket !== ws) return;
     const frame = new Uint8Array(event.data as ArrayBuffer);
@@ -1152,8 +1156,10 @@ function connect(c: Conn) {
     if (c.session) apart(c.host, c.session, (session) => session.disconnected());
     spacesOffline(c);
     if (c.joining && !c.reached) {
-      // Never reached: nothing is kept of a join that didn't start.
-      fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`);
+      // Closed to make room for others signing in, from anywhere: the
+      // server is busy, not this network.
+      const busy = closed.code === 1013 && !OWN_NETWORK.test(closed.reason);
+      void keepJoining(c, c.joining, busy);
       return;
     }
     c.failedAt = Date.now();
@@ -1176,11 +1182,53 @@ function connect(c: Conn) {
     // seconds to wait), up to an hour.
     const asked = closed.code === 1013 ? Number.parseInt(closed.reason, 10) : NaN;
     const floor = Number.isFinite(asked) ? Math.min(Math.max(asked, 0), 3600) * 1000 : 0;
-    const wait = Math.max(c.backoff * (0.5 + Math.random()), floor * (1 + Math.random() / 2));
+    let wait = Math.max(c.backoff * (0.5 + Math.random()), floor * (1 + Math.random() / 2));
+    // Out of the only thing it is connected for, and told so: it needs no
+    // place that others wait for, and looks now and then for a return by
+    // another of the account's devices.
+    const out = c.screen.view?.removed || saved?.servers[c.host]?.banned;
+    if (out && (c.turnedAway || closed.code === 1013) && c.host !== saved?.home && c.spaces.size === 0) wait = Math.max(wait, OUT_WAITS_MS);
     c.backoff = Math.min(c.backoff * 2, 30_000);
     c.retryTimer = setTimeout(() => connect(c), wait);
   };
   c.socket = ws;
+}
+
+/// Goes on with `joining` at `c`, whose connection ended before it was
+/// signed in. A server that has no place free for now is tried again, at
+/// uneven, growing waits: as many join behind one address as open a link
+/// together, and it takes a few at a time. One that isn't there is not.
+/// `busy`: it closed the connection for those signing in from everywhere,
+/// not for this network's.
+async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy: boolean) {
+  // Where too many are signing in at once it refuses the connection, which
+  // looks here as if it were away: its card tells the two apart.
+  const there = c.turnedAway || busy || (await isThere(c.host));
+  if (c.joining !== joining || c.socket || c.closed) return;
+  // Nothing is kept of a join that didn't start.
+  if (!there) return fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`, "JOIN_WAITED");
+  if (Date.now() >= joining.until)
+    return fail(
+      c,
+      busy
+        ? `${serverName(c.host)} is busy at the moment. Try again in a few minutes.`
+        : "Too many people are joining from your network at the moment. Try again in a few minutes.",
+      "JOIN_WAITED",
+    );
+  c.screen.joinWaits = busy ? `${serverName(c.host)} is busy. Trying again…` : "Many people are joining from your network. Trying again…";
+  c.retryTimer = setTimeout(() => connect(c), c.backoff * (0.5 + Math.random()));
+  c.backoff = Math.min(c.backoff * 1.5, 10_000);
+  push();
+}
+
+/// Whether `host` answers at all, if not a sign-in.
+async function isThere(host: string): Promise<boolean> {
+  try {
+    const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+    return (await fetch(`${originOf(host)}/.well-known/comvoip/server`, { cache: "no-store", signal })).ok;
+  } catch {
+    return false;
+  }
 }
 
 /// Runs after every call that can change an engine: saves what it asks for
@@ -1196,8 +1244,9 @@ function after(c: Conn) {
 }
 
 function afterOwn(c: Conn, session: Session) {
-  const { frames, sealed, events: json, keep, queued, logMoved } = session.take() as Taken & { sealed: Sealed[] };
+  const { frames, sealed, events: json, keep, queued, logMoved, viewMoved } = session.take() as Taken & { sealed: Sealed[] };
   const events = JSON.parse(json) as EngineEvent[];
+  views.gave(session, events, viewMoved);
   const ws = c.socket;
   saver.took(
     session,
@@ -1286,6 +1335,7 @@ interface Taken {
   keep: Keep;
   queued: Uint8Array[];
   logMoved: boolean;
+  viewMoved: boolean;
 }
 
 /// Puts the state of `session`, the engine at `place`, in `kept`, for the
@@ -1744,6 +1794,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (!event.member && kept && kept.intent === null && !c.community) void lookForRemoval();
         if (event.member && c.restored && kept?.setup) c.session?.resume_setup(kept.setup);
         c.signedIn = true;
+        c.backoff = 1000;
+        c.screen.joinWaits = null;
         c.signedInAt = Date.now();
         if (saved?.unreachable?.[c.host]) {
           delete saved.unreachable[c.host];
@@ -1876,10 +1928,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         changed = true;
         break;
       case "failed":
+        if (!c.signedIn && PASSING.test(event.message)) c.turnedAway = true;
         if (c.joining && !c.reached) {
-          // The server refused the sign-in itself (a limit, a ban): say
-          // what it said, and keep nothing.
-          fail(c, event.message);
+          // The server refused the sign-in itself: say what it said, and
+          // keep nothing, unless that passes. Then the server closes the
+          // connection, and the next one tries again.
+          if (!c.turnedAway) fail(c, event.message);
           return;
         }
         // Signed in, but what the join asks for next was refused: a ban
@@ -1901,7 +1955,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   const engine = engineOf(c);
   if (!changed || !engine) return;
   const wasOut = screen.view?.removed === true;
-  screen.view = viewOf(engine);
+  screen.view = views.after(engine, screen.view);
   // The page says why this account is out, in place of the engine's words.
   if (screen.view.removed && !wasOut && events.some((e) => e.type === "failed" && e.channel === null)) screen.notice = null;
   // A leave the server refused: a later removal is someone else's doing.
@@ -2774,6 +2828,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     backoff: 1000,
     wakeTimer: null,
     retryTimer: null,
+    turnedAway: false,
     screen: emptyScreen(host),
     closed: false,
     halted: false,
@@ -2880,7 +2935,7 @@ function rejoin(c: Conn, kept: SavedServer, intent: string): Promise<void> {
   c.retryTimer = null;
   c.backoff = 1000;
   const done = new Promise<void>((resolve, reject) => {
-    c.joining = { resolve, reject };
+    c.joining = { resolve, reject, until: Date.now() + JOIN_TRIED_MS };
   });
   void persist();
   const s = c.community;
@@ -2956,7 +3011,17 @@ function close(c: Conn) {
 
 /// A server's refusals that pass by themselves, and those of a banned
 /// account. The texts are matched, as a refusal carries nothing else.
-const PASSING = /^Slow down/;
+const PASSING = /^Slow down|^Too many connections are open from your network/;
+/// In the reason a server closed a connection for, that its own network
+/// filled the places, not everyone (crates/server/src/gateway.rs holds its
+/// reasons to this).
+const OWN_NETWORK = /from your network/;
+/// How long a join is tried that gets no connection: 40 people who open one
+/// link behind one address get in some at a time.
+const JOIN_TRIED_MS = 3 * 60_000;
+/// How long someone out of a community waits to connect there again, once
+/// its server had no place.
+const OUT_WAITS_MS = 15 * 60_000;
 const BANNED = /^You're banned|: banned\.$/;
 
 /// Takes the refusal `message` as the end of the join under way at `c`, if
@@ -2976,9 +3041,10 @@ function joinRefused(c: Conn, kept: SavedServer | undefined, message: string): b
 }
 
 /// A join that won't happen: nothing of it is kept but what was before.
-function fail(c: Conn, message: string) {
+function fail(c: Conn, message: string, code?: string) {
   const joined = c.joining;
   c.joining = null;
+  c.screen.joinWaits = null;
   const kept = saved?.servers[c.host];
   if (kept?.before) {
     // Joining again, refused: as it was before.
@@ -2992,7 +3058,7 @@ function fail(c: Conn, message: string) {
     if (/: already a member\.$/.test(message)) {
       // Another device of this account got in first: signing in finds so.
       c.joining = joined;
-    } else if (joined) joined.reject(new Problem(message));
+    } else if (joined) joined.reject(new Problem(message, code));
     else if (!kept.banned) c.screen.notice = message;
     push();
     return;
@@ -3000,7 +3066,7 @@ function fail(c: Conn, message: string) {
   dropCommunity(c);
   if (saved) delete saved.servers[c.host];
   void persist();
-  joined?.reject(new Problem(message));
+  joined?.reject(new Problem(message, code));
   push();
 }
 
@@ -4618,8 +4684,9 @@ function afterSpace(c: Conn, s: Space) {
 
 /// Sends, saves and shows what `session`, the engine of `s`, gives.
 function spaceGave(c: Conn, s: Space, session: Session) {
-  const { frames, events: json, keep, queued, logMoved } = session.take() as Taken;
+  const { frames, events: json, keep, queued, logMoved, viewMoved } = session.take() as Taken;
   const events = JSON.parse(json) as EngineEvent[];
+  views.gave(session, events, viewMoved);
   const ws = c.socket;
   saver.took(
     session,
@@ -4798,7 +4865,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   reached.delete(events);
   if (!changed || !s.session || !saved || !kept) return;
   const wasOut = screen.view?.removed === true;
-  screen.view = viewOf(s.session);
+  screen.view = views.after(s.session, screen.view);
   if (screen.view.removed && !wasOut) s.inIt = false;
   notePeople(s);
   wakeDue(s.key, s, true);
@@ -9966,14 +10033,14 @@ async function serve(request: Request): Promise<unknown> {
       await persist();
       const c = open(key);
       await new Promise<void>((resolve, reject) => {
-        c.joining = { resolve, reject };
+        c.joining = { resolve, reject, until: Date.now() + JOIN_TRIED_MS };
       });
       return null;
     }
     case "cancelJoin": {
       const host = parseHost(request.host);
       const c = host && conns.get(hostedJoin(host, request.inviteCode)?.[0] ?? host);
-      if (c && saved?.servers[c.host]?.before) fail(c, "");
+      if (c && (saved?.servers[c.host]?.before || (c.joining && !c.reached))) fail(c, "");
       return null;
     }
     case "switch": {

@@ -492,7 +492,11 @@ address for TURN.
 
 A server holds at most 256 signed-in connections of its community's
 members from one network (an IPv4 address or IPv6 /64) and 512 from one
-IPv6 /56, and 8 and 16 for people who aren't members. A larger crowd
+IPv6 /56, and 8 and 16 for people who are neither members nor have an
+account on the server that an invite made (an open sign-up doesn't
+count until it joins). Someone who joins counts as a member at once, so
+a class that opens one invite link gets in a few at a time, within a
+minute or so. A larger crowd
 behind one address, such as a big school on one carrier NAT, sees some
 devices refused with "too many requests" until others close.
 

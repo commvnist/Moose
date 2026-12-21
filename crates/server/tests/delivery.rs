@@ -3315,6 +3315,7 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
             }),
         )
         .await;
+    let (frank, _frank_client) = joined(&server, &owner, &mut owner_client, b"frank").await;
     // Dave joins: the change to the channel's readers is ranked among the
     // devices connected here that read it before and after and may send:
     // never Dave, never Carol.
@@ -3327,9 +3328,18 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
         })
         .await;
     assert_eq!((ranked.group, ranked.channel), (channel, channel));
-    let mut expected = [owner.device.public(), bob.device.public()];
-    expected.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
-    let expected: Vec<Vec<u8>> = expected.iter().map(|d| d.to_vec()).collect();
+    // Only the owner is in the group: no commit has added the others yet,
+    // so they come after whoever can make one.
+    let ranks = |head, waiting: [&Person; 2]| {
+        let mut waiting = waiting.map(|p| p.device.public());
+        waiting.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
+        [&[owner.device.public()][..], &waiting]
+            .concat()
+            .iter()
+            .map(|d| d.to_vec())
+            .collect::<Vec<_>>()
+    };
+    let expected = ranks(head, [&bob, &frank]);
     assert_eq!(ranked.ranked, expected);
     // Every reader is told the same order, the joiner too.
     for c in [&mut bob_client, &mut carol_client, &mut dave_client] {
@@ -3363,10 +3373,78 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
             _ => None,
         })
         .await;
-    let mut expected = [owner.device.public(), dave.device.public()];
-    expected.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
-    let expected: Vec<Vec<u8>> = expected.iter().map(|d| d.to_vec()).collect();
-    assert_eq!(ranked.ranked, expected);
+    assert_eq!(ranked.ranked, ranks(head, [&dave, &frank]));
+}
+
+/// The devices of `inside`, then those of `waiting`, each in the order that
+/// shares the work out at log sequence `head`, as the server names them.
+fn ranks(channel: u64, head: u64, inside: &[PublicKey], waiting: &[PublicKey]) -> Vec<Vec<u8>> {
+    let sorted = |devices: &[PublicKey]| {
+        let mut devices = devices.to_vec();
+        devices.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
+        devices
+    };
+    let ranked = [sorted(inside), sorted(waiting)].concat();
+    ranked.iter().take(8).map(|d| d.to_vec()).collect()
+}
+
+#[tokio::test]
+async fn a_change_is_ranked_to_devices_in_the_group_before_those_still_waiting_for_it() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut owner_client).await;
+    let mut inside = vec![owner.device.public()];
+    let mut waiting = Vec::new();
+    // Everyone who joins stays connected.
+    let mut people: Vec<(Person, Client)> = Vec::new();
+    for committed in [false, true] {
+        // Each order is chance: people join until one shows the difference
+        // to the order the server would give if it took everyone for a
+        // member of the group, then if it took no commit into account.
+        loop {
+            let code = format!("next{}", people.len());
+            let next = joined(&server, &owner, &mut owner_client, code.as_bytes()).await;
+            let head = owner_client.head().await.sequence;
+            let told = owner_client
+                .event_where(|e| match e {
+                    pb::event::Event::GroupBehind(g) if g.head_sequence == head => Some(g.ranked),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(told, ranks(channel, head, &inside, &waiting));
+            let others = [&inside[1..], &waiting].concat();
+            let mistaken = if committed {
+                ranks(channel, head, &inside[..1], &others)
+            } else {
+                ranks(channel, head, &[&inside[..], &waiting].concat(), &[])
+            };
+            waiting.push(next.0.device.public());
+            people.push(next);
+            if told != mistaken {
+                break;
+            }
+        }
+        if committed {
+            break;
+        }
+        // The owner's commit adds everyone.
+        let mut packages = std::collections::BTreeMap::new();
+        for (person, _) in &people {
+            let package = device(person).key_package().unwrap();
+            packages.insert(person.device.public(), package);
+        }
+        let entries = owner_client.entries().await.unwrap();
+        let readers = readers_at(&entries, channel, owner_client.head().await.sequence);
+        commit_to(
+            &mut owner_client,
+            &me,
+            &mut group,
+            channel,
+            &readers,
+            &packages,
+        )
+        .await;
+        inside.append(&mut waiting);
+    }
 }
 
 #[tokio::test]

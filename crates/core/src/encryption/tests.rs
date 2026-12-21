@@ -3249,6 +3249,305 @@ fn shared_assignment_holds_its_rules_through_random_changes() {
     }
 }
 
+/// A tracker, and what it must know of the log since it was begun, found
+/// for each channel on its own.
+struct Followed {
+    tracker: ReaderTracker,
+    /// Each channel's readers after each entry since it was begun.
+    since: Vec<(u64, BTreeMap<Id, Readers>)>,
+    /// The newest entry that changed each channel's readers.
+    newest: BTreeMap<Id, u64>,
+}
+
+impl Followed {
+    /// One begun at `log`'s head, working every channel out at once.
+    fn begun(log: &Log) -> Self {
+        let mut it = Followed {
+            tracker: ReaderTracker::with_history(),
+            since: vec![],
+            newest: BTreeMap::new(),
+        };
+        it.take_in(log, &Effect::AccessChanged);
+        it
+    }
+
+    /// Takes in the newest entry, then compares all the tracker holds.
+    fn take_in(&mut self, log: &Log, effect: &Effect) {
+        let mut changed = self.tracker.observe(&log.state, effect, &|_| None);
+        changed.sort();
+        let head = log.state.head_sequence;
+        let now: BTreeMap<Id, Readers> = log
+            .state
+            .channels
+            .keys()
+            .map(|&c| (c, log.readers(c)))
+            .collect();
+        let before = self.since.last().map(|(_, readers)| readers);
+        let expected: Vec<Id> = now
+            .iter()
+            .filter(|(c, readers)| {
+                before
+                    .and_then(|b| b.get(c))
+                    .is_none_or(|b| readers.changed_since(b))
+            })
+            .map(|(&c, _)| c)
+            .collect();
+        assert_eq!(changed, expected, "channels changed at {head}");
+        self.newest.retain(|c, _| now.contains_key(c));
+        self.newest.extend(expected.iter().map(|&c| (c, head)));
+        assert_eq!(self.tracker.newest_change, self.newest, "newest at {head}");
+        assert_eq!(self.tracker.readers, now, "readers at {head}");
+        for &channel in now.keys() {
+            let access: BTreeMap<PublicKey, (bool, bool)> = log
+                .state
+                .members
+                .keys()
+                .map(|m| (*m, log.state.channel_permissions(m, channel, 0)))
+                .filter(|(_, p)| p.contains(Permissions::VIEW_CHANNEL))
+                .map(|(m, p)| (m, (true, p.contains(Permissions::READ_MESSAGE_HISTORY))))
+                .collect();
+            let seen: BTreeMap<PublicKey, (bool, bool)> = self
+                .tracker
+                .seen
+                .iter()
+                .filter_map(|(m, seen)| Some((*m, seen.access.get(&channel)?)))
+                .map(|(m, a)| (m, (a.views, a.history)))
+                .collect();
+            assert_eq!(seen, access, "access to {channel} at {head}");
+        }
+        self.since.push((head, now));
+        for (sequence, then) in &self.since {
+            for &channel in self.newest.keys() {
+                let found = self.tracker.readers_at(channel, *sequence);
+                let found = found.map(|r| (r.devices, r.history));
+                let expected = then.get(&channel).map(|r| (&r.devices, &r.history));
+                assert_eq!(
+                    found.as_ref().map(|(devices, history)| (devices, history)),
+                    expected,
+                    "channel {channel} at {sequence}, from {head}"
+                );
+            }
+        }
+    }
+}
+
+/// The readers decide who is given a channel's keys, and channels without
+/// rules share one working out: whatever an entry does, and wherever a
+/// device starts in the log, each channel must have those it has by itself.
+#[test]
+fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
+    use crate::community::{EVERYONE, sign_card};
+    use pb::set_overwrite::{Subject, Target};
+    let mut done: BTreeMap<u64, u32> = BTreeMap::new();
+    // States with two or more channels no rule touches: no bot, and with one.
+    let mut shared = [0, 0];
+    for seed in 1..=20u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) % n
+        };
+        let owner = Person::new();
+        let mut people: Vec<(Person, Signed)> = (0..4)
+            .map(|_| Person::new())
+            .map(|p| {
+                let document = p.document();
+                (p, document)
+            })
+            .collect();
+        // A bot removed never comes back, so each one added is new.
+        let mut bots = vec![Person::new()];
+        let mut log = Log::found(&owner);
+        for (p, _) in &people {
+            log.admit(&owner, p);
+        }
+        for name in ["one", "two"] {
+            log.by(
+                &owner,
+                Change::CreateRole(pb::CreateRole {
+                    name: name.into(),
+                    ..Default::default()
+                }),
+            );
+        }
+        let mut all = Followed::begun(&log);
+        let mut later = Followed::begun(&log);
+        for step in 0..70 {
+            let state = &log.state;
+            let mut one_of =
+                |ids: Vec<Id>| ids.get(next(ids.len().max(1) as u64) as usize).copied();
+            let channel = one_of(state.channels.keys().copied().collect()).unwrap_or(0);
+            let category = one_of(state.categories.keys().copied().collect()).unwrap_or(0);
+            let role = one_of(state.roles.keys().copied().collect()).unwrap_or(EVERYONE);
+            let who = next(people.len() as u64) as usize;
+            let member = people[who].0.id().to_vec();
+            let bot = &bots[next(bots.len() as u64) as usize];
+            // Nothing, seeing, history, or both.
+            let mut some = || {
+                Permissions(
+                    [
+                        0,
+                        Permissions::VIEW_CHANNEL.0,
+                        Permissions::READ_MESSAGE_HISTORY.0,
+                    ][next(3) as usize],
+                )
+            };
+            let (allow, deny) = (some(), some());
+            let grants = vec![pb::ChannelGrant {
+                channel,
+                permissions: (Permissions::VIEW_CHANNEL | allow).0,
+            }];
+            let kind = next(19);
+            let mut author = &owner;
+            let mut document = None;
+            let change = match kind {
+                0..=2 => Change::CreateChannel(pb::CreateChannel {
+                    kind: pb::ChannelKind::Text as i32,
+                    name: format!("c{step}"),
+                    category: if next(2) == 0 { category } else { 0 },
+                    ..Default::default()
+                }),
+                3 => Change::CreateCategory(pb::CreateCategory {
+                    name: format!("k{step}"),
+                    ..Default::default()
+                }),
+                4 => Change::DeleteCategory(pb::DeleteCategory { category }),
+                5 => Change::DeleteChannel(pb::DeleteChannel { channel }),
+                6 | 7 => Change::EditChannel(pb::EditChannel {
+                    channel,
+                    category: (next(2) == 0).then_some(category),
+                    synced_with_category: Some(next(3) > 0),
+                    ..Default::default()
+                }),
+                // Rules of a channel or a category, for everyone, a role or
+                // a member; empty ones take the rule away.
+                8..=10 => Change::SetOverwrite(pb::SetOverwrite {
+                    target: Some(if next(2) == 0 {
+                        Target::Category(category)
+                    } else {
+                        Target::Channel(channel)
+                    }),
+                    subject: Some(match next(3) {
+                        0 => Subject::Member(member),
+                        1 => Subject::Role(role),
+                        _ => Subject::Role(EVERYONE),
+                    }),
+                    allow: if allow == deny { 0 } else { allow.0 },
+                    deny: deny.0,
+                }),
+                11 => Change::EditRole(pb::EditRole {
+                    role,
+                    permissions: Some((Permissions::VIEW_CHANNEL | allow).minus(deny).0),
+                    ..Default::default()
+                }),
+                12 => Change::SetMemberRoles(pb::SetMemberRoles {
+                    member,
+                    roles: if role == EVERYONE { vec![] } else { vec![role] },
+                }),
+                13 => {
+                    let bot = &bots[bots.len() - 1];
+                    Change::AddBot(pb::AddBot {
+                        card: Some(sign_card(
+                            &bot.identity,
+                            bot.document(),
+                            "Bot",
+                            [7; 32],
+                            &[],
+                        )),
+                        grants,
+                    })
+                }
+                14 => {
+                    let bot = bot.id().to_vec();
+                    if next(2) == 0 {
+                        Change::RemoveBot(pb::RemoveBot { bot })
+                    } else {
+                        Change::EditBot(pb::EditBot {
+                            bot,
+                            grants,
+                            card: None,
+                        })
+                    }
+                }
+                15 => match next(3) {
+                    0 => Change::Kick(pb::Kick { member }),
+                    1 => Change::Ban(pb::Ban {
+                        member,
+                        ..Default::default()
+                    }),
+                    _ => Change::Unban(pb::Unban { member }),
+                },
+                16 => Change::Timeout(pb::Timeout {
+                    member,
+                    until: if next(2) == 0 { log.time + 500 } else { 0 },
+                    ..Default::default()
+                }),
+                17 => {
+                    let person = &people[who];
+                    author = &person.0;
+                    let code = person.0.id().to_vec();
+                    Change::Join(pb::Join {
+                        invite_code: code,
+                        identity_document: Some(person.1.clone()),
+                        ..Default::default()
+                    })
+                }
+                // A device more, or the newest of them revoked.
+                _ => {
+                    let (person, was) = &people[who];
+                    author = person;
+                    let device = SigningKey::generate().public();
+                    let certificate =
+                        issue_device_certificate(&person.identity, device, "Phone", step + 2);
+                    let revoke = next(2) == 0;
+                    let listing = crate::identity::next_document(&person.identity, was, |c| {
+                        if revoke && c.devices.len() > 1 {
+                            let newest = c.devices.last().unwrap();
+                            let newest = verify_device_certificate(&person.id(), newest);
+                            c.revoked.push(newest.unwrap().device_key);
+                        } else {
+                            crate::identity::add_device(c, &certificate);
+                        }
+                    })
+                    .unwrap();
+                    document = Some(listing.clone());
+                    Change::UpdateIdentity(pb::UpdateIdentity {
+                        document: Some(listing),
+                    })
+                }
+            };
+            // Those the log refuses are skipped.
+            if !log.accepts(author, &change) {
+                continue;
+            }
+            let applied = log.by(author, change);
+            if let Some(document) = document {
+                people[who].1 = document;
+            }
+            if kind == 13 {
+                bots.push(Person::new());
+            }
+            *done.entry(kind).or_default() += 1;
+            all.take_in(&log, &applied.effect);
+            later.take_in(&log, &applied.effect);
+            // One more device starts here; now and then, it is followed on.
+            let begun = Followed::begun(&log);
+            if step % 12 == 0 {
+                later = begun;
+            }
+            let state = &log.state;
+            let free = |c: &&crate::community::Channel| state.overwrites_of(c).is_empty();
+            if state.channels.values().filter(free).count() > 1 {
+                shared[usize::from(state.members.values().any(|m| m.bot.is_some()))] += 1;
+            }
+        }
+    }
+    assert!(done.len() == 19, "kinds never taken: {done:?}");
+    assert!(shared.iter().all(|&n| n > 50), "{shared:?}");
+}
+
 #[test]
 fn a_commits_framing_names_its_group_and_epoch_and_nothing_else_passes_for_one() {
     let (owner, bob) = (Person::new(), Person::new());

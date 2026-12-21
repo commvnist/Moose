@@ -29,8 +29,22 @@ A server takes requests from people and servers nobody vouched for, and what it 
 | Asking a new server whether its copy is ready | 4 a server | 200 | a member moving conversations, others moving one | try again |
 | Linking a device | 8 a network | 1,024 | anyone, people linking | try again |
 | Signing in | 32 a network | 512 | anyone, people signing in | the one waiting longest closes |
-| Signed-in connections | 32 a person; 256 an IPv4 address or IPv6 /64, 512 an IPv6 /56; 8 and 16 for people who aren't members | none | a person or network, its own | refused |
+| Signed-in connections | 32 a person; 256 an IPv4 address or IPv6 /64, 512 an IPv6 /56; 8 and 16 for people who are neither members of the community nor have an account here that an invite, the setup link or a move made, counted again as that changes | none | a person or network, its own | refused, and the app tries again |
 | Copies being made | 1 a person, 2 a server; 2 for people who aren't members | 4 | a person with a slow server, others moving a conversation | waits its turn |
 | Landing a moved conversation | 2 a server; 1 for files | 16 answers read at once, 8 more from slow servers; 4 files, at most 30 seconds each | a slow server, everyone moving here | waits its turn |
 | Keeping copies up to date | 4 a server, 1 if it is slow; 2 a person | 16, 4 more from slow servers | a slow server, other copies | waits its turn |
 | Files | a quarter of what is free, for people who aren't members | 3/4 of the space for conversations outside the community, a quarter of that for members only | anyone in a conversation here, the community's | refused |
+
+## Who counts as a member when connecting
+
+An identity costs nothing to make, and each connection may hold a request of 16 MiB. So people who are neither members nor have such an account here get 8 connections a network, where others get 256. Five things keep that worth something, since a class or an office that opens one link behind one address has to fit as well:
+
+- **A join gives the place back once it is stored,** and only to the connection whose own identity is then a member of this server's community. A conversation doesn't count: anyone with an account may start one and is in it at once.
+- **An account here counts like a member** where an invite, the setup link or a move made it. One made by open sign-up (`COMVOIP_OPEN_SIGNUP`) costs a network only an hour's wait for each 3, so it counts once it is a member, as anyone does; else 8 of them would hold the 256 after less than 3 hours. Accounts made before the server recorded how count as made by invite. The server looks for the account itself, not at the home a document names, and looks again after a minute.
+- **Whoever stops being either is counted again** before their next request. If no place is free, the connection closes. So joining, leaving and coming back with the next identity gets nobody more places.
+- **Who is out hears why first.** The connection gets what is on its way to it, for a second, before it closes. The app of someone removed, with no conversation on that server, then comes back after 15 minutes, not at once.
+- **Nothing else is given back:** 32 connections a person and 256 a network hold for everyone.
+
+Someone with an invite link that many may use can so join with many identities and hold up to 256 connections from one address, or 512 from an IPv6 /56, as many as members who joined before could. Each identity needs a use of the link and a join in the community's log, where admins see it and can remove it or end the link. Without an invite, open sign-up included, it is 8 as before. Someone in a conversation here whose account is on another server reaches it through that server. If they connect directly, or read a community's copy here, they share the 8.
+
+The app tries a refused join again for up to 3 minutes, at growing, uneven intervals, so a crowd doesn't come back all at once. While too many sign in, the server refuses the connection itself, which a browser can't tell from a server that is away, so the app then reads the server's card: without an answer it stops and says so.

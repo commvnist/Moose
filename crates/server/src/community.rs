@@ -66,6 +66,10 @@ struct Views {
     tracker: ReaderTracker,
     groups: Assignment,
     homes: HomeSpans,
+    /// For each group, the devices entries here made its readers since the
+    /// newest commit stored here, by the sequence that did: no commit has
+    /// put them in the group yet, so they can't make the next one.
+    waiting: std::collections::BTreeMap<Id, std::collections::BTreeMap<PublicKey, u64>>,
 }
 
 /// When a space's log named each host in each role, a member's home
@@ -142,6 +146,7 @@ impl Views {
             tracker: ReaderTracker::default(),
             groups: Assignment::new(mode),
             homes: HomeSpans::default(),
+            waiting: Default::default(),
         }
     }
 
@@ -230,6 +235,10 @@ pub struct CommunityService {
     /// server the conversation was founded on.
     founded_at: Option<Hub>,
     state: RwLock<Option<Community>>,
+    /// Counts each time the state is taken to be written, before it is let
+    /// go, and each time who is held out is worked out again: what was read
+    /// of membership before still holds while this is the same.
+    written: std::sync::atomic::AtomicU64,
     /// Who may read each channel, the newest entry that changed it, and
     /// each text channel's group. Written only under the state's write
     /// lock, so it never runs ahead of or behind the state for long.
@@ -458,6 +467,7 @@ impl CommunityService {
             here,
             founded_at,
             state: RwLock::new(state),
+            written: std::sync::atomic::AtomicU64::new(0),
             views: std::sync::RwLock::new(views),
             events,
             deleted: std::sync::atomic::AtomicBool::new(false),
@@ -567,7 +577,7 @@ impl CommunityService {
     /// here to carry. False, keeping nothing, where they don't follow on
     /// or narrow nothing left to carry.
     pub async fn keep_lost_side(&self, entries: Vec<Signed>) -> Result<bool, ServerError> {
-        let guard = self.state.write().await;
+        let guard = self.write_state().await;
         let Some(c) = guard.as_ref() else {
             return Ok(false);
         };
@@ -626,6 +636,9 @@ impl CommunityService {
         let lost = self.lost_side.read().expect("lost side lock");
         let held = lost.as_ref().and_then(|l| Held::of(self.space, state, l));
         *self.held.write().expect("held lock") = held;
+        // Who is held out changed perhaps, with the state only read.
+        self.written
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The kept lost side, offered to members while some of it is yet to
@@ -708,7 +721,7 @@ impl CommunityService {
     /// entry nor any other write lands between. True if deleted.
     pub async fn delete_if_unused(&self, stale: bool) -> Result<bool, ServerError> {
         let _writes = self.writes.write().await;
-        let mut guard = self.state.write().await;
+        let mut guard = self.write_state().await;
         if self.space != 0 && self.events.is_shared() {
             // Another process may have stored entries (a join) since.
             self.sync_locked(&mut guard).await?;
@@ -775,15 +788,38 @@ impl CommunityService {
     fn track(&self, state: &Community, effect: &Effect) {
         self.rehold(state);
         let mut views = self.views.write().expect("views lock");
+        let views = &mut *views;
         let now = now_seconds();
-        for (group, before) in views.observe(state, effect, true) {
+        let behind = views.observe(state, effect, true);
+        // A group ends with its last channel, and its name may be given again.
+        views
+            .waiting
+            .retain(|&group, _| views.groups.group(group).is_some());
+        for (group, before) in behind {
             let Some(g) = views.groups.group(group) else {
                 continue;
             };
             let Some(readers) = views.groups.readers(&views.tracker, group) else {
                 continue;
             };
-            let ranked = self.rank(state, group, &g.channels, readers, before.as_ref(), now);
+            let waiting = views.waiting.entry(group).or_default();
+            waiting.retain(|device, _| readers.devices.contains_key(device));
+            if let Some(before) = &before {
+                for device in readers.devices.keys() {
+                    if !before.devices.contains_key(device) {
+                        waiting.insert(*device, state.head_sequence);
+                    }
+                }
+            }
+            let ranked = self.rank(
+                state,
+                group,
+                &g.channels,
+                readers,
+                before.as_ref(),
+                waiting,
+                now,
+            );
             // Every process derives this from the log itself, ranking the
             // devices connected to it.
             self.events.send_here(Outgoing::to_readers(
@@ -802,6 +838,10 @@ impl CommunityService {
     /// Up to [`RANKED`] devices connected to this process that can commit
     /// a change to `group`: readers before (`before`; None: none could) and
     /// after, allowed to send in one of its channels, in committer order.
+    /// Those still `waiting` to be put in the group come last: they are
+    /// readers by the log alone, and one ranked first would leave everyone
+    /// else waiting for it.
+    #[allow(clippy::too_many_arguments)]
     fn rank(
         &self,
         state: &Community,
@@ -809,12 +849,13 @@ impl CommunityService {
         channels: &std::collections::BTreeSet<Id>,
         readers: &Readers,
         before: Option<&Readers>,
+        waiting: &std::collections::BTreeMap<PublicKey, u64>,
         now: u64,
     ) -> Vec<Vec<u8>> {
         // A group whose channels no one read before (a new channel's) may
         // be started by any of its readers.
         let before = before.unwrap_or(readers);
-        let mut candidates: Vec<([u8; 32], PublicKey, PublicKey)> = readers
+        let mut candidates: Vec<((bool, [u8; 32]), PublicKey, PublicKey)> = readers
             .devices
             .iter()
             .filter(|(device, owner)| before.devices.get(device) == Some(owner))
@@ -822,7 +863,7 @@ impl CommunityService {
             .map(|(device, owner)| {
                 let order =
                     comvoip_core::encryption::committer_order(group, state.head_sequence, device);
-                (order, *device, *owner)
+                ((waiting.contains_key(device), order), *device, *owner)
             })
             .collect();
         candidates.sort_unstable();
@@ -838,6 +879,15 @@ impl CommunityService {
             .take(RANKED)
             .map(|(_, device, _)| device.to_vec())
             .collect()
+    }
+
+    /// A commit made at log sequence `head` is stored for `group`: the
+    /// readers of then are in it.
+    pub fn committed(&self, group: Id, head: u64) {
+        let mut views = self.views.write().expect("views lock");
+        if let Some(waiting) = views.waiting.get_mut(&group) {
+            waiting.retain(|_, since| *since > head);
+        }
     }
 
     /// Tells the readers of each channel `device` may read that it can be
@@ -864,7 +914,9 @@ impl CommunityService {
             if readers.devices.contains_key(device) {
                 let mut others = readers.clone();
                 others.devices.remove(device);
-                let ranked = self.rank(state, group, &g.channels, &others, None, now);
+                let none = Default::default();
+                let waiting = views.waiting.get(&group).unwrap_or(&none);
+                let ranked = self.rank(state, group, &g.channels, &others, None, waiting, now);
                 self.events.send(Outgoing::to_readers(
                     self.space,
                     readers,
@@ -920,7 +972,7 @@ impl CommunityService {
     /// still exists, as read for many spaces at once.
     pub async fn sync_to(&self, stored: Option<u64>, exists: bool) -> Result<(), ServerError> {
         if !exists {
-            let _guard = self.state.write().await;
+            let _guard = self.write_state().await;
             self.deleted
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
@@ -929,7 +981,7 @@ impl CommunityService {
         if stored == head {
             return Ok(());
         }
-        let mut guard = self.state.write().await;
+        let mut guard = self.write_state().await;
         self.sync_locked(&mut guard).await
     }
 
@@ -1023,7 +1075,7 @@ impl CommunityService {
     /// Marks this space deleted once what was stored for it is gone (a
     /// replica dropped), so a request still holding it finds it gone.
     pub async fn forget(&self) {
-        let _guard = self.state.write().await;
+        let _guard = self.write_state().await;
         self.purged
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.deleted
@@ -1661,6 +1713,20 @@ impl CommunityService {
 
     /// Whether `identity` is a member, and not held out
     /// ([`CommunityService::keep_lost_side`]).
+    /// The state, to be written; [`Self::written`] counts it.
+    async fn write_state(&self) -> tokio::sync::RwLockWriteGuard<'_, Option<Community>> {
+        let guard = self.state.write().await;
+        self.written
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        guard
+    }
+
+    /// How often the state was taken to be written: while it is the same,
+    /// [`Self::is_member`] answers as it did, also for a member held out.
+    pub fn written(&self) -> u64 {
+        self.written.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
         let guard = self.state.read().await;
         guard.as_ref().is_some_and(|c| c.is_member(identity)) && !self.held_out(identity)
@@ -1928,7 +1994,7 @@ impl CommunityService {
             Some(Change::HubMove(_)) => Some(self.writes.write().await),
             _ => None,
         };
-        let mut guard = self.state.write().await;
+        let mut guard = self.write_state().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone().into());
         }
@@ -2196,7 +2262,7 @@ impl CommunityService {
     ) -> Result<pb::EntryAccepted, Failure> {
         // As for a move: every write past its check lands first.
         let _moving = self.writes.write().await;
-        let mut guard = self.state.write().await;
+        let mut guard = self.write_state().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone().into());
         }
@@ -2291,7 +2357,7 @@ impl CommunityService {
     /// False, changing nothing, where it doesn't build on the head now.
     pub async fn take_moved_away(&self, signed: &Signed) -> Result<bool, Failure> {
         let _moving = self.writes.write().await;
-        let mut guard = self.state.write().await;
+        let mut guard = self.write_state().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone().into());
         }

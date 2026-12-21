@@ -617,6 +617,18 @@ fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure
         .map_err(Failure::limited)
 }
 
+/// Whether `identity` is that of an account here that an invite, the
+/// setup link or a move made: one made by open sign-up costs no more than
+/// waiting, and counts once it is a member, as anyone does.
+pub async fn is_here(pool: &PgPool, identity: &PublicKey) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1 AND NOT open_signup)",
+    )
+    .bind(identity.as_bytes().as_slice())
+    .fetch_one(pool)
+    .await
+}
+
 /// Open sign-ups, counted once a name is found free, so trying taken names
 /// costs nothing. Invites, the setup link and moves never count.
 struct OpenSignUps {
@@ -1234,13 +1246,15 @@ async fn create_account(
         1
     } else {
         sqlx::query(
-        "INSERT INTO home_accounts (name, identity_key, user_handle, opaque_record) VALUES ($1, $2, $3, $4)
+        "INSERT INTO home_accounts (name, identity_key, user_handle, opaque_record, open_signup)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT DO NOTHING",
     )
     .bind(name)
     .bind(document.identity_key.as_bytes().as_slice())
     .bind(user_handle.as_bytes().as_slice())
     .bind(opaque_record)
+    .bind(matches!(admitted, Admitted::Open))
     .execute(&mut *tx)
     .await?
     .rows_affected()

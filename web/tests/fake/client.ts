@@ -213,6 +213,7 @@ const screen: Screen = {
   signIn: null,
   notice: null,
   halted: null,
+  joinWaits: null,
   banner: null,
   failures: 0,
   reports: null,

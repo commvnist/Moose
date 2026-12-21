@@ -919,6 +919,10 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
             alice_peer.step(deadline).await;
         }
         assert_eq!(alice_peer.engine.take_keep(), Keep::State);
+        assert!(
+            alice_peer.engine.take_names_moved(),
+            "names shown as before"
+        );
         alice_peer.text(general, "hello alice").await
     });
     assert_eq!(got.1.sender, owner.id());
@@ -1089,9 +1093,12 @@ async fn a_join_beaten_by_another_entry_is_signed_again_on_the_new_head() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
     let mut peer = Peer::of(&server, &alice, joining()).await;
-    peer.double.short_heads.set(1);
+    // As when ten others open the same link at once.
+    peer.double.short_heads.set(10);
     alongside(&mut owner_peer, peer.ready(general)).await;
     assert!(peer.engine.is_member());
+    // Sent each time with the same key packages, not with new ones.
+    assert!(packages_saved(&peer) <= 11);
     assert!(
         !peer
             .events
@@ -1101,11 +1108,11 @@ async fn a_join_beaten_by_another_entry_is_signed_again_on_the_new_head() {
 }
 
 #[tokio::test]
-async fn a_join_beaten_twice_is_refused_rather_than_retried_forever() {
+async fn a_join_always_beaten_is_refused_rather_than_retried_forever() {
     let (server, _owner, _owner_peer, _) = set_up().await;
     let alice = Person::new();
     let mut peer = Peer::of(&server, &alice, joining()).await;
-    peer.double.short_heads.set(2);
+    peer.double.short_heads.set(usize::MAX);
     let Event::AdmissionRefused { message } = peer
         .until(|e| matches!(e, Event::AdmissionRefused { .. }))
         .await
@@ -5808,14 +5815,14 @@ async fn an_only_member_changing_keys_goes_on_in_a_group_of_its_own_and_keeps_it
 }
 
 #[tokio::test]
-async fn a_key_change_beaten_twice_says_to_change_keys_again() {
+async fn a_key_change_always_beaten_says_to_change_keys_again() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;
     let (keys, statement) = changed_keys(&alice);
     let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
-    moved.double.short_heads.set(2);
+    moved.double.short_heads.set(usize::MAX);
     let Event::AdmissionRefused { message } = moved
         .until(|e| matches!(e, Event::AdmissionRefused { .. }))
         .await

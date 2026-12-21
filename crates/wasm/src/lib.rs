@@ -1055,6 +1055,19 @@ pub struct Session {
     /// Names from the log (see [`manage::add_names`]), and how many
     /// entries they cover, read on from there as the log grows.
     names: std::cell::RefCell<(usize, manage::Names)>,
+    /// Asked for something since the last [`Session::take`] that may change
+    /// what [`Session::view`] gives, perhaps with no event.
+    changed: bool,
+}
+
+impl Session {
+    /// The engine, for a call that may change what [`Session::view`] gives.
+    /// Sending, reading back and what arrives use the engine itself: they
+    /// come with each message, and what they change has an event.
+    fn changing(&mut self) -> &mut Engine {
+        self.changed = true;
+        &mut self.engine
+    }
 }
 
 #[wasm_bindgen]
@@ -1096,19 +1109,19 @@ impl Session {
     /// Makes this space 0 session sign in only, for conversations on its
     /// connection, once its server's community moved to another hub.
     pub fn sign_in_only(&mut self) {
-        self.engine.sign_in_only();
+        self.changing().sign_in_only();
     }
 
     /// Opens this session's space on its connection (see
     /// [`Session::in_space`]); its answer signs it in.
     pub fn open_space(&mut self, now_ms: f64) {
-        self.engine.open_space(now_ms as u64);
+        self.changing().open_space(now_ms as u64);
     }
 
     /// Asks the server for an empty space for a conversation of `kind`
     /// ("direct" or "group"); a `spaceCreated` event names it.
     pub fn create_space(&mut self, kind: &str, now_ms: f64) -> Result<(), JsError> {
-        self.engine
+        self.changing()
             .create_space(inbox::space_kind(kind)?, now_ms as u64);
         Ok(())
     }
@@ -1130,7 +1143,7 @@ impl Session {
         let root: [u8; 32] = unb64(root)?
             .try_into()
             .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
-        self.engine.ask_move(from, space, root, now_ms as u64);
+        self.changing().ask_move(from, space, root, now_ms as u64);
         Ok(())
     }
 
@@ -1153,7 +1166,9 @@ impl Session {
         } else {
             pb::MoveReason::Manual
         };
-        Ok(self.engine.move_hub(domain, space, reason, now_ms as u64))
+        Ok(self
+            .changing()
+            .move_hub(domain, space, reason, now_ms as u64))
     }
 
     /// Whether this device is due to share its round trips with this
@@ -1167,7 +1182,7 @@ impl Session {
     /// (only they can read them).
     pub fn measure(&mut self, round_trips: &str, now_ms: f64) -> Result<(), JsError> {
         let round_trips: Vec<(String, u32)> = serde_json::from_str(round_trips).map_err(err)?;
-        self.engine.measure(&round_trips, now_ms as u64);
+        self.changing().measure(&round_trips, now_ms as u64);
         Ok(())
     }
 
@@ -1211,7 +1226,7 @@ impl Session {
     /// failover to the copy, after which a `moved` event follows to it.
     /// False when not reading a copy as a member, or too soon.
     pub fn fail_over(&mut self, since_ms: f64, now_ms: f64) -> bool {
-        self.engine.fail_over(since_ms as u64, now_ms as u64)
+        self.changing().fail_over(since_ms as u64, now_ms as u64)
     }
 
     /// While reading a copy of this conversation because its hub has been
@@ -1220,7 +1235,7 @@ impl Session {
     /// failover elsewhere to carry. False when not reading a copy as a
     /// member, or too soon.
     pub fn leave_report(&mut self, since_ms: f64, now_ms: f64) -> bool {
-        self.engine.leave_report(since_ms as u64, now_ms as u64)
+        self.changing().leave_report(since_ms as u64, now_ms as u64)
     }
 
     /// Follows this conversation to the hub its log names (a `moved`
@@ -1230,7 +1245,7 @@ impl Session {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.engine.move_to(domain, space).map_err(err)
+        self.changing().move_to(domain, space).map_err(err)
     }
 
     /// Asks this server (a space 0 session) to keep a replica of the
@@ -1250,7 +1265,8 @@ impl Session {
         let root: [u8; 32] = unb64(root)?
             .try_into()
             .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
-        self.engine.ask_replica(from, space, root, now_ms as u64);
+        self.changing()
+            .ask_replica(from, space, root, now_ms as u64);
         Ok(())
     }
 
@@ -1261,7 +1277,7 @@ impl Session {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.engine.read_at(domain, space).map_err(err)
+        self.changing().read_at(domain, space).map_err(err)
     }
 
     /// Reaches this conversation's hub through this device's home
@@ -1272,20 +1288,20 @@ impl Session {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.engine.relay_through(domain, space).map_err(err)
+        self.changing().relay_through(domain, space).map_err(err)
     }
 
     /// Stops reading a replica, or relaying through the home: send this
     /// session's frames on the connection it was on, then open it on its
     /// hub's connection. False when neither.
     pub fn back_to_hub(&mut self) -> bool {
-        self.engine.back_to_hub()
+        self.changing().back_to_hub()
     }
 
     /// Signs the change that turns copies of this conversation on its
     /// members' homes on or off.
     pub fn set_replicas_on_homes(&mut self, on: bool, now_ms: f64) -> bool {
-        self.engine.set_replicas_on_homes(on, now_ms as u64)
+        self.changing().set_replicas_on_homes(on, now_ms as u64)
     }
 
     /// Signs the change that adds `add` to the servers keeping copies of
@@ -1296,7 +1312,7 @@ impl Session {
         remove: Vec<String>,
         now_ms: f64,
     ) -> bool {
-        self.engine
+        self.changing()
             .set_replica_servers(&add, &remove, now_ms as u64)
     }
 
@@ -1340,6 +1356,7 @@ impl Session {
         Ok(Self {
             engine,
             names: Default::default(),
+            changed: false,
         })
     }
 
@@ -1348,6 +1365,7 @@ impl Session {
         Ok(Self {
             engine: Engine::restore(state, server).map_err(err)?,
             names: Default::default(),
+            changed: false,
         })
     }
 
@@ -1372,7 +1390,7 @@ impl Session {
     /// while its setup isn't yet seen done: once caught up, it adds the
     /// channels and invites the log lacks (see [`Engine::resume_setup`]).
     pub fn resume_setup(&mut self, intent: &str) -> Result<(), JsError> {
-        self.engine.resume_setup(intent_of(intent)?.0);
+        self.changing().resume_setup(intent_of(intent)?.0);
         Ok(())
     }
 
@@ -1459,7 +1477,7 @@ impl Session {
 
     /// The connection closed; call before using a new one.
     pub fn disconnected(&mut self) {
-        self.engine.disconnected();
+        self.changing().disconnected();
     }
 
     /// Whether this space's log lists this device: until it does, the
@@ -1479,7 +1497,8 @@ impl Session {
             "none" => pb::WakeLevel::None,
             _ => return Err(JsError::new("level is all, mentions or none")),
         };
-        self.engine.set_wake(unb64(token)?, level, now_ms as u64);
+        self.changing()
+            .set_wake(unb64(token)?, level, now_ms as u64);
         Ok(())
     }
 
@@ -1528,7 +1547,7 @@ impl Session {
 
     /// Whether this app relays webhook posts it may relay (on by default).
     pub fn set_relaying(&mut self, on: bool, now_ms: f64) {
-        self.engine.set_relaying(on, now_ms as u64);
+        self.changing().set_relaying(on, now_ms as u64);
     }
 
     /// As send_text, with uploaded files: `attachments` is a JSON array
@@ -1580,7 +1599,7 @@ impl Session {
         let list: Vec<Value> =
             serde_json::from_str(pins).map_err(|_| JsError::new("pins are a JSON array"))?;
         let pins = list.iter().map(thread_ref).collect::<Result<Vec<_>, _>>()?;
-        self.engine.set_pins(channel as Id, pins, now_ms as u64);
+        self.changing().set_pins(channel as Id, pins, now_ms as u64);
         Ok(())
     }
 
@@ -1787,7 +1806,8 @@ impl Session {
     /// home or read from it: pushed to this server and carried into its
     /// log. An older one, or one no longer listing this device, is ignored.
     pub fn set_document(&mut self, document: &str, now_ms: f64) -> Result<(), JsError> {
-        self.engine.set_document(signed(document)?, now_ms as u64);
+        self.changing()
+            .set_document(signed(document)?, now_ms as u64);
         Ok(())
     }
 
@@ -1795,14 +1815,14 @@ impl Session {
     /// `profile`), sent sealed in its next text in each channel; empty for
     /// a session on the identity itself.
     pub fn set_member_profile(&mut self, profile: &str) -> Result<(), JsError> {
-        self.engine.set_member_profile(unb64(profile)?);
+        self.changing().set_member_profile(unb64(profile)?);
         Ok(())
     }
 
     /// The profile key (unpadded base64url, 32 bytes) sent with each text
     /// from now on; empty to send none.
     pub fn set_profile_key(&mut self, key: &str) -> Result<(), JsError> {
-        self.engine.set_profile_key(unb64(key)?);
+        self.changing().set_profile_key(unb64(key)?);
         Ok(())
     }
 
@@ -1811,7 +1831,7 @@ impl Session {
     /// follows, or a `callTicket` to redeem at the server the call is
     /// held on, then `callKeys` events as its group moves.
     pub fn join_call(&mut self, channel: f64, via: &str, now_ms: f64) {
-        self.engine.join_call(channel as Id, via, now_ms as u64);
+        self.changing().join_call(channel as Id, via, now_ms as u64);
     }
 
     /// LiveKit's participants in the call's room, as the JSON array of
@@ -1828,13 +1848,13 @@ impl Session {
             .iter()
             .filter_map(|i| PublicKey::from_bytes(&unb64(i).ok()?).ok())
             .collect();
-        self.engine
+        self.changing()
             .call_room(channel as Id, &devices, now_ms as u64);
         Ok(())
     }
 
     pub fn leave_call(&mut self, channel: f64, now_ms: f64) {
-        self.engine.leave_call(channel as Id, now_ms as u64);
+        self.changing().leave_call(channel as Id, now_ms as u64);
     }
 
     /// Asks for a change to the community, as JSON (see
@@ -1848,7 +1868,7 @@ impl Session {
             (Some("approve"), Some(c)) => manage::approval(c, &action)?,
             _ => manage::change_of(&action)?,
         };
-        self.engine.change(change, now_ms as u64);
+        self.changing().change(change, now_ms as u64);
         Ok(())
     }
 
@@ -1862,7 +1882,7 @@ impl Session {
             "harmful" => pb::ReportReason::Harmful,
             _ => pb::ReportReason::Other,
         };
-        self.engine
+        self.changing()
             .report(channel as Id, id as u64, reason, comment, now_ms as u64);
     }
 
@@ -1880,12 +1900,12 @@ impl Session {
     /// Asks again for the open reports this device holds, for a moderator:
     /// a `reports` event follows.
     pub fn fetch_reports(&mut self) {
-        self.engine.fetch_reports(true);
+        self.changing().fetch_reports(true);
     }
 
     /// Closes report `id` for every moderator.
     pub fn close_report(&mut self, id: f64, now_ms: f64) {
-        self.engine.close_report(id as u64, now_ms as u64);
+        self.changing().close_report(id as u64, now_ms as u64);
     }
 
     /// Creates an invite that lapses after `hours` (0: never) and allows
@@ -1933,7 +1953,7 @@ impl Session {
                 ..Default::default()
             },
         );
-        if !self.engine.change(change, now_ms as u64) {
+        if !self.changing().change(change, now_ms as u64) {
             return Err(JsError::new("The invite couldn't be made."));
         }
         Ok(b64(&code))
@@ -1954,7 +1974,7 @@ impl Session {
                     code_hash: hash.to_vec(),
                 },
             );
-            self.engine.change(change, now_ms as u64)
+            self.changing().change(change, now_ms as u64)
         })
     }
 
@@ -1968,7 +1988,7 @@ impl Session {
     /// What the engine has for the app since the last call: an object
     /// Sends texts sealed where the server allows (decision record 0006).
     pub fn set_sealed_sending(&mut self, on: bool) {
-        self.engine.set_sealed_sending(on);
+        self.changing().set_sealed_sending(on);
     }
 
     /// The server has no sealed path: request `id` and later texts go
@@ -1987,8 +2007,9 @@ impl Session {
     /// POST to the server's `/v1/sealed` (the answer's body goes to
     /// [`Session::receive`]; a failed post to [`Session::sealed_unposted`]),
     /// `events` a JSON string (see [`event_json`]), `save` whether the state
-    /// holds something to keep even with nothing to send, and `logMoved`
-    /// whether an entry joined the log.
+    /// holds something to keep even with nothing to send, `logMoved`
+    /// whether an entry joined the log, and `viewMoved` whether
+    /// [`Session::view`] may give something else with no event to tell.
     pub fn take(&mut self) -> Result<js_sys::Object, JsError> {
         let (frames, events) = self.engine.take();
         let log_moved = self.engine.take_log_moved();
@@ -2039,7 +2060,17 @@ impl Session {
             .map_err(|_| JsError::new("queued"))?;
         js_sys::Reflect::set(&out, &"logMoved".into(), &log_moved.into())
             .map_err(|_| JsError::new("logMoved"))?;
+        let view_moved = self.engine.take_names_moved() | std::mem::take(&mut self.changed);
+        js_sys::Reflect::set(&out, &"viewMoved".into(), &view_moved.into())
+            .map_err(|_| JsError::new("viewMoved"))?;
         Ok(out)
+    }
+
+    /// Whether what [`Session::view`] gives may have changed since the
+    /// last [`Session::take`], with what that would tell of it still here:
+    /// a view made before is then not shown again.
+    pub fn view_pending(&self) -> bool {
+        self.changed || self.engine.view_may_have_moved()
     }
 
     pub fn snapshot(&self) -> Vec<u8> {
@@ -2088,7 +2119,7 @@ impl Session {
             .into_iter()
             .map(|(channel, keys)| Ok((channel, inherited_keys(&keys)?)))
             .collect::<Result<_, JsError>>()?;
-        self.engine.inherit_keys(keys);
+        self.changing().inherit_keys(keys);
         Ok(())
     }
 
