@@ -3663,8 +3663,9 @@ fn a_rotation_naming_a_member_or_ban_is_refused_though_old_logs_holding_one_repl
 fn a_dispute_names_no_key_once_used_here_though_old_logs_holding_one_replay() {
     let (owner, alice, bob) = (Person::new(), Person::new(), Person::new());
     let (carol, dave, erin) = (Person::new(), Person::new(), Person::new());
+    let frank = Person::new();
     let mut log = Log::found(&owner);
-    for person in [&alice, &bob, &carol, &dave, &erin] {
+    for person in [&alice, &bob, &carol, &dave, &erin, &frank] {
         log.admit(&owner, person);
     }
     let replace_recovery = |log: &mut Log, p: &Person| {
@@ -3696,6 +3697,15 @@ fn a_dispute_names_no_key_once_used_here_though_old_logs_holding_one_replay() {
         Effect::IdentityDisputed(erin.id())
     );
     assert!(log.state.disputed.contains_key(&unheld));
+    // Frank changed keys, then left; a bot was added, then removed.
+    let franks = SigningKey::generate();
+    let statement = sign_rotation(&frank.recovery, frank.id(), franks.public(), log.time);
+    log.try_key(&franks, rotate(statement, frank.document_by(&franks, 1)))
+        .unwrap();
+    log.try_key(&franks, PbChange::Leave(pb::Leave {})).unwrap();
+    let bot = BotKeys::new();
+    log.by(&owner, add_bot(&bot, Vec::new()));
+    log.by(&owner, remove_bot(&bot));
 
     // Alice's own dispute, by the recovery key she replaced.
     replace_recovery(&mut log, &alice);
@@ -3706,7 +3716,13 @@ fn a_dispute_names_no_key_once_used_here_though_old_logs_holding_one_replay() {
     let refused = Err(EntryError::Invalid(
         "a dispute names no key that was ever used here",
     ));
-    for named in [bob.id(), dave.id(), unheld] {
+    for named in [
+        bob.id(),
+        dave.id(),
+        unheld,
+        franks.public(),
+        bot.person.id(),
+    ] {
         let entry = naming(&mut log, &alice, named);
         assert_eq!(log.state.check_new(&entry), refused, "{named:?}");
         assert_eq!(log.state.check_vouched(&entry, &carol.id()), refused);
