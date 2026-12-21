@@ -386,6 +386,13 @@ async fn a_hub_takes_from_a_home_only_its_members_fresh_signed_requests() {
             "CLOCK",
         ),
         (
+            "dated ten minutes from now",
+            b,
+            signed(A, space, now() + 600),
+            bob_document.clone(),
+            "CLOCK",
+        ),
+        (
             "relayed by a server that isn't Bob's home",
             c,
             signed(A, space, now()),

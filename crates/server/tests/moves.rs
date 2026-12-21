@@ -591,6 +591,45 @@ async fn a_copy_past_the_servers_bounds_is_refused() {
     assert_eq!((copies, kept), (0, 0));
 }
 
+/// A copy whose old hub lists more groups than a conversation may have is
+/// given up, however little else it holds.
+#[tokio::test]
+async fn a_copy_of_too_many_groups_is_given_up() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    sqlx::query(
+        "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
+         SELECT $1, 1, n, 1, n FROM generate_series(1, 200001) n",
+    )
+    .bind(chat.space as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let state = ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        let complete: Option<bool> =
+            sqlx::query_scalar("SELECT copied_at IS NOT NULL FROM spaces WHERE id = $1")
+                .bind(state.space as i64)
+                .fetch_optional(&b.pool)
+                .await
+                .unwrap();
+        match complete {
+            None => return,
+            Some(complete) => assert!(!complete, "the copy was completed"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the copy wasn't given up within 60 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A copy whose log, within the entries a copy may have, is larger than
 /// a copier holds in memory: refused, with why, before any of it is kept.
 #[tokio::test]

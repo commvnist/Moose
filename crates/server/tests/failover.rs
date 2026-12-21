@@ -992,17 +992,21 @@ async fn a_home_answers_whether_it_reaches_a_hub_only_to_another_members_home() 
 /// home b.example's space `space`: signed by a member, carrying only his
 /// own report, and taken by no server.
 fn bobs_failover_on(log: &[Signed], base: usize, bob: &Person, space: u64) -> Signed {
+    failover_at(log, base, bob, space, now())
+}
+
+/// As [`bobs_failover_on`], signed by any member, at `at`.
+fn failover_at(log: &[Signed], base: usize, signer: &Person, space: u64, at: u64) -> Signed {
     let state = Community::replay(&log[..=base]).unwrap();
-    let at = now();
     let report = sign_reachability(
-        &bob.identity,
+        &signer.identity,
         &state,
         &Host::parse(A).unwrap(),
         at - FAILOVER_AFTER_SECONDS,
         at,
     );
     sign_entry(
-        &bob.identity,
+        &signer.identity,
         base as u64 + 1,
         Some(entry_hash(&log[base])),
         at,
@@ -1895,6 +1899,26 @@ async fn a_failover_notice_from_a_server_the_log_never_named_reads_no_log() {
     assert_eq!(tell_from(c, A, notice).await, 404);
 }
 
+/// Nor is a failover taken from a server the log names only since the entry
+/// the failover builds on.
+#[tokio::test]
+async fn a_failover_from_a_server_named_only_since_its_split_is_refused() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let log = chat.at_a_alice.entries().await.unwrap();
+    // Entry 1 made the channel; Bob, at home at b, joined later.
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: chat.space,
+        space: 4242,
+        entry: Some(failover_at(&log, 1, &chat.alice, 4242, now())),
+        messages_through: 0,
+        superseded: None,
+    };
+    assert_eq!(tell_from(b, A, notice).await, 404);
+}
+
 /// A notice that can't be noted as sent holds up none of the others due.
 #[tokio::test]
 async fn one_failover_notice_that_fails_holds_up_no_other() {
@@ -1932,4 +1956,26 @@ async fn one_failover_notice_that_fails_holds_up_no_other() {
         left.is_empty()
     })
     .await;
+}
+
+/// A hub takes no failover dated past what a device's clock may be ahead:
+/// contact and writes since would count as before it.
+#[tokio::test]
+async fn a_hub_takes_no_failover_signed_in_its_future() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let log = chat.at_a_alice.entries().await.unwrap();
+    let head = log.len() - 1;
+    let failover = failover_at(&log, head, &chat.bob, 4242, now() + 600);
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: chat.space,
+        space: 4242,
+        entry: Some(failover),
+        messages_through: 0,
+        superseded: None,
+    };
+    tell_from(b, A, notice).await;
+    assert_eq!(log_head(a, chat.space).await as usize, head);
 }
