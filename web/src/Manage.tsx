@@ -1118,23 +1118,24 @@ function grantsOf(channels: number[]) {
   return channels.map((channel) => ({ channel, permissions: BOT_GRANT }));
 }
 
-/// A form that adds to a list stays open until what it sent is there
-/// (`count` grows), so a refusal (`failures` grows) leaves it as it was,
-/// with what was typed in it, under the server's reason.
-function useSent(count: number, failures: number) {
-  const [sent, setSent] = useState<{ count: number; failures: number; done: () => void } | null>(null);
+/// A form that adds to a list stays open until the item it sent, by `key`,
+/// is there (`isThere`), so a refusal (`failures` grows) leaves it as it
+/// was, with what was typed in it, under the server's reason. `stop` ends
+/// the wait, as Cancel does: offline, what was sent goes once back online.
+function useSent(failures: number, isThere: (key: string) => boolean) {
+  const [sent, setSent] = useState<{ key: string; failures: number; done: () => void } | null>(null);
+  const there = sent !== null && isThere(sent.key);
   useEffect(() => {
     if (!sent) return;
-    if (failures > sent.failures) setSent(null);
-    else if (count > sent.count) {
+    if (there) {
       setSent(null);
       sent.done();
-    }
-  }, [sent, count, failures]);
+    } else if (failures > sent.failures) setSent(null);
+  }, [sent, there, failures]);
   return {
     waiting: sent !== null,
-    sent: (done: () => void) => setSent({ count, failures, done }),
-    failed: () => setSent(null),
+    sent: (key: string, done: () => void) => setSent({ key, failures, done }),
+    stop: () => setSent(null),
   };
 }
 
@@ -1146,7 +1147,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
   const [channels, setChannels] = useState<number[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [editChannels, setEditChannels] = useState<number[]>([]);
-  const adding = useSent(bots.length, screen.failures);
+  const adding = useSent(screen.failures, (id) => bots.some((b) => b.id === id || b.identity === id));
   const name = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
   return (
     <div className="stack">
@@ -1220,14 +1221,15 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
                 return;
               }
               if (adding.waiting) return;
-              adding.sent(() => {
+              setProblem(null);
+              adding.sent(card.id, () => {
                 setCode("");
                 setCard(null);
                 setChannels([]);
                 close();
               });
               act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) }).catch((err: Error) => {
-                adding.failed();
+                adding.stop();
                 setProblem(err.message);
               });
             }}
@@ -1261,7 +1263,11 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
           action={card ? `Add ${card.name}` : "Read card"}
           disabled={!code.trim() || (card !== null && channels.length === 0)}
           busy={adding.waiting && "Adding…"}
-          onCancel={close}
+          stops
+          onCancel={() => {
+            adding.stop();
+            close();
+          }}
         />
       </form>
         )}
@@ -1299,13 +1305,16 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
     const made = tokens.find((t) => t.hash === w.tokenHash);
     return made ? `${originOf(screen.host)}/v1/hooks/${w.id}/${made.token}` : null;
   };
-  const issue = async (action: (token: string) => Action) => {
+  /// `made` learns the token's hash before the action goes.
+  const issue = async (action: (token: string) => Action, made?: (hash: string) => void) => {
     const token = newToken();
     const hash = await tokenHash(token);
     setTokens((t) => [...t, { hash, token }]);
+    made?.(hash);
     await act(client, action(token));
   };
-  const creating = useSent(community.webhooks.length, screen.failures);
+  const creating = useSent(screen.failures, (hash) => community.webhooks.some((w) => w.tokenHash === hash));
+  const [problem, setProblem] = useState<string | null>(null);
   const channelName = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
   return (
     <div className="stack">
@@ -1374,17 +1383,24 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
               e.preventDefault();
               const trimmed = name.trim();
               if (!trimmed || !channel || creating.waiting) return;
-              creating.sent(() => {
-                setName("");
-                close();
+              setProblem(null);
+              issue(
+                (token) => ({
+                  kind: "createWebhook",
+                  channel,
+                  name: trimmed,
+                  token,
+                  ...(relay ? { relayBot: relay } : {}),
+                }),
+                (hash) =>
+                  creating.sent(hash, () => {
+                    setName("");
+                    close();
+                  }),
+              ).catch((err: Error) => {
+                creating.stop();
+                setProblem(err.message);
               });
-              issue((token) => ({
-                kind: "createWebhook",
-                channel,
-                name: trimmed,
-                token,
-                ...(relay ? { relayBot: relay } : {}),
-              })).catch(creating.failed);
             }}
           >
             <h4 className="dialog-section">New webhook</h4>
@@ -1415,7 +1431,18 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
                 </select>
               </label>
         )}
-        <FormEnd action="Create webhook" disabled={!name.trim() || !channel} busy={creating.waiting && "Creating…"} onCancel={close} />
+        {problem && <Notice kind="error">{problem}</Notice>}
+        <FormEnd
+          action="Create webhook"
+          disabled={!name.trim() || !channel}
+          busy={creating.waiting && "Creating…"}
+          stops
+          onCancel={() => {
+            creating.stop();
+            setProblem(null);
+            close();
+          }}
+        />
       </form>
         )}
       </Add>

@@ -7885,8 +7885,20 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await page.getByRole("button", { name: "Add Weather" }).click();
     await expect(page.getByRole("list", { name: "Bots" })).toContainText("#general", { timeout: 30_000 });
 
-    // And a webhook for #general, whose URL is shown once.
+    // A webhook asked for offline waits for the connection; its form can
+    // still be put away, and the webhook is made once back online.
     await page.getByRole("button", { name: "Webhooks", exact: true }).click();
+    await context.setOffline(true);
+    await page.getByRole("button", { name: "New webhook…" }).click();
+    await page.getByLabel("Webhook name").fill("Nightly");
+    await page.getByRole("button", { name: "Create webhook" }).click();
+    await expect(page.getByRole("button", { name: "Creating…" })).toBeVisible();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByLabel("Webhook name")).toHaveCount(0);
+    await context.setOffline(false);
+    await expect(page.getByLabel("URL of Nightly")).toBeVisible({ timeout: 30_000 });
+
+    // And a webhook for #general, whose URL is shown once.
     await page.getByRole("button", { name: "New webhook…" }).click();
     await page.getByLabel("Webhook name").fill("Deploys");
     await page.getByRole("button", { name: "Create webhook" }).click();
