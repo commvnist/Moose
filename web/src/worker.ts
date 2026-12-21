@@ -1300,9 +1300,14 @@ function afterOwn(c: Conn, session: Session) {
   showEach(session, events, (events) => handle(c, events));
 }
 
-/// The engines on `c`: its own, and its conversations'.
+/// The engines on `c`: its own, and its conversations'. Its own community,
+/// handed over to be read from a copy with none read yet (`onItsOwn`), is
+/// left out: it is in the same space as `c`'s own engine, so it would
+/// answer the server's sign-in a second time, and it signs in again once
+/// handed back (`returnCommunity`).
 function sessionsOf(c: Conn): Session[] {
-  return [c.session, ...[...c.spaces.values()].map((s) => s.session)].filter((s) => s !== null);
+  const spaces = [...c.spaces.values()].filter((s) => !onItsOwn(c, s));
+  return [c.session, ...spaces.map((s) => s.session)].filter((s) => s !== null);
 }
 
 /// The place `s` is known by in what is saved: a community's is its host.

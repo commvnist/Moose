@@ -1027,7 +1027,17 @@ test("a community whose server is back before a copy is found goes on there", as
   // Back while the copy's server is still being reached: the connection,
   // which only signed in, is made anew for the community.
   const before = await connections(app, HOME);
+  // Only the connection's own engine answers its server there: the
+  // community's, waiting for a copy, would sign in a second time.
+  await app.worker.evaluate((home) => {
+    const g = globalThis as any;
+    const engine = g.inside.conns.get(home).community.session;
+    const receive = engine.receive;
+    g.communityHeard = 0;
+    engine.receive = (...args: unknown[]) => (g.communityHeard++, receive(...args));
+  }, HOME);
   await says(app, HOME, signedIn);
+  expect(await app.worker.evaluate(() => (globalThis as any).communityHeard)).toBe(0);
   await expect.poll(() => connections(app, HOME)).toBe(before + 1);
   await says(app, HOME, signedIn);
   // Nothing needs the copy's server now.
