@@ -25,7 +25,7 @@ use crate::identity::RecoveryKey;
 use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
 use crate::sealed_box;
 
-const RECOVERY_LABEL: &[u8] = b"comvoip.v1 vault-wrap recovery";
+const RECOVERY_LABEL: &[u8] = b"moose.v1 vault-wrap recovery";
 
 /// OPAQUE as RFC 9807 defines it, on Ristretto255 with SHA-512, the 3DH key
 /// exchange and Argon2id (the crate's defaults: 19 MiB, 2 passes) to
@@ -118,7 +118,7 @@ impl VaultKey {
     /// Wraps this key under a passkey's PRF output, for the credential
     /// `credential_id`.
     pub fn wrap_for_passkey(&self, prf_output: &[u8], credential_id: &[u8]) -> Vec<u8> {
-        let kek = derive(prf_output, b"comvoip.v1 vault-wrap passkey");
+        let kek = derive(prf_output, b"moose.v1 vault-wrap passkey");
         seal(&kek, credential_id, self.0.as_ref())
     }
 
@@ -127,18 +127,18 @@ impl VaultKey {
         credential_id: &[u8],
         wrapped: &[u8],
     ) -> Result<Self, VaultError> {
-        let kek = derive(prf_output, b"comvoip.v1 vault-wrap passkey");
+        let kek = derive(prf_output, b"moose.v1 vault-wrap passkey");
         Self::from_opened(open(&kek, credential_id, wrapped)?)
     }
 
     /// Wraps this key under the export key of an OPAQUE registration or login.
     pub fn wrap_for_password(&self, export_key: &[u8]) -> Vec<u8> {
-        let kek = derive(export_key, b"comvoip.v1 vault-wrap password");
+        let kek = derive(export_key, b"moose.v1 vault-wrap password");
         seal(&kek, b"password", self.0.as_ref())
     }
 
     pub fn unwrap_with_password(export_key: &[u8], wrapped: &[u8]) -> Result<Self, VaultError> {
-        let kek = derive(export_key, b"comvoip.v1 vault-wrap password");
+        let kek = derive(export_key, b"moose.v1 vault-wrap password");
         Self::from_opened(open(&kek, b"password", wrapped)?)
     }
 

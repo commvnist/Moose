@@ -94,11 +94,11 @@ impl RecoveryKey {
     }
 
     pub fn signing_key(&self) -> SigningKey {
-        SigningKey::from_seed(&self.derive(b"comvoip.v1 recovery sign"))
+        SigningKey::from_seed(&self.derive(b"moose.v1 recovery sign"))
     }
 
     pub fn seal_secret(&self) -> SealSecret {
-        SealSecret::from(*self.derive(b"comvoip.v1 recovery seal"))
+        SealSecret::from(*self.derive(b"moose.v1 recovery seal"))
     }
 
     pub fn public(&self) -> RecoveryPublic {

@@ -9,7 +9,7 @@ package comvoip.v1;
 import "comvoip/v1/community.proto";
 import "comvoip/v1/identity.proto";
 
-// Signed by the sender's identity key (context "comvoip.v1 inbox-item").
+// Signed by the sender's identity key (context "moose.v1 inbox-item").
 message InboxItem {
   // 16 random bytes, kept across retries so the server stores one item.
   bytes id = 1;

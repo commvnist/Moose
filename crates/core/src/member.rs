@@ -27,8 +27,8 @@ use crate::sealed_box;
 /// no server is home to a member key.
 pub const MEMBER_DOMAIN: &str = "member.invalid";
 
-const DEVICE_LABEL: &[u8] = b"comvoip.v1 member-device";
-const RECOVERY_LABEL: &[u8] = b"comvoip.v1 member-recovery";
+const DEVICE_LABEL: &[u8] = b"moose.v1 member-device";
+const RECOVERY_LABEL: &[u8] = b"moose.v1 member-recovery";
 
 /// A member key and its member recovery key, both random.
 pub struct MemberKeys {

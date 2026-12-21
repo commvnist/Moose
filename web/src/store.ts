@@ -519,9 +519,9 @@ export class WrongUnlock extends Error {}
 /// How long a locked device stays open without input, unless changed.
 export const IDLE_MINUTES = 60;
 
-const KEK_INFO = new TextEncoder().encode("comvoip.v1 device-lock kek");
-const AUTH_INFO = new TextEncoder().encode("comvoip.v1 device-lock auth");
-const SHARE_PLACE = "comvoip.v1 device-lock share";
+const KEK_INFO = new TextEncoder().encode("moose.v1 device-lock kek");
+const AUTH_INFO = new TextEncoder().encode("moose.v1 device-lock auth");
+const SHARE_PLACE = "moose.v1 device-lock share";
 /// Each way's `auth`, sealed under the storage key, so a change made
 /// after unlocking with one way can store them all with a new share.
 const AUTHS = "lock-auths@2";
@@ -535,7 +535,7 @@ type Auths = { pin?: KeptAuth; passkey?: KeptAuth; seen?: { id: string; failures
 function keptFor(kept: KeptAuth | undefined, way: PinWay | PasskeyWay): kept is KeptAuth {
   return !!kept && kept.salt.length === way.salt.length && kept.salt.every((b, i) => b === way.salt[i]);
 }
-const WRAP_PLACE = "comvoip.v1 device-lock wrap";
+const WRAP_PLACE = "moose.v1 device-lock wrap";
 /// Kept messages sealed again per transaction while re-keying.
 const REKEY_BATCH = 500;
 

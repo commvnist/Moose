@@ -361,7 +361,7 @@ message HubMove {
   repeated Signed reachability = 5; // FAILOVER only: Reachability reports
 }
 
-// Signed by a member's identity key (purpose comvoip.v1 reachability):
+// Signed by a member's identity key (purpose moose.v1 reachability):
 // from `since` to `at` (Unix seconds) neither this member's devices nor
 // their home reached the conversation's hub `hub`. A failover takes it only
 // when the two are 15 minutes or more apart and `at` is within the hour
@@ -419,7 +419,7 @@ message Attestation {
 }
 
 // A bot's own description of itself, signed by its identity key (purpose
-// comvoip.v1 bot-card): what an admin pastes to add it. Only the bot can
+// moose.v1 bot-card): what an admin pastes to add it. Only the bot can
 // make one, so an admin adds exactly the keys the bot holds.
 message BotCard {
   Signed identity_document = 1;

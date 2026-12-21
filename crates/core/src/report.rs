@@ -18,8 +18,8 @@ use crate::encryption::{EncryptionError, VerifiedSealed, verify_sealed};
 use crate::keys::{PublicKey, Purpose, SigningKey};
 use crate::sealed_box;
 
-const SEAL_INFO: &[u8] = b"comvoip.v1 report seal";
-const LABEL: &[u8] = b"comvoip.v1 report";
+const SEAL_INFO: &[u8] = b"moose.v1 report seal";
+const LABEL: &[u8] = b"moose.v1 report";
 /// The longest comment a report carries, in characters.
 pub const MAX_COMMENT: usize = 1000;
 /// The most moderator devices one report is sealed to.

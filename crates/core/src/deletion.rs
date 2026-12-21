@@ -21,7 +21,7 @@ pub const MAX_DELETIONS: usize = 50;
 /// What deletes the message with ref `reference`, sent by `identity`.
 pub fn secret(identity: &SigningKey, reference: &[u8; 16]) -> [u8; 32] {
     let seed = Zeroizing::new(identity.to_seed());
-    let mut info = b"comvoip.v1 delete-secret".to_vec();
+    let mut info = b"moose.v1 delete-secret".to_vec();
     info.extend_from_slice(reference);
     let mut out = [0u8; 32];
     Hkdf::<Sha256>::new(None, seed.as_ref())
@@ -33,7 +33,7 @@ pub fn secret(identity: &SigningKey, reference: &[u8; 16]) -> [u8; 32] {
 /// What a message is stored with, for `secret` to delete it.
 pub fn tag(secret: &[u8]) -> [u8; 32] {
     Sha256::new()
-        .chain_update(b"comvoip.v1 delete-tag")
+        .chain_update(b"moose.v1 delete-tag")
         .chain_update(secret)
         .finalize()
         .into()
@@ -52,7 +52,7 @@ mod tests {
         let hex: String = made.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "6e045d6bb58e17b55d254a44f7b9a9e1203018f5ebd169fb78e9fbf5ca726849"
+            "9b20e2931509d9741629f849dcb179c840f7c9573df4d797ef5960db4d8b65ef"
         );
         assert_ne!(made, tag(&secret(&ana, &[3; 16])));
         let bo = SigningKey::from_seed(&[4; 32]);

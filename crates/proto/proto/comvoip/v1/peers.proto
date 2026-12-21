@@ -102,7 +102,7 @@ message PeerMessage {
   bool control = 7;
   // As the hub holds it, empty when the sender chose none. For a sealed
   // message since 0.7, the first 16 bytes of
-  // SHA-256("comvoip.v1 sealed-send-id" || SendMessage.send_id || delete_tag).
+  // SHA-256("moose.v1 sealed-send-id" || SendMessage.send_id || delete_tag).
   bytes send_id = 8;
   uint64 thread = 50;       // the thread's root id, 0 for none (SendMessage.thread)
   bool pins = 51;           // a pin list (SendMessage.pins)

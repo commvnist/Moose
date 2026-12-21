@@ -354,7 +354,7 @@ pub(crate) fn uploader_of(secret: &[u8]) -> Result<[u8; 32], ApiError> {
         return Err(ApiError::malformed());
     }
     let mut h = Sha256::new();
-    h.update(b"comvoip.v1 attach-secret");
+    h.update(b"moose.v1 attach-secret");
     h.update(secret);
     Ok(h.finalize().into())
 }

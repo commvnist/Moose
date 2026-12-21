@@ -269,7 +269,7 @@ fn stored_send_id(sender_device: &[u8], m: &pb::SendMessage) -> Option<Vec<u8>> 
     if m.send_id.is_empty() {
         None
     } else if sender_device.is_empty() {
-        let mut hash = Sha256::new_with_prefix(b"comvoip.v1 sealed-send-id");
+        let mut hash = Sha256::new_with_prefix(b"moose.v1 sealed-send-id");
         hash.update(&m.send_id);
         hash.update(&m.delete_tag);
         Some(hash.finalize()[..16].to_vec())

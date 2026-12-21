@@ -11,7 +11,7 @@ use crate::community::Id;
 use crate::keys::PublicKey;
 use crate::sealed_box;
 
-const LABEL: &[u8] = b"comvoip.v1 bot command";
+const LABEL: &[u8] = b"moose.v1 bot command";
 
 /// The longest arguments a command carries, in bytes.
 pub const MAX_ARGS: usize = 2000;

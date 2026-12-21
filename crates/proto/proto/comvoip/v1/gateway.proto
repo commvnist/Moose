@@ -485,7 +485,7 @@ message SendMessage {
   // relay that webhook and the channel is its channel.
   uint64 webhook_post = 40;
   // What lets this message's sender, and nobody else, have the server
-  // delete it later: SHA-256("comvoip.v1 delete-tag" || secret), where
+  // delete it later: SHA-256("moose.v1 delete-tag" || secret), where
   // `secret` is made from the sender's identity key and the message's ref
   // (comvoip-core `deletion`), so any device of theirs can make it again.
   // It names no one and differs for every message. 32 bytes, or empty.
@@ -631,7 +631,7 @@ message GroupBehind {
   // to send in one of its channels), in the order they try: the first
   // commits at once, the one at index r once 10 s + 3 s × r pass with no
   // commit. A device not listed waits 10 s + 3 s × its rank by
-  // SHA-256("comvoip.v1 committer" || group || head || device key) among
+  // SHA-256("moose.v1 committer" || group || head || device key) among
   // the group's leaves, the same order this list follows.
   repeated bytes ranked = 4;
 }

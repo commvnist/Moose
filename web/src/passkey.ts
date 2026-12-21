@@ -3,7 +3,7 @@
 // A passkey's PRF output unlocks the account's vault. The salt is fixed, so
 // the same passkey gives the same output on every device it syncs to.
 
-const PRF_SALT = new TextEncoder().encode("comvoip.v1 vault prf salt 000001");
+const PRF_SALT = new TextEncoder().encode("moose.v1 vault prf salt 000001");
 
 function b64(bytes: ArrayBuffer | Uint8Array): string {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);

@@ -50,8 +50,8 @@ pub fn other_placeholder(current: &str) -> &'static str {
     }
 }
 
-const KEY_ID_LABEL: &[u8] = b"comvoip.v1 names-key";
-const DERIVE_LABEL: &[u8] = b"comvoip.v1 names-key derive";
+const KEY_ID_LABEL: &[u8] = b"moose.v1 names-key";
+const DERIVE_LABEL: &[u8] = b"moose.v1 names-key derive";
 const SALT: usize = 8;
 const CHECK: usize = 8;
 const NONCE: usize = 24;
@@ -123,15 +123,15 @@ pub enum Field {
 impl Field {
     fn label(self) -> &'static [u8] {
         match self {
-            Field::CommunityName => b"comvoip.v1 name community",
-            Field::CategoryName => b"comvoip.v1 name category",
-            Field::ChannelName => b"comvoip.v1 name channel",
-            Field::ChannelTopic => b"comvoip.v1 name topic",
-            Field::RoleName => b"comvoip.v1 name role",
-            Field::Nickname => b"comvoip.v1 name nickname",
-            Field::BanReason => b"comvoip.v1 name ban-reason",
-            Field::Reason => b"comvoip.v1 name reason",
-            Field::Profile => b"comvoip.v1 name profile",
+            Field::CommunityName => b"moose.v1 name community",
+            Field::CategoryName => b"moose.v1 name category",
+            Field::ChannelName => b"moose.v1 name channel",
+            Field::ChannelTopic => b"moose.v1 name topic",
+            Field::RoleName => b"moose.v1 name role",
+            Field::Nickname => b"moose.v1 name nickname",
+            Field::BanReason => b"moose.v1 name ban-reason",
+            Field::Reason => b"moose.v1 name reason",
+            Field::Profile => b"moose.v1 name profile",
         }
     }
 

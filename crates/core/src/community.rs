@@ -401,7 +401,7 @@ pub fn is_proven_code(code: &[u8]) -> bool {
 pub fn invite_code_key(code: &[u8]) -> SigningKey {
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     hkdf::Hkdf::<Sha256>::new(None, code)
-        .expand(b"comvoip.v1 invite code key", seed.as_mut())
+        .expand(b"moose.v1 invite code key", seed.as_mut())
         .expect("32 bytes is a valid HKDF length");
     SigningKey::from_seed(&seed)
 }

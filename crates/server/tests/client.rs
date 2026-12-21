@@ -10276,10 +10276,10 @@ async fn drained(peer: &mut Peer) {
 /// hashed with no tag, and no tag kept.
 async fn as_posted_untagged(server: &TestServer, send_id: [u8; 16]) {
     let changed = sqlx::query(
-        "UPDATE messages SET send_id = substring(sha256('comvoip.v1 sealed-send-id'::bytea || $1) FOR 16),
+        "UPDATE messages SET send_id = substring(sha256('moose.v1 sealed-send-id'::bytea || $1) FOR 16),
              delete_tag = NULL
          WHERE sender_device = ''
-           AND send_id = substring(sha256('comvoip.v1 sealed-send-id'::bytea || $1 || delete_tag) FOR 16)",
+           AND send_id = substring(sha256('moose.v1 sealed-send-id'::bytea || $1 || delete_tag) FOR 16)",
     )
     .bind(send_id.as_slice())
     .execute(&server.pool)
@@ -10341,7 +10341,7 @@ async fn a_text_an_older_app_posted_sealed_and_deleted_since_stays_deleted_after
             .await;
     as_posted_untagged(&server, id).await;
     let stored: i64 = sqlx::query_scalar(
-        "SELECT id FROM messages WHERE send_id = substring(sha256('comvoip.v1 sealed-send-id'::bytea || $1) FOR 16)",
+        "SELECT id FROM messages WHERE send_id = substring(sha256('moose.v1 sealed-send-id'::bytea || $1) FOR 16)",
     )
     .bind(id.as_slice())
     .fetch_one(&server.pool)
@@ -10368,7 +10368,7 @@ async fn a_text_an_older_app_posted_sealed_and_deleted_since_stays_deleted_after
 
 async fn stored_as(server: &TestServer, send_id: [u8; 16]) -> i64 {
     // A sealed one is stored under a hash of it and its deletion tag.
-    let sealed = "sha256('comvoip.v1 sealed-send-id'::bytea || $1 || coalesce(delete_tag, ''))";
+    let sealed = "sha256('moose.v1 sealed-send-id'::bytea || $1 || coalesce(delete_tag, ''))";
     let count =
         format!("SELECT count(*) FROM messages WHERE send_id IN ($1, substring({sealed} FOR 16))");
     sqlx::query_scalar(sqlx::AssertSqlSafe(count))

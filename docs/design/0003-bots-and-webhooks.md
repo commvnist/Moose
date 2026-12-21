@@ -83,7 +83,7 @@ Rules (core `community`, enforced identically by server and clients): `AddBot`/`
 
 ```proto
 message WebhookMark { uint64 webhook = 1; }
-message Command { bytes bot = 1; bytes sealed = 2; } // sealed: CommandBody, sealed box to the card's command_key, label "comvoip.v1 bot command"
+message Command { bytes bot = 1; bytes sealed = 2; } // sealed: CommandBody, sealed box to the card's command_key, label "moose.v1 bot command"
 message CommandBody { string name = 1; string args = 2; uint64 channel = 3; bytes sender = 4; }
 ```
 

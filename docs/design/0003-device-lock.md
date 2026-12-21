@@ -70,7 +70,7 @@ One lock per device, with one or two ways to unlock it: a passkey, a PIN, or bot
 
 - `K`, the storage key: AES-GCM 256, random. Seals the account record and every kept message, as the current key does. Held in memory non-extractable; made extractable only for the moment a lock change wraps it again, after R6's unlock.
 - The way's secret `w`: for a PIN, Argon2id(PIN, salt 16 random bytes, 64 MiB, 3 passes, 1 lane) → 32 bytes; for a passkey, its PRF output for a salt of 32 random bytes kept with the lock (never the vault's fixed salt, so the two outputs differ); for no lock (after one was turned off), none (see `device` below).
-- From `w`, by HKDF-SHA256 with no salt: `kek = HKDF(w, "comvoip.v1 device-lock kek")` (AES-GCM 256, non-extractable) and `auth = HKDF(w, "comvoip.v1 device-lock auth")` (32 bytes, sent to the home with remote wipe on).
+- From `w`, by HKDF-SHA256 with no salt: `kek = HKDF(w, "moose.v1 device-lock kek")` (AES-GCM 256, non-extractable) and `auth = HKDF(w, "moose.v1 device-lock auth")` (32 bytes, sent to the home with remote wipe on).
 - `share`: 32 random bytes the home keeps; imported as an AES-GCM 256 key.
 - The wrap: `inner = AES-GCM(kek, K raw)`; without remote wipe the wrap is `inner`, with it `AES-GCM(share, inner)`. The PIN way's wrap failing to open is the wrong-PIN signal when remote wipe is off.
 - The `device` way, for a lock turned off after it was on: a stored non-extractable AES-GCM key is `kek`, and `auth` is 32 random bytes kept beside it, so a copy still needs the home's share, which a removal deletes.
