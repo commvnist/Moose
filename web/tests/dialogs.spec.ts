@@ -274,6 +274,19 @@ test("a device signed out, removed or erased leaves no setting and no push subsc
   await gone("erased");
 });
 
+test("a setup link that no longer works is said at once, without the form", async ({ page }) => {
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `const answers = { init: { account: false }, setupLinkWorks: false };
+        onmessage = ({ data: { id, request } }) => postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });`,
+    }),
+  );
+  await page.goto("/claim#used");
+  await expect(page.getByRole("heading", { name: "This setup link doesn't work" })).toBeVisible();
+  await expect(page.getByLabel("Community name")).toHaveCount(0);
+});
+
 test("an error in one of the worker's jobs doesn't fail the others", async ({ page }) => {
   await open(page, { copies: { hub: "here.example", network: [], named: ["there.example"], revealing: 0, moveTo: ["there.example"] } });
   await page.getByRole("button", { name: "Community settings" }).click();

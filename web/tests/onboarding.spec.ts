@@ -1290,12 +1290,8 @@ test.describe.serial("a community from its setup link", () => {
   test("a used setup link is refused", async ({ browser }) => {
     const { page } = await person(browser);
     await page.goto(`${ORIGIN}/claim#not-the-token`);
-    await page.getByLabel("Community name").fill("Mine now");
-    await page.getByLabel("What should people call you?").fill("Mallory");
-    await page.getByRole("button", { name: "Use a passkey instead" }).click();
-    await page.getByRole("button", { name: "Create community" }).click();
-    await expect(page.getByRole("alert")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Book club" })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "This setup link doesn't work" })).toBeVisible();
+    await expect(page.getByLabel("Community name")).toHaveCount(0);
     await screen(page, "4b-used-setup-link");
   });
 

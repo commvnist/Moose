@@ -40,6 +40,8 @@ doesn't exist.
   fails is said too.
 - An error in one part of the app no longer makes everything else under
   way fail with "The app couldn't start".
+- A setup link that was used, replaced or copied wrong is said as soon as
+  it is opened, with what to do, instead of after the form is filled in.
 
 ## [0.8.0] - 2026-12-21
 

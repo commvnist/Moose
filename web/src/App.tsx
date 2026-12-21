@@ -958,6 +958,8 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           : { move: true };
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  // Whether the setup link still works; null until the server said.
+  const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
   const [displayName, setDisplayName] = useState("");
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
@@ -980,12 +982,25 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         })
         .catch((e: Error) => setPreviewError(e.message));
     }
+    if (route.page === "claim") {
+      client
+        .request<boolean>({ op: "setupLinkWorks", token: route.token })
+        .then(setLinkWorks, () => setLinkWorks(true));
+    }
     void passkeysLikely().then(setPasskeyOffered);
   }, [route]);
 
   const name = displayName.trim();
   const community = communityName.trim();
   const ready = moving !== null || (name.length > 0 && (!founding || community.length > 0));
+
+  /// Whether `error` says that the setup link was used or replaced since
+  /// it was checked; the page then says so.
+  function linkSpent(error: unknown): boolean {
+    const spent = founding && error instanceof WorkerError && error.code === "NOT_PERMITTED";
+    if (spent) setLinkWorks(false);
+    return spent;
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -1003,6 +1018,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         await client.request({ op: "passwordRegister", displayName: name, admission, password, ...extra });
         onDone();
       } catch (e) {
+        if (linkSpent(e)) return;
         setStage({ step: "password", reason: "" });
         setError((e as Error).message);
       }
@@ -1022,6 +1038,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
       await client.request({ op: "passkeyFinish", ...made });
       onDone();
     } catch (e) {
+      if (linkSpent(e)) return;
       if (e instanceof NoPrf) {
         setUsePassword(true);
         setPasskeyOffered(false);
@@ -1044,6 +1061,29 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         <p className="muted">{previewError}</p>
         {/* Said once: the server's reason may already say whom to ask. */}
         {!/\bask\b/i.test(previewError) && <p className="muted">Ask whoever sent it for a new link.</p>}
+      </Centered>
+    );
+  }
+
+  if (linkWorks === null) {
+    return (
+      <Centered>
+        <p className="muted">Checking the setup link…</p>
+      </Centered>
+    );
+  }
+  if (!linkWorks) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>This setup link doesn't work</h1>
+        <p className="muted">
+          It was used already, a newer one replaced it, or it wasn't copied whole. Whoever runs this server gets a new
+          one by running the install command again, as long as the server isn't set up.
+        </p>
+        <button className="primary" onClick={() => location.assign("/")}>
+          Go to {location.hostname}
+        </button>
       </Centered>
     );
   }

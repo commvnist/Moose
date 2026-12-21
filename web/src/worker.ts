@@ -10095,6 +10095,26 @@ async function signupOpen(): Promise<boolean> {
   }
 }
 
+/// Whether the setup link with `token` still works, asked by starting an
+/// account with it and leaving it there: a start uses nothing up, and the
+/// server forgets it after some minutes. True where the server doesn't say.
+async function setupLinkWorks(token: string): Promise<boolean> {
+  // Never used after: it only has to be of the right form.
+  const registration = new PasswordRegistration("setup");
+  try {
+    await api("/v1/account/password/register/start", {
+      name: "setup",
+      request: registration.request,
+      ...admissionBody({ claimToken: token }, "setup"),
+    });
+    return true;
+  } catch (error) {
+    return !(error instanceof Problem && error.code === "NOT_PERMITTED");
+  } finally {
+    registration.free();
+  }
+}
+
 // -- Moving home -------------------------------------------------------------
 
 /// On the new home's page: what the account's page handed over, and the
@@ -11692,6 +11712,8 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "signupOpen":
       return await signupOpen();
+    case "setupLinkWorks":
+      return await setupLinkWorks(request.token);
     case "followMove": {
       if (!saved) return null;
       const heard = saved.heardMove;
