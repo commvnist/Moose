@@ -310,6 +310,10 @@ pub struct Community {
     pub removed_bots: BTreeSet<PublicKey>,
     /// Every key that has been a member's here, a member's now included.
     pub been_members: BTreeSet<PublicKey>,
+    /// When the time-out ends of each person who went with one running:
+    /// they don't join again before ([`Community::check_new`]), unless a
+    /// ban was lifted since.
+    pub gone_timed_out: BTreeMap<PublicKey, u64>,
     /// Incoming webhooks, by the sequence of the entry that created each.
     pub webhooks: BTreeMap<Id, Webhook>,
     /// The hub the latest `HubMove` named; `None` while the space is on
@@ -585,6 +589,7 @@ impl Community {
             retired: BTreeSet::new(),
             removed_bots: BTreeSet::new(),
             been_members: BTreeSet::from([author]),
+            gone_timed_out: BTreeMap::new(),
             webhooks: BTreeMap::new(),
             hub: None,
             hub_moved_at: None,
@@ -888,7 +893,71 @@ impl Community {
             }
             _ => {}
         }
+        self.check_timeout(&author, entry.created_at, entry.change.as_ref())?;
         self.check_standing(&author, entry.change.as_ref())
+    }
+
+    /// Whether `member` is timed out at `time`; nobody holds the owner back.
+    fn held_back(&self, member: &PublicKey, time: u64) -> bool {
+        !self.acts_as_owner(member)
+            && self
+                .members
+                .get(member)
+                .is_some_and(|m| m.timeout_until > time)
+    }
+
+    /// Whether a time-out running at `time` keeps `author` from `change`: a
+    /// rule the replay doesn't know, as those of
+    /// [`Community::check_standing`]. Whoever went timed out joins again
+    /// only once it has ended. A member timed out makes no invite and uses no
+    /// permission over the community, the owner excepted; what they may still
+    /// sign is what any member may about themselves, and what keeps the log
+    /// or its copies going.
+    fn check_timeout(
+        &self,
+        author: &PublicKey,
+        time: u64,
+        change: Option<&PbChange>,
+    ) -> Result<(), EntryError> {
+        if let Some(PbChange::Join(_)) = change {
+            return if self.gone_timed_out.get(author) > Some(&time) {
+                Err(EntryError::Invalid(
+                    "a person timed out here joins again once the time-out ends",
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        if !self.held_back(author, time) {
+            return Ok(());
+        }
+        let theirs = match change {
+            Some(
+                PbChange::Leave(_)
+                | PbChange::UpdateIdentity(_)
+                | PbChange::RotateIdentity(_)
+                | PbChange::ChangeRecovery(_)
+                | PbChange::LostBranch(_)
+                // Judged by the permissions in its channel.
+                | PbChange::DeleteMessage(_),
+            )
+            | None => true,
+            // Any member's, in a conversation.
+            Some(PbChange::HubMove(_) | PbChange::ReplicaSet(_)) => self.is_conversation(),
+            Some(PbChange::SetNickname(c)) => c.member == author.as_bytes(),
+            Some(PbChange::RevokeInvite(c)) => Hash::try_from(c.code_hash.as_slice())
+                .ok()
+                .and_then(|hash| self.invites.get(&hash))
+                .is_some_and(|invite| invite.creator == *author),
+            _ => false,
+        };
+        if theirs {
+            Ok(())
+        } else {
+            Err(EntryError::Invalid(
+                "a member who is timed out can't do this until the time-out ends",
+            ))
+        }
     }
 
     /// Checks an entry made before and given back now (a server restored
@@ -901,6 +970,16 @@ impl Community {
     pub fn check_vouched(&self, signed: &Signed, voucher: &PublicKey) -> Result<(), EntryError> {
         let (entry, author) = open_entry(signed)?;
         let change = entry.change.as_ref();
+        self.check_timeout(&author, entry.created_at, change)
+            .or_else(|e| {
+                // Whoever may lift the time-out may let through what it holds
+                // back.
+                let lifts = *voucher != author
+                    && !self.held_back(voucher, entry.created_at)
+                    && self.require(voucher, Permissions::TIMEOUT_MEMBERS).is_ok()
+                    && self.require_above(voucher, &author).is_ok();
+                if lifts { Ok(()) } else { Err(e) }
+            })?;
         self.check_standing(&author, change).or_else(|e| {
             if *voucher == author {
                 return Err(e);
@@ -1746,6 +1825,7 @@ impl Community {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
                 self.been_members.insert(author);
+                self.gone_timed_out.remove(&author);
                 self.members.insert(
                     author,
                     Member {
@@ -1811,6 +1891,7 @@ impl Community {
                     .remove(&member)
                     .ok_or(EntryError::NotFound("ban"))?;
                 self.sealed_ban_reasons.remove(&member);
+                self.gone_timed_out.remove(&member);
                 Ok(Effect::None)
             }
             PbChange::Timeout(c) => {
@@ -2248,7 +2329,7 @@ impl Community {
                         self.sealed_ban_reasons.insert(*key, sealed.clone());
                     }
                 }
-                if self.members.remove(key).is_some() && *key == self.owner {
+                if self.remove_member(key).is_some() && *key == self.owner {
                     self.pass_ownership();
                 }
                 continue;
@@ -2306,6 +2387,15 @@ impl Community {
                 narrowed(&mut here.overwrites, &was.overwrites, &now.overwrites);
             }
         }
+    }
+
+    /// Takes `who` out of the members, noting a time-out that still runs.
+    fn remove_member(&mut self, who: &PublicKey) -> Option<Member> {
+        let gone = self.members.remove(who)?;
+        if gone.timeout_until > self.head_time {
+            self.gone_timed_out.insert(*who, gone.timeout_until);
+        }
+        Some(gone)
     }
 
     /// Ownership of a conversation its owner left passes to the member who
@@ -2401,7 +2491,7 @@ impl Community {
             m.roles.clear();
             m.identity = known;
         } else {
-            self.members.remove(&member);
+            self.remove_member(&member);
         }
         Effect::IdentityDisputed(member)
     }

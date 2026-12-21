@@ -15,6 +15,9 @@ doesn't exist.
   few seconds, also in large communities. A new device of someone who is
   already a member still waits up to a minute, and in a community of more
   than 64 devices until someone else is online.
+- **A time-out holds until it ends,** whether or not the person stays.
+  Someone timed out can't make invites, and a moderator who is timed out
+  can't moderate meanwhile. The owner still can.
 
 ## [0.8.0] - 2026-12-21
 

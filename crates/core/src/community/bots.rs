@@ -357,7 +357,7 @@ impl Community {
     /// Takes a member out, remembering a bot's identity so it cannot join
     /// as a person.
     pub(super) fn drop_member(&mut self, member: PublicKey, banned: bool) -> Effect {
-        if let Some(m) = self.members.remove(&member)
+        if let Some(m) = self.remove_member(&member)
             && m.bot.is_some()
         {
             self.removed_bots.insert(member);
