@@ -10,6 +10,8 @@ doesn't exist.
 
 ### Fixed
 
+- **On Android, an invite link in a message asks before it opens.** It used
+  to leave the page you were on, and end a call, at once.
 - **A link pasted into a message can't hold up the desktop app any more.**
   Some pages took it a long time to read for a preview, and windows and
   calls stood still meanwhile. Pages are now read quickly, apart from the

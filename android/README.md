@@ -21,7 +21,7 @@ link to Moose from another app. A `moose://chat.example/invite#…`
 (or `…/claim#…`) link from a browser or another app opens the app at
 that link too
 (`Routes.linkFromAppLink`); over a page of the app, such as a call, it
-asks before leaving it. Once a link has done its job, the app opens that
+asks before leaving it, as it does for an invite link in a message. Once a link has done its job, the app opens that
 server at each start. Long-press the app icon for "Servers and invites"
 to open another link or switch to another server you have an account on.
 

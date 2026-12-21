@@ -47,6 +47,18 @@ public class RoutesTest {
         assertFalse(Routes.mayNavigate("https://chat.example/v1/x", "https://chat.example/", SAVED));
     }
 
+    /** Going there ends a call, so a link in a message must not do it by itself. */
+    @Test
+    public void aLinkInTheOpenAppAsksFirstAndTheAppsOwnWayToAServerDoesNot() {
+        assertTrue(Routes.asksFirst(HOME, "https://b.example/invite#code"));
+        assertTrue(Routes.asksFirst(HOME, "https://chat.example/invite#code"));
+        assertTrue(Routes.asksFirst(HOME, "https://b.example/join?server=chat.example#code"));
+        assertFalse(Routes.asksFirst(HOME, HOME));
+        assertFalse(Routes.asksFirst("https://b.example/invite#code", "https://chat.example/join?server=b.example#code"));
+        assertFalse(Routes.asksFirst("https://b.example/invite#code", "https://c.example/invite#code"));
+        assertFalse(Routes.asksFirst(SETUP, "https://b.example/invite#code"));
+    }
+
     @Test
     public void theSetupPageOpensLinksAndSavedServersOnly() {
         assertTrue(Routes.mayNavigate(SETUP, "https://b.example/invite#code", SAVED));
