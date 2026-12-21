@@ -2,7 +2,7 @@
   "name": "comvoip-desktop",
   "productName": "ComVOIP",
   "desktopName": "comvoip.desktop",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "Moose for Windows, macOS and Linux",
   "homepage": "https://github.com/commvnist/ComVOIP",
   "license": "AGPL-3.0-or-later",

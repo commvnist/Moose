@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
 ### Security
 
 - **It is much harder for one person or server to use up what a server
@@ -1689,6 +1691,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.7.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.7.0
 [0.6.2]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.2
 [0.6.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.1
 [0.6.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.0
