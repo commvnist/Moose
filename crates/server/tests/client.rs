@@ -5373,6 +5373,10 @@ async fn a_device_the_room_does_not_list_is_never_added() {
     )
     .await;
     both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
+    // Before they share one, each may make a group of its own and leave it
+    // for the other's, which empties only its own: what follows is what
+    // carol may not do to the group they share.
+    let shared = [owner_peer.events.len(), bob_peer.events.len()];
     let carol_device = carol_peer.device_key();
     // Past the wait to be added: carol, whom LiveKit doesn't list, never
     // replaces the group the others share.
@@ -5382,7 +5386,7 @@ async fn a_device_the_room_does_not_list_is_never_added() {
         alongside(&mut bob_peer, carol_peer.run_for(run)),
     )
     .await;
-    for peer in [&owner_peer, &bob_peer] {
+    for (peer, shared) in [(&owner_peer, shared[0]), (&bob_peer, shared[1])] {
         assert!(
             !peer
                 .events
@@ -5392,8 +5396,7 @@ async fn a_device_the_room_does_not_list_is_never_added() {
             "no key is ever given for a device outside the room"
         );
         assert!(
-            !peer
-                .events
+            !peer.events[shared..]
                 .iter()
                 .any(|e| matches!(e, Event::CallKeys { keys, .. } if keys.is_empty())),
             "the call's group was never replaced from under its members"
