@@ -385,6 +385,8 @@ impl Push {
             Ok(answer) => answer.status(),
             Err(e) => {
                 let host = url.host_str().unwrap_or_default();
+                // Not the address itself: it is the device's alone.
+                let e = e.without_url();
                 tracing::warn!(%session, %host, error = %e, "push service unreachable; push dropped");
                 return;
             }

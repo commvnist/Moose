@@ -13,6 +13,8 @@ doesn't exist.
 - **Another server's answer about notifications is read only as far as
   such an answer goes,** so a server someone runs can't use up this one's
   memory.
+- **A notification that fails no longer writes the device's push address
+  to the server's log.** The push service's host is still named.
 
 ## [0.8.0] - 2026-12-21
 
