@@ -3,12 +3,48 @@
 # checkout, and removes it again. Needs root (Docker, /etc/hosts) and
 # free ports 80, 443, 7881 and UDP 7882.
 #
+# It uses the names a real server has and deletes what is under them at its
+# end, so it runs only on a machine without a server or anything left of one.
+#
 # With MOOSE_TEST_OLD_INSTALL (an earlier release's install.sh, with its
 # compose.yaml, Caddyfile and livekit.yaml beside it) and
 # MOOSE_TEST_OLD_IMAGE (that release's image), it also installs that
 # release and updates it to this checkout with the earlier script.
 set -eu
 cd "$(dirname "$0")/.."
+
+# Nothing is set up or cleaned up before this. A Docker that doesn't answer
+# ends the script here too, rather than passing for one that holds nothing.
+containers="$(docker ps -aq --filter label=com.docker.compose.project=moose)"
+volumes="$(docker volume ls -q)"
+volumes="$(printf '%s\n' "$volumes" | grep '^moose_' || :)"
+found=""
+[ -z "$containers" ] || found="$found
+  Docker containers of the project moose"
+[ -z "$volumes" ] || found="$found
+  the Docker volumes $(printf '%s' "$volumes" | tr '\n' ' ')"
+[ ! -e /opt/moose ] || found="$found
+  the folder /opt/moose"
+for f in /usr/local/bin/moose /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service; do
+    ! grep -qs 'install\.sh' "$f" || found="$found
+  $f"
+done
+if [ -n "$found" ]; then
+    cat >&2 <<EOF
+This machine has a Moose server, or what is left of one:$found
+
+This test would delete that server, with its messages and files. Nothing was
+changed. Run it on a machine that never had a server.
+
+Only if you know that all of it is from an earlier run of this test that was
+cut off, clear it with these. On a server, they delete everything for good:
+  docker compose -p moose down -v
+  docker volume rm -f moose_postgres moose_media moose_caddy_data moose_caddy_config
+  rm -f /usr/local/bin/moose /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.*
+EOF
+    exit 1
+fi
+
 DOMAIN=chat.moose.test
 WORK="$(mktemp -d)"
 cleanup() {

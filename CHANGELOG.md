@@ -8,6 +8,12 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The install test (`scripts/install-test.sh`) stops on a machine that
+  has a Moose server,** before it changes anything. It used to delete that
+  server's data when it cleaned up after itself.
+
 ## [0.8.0] - 2026-12-21
 
 This release finishes the change of name: everything that still carried
