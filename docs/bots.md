@@ -37,9 +37,9 @@ comvoip-bot init --name Weather          # its keys, in ./comvoip-bot
 comvoip-bot card --command "weather: Today's forecast"
 ```
 
-`card` prints a code. In the community, an admin with Manage Server opens
-**Community settings > Bots**, pastes the code, presses **Read card**,
-picks the channels and presses **Add** with the bot's name. Then run it:
+`card` prints a code. In the community, an admin with "Manage community"
+opens **Community settings > Bots**, presses **Add bot…**, pastes the code,
+presses **Read card**, picks the channels and presses **Add** with the bot's name. Then run it:
 
 ```sh
 comvoip-bot run --server chat.example.com
@@ -52,9 +52,10 @@ anything that changes it, so the bot can be stopped at any moment.
 
 The bot hands on what is said in a channel from when it first reads
 there. Messages sent while it was stopped are handed on when it starts
-again (the newest 50 in each channel). A message handed on just before
-the bot was killed may come again after the restart: its `id` tells
-repeats apart.
+again: the newest 50 in each channel, without replies in threads. A
+message counts as handed on once its line is printed and, with
+`--forward`, once its POST has landed or was given up. A bot stopped before
+that hands it on again when it starts: its `id` tells repeats apart.
 
 A bot runs at the server it was started with and doesn't follow a
 community that moves to another server: once it moved, what the bot sends
@@ -86,7 +87,7 @@ then waiting twice as long each time, up to 30 seconds.
 
 ## Webhooks
 
-A member with Manage Channels and Send Messages in a channel opens
+A member with Manage channels and Send messages in a channel opens
 **Community settings > Webhooks**, names the webhook and picks its channel,
 and copies its URL, which is shown only then. Anyone with the URL can
 post:
@@ -98,16 +99,17 @@ curl -X POST -H 'content-type: application/json' \
 
 Slack's `{"text": "..."}` works too. The server answers 204 when it took
 the post, 400 for an empty or malformed body or one over 4,000
-characters, 404 for an unknown webhook or a wrong token, 413 for a body
-over 16 KiB, 410 once the community moved to another server (webhooks
-don't follow a move; posts still waiting then are deleted after a day),
-and 429 (with `Retry-After`) past 10 posts in a burst or 30 a minute, or
-while 100 posts wait.
+characters, 404 for an unknown webhook, a wrong token or a webhook whose
+maker is banned, 413 for a body over 16 KiB, 410 once the community moved
+to another server (webhooks don't follow a move; posts still waiting then
+are deleted after a day), and 429 (with `Retry-After`) past 10 posts in a
+burst or 30 a minute, or while 100 posts wait.
 
 The post waits on the server, unencrypted, until a member's app that may
 send in the channel is online and encrypts it into the channel, shown
 under the webhook's name with "relayed by" that member. Name a bot as the
 webhook's encrypter instead, and only that bot relays it. A post nobody
 relays within a day is deleted. **New URL** replaces the URL (the old one
-stops working at once); **Delete** ends the webhook, and its waiting posts
-are deleted within the hour.
+stops working at once), and makes whoever chose it the webhook's maker, so
+it also starts one again that stopped with a ban; **Delete** ends the
+webhook, and its waiting posts are deleted within the hour.

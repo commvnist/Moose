@@ -155,8 +155,12 @@ pub struct Calls {
     livekit: Option<LiveKit>,
     /// Calls may be held on other servers (`COMVOIP_FEDERATED_CALLS`).
     federated: bool,
+    /// Who a crashed LiveKit still lists.
+    pub crashed: crate::crashed_calls::Crashed,
     rechecks: tokio::sync::mpsc::Sender<Recheck>,
     waiting: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Recheck>>>,
+    /// Whether LiveKit was out of reach when last checked (health.rs).
+    pub(crate) outage: crate::health::Outage,
 }
 
 struct LiveKit {
@@ -190,13 +194,20 @@ impl Calls {
                     .build()
                     .expect("an HTTP client"),
             }),
+            crashed: Default::default(),
             rechecks,
             waiting: std::sync::Mutex::new(Some(waiting)),
+            outage: crate::health::Outage::default(),
         }
     }
 
     pub fn available(&self) -> bool {
         self.livekit.is_some()
+    }
+
+    /// Whether LiveKit answers, with the key and secret set here.
+    pub(crate) async fn check(&self) -> Result<(), CallError> {
+        self.api("ListRooms", None, json!({})).await.map(|_| ())
     }
 
     pub(crate) fn livekit_config(&self) -> Option<&LiveKitConfig> {
@@ -754,6 +765,9 @@ impl Calls {
         let now = crate::gateway::now_seconds();
         let mut kept = Vec::new();
         for value in listed["participants"].as_array().into_iter().flatten() {
+            if self.crashed.gone(&room, value) {
+                continue;
+            }
             let participant = read_participant(value);
             let permissions = match &participant {
                 Some(p) if community.is_member_device_of(&p.identity, &p.device).await => {
@@ -962,16 +976,20 @@ impl Calls {
                 }
             }
         });
+        let crashed = crate::crashed_calls::spawn(app.clone());
         let sweep = tokio::spawn(async move {
             let mut tick = tokio::time::interval(SWEEP_INTERVAL);
             loop {
                 tick.tick().await;
-                if let Err(e) = app.calls.sweep(&app).await {
+                // Where LiveKit doesn't answer, health.rs says so, once.
+                if let Err(e) = app.calls.sweep(&app).await
+                    && app.calls.check().await.is_ok()
+                {
                     tracing::warn!(error = %e, "reading calls from LiveKit failed; retrying in 5 minutes");
                 }
             }
         });
-        vec![recheck, settle, sweep]
+        vec![recheck, settle, crashed, sweep]
     }
 }
 

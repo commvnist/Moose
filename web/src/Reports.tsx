@@ -1,0 +1,246 @@
+// Reporting a message to a community's moderators, and what they do with
+// the reports. The engine sealed each to their devices and checked the
+// message it carries; the server keeps a report from who wrote the message.
+
+import { useEffect, useState } from "react";
+import { client } from "./session";
+import { full, time } from "./dates";
+import { act, can, memberWith, type Community } from "./Manage";
+import { P } from "./permissions";
+import { RemoveDialog, TimeoutDialog, deleting } from "./Moderate";
+import { ask } from "./ui/ask";
+import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice, Told } from "./ui/Notice";
+import type { ChatMessage, Member, Report, ReportReason, Screen } from "./protocol";
+
+const REASONS: [ReportReason, string][] = [
+  ["spam", "Spam"],
+  ["harassment", "Harassment"],
+  ["harmful", "Harmful or illegal"],
+  ["other", "Something else"],
+];
+const reasonOf = (r: Report) => REASONS.find(([v]) => v === r.reason)?.[1] ?? "Something else";
+
+export function ReportDialog({ message, name, onClose }: { message: ChatMessage; name: string; onClose: () => void }) {
+  const [reason, setReason] = useState<ReportReason>("spam");
+  const [comment, setComment] = useState("");
+  return (
+    <Dialog title="Report message" onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void client.request({ op: "report", channel: message.channel, id: message.id, reason, comment: comment.trim() });
+          onClose();
+        }}
+      >
+        <blockquote className="reported">
+          <strong>{name}</strong>
+          {message.title && <p className="report-title">{message.title}</p>}
+          <p>{message.text || "(files only)"}</p>
+        </blockquote>
+        <p className="muted">
+          Moderators will see this message and your reason, but not who reported it. This server's operator can see that you
+          filed a report, but not which one. A moderator who wrote the message doesn't get the report, unless the one
+          reporting uses an older version of the app.
+        </p>
+        <fieldset className="choice stack">
+          <legend>Reason</legend>
+          {REASONS.map(([value, text]) => (
+            <label key={value}>
+              <input type="radio" name="report-reason" checked={reason === value} onChange={() => setReason(value)} /> {text}
+            </label>
+          ))}
+        </fieldset>
+        <label>
+          <span>Anything moderators should know (optional)</span>
+          <textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={3} maxLength={1000} />
+        </label>
+        <FormEnd action="Send report" onCancel={onClose} />
+      </form>
+    </Dialog>
+  );
+}
+
+/// The message a reported edit changes, where this device has it and its
+/// sender sent the edit too (as `editsMessage` checks); null when it
+/// doesn't, undefined when the report isn't of an edit.
+function editedBy(r: Report, screen: Screen): ChatMessage | null | undefined {
+  if (!r.edits || r.sender === null) return undefined;
+  const { id, ref } = r.edits;
+  const list = [...(screen.messages[r.channel] ?? []), ...(screen.loaded[r.channel] ?? [])];
+  return list.find((m) => m.id === id && m.ref === ref && m.sender === r.sender && id < r.message) ?? null;
+}
+
+/// Who a report is about, as they are named now, or were.
+function senderOf(r: Report, community: Community): string {
+  const m = memberWith(community, r.sender);
+  return m ? m.nickname || m.name : (r.senderName ?? "Someone");
+}
+
+/// The reports this moderator holds: those open, with what can be done
+/// about each, then those closed and by whom.
+export function ReportsDialog({
+  screen,
+  community,
+  onMember,
+  onClose,
+}: {
+  screen: Screen;
+  community: Community;
+  onMember: (id: string) => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    void client.request({ op: "fetchReports" });
+  }, []);
+  const { reports, closedReports } = screen;
+  const channelOf = (r: Report) => community.channels.find((c) => c.id === r.channel)?.name ?? "a deleted channel";
+  return (
+    <Dialog title="Reports" onClose={onClose} wide>
+      <div className="stack">
+        {reports === null ? (
+          <p className="muted">Loading reports…</p>
+        ) : reports.length === 0 ? (
+          <p className="muted">No open reports. When someone reports a message, it shows here, unless you wrote it.</p>
+        ) : (
+          <ul className="reports">
+            {reports.map((r) => (
+              <ReportItem
+                key={r.id}
+                screen={screen}
+                community={community}
+                report={r}
+                channel={channelOf(r)}
+                who={senderOf(r, community)}
+                sender={memberWith(community, r.sender)}
+                edited={editedBy(r, screen)}
+                onMember={onMember}
+              />
+            ))}
+          </ul>
+        )}
+        <Told notice={screen.notice} />
+        {closedReports.length > 0 && (
+          <section className="stack" aria-labelledby="closed-reports">
+            <h3 id="closed-reports" className="dialog-section">
+              Closed
+            </h3>
+            <ul className="plain closed-reports">
+              {closedReports.map((r) => {
+                const by = memberWith(community, r.closedBy);
+                return (
+                  <li key={r.id}>
+                    <p>
+                      <strong dir="auto">{senderOf(r, community)}</strong> <span dir="auto">{r.text || r.title || "(files only)"}</span>
+                    </p>
+                    <small className="muted">
+                      {reasonOf(r)} in #{channelOf(r)} · closed by {by ? by.nickname || by.name : (r.closedByName ?? "a moderator")},{" "}
+                      <time title={full(r.closedAt!)}>{time(r.closedAt!)}</time>
+                    </small>
+                  </li>
+                );
+              })}
+            </ul>
+            <p className="muted">A report is kept for 30 days from when it was sent.</p>
+          </section>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+function ReportItem({
+  screen,
+  community,
+  report,
+  channel,
+  who,
+  sender,
+  edited,
+  onMember,
+}: {
+  screen: Screen;
+  community: Community;
+  report: Report;
+  channel: string;
+  who: string;
+  /// Who wrote the message, while they are a member.
+  sender: Member | undefined;
+  /// The message a reported edit changes: deleted with it.
+  edited: ChatMessage | null | undefined;
+  onMember: (id: string) => void;
+}) {
+  const p = community.permissions;
+  const [timing, setTiming] = useState(false);
+  // Kept, as they leave the members before all of it is done.
+  const [removing, setRemoving] = useState<Member | null>(null);
+  const other = sender && !sender.owner && sender.id !== screen.view?.me;
+  const mayRemove = other && (can(p, P.kickMembers) || can(p, P.banMembers));
+  const mayTimeout = other && can(p, P.timeoutMembers);
+  const timedOut = sender && sender.timeoutUntil * 1000 > Date.now();
+  const close = () => client.request({ op: "closeReport", id: report.id });
+  return (
+    <li className="report">
+      <p className="muted">
+        {reasonOf(report)} in #{channel} · <time title={full(report.createdAt)}>{time(report.createdAt)}</time>
+      </p>
+      {report.problem ? (
+        <Notice kind="warning" still>This report's message couldn't be checked, so it isn't shown: {report.problem}.</Notice>
+      ) : (
+        <blockquote className="reported">
+          {sender ? (
+            <button type="button" className="link" aria-label={`Open profile of ${who}`} onClick={() => onMember(sender.id)}>
+              <strong dir="auto">{who}</strong>
+            </button>
+          ) : (
+            <>
+              <strong dir="auto">{who}</strong> <small className="muted">no longer here</small>
+            </>
+          )}
+          {report.title && <p className="report-title">{report.title}</p>}
+          <p dir="auto">{report.text || "(files only)"}</p>
+        </blockquote>
+      )}
+      {edited !== undefined && (
+        <p className="muted">
+          {edited
+            ? "This is an edit: deleting it deletes the message it changed too."
+            : "This is an edit of a message not loaded on this device: deleting it leaves that message. Open the channel or thread it was sent in to delete that too."}
+        </p>
+      )}
+      {report.comment && <p dir="auto">“{report.comment}”</p>}
+      {timedOut && <p className="muted">Timed out until {time(sender.timeoutUntil)}.</p>}
+      <div className="actions">
+        {!report.problem && (
+          <button
+            onClick={async () => {
+              if (!(await ask(deleting(who)))) return;
+              void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message });
+              if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id });
+            }}
+          >
+            Delete message
+          </button>
+        )}
+        {mayTimeout && !timedOut && <button onClick={() => setTiming(true)}>Time out…</button>}
+        {mayRemove && <button onClick={() => setRemoving(sender)}>{can(p, P.kickMembers) ? "Remove…" : "Ban…"}</button>}
+        <button onClick={() => void close()}>Close report</button>
+      </div>
+      {timing && sender && <TimeoutDialog client={client} member={sender} name={who} about={reasonOf(report)} onClose={() => setTiming(false)} />}
+      {removing && (
+        <RemoveDialog
+          client={client}
+          screen={screen}
+          community={community}
+          member={removing}
+          name={who}
+          about={reasonOf(report)}
+          report={close}
+          onClose={() => setRemoving(null)}
+        />
+      )}
+    </li>
+  );
+}

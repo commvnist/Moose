@@ -1,0 +1,159 @@
+/* Every size, space, corner, shadow, colour and time the interface uses
+   (docs/design/interface.md says when to use which). The web app loads this
+   file; the setup page and the desktop app's screen picker load copies of it
+   that `node web/scripts/styles.mjs --write` makes. `npm run check` fails on
+   a style that states a value of its own, and on a copy that differs. */
+
+:root {
+  /* Light and dark follow the system unless Settings › Appearance chose one:
+     each colour below names both, and `color-scheme` picks. */
+  color-scheme: light dark;
+
+  /* Grounds, from the page to what lies on it. */
+  --canvas: light-dark(#ffffff, #16161b);
+  --surface: light-dark(#f7f7fa, #1c1c23);
+  --sunken: light-dark(#efeff4, #111115);
+  --raised: light-dark(#ffffff, #212129);
+  --hover: light-dark(#ebebf1, #2a2a34);
+  --chosen: light-dark(#ececfd, #2a2a4a);
+  --scrim: light-dark(rgb(10 10 20 / 0.5), rgb(0 0 0 / 0.6));
+
+  /* Text, and lines: `line` divides, `control` draws what can be used. */
+  --text: light-dark(#1c1c24, #ececf1);
+  --muted: light-dark(#60606f, #a2a2b3);
+  --line: light-dark(#e4e4eb, #2f2f3a);
+  --control: light-dark(#858595, #73738a);
+
+  /* The one main action, focus, links. */
+  --accent: light-dark(#5b5bd6, #8b8bf3);
+  --accent-strong: light-dark(#4646c0, #a3a3f7);
+  --on-accent: light-dark(#ffffff, #16161b);
+  --ring: light-dark(rgb(91 91 214 / 0.3), rgb(139 139 243 / 0.35));
+
+  /* What a thing means. `on-` is the text on the fill of that name. */
+  --danger: light-dark(#b92f2f, #f28585);
+  --danger-strong: light-dark(#9c2424, #f59d9d);
+  --danger-soft: light-dark(#fdeeee, #3a1f22);
+  --on-danger: light-dark(#ffffff, #16161b);
+  --success: light-dark(#1f7a47, #5fd08d);
+  --success-strong: light-dark(#18663a, #79dba1);
+  --success-soft: light-dark(#e6f5ec, #1a3326);
+  --on-success: light-dark(#ffffff, #16161b);
+  --warning: light-dark(#805200, #e3b55b);
+  --warning-soft: light-dark(#fcf1d9, #33290f);
+  --alert: #c03535;
+  --on-alert: #ffffff;
+
+  /* Over pictures and video, whatever the theme. */
+  --stage: #000000;
+  --veil: rgb(0 0 0 / 0.6);
+  --on-veil: #ffffff;
+
+  /* A person without a picture: one of nine, all 5:1 or more under white. */
+  --avatar-0: #5b5bd6;
+  --avatar-1: #7a4fc0;
+  --avatar-2: #a8449b;
+  --avatar-3: #b8405e;
+  --avatar-4: #a8501f;
+  --avatar-5: #7d6410;
+  --avatar-6: #2f7a4c;
+  --avatar-7: #1f7482;
+  --avatar-8: #2f6bb3;
+  --on-avatar: #ffffff;
+
+
+  /* Type: a size with its line. The names give the job, not the number; the
+     root follows the browser's own text size, times the one chosen here. */
+  --text-scale: 1;
+  --font: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --text-xs: 0.75rem;
+  --line-xs: 1rem;
+  --text-sm: 0.8125rem;
+  --line-sm: 1.125rem;
+  --text-md: 0.9375rem;
+  --line-md: 1.375rem;
+  --text-lg: 1.0625rem;
+  --line-lg: 1.5rem;
+  --text-xl: 1.25rem;
+  --line-xl: 1.75rem;
+  --text-2xl: 1.5rem;
+  --line-2xl: 2rem;
+  --regular: 400;
+  --medium: 500;
+  --strong: 600;
+  --caps: 0.04em;
+
+  /* Space, named by its pixels at the standard text size: 2 to 8 within a
+     thing, 12 and 16 between things, 24 and up between sections. */
+  --space-2: 0.125rem;
+  --space-4: 0.25rem;
+  --space-8: 0.5rem;
+  --space-12: 0.75rem;
+  --space-16: 1rem;
+  --space-24: 1.5rem;
+  --space-32: 2rem;
+  --space-48: 3rem;
+
+  /* Corners: chips; buttons and fields; cards, dialogs and menus; round. */
+  --corner-6: 0.375rem;
+  --corner-8: 0.5rem;
+  --corner-12: 0.75rem;
+  --corner-full: 999px;
+
+  /* Heights of what is pressed: in rows; standard; touch and full cards. */
+  --height-28: 1.75rem;
+  --height-36: 2.25rem;
+  --height-44: 2.75rem;
+
+  --icon-16: 1rem;
+  --icon-20: 1.25rem;
+
+  --shadow-raised: 0 1px 2px light-dark(rgb(0 0 0 / 0.08), rgb(0 0 0 / 0.3));
+  --shadow-overlay: 0 12px 32px light-dark(rgb(0 0 0 / 0.18), rgb(0 0 0 / 0.5));
+
+  /* Motion: hover and press; menus; dialogs and panels. */
+  --motion-100: 100ms;
+  --motion-160: 160ms;
+  --motion-240: 240ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --press: 0.97;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-text="small"] {
+  --text-scale: 0.9;
+}
+
+:root[data-text="large"] {
+  --text-scale: 1.15;
+}
+
+:root[data-text="largest"] {
+  --text-scale: 1.35;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-100: 0ms;
+    --motion-160: 0ms;
+    --motion-240: 0ms;
+    --press: 1;
+  }
+}
+
+/* Text so large that a phone holds few words across: a finger doesn't grow
+   with it, so what is pressed stays at 44 pixels and leaves the words the
+   room. */
+@media (max-width: 17em) {
+  :root {
+    --height-44: 44px;
+  }
+}

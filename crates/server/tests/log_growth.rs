@@ -742,7 +742,11 @@ async fn what_one_process_took_counts_at_another() {
     };
     stored(14).await;
     let other = TestServer::start_on(server.pool.clone()).await;
-    let late = TestServer::start_on(server.pool.clone()).await;
+    // Its hourly upkeep, which begins at start, reads the log too: ended
+    // here, so it reads what is written below only where it says so.
+    let mut late = TestServer::start_on(server.pool.clone()).await;
+    late.stop.take().unwrap().send(()).unwrap();
+    let _ = (&mut late.task).await;
     let mut n = 0;
     while n < 300 && writer.write(&bob, nickname(&bob, n)).await.is_ok() {
         n += 1;

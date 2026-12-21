@@ -11,12 +11,14 @@ pub mod bus;
 pub mod calls;
 pub mod community;
 pub mod config;
+pub mod crashed_calls;
 pub mod db;
 pub mod delivery;
 pub mod device_lock;
 pub mod error;
 pub mod failover;
 pub mod gateway;
+pub mod health;
 pub mod identity;
 pub mod inbox;
 pub mod json;
@@ -34,10 +36,13 @@ pub mod push;
 pub mod relay;
 pub mod replicas;
 pub mod reports;
+pub mod requests;
 pub mod sealed;
 pub mod servers;
+pub mod shares;
 pub mod spaces;
 pub mod tickets;
+mod turns;
 pub mod web;
 pub mod webhooks;
 
@@ -165,6 +170,9 @@ impl Outgoing {
 
 /// Events a connection may fall behind by before it is closed to catch up.
 const EVENTS: usize = 1024;
+/// The server setting holding the secret that files kept beside another
+/// conversation's get their ids from ([`media::Media`]).
+const FILES_BESIDE: &str = "files_beside";
 
 /// Large replies at once: 16 of up to 16 MiB each.
 const LARGE_REPLIES: usize = 16;
@@ -194,10 +202,18 @@ pub struct App {
     /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
     /// more than 128 MiB.
     pub assembling: Arc<tokio::sync::Semaphore>,
-    /// Places for reading a large relayed request's body
-    /// (`relay::RELAY_BODIES`), apart from `assembling`, one per network
-    /// (`community::site`).
-    pub relay_bodies: Arc<Places<String>>,
+    /// The homes whose members were relayed here lately, and from where.
+    pub homes: Arc<relay::Homes>,
+    /// Relayed requests waiting for others' large replies to be sent, per
+    /// network they come from (`community::site`): each holds a place of
+    /// those under way (`requests::MOST`) meanwhile.
+    pub relay_waits: Arc<Places<String>>,
+    /// Moves whose new server is being asked whether its copy is ready, by
+    /// that server: it may take half a minute to answer.
+    pub move_checks: Arc<Places<comvoip_core::address::Host>>,
+    /// Relayed requests to join a call, by the home that relays them: each
+    /// waits for LiveKit, which may be down.
+    pub relay_joins: Arc<Places<comvoip_core::address::Host>>,
     /// The identities assembling a commit now: one each.
     pub assembling_by: std::sync::Mutex<std::collections::HashSet<comvoip_core::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
@@ -228,6 +244,9 @@ pub struct App {
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
+    /// Files asked for that aren't here, per client network: 2 a second,
+    /// 60 at once. Each is looked for in every copied conversation.
+    pub missing_files: Limiter<String>,
     /// Other servers' requests per sending network, before their
     /// signature is checked (which may read the sender's card).
     pub peer_ip_limits: Limiter<String>,
@@ -241,11 +260,18 @@ pub struct App {
     /// Posts to each incoming webhook.
     pub webhook_posts: Limiter<u64>,
 
+    /// The documents kept of people new here.
+    pub newcomers: identity::Newcomers,
+    /// The bytes held of what this server relays for its own people.
+    pub relay_room: relay::Room,
     /// Streams of conversations hosted here that members' homes hold open
     /// (relay.rs).
     pub relay_streams: std::sync::Mutex<relay::Streams>,
     /// Set once the server stops, so streams it serves (relay.rs) end.
     pub stopping: tokio::sync::watch::Sender<bool>,
+    /// Set once the hourly upkeep, which starts with the process, has run:
+    /// it deletes what nobody lists, also what a test is about to use.
+    pub swept: tokio::sync::watch::Sender<bool>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
     /// The link relay's limits and wake-ups.
@@ -262,6 +288,12 @@ pub struct App {
     pub peers: servers::Peers,
     /// Places for copying conversations moving here (moves.rs).
     pub copies: Arc<tokio::sync::Semaphore>,
+    /// Who holds those places.
+    pub copying: moves::CopyPlaces,
+    /// Places for what replicas here read from their hubs.
+    pub pulls: moves::Pulls,
+    /// The hubs replicas here wait for.
+    pub waited: replicas::Waited,
     /// The server network this server is in, if any.
     pub network: network::Network,
     /// Content-free pushes to this server's account's devices.
@@ -271,6 +303,8 @@ pub struct App {
     /// Reports other servers gave for each replica here, shared by the
     /// members gathering there (failover.rs).
     pub gathered: failover::Gathered,
+    /// Whether the last health check found that this process can't serve.
+    unable: health::Outage,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -305,6 +339,8 @@ pub async fn start(config: Config) -> Result<Started, ServerError> {
 }
 
 pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, ServerError> {
+    db::keep_domain(&pool, &config.domain).await?;
+    db::after_restore(&pool).await?;
     let (bus, events) = match &config.valkey_url {
         Some(url) => {
             // Processes that serve one community share its database, and
@@ -342,12 +378,18 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let network = network::Network::load(&pool, &config, &server).await?;
     let push = push::Push::load(&pool, &config).await?;
     let tokens = sealed::Tokens::load(&pool).await?;
+    // Kept from its first use on, so files stay found after the server's
+    // key changes; 0.6.1 made their ids from this same value.
+    let beside = db::settled(&pool, FILES_BESIDE, &server.secret(b"files beside")).await?;
+    let beside = beside
+        .try_into()
+        .map_err(|_| ServerError::Corrupt(format!("the setting {FILES_BESIDE} isn't 32 bytes")))?;
     let media = media::Media::open(
         pool.clone(),
         config.media_dir.clone(),
         config.max_file_mb,
         config.media_max_gb,
-        server.secret(b"files beside"),
+        beside,
     )
     .await?;
     let app = Arc::new(App {
@@ -359,7 +401,10 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
         open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
         assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
-        relay_bodies: Places::new(relay::RELAY_BODIES_PER_NETWORK, relay::RELAY_BODIES),
+        homes: Arc::default(),
+        relay_waits: Places::new(relay::WAITING_OF_ONE, relay::WAITING),
+        move_checks: Places::new(moves::CHECKS_AT_ONE, moves::CHECKS),
+        relay_joins: Places::new(relay::JOINS_OF_ONE, relay::JOINS),
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -372,14 +417,18 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
         device_lock_limits: Limiter::new(60.0 / 3600.0, 60.0),
         probe_limits: Limiter::new(2.0, 60.0),
+        missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
         relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
         webhook_posts: webhooks::post_limits(),
 
+        newcomers: identity::Newcomers::default(),
+        relay_room: relay::Room::default(),
         relay_streams: std::sync::Mutex::new(relay::Streams::default()),
         stopping: tokio::sync::watch::channel(false).0,
+        swept: tokio::sync::watch::channel(false).0,
         accounts,
         inbox: inbox::Limits::default(),
         link: link::Relay::default(),
@@ -389,16 +438,26 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         server,
         peers,
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
+        copying: moves::CopyPlaces::default(),
+        pulls: moves::Pulls::default(),
+        waited: replicas::Waited::default(),
         network,
         push,
         tokens,
         gathered: failover::Gathered::default(),
+        unable: health::Outage::default(),
     });
     Ok(Started { app, claim_token })
 }
 
 pub fn router(app: Arc<App>) -> Router {
     let web = web::routes(&app.config);
+    let underway = requests::Underway::new(
+        requests::MOST,
+        app.config.behind_proxy,
+        app.allowances.clone(),
+        app.homes.clone(),
+    );
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
         .route("/healthz", get(health))
@@ -434,10 +493,24 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/account/password/login/finish",
             post(account::password_login_finish),
         )
+        .route(
+            "/v1/account/password/change/start",
+            post(account::password_change_start),
+        )
+        .route(
+            "/v1/account/password/change/finish",
+            post(account::password_change_finish),
+        )
+        .route("/v1/account/notices", get(account::notices))
+        .route("/v1/account/notices/seen", post(account::notices_seen))
         .route("/v1/signup", get(account::signup))
         .route("/v1/account/me", get(account::me))
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
+        .route("/v1/account/session", put(account::session_put))
+        .route("/v1/account/move", put(account::move_put))
+        .route("/v1/account/devices", get(account::devices))
+        .route("/v1/account/remove-device", post(account::remove_device))
         .route("/v1/account/rotate/start", post(account::rotate_start))
         .route(
             "/v1/account/rotate/finish",
@@ -476,6 +549,10 @@ pub fn router(app: Arc<App>) -> Router {
             "/.well-known/comvoip/rotation/{key}",
             get(account::rotation_statement)
                 .layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/.well-known/comvoip/word/{identity}/{device}",
+            get(account::account_word).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
             "/v1/account/profile",
@@ -579,6 +656,9 @@ pub fn router(app: Arc<App>) -> Router {
     // A request whose body stops arriving ends, whoever sent it: a
     // handler reading it holds nothing for longer.
     all.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(BODY_IDLE))
+        .layer(axum::middleware::from_fn(move |request, next| {
+            requests::limited(underway.clone(), request, next)
+        }))
 }
 
 /// How long a request's body may go without a byte arriving.
@@ -631,18 +711,46 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
     }
 }
 
+/// Whether this process can serve, and nothing more: Docker and Caddy act on
+/// it, and anyone can ask. What the owner should know is in health.rs.
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
-    if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
-        tracing::warn!("health check: cut off from the other processes through Valkey");
-        return StatusCode::SERVICE_UNAVAILABLE;
-    }
-    match sqlx::query("SELECT 1").execute(&app.pool).await {
-        Ok(_) => StatusCode::OK,
-        Err(e) => {
-            tracing::warn!(error = %e, "health check: database unreachable");
-            StatusCode::SERVICE_UNAVAILABLE
+    let trouble = if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
+        Some("cut off from the other processes through Valkey".to_string())
+    } else {
+        let asked = sqlx::query("SELECT 1").execute(&app.pool).await;
+        asked.err().map(|e| format!("database unreachable: {e}"))
+    };
+    // Asked every few seconds, so each outage is logged once.
+    if app.unable.now(trouble.is_some()) {
+        match &trouble {
+            Some(why) => tracing::error!(why, "health check: can't serve"),
+            None => tracing::info!("health check: can serve again"),
         }
     }
+    match trouble {
+        None => StatusCode::OK,
+        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// Deletes the identity documents and report keys kept for people and
+/// devices no space here lists: none while a space stored here can't be
+/// read, since those it lists would go too.
+pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
+    let spaces = app.spaces.all_stored().await?;
+    // With the members other processes took in since.
+    app.community.sync().await?;
+    for space in &spaces {
+        space.sync().await?;
+    }
+    let listing: Vec<&community::CommunityService> = spaces
+        .iter()
+        .map(|space| &**space)
+        .chain([&app.community])
+        .collect();
+    identity::expire(&app.pool, &listing).await?;
+    reports::expire_keys(&app.pool, &listing).await?;
+    Ok(())
 }
 
 /// Serves until the listener fails or `shutdown` completes, and runs the
@@ -658,6 +766,7 @@ pub async fn serve(
     let expiring = app.clone();
     let expiry = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let mut told: Option<std::time::Instant> = None;
         loop {
             tick.tick().await;
             if let Err(e) = expiring.community.expire().await {
@@ -704,9 +813,30 @@ pub async fn serve(
                     tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
                 }
             }
-            // Last, so files of messages expired above go this hour.
+            // After those, so files of messages expired above go this hour.
             if let Err(e) = expiring.media.sweep(gateway::now_seconds()).await {
                 tracing::warn!(error = %e, "deleting unused files failed; retrying in an hour");
+            }
+            if let Err(e) = forget_unlisted(&expiring).await {
+                tracing::warn!(error = %e, "identity documents and report keys nobody here lists are kept, since a conversation here couldn't be read or they couldn't be deleted; retrying in an hour");
+            }
+            if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 3600)) {
+                told = Some(std::time::Instant::now());
+                if let Err(e) = expiring.media.shares.tell().await {
+                    tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
+                }
+            }
+            expiring.swept.send_replace(true);
+        }
+    });
+    // The files of messages people delete go at once, not within the hour.
+    // Where another process took the deletion, its own loop does this.
+    let emptying = app.clone();
+    let emptied = tokio::spawn(async move {
+        loop {
+            emptying.delivery.deleted.notified().await;
+            if let Err(e) = emptying.media.sweep(gateway::now_seconds()).await {
+                tracing::warn!(error = %e, "deleting deleted messages' files failed; retrying within the hour");
             }
         }
     });
@@ -719,6 +849,17 @@ pub async fn serve(
             tick.tick().await;
             if let Err(e) = moves::sweep(&copying).await {
                 tracing::warn!(error = %e, "resuming copies of moving conversations failed; retrying in 90 seconds");
+            }
+        }
+    });
+    // Apart from the hourly upkeep, which no slow old hub may hold up.
+    let fetching = app.clone();
+    let lacking = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            if let Err(e) = moves::fetch_lacking(&fetching).await {
+                tracing::warn!(error = %e, "fetching files conversations hosted here lack failed; retrying in an hour");
             }
         }
     });
@@ -743,6 +884,7 @@ pub async fn serve(
         }
     });
     let files = tokio::spawn(open_files::watch());
+    let watching = tokio::spawn(health::watch(app.clone()));
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -763,11 +905,14 @@ pub async fn serve(
     .await;
     bus::leave(&app_for_leave).await;
     expiry.abort();
+    emptied.abort();
     copies.abort();
+    lacking.abort();
     replicas.abort();
     telling.abort();
     networking.abort();
     load.abort();
+    watching.abort();
     pushing.abort();
     waking.abort();
     files.abort();

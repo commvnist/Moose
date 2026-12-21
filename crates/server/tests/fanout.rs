@@ -705,8 +705,6 @@ async fn what_a_write_stored_just_as_another_process_deleted_its_conversation_is
 #[tokio::test]
 async fn a_new_identity_document_reaches_conversations_the_publishing_process_never_loaded() {
     let (a, b, owner, mut owner_on_a) = two_processes().await;
-    // b's sweep at start, which loads every stored space, is over.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     make_home_account(&a, &owner, "owner").await;
     let space = owner_on_a.create_space(pb::SpaceKind::Group).await.unwrap();
     owner_on_a.open_space(space).await.unwrap();
@@ -788,12 +786,17 @@ async fn a_member_joining_again_on_one_process_has_their_other_device_on_the_oth
     let (mut phone_on_b, ready) = Client::login_with(&b, &phone, document.clone()).await;
     ready.unwrap();
     // The join may reach this process a moment after it was stored.
+    // Asked seldom enough that the server's limit on requests isn't met.
     let stored = laptop_on_a.head().await.sequence;
-    while phone_on_b.head().await.sequence < stored {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    // A real one, since it names its device: a process's sweep at start may
-    // delete it while Bob is out, and then closes the connection itself.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while phone_on_b.head().await.sequence < stored {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the join reaches the other process within 10 s");
+    // A real one, since it names its device: the hourly upkeep deletes one
+    // whose member is out, and then closes that device's connection.
     phone_on_b
         .request(Request::PublishKeyPackages(pb::PublishKeyPackages {
             last_resort: device(&phone).last_resort_key_package().unwrap(),

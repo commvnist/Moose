@@ -35,7 +35,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
     private static final Map<String, String> HEADERS = Map.of(
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; "
-            + "connect-src 'self' wss: https:; img-src 'self' data: blob:; style-src 'self'; "
+            + "connect-src 'self' wss: https:; img-src 'self' data: blob:; media-src blob:; style-src 'self'; "
             + "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         "X-Content-Type-Options", "nosniff",
         "Referrer-Policy", "no-referrer",
@@ -145,7 +145,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
         try {
             context.startActivity(new Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         } catch (ActivityNotFoundException e) {
-            Log.w("ComVOIP", "no app opens " + scheme + " links", e);
+            Log.w("Moose", "no app opens " + scheme + " links", e);
         }
     }
 }

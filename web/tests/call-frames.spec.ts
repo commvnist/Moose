@@ -5,6 +5,9 @@
 
 import { test, expect } from "@playwright/test";
 import { decryptAlways } from "../src/callFrames";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const received: { name: string; message: () => Record<string, unknown>; read: (m: any) => unknown }[] = [
   {

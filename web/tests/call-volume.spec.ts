@@ -4,6 +4,9 @@
 
 import { test, expect } from "@playwright/test";
 import { Playback } from "../src/callVolume";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 test("a boosted voice is silent while it may not play, and at its volume once it may", () => {
   (globalThis as { MediaStream?: unknown }).MediaStream ??= class {

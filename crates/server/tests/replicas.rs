@@ -7,12 +7,15 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::kept::*;
 use common::*;
 use comvoip_core::address::Host;
 use comvoip_server::peer::{self, PullError};
+use tokio::net::{TcpListener, TcpStream};
 
 const A: &str = "a.example";
 const B: &str = "b.example";
@@ -246,6 +249,7 @@ async fn a_replica_serves_history_after_its_hub_stops() {
             channel: chat.channel,
             before: 0,
             limit: 0,
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -493,6 +497,80 @@ async fn a_move_to_a_home_keeping_a_replica_lands_the_replica() {
     assert_eq!(stored(b, id).await, stored(a, chat.space).await);
 }
 
+/// A replica follows its conversation to its new hub also where the move
+/// was in the log its first copy took, or its process stopped after taking
+/// it: no later entry of the old hub's says so again.
+#[tokio::test]
+async fn a_replica_whose_copy_took_the_move_follows_the_new_hub() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let carol = Person::new();
+    let inviter = &mut chat.at_a_alice;
+    join_by_invite(a, inviter, &chat.alice, &carol, "carol@c.example").await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let at_b = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let mut at_c_carol = at_home(c, &carol, "carol@c.example").await;
+    let at_c = until_kept(&mut at_c_carol, A, chat.space, &chat.root).await;
+
+    at_b_bob.space = 0;
+    let asked = at_b_bob.request(Request::MoveSpace(pb::MoveSpace {
+        from: A.into(),
+        space: chat.space,
+        root_hash: chat.root.clone(),
+        grant: None,
+    }));
+    asked.await.unwrap();
+    let (mut at_a_bob, _) =
+        Client::login_with(a, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    at_a_bob.open_space(chat.space).await.unwrap();
+    let head = at_a_bob.head().await.sequence;
+    let to_b = Change::HubMove(pb::HubMove {
+        space: at_b,
+        to_domain: B.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: head,
+        reachability: vec![],
+    });
+    let moved = at_a_bob.entry(&chat.bob.identity, to_b).await;
+    at_a_bob.submit(moved).await.unwrap();
+    let follows = async || -> Option<String> {
+        sqlx::query_scalar("SELECT moved_from FROM spaces WHERE id = $1 AND copied_at IS NOT NULL")
+            .bind(at_c as i64)
+            .fetch_optional(&c.pool)
+            .await
+            .unwrap()
+    };
+    let following = async || follows().await.as_deref() == Some(B);
+    until("following the new hub", &following).await;
+
+    // As where its process stopped before the copy was complete.
+    let back = async |complete: bool| {
+        sqlx::query(
+            "UPDATE spaces SET moved_from = $2, moved_space = $3, progress_at = NULL, copier = NULL,
+               copied_at = CASE WHEN $4 THEN copied_at END
+             WHERE id = $1",
+        )
+        .bind(at_c as i64)
+        .bind(A)
+        .bind(chat.space as i64)
+        .bind(complete)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    };
+    back(false).await;
+    comvoip_server::moves::sweep(&c.app).await.unwrap();
+    until("the copy to be complete", || async {
+        follows().await.is_some()
+    })
+    .await;
+    assert_eq!(follows().await.as_deref(), Some(B));
+    // And after it.
+    back(true).await;
+    until("following the new hub again", &following).await;
+}
+
 /// A copy deleted and copied again before the media sweep keeps its
 /// files: the new copy's messages own them again.
 #[tokio::test]
@@ -539,4 +617,264 @@ async fn a_replica_copied_again_keeps_its_files() {
         .unwrap();
     assert_eq!(files, [(again as i64, Some(100))]);
     assert!(b.app.config.media_dir.join("07".repeat(16)).exists());
+}
+
+/// b's way to a, which the test cuts; counts what b asked meanwhile, and
+/// when.
+#[derive(Clone, Default)]
+struct Way {
+    down: Arc<AtomicBool>,
+    missed: Arc<AtomicUsize>,
+    asked_at: Arc<std::sync::Mutex<Vec<Instant>>>,
+}
+
+/// a.example, b.example, and Bob's replica at b of their conversation on a,
+/// which b couldn't reach until it waits at least 16 seconds before it asks
+/// again.
+async fn down_for_long() -> (Vec<TestServer>, Conversation, Client, u64, Way) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let all = servers_each(&[A, B], |n, _, c| {
+        if n == 1 {
+            let origin = format!("http://{at}").parse().unwrap();
+            c.peer_origins.insert(Host::parse(A).unwrap(), origin);
+        }
+    })
+    .await;
+    let way = Way::default();
+    let (
+        Way {
+            down,
+            missed,
+            asked_at,
+        },
+        to,
+    ) = (way.clone(), all[0].addr);
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            if down.load(Ordering::SeqCst) {
+                missed.fetch_add(1, Ordering::SeqCst);
+                asked_at.lock().unwrap().push(Instant::now());
+                continue;
+            }
+            let down = down.clone();
+            tokio::spawn(async move {
+                let mut outbound = TcpStream::connect(to).await.unwrap();
+                let passed = tokio::io::copy_bidirectional(&mut inbound, &mut outbound);
+                let until_cut = async {
+                    while !down.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::select! {
+                    _ = passed => {}
+                    () = until_cut => {}
+                }
+            });
+        }
+    });
+    let chat = conversation(&all[0], pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(&all[1], &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    way.down.store(true, Ordering::SeqCst);
+    // Asked after 2, 4 and 8 seconds, and not again for 16; one question
+    // cut on its way failed too, uncounted, where it was under way.
+    let began = Instant::now();
+    loop {
+        let asked = way.asked_at.lock().unwrap().clone();
+        if asked
+            .windows(2)
+            .any(|w| w[1] - w[0] >= Duration::from_secs(7))
+        {
+            break;
+        }
+        let waited = began.elapsed();
+        assert!(
+            waited < Duration::from_secs(45),
+            "not waiting 8 seconds after {waited:?}: {asked:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (all, chat, at_b_bob, id, way)
+}
+
+/// Waits until `check` holds, for less than the wait that was left.
+async fn soon<F: std::future::Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
+    let back = Instant::now();
+    while !check().await {
+        let waited = back.elapsed();
+        assert!(
+            waited < Duration::from_secs(10),
+            "{what}: not within {waited:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Nobody can write from a move until it lands, so it lands at once,
+/// however long its new hub would have waited for its old one.
+#[tokio::test]
+async fn a_move_lands_at_once_after_its_old_hub_was_down_for_long() {
+    let (all, mut chat, _, id, way) = down_for_long().await;
+    way.down.store(false, Ordering::SeqCst);
+    let moved = Change::HubMove(pb::HubMove {
+        space: id,
+        to_domain: B.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: chat.at_a_alice.entries().await.unwrap().len() as u64 - 1,
+        reachability: vec![],
+    });
+    let moved = chat.at_a_alice.entry(&chat.alice.identity, moved).await;
+    chat.at_a_alice.submit(moved).await.unwrap();
+    soon("landing", || async {
+        sqlx::query_scalar("SELECT landed FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_one(&all[1].pool)
+            .await
+            .unwrap()
+    })
+    .await;
+}
+
+/// What says that a replica's hub is back.
+#[derive(Debug, Clone, Copy)]
+enum Sign {
+    /// The hub asks this server something.
+    Request,
+    /// A member's app asks for the copy.
+    App,
+    /// The hub asked another process here whether the copy is complete.
+    OtherProcess,
+}
+
+/// Whatever says that its hub is back, a replica goes on soon after.
+#[tokio::test]
+async fn a_replica_goes_on_once_something_says_its_hub_is_back() {
+    let signs = [Sign::Request, Sign::App, Sign::OtherProcess];
+    futures_util::future::join_all(signs.map(goes_on_after)).await;
+}
+
+async fn goes_on_after(sign: Sign) {
+    let (all, chat, mut at_b_bob, id, way) = down_for_long().await;
+    way.down.store(false, Ordering::SeqCst);
+    let (a, b) = (&all[0], &all[1]);
+    store_message(a, chat.space, chat.channel, b"since").await;
+    match sign {
+        Sign::Request => {
+            let path = "/v1/peer/heads?spaces=1";
+            let to = Host::parse(B).unwrap();
+            let wait = Duration::from_secs(10);
+            let _ = peer::pull::<pb::PeerHeads>(&a.app, &to, path, wait, 4096).await;
+        }
+        Sign::App => {
+            let kept = keep(&mut at_b_bob, A, chat.space, &chat.root).await;
+            kept.unwrap();
+        }
+        Sign::OtherProcess => {
+            sqlx::query("UPDATE spaces SET ready_at = now()")
+                .execute(&b.pool)
+                .await
+                .unwrap();
+        }
+    }
+    soon(&format!("{sign:?}"), || async {
+        stored(b, id).await.len() == 1
+    })
+    .await;
+}
+
+/// Nobody's word that a hub is back has a server ask it more than every two
+/// seconds while it isn't.
+#[tokio::test]
+async fn a_hub_that_stays_down_is_asked_no_more_often_for_all_that_is_said() {
+    let (_all, chat, mut at_b_bob, _, way) = down_for_long().await;
+    let before = way.missed.load(Ordering::SeqCst);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(8) {
+        let kept = keep(&mut at_b_bob, A, chat.space, &chat.root).await;
+        kept.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let asked = way.missed.load(Ordering::SeqCst) - before;
+    assert!((1..=5).contains(&asked), "asked {asked} times in 8 seconds");
+}
+
+/// A copy takes no hub's word that a message was deleted: it checks the
+/// sender's secret against the tag it took the message with.
+#[tokio::test]
+async fn a_copy_deletes_what_the_senders_secret_shows_and_nothing_on_its_hubs_word() {
+    use comvoip_core::deletion::tag;
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Direct).await;
+    let wanted = store_message(a, chat.space, chat.channel, b"deleted").await;
+    let kept = store_message(a, chat.space, chat.channel, b"kept").await;
+    for (id, secret) in [(wanted, [1u8; 32]), (kept, [2; 32])] {
+        sqlx::query("UPDATE messages SET delete_tag = $1 WHERE id = $2")
+            .bind(tag(&secret).as_slice())
+            .bind(id)
+            .execute(&a.pool)
+            .await
+            .unwrap();
+    }
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    // The hub claims both deleted, knowing the secret of one.
+    let deletions = [wanted, kept].map(|id| pb::Deletion {
+        id: id as u64,
+        secret: vec![1; 32],
+    });
+    let deletion: i64 = sqlx::query_scalar(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, deletes)
+         VALUES ($1, $2, '\\x01', 1, 'deletion', 1700000000, false, $3) RETURNING id",
+    )
+    .bind(chat.space as i64)
+    .bind(chat.channel as i64)
+    .bind(
+        pb::Deletions {
+            deletions: deletions.to_vec(),
+        }
+        .encode_to_vec(),
+    )
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    until("the copy taking the deletion", || async {
+        stored(b, id).await.iter().any(|(m, ..)| *m == deletion)
+    })
+    .await;
+    let left: Vec<i64> = stored(b, id).await.iter().map(|(m, ..)| *m).collect();
+    assert_eq!(left, [kept, deletion]);
+}
+
+/// A hub that answers again after a long outage and then fails once is
+/// asked again after the short wait, not the one built up while it was
+/// away.
+#[tokio::test]
+async fn a_hub_back_from_long_away_that_fails_once_is_asked_again_soon() {
+    let (all, chat, _, id, way) = down_for_long().await;
+    let (a, b) = (&all[0], &all[1]);
+    way.down.store(false, Ordering::SeqCst);
+    // b noted that the hub answered.
+    until("the hub answering", || async {
+        sqlx::query_scalar("SELECT hub_unreachable_since IS NULL FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let missed = way.missed.load(Ordering::SeqCst);
+    way.down.store(true, Ordering::SeqCst);
+    until("a question failing", || async {
+        way.missed.load(Ordering::SeqCst) > missed
+    })
+    .await;
+    way.down.store(false, Ordering::SeqCst);
+    store_message(a, chat.space, chat.channel, b"since").await;
+    soon("the next question", || async {
+        stored(b, id).await.len() == 1
+    })
+    .await;
 }

@@ -57,7 +57,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(config: &Config) -> Option<Route
     Some(app)
 }
 
-/// Drops a request's "changed since?" questions, so the answer is whole.
+/// Drops a request's "changed since?" questions, and asks for a part: an
+/// undated part can't be told from one of another release's file, and a
+/// browser would join the two. So the answer is whole.
 async fn whole(mut request: axum::extract::Request) -> axum::extract::Request {
     let headers = request.headers_mut();
     for name in [
@@ -66,6 +68,7 @@ async fn whole(mut request: axum::extract::Request) -> axum::extract::Request {
         header::IF_UNMODIFIED_SINCE,
         header::IF_MATCH,
         header::IF_RANGE,
+        header::RANGE,
     ] {
         headers.remove(name);
     }
@@ -106,7 +109,7 @@ fn security_headers(config: &Config) -> Vec<(HeaderName, HeaderValue)> {
     };
     let policy = format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; \
-         connect-src 'self' {connect}; img-src 'self' data: blob:; style-src 'self'; \
+         connect-src 'self' {connect}; img-src 'self' data: blob:; media-src blob:; style-src 'self'; \
          font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
          form-action 'self'"
     );

@@ -11,6 +11,9 @@ import {
   initSync,
 } from "../src/wasm/comvoip_wasm.js";
 import { cutToSize, openFile, sealFile } from "../src/files";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 initSync({ module: readFileSync(new URL("../src/wasm/comvoip_wasm_bg.wasm", import.meta.url)) });
 

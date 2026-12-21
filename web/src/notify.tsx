@@ -4,6 +4,7 @@
 // token, which the worker maps to a place's name (design 0011).
 
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { APP } from "./name";
 import type { Client, Notice } from "./client";
 import type { NotifyState, Screen, ServerTab, WakeLevel } from "./protocol";
 
@@ -37,7 +38,7 @@ let openedFor: { place: string; conversation: boolean; since: number | null } | 
   const params = new URLSearchParams(location.search);
   const place = params.get("open");
   if (!place) return null;
-  history.replaceState(null, "", "/");
+  history.replaceState(history.state, "", "/");
   return { place, conversation: params.get("c") === "1", since: null };
 })();
 
@@ -72,10 +73,17 @@ export function useOpenedFor(client: Client, screen: Screen | null) {
 /// subscription at its home once a page load, while notifications are on.
 export function useNotifications(client: Client, notify: NotifyState | null | undefined) {
   useEffect(() => {
+    const shownHere = new Map<string, { message: number; close: () => void }>();
     const stop = client.onNotice((n: Notice) => {
+      if (n.type === "unnotify") {
+        const last = shownHere.get(n.place);
+        if (last?.message === n.message) last.close();
+        return;
+      }
       if (!supported || Notification.permission !== "granted") return;
       if (document.visibilityState === "visible" && document.hasFocus()) return;
-      const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/favicon.svg" });
+      const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/icon-192.png" });
+      shownHere.set(n.place, { message: n.message, close: () => shown.close() });
       shown.onclick = () => {
         shown.close();
         open(client, n.place, n.conversation);
@@ -103,11 +111,11 @@ async function subscribe(client: Client) {
   const fail = (problem: string) =>
     client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
   if (!("serviceWorker" in navigator) || typeof PushManager === "undefined") {
-    return fail("This browser can't receive pushes, so notifications show only while ComVOIP is open.");
+    return fail(`This browser can't receive pushes, so notifications show only while ${APP} is open.`);
   }
   const registration = await navigator.serviceWorker.getRegistration("/");
   if (!registration) {
-    return fail("This copy of ComVOIP can't receive pushes, so notifications show only while it is open.");
+    return fail(`This copy of ${APP} can't receive pushes, so notifications show only while it is open.`);
   }
   try {
     const key = await client.request<string>({ op: "pushKey" });
@@ -125,11 +133,12 @@ async function subscribe(client: Client) {
     });
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
-    return fail(`The browser couldn't set up pushes (${why}), so notifications show only while ComVOIP is open.`);
+    return fail(`The browser couldn't set up pushes (${why}), so notifications show only while ${APP} is open.`);
   }
 }
 
-async function unsubscribe() {
+/// Ends this browser's push subscription.
+export async function unsubscribe() {
   const registration = await navigator.serviceWorker?.getRegistration("/");
   await (await registration?.pushManager.getSubscription())?.unsubscribe();
 }
@@ -166,7 +175,6 @@ export function NotificationSettings({ client }: { client: Client }) {
   const hint = !notify?.on && !blocked && supported;
   return (
     <>
-      <h3 className="dialog-section">Notifications</h3>
       <label className="toggle">
         <input
           type="checkbox"
@@ -177,7 +185,7 @@ export function NotificationSettings({ client }: { client: Client }) {
         <span>
           <strong>Show notifications</strong>
           <small className="muted">
-            For direct messages and groups, and for mentions or every message in your servers, as set below.
+            For direct messages and groups, and for what you choose below in your servers.
           </small>
         </span>
       </label>
@@ -190,7 +198,7 @@ export function NotificationSettings({ client }: { client: Client }) {
       )}
       {notify?.on && !blocked && notify.push && !notify.push.on && <p className="fine">{notify.push.problem}</p>}
       {notify?.on && !blocked && notify.push?.on && (
-        <p className="fine">They reach this device with ComVOIP closed too. Pushes carry no message text: it is read here once opened.</p>
+        <p className="fine">They reach this device with {APP} closed too. Pushes carry no message text: it is read here once opened.</p>
       )}
       {notify?.on && notify.push?.on && notify.refused.length > 0 && (
         <p className="fine">No pushes come from {notify.refused.join(", ")}: the server refused this device's push setting.</p>
@@ -219,8 +227,8 @@ export function NotificationSettings({ client }: { client: Client }) {
             <label key={s.host} className="setting">
               <span>{s.name ?? s.host}</span>
               <select
-                value={notify?.levels[s.host] ?? "mentions"}
-                onChange={(e) => void client.request({ op: "notify", host: s.host, level: e.target.value as WakeLevel })}
+                value={screen?.places[s.host]?.level ?? notify?.levels[s.host] ?? "mentions"}
+                onChange={(e) => void client.request({ op: "place", place: s.host, level: e.target.value as WakeLevel })}
               >
                 <option value="all">All messages</option>
                 <option value="mentions">Only mentions</option>

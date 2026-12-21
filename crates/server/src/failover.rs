@@ -131,10 +131,7 @@ pub async fn take(
     }
     let now = crate::gateway::now_seconds();
     if decoded.created_at.abs_diff(now) > crate::community::MAX_CLOCK_SKEW_SECONDS {
-        return Err(refused(
-            ErrorCode::Clock,
-            "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
-        ));
+        return Err(crate::community::clock_off(decoded.created_at, now).into());
     }
     let Some(old_hub) = conversation.moved_to().await else {
         return Err(refused(
@@ -193,6 +190,21 @@ pub async fn take(
         waived,
         "a conversation whose hub was out of reach failed over to its replica here"
     );
+    match app.media.lacking(conversation.space()).await {
+        Ok((0, ..)) => {}
+        Ok((files, bytes, _)) => {
+            tracing::error!(
+                space = conversation.space(),
+                files,
+                bytes,
+                from = %old_hub.domain,
+                "the conversation that failed over here lacks files; they are fetched hourly once its old server is back, which keeps them for a week: make room for files now"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, space = conversation.space(), "which files a conversation that failed over here lacks couldn't be read");
+        }
+    }
     Ok(accepted)
 }
 
@@ -277,13 +289,13 @@ async fn others_out_of_reach(
             .await;
         let out_of_reach = match &answer {
             Err(_) => true,
-            Ok((status, _))
-                if matches!(status.as_u16(), 502..=504) =>
+            Ok(answer)
+                if matches!(answer.status.as_u16(), 502..=504) =>
             {
                 true
             }
-            Ok((status, body)) if *status == reqwest::StatusCode::OK => {
-                pb::PeerReach::decode(body.as_slice()).is_ok_and(|r| r.out_of_reach)
+            Ok(answer) if answer.status == reqwest::StatusCode::OK => {
+                pb::PeerReach::decode(answer.body.as_slice()).is_ok_and(|r| r.out_of_reach)
             }
             Ok(_) => false,
         };
@@ -291,7 +303,7 @@ async fn others_out_of_reach(
             tracing::info!(
                 home = %home,
                 hub = %old_hub.domain,
-                answer = ?answer.as_ref().map(|(status, _)| status.as_u16()),
+                answer = ?answer.as_ref().map(|a| a.status.as_u16()),
                 "another member's home didn't show the hub out of reach; a failover within the weekly limit isn't taken"
             );
         }
@@ -423,10 +435,7 @@ pub async fn leave_report(
     }
     let now = crate::gateway::now_seconds();
     if report.at.abs_diff(now) > crate::community::MAX_CLOCK_SKEW_SECONDS {
-        return Err(refused(
-            ErrorCode::Clock,
-            "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
-        ));
+        return Err(crate::community::clock_off(report.at, now).into());
     }
     sqlx::query(
         "INSERT INTO reach_reports (space, member, report, made_at, until)
@@ -502,13 +511,14 @@ async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> 
             )
             .await
         {
-            Ok((status, body)) if status == reqwest::StatusCode::OK => {
-                pb::PeerReach::decode(body.as_slice()).map_or_else(|_| Vec::new(), |r| r.reports)
+            Ok(answer) if answer.status == reqwest::StatusCode::OK => {
+                pb::PeerReach::decode(answer.body.as_slice())
+                    .map_or_else(|_| Vec::new(), |r| r.reports)
             }
             answer => {
                 tracing::info!(
                     server = %other,
-                    answer = ?answer.as_ref().map(|(status, _)| status.as_u16()),
+                    answer = ?answer.as_ref().map(|a| a.status.as_u16()),
                     "a server the log names gave no reachability reports for a failover"
                 );
                 Vec::new()
@@ -1483,10 +1493,14 @@ async fn follow_new_hub(app: &App, id: u64, hub: &Host, space: u64) -> Result<()
 pub async fn tell(app: Arc<App>) {
     let mut tick = tokio::time::interval(TELL_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let failing = crate::health::Outage::default();
     loop {
         tick.tick().await;
-        if let Err(e) = tell_due(&app).await {
-            tracing::warn!(error = %e, "telling servers of failovers failed; retrying in 5 seconds");
+        let done = tell_due(&app).await;
+        if failing.now(done.is_err())
+            && let Err(e) = done
+        {
+            tracing::warn!(error = %e, "telling servers of failovers failed; retrying every 5 seconds");
         }
     }
 }

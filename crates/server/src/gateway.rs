@@ -21,7 +21,9 @@ use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::random_bytes;
 use crate::spaces::Lookup;
+use comvoip_core::address::Host;
 use comvoip_core::keys::PublicKey;
+use comvoip_core::wait;
 
 /// A frame's largest size, in both directions: the 16 MiB that WebSocket
 /// clients accept by default, which holds a commit with its welcome.
@@ -89,9 +91,10 @@ pub const SOCKETS_PER_IDENTITY: usize = 32;
 /// a frame arriving on each holds at most 4 GiB per network.
 pub const SOCKETS_PER_NETWORK: usize = 256;
 pub const SOCKETS_PER_SITE: usize = 512;
-/// Of those, sockets of identities that are no member when they sign in.
-/// Such an identity costs nothing to make, so these get far fewer: a
-/// network's non-members hold at most 128 MiB in frames.
+/// Of those, sockets of identities that are neither a member of this
+/// server's community nor an account here ([`SocketHeld::recount`]). Such
+/// an identity costs nothing to make, so these get far fewer: a network's
+/// hold at most 128 MiB in frames.
 pub const NON_MEMBER_SOCKETS_PER_NETWORK: usize = 8;
 pub const NON_MEMBER_SOCKETS_PER_SITE: usize = 16;
 
@@ -189,10 +192,69 @@ impl Default for SocketPlaces {
     }
 }
 
+/// How long an answer to whether an identity is an account's here stands:
+/// the account may change its key or be taken over by another.
+const ACCOUNT_STANDS: Duration = Duration::from_secs(60);
+
+/// Whether one connection's identity is that of a member, as last read
+/// while the community's state was as it is, and of an account here, as
+/// last asked of the database: a document names any home it likes.
+#[derive(Default)]
+struct AccountHere {
+    member: Option<(u64, bool)>,
+    account: Option<(bool, Instant)>,
+}
+
+impl AccountHere {
+    /// Whether `identity` is one that cost something to get: a member of
+    /// the server's community, or an account here that an invite, the setup
+    /// link or a move made.
+    async fn vouches(&mut self, app: &App, identity: &PublicKey) -> Result<bool, sqlx::Error> {
+        // Asked before each frame: read again only once the state changed.
+        let written = app.community.written();
+        let member = match self.member {
+            Some((at, member)) if at == written => member,
+            _ => {
+                let member = app.community.is_member(identity).await;
+                self.member = Some((written, member));
+                member
+            }
+        };
+        if member {
+            return Ok(true);
+        }
+        if let Some((here, asked)) = self.account
+            && asked.elapsed() < ACCOUNT_STANDS
+        {
+            return Ok(here);
+        }
+        let here = crate::account::is_here(&app.pool, identity).await?;
+        self.account = Some((here, Instant::now()));
+        Ok(here)
+    }
+}
+
 /// The places one signed-in socket holds, given back when dropped.
 struct SocketHeld {
-    _places: Vec<Place<String>>,
+    _places: [Place<String>; 2],
     _identity: Place<PublicKey>,
+    /// Its places among the non-members, while it is counted as one.
+    non_member: Option<[Place<String>; 2]>,
+}
+
+impl SocketHeld {
+    /// Counts the socket, from `ip`, as a member's or not from now on. One
+    /// that becomes a member's gives its place among the others back, so
+    /// the next person behind its address gets in; one that stops being
+    /// takes a place again, or it would have kept one for nothing.
+    fn recount(&mut self, sockets: &SocketPlaces, ip: IpAddr, member: bool) -> Result<(), NoPlace> {
+        if member {
+            self.non_member = None;
+        } else if self.non_member.is_none() {
+            self.non_member = Some(sockets.non_member(ip).ok_or(NoPlace::Network)?);
+        }
+        Ok(())
+    }
 }
 
 /// Why a socket got no place.
@@ -204,27 +266,23 @@ enum NoPlace {
 impl SocketPlaces {
     /// Places for a socket of `identity` from `ip`, a member or not.
     fn take(&self, identity: PublicKey, ip: IpAddr, member: bool) -> Result<SocketHeld, NoPlace> {
-        let identity = self.by_identity.take(identity).ok_or(NoPlace::Identity)?;
-        let mut places = vec![
-            self.by_network.take(prefix(ip)).ok_or(NoPlace::Network)?,
-            self.by_site.take(site(ip)).ok_or(NoPlace::Network)?,
-        ];
-        if !member {
-            places.push(
-                self.non_members_by_network
-                    .take(prefix(ip))
-                    .ok_or(NoPlace::Network)?,
-            );
-            places.push(
-                self.non_members_by_site
-                    .take(site(ip))
-                    .ok_or(NoPlace::Network)?,
-            );
-        }
-        Ok(SocketHeld {
-            _places: places,
-            _identity: identity,
-        })
+        let mut held = SocketHeld {
+            _identity: self.by_identity.take(identity).ok_or(NoPlace::Identity)?,
+            _places: [
+                self.by_network.take(prefix(ip)).ok_or(NoPlace::Network)?,
+                self.by_site.take(site(ip)).ok_or(NoPlace::Network)?,
+            ],
+            non_member: None,
+        };
+        held.recount(self, ip, member)?;
+        Ok(held)
+    }
+
+    fn non_member(&self, ip: IpAddr) -> Option<[Place<String>; 2]> {
+        Some([
+            self.non_members_by_network.take(prefix(ip))?,
+            self.non_members_by_site.take(site(ip))?,
+        ])
     }
 }
 /// Spaces one connection may have open.
@@ -678,25 +736,81 @@ impl To {
 
 const COMMUNITY: To = To(0);
 
-/// The `Ready` answering `identity`'s opening of the conversation
+/// Whether `response` to request `id` says that a copy waits for a place
+/// to start in.
+fn waits_for_place(id: u64, response: &WsMessage) -> bool {
+    let moving = pb::MoveState {
+        state: pb::move_state::State::Copying as i32,
+        space: 0,
+    };
+    let kept = pb::ReplicaState {
+        state: pb::replica_state::State::Copying as i32,
+        space: 0,
+    };
+    [Reply::MoveState(moving), Reply::ReplicaState(kept)]
+        .into_iter()
+        .any(|reply| To(0).reply(id, reply) == *response)
+}
+
+/// Answers that a copy waits, held back: apps ask again 2 seconds after
+/// each, for every conversation, so a person with hundreds would be asking
+/// all the time. Each waits `HELD_FOR`, and they go out `HELD_APART`.
+#[derive(Default)]
+struct HeldAnswers(std::collections::VecDeque<(tokio::time::Instant, WsMessage)>);
+
+const HELD_FOR: Duration = Duration::from_secs(4);
+const HELD_APART: Duration = Duration::from_millis(100);
+/// As many conversations as an account may have kept.
+const MAX_HELD: usize = 500;
+
+impl HeldAnswers {
+    /// Holds `answer` back, or returns it if too many are held.
+    fn hold(&mut self, answer: WsMessage) -> Option<WsMessage> {
+        if self.0.len() >= MAX_HELD {
+            return Some(answer);
+        }
+        let soonest = tokio::time::Instant::now() + HELD_FOR;
+        let due = self
+            .0
+            .back()
+            .map_or(soonest, |(last, _)| soonest.max(*last + HELD_APART));
+        self.0.push_back((due, answer));
+        None
+    }
+
+    /// The next answer, once it is due.
+    async fn due(&mut self) -> WsMessage {
+        let Some((due, _)) = self.0.front() else {
+            return std::future::pending().await;
+        };
+        tokio::time::sleep_until(*due).await;
+        self.0.pop_front().expect("just seen").1
+    }
+}
+
+/// The `Ready` answering `session`'s opening of the conversation
 /// `community`, on a connection or through a relay. A failover's split
 /// (the side that superseded this copy, or the losing side to carry)
 /// holds member keys, names and roles, so only a member is told of it.
 pub(crate) async fn opened_ready(
     app: &App,
     community: &CommunityService,
-    identity: &PublicKey,
-    session: Vec<u8>,
+    session: &Session,
+    id: Vec<u8>,
 ) -> pb::Ready {
-    let member = community.is_member(identity).await;
+    let member = community.is_member(&session.identity).await;
+    let (last_resort_held, key_packages_held) =
+        crate::delivery::key_packages_held(&app.pool, community.space(), &session.device).await;
     pb::Ready {
-        session,
+        session: id,
         member,
         head: community.head().await,
         needs_founding: !community.is_founded().await,
         shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
         superseded: community.superseded().filter(|_| member),
         lost_branch: community.lost_side_to_carry().filter(|_| member),
+        last_resort_held,
+        key_packages_held,
     }
 }
 
@@ -721,7 +835,7 @@ fn adds_bots(entry: &pb::Signed) -> bool {
 fn bots_off() -> ApiError {
     ApiError::new(
         ErrorCode::NotPermitted,
-        "This server doesn't take bots or webhooks yet. Its operator can turn them on with COMVOIP_BOTS=true.",
+        "This server doesn't take bots or webhooks. Its owner can turn them on with: sudo moose set COMVOIP_BOTS=yes",
     )
 }
 
@@ -731,6 +845,13 @@ fn not_open() -> ApiError {
         "That conversation isn't open on this connection, or no longer exists.",
     )
 }
+
+/// Why a socket is closed to sign in again later. The app says its own
+/// network's crowd keeps it out only where a reason says "from your
+/// network" (web/src/worker.ts, `OWN_NETWORK`), as the test below holds.
+const SIGN_INS_FROM_NETWORK: &str = "Too many sign-ins from your network.";
+const OPEN_FROM_NETWORK: &str = "Too many connections are open from your network.";
+const SIGNING_IN_EVERYWHERE: &str = "Too many connections are signing in.";
 
 /// Closes a socket whose client should sign in again in `seconds`: code
 /// 1013 (try again later), its reason the whole seconds to wait first,
@@ -778,7 +899,7 @@ async fn run(
             first.map_err(|_| "no auth in time")??
         }
         _ = &mut place.evicted => {
-            let _ = tx.send(try_again(1, "Too many connections are signing in.")).await;
+            let _ = tx.send(try_again(1, SIGNING_IN_EVERYWHERE)).await;
             return Err("closed for a newer socket signing in");
         }
     };
@@ -794,12 +915,10 @@ async fn run(
     if let Err(wait) = app.sign_ins.spend(ip, now) {
         let e = ApiError::new(
             ErrorCode::RateLimited,
-            format!("Slow down. Try again in {wait} seconds."),
+            format!("Slow down. Try again {}.", wait::after(wait)),
         );
         let _ = tx.send(COMMUNITY.error(request_id, &e, "auth rate")).await;
-        let _ = tx
-            .send(try_again(wait, "Too many sign-ins from your network."))
-            .await;
+        let _ = tx.send(try_again(wait, SIGN_INS_FROM_NETWORK)).await;
         return Err("auth rate limited");
     }
     let known = match auth
@@ -820,6 +939,7 @@ async fn run(
         &nonce,
         &auth,
         known,
+        || app.newcomers.keeps(ip),
     )
     .await
     {
@@ -837,8 +957,17 @@ async fn run(
             return Err("login failed");
         }
     };
-    let member = app.community.is_member(&session.identity).await;
-    let _socket = match app.sockets.take(session.identity, ip, member) {
+    let mut account = AccountHere::default();
+    let vouched = match account.vouches(&app, &session.identity).await {
+        Ok(vouched) => vouched,
+        Err(e) => {
+            let _ = tx
+                .send(COMMUNITY.error(request_id, &ApiError::internal(), &e.to_string()))
+                .await;
+            return Err("login failed");
+        }
+    };
+    let mut socket = match app.sockets.take(session.identity, ip, vouched) {
         Ok(held) => held,
         Err(NoPlace::Identity) => {
             let e = ApiError::new(
@@ -876,6 +1005,8 @@ async fn run(
     let mut returns = app.events.returns();
     let _connected = Connected::new(&app, session.identity).await;
     let member = app.community.is_member(&session.identity).await;
+    let (last_resort_held, key_packages_held) =
+        crate::delivery::key_packages_held(&app.pool, 0, &session.device).await;
     let ready = pb::Ready {
         session: session_id.to_vec(),
         member,
@@ -886,6 +1017,8 @@ async fn run(
         // told only to members, as for a conversation (`opened_ready`).
         superseded: app.community.superseded().filter(|_| member),
         lost_branch: None,
+        last_resort_held,
+        key_packages_held,
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
@@ -906,17 +1039,40 @@ async fn run(
     // back here.
     let (relayed, mut from_relays) = tokio::sync::mpsc::channel(crate::relay::QUEUE);
     let mut relays = crate::relay::Relays::new(app.clone(), session.clone(), relayed);
+    let mut held = HeldAnswers::default();
     loop {
         let due = assembly.as_ref().map(|a| a.due);
         tokio::select! {
             incoming = next_message(&mut rx) => {
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                let Some(request) = incoming? else { continue };
+                let incoming = incoming?;
+                // Before each frame, a ping too, so nobody keeps a member's
+                // place long after leaving or being removed.
+                match account.vouches(&app, &session.identity).await {
+                    Ok(vouched) if socket.recount(&app.sockets, ip, vouched).is_err() => {
+                        // First what is on its way, as that it was removed.
+                        let told = async {
+                            while let Ok(out) = events.recv().await {
+                                if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
+                                    tx.send(WsMessage::Binary(out.frame.clone())).await?;
+                                }
+                            }
+                            Ok::<_, axum::Error>(())
+                        };
+                        let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
+                        let _ = tx.send(try_again(5, OPEN_FROM_NETWORK)).await;
+                        return Err("too many sockets for the network");
+                    }
+                    Ok(_) => {}
+                    // Counted as before until the database answers again.
+                    Err(e) => tracing::warn!(error = %e, "asking whether a connection's account is here failed"),
+                }
+                let Some(request) = incoming else { continue };
                 let to = To(request.space);
                 // Every frame counts against the allowance, whatever space
                 // it names or whether that space exists.
-                if let Err(wait) = limit.take(Instant::now()) {
-                    let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again in {wait} seconds."));
+                if let Err(wait) = limit.take(tokio::time::Instant::now().into_std()) {
+                    let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again {}.", wait::after(wait)));
                     tx.send(to.error(request.request_id, &e, "request rate")).await.map_err(|_| "send failed")?;
                     continue;
                 }
@@ -1002,7 +1158,7 @@ async fn run(
                     } else {
                         opened.open(request.space);
                         let ready =
-                            opened_ready(&app, community, &session.identity, session_id.to_vec())
+                            opened_ready(&app, community, &session, session_id.to_vec())
                                 .await;
                         to.reply(request.request_id, Reply::Ready(ready))
                     };
@@ -1034,7 +1190,26 @@ async fn run(
                     }
                     _ => None,
                 };
+                let asks_for_copy = matches!(
+                    request.request,
+                    Some(Request::MoveSpace(_) | Request::KeepReplica(_))
+                );
+                let request_id = request.request_id;
+                let joins = request.space == 0 && matches!(request.request, Some(Request::SubmitEntry(_)));
                 let response = respond(&app, community, &session, ip, request).await;
+                // A join this connection made is stored: others behind its
+                // address may be waiting for the place.
+                if joins && app.community.is_member(&session.identity).await {
+                    let _ = socket.recount(&app.sockets, ip, true);
+                }
+                let response = if asks_for_copy && waits_for_place(request_id, &response) {
+                    match held.hold(response) {
+                        Some(response) => response,
+                        None => continue,
+                    }
+                } else {
+                    response
+                };
                 if large.is_some() {
                     // A connection that stops reading gives back its share
                     // of the allowance by being closed.
@@ -1054,7 +1229,19 @@ async fn run(
                 drop(large);
             }
             Some(relayed) = from_relays.recv() => {
-                tx.send(relayed).await.map_err(|_| "send failed")?;
+                let crate::relay::ToDevice { frame, held } = relayed;
+                // As for a large reply: a connection that stops reading
+                // gives back what is held for it by being closed.
+                let bound = app.config.large_reply_timeout
+                    + Duration::from_secs(
+                        reply_len(&frame) as u64
+                            / app.config.slowest_link_bytes_per_second.max(1),
+                    );
+                tokio::time::timeout(bound, tx.send(frame))
+                    .await
+                    .map_err(|_| "relayed frame not taken in time")?
+                    .map_err(|_| "send failed")?;
+                drop(held);
             }
             event = events.recv() => {
                 match event {
@@ -1104,6 +1291,9 @@ async fn run(
             _ = resets.changed() => {
                 let _ = tx.send(WsMessage::Close(None)).await;
                 return Err("fan-out interrupted");
+            }
+            response = held.due() => {
+                tx.send(response).await.map_err(|_| "send failed")?;
             }
             // An upload in parts not finished in time lapses.
             () = async {
@@ -1157,7 +1347,7 @@ pub(crate) async fn answer_relayed(
     app: &Arc<App>,
     community: &CommunityService,
     session: &Session,
-    ip: IpAddr,
+    (home, ip): (&Host, IpAddr),
     frame: pb::ClientFrame,
 ) -> axum::body::Bytes {
     let to = To(frame.space);
@@ -1201,16 +1391,26 @@ pub(crate) async fn answer_relayed(
             {
                 let open =
                     matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
+                let waits = app.relay_waits.take(crate::community::site(ip));
                 match LargeReply::reserve(app, session.identity) {
-                    Some(slot) => slot.acquire(open).await.ok(),
-                    None => None,
+                    Some(slot) if waits.is_some() => slot.acquire(open).await.ok(),
+                    _ => None,
                 }
                 .ok_or(())
                 .map(Some)
             }
             _ => Ok(None),
         };
+        let joins = matches!(frame.request, Some(Request::JoinVoice(_)));
+        let join = joins.then(|| app.relay_joins.take(home.clone()));
         match large {
+            _ if matches!(join, Some(None)) => {
+                let busy = ApiError::new(
+                    ErrorCode::RateLimited,
+                    "Too many people are joining calls at once. Try again in a moment.",
+                );
+                to.error(id, &busy, "relayed joins per home")
+            }
             Ok(large) => {
                 let reply = handle(app, community, to, session, ip, id, frame.request).await;
                 drop(large);
@@ -1538,6 +1738,7 @@ async fn handle(
                     &app.delivery,
                     community,
                     crate::media::Uploader::Signed(session),
+                    app.community.is_member(&session.identity).await,
                     &c,
                     now_seconds(),
                 )
@@ -1619,7 +1820,11 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::GetReports(_) => match app.reports.list(community, session, now_seconds()).await {
+        Request::GetReports(g) => match app
+            .reports
+            .list(community, session, &g, now_seconds())
+            .await
+        {
             Ok(reports) => to.reply(id, Reply::Reports(reports)),
             Err(f) => to.failure(id, f),
         },
@@ -1734,9 +1939,7 @@ async fn handle(
             let Some(known) = community.member_identity(&session.identity).await else {
                 return to.error(id, &ApiError::not_a_member(), "publish by non-member");
             };
-            match identity::publish(&app.pool, &app.events, &session.identity, &document, known)
-                .await
-            {
+            match identity::publish(&app.pool, &app.events, session, &document, known).await {
                 Ok(Some(newest)) => {
                     let event = pb::event::Event::IdentityUpdated(newest);
                     announce_where_member(app, session.identity, event).await;
@@ -1752,6 +1955,14 @@ async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_network_s_own_crowd_is_said_to_come_from_it() {
+        for reason in [SIGN_INS_FROM_NETWORK, OPEN_FROM_NETWORK] {
+            assert!(reason.contains("from your network"), "{reason}");
+        }
+        assert!(!SIGNING_IN_EVERYWHERE.contains("from your network"));
+    }
 
     #[test]
     fn the_client_address_comes_from_the_proxy_only_when_configured() {

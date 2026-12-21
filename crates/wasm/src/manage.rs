@@ -1,9 +1,9 @@
 //! Managing a community from the app: the changes it can ask for, as
 //! JSON, and the community's roles, bans and audit log for its screens.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use comvoip_core::community::{Community, Subject};
+use comvoip_core::community::{Community, Subject, invite_named};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::Message as _;
@@ -141,6 +141,7 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
         member: id,
         until: if stored == 1 { 2 } else { 1 },
         approve: true,
+        ..Default::default()
     }))
 }
 
@@ -151,11 +152,13 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// `{kind: "createRole", name, color?, permissions?, hoist?,
 /// mentionable?}`, `{kind: "editRole", role, name?, color?, permissions?,
 /// hoist?, mentionable?}`, `{kind: "deleteRole", role}`,
+/// `{kind: "moveRole", role, position}` (1 is just above @everyone),
 /// `{kind: "setMemberRoles", member, roles}`, `{kind: "setOverwrite",
-/// channel, role? | member?, allow, deny}`, `{kind: "kick" | "unban",
-/// member}`, `{kind: "ban", member, reason?}`, `{kind: "timeout", member,
-/// until}`, `{kind: "setNickname", member, nickname}`, `{kind: "rename",
-/// name}`, `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
+/// channel, role? | member?, allow, deny}`, `{kind: "unban", member}`,
+/// `{kind: "kick" | "ban", member, reason?}`, `{kind: "timeout", member,
+/// until, reason?}`, `{kind: "revokeInvite", invite}` (its id, as
+/// [`invites`] gives it), `{kind: "setNickname", member, nickname}`,
+/// `{kind: "rename", name}`, `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
 /// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]),
 /// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
 /// "editBot", member, channels}`, `{kind: "removeBot", member}`, `{kind:
@@ -235,6 +238,10 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "deleteRole" => Change::DeleteRole(pb::DeleteRole {
             role: number(action, "role")?,
         }),
+        "moveRole" => Change::MoveRole(pb::MoveRole {
+            role: number(action, "role")?,
+            position: u32::try_from(number(action, "position")?).map_err(|_| bad("position"))?,
+        }),
         "setMemberRoles" => Change::SetMemberRoles(pb::SetMemberRoles {
             member: member(action)?,
             roles: action["roles"]
@@ -257,6 +264,8 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         }),
         "kick" => Change::Kick(pb::Kick {
             member: member(action)?,
+            reason: optional_text(action, "reason").unwrap_or_default(),
+            sealed_reason: Default::default(),
         }),
         "ban" => Change::Ban(pb::Ban {
             sealed_reason: Default::default(),
@@ -269,7 +278,11 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "timeout" => Change::Timeout(pb::Timeout {
             member: member(action)?,
             until: number(action, "until")?,
+            reason: optional_text(action, "reason").unwrap_or_default(),
             ..Default::default()
+        }),
+        "revokeInvite" => Change::RevokeInvite(pb::RevokeInvite {
+            code_hash: crate::unb64(&text(action, "invite")?).map_err(|_| bad("invite"))?,
         }),
         "setNickname" => Change::SetNickname(pb::SetNickname {
             sealed_nickname: Default::default(),
@@ -381,7 +394,8 @@ pub fn card_preview(code: &str) -> Result<Value, JsError> {
 }
 
 /// The bots and webhooks: bots by member id, `{commands, grants: [{channel,
-/// permissions}], reads: [channel]}`; webhooks `[{id, channel, name, relayBot, tokenHash}]`.
+/// permissions}], reads: [channel]}`; webhooks `[{id, channel, name,
+/// relayBot, tokenHash, maker}]`, `maker` who made its present URL.
 pub fn bot_of(c: &Community, member: &PublicKey) -> Value {
     match c.bot(member) {
         Some(bot) => json!({
@@ -403,6 +417,79 @@ pub fn webhooks(c: &Community) -> Vec<Value> {
                 "name": w.name,
                 "relayBot": w.relay_bot.as_ref().map(hex),
                 "tokenHash": crate::b64(&w.token_hash),
+                "maker": hex(&w.maker),
+            })
+        })
+        .collect()
+}
+
+/// Every invite the log holds, newest first: `[{id, maker, makerName, made,
+/// expiresAt, maxUses, state, revealing, invitee, joined: [{member, name, at}]}]`.
+/// `id` is its code's hash, base64url; times are Unix seconds, 0 for never;
+/// `state` is "open", or why nobody can join with it: "cancelled",
+/// "banned" (its maker is), "used" up or "expired". `revealing` marks one
+/// whose code its joins leave in the log. `joined` are those who came by
+/// it, oldest first, under the keys they have now.
+pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Value> {
+    let mut made = HashMap::new();
+    let mut joined: HashMap<_, Vec<Value>> = HashMap::new();
+    for signed in log {
+        let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
+            continue;
+        };
+        match &entry.change {
+            Some(Change::CreateInvite(_)) => {
+                made.insert(entry.sequence, entry.created_at);
+            }
+            Some(Change::Join(join)) => {
+                if let (Ok(Some(invite)), Ok(member)) =
+                    (invite_named(join), PublicKey::from_bytes(&entry.author))
+                {
+                    joined.entry(invite).or_default().push(json!({
+                        "member": hex(&member),
+                        "name": names.get(&entry.author).map(|n| &n.name),
+                        "at": entry.created_at,
+                    }));
+                }
+            }
+            Some(Change::RotateIdentity(change)) => {
+                if let Some((old, new)) = key_change(change, &c.disputed) {
+                    for who in joined.values_mut().flatten() {
+                        if who["member"] == hex(&old) {
+                            who["member"] = json!(hex(&new));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut list: Vec<_> = c.invites.iter().collect();
+    list.sort_by_key(|(_, i)| std::cmp::Reverse(i.created));
+    list.into_iter()
+        .map(|(hash, i)| {
+            let state = if i.revoked {
+                "cancelled"
+            } else if c.maker_banned(i) {
+                "banned"
+            } else if i.max_uses != 0 && i.uses >= i.max_uses {
+                "used"
+            } else if i.expires_at != 0 && now > i.expires_at {
+                "expired"
+            } else {
+                "open"
+            };
+            json!({
+                "id": crate::b64(hash),
+                "maker": hex(&i.creator),
+                "makerName": names.get(i.creator.as_bytes().as_slice()).map(|n| &n.name),
+                "made": made.get(&i.created),
+                "expiresAt": i.expires_at,
+                "maxUses": i.max_uses,
+                "state": state,
+                "revealing": i.reveals(),
+                "invitee": i.invitee.as_ref().map(hex),
+                "joined": joined.remove(hash).unwrap_or_default(),
             })
         })
         .collect()
@@ -447,53 +534,121 @@ pub fn overwrites(c: &Community, channel: u64) -> Vec<Value> {
         .collect()
 }
 
-/// Every permission with the name the app shows: `[{value, name,
-/// channel}]`, `channel` true for those overwrites can change.
-pub fn permission_names() -> Vec<Value> {
-    Permissions::NAMED
-        .iter()
-        .map(|(p, name)| {
-            json!({"value": p.0, "name": name, "channel": Permissions::CHANNEL.contains(*p)})
-        })
-        .collect()
-}
-
 /// The identity key a bot card's document names.
-fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
+pub(crate) fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
     let card = pb::BotCard::decode(card?.body.as_slice()).ok()?;
     let document = pb::IdentityDocument::decode(card.identity_document?.body.as_slice()).ok()?;
     Some(document.identity_key)
 }
 
-/// Adds to `names` the display name each identity has in `entries`,
-/// later entries winning, so members who left are still named. The log
-/// was verified as it was applied, so entries are only decoded here.
-pub fn add_names(names: &mut HashMap<Vec<u8>, String>, entries: &[Signed]) {
+/// The old key and the new one of a logged change of identity key that
+/// changed someone's key, given the community's `disputed` keys.
+///
+/// One whose new key is disputed changed nobody's: the log keeps a
+/// rotation that only disputed an identity, and its new key may be anyone's,
+/// a member's too. One applied before its identity was found disputed is
+/// left out as well, since that identity lost its place then.
+pub(crate) fn key_change(
+    change: &pb::RotateIdentity,
+    disputed: &BTreeMap<PublicKey, u64>,
+) -> Option<(PublicKey, PublicKey)> {
+    let statement = change.statement.as_ref()?;
+    let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
+    let key = |bytes| PublicKey::from_bytes(bytes).ok();
+    let (old, new) = (key(&named.old_identity_key)?, key(&named.new_identity_key)?);
+    (!disputed.contains_key(&new)).then_some((old, new))
+}
+
+/// Every key the holder of `identity` has had by `log`, the one they have
+/// now first. The log knows them also once they left or were banned.
+/// `disputed` is the community's (see [`key_change`]).
+pub fn keys_of(
+    log: &[Signed],
+    disputed: &BTreeMap<PublicKey, u64>,
+    identity: PublicKey,
+) -> Vec<PublicKey> {
+    let changes: Vec<_> = log
+        .iter()
+        .filter_map(|signed| {
+            match CommunityEntry::decode(signed.body.as_slice())
+                .ok()?
+                .change?
+            {
+                Change::RotateIdentity(change) => key_change(&change, disputed),
+                _ => None,
+            }
+        })
+        .collect();
+    let now = changes.iter().fold(
+        identity,
+        |now, (old, new)| if *old == now { *new } else { now },
+    );
+    let mut keys = vec![now];
+    for (old, new) in changes.iter().rev() {
+        if keys.last() == Some(new) {
+            keys.push(*old);
+        }
+    }
+    keys
+}
+
+/// What the log last called someone.
+#[derive(Default)]
+pub struct Named {
+    pub name: String,
+    pub address: String,
+    /// The address is a member key's: the name says nothing.
+    pub member_key: bool,
+    /// The nickname they had, plain or sealed under the names key.
+    pub nickname: String,
+    pub sealed_nickname: Vec<u8>,
+}
+
+/// By identity key.
+pub type Names = HashMap<Vec<u8>, Named>;
+
+/// Adds to `names` what each identity is called in `entries`, later
+/// entries winning, so members who left are still named. The log was
+/// verified as it was applied, so entries are only decoded here.
+pub fn add_names(names: &mut Names, entries: &[Signed]) {
     for signed in entries {
         let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
             continue;
         };
-        if let Some(Change::AddBot(pb::AddBot {
-            card: Some(card), ..
-        })) = &entry.change
-            && let Ok(card) = pb::BotCard::decode(card.body.as_slice())
-            && let Some(d) = card
-                .identity_document
-                .and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok())
-        {
-            names.insert(d.identity_key, card.name);
-            continue;
-        }
-        let document = match entry.change {
-            Some(Change::Found(f)) => f.owner_document,
-            Some(Change::Join(j)) => j.identity_document,
-            Some(Change::UpdateIdentity(u)) => u.document,
-            Some(Change::RotateIdentity(r)) => r.new_document,
-            _ => None,
+        let (document, card) = match entry.change {
+            Some(Change::SetNickname(n)) => {
+                if let Some(named) = names.get_mut(&n.member) {
+                    named.nickname = n.nickname;
+                    named.sealed_nickname = n.sealed_nickname;
+                }
+                continue;
+            }
+            Some(Change::AddBot(b)) => {
+                let Some(card) = b
+                    .card
+                    .and_then(|c| pb::BotCard::decode(c.body.as_slice()).ok())
+                else {
+                    continue;
+                };
+                (card.identity_document, Some(card.name))
+            }
+            // Nobody keeps a nickname over leaving and joining again.
+            Some(Change::Join(j)) => {
+                names.remove(&entry.author);
+                (j.identity_document, None)
+            }
+            Some(Change::Found(f)) => (f.owner_document, None),
+            Some(Change::UpdateIdentity(u)) => (u.document, None),
+            Some(Change::RotateIdentity(r)) => (r.new_document, None),
+            _ => continue,
         };
         if let Some(d) = document.and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok())
         {
-            names.insert(d.identity_key, d.display_name);
+            let named = names.entry(d.identity_key).or_default();
+            named.name = card.unwrap_or(d.display_name);
+            named.member_key = comvoip_core::address::Address::parse(&d.address)
+                .is_ok_and(|a| comvoip_core::member::is_member_address(&a));
+            named.address = d.address;
         }
     }
 }
@@ -502,7 +657,7 @@ pub fn add_names(names: &mut HashMap<Vec<u8>, String>, entries: &[Signed]) {
 /// time, kind, target?, targetName?}]`, `kind` the change's name and
 /// `target` the member it acts on, named by `names` (see [`names`]).
 /// The log was verified as it was applied, so entries are only decoded.
-pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
+pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
     log.iter()
         .rev()
         .take(AUDIT_ENTRIES)
@@ -553,15 +708,172 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
             let mut v = json!({
                 "sequence": entry.sequence,
                 "author": hex(&author),
-                "authorName": names.get(author.as_bytes().as_slice()),
+                "authorName": names.get(author.as_bytes().as_slice()).map(|n| &n.name),
                 "time": entry.created_at,
                 "kind": kind,
             });
             if let Some(target) = target.and_then(|t| PublicKey::from_bytes(&t).ok()) {
                 v["target"] = json!(hex(&target));
-                v["targetName"] = json!(names.get(target.as_bytes().as_slice()));
+                v["targetName"] = json!(names.get(target.as_bytes().as_slice()).map(|n| &n.name));
             }
             Some(v)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> PublicKey {
+        comvoip_core::keys::SigningKey::generate().public()
+    }
+
+    fn entry(change: Change) -> Signed {
+        let body = CommunityEntry {
+            change: Some(change),
+            ..Default::default()
+        };
+        Signed {
+            body: body.encode_to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn change(old: PublicKey, new: PublicKey) -> Signed {
+        let statement = pb::RotationStatement {
+            old_identity_key: old.to_vec(),
+            new_identity_key: new.to_vec(),
+            ..Default::default()
+        };
+        entry(Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(Signed {
+                body: statement.encode_to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn someone_banned_keeps_the_name_and_nickname_the_log_last_gave_them() {
+        let document = |name: &str| {
+            Some(Signed {
+                body: pb::IdentityDocument {
+                    identity_key: vec![7; 32],
+                    display_name: name.into(),
+                    address: "bo@a.example".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+                ..Default::default()
+            })
+        };
+        let entry = |change| Signed {
+            body: CommunityEntry {
+                author: vec![7; 32],
+                change: Some(change),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        let join = || {
+            entry(Change::Join(pb::Join {
+                identity_document: document("Bo"),
+                ..Default::default()
+            }))
+        };
+        let mut names = Names::new();
+        let log = [
+            join(),
+            entry(Change::SetNickname(pb::SetNickname {
+                member: vec![7; 32],
+                nickname: "Captain".into(),
+                ..Default::default()
+            })),
+            entry(Change::UpdateIdentity(pb::UpdateIdentity {
+                document: document("Bob"),
+            })),
+            entry(Change::Ban(pb::Ban {
+                member: vec![7; 32],
+                ..Default::default()
+            })),
+        ];
+        add_names(&mut names, &log);
+        let bo = &names[[7; 32].as_slice()];
+        assert_eq!((bo.name.as_str(), bo.nickname.as_str()), ("Bob", "Captain"));
+
+        add_names(&mut names, &[join()]);
+        assert_eq!(names[[7; 32].as_slice()].nickname, "");
+    }
+
+    #[test]
+    fn a_removal_names_whom_it_took_out_by_the_key_they_have_now() {
+        let [first, second, third] = [key(), key(), key()];
+        let kick = entry(Change::Kick(pb::Kick {
+            member: first.to_vec(),
+            ..Default::default()
+        }));
+        let log = [kick, change(first, second), change(second, third)];
+        let query = crate::audit::Query {
+            person: Vec::new(),
+            kind: None,
+            limit: 10,
+        };
+        let page = crate::audit::read(&log, &BTreeMap::new(), None, &query);
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.last().unwrap()["removed"], json!(hex(&third)));
+    }
+
+    #[test]
+    fn someones_keys_are_found_from_any_of_them() {
+        let [first, second, third, other, others] = [key(), key(), key(), key(), key()];
+        let log = [
+            change(first, second),
+            change(other, others),
+            change(second, third),
+        ];
+        for one in [first, second, third] {
+            assert_eq!(keys_of(&log, &BTreeMap::new(), one), [third, second, first]);
+        }
+        assert_eq!(keys_of(&[], &BTreeMap::new(), first), [first]);
+    }
+
+    #[test]
+    fn a_rotation_that_only_disputed_an_identity_joins_nobodys_keys() {
+        let [attacker, member] = [key(), key()];
+        let kick = entry(Change::Kick(pb::Kick {
+            member: attacker.to_vec(),
+            ..Default::default()
+        }));
+        let roles = |member: PublicKey, roles: Vec<u64>| {
+            entry(Change::SetMemberRoles(pb::SetMemberRoles {
+                member: member.to_vec(),
+                roles,
+            }))
+        };
+        // The log keeps a rotation by a replaced recovery key, naming a
+        // member's key, and holds both keys disputed by it.
+        let log = [
+            kick,
+            roles(attacker, vec![5]),
+            change(attacker, member),
+            roles(member, Vec::new()),
+        ];
+        let disputed = BTreeMap::from([(attacker, 2), (member, 2)]);
+        assert_eq!(keys_of(&log, &disputed, attacker), [attacker]);
+        assert_eq!(keys_of(&log, &disputed, member), [member]);
+        let query = crate::audit::Query {
+            person: Vec::new(),
+            kind: None,
+            limit: 10,
+        };
+        let page = crate::audit::read(&log, &disputed, None, &query);
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.last().unwrap()["removed"], json!(hex(&attacker)));
+        // The member had no roles, so emptying them takes none away.
+        let newest = entries.first().unwrap()["parts"].to_string();
+        assert!(!newest.contains("took from"), "{newest}");
+    }
 }

@@ -358,6 +358,44 @@ async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
     assert_eq!(answer, json!({ "gone": [0] }));
 }
 
+/// A message just before must not hold it back, and the session that made
+/// the change isn't told.
+#[tokio::test]
+async fn a_change_to_the_account_wakes_its_other_sessions_at_once() {
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let erin = Person::new();
+    let hers = session(&server, &erin, "erin").await;
+    let acting = new_session(&server, "erin").await;
+    let (endpoint, mut pushes) = push_service(201).await;
+    let (phone, laptop) = (Browser::new(), Browser::new());
+    for (token, browser, path) in [(&hers, &phone, "phone"), (&acting, &laptop, "laptop")] {
+        let subscription = browser.subscription(&format!("{endpoint}/{path}"));
+        http.call(
+            reqwest::Method::PUT,
+            "/v1/push/subscription",
+            Some(token),
+            Some(subscription),
+        )
+        .await;
+    }
+    let push = &server.app.push;
+    use comvoip_server::push::Kind;
+    push.wake_account(&server.pool, "erin", Kind::Message).await;
+    next(&mut pushes).await;
+    next(&mut pushes).await;
+    let acting = Sha256::digest(B64.decode(acting).unwrap());
+    push.wake_account_but(&server.pool, "erin", Kind::Account, &acting)
+        .await;
+    let told = next(&mut pushes).await;
+    assert_eq!(told.path, "/phone");
+    assert_eq!(
+        payload(&phone.open(&told.body)),
+        json!({ "t": "", "k": "account" })
+    );
+    none(&mut pushes).await;
+}
+
 #[tokio::test]
 async fn a_subscription_its_push_service_calls_gone_is_deleted() {
     let server = push_server().await;

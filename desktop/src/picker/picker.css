@@ -1,41 +1,13 @@
-/* This window's own page: the web app's design (docs/design/interface.md),
-   with the colours, sizes and focus of web/src/styles.css. */
-:root {
-  color-scheme: light dark;
-  --accent: #5b5bd6;
-  --accent-strong: #4646c0;
-  --accent-soft: #ececfd;
-  --bg: #ffffff;
-  --bg-soft: #f7f7fa;
-  --text: #1c1c24;
-  --muted: #6b6b7b;
-  --line: #e4e4eb;
-  --on-accent: #ffffff;
-  --radius: 10px;
-  /* Every button is this wide, whatever its word. */
-  --action: 9.5rem;
-  font: 15px/1.45 Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  color: var(--text);
-  background: var(--bg);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --accent: #8080f0;
-    --accent-strong: #9a9af5;
-    --accent-soft: #2a2a4a;
-    --bg: #16161b;
-    --bg-soft: #1c1c23;
-    --text: #ececf1;
-    --muted: #9a9aab;
-    --line: #2b2b35;
-    /* White falls short of 4.5:1 on the dark theme's accent. */
-    --on-accent: #16161b;
-  }
-}
+/* The window that asks which screen to share, in the app's design
+   (docs/design/interface.md). Its values come from tokens.css. */
+@import "tokens.css";
 
 * {
   box-sizing: border-box;
+}
+
+html {
+  color-scheme: light dark;
 }
 
 body {
@@ -43,17 +15,24 @@ body {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  font-family: var(--font);
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  color: var(--text);
+  background: var(--canvas);
 }
 
 main {
   flex: 1;
   overflow: auto;
-  padding: 1.25rem 1.4rem;
+  padding: var(--space-24);
 }
 
 h1 {
-  font-size: 1.15rem;
-  margin: 0 0 0.25rem;
+  font-size: var(--text-lg);
+  line-height: var(--line-lg);
+  font-weight: var(--strong);
+  margin: 0 0 var(--space-4);
 }
 
 #status {
@@ -62,11 +41,13 @@ h1 {
 }
 
 h2 {
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--caps);
   color: var(--muted);
-  margin: 1.25rem 0 0.5rem;
+  margin: var(--space-24) 0 var(--space-8);
 }
 
 .sources {
@@ -75,26 +56,31 @@ h2 {
   padding: 0;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
-  gap: 0.75rem;
+  gap: var(--space-12);
 }
 
+/* The app's buttons and fields (web/src/styles.css), for this page. */
 button {
   font: inherit;
-  font-weight: 500;
+  font-weight: var(--medium);
   color: inherit;
-  padding: 0.55rem 0.95rem;
+  min-height: var(--height-36);
+  padding: var(--space-4) var(--space-16);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg);
+  border-radius: var(--corner-8);
+  background: var(--canvas);
   cursor: pointer;
 }
 
-button:hover:not(:disabled) {
-  background: var(--bg-soft);
+@media (hover: hover) {
+  button:hover:not(:disabled) {
+    background: var(--hover);
+  }
 }
 
-button.primary {
-  font-weight: 600;
+button.primary,
+button.primary:hover:not(:disabled) {
+  font-weight: var(--strong);
   background: var(--accent);
   border-color: var(--accent);
   color: var(--on-accent);
@@ -120,23 +106,24 @@ input:focus-visible {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
-  padding: 0.5rem;
+  gap: var(--space-8);
+  padding: var(--space-8);
   text-align: left;
 }
 
-/* What is chosen carries the accent as a tint. */
-.sources button[aria-pressed="true"] {
+/* What is chosen carries the accent as a tint, under the pointer too. */
+.sources button[aria-pressed="true"],
+.sources button[aria-pressed="true"]:hover:not(:disabled) {
   border-color: var(--accent);
-  background: var(--accent-soft);
+  background: var(--chosen);
 }
 
 .sources img {
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: contain;
-  background: #000;
-  border-radius: 6px;
+  background: var(--stage);
+  border-radius: var(--corner-6);
 }
 
 .sources span {
@@ -152,8 +139,8 @@ footer {
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 0.5rem;
-  padding: 1rem 1.4rem;
+  gap: var(--space-8);
+  padding: var(--space-16) var(--space-24);
   border-top: 1px solid var(--line);
 }
 
@@ -161,7 +148,7 @@ footer label {
   flex: 1 1 14rem;
   display: flex;
   align-items: flex-start;
-  gap: 0.6rem;
+  gap: var(--space-8);
 }
 
 footer label[hidden] {
@@ -170,26 +157,30 @@ footer label[hidden] {
 
 footer label strong {
   display: block;
-  font-size: 0.9rem;
-  font-weight: 600;
+  font-size: var(--text-sm);
+  line-height: var(--line-md);
+  font-weight: var(--strong);
 }
 
 footer label small {
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
   color: var(--muted);
 }
 
 footer input {
   flex: none;
-  margin: 0.25rem 0 0;
+  margin: var(--space-4) 0 0;
   accent-color: var(--accent);
 }
 
+/* Every button is this wide, whatever its word. */
 footer button {
-  min-width: var(--action);
+  min-width: 9rem;
 }
 
 /* Narrow: the buttons share the full width. */
-@media (max-width: 600px) {
+@media (max-width: 37.5em) {
   footer label {
     flex-basis: 100%;
   }

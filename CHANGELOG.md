@@ -1,12 +1,609 @@
 # Changelog
 
-Notable changes to ComVOIP, newest first. Versions follow
+Notable changes to Moose, formerly ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/). A published release has the tag
 `v<version>` and the server image `ghcr.io/commvnist/comvoip:v<version>`.
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
 ## [Unreleased]
+
+## [0.7.0] - 2026-12-21
+
+### Security
+
+- **It is much harder for one person or server to use up what a server
+  has for everyone.** There are limits now on space for files, requests,
+  sign-ups, notifications and copies from other servers. In normal use you
+  won't meet them. If you do, this is what happens:
+  - **Files in direct and group conversations.** Nobody takes more than a
+    share of the space there, and the share gets smaller as the space
+    fills up. Past it the app says "You've used your share of this
+    server's space for files. Delete some files you sent on it, or ask its
+    owner for more room." Part of the space is kept for the community's
+    channels, so a file refused in a conversation with "This server is out
+    of space for files. Ask its owner for more room." may still be taken
+    in a channel. Messages go on in both cases.
+  - **Many files at once.** You can start 1 GB of uploads an hour, as
+    before, and less when the space is nearly full. The app says when to
+    try again.
+  - **Uploads on a slow connection** may take as long as they need while
+    they keep moving. Any other request has a minute to arrive, and longer
+    if it is large. Then the app says "This took too long to arrive. Check
+    the connection and try again."
+  - **A very busy network.** One network may have 2,000 requests under way
+    on a server. Past that nobody new is turned away. The slowest request
+    ends instead, with "The server is busy. Try again in a
+    moment.", and can be tried again at once.
+  - **Making an account without an invite,** where a server allows it,
+    works three times an hour from one home network. After that the app
+    says when to try again. An invite always works.
+  - **Moving a conversation to another server** can take longer while that
+    server copies others. It is refused if its files don't fit there, and
+    nothing is lost: it stays where it was.
+  - **Large changes to a conversation on another server,** such as adding
+    many people at once, go through your own server. Where too many arrive
+    together there, one may be refused and can be sent again in a moment.
+  - **Joining a call on another server** can be refused for a moment with
+    "Too many people are joining calls at once. Try again in a moment."
+  - **Joining a call that is held on another server** asks that server
+    about you only once your app has shown who you are. Each person may
+    have ten new servers asked, then one more a minute.
+- **An account stays signed in on at most 50 devices and browsers.** Past
+  that, the one unused longest is signed out, first among those that
+  aren't in your list of devices.
+- **Nobody can shut a member out of a channel for good.** A member with a
+  changed app could do so, and only leaving and joining again helped. The
+  app now finds its own way back in within seconds, in channels that at
+  most 64 devices read and where its owner may write.
+- **Someone without an account on a server can no longer use up another
+  member's allowance for copies there.** The app also gets a file from the
+  conversation it belongs to now, even when another one lists the same
+  file.
+- **Moving your account to another server takes a device that is signed in
+  to it.** If your app hears of a move that your server has no word of from
+  such a device, it asks "Did you move your account?" and changes nothing
+  until you answer. If it wasn't you, it keeps your account and its devices
+  as they were and offers to change your keys. After a move made with version
+  0.6, your other devices ask too.
+- **A device deletes what it kept only when you remove it with "Remove".**
+  Removed that way on another device, it deletes everything once it
+  reaches your server. Anything else that takes it off your account only
+  signs it out: it keeps its messages and asks "Did you remove this device
+  from your account?". Settings lists a device that one of your devices
+  signed out this way as "Signed out. It may still hold messages." with
+  "Erase it", which asks first.
+  - **Removing a device with version 0.6 of the app no longer wipes a
+    device on this version: it signs it out instead.** It keeps what it
+    has and asks, and whoever holds it answers. Erase it from a device on
+    this version. A device locked with a PIN and remote wipe still shuts:
+    the removal drops its share on your server. Reloading a page left
+    open on version 0.6 gets this version.
+  - The same holds for a removal made before your server was updated, and
+    with version 0.6 on your server a removed device asks instead of
+    deleting. A device that still runs version 0.6 deletes what it kept
+    as before.
+- **New keys delete what your other devices kept only when you changed them
+  while signed in.** If a device hears of new keys that your server has no
+  word of, it keeps everything and asks "Did you change your account's
+  keys?".
+- **If your account was moved without you,** "Your account moved" now has
+  "I didn't move it", which brings it back, with its name and every device
+  signed in to it. A device whose sign-in had ended is signed out, keeps its
+  messages, and asks: answering "I didn't remove it" there brings it back.
+- **Accounts are better protected when someone signs up with an invite.**
+
+### Added
+
+- **A new name and mark: Moose,** with the animal's head and antlers as
+  its icon. The app, its windows and its notifications carry them. You
+  don't have to do anything: your account, messages, settings, address and
+  links are as they were, and links that begin with `comvoip://` still open
+  the apps, beside new ones with `moose://`. Someone who runs a server has
+  nothing to change either.
+- **Sharper icons when small.** The smallest sizes, in browser tabs and
+  Windows' tray, have drawings of their own.
+- **Appearance.** Settings › Appearance chooses light, dark or what your
+  device uses, and the size of text. The size your browser is set to counts
+  too.
+- **A missed call leaves a line in its conversation** and counts as
+  unread, with a button to call back. People on 0.6.0 see it as a message
+  that says "Missed call". It is encrypted like any message. The server
+  isn't told what it is, though it can guess from its timing, since it
+  sees who joins and leaves a call.
+- **The caller is told when a call is declined or not answered.** A direct
+  call ends by itself about a minute after it started, if nobody answers.
+- **The microphone, speaker, camera and shared screen's quality can be
+  changed from the call's own controls.** A new quality applies to the
+  screen already being shared.
+- **A picture in a call can be made large, hidden, or fill the window.**
+- **Pictures open over the window,** with arrows to the ones before and
+  after, pinch or wheel to come closer, copy and save. Sound and video play
+  in place, and nothing of them is fetched before you press play.
+- **A whole emoji picker,** with search, the ones you last used and skin
+  tones.
+- **A message that couldn't be sent stays where it is,** with all its words,
+  "Try again" and "Remove", and so does a forum post. Both, and what still
+  waits for a connection, are there after a restart too. "Try again" says
+  why when the message can't go.
+- **Files to send show what they are,** and can be dropped anywhere on the
+  conversation. Of more than 10 the first 10 are kept.
+- **Search, pins and quoted messages go to the message,** however far back
+  this device keeps it. Pinned messages it keeps can be read offline, and
+  each is unpinned from the list of them.
+- **`moose set` lists a server's settings, says what each does, and
+  changes one.** A value that can't work is refused before anything changes.
+- **`moose uninstall`** stops a server and keeps its data.
+  `--delete-data` deletes it too, once you type the server's name.
+- **Backups each night, and whenever you type `moose backup`.** They hold
+  everything the server needs, members' files included, and are read back
+  once written. The [hosting guide](docs/self-hosting.md#backups) has the
+  line that copies them to another machine.
+- **`moose restore` puts a backup back** on the same machine, or sets the
+  server up again from it on a new one. It says what would be lost before it
+  asks, backs up what there is first, and goes back by itself if the server
+  doesn't start.
+- **`moose logs` shows what the server wrote,** or its calls, database or
+  HTTPS part, and `moose start` starts what stopped.
+- **The server logs trouble before members meet it:** a disk 80% and 90%
+  full, and calls that don't work, once when it starts and once when it ends.
+  `/healthz` still says only whether the server can serve.
+- **`moose doctor` says how your server is doing,** one line for each part:
+  its name and certificate, database, calls, disk, memory, clock, backups and
+  settings, with what to do where one needs it. It says so when every backup
+  is on the server's own disk, and gives the line that copies them elsewhere.
+  It prints no secrets and no members' addresses, so you can show it to
+  someone who helps.
+- **`moose`, a command for whoever runs a server:** `sudo moose update`,
+  `rollback`, `set` and `uninstall`. It runs the script in `/opt/comvoip`,
+  whose own commands (`install.sh --update`) work as before. Where another
+  program is called `moose`, that one is left alone, and yours is
+  `sudo /opt/comvoip/moose`.
+- **You can delete your own messages**, in channels, threads, forums, direct
+  messages and groups. "Delete for everyone" takes the message, its edits
+  and its files off the server, and off everyone's devices once they
+  connect. What someone read, copied or saved before stays theirs. Apps
+  from before this release show "This message was deleted." in its place.
+  Offline, the deletion waits and goes out when you are back. A reported
+  message stays with the moderators until they close the report. Where
+  deleting would tell the server that you wrote a message it doesn't know
+  the sender of, the app asks first.
+- **"Remove from this device"** takes any message out of view on one device
+  alone. Nobody else is told.
+- **Block someone,** from their card, a message, a friend request or your
+  friends list. What they write, their reactions and their profile are
+  hidden, their calls don't ring and you don't hear them in shared ones.
+  They aren't told. Your other devices take it up when their app is next
+  open. While the app is closed, a notification can still come from what
+  they write or mention you in, in places you share; it doesn't name them.
+  The list is under Settings › Blocked, which also says what blocking can't
+  do.
+- **Mute a channel, conversation or community,** for 1 hour, 8 hours or
+  until you unmute it, and choose what a channel or group notifies you of.
+  Right-click it, press and hold it, press Shift F10 on it, or use the bell
+  at the top. It holds on all your devices, as the level of each community
+  under Settings › Notifications now does; one whose app is closed takes it
+  up when it is next opened. While the app is closed, a channel notifies as
+  its community does, and until a timed mute ends what arrives is listed
+  without a sound.
+- **Answers in your threads notify you:** those you started or wrote in.
+  The bell in a thread turns it on or off there.
+- **Write to a fellow member from their card:** "Message" for a friend, else
+  "Add friend". Their picture and name beside a message open the card.
+- **It opens where you left it:** the same channel or conversation, which
+  your device keeps sealed. The browser's back and forward move between the
+  places you were in; on a phone, back leads from a channel to the list.
+- **Search says how far it looked:** back to the oldest message this device
+  keeps, and that another of your devices may have older ones. "Look in all
+  your places" searches every community and conversation at once, and more
+  than 50 matches can be shown.
+- **Sign out of this device,** under Settings › Account or Devices. It says
+  what is deleted here and what stays, offers to save a recovery key only
+  this device has, and takes the device off your account's list.
+- **Change your password,** under Settings › Account, with the one you have
+  now. Your other devices stay signed in, and each one still signed in is
+  told when it was changed and what the device that did it calls itself, by
+  a notification and in the app, until you answer there. If it wasn't you,
+  change your keys from that notice, which needs your recovery key; without
+  it, remove every device you don't know under Settings › Devices. It needs
+  a home server of this version, and a device on an older one isn't told.
+- **Remove or ban someone with what they leave behind.** One dialog cancels
+  their invite links, deletes their webhooks and their messages of the last
+  hour, day or week, and says what each does. When the connection is lost
+  halfway it says what isn't done yet, and trying again does the rest.
+  Bans and the audit log have "Clean up…" for what someone banned or
+  removed left, later on.
+- **Invite links have a list** under Community settings › Invites: who made
+  each, who came by it, and "Cancel link". One made by an older version is
+  marked: its code can be read by members once someone joined by it, so a
+  banned person could come back with it under a new account. Cancel it and
+  make a new one.
+- **The audit log says who did what to whom, and why,** and can be narrowed
+  to a person or a kind of change. People show under the name they have now.
+- **A private channel is a switch,** with the roles and members let in below
+  it. Roles can be put in order, and "View as this role" shows what one
+  sees.
+
+### Changed
+
+- **What you read stays where it is,** whatever arrives, loads or changes
+  size around it, and a message you press stays under the pointer until you
+  let go. Long conversations scroll smoothly, and the scroll bar stands for
+  all of the conversation.
+- **Your message shows as you press Enter,** as before, and now with a clock
+  if it takes more than a second to reach the server.
+- **The messages are one stop of the Tab key.** The arrows go from one to
+  the next, Enter goes into one, Escape back to the field. Messages are
+  edited in place.
+- **A name typed after "@" mentions its person** where only one goes by it.
+- **What you were writing is there after a restart or a crash,** with the
+  message it answers. It is kept encrypted with your messages on this
+  device, and erased when you send it, empty it or sign out.
+- **A file chosen just before you press Enter goes with the message.** It
+  could be left out.
+- **Conversations stand in the order of their last message.**
+- **On a phone, what you can do with a message opens below it,** and no
+  longer over the words above. "Jump to present" covers no words either.
+- **Your devices keep up with each other.** A friend added, a server joined,
+  someone blocked or a device removed on one device shows on the others at
+  once, not when they are next opened. It needs a server of this version.
+- **Notifications on a locked phone name no place** where this device has an
+  app lock and "Show message text" is off.
+- **An account's first device goes by its real name,** such as "Chrome on
+  Windows", where it was called "Browser". Like your other devices' names,
+  it is part of your public identity, which anyone who knows your address
+  can read. Accounts made before keep that name.
+- **Names show at once.** Who joins by a link made from now on sees what the
+  channels are called straight away, and a new group shows its own name
+  before anyone writes in it. The servers still can't read either.
+- **Settings keep still.** Your own settings, a community's and a channel's
+  open in one window that stays the same size, with its sections in a list
+  at the left. On a phone they fill the screen: the list first, then a
+  section. What you typed stays while you look at another section, and
+  closing with something unsaved asks first.
+- **Everything about your account is in Settings.** Your devices, linking
+  one, changing keys, moving home and where direct messages are kept moved
+  there from the Friends page, which now holds friends only. On a phone,
+  your picture at the top opens Settings from everywhere.
+- **Community settings open for every member.** Leaving the community is
+  there, and no longer beside its name.
+- **What is left to set up waits in one small card** at the foot of the
+  list, instead of strips over the conversation: saving the recovery key
+  and, for who set the server up, a test call. "Later" puts it off for a
+  week. The key is under Settings › Account until you've saved it.
+- **The bar over a conversation keeps its place** when the connection is
+  lost: that is said under it.
+- **Home and each server show one mark:** a count, or a dot where there is
+  nothing to count.
+- **Questions before something is lost say what follows,** in the app's own
+  window, with "Cancel" chosen. "Kick" is now "Remove".
+- **Permissions are explained,** each in a line, and named in plain words:
+  "Manage Server" is now "Manage community", and "Connect" is "Join calls".
+- **Lists in settings begin with what is in them.** "New role…", "New
+  webhook…", "New rule…", "Add bot…" and "Add emoji…" at the end open the
+  form.
+- **A role's colour stands before its name,** in the member list's
+  headings and wherever roles are listed, and no longer as a dot beside
+  people, where it looked like a sign that they are online.
+- **One card for signing in, invites, a locked device and errors,** the
+  same in the browser and on the apps' first page.
+- **Messages show the hour alone** under a day's divider. The full date is
+  in the tooltip.
+- **Forms end alike:** "Cancel", then the main button, as wide as each
+  other.
+- **Easier to hit and to see.** On a touch screen every button can be hit
+  on 44 pixels. Fields have a stronger outline, and high contrast modes
+  show what is chosen.
+- **Calls have a new layout.** A shared screen is large with everyone else
+  in a strip, and the conversation stays in view under it. Without a shared
+  screen everyone has the same size, and each person is shown once, also
+  with their camera off.
+- **A call shows its state as soon as it is started or joined**, says in
+  plain words how it ended, and offers to call or join again.
+- **A call that dropped and came back says that your camera or shared screen
+  is off**, and turns it on again with one press.
+- **Large calls are lighter.** Only the person who starts or stops speaking
+  is drawn again, and cameras are received no larger than they are shown.
+- **A failed update goes back by itself.** If the new version doesn't start,
+  or HTTPS stops working, the version that ran before is started again and
+  you're told why. A change cut off half way, by a power cut say, is taken
+  back by the next command.
+- **After a rollback, updates stay on that version and say so,** until
+  `moose update --newest`. A rollback keeps the database as it is now.
+- **A server's name can't change once it is set up.** It used to start under
+  a new name, with every account and invite link broken. Now it says so.
+- **Settings take `yes`, `no`, `on` and `off`** as well as `true` and
+  `false`, and a misspelt setting in `.env` is pointed out.
+- **The installer needs root from the start,** names the program that holds
+  a port it needs, tells the usual DNS mistakes apart, and refuses a second
+  server on the same machine.
+- **Backups are kept by day and week:** all of the last 24 hours, the newest
+  of each of the last 7 days and 4 weeks, and the newest of an earlier
+  version. It used to be the last three.
+- **A server whose database is gone doesn't start empty any more.** It says
+  so, and which backup to put back.
+- **While a server starts, a browser shows "Back in a moment"** and opens the
+  app by itself, instead of an empty page.
+- **Logs are easier to read:** no colour codes, times you can read in
+  Caddy's lines too, and a few lines when the database goes away, where there
+  were several each second for as long as it was gone.
+- **The [hosting guide](docs/self-hosting.md) goes by task now,** with what
+  you need before you start, what to do when something is wrong, and a table
+  of every setting. What concerns other servers is on
+  [its own page](docs/other-servers.md).
+- **Updates say what they did:** "Updated: 0.6.2 → 0.7.0", or "Already on
+  0.7.0. Nothing changed." The server keeps running while the new version is
+  downloaded and your settings are checked with it.
+- **People notice less of an update.** Caddy gets its new file first and then
+  holds requests for the moment the server is away, instead of failing them.
+- **People who left or were removed keep their names** on the messages they
+  wrote, marked "no longer here", also for those who join later. They were
+  shown as "Someone".
+- **Permissions say what they let someone do.** Those that do nothing yet
+  aren't offered.
+- **A ban stops what the person made.** While they are banned, nobody joins
+  by their invite links and their webhooks take no posts.
+- **A moderator doesn't get the report of their own message,** and reports
+  stay listed once closed, with who closed them.
+- **Names that look like another member's show their address,** also when
+  they imitate it with letters of another alphabet.
+- **Your recovery key opens what your server keeps for you.** The app stores
+  what it needs for that at your server, sealed so that only the key opens
+  it, at each start. "Check…" beside "Recovery key" in Settings tries the key
+  you saved. Getting back in with the recovery key alone comes in a later
+  version. Open this version once on a device that is signed in, so that it
+  will work for you.
+- **A recovery key you haven't saved stays for 30 days,** not 7, and the
+  banner says until when. Until you say you saved it, anyone using that
+  device can see it.
+- **If someone may have seen your recovery key, change your keys too,** after
+  making a new one: the old one opens older copies of what your server keeps.
+- **A message sent before 0.7, or from a 0.6 app, can now be deleted by its
+  sender only from the device that sent it,** and not after changing keys.
+  Moderators can still remove it.
+
+### Fixed
+
+- A tab left open across a new release can still start a call and open
+  the emoji picker: the app keeps the release before's files until the
+  release after next. Where one still can't be fetched, the tab offers
+  "A new version is ready" and its Reload button.
+- A Copy button says "Copied" only when the browser took the text. When
+  the browser doesn't allow copying, the button stays as it was and the
+  app says to select the link, address or key and copy it by hand.
+- Adding a bot or a webhook on a server that doesn't take them keeps the
+  form open with what was typed in it, and says how the server's owner
+  turns them on: `sudo moose set COMVOIP_BOTS=yes`.
+- The call test's advice and the server's setup notes name `sudo moose`
+  commands instead of Docker and the .env file.
+- A quiet connection no longer drops and reconnects every two minutes.
+- A connection that drops and comes back within three seconds no longer
+  flashes "You're offline" or "Connecting…". One lost for longer is
+  shown after those three seconds, and one not yet made is shown at once,
+  as before.
+- Moving a conversation says when the server it is moving to can't be
+  reached or doesn't answer, and that the app keeps trying. Before, it
+  showed only "Moving…" for up to two minutes, then said it didn't move.
+- A message sent right after choosing a file could go without the file;
+  it now waits for it, and never leaves without a file chosen for it. One
+  whose file failed or was removed just before it went is kept as not
+  sent, with its words, and says the file is gone.
+- Search finds your own messages that are still being sent, or weren't
+  sent, marked so. Sent quickly one after another, the newest of them
+  could be missing from search for a moment.
+- The desktop app opened at login on Linux goes on doing so after an update
+  that moves the program, once the new version has been opened.
+- A new version of the server reaches open apps at once. It could wait up
+  to five minutes, with a reload still showing the old one, when a page
+  had been asked for over a connection that had died. Going to this
+  version can still take that long, as the one before it decides.
+- The app loads itself again as it should when a dialog closes in the same
+  moment.
+- A dialog no longer leaves the app stuck when its window is narrowed or a
+  phone is turned.
+- Search, the quick switcher and the dialogs that create something start in
+  their first field.
+- A panel of emoji, or of a person in a call, no longer opens past the
+  window's edge.
+- A call left within its first minute no longer rings the person who left.
+- An incoming call no longer covers the message box and its "Send" button.
+- "Mute" and "Deafen" work at any moment of a call, also while it connects
+  or reconnects, and stay on once it is connected.
+- If strong noise suppression fails during a call, others still hear you,
+  without it, and the app says so.
+- A call says "Connected" only once people can hear each other.
+- People no longer stay shown in a call after the call server crashed. They
+  go once their app has been closed for a few minutes.
+- **Everyone in a large community is notified.** In a community of
+  thousands, a message for everyone reached only some of those whose app
+  was closed.
+- **A new conversation or community notifies you from the start.** One you
+  began, joined or were added to while the app was open sent nothing to the
+  closed app until the app had been opened once more. The same held for a
+  conversation or community that had moved to another server, and for a
+  device you had just signed in on.
+- **A copy of a conversation no longer waits for another server that is
+  slow.** Copies from servers that answer go on meanwhile.
+- **A conversation that moves while a server is copying it is followed
+  there.** The copy stayed with the old server for up to an hour, or for
+  good if that server was gone, and showed the conversation as it was when
+  it moved.
+- **When a server can't do something, the app says what to do next.** In a
+  few places it showed only a number, such as "The server answered 429",
+  and waits were given in seconds even where they took hours.
+- **An app that lost its place in a channel gets back in by itself** after
+  about a minute, even with nobody else online: after its data was lost,
+  say, or a long time away. The limits are the same.
+- **An app whose messages the server can't take for now asks less and
+  less often.** It tried hundreds of times a minute, on the app's battery
+  and the server's time. It goes on as soon as something changes.
+- **An open app rests while it has no connection,** and in a call nobody
+  else has joined yet. It could keep the processor busy all the time.
+- **What was said while an app was out of a channel is read once it is
+  back,** replies in threads too, where its owner may read older messages.
+  Someone who has them must be online; until then the app says once that
+  they can't be read and asks again now and then, however long it stays
+  open. A member who takes such requests on without giving the keys can
+  delay a message, by an hour or so while the app stays open, but can't
+  keep it from someone for good.
+- **A message sent while an app sets up a channel's encryption again is
+  shown as soon as it can be opened.** Now and then, mostly when two apps
+  did so at once, one of them said that it couldn't be opened and showed it
+  only after a reload. Earlier versions did this too.
+- The installer no longer swallows the rest of a script that runs it.
+- An `.env` in use no longer loses to settings left in the shell.
+- Two server processes that start for the first time at the same moment
+  both start. Before, one could stop with "deadlock detected" and had to be
+  started again; the same could happen to `claim-link` run during the first
+  start.
+- **A bot no longer skips messages sent while it was stopped.** If it was
+  stopped again, or lost its connection, just after it started, it could
+  hand on a new message and then never the ones it had missed. With
+  `--forward`, a message whose POST was under way when the bot stopped was
+  also lost, and without it one that the program reading the bot's output
+  hadn't taken yet. Such messages now come again at the next start. (For
+  callers of the Rust crate, `run` now gives each `Incoming` in a `Handing`:
+  say `done()` once you've dealt with it.)
+- **New messages no longer stay unseen after a backup is put back.** The
+  server gave them numbers that people's apps had already seen. It also
+  handed out one-time keys that were used since the backup. Both are set
+  right by `moose restore`, and by the server itself when you put the
+  database back by hand. It can't tell then whether anything is missing, so
+  `moose doctor` asks, and `moose restored yes` or `no` answers.
+- **Apps get over a server that was put back to an older backup.** They
+  give it the changes it lost and set the encryption of channels and calls
+  up again; before, channels stayed silent.
+- **A conversation copied to another server no longer loses files** when
+  the copy is interrupted or the server is short of room. Missing files are
+  fetched later, and a conversation doesn't move to a copy that still lacks
+  some.
+- **A conversation moved off a server that was just down is open again
+  within seconds.** It could stay closed for up to five minutes, the longer
+  the server had been away.
+- **Moving a conversation to another server says how it goes.** The app
+  shows "Moving", then that it is done or what stopped it, with "Try
+  again", also when you have gone on to something else meanwhile. A move
+  could also fail after two minutes because the app had closed its
+  connection to the new server; it now keeps it.
+- **A conversation returns to its server after an outage.** Now and then
+  one read from a copy meanwhile stayed with the copy, where nothing can be
+  sent, until the app was opened anew.
+- A message the app refused (a rule, slow mode, a pause) said "Sending"
+  for ever. It says "Not sent" and keeps its words.
+- Messages that arrived just before the app was closed, or while the device
+  couldn't store them, could be missing on it while their server was out of
+  reach, and for good once it was gone. They are there when the app opens
+  again, and it says so when storing keeps failing.
+- Setting a PIN or passkey lock for the first time could lose drafts and
+  messages not sent yet, when something was written in the same moment. With
+  the app open in another tab that was just starting, it could also delete
+  the messages kept on the device. Neither happens now. Drafts or unsent
+  messages that can't be opened are kept rather than written over, and the
+  app says so once.
+- Setting a PIN or passkey lock no longer ends in an error on a device that
+  was removed from an account with a lock and then signed in again.
+- Home now shows warnings about your account too. Until now only a
+  community did.
+- A friend's answer or an invitation to a conversation could be lost when the
+  app was closed the moment it came.
+- When the app can't store messages because it is still open somewhere on
+  the device with another account's, it now keeps those that arrive, and
+  deletions of them, until it is opened again. Before, all but the newest 50
+  of each channel were missing on the device after that.
+- Two messages with the same words are told apart while they are sent.
+- **Messages are sent sooner.** The app asked the server a question and
+  saved everything it holds before each one. It now sends at once, and
+  saves the message first and the rest shortly after. If the app closes
+  in between, the message still goes out, once.
+- **Many people can join at the same moment.** When several opened one
+  invite link together, some were told to try again, and the others
+  waited up to half a minute before they could write. Everyone getting in
+  costs more traffic: sixteen at once send the server about 2.4 MB in
+  all, where it was 0.9 MB with most of them refused.
+- **A class or an office can join behind one internet address.** Only
+  eight people new to a server could be connected from one address at a
+  time, even after they had joined, and the ninth was refused. Now a place
+  is free again once someone has joined, and people whose account on the
+  server came with an invite don't take one. Where many join at once, the app says so and tries
+  again for up to three minutes.
+- **Sending no longer gets slower each time the app is opened.** Every
+  opening added keys to what a device saves with each message, and none
+  were ever removed. Devices that piled them up clear them when next
+  opened.
+- With the app open in two tabs, a message waiting for a connection could be
+  lost when the other tab saved. It stays, and trying it again from either
+  tab never sends it twice, also where it had arrived after all.
+- Accents stacked over a letter no longer draw over other messages.
+- A file's or a person's name can't turn the writing direction to pass for
+  another name.
+- **You can sign in again on a device that was signed out,** with "Sign in
+  again…" where the app says so. There was no way to before, short of
+  erasing the device's data.
+- **An account lost by putting a server back isn't lost for good.** If it was
+  made after the backup, the app offers "Make it again…" on a device that has
+  it: the same account, with its friends, servers and conversations, and its
+  name unless someone took that meanwhile. Then the app shows the new one.
+- **A locked device that can't be opened no longer tells you to erase it.** It
+  may hold the only copy of your account. The app first asks your server
+  whether it has the account, and offers erasing only then.
+- **A new recovery key keeps its power over every community.** Once you
+  replaced your recovery key, "Change keys" stopped with "That isn't your
+  recovery key." if you had joined a community on another server before. It
+  now works, and locks a lost device out there too. If you replaced the key
+  with 0.6.2 or older, the change goes through everywhere else, and Settings
+  names the communities to leave and join again.
+
+### Upgrade and operation notes
+
+- **Updating from 0.6: run the update twice.** The second run installs the
+  moose command and nightly backups. The first update, made by 0.6's
+  script, can't go back by itself.
+- **Look at the server's log after updating.** If direct and group
+  conversations already hold more than their part, their files are still
+  taken for 30 days, and the log says each day how many are left. Raise
+  the number before then, or they are refused new files. The log also says
+  when four fifths of the space are used, and when someone met their
+  share.
+- **Limits on requests.** Each server process works on 5,000 requests at
+  once, and 2,000 from one network (an IPv4 address or IPv6 /56). The log
+  says when requests start being ended. These numbers can't be set.
+  Changes over 1 MiB that members send through their own servers share
+  64.5 MiB of memory. At most 20 people from one server, and 200 in all,
+  wait to join a call that way. `docs/design/0013-limits.md` lists every
+  limit, what it holds back and what happens when it is full.
+- **Limits on open sign-ups,** with `COMVOIP_OPEN_SIGNUP` on: 3 an hour
+  from one network, and 500 at once and 250 an hour in all. If the log
+  says that more are asked to wait and you don't expect so many, turn it
+  off. Invites work either way.
+- **Less is kept about people who left.** What the server holds to check
+  the sign-in of someone without an account, whom no conversation here
+  lists, is deleted 90 days after they last signed in.
+- `deploy/Caddyfile` changed. The installer's `--update` puts it in place.
+  If you run Compose by hand, take the new file too and start Caddy anew:
+  `docker compose up -d --force-recreate caddy`. It only lets apps connect
+  to LiveKit. If a program of yours used LiveKit's API through your
+  domain, it now gets 405: let it reach LiveKit inside the deployment.
+- These limits need no migration and no new setting.
+- **After putting a backup back, wait a minute before you change members,
+  channels or roles.** People's apps first give the server the changes it
+  lost; one made too early can keep them from coming back. `moose restore`
+  and the [hosting guide](docs/self-hosting.md#putting-a-backup-back) say
+  what to look at.
+- **Files are shared out by parts now.** Of `COMVOIP_MEDIA_MAX_GB`, a
+  quarter is kept for your community's channels, and a quarter of the rest
+  for your members' conversations. If your people mostly write each other
+  directly, raise the number: `sudo moose set COMVOIP_MEDIA_MAX_GB=50`, say.
+- "Day to day" and "Limits per network" in the
+  [hosting guide](docs/self-hosting.md#day-to-day) say more.
+- **This release adds migrations 0190 to 0193.** They add columns and two
+  indexes to `messages` and a table of messages deleted in the last 90 days
+  (a hash, number and time each, not who sent them), so 0.6.0 runs on the
+  updated database. After going back to it, a message deleted while reported
+  is served again until its report closes.
+- **Sending waits while 0190 runs**, about 10 seconds for every 5 million
+  stored messages. The index 0192 builds doesn't hold sending up.
+- **The server asks its database a little more** per sign-in and per
+  message, for expiry, key packages and repeat checks.
 
 ## [0.6.2] - 2026-12-20
 
@@ -123,6 +720,18 @@ as they are.
   unable to write in a community that someone joined or left after the
   backup was made. To go back a version, change the image and keep the
   database: this release changes nothing in it.
+
+### Upgrade and operation notes
+
+- **Update the server before relying on a ban.** Whether a banned person's
+  invite links and webhooks work is decided by the server: one of an older
+  version goes on accepting them, whatever the app says.
+- **Who reports a message needs this version too.** An older app may still
+  send its author a copy of the report when they moderate. This version's
+  app doesn't show it to them, but an older or changed one can.
+- **Going back to 0.6.0 shows closed reports as open again,** as does a
+  server process of 0.6.0 running beside one of this version. Nothing is
+  lost: they are closed again once this version is back.
 
 ## [0.6.0] - 2026-12-20
 
@@ -1082,6 +1691,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.7.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.7.0
 [0.6.2]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.2
 [0.6.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.1
 [0.6.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.0

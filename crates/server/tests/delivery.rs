@@ -170,6 +170,7 @@ impl Client {
             channel,
             before: 0,
             limit: 0,
+            ..Default::default()
         });
         self.request(request).await.map(|r| match r {
             Reply::Messages(m) => m.messages,
@@ -508,6 +509,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
             &owner.identity,
             Change::Kick(pb::Kick {
                 member: alice.id().to_vec(),
+                ..Default::default()
             }),
         )
         .await;
@@ -1960,9 +1962,9 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
             }),
         )
         .await;
-    // Gone at once, though its file waits for the sweep.
+    // Gone at once, though its file waits for a sweep, the process's at its
+    // start or the one below.
     assert_eq!(fetch(&server, &blob, &file.secret(), None).await.0, 404);
-    assert_eq!(media_bytes(&server).await, file.sealed.len() as i64);
     // Never attached again, even before the sweep.
     let err = client
         .send_files(channel, group.epoch(), vec![blob.clone()])
@@ -1970,14 +1972,23 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotFound);
 
-    assert_eq!(server.app.media.sweep(now()).await.unwrap(), 1);
-    assert!(!stored.exists());
-    assert_eq!(media_bytes(&server).await, 0);
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
+    server.app.media.sweep(now()).await.unwrap();
+    let started = std::time::Instant::now();
+    let left = async || {
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        (stored.exists(), rows, media_bytes(&server).await)
+    };
+    while left().await != (false, 0, 0) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "still there: {:?}",
+            left().await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -2013,6 +2024,9 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
     let (server, owner, mut client) = founded().await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let file = File::of(&[5; 1000]);
+    let dir = &server.app.config.media_dir;
+    let files = || std::fs::read_dir(dir).unwrap().count();
+    let before = files();
     let ready = client.create_upload(file.create(channel)).await.unwrap();
     let mut longer = file.sealed.clone();
     longer.push(0);
@@ -2025,8 +2039,7 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
     };
     assert_eq!(put(&server, &wrong, file.sealed.clone()).await, 401);
     // A cut-off or refused body leaves nothing behind.
-    let dir = &server.app.config.media_dir;
-    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    assert_eq!(files(), before);
     assert_eq!(put(&server, &ready, file.sealed.clone()).await, 204);
     assert_eq!(put(&server, &ready, file.sealed.clone()).await, 401);
     assert_eq!(
@@ -2257,7 +2270,7 @@ async fn the_media_cap_counts_uploads_until_removed_or_swept_and_a_late_upload_l
         (code(&err), err.message.as_str()),
         (
             ErrorCode::Unavailable,
-            "This server is out of space for files."
+            "This server is out of space for files. Ask its owner for more room."
         )
     );
     assert_eq!(media_bytes(&server).await, 700_000_000);
@@ -2728,12 +2741,31 @@ async fn claim(client: &mut Client, group: u64, head: u64) -> Result<u64, pb::Er
         .request(Request::ClaimCommit(pb::ClaimCommit {
             group,
             head_sequence: head,
+            restart_at: 0,
         }))
         .await
         .map(|r| match r {
             Reply::CommitLease(l) => l.expires_at,
             other => panic!("unexpected reply {other:?}"),
         })
+}
+
+async fn claim_restart(
+    client: &mut Client,
+    group: u64,
+    head: u64,
+    at: u64,
+) -> Result<pb::CommitLease, pb::Error> {
+    let claim = pb::ClaimCommit {
+        group,
+        head_sequence: head,
+        restart_at: at,
+    };
+    let reply = client.request(Request::ClaimCommit(claim)).await;
+    reply.map(|r| match r {
+        Reply::CommitLease(l) => l,
+        other => panic!("unexpected reply {other:?}"),
+    })
 }
 
 fn text_channel(name: &str) -> Change {
@@ -3119,6 +3151,39 @@ async fn a_replaced_groups_segment_ends_at_the_replacing_commits_head() {
 }
 
 #[tokio::test]
+async fn one_device_claims_the_start_of_a_group_whose_head_is_committed() {
+    let (server, owner, mut owner_client) = founded_per_channel().await;
+    let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
+    let (_bob, mut bob_client) = joined(&server, &owner, &mut owner_client, b"bob").await;
+    let head_now = owner_client.head().await.sequence;
+    let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
+    let commit = pb::SubmitCommit {
+        channel,
+        epoch: 1,
+        commit: spare_commit(&me, &mut group, &readers),
+        head_sequence: head_now,
+        ..Default::default()
+    };
+    owner_client.commit(commit).await.unwrap();
+    let err = claim(&mut bob_client, channel, head_now).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+
+    let err = claim_restart(&mut bob_client, channel, head_now, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleEpoch);
+    let bobs = claim_restart(&mut bob_client, channel, head_now, 2)
+        .await
+        .unwrap();
+    assert!(!bobs.other);
+    let seen = claim_restart(&mut owner_client, channel, head_now, 2)
+        .await
+        .unwrap();
+    assert!(seen.other);
+    assert_eq!(seen.expires_at, bobs.expires_at);
+}
+
+#[tokio::test]
 async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
     let (server, owner, mut owner_client) = founded_per_channel().await;
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
@@ -3251,6 +3316,7 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
             }),
         )
         .await;
+    let (frank, _frank_client) = joined(&server, &owner, &mut owner_client, b"frank").await;
     // Dave joins: the change to the channel's readers is ranked among the
     // devices connected here that read it before and after and may send:
     // never Dave, never Carol.
@@ -3263,9 +3329,18 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
         })
         .await;
     assert_eq!((ranked.group, ranked.channel), (channel, channel));
-    let mut expected = [owner.device.public(), bob.device.public()];
-    expected.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
-    let expected: Vec<Vec<u8>> = expected.iter().map(|d| d.to_vec()).collect();
+    // Only the owner is in the group: no commit has added the others yet,
+    // so they come after whoever can make one.
+    let ranks = |head, waiting: [&Person; 2]| {
+        let mut waiting = waiting.map(|p| p.device.public());
+        waiting.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
+        [&[owner.device.public()][..], &waiting]
+            .concat()
+            .iter()
+            .map(|d| d.to_vec())
+            .collect::<Vec<_>>()
+    };
+    let expected = ranks(head, [&bob, &frank]);
     assert_eq!(ranked.ranked, expected);
     // Every reader is told the same order, the joiner too.
     for c in [&mut bob_client, &mut carol_client, &mut dave_client] {
@@ -3299,10 +3374,78 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
             _ => None,
         })
         .await;
-    let mut expected = [owner.device.public(), dave.device.public()];
-    expected.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
-    let expected: Vec<Vec<u8>> = expected.iter().map(|d| d.to_vec()).collect();
-    assert_eq!(ranked.ranked, expected);
+    assert_eq!(ranked.ranked, ranks(head, [&dave, &frank]));
+}
+
+/// The devices of `inside`, then those of `waiting`, each in the order that
+/// shares the work out at log sequence `head`, as the server names them.
+fn ranks(channel: u64, head: u64, inside: &[PublicKey], waiting: &[PublicKey]) -> Vec<Vec<u8>> {
+    let sorted = |devices: &[PublicKey]| {
+        let mut devices = devices.to_vec();
+        devices.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
+        devices
+    };
+    let ranked = [sorted(inside), sorted(waiting)].concat();
+    ranked.iter().take(8).map(|d| d.to_vec()).collect()
+}
+
+#[tokio::test]
+async fn a_change_is_ranked_to_devices_in_the_group_before_those_still_waiting_for_it() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut owner_client).await;
+    let mut inside = vec![owner.device.public()];
+    let mut waiting = Vec::new();
+    // Everyone who joins stays connected.
+    let mut people: Vec<(Person, Client)> = Vec::new();
+    for committed in [false, true] {
+        // Each order is chance: people join until one shows the difference
+        // to the order the server would give if it took everyone for a
+        // member of the group, then if it took no commit into account.
+        loop {
+            let code = format!("next{}", people.len());
+            let next = joined(&server, &owner, &mut owner_client, code.as_bytes()).await;
+            let head = owner_client.head().await.sequence;
+            let told = owner_client
+                .event_where(|e| match e {
+                    pb::event::Event::GroupBehind(g) if g.head_sequence == head => Some(g.ranked),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(told, ranks(channel, head, &inside, &waiting));
+            let others = [&inside[1..], &waiting].concat();
+            let mistaken = if committed {
+                ranks(channel, head, &inside[..1], &others)
+            } else {
+                ranks(channel, head, &[&inside[..], &waiting].concat(), &[])
+            };
+            waiting.push(next.0.device.public());
+            people.push(next);
+            if told != mistaken {
+                break;
+            }
+        }
+        if committed {
+            break;
+        }
+        // The owner's commit adds everyone.
+        let mut packages = std::collections::BTreeMap::new();
+        for (person, _) in &people {
+            let package = device(person).key_package().unwrap();
+            packages.insert(person.device.public(), package);
+        }
+        let entries = owner_client.entries().await.unwrap();
+        let readers = readers_at(&entries, channel, owner_client.head().await.sequence);
+        commit_to(
+            &mut owner_client,
+            &me,
+            &mut group,
+            channel,
+            &readers,
+            &packages,
+        )
+        .await;
+        inside.append(&mut waiting);
+    }
 }
 
 #[tokio::test]
@@ -3377,6 +3520,7 @@ impl Client {
             pins,
             wake: None,
             webhook_post: 0,
+            ..Default::default()
         }))
         .await
         .map(|r| match r {
@@ -3992,6 +4136,12 @@ async fn a_sealed_message_is_paid_once_with_tokens_and_stored_with_no_sender() {
     .await
     .unwrap();
     assert!(matches!(again, Reply::MessageAccepted(a) if a == first));
+    // So does one that comes signed in.
+    let signed = client
+        .send_with_id(channel, epoch, vec![2; 100], vec![7; 16])
+        .await
+        .unwrap();
+    assert_eq!(signed, first);
     let err = sealed(
         &server,
         sealed_text(channel, epoch, vec![2; 100], vec![8; 16], pay),
@@ -4262,7 +4412,8 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
             }),
         )
         .await;
-    // Timed out: she reads (control tokens) but may not send, nor upload.
+    // Timed out: she may not send, nor upload, and her control messages go
+    // signed in, so they are counted.
     let asked = [
         (Class::Send, channel, 2),
         (Class::SendFiles, channel, 2),
@@ -4272,7 +4423,7 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
     let (_, tokens) = fetch_tokens(&mut carol_client, &asked).await;
     assert_eq!(
         tokens.iter().map(Vec::len).collect::<Vec<_>>(),
-        [0, 0, 2, 0]
+        [0, 0, 0, 0]
     );
     // Someone who isn't a member gets none.
     let (mut outsider_client, _) = Client::login(&server, &outsider).await;
@@ -4309,6 +4460,75 @@ async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
             .await
             .unwrap_err();
         assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+}
+
+#[tokio::test]
+async fn a_timed_out_member_stores_little_that_nobody_sees() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut owner_client).await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let carol = Person::new();
+    let (mut carol_client, _) = Client::login(&server, &carol).await;
+    let carol_join = carol_client
+        .entry(&carol.identity, join(&carol, b"welcome"))
+        .await;
+    carol_client.submit(carol_join).await.unwrap();
+    let head = owner_client
+        .submit_change(
+            &owner.identity,
+            Change::Timeout(pb::Timeout {
+                member: carol.id().to_vec(),
+                until: now() + 600,
+                ..Default::default()
+            }),
+        )
+        .await;
+    carol_client
+        .publish_packages(vec![device(&carol).key_package().unwrap()])
+        .await
+        .unwrap();
+    let package = owner_client
+        .claim_package(&carol.device.public())
+        .await
+        .unwrap();
+    let entries = owner_client.entries().await.unwrap();
+    commit_to(
+        &mut owner_client,
+        &me,
+        &mut group,
+        channel,
+        &readers_at(&entries, channel, head),
+        &[(carol.device.public(), package)].into_iter().collect(),
+    )
+    .await;
+    let epoch = group.epoch();
+    let control = |bytes: usize| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![5; bytes],
+            control: true,
+            ..Default::default()
+        })
+    };
+    // The keys her devices ask for and answer with still go,
+    for _ in 0..31 {
+        carol_client.request(control(64 * 1024)).await.unwrap();
+    }
+    // and not much more; the others are not held back.
+    let mut refused = None;
+    for _ in 0..20 {
+        refused = carol_client.request(control(4 * 1024)).await.err();
+        if refused.is_some() {
+            break;
+        }
+    }
+    assert_eq!(code(&refused.unwrap()), ErrorCode::RateLimited);
+    for _ in 0..40 {
+        owner_client.request(control(64 * 1024)).await.unwrap();
     }
 }
 
@@ -4420,4 +4640,323 @@ async fn a_sealed_upload_is_attached_and_removed_only_with_its_attach_secret() {
         .await
         .unwrap();
     assert!(removed);
+}
+
+#[tokio::test]
+async fn a_sealed_deletion_pays_as_a_reader_and_only_for_a_message_it_takes_back() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let tagged = |secret: [u8; 32]| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 100],
+        delete_tag: comvoip_core::deletion::tag(&secret).to_vec(),
+        ..Default::default()
+    };
+    let deletion = |id: u64, secret: [u8; 32], payment| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![2; 100],
+            deletes: vec![pb::Deletion {
+                id,
+                secret: secret.to_vec(),
+            }],
+            payment: Some(payment),
+            ..Default::default()
+        })
+    };
+    let Reply::MessageAccepted(signed) = client
+        .request(Request::SendMessage(tagged([9; 32])))
+        .await
+        .unwrap()
+    else {
+        panic!("not accepted");
+    };
+    let (answer, mut tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 3)]).await;
+    let send = tokens.remove(0);
+    let mut hidden = Vec::new();
+    for (n, token) in [1u8, 2].into_iter().zip(&send) {
+        let m = pb::SendMessage {
+            payment: Some(payment(&answer, std::slice::from_ref(token))),
+            ..tagged([n; 32])
+        };
+        let Reply::MessageAccepted(a) = sealed(&server, Request::SendMessage(m)).await.unwrap()
+        else {
+            panic!("not accepted");
+        };
+        hidden.push(a.id);
+    }
+
+    // Slow mode, where a sealed text is refused, lets one that takes a
+    // message back through.
+    client
+        .submit_change(
+            &owner.identity,
+            Change::EditChannel(pb::EditChannel {
+                channel,
+                slowmode_seconds: Some(3600),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let (answer, mut tokens) = fetch_tokens(
+        &mut client,
+        &[(Class::Control, channel, 4), (Class::Send, channel, 1)],
+    )
+    .await;
+    let (control, send) = (tokens.remove(0), tokens.remove(0));
+    let pay = |n: usize| payment(&answer, &control[n..=n]);
+    let Reply::MessageAccepted(gone) = sealed(&server, deletion(hidden[0], [1; 32], pay(0)))
+        .await
+        .unwrap()
+    else {
+        panic!("not accepted");
+    };
+    assert_eq!(gone.deleted, [hidden[0]]);
+    let devices: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT sender_device FROM messages WHERE deletes IS NOT NULL")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(devices, [Vec::<u8>::new()]);
+
+    // One that takes nothing back is a text, which the tokens of a reader
+    // don't pay for, nor those of a sender in slow mode.
+    let err = sealed(&server, deletion(hidden[0], [1; 32], pay(1)))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+    let err = sealed(
+        &server,
+        deletion(hidden[0], [1; 32], payment(&answer, &send)),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let (a, b) = tokio::join!(
+        sealed(&server, deletion(hidden[1], [2; 32], pay(1))),
+        sealed(&server, deletion(hidden[1], [2; 32], pay(2)))
+    );
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+
+    // Whose device the server knows, only that member deletes.
+    let err = sealed(&server, deletion(signed.id, [9; 32], pay(3)))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+}
+
+/// Its row stays only under a report, which a repeat that pays nothing must
+/// not tell.
+#[tokio::test]
+async fn a_repeat_without_tokens_doesnt_tell_that_a_deleted_message_is_reported() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let wanted = [(Class::Send, channel, 3), (Class::Control, channel, 2)];
+    let (answer, mut tokens) = fetch_tokens(&mut client, &wanted).await;
+    let (send, control) = (tokens.remove(0), tokens.remove(0));
+    let base = pb::SendMessage {
+        channel,
+        epoch: group.epoch(),
+        envelope: vec![1; 100],
+        ..Default::default()
+    };
+    let text = |n: u8, payment| {
+        Request::SendMessage(pb::SendMessage {
+            send_id: vec![n; 16],
+            delete_tag: comvoip_core::deletion::tag(&[n; 32]).to_vec(),
+            payment,
+            ..base.clone()
+        })
+    };
+    let mut refused = Vec::new();
+    let mut reported = 0;
+    for n in [1u8, 2] {
+        let at = usize::from(n) - 1;
+        let paid = text(n, Some(payment(&answer, &send[at..=at])));
+        let Reply::MessageAccepted(stored) = sealed(&server, paid).await.unwrap() else {
+            panic!("not accepted");
+        };
+        if n == 1 {
+            reported = stored.id;
+            sqlx::query(
+                "INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)",
+            )
+            .bind(channel as i64)
+            .bind(stored.id as i64)
+            .bind(comvoip_server::gateway::now_seconds() as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        }
+        let deletion = pb::SendMessage {
+            deletes: vec![pb::Deletion {
+                id: stored.id,
+                secret: vec![n; 32],
+            }],
+            payment: Some(payment(&answer, &control[at..=at])),
+            ..base.clone()
+        };
+        sealed(&server, Request::SendMessage(deletion))
+            .await
+            .unwrap();
+        let err = sealed(&server, text(n, None)).await.unwrap_err();
+        refused.push((code(&err), err.message));
+    }
+    assert_eq!(refused[0], refused[1]);
+    let paid = text(1, Some(payment(&answer, &send[2..3])));
+    let Reply::MessageAccepted(again) = sealed(&server, paid).await.unwrap() else {
+        panic!("not accepted");
+    };
+    assert_eq!((again.id, again.deleted), (reported, vec![reported]));
+
+    // Nor is one sent sealed and deleted stored when it comes again signed in.
+    let Reply::MessageAccepted(again) = client.request(text(2, None)).await.unwrap() else {
+        panic!("not accepted");
+    };
+    assert_eq!(again.deleted, [again.id]);
+}
+
+/// After a failover the hub may lack a text its sender still has, whose
+/// send id every reader knows.
+#[tokio::test]
+async fn a_sealed_text_is_stored_once_whatever_another_member_stored_under_its_send_id() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let wanted = [(Class::Send, channel, 13), (Class::Control, channel, 2)];
+    let (answer, mut tokens) = fetch_tokens(&mut client, &wanted).await;
+    let (mut send, mut control) = (tokens.remove(0), tokens.remove(0));
+    let mut place = async |m: pb::SendMessage| {
+        let held = if m.deletes.is_empty() {
+            &mut send
+        } else {
+            &mut control
+        };
+        let m = pb::SendMessage {
+            channel,
+            epoch: group.epoch(),
+            payment: Some(payment(&answer, &[held.pop().unwrap()])),
+            ..m
+        };
+        match sealed(&server, Request::SendMessage(m)).await.unwrap() {
+            Reply::MessageAccepted(accepted) => accepted,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    };
+    let tag = |secret: u8| comvoip_core::deletion::tag(&[secret; 32]).to_vec();
+    for (n, theirs, held_by) in [
+        (1, tag(100), "nothing: left there"),
+        (2, vec![], "nothing: left there, without a tag"),
+        (3, tag(100), "a report"),
+        (4, tag(100), "a thread"),
+    ] {
+        let first = place(pb::SendMessage {
+            envelope: vec![100 + n; 100],
+            send_id: vec![n; 16],
+            delete_tag: theirs,
+            ..Default::default()
+        })
+        .await;
+        if held_by == "a report" {
+            sqlx::query(
+                "INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)",
+            )
+            .bind(channel as i64)
+            .bind(first.id as i64)
+            .bind(comvoip_server::gateway::now_seconds() as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        }
+        if held_by == "a thread" {
+            place(pb::SendMessage {
+                envelope: vec![50; 100],
+                thread: first.id,
+                ..Default::default()
+            })
+            .await;
+        }
+        if held_by.starts_with("a ") {
+            place(pb::SendMessage {
+                envelope: vec![51; 100],
+                deletes: vec![pb::Deletion {
+                    id: first.id,
+                    secret: vec![100; 32],
+                }],
+                ..Default::default()
+            })
+            .await;
+        }
+        let own = pb::SendMessage {
+            envelope: vec![n; 100],
+            send_id: vec![n; 16],
+            delete_tag: tag(n),
+            ..Default::default()
+        };
+        let stored = place(own.clone()).await;
+        assert!(stored.deleted.is_empty(), "held by {held_by}");
+        assert_eq!(place(own).await, stored, "held by {held_by}");
+        let shown: Vec<u64> = client
+            .history(channel)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|m| m.envelope == vec![n; 100])
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(shown, [stored.id], "held by {held_by}");
+    }
+}
+
+/// An app updated between two tries gives the second a deletion tag, and
+/// may send signed in what it first sent sealed.
+#[tokio::test]
+async fn a_text_first_sent_before_there_were_tags_is_stored_once() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let wanted = [(Class::Send, channel, 1)];
+    let (answer, tokens) = fetch_tokens(&mut client, &wanted).await;
+    // Sealed, as a 0.6.0 server stored it.
+    let sealed_old: i64 = sqlx::query_scalar(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id)
+         VALUES (0, $1, '', $2, $3, $4, false, $5) RETURNING id",
+    )
+    .bind(channel as i64)
+    .bind(group.epoch() as i64)
+    .bind(vec![1u8; 100])
+    .bind(comvoip_server::gateway::now_seconds() as i64)
+    .bind(vec![7u8; 16])
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    // Signed in, the device shows the sender, so this server's rows do too.
+    let signed_old = client
+        .send_with_id(channel, group.epoch(), vec![1; 100], vec![8; 16])
+        .await
+        .unwrap()
+        .id;
+    let again = |id: u8, payment| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch: group.epoch(),
+            envelope: vec![2; 100],
+            send_id: vec![id; 16],
+            delete_tag: comvoip_core::deletion::tag(&[7; 32]).to_vec(),
+            payment,
+            ..Default::default()
+        })
+    };
+    let paid = again(7, Some(payment(&answer, &tokens[0])));
+    let answers = [
+        sealed(&server, paid).await.unwrap(),
+        client.request(again(7, None)).await.unwrap(),
+        client.request(again(8, None)).await.unwrap(),
+    ];
+    let answered = answers.map(|r| match r {
+        Reply::MessageAccepted(accepted) => accepted.id,
+        other => panic!("unexpected reply {other:?}"),
+    });
+    assert_eq!(answered, [sealed_old as u64, sealed_old as u64, signed_old]);
 }

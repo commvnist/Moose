@@ -57,6 +57,7 @@ public class RoutesTest {
 
     @Test
     public void aComvoipLinkOpensOnlyTheInviteOrSetupLinkItStandsFor() {
+        assertEquals("https://chat.example/invite#AbC", Routes.linkFromAppLink("moose://chat.example/invite#AbC"));
         assertEquals("https://chat.example/invite#AbC", Routes.linkFromAppLink("comvoip://chat.example/invite#AbC"));
         assertEquals("https://chat.example:8443/claim#tok", Routes.linkFromAppLink("comvoip://chat.example:8443/claim#tok"));
         for (String text : new String[] {

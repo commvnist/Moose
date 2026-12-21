@@ -1,0 +1,215 @@
+//! What the server's owner should know before members notice: a disk that
+//! fills up, calls that don't work, a database out of reach. Each is logged
+//! once when it starts and once when it ends, and `comvoipd status` shows
+//! it as it is now. `/healthz` answers strangers, and Docker and Caddy act
+//! on it, so it only says whether this process can serve.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::App;
+use crate::config::Config;
+
+const EVERY: Duration = Duration::from_secs(60);
+/// How long calls have to be out of reach to be worth a line: longer than
+/// the call server takes to restart.
+const CONFIRM: Duration = Duration::from_secs(10);
+/// Percent of the disk used at which the owner is told, each once.
+const NEARLY_FULL: [u8; 2] = [80, 90];
+
+/// Something that works or doesn't. [`Outage::now`] says when that changed,
+/// so it's logged once, not each time it's asked.
+#[derive(Default)]
+pub struct Outage(AtomicBool);
+
+impl Outage {
+    /// Whether this is news.
+    pub fn now(&self, down: bool) -> bool {
+        self.0.swap(down, Ordering::Relaxed) != down
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The disk a folder is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disk {
+    pub free_kb: u64,
+    pub used_percent: u8,
+}
+
+impl Disk {
+    /// The disk `folder` is on, as `df` tells it; none where it can't be
+    /// read.
+    fn of(folder: &Path) -> Option<Self> {
+        let said = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(folder)
+            .output()
+            .ok()?;
+        Self::parse(&String::from_utf8_lossy(&said.stdout))
+    }
+
+    /// `df -P`'s second line: device, size, used, available, percent.
+    fn parse(said: &str) -> Option<Self> {
+        let line = said.lines().nth(1)?;
+        let mut fields = line.split_whitespace().skip(3);
+        Some(Self {
+            free_kb: fields.next()?.parse().ok()?,
+            used_percent: fields.next()?.strip_suffix('%')?.parse().ok()?,
+        })
+    }
+
+    /// How many of [`NEARLY_FULL`] are reached, where `before` were. One is
+    /// left again only 2 points below, so a disk right at it isn't news
+    /// each minute.
+    fn level(self, before: usize) -> usize {
+        NEARLY_FULL
+            .iter()
+            .enumerate()
+            .filter(|(i, mark)| self.used_percent + if *i < before { 2 } else { 0 } >= **mark)
+            .count()
+    }
+}
+
+async fn disk_of(config: &Config) -> Option<Disk> {
+    let folder = config.media_dir.clone();
+    tokio::task::spawn_blocking(move || Disk::of(&folder))
+        .await
+        .ok()?
+}
+
+/// Looks each minute until the server stops.
+pub async fn watch(app: Arc<App>) {
+    let mut tick = tokio::time::interval(EVERY);
+    let mut level = 0;
+    loop {
+        tick.tick().await;
+        if let Some(disk) = disk_of(&app.config).await {
+            let now = disk.level(level);
+            let (used, free_mb) = (disk.used_percent, disk.free_kb / 1024);
+            if now > level {
+                tracing::warn!(
+                    used_percent = used,
+                    free_mb,
+                    "the server's disk is nearly full; once it is full, nobody can send. Free some space or add a disk"
+                );
+            } else if now < level {
+                tracing::info!(
+                    used_percent = used,
+                    free_mb,
+                    "the server's disk has more room again"
+                );
+            }
+            level = now;
+        }
+        if app.calls.available() {
+            let mut answer = app.calls.check().await;
+            if answer.is_err() && !app.calls.outage.is_on() {
+                tokio::time::sleep(CONFIRM).await;
+                answer = app.calls.check().await;
+            }
+            if app.calls.outage.now(answer.is_err()) {
+                match answer {
+                    Ok(()) => tracing::info!("calls work again"),
+                    Err(e) => {
+                        tracing::error!(error = %e, "calls don't work: the call server (LiveKit) doesn't answer. Messages still work")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Prints how the server stands, one `name: value` line per part, for its
+/// owner and `moose doctor`. No names, addresses or secrets, so it can be
+/// shown to someone who helps. Returns whether everything works.
+pub async fn status(config: &Config) -> bool {
+    println!("version: {}", env!("CARGO_PKG_VERSION"));
+    let mut works = true;
+    let mut part = |name: &str, answer: Result<String, String>| {
+        works &= answer.is_ok();
+        println!(
+            "{name}: {}",
+            answer.unwrap_or_else(|e| format!("failed: {}", e.lines().next().unwrap_or_default()))
+        );
+    };
+    part("database", counts(config).await);
+    part(
+        "valkey",
+        match &config.valkey_url {
+            None => Ok("off".into()),
+            Some(url) => crate::bus::ping(url).await.map(|()| "ok".into()),
+        },
+    );
+    part("calls", {
+        let calls = crate::calls::Calls::new(config.livekit.clone(), config.federated_calls);
+        if calls.available() {
+            calls
+                .check()
+                .await
+                .map(|()| "ok".into())
+                .map_err(|e| e.to_string())
+        } else {
+            Ok("off".into())
+        }
+    });
+    part(
+        "disk",
+        Ok(disk_of(config).await.map_or("unknown".into(), |d| {
+            format!("{}% used, {} MB free", d.used_percent, d.free_kb / 1024)
+        })),
+    );
+    works
+}
+
+async fn counts(config: &Config) -> Result<String, String> {
+    use sqlx::Connection;
+    let read = async {
+        // Without `db::connect`, which waits for a database and changes its
+        // tables.
+        let mut db = sqlx::PgConnection::connect(&config.database_url).await?;
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM home_accounts), \
+                    (SELECT count(*) FROM messages), \
+                    pg_database_size(current_database())",
+        )
+        .fetch_one(&mut db)
+        .await
+    };
+    match tokio::time::timeout(Duration::from_secs(10), read).await {
+        Ok(Ok((accounts, messages, bytes))) => Ok(format!(
+            "ok, {accounts} accounts, {messages} messages, {} MB",
+            bytes / 1_048_576
+        )),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("no answer within 10 seconds".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nearly_full_disk_is_news_once_at_each_mark() {
+        let said = |percent: u8| {
+            let df = format!(
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/sda1 100 {percent} 2048 {percent}% /var/lib/comvoip\n"
+            );
+            Disk::parse(&df).expect("df's answer")
+        };
+        assert_eq!(said(79).free_kb, 2048);
+        let mut level = 0;
+        let levels = [79, 80, 79, 80, 90, 89, 95, 87, 79, 77].map(|percent| {
+            level = said(percent).level(level);
+            level
+        });
+        assert_eq!(levels, [0, 1, 1, 1, 2, 2, 2, 1, 1, 0]);
+    }
+}

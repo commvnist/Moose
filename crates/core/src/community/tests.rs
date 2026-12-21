@@ -181,6 +181,7 @@ fn overwrite(
 fn kick(member: &Person) -> PbChange {
     PbChange::Kick(pb::Kick {
         member: member.id().to_vec(),
+        ..Default::default()
     })
 }
 
@@ -662,6 +663,13 @@ fn a_synced_channel_follows_its_category_until_its_own_overwrite_is_set() {
         log.state.channel_viewers(room),
         BTreeSet::from([owner.id(), alice.id()])
     );
+    // What a role is shown to do is what those who hold only it can do.
+    for (holder, held) in [(&alice, staff), (&bob, EVERYONE)] {
+        assert_eq!(
+            log.state.role_permissions(held, room),
+            log.state.channel_permissions(&holder.id(), room, 0)
+        );
+    }
 
     // Letting Bob in on the channel itself copies the category's overwrites
     // first, so Staff keeps its access and the channel stops following.
@@ -2381,6 +2389,7 @@ fn approve(member: &Person, until: u64) -> PbChange {
         member: member.id().to_vec(),
         until,
         approve: true,
+        ..Default::default()
     })
 }
 
@@ -3546,4 +3555,259 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
     let leave = || PbChange::Leave(pb::Leave {});
     assert_eq!(judged(leave(), 1000), Ok(()));
     assert!(judged(leave(), 16_000).is_err());
+}
+
+// -- Who may let whom in, judged where an entry is made ---------------------
+
+#[test]
+fn nobody_new_comes_in_by_a_banned_persons_invite_though_a_log_that_holds_one_still_replays() {
+    let (owner, mod_, mallory) = (Person::new(), Person::new(), Person::new());
+    let (friend, other) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mod_);
+    log.admit(&owner, &mallory);
+    let banning = log
+        .by(&owner, role("Moderators", Permissions::BAN_MEMBERS))
+        .sequence;
+    log.by(&owner, set_roles(&mod_, &[banning]));
+    log.by(&mallory, invite(b"left behind", 0, 0));
+    log.by(&mod_, ban(&mallory));
+
+    // Refused, and no better with a vouch by the joiner, or by a member
+    // who doesn't decide on bans.
+    let joining = log.next(&friend.key, join(&friend, b"left behind"));
+    let refused = Err(EntryError::Invalid("the invite is no longer valid"));
+    assert_eq!(log.state.check_new(&joining), refused);
+    assert_eq!(log.state.check_vouched(&joining, &friend.id()), refused);
+    let mut with_member = log.clone();
+    with_member.admit(&owner, &other);
+    assert_eq!(
+        with_member.state.check_vouched(&joining, &other.id()),
+        refused
+    );
+    // Someone who does may give back a join made before this rule.
+    assert_eq!(log.state.check_vouched(&joining, &mod_.id()), Ok(()));
+
+    // A server from before this rule took it: every version replays that
+    // log to the same state.
+    let mut older = log.clone();
+    older.state.apply(&joining).unwrap();
+    older.entries.push(joining);
+    let replayed = Community::replay(&older.entries).unwrap();
+    assert_eq!(replayed.head_hash, older.state.head_hash);
+    assert!(replayed.is_member(&friend.id()));
+
+    // Unbanned, their invites let people in again unless cancelled.
+    log.by(
+        &owner,
+        PbChange::Unban(pb::Unban {
+            member: mallory.id().to_vec(),
+        }),
+    );
+    let joining = log.next(&friend.key, join(&friend, b"left behind"));
+    assert_eq!(log.state.check_new(&joining), Ok(()));
+}
+
+#[test]
+fn a_rotation_naming_a_member_or_ban_is_refused_though_old_logs_holding_one_replay() {
+    let (owner, alice, bob, carol) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    log.by(&owner, ban(&bob));
+    let next = RecoveryKey::generate();
+    log.by(
+        &alice,
+        PbChange::ChangeRecovery(pb::ChangeRecovery {
+            statement: Some(sign_recovery_change(
+                &alice.recovery,
+                alice.id(),
+                next.public(),
+                log.time,
+            )),
+        }),
+    );
+    // Signed with the recovery key Alice replaced, so it only disputes
+    // her identity, naming someone else's key as hers.
+    fn naming(log: &mut Log, alice: &Person, named: PublicKey) -> Signed {
+        let statement = sign_rotation(&alice.recovery, alice.id(), named, log.time);
+        log.next(&alice.key, rotate(statement, alice.document()))
+    }
+    let refused = Err(EntryError::Invalid("the new key is already in use here"));
+    for named in [owner.id(), carol.id(), bob.id()] {
+        let entry = naming(&mut log, &alice, named);
+        assert_eq!(log.state.check_new(&entry), refused);
+        // Given back for its author, or by a member, it is refused too;
+        // the owner may give back a log an older server took it into.
+        assert_eq!(log.state.check_vouched(&entry, &alice.id()), refused);
+        assert_eq!(log.state.check_vouched(&entry, &carol.id()), refused);
+        assert_eq!(log.state.check_vouched(&entry, &owner.id()), Ok(()));
+    }
+    // A key nobody here holds still disputes the identity.
+    let fresh = naming(&mut log, &alice, SigningKey::generate().public());
+    assert_eq!(log.state.check_new(&fresh), Ok(()));
+
+    // A server from before this rule took one naming the owner: every
+    // version replays that log to the same state.
+    let taken = naming(&mut log, &alice, owner.id());
+    let mut older = log.clone();
+    older.state.apply(&taken).unwrap();
+    older.entries.push(taken);
+    let replayed = Community::replay(&older.entries).unwrap();
+    assert_eq!(replayed.head_hash, older.state.head_hash);
+    assert_eq!(replayed.disputed, older.state.disputed);
+}
+
+#[test]
+fn a_dispute_names_no_key_once_used_here_though_old_logs_holding_one_replay() {
+    let (owner, alice, bob) = (Person::new(), Person::new(), Person::new());
+    let (carol, dave, erin) = (Person::new(), Person::new(), Person::new());
+    let frank = Person::new();
+    let mut log = Log::found(&owner);
+    for person in [&alice, &bob, &carol, &dave, &erin, &frank] {
+        log.admit(&owner, person);
+    }
+    let replace_recovery = |log: &mut Log, p: &Person| {
+        let statement = sign_recovery_change(
+            &p.recovery,
+            p.id(),
+            RecoveryKey::generate().public(),
+            log.time,
+        );
+        log.by(
+            p,
+            PbChange::ChangeRecovery(pb::ChangeRecovery {
+                statement: Some(statement),
+            }),
+        );
+    };
+    // Bob left; Dave changed keys, so his first one is retired; Erin's
+    // dispute named a key nobody held, which is now disputed.
+    log.by(&bob, PbChange::Leave(pb::Leave {}));
+    let daves = SigningKey::generate();
+    let statement = sign_rotation(&dave.recovery, dave.id(), daves.public(), log.time);
+    log.try_key(&daves, rotate(statement, dave.document_by(&daves, 1)))
+        .unwrap();
+    replace_recovery(&mut log, &erin);
+    let unheld = SigningKey::generate().public();
+    let statement = sign_rotation(&erin.recovery, erin.id(), unheld, log.time);
+    assert_eq!(
+        log.by(&erin, rotate(statement, erin.document())).effect,
+        Effect::IdentityDisputed(erin.id())
+    );
+    assert!(log.state.disputed.contains_key(&unheld));
+    // Frank changed keys, then left; a bot was added, then removed.
+    let franks = SigningKey::generate();
+    let statement = sign_rotation(&frank.recovery, frank.id(), franks.public(), log.time);
+    log.try_key(&franks, rotate(statement, frank.document_by(&franks, 1)))
+        .unwrap();
+    log.try_key(&franks, PbChange::Leave(pb::Leave {})).unwrap();
+    let bot = BotKeys::new();
+    log.by(&owner, add_bot(&bot, Vec::new()));
+    log.by(&owner, remove_bot(&bot));
+
+    // Alice's own dispute, by the recovery key she replaced.
+    replace_recovery(&mut log, &alice);
+    fn naming(log: &mut Log, alice: &Person, named: PublicKey) -> Signed {
+        let statement = sign_rotation(&alice.recovery, alice.id(), named, log.time);
+        log.next(&alice.key, rotate(statement, alice.document()))
+    }
+    let refused = Err(EntryError::Invalid(
+        "a dispute names no key that was ever used here",
+    ));
+    for named in [
+        bob.id(),
+        dave.id(),
+        unheld,
+        franks.public(),
+        bot.person.id(),
+    ] {
+        let entry = naming(&mut log, &alice, named);
+        assert_eq!(log.state.check_new(&entry), refused, "{named:?}");
+        assert_eq!(log.state.check_vouched(&entry, &carol.id()), refused);
+        assert_eq!(log.state.check_vouched(&entry, &owner.id()), Ok(()));
+    }
+    let fresh = naming(&mut log, &alice, SigningKey::generate().public());
+    assert_eq!(log.state.check_new(&fresh), Ok(()));
+    // A change of keys that applies may still take a key someone left with.
+    let statement = sign_rotation(&carol.recovery, carol.id(), bob.id(), log.time);
+    let honest = log.next(&bob.key, rotate(statement, carol.document_by(&bob.key, 1)));
+    assert_eq!(log.state.check_new(&honest), Ok(()));
+
+    // A server from before this rule took one naming Bob: every version
+    // replays that log to the same state, and Bob's key is disputed.
+    let taken = naming(&mut log, &alice, bob.id());
+    let mut older = log.clone();
+    older.state.apply(&taken).unwrap();
+    older.entries.push(taken);
+    let replayed = Community::replay(&older.entries).unwrap();
+    assert_eq!(replayed.head_hash, older.state.head_hash);
+    assert_eq!(replayed.disputed, older.state.disputed);
+    assert!(replayed.disputed.contains_key(&bob.id()));
+}
+
+#[test]
+fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_still_replay() {
+    use pb::set_overwrite::Target;
+    let (owner, mallory, keeper) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mallory);
+    log.admit(&owner, &keeper);
+    let channels = log
+        .by(&owner, role("Channels", Permissions::MANAGE_CHANNELS))
+        .sequence;
+    let keeping = Permissions::MANAGE_CHANNELS.union(Permissions::MANAGE_ROLES);
+    let keepers = log.by(&owner, role("Keepers", keeping)).sequence;
+    log.by(&owner, set_roles(&mallory, &[channels]));
+    log.by(&owner, set_roles(&keeper, &[keepers]));
+    let closed = log.by(&owner, category("Staff")).sequence;
+    let everyone = Subject::Role(EVERYONE);
+    let hide = |to| overwrite(to, everyone, Permissions::NONE, VIEW);
+    log.by(&owner, hide(Target::Category(closed)));
+    let room = log.by(&owner, channel("room", closed)).sequence;
+    let open = log.by(&mallory, category("Open")).sequence;
+    let sees = |c: &Community| c.channel_permissions(&mallory.id(), room, 0).contains(VIEW);
+    assert!(!sees(&log.state));
+
+    // Each way an app could be changed to open it.
+    let edit = |f: &dyn Fn(&mut pb::EditChannel)| {
+        let mut e = pb::EditChannel {
+            channel: room,
+            ..Default::default()
+        };
+        f(&mut e);
+        PbChange::EditChannel(e)
+    };
+    let ways = [
+        edit(&|e| e.category = Some(0)),
+        edit(&|e| e.category = Some(open)),
+        edit(&|e| e.synced_with_category = Some(false)),
+    ];
+    for way in ways {
+        let signed = log.next(&mallory.key, way.clone());
+        assert_eq!(log.state.check_new(&signed), Err(EntryError::OpensChannel));
+        assert_eq!(
+            log.state.check_vouched(&signed, &mallory.id()),
+            Err(EntryError::OpensChannel)
+        );
+        assert_eq!(log.state.check_vouched(&signed, &owner.id()), Ok(()));
+        // Releases before this rule took it, and every one replays it.
+        let mut older = log.clone();
+        older.state.apply(&signed).unwrap();
+        older.entries.push(signed);
+        assert!(sees(&Community::replay(&older.entries).unwrap()));
+
+        // Who manages roles may, as they may by its permissions.
+        let signed = log.next(&keeper.key, way);
+        assert_eq!(log.state.check_new(&signed), Ok(()));
+    }
+    // What doesn't change who sees it needs Manage Channels alone.
+    let renamed = edit(&|e| e.name = Some("lounge".into()));
+    let signed = log.next(&mallory.key, renamed);
+    assert_eq!(log.state.check_new(&signed), Ok(()));
+    let second = log.by(&owner, category("Staff too")).sequence;
+    log.by(&owner, hide(Target::Category(second)));
+    let signed = log.next(&mallory.key, edit(&|e| e.category = Some(second)));
+    assert_eq!(log.state.check_new(&signed), Ok(()));
 }

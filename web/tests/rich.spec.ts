@@ -2,9 +2,13 @@
 // how message text is formatted.
 
 import { test, expect } from "@playwright/test";
+import { deletionKey, emptied } from "../src/deletions";
 import { fold } from "../src/rich";
 import { onlyEmoji, parse, plain } from "../src/markdown";
 import type { ChatMessage } from "../src/protocol";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const ALICE = "a1";
 const BOB = "b2";
@@ -20,12 +24,12 @@ test("an edit counts only from the message's own sender and only for the message
     message(3, ALICE, "moved by the server", { edit: { target: 1 }, targetRef: "r9" }),
     message(4, ALICE, "hello", { edit: { target: 1 }, targetRef: "r1" }),
   ];
-  const shown = fold(list, ALICE);
+  const shown = fold(list, ALICE, true);
   expect(shown.map((s) => s.message.id)).toEqual([1]);
   expect(shown[0].text).toBe("hello");
   expect(shown[0].edited).toBe(true);
   // Only Bob's and the misdirected edit: the original stands.
-  expect(fold(list.slice(0, 3), ALICE)[0]).toMatchObject({ text: "helo", edited: false });
+  expect(fold(list.slice(0, 3), ALICE, true)[0]).toMatchObject({ text: "helo", edited: false });
 });
 
 test("reactions count per member until taken back, and one naming another message's ref counts nowhere", () => {
@@ -40,7 +44,7 @@ test("reactions count per member until taken back, and one naming another messag
     react(6, BOB, "🎉", true),
     react(7, ALICE, "😂", false, "r5"),
   ];
-  const [shown] = fold(list, ALICE);
+  const [shown] = fold(list, ALICE, true);
   expect(shown.reactions).toEqual([{ key: "👍", emoji: "👍", who: [ALICE, BOB], mine: true }]);
 });
 
@@ -51,7 +55,7 @@ test("a reply shows the newest text of the message it names, or that it isn't lo
     message(3, BOB, "agreed", { replyTo: 1, targetRef: "r1" }),
     message(4, BOB, "what?", { replyTo: 1, targetRef: "r8" }),
   ];
-  const shown = fold(list, BOB);
+  const shown = fold(list, BOB, true);
   expect(shown[1].replied).toEqual({ message: list[0], text: "first!" });
   expect(shown[2].replied).toBeNull();
   expect(shown[0].replied).toBeUndefined();
@@ -63,17 +67,17 @@ test("an edit an automod rule holds hides the message, and a reply quoting it, u
     message(2, ALICE, "rude", { edit: { target: 1 }, targetRef: "r1", held: "words" }),
     message(3, BOB, "hm", { replyTo: 1, targetRef: "r1" }),
   ];
-  const shown = fold(list, BOB);
+  const shown = fold(list, BOB, true);
   expect(shown[0]).toMatchObject({ text: "rude", held: "words", current: list[1] });
   expect(shown[1].replied).toEqual({ message: list[0], text: "(hidden)" });
   // A held original stays hidden only until an edit the rules pass.
-  const passed = fold([{ ...list[0], held: "words" }, { ...list[1], held: null }], BOB);
+  const passed = fold([{ ...list[0], held: "words" }, { ...list[1], held: null }], BOB, true);
   expect(passed[0].held).toBeNull();
 });
 
 test("an edit leaves a forum post's title held by its rule", () => {
   const post = message(1, ALICE, "body", { title: "rude title", held: "words", titleHeld: "words" });
-  const [shown] = fold([post, message(2, ALICE, "clean body", { edit: { target: 1 }, targetRef: "r1", held: null })], BOB);
+  const [shown] = fold([post, message(2, ALICE, "clean body", { edit: { target: 1 }, targetRef: "r1", held: null })], BOB, true);
   expect(shown).toMatchObject({ text: "clean body", held: "words" });
 });
 
@@ -120,4 +124,26 @@ test("a reply quotes the text it answers without its marks", () => {
 test("text longer than the composer allows is shown as written, so no message is slow to show", () => {
   const long = "**a** ".repeat(700);
   expect(parse(long)).toEqual([{ t: "p", lines: [[long]] }]);
+});
+
+test("a deleted message says nothing more, and shows only as the place of a thread others replied in", () => {
+  const thread = { id: 1, hash: "h1" };
+  const list = [
+    emptied(message(1, ALICE, "SECRET", { hash: "h1", title: "SECRET" })),
+    message(2, BOB, "a reply", { thread }),
+    emptied(message(3, ALICE, "SECRET")),
+    message(4, ALICE, "newer SECRET", { edit: { target: 3 }, targetRef: "r3" }),
+    message(5, BOB, "quoting", { replyTo: 3, targetRef: "r3" }),
+    message(6, ALICE, "going", { deleting: true }),
+  ];
+  const shown = fold(list, ALICE, true);
+  expect(shown.map((s) => [s.message.id, s.gone])).toEqual([[1, true], [2, false], [5, false]]);
+  expect(shown[2].replied).toBe("deleted");
+  expect(JSON.stringify(shown)).not.toContain("SECRET");
+  // Offline, the one whose deletion waits keeps its place until it goes.
+  expect(fold(list, ALICE, false).map((s) => s.message.id)).toEqual([1, 2, 5, 6]);
+});
+
+test("a deletion by one person never stands for another's message", () => {
+  expect(deletionKey("a".repeat(64), "r1")).not.toBe(deletionKey("b".repeat(64), "r1"));
 });

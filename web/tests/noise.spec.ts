@@ -6,6 +6,9 @@
 
 import { readdirSync } from "node:fs";
 import { test, expect } from "@playwright/test";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const worklet = readdirSync(new URL("../dist/assets", import.meta.url)).find((f) => /^noiseWorklet-.*\.js$/.test(f));
 

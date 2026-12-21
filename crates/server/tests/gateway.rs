@@ -8,6 +8,7 @@
 mod common;
 
 use common::*;
+use comvoip_core::wait;
 
 // -- Tests ----------------------------------------------------------------
 
@@ -286,6 +287,59 @@ async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
     owner_client.submit(entry).await.unwrap();
     let entry = bob_client.entry(&bob.identity, join(&bob, b"new")).await;
     bob_client.submit(entry).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_banned_persons_invite_lets_nobody_in_even_dated_back_and_vouched_for() {
+    let (server, owner, mut owner_client) = founded().await;
+    let root = entry_hash(&owner_client.entries().await.unwrap()[0]).to_vec();
+    let mallory = Person::new();
+    let entry = owner_client.entry(&owner.identity, invite(b"first")).await;
+    owner_client.submit(entry).await.unwrap();
+    let (mut mallory_client, _) = Client::login(&server, &mallory).await;
+    let entry = mallory_client
+        .entry(&mallory.identity, join(&mallory, b"first"))
+        .await;
+    mallory_client.submit(entry).await.unwrap();
+    let entry = mallory_client
+        .entry(&mallory.identity, invite(b"left behind"))
+        .await;
+    mallory_client.submit(entry).await.unwrap();
+    let ban = Change::Ban(pb::Ban {
+        member: mallory.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = owner_client.entry(&owner.identity, ban).await;
+    owner_client.submit(entry).await.unwrap();
+
+    // They come back under a new identity, by the invite they made.
+    let again = Person::new();
+    let (mut again_client, _) = Client::login(&server, &again).await;
+    let entry = again_client
+        .entry(&again.identity, join(&again, b"left behind"))
+        .await;
+    assert_eq!(
+        code(&again_client.submit(entry.clone()).await.unwrap_err()),
+        ErrorCode::EntryRefused
+    );
+    // A vouch by a member who may not ban doesn't let them in either.
+    let helper = Person::new();
+    let made = owner_client.entry(&owner.identity, invite(b"helper")).await;
+    owner_client.submit(made).await.unwrap();
+    let (mut helper_client, _) = Client::login(&server, &helper).await;
+    let joining = helper_client
+        .entry(&helper.identity, join(&helper, b"helper"))
+        .await;
+    helper_client.submit(joining).await.unwrap();
+    let dated_back = again_client
+        .entry(&again.identity, join(&again, b"left behind"))
+        .await;
+    let sequence = owner_client.head().await.sequence + 1;
+    let relay = vouch(&helper, &root, sequence, &entry_hash(&dated_back));
+    assert_eq!(
+        code(&helper_client.relay(dated_back, relay).await.unwrap_err()),
+        ErrorCode::EntryRefused
+    );
 }
 
 #[tokio::test]
@@ -1112,7 +1166,7 @@ async fn devices_behind_one_address_sign_in_together() {
             assert_eq!(close.code, CloseCode::Again);
             let wait: u64 = close.reason.split(' ').next().unwrap().parse().unwrap();
             assert!(
-                refused.message.contains(&format!("in {wait} seconds")),
+                refused.message.contains(&wait::after(wait)),
                 "{:?} against {:?}",
                 close.reason,
                 refused.message
@@ -1174,18 +1228,25 @@ async fn a_stored_document_closes_only_the_devices_it_newly_revokes() {
     let alice = Person::new();
     let (lost, sold) = (Person::new().device.public(), Person::new().device.public());
     let mut revocations = events.revocations();
-    accept_document(&server.pool, events, &alice.document(1, vec![]), None)
+    accept_document(&server.pool, events, &alice.document(1, vec![]), None, None)
         .await
         .unwrap();
-    accept_document(&server.pool, events, &alice.document(2, vec![lost]), None)
-        .await
-        .unwrap();
+    accept_document(
+        &server.pool,
+        events,
+        &alice.document(2, vec![lost]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let revoked = revocations.try_recv().expect("no removal published");
     assert_eq!(revoked.devices, vec![lost]);
     accept_document(
         &server.pool,
         events,
         &alice.document(3, vec![lost, sold]),
+        None,
         None,
     )
     .await
@@ -1207,9 +1268,15 @@ async fn a_removal_stored_for_an_identity_with_no_stored_document_is_published()
     // the newest is the community's copy and nothing is stored.
     let v2 = alice.document(2, vec![]);
     let known = || Some(KnownIdentity::first_seen(&v2).unwrap());
-    let (_, stored) = accept_document(&server.pool, events, &alice.document(1, vec![]), known())
-        .await
-        .unwrap();
+    let (_, stored) = accept_document(
+        &server.pool,
+        events,
+        &alice.document(1, vec![]),
+        known(),
+        None,
+    )
+    .await
+    .unwrap();
     assert!(stored.is_none());
     // Another device stores v3, which removes the phone.
     let laptop = SigningKey::generate();
@@ -1229,7 +1296,7 @@ async fn a_removal_stored_for_an_identity_with_no_stored_document_is_published()
             version: 3,
         },
     );
-    accept_document(&server.pool, events, &v3, known())
+    accept_document(&server.pool, events, &v3, known(), None)
         .await
         .unwrap();
     let revoked = revocations.try_recv().expect("no removal published");
@@ -1342,6 +1409,140 @@ async fn signed_in_non_members_are_limited_per_network_and_per_site() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(reopened, "a closed socket gives its places back");
+}
+
+#[tokio::test]
+async fn a_class_behind_one_address_joins_and_stays_connected() {
+    use comvoip_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
+    let (server, owner, mut admin) = founded_with(|c| c.behind_proxy = true).await;
+    let entry = admin.entry(&owner.identity, invite(b"welcome")).await;
+    admin.submit(entry).await.unwrap();
+    let sign_in = async |person: &Person| {
+        let document = person.document(1, vec![]);
+        let (client, ready) =
+            Client::login_from(&server, person, document, Some("203.0.113.7")).await;
+        ready.map(|_| client).map_err(|e| code(&e))
+    };
+    let mut class = Vec::new();
+    for n in 0..40 {
+        let person = Person::new();
+        let mut client = sign_in(&person)
+            .await
+            .unwrap_or_else(|e| panic!("person {n}: {e:?}"));
+        let entry = client
+            .entry(&person.identity, join(&person, b"welcome"))
+            .await;
+        client.submit(entry).await.unwrap();
+        class.push((person, client));
+    }
+    // Accounts here in no community hold nobody up, and aren't held up.
+    let mut strangers = Vec::new();
+    for n in 0..=NON_MEMBER_SOCKETS_PER_NETWORK {
+        let person = Person::new();
+        // Signed in once, elsewhere, as making an account does.
+        let document = person.document(1, vec![]);
+        let (_, ready) = Client::login_from(&server, &person, document, Some("198.51.100.1")).await;
+        ready.expect("signed in elsewhere");
+        make_home_account(&server, &person, &format!("person{n}")).await;
+        strangers.push(sign_in(&person).await.expect("an account here"));
+    }
+    // Whoever is neither still has only the few places there are.
+    for _ in 0..NON_MEMBER_SOCKETS_PER_NETWORK {
+        strangers.push(sign_in(&Person::new()).await.expect("a place is free"));
+    }
+    assert_eq!(
+        sign_in(&Person::new()).await.err(),
+        Some(ErrorCode::RateLimited)
+    );
+    // Joining and leaving again gets nobody one more.
+    let (person, mut client) = class.pop().unwrap();
+    let entry = client
+        .entry(&person.identity, Change::Leave(pb::Leave {}))
+        .await;
+    client.submit(entry).await.unwrap();
+    assert_eq!(told_and_closed(client).await.1, 1013, "who left gives way");
+    let (person, client) = class.pop().unwrap();
+    let kick = Change::Kick(pb::Kick {
+        member: person.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, kick).await;
+    let sequence = admin.submit(entry).await.unwrap().sequence;
+    let (told, closed) = told_and_closed(client).await;
+    assert_eq!(closed, 1013, "who was removed gives way");
+    assert!(told.contains(&sequence), "and hears of it first: {told:?}");
+}
+
+#[tokio::test]
+async fn only_joining_the_community_frees_a_place_and_open_sign_ups_hold_one() {
+    use comvoip_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
+    let (server, _owner, _admin) = founded_with(|c| c.behind_proxy = true).await;
+    let sign_in = async |person: &Person, from: &str| {
+        let document = person.document(1, vec![]);
+        let (client, ready) = Client::login_from(&server, person, document, Some(from)).await;
+        ready.map(|_| client).map_err(|e| code(&e))
+    };
+    // An account made by open sign-up, in no community.
+    let person = Person::new();
+    drop(sign_in(&person, "198.51.100.1").await.unwrap());
+    make_home_account(&server, &person, "opened").await;
+    sqlx::query("UPDATE home_accounts SET open_signup = true WHERE name = 'opened'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let mut client = sign_in(&person, "203.0.113.7").await.unwrap();
+    // Starting a conversation makes it a member there, not of the community.
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    client.open_space(space).await.unwrap();
+    client
+        .submit(found_conversation(&person, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let mut others = Vec::new();
+    for _ in 1..NON_MEMBER_SOCKETS_PER_NETWORK {
+        let other = sign_in(&Person::new(), "203.0.113.7").await;
+        others.push(other.expect("a place is free"));
+    }
+    assert_eq!(
+        sign_in(&Person::new(), "203.0.113.7").await.err(),
+        Some(ErrorCode::RateLimited),
+        "neither an open sign-up nor a conversation frees a place"
+    );
+}
+
+/// Asks `client`'s server something, then reads until the server closes the
+/// connection: the log entries it told of, and the close code.
+async fn told_and_closed(mut client: Client) -> (Vec<u64>, u16) {
+    let request = pb::ClientFrame {
+        request_id: 99,
+        space: 0,
+        request: Some(Request::GetHead(pb::GetHead::default())),
+    };
+    let _ = client
+        .socket
+        .send(WsMessage::Binary(request.encode_to_vec().into()))
+        .await;
+    let mut told = Vec::new();
+    let read = async {
+        while let Some(Ok(message)) = client.socket.next().await {
+            match message {
+                WsMessage::Close(close) => return close.map_or(0, |c| u16::from(c.code)),
+                WsMessage::Binary(bytes) => {
+                    if let Some(Frame::Event(pb::Event {
+                        event: Some(pb::event::Event::EntryAppended(entry)),
+                    })) = pb::ServerFrame::decode(bytes.as_ref()).unwrap().frame
+                    {
+                        let entry = pb::CommunityEntry::decode(entry.body.as_slice()).unwrap();
+                        told.push(entry.sequence);
+                    }
+                }
+                _ => {}
+            }
+        }
+        0
+    };
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), read).await;
+    (told, closed.expect("the connection closes"))
 }
 
 /// `person`'s document, version `version`, listing `devices`.
@@ -1566,13 +1767,6 @@ async fn the_devices_of_someone_who_left_cannot_be_listed_by_another() {
     let (alice, mallory) = (Person::new(), Person::new());
     let mut alice_client = member_with_packages(&server, &alice).await;
     let mut client = member_with_packages(&server, &mallory).await;
-    // The hourly sweep deletes them, and the one at start may be to come.
-    for statement in [
-        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
-        "CREATE TRIGGER keep BEFORE DELETE ON key_packages FOR EACH ROW EXECUTE FUNCTION keep()",
-    ] {
-        sqlx::query(statement).execute(&server.pool).await.unwrap();
-    }
     let entry = alice_client
         .entry(&alice.identity, Change::Leave(pb::Leave {}))
         .await;

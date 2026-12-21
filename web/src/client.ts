@@ -1,8 +1,9 @@
 // The page's side of the worker: requests with replies, and screen updates.
 
-import type { CallEvent, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
+import { apply } from "./changes";
+import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 
-export type Notice = Extract<Push, { type: "notify" }>;
+export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
 export class WorkerError extends Error {
   constructor(
@@ -24,6 +25,8 @@ export class Client {
   private last: Screen | null = null;
   private profileListeners = new Set<(profiles: Record<string, Profile>) => void>();
   private noticeListeners = new Set<(notice: Notice) => void>();
+  private emojiListeners = new Set<(used: string[]) => void>();
+  private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
 
   constructor() {
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
@@ -37,11 +40,15 @@ export class Client {
           for (const listener of this.removedListeners) listener(data.keysChanged);
         } else if (data.type === "profiles") {
           for (const listener of this.profileListeners) listener(data.profiles);
-        } else if (data.type === "notify") {
+        } else if (data.type === "emoji") {
+          for (const l of this.emojiListeners) l(data.used);
+        } else if (data.type === "drafts") {
+          for (const listener of this.draftListeners) listener(data.drafts);
+        } else if (data.type === "notify" || data.type === "unnotify") {
           for (const listener of this.noticeListeners) listener(data);
         } else {
-          this.last = data.screen;
-          for (const listener of this.listeners) listener(data.screen);
+          this.last = apply(this.last, data.change);
+          for (const listener of this.listeners) listener(this.last);
         }
         return;
       }
@@ -83,6 +90,16 @@ export class Client {
   onNotice(listener: (notice: Notice) => void): () => void {
     this.noticeListeners.add(listener);
     return () => this.noticeListeners.delete(listener);
+  }
+
+  onDrafts(listener: (drafts: Record<string, Draft>) => void): () => void {
+    this.draftListeners.add(listener);
+    return () => this.draftListeners.delete(listener);
+  }
+
+  onEmoji(listener: (used: string[]) => void): () => void {
+    this.emojiListeners.add(listener);
+    return () => this.emojiListeners.delete(listener);
   }
 
   onRemoved(listener: (keysChanged: boolean) => void): () => void {

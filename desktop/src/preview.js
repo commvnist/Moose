@@ -124,7 +124,7 @@ export function pinnedFetch(url, init) {
     const headers = /** @type {Record<string, string>} */ (init.headers ?? {});
     const request = (target.protocol === "https:" ? https : http).request(
       target,
-      { method: "GET", headers: { "user-agent": "ComVOIP link preview", ...headers }, lookup: publicLookup, signal: init.signal ?? undefined },
+      { method: "GET", headers: { "user-agent": "Moose link preview", ...headers }, lookup: publicLookup, signal: init.signal ?? undefined },
       (response) => {
         try {
           const status = response.statusCode ?? 0;

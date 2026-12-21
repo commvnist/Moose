@@ -565,7 +565,7 @@ async fn posts_at_once_keep_to_the_caps_and_store_a_retry_once() {
 }
 
 #[tokio::test]
-async fn clearing_an_item_tells_each_of_the_owners_devices() {
+async fn clearing_an_item_or_saving_to_the_vault_tells_each_of_the_owners_devices() {
     let server = TestServer::start_on(fresh_database().await).await;
     let (alice, bob) = (Person::new(), Person::new());
     let (mut laptop, bob_token) = home(&server, &bob, "bob").await;
@@ -585,6 +585,12 @@ async fn clearing_an_item_tells_each_of_the_owners_devices() {
         204
     );
     laptop.event_where(changed).await;
+    phone.event_where(changed).await;
+
+    // A vault item saved by one device is read by the others at once.
+    let saved = json!({ "ciphertext": B64.encode("sealed"), "version": 0 });
+    let put = http.put("/v1/account/vault/lists", &bob_token, saved).await;
+    assert_eq!(put.status, 200);
     phone.event_where(changed).await;
 }
 

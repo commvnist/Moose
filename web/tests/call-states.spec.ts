@@ -1,0 +1,319 @@
+// What a call does as its moments fall: the built app, with a stand-in for
+// its worker that shows one direct conversation, and one for LiveKit whose
+// connection the test drives.
+
+import { test, expect, type Page } from "@playwright/test";
+import type { CallEvent, Channel, Member, Screen, View } from "../src/protocol";
+import { watchConsole } from "./console";
+import { baseScreen } from "./fake/screen";
+
+watchConsole();
+
+const ME = "01".repeat(32);
+const ANA = "02".repeat(32);
+const PLACE = "here.example/1";
+const CHANNEL = 1;
+
+const member = (id: string, name: string): Member => ({
+  id, identity: id, memberKey: false, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [],
+  timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null,
+});
+
+const channel: Channel = {
+  id: CHANNEL, name: "chat", topic: "", kind: "text", forum: false, category: null, position: 1, canView: true, canSend: true,
+  canMentionEveryone: false, canAttach: true, canManageMessages: false, canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true,
+  slowmode: 0, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null,
+};
+
+const community: View["community"] = {
+  name: "", root: "", namesKey: null, channels: [channel], categories: [], members: [member(ME, "Ben"), member(ANA, "Ana")], roles: [], bans: [], invited: [],
+  replicasOnHomes: false, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0,
+  permissions: 0, webhooks: [],
+};
+
+const view: View = { me: ME, member: true, removed: false, reading: false, community };
+
+// As the worker sends it; only what these screens read.
+const screen: Screen = {
+  ...baseScreen(),
+  host: "here.example",
+  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+  view, ready: [1], atHome: true,
+  home: {
+    friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ben@here.example", displayName: "Ben", moved: null, notice: null,
+    passwordChanged: null, heardMove: null, heardKeys: false, signedOut: [],
+    conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true }],
+    conversation: {
+      key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], earlier: [], spans: {},
+      notice: null, banner: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],
+      homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null,
+      blocked: null,
+    },
+  },
+};
+
+/// Answers every request, and passes on what the test has the engine say.
+const worker = `
+  const test = new BroadcastChannel("worker");
+  test.onmessage = ({ data }) => postMessage(data);
+  const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: {} };
+  onmessage = ({ data: { id, request } }) => {
+    test.postMessage(request);
+    postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
+    if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
+  };`;
+
+/// LiveKit as far as call.ts uses it. `lk.hold` keeps it from connecting,
+/// and while `lk.again` is set it changes the microphone only once that is
+/// over, as LiveKit does while it gets its connection back.
+const livekit = `
+  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, joins: 0, there: [] });
+  export const RoomEvent = new Proxy({}, { get: (_, name) => name });
+  export const Track = { Source: { Microphone: "microphone", Camera: "camera", ScreenShare: "screen_share", ScreenShareAudio: "screen_share_audio" }, Kind: { Audio: "audio", Video: "video" } };
+  export const DisconnectReason = { CLIENT_INITIATED: 1, 1: "CLIENT_INITIATED", SIGNAL_CLOSE: 9, 9: "SIGNAL_CLOSE" };
+  export const ScreenSharePresets = {};
+  export class VideoPreset {}
+  export class BaseKeyProvider { onSetEncryptionKey() {} }
+  export const createKeyMaterialFromBuffer = async (bytes) => bytes;
+  export async function createLocalAudioTrack() {
+    const track = new AudioContext().createMediaStreamDestination().stream.getAudioTracks()[0];
+    const microphone = {
+      mediaStreamTrack: track, isMuted: false, stop() { track.stop(); }, getProcessor() {}, async getSenderStats() {}, async stopProcessor() {},
+      async mute() { this.isMuted = true; track.enabled = false; },
+      async unmute() { this.isMuted = false; track.enabled = true; },
+    };
+    return (lk.microphone = microphone);
+  }
+  class Person {
+    trackPublications = new Map(); connectionQuality = "good"; isEncrypted = true; isCameraEnabled = false; isScreenShareEnabled = false;
+    constructor(identity, name) { this.identity = identity; this.name = name; }
+    getTrackPublication(source) { return this.trackPublications.get(source); }
+    async publishTrack(track, { source }) { await lk.again; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
+    async setMicrophoneEnabled(on) { await lk.again; const track = this.getTrackPublication("microphone")?.track; await (on ? track?.unmute() : track?.mute()); }
+  }
+  export class Room {
+    handlers = {}; localParticipant = new Person("mine", "me"); remoteParticipants = new Map(); canPlaybackAudio = true;
+    constructor() { lk.room = this; lk.joins += 1; for (const name of lk.there) this.remoteParticipants.set(name, new Person(name, name)); }
+    on(event, handler) { this.handlers[event] = handler; return this; }
+    async setE2EEEnabled() {}
+    async connect() { await lk.hold; }
+    async disconnect() {}
+    enter(identity) { this.remoteParticipants.set(identity, new Person(identity, identity)); this.handlers.ParticipantConnected(); }
+  }`;
+
+async function open(page: Page) {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const bus = new BroadcastChannel("worker");
+    const requests: unknown[] = [];
+    bus.onmessage = ({ data }) => requests.push(data);
+    Object.assign(window, { requests, say: (message: unknown) => bus.postMessage(message) });
+  });
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker }));
+  await page.route(/\/assets\/livekit-client[\w.-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: livekit }));
+  await page.goto("/");
+  const bar = page.getByRole("region", { name: "Call", exact: true });
+  return {
+    bar,
+    tokens: 0,
+    state: bar.getByRole("status"),
+    mute: bar.getByRole("button", { name: "Mute" }),
+    call: () => page.getByRole("button", { name: "Call", exact: true }).click(),
+    engine: (event: CallEvent) => page.evaluate((message) => (window as any).say(message), { type: "call", where: PLACE, event }),
+    asked: (op: string) => page.evaluate((op) => (window as any).requests.filter((r: any) => r.op === op), op),
+    /// Runs `change` on the stand-in for LiveKit.
+    lk: async (change: (lk: any) => unknown) => {
+      await expect.poll(() => page.evaluate("!!window.lk"), "the call library has loaded").toBe(true);
+      return page.evaluate(`(${change})(lk)`);
+    },
+  };
+}
+
+type App = Awaited<ReturnType<typeof open>>;
+
+/// This device's clock is fast by this much.
+const FAST_MS = 90_000;
+
+/// The server's time, in ms.
+const serverNow = (app: App) => app.bar.page().evaluate((fast) => Date.now() - fast, FAST_MS);
+
+/// The server's answer to the latest join.
+const token = async (app: App) => {
+  app.tokens += 1;
+  await expect.poll(async () => (await app.asked("joinCall")).length).toBeGreaterThanOrEqual(app.tokens);
+  const body = Buffer.from(JSON.stringify({ nbf: Math.floor((await serverNow(app)) / 1000) - 60 })).toString("base64url");
+  await app.engine({ type: "callToken", channel: CHANNEL, url: "ws://none", token: `e30.${body}.`, room: "" });
+};
+
+const declines = async (app: App, agoMs: number) =>
+  app.engine({ type: "callDeclined", channel: CHANNEL, mine: false, at: (await serverNow(app)) - agoMs });
+
+const keys = (app: App, ...people: [device: string, identity: string][]) =>
+  app.engine({
+    type: "callKeys", channel: CHANNEL, epoch: 1, removed: [],
+    keys: people.map(([device, identity]) => ({ device, identity, keyIndex: 1, key: "AAAAAAAAAAAAAAAAAAAAAA" })),
+  });
+
+/// Whether anything the microphone hears would be sent.
+const heard = (app: App) =>
+  app.lk((lk) => {
+    const { microphone } = lk;
+    return !!microphone && microphone.mediaStreamTrack.readyState === "live" && microphone.mediaStreamTrack.enabled && !microphone.isMuted;
+  });
+
+/// Calls Ana, and is in the call alone.
+async function ringing(app: App) {
+  await app.call();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect(app.state).toHaveText("Calling…");
+  await expect.poll(() => heard(app)).toBe(true);
+}
+
+/// In a call with Ana.
+async function talking(app: App) {
+  await ringing(app);
+  await app.lk((lk) => lk.room.enter("ana"));
+  await keys(app, ["mine", ME], ["ana", ANA]);
+  await expect(app.state).toHaveText("Connected");
+}
+
+test("mute and deafen hold from the press on, whatever the connection does", async ({ page }) => {
+  const app = await open(page);
+  const { bar, state, mute } = app;
+
+  // Before the server has answered, then while LiveKit connects.
+  for (const [name, hold] of [["Mute", false], ["Deafen", false], ["Mute", true], ["Deafen", true]] as const) {
+    await app.call();
+    if (hold) {
+      await app.lk((lk) => { lk.hold = new Promise((go) => (lk.go = go)); });
+      await token(app);
+      await expect.poll(() => app.lk((lk) => lk.room !== null)).toBe(true);
+    }
+    await bar.getByRole("button", { name }).click();
+    await expect(mute, `${name}: the microphone is off at once`).toHaveAttribute("aria-pressed", "true");
+    if (hold) await app.lk((lk) => { lk.go(); lk.hold = null; });
+    else await token(app);
+    await keys(app, ["mine", ME]);
+    await page.clock.runFor(1_000);
+    await expect(mute).toHaveAttribute("aria-pressed", "true");
+    expect(await heard(app), `${name}: nothing is sent once connected`).toBe(false);
+    if (name === "Deafen") {
+      await bar.getByRole("button", { name }).click();
+      await expect.poll(() => heard(app), "undeafening puts the microphone back").toBe(true);
+    }
+    await bar.getByRole("button", { name: "Leave call" }).click();
+    await app.lk((lk) => { lk.room = lk.microphone = null; });
+  }
+
+  // While LiveKit gets the connection back, which may still carry sound:
+  // it then takes the microphone off and publishes it again.
+  await talking(app);
+  await app.lk((lk) => {
+    const published = lk.room.localParticipant.trackPublications;
+    const microphone = published.get("microphone");
+    published.delete("microphone");
+    lk.again = new Promise((go) => (lk.go = go)).then(() => published.set("microphone", microphone));
+    lk.room.handlers.SignalReconnecting();
+  });
+  await expect(state).toHaveText("Reconnecting…");
+  await mute.click();
+  expect(await heard(app), "muted while reconnecting").toBe(false);
+  await app.lk((lk) => { lk.go(); lk.again = null; lk.room.handlers.Reconnected(); });
+  await page.clock.runFor(1_000);
+  expect(await heard(app), "and after").toBe(false);
+  await mute.click();
+  await expect.poll(() => heard(app)).toBe(true);
+
+  // LiveKit gets it back, but not the microphone.
+  await app.lk((lk) => {
+    lk.room.handlers.SignalReconnecting();
+    lk.microphone.stop();
+    lk.room.localParticipant.trackPublications.delete("microphone");
+    lk.room.handlers.Reconnected();
+  });
+  await expect.poll(() => heard(app), "heard again after a reconnection that lost the microphone").toBe(true);
+
+  // While the app waits to join again by itself.
+  await app.lk((lk) => { lk.room.handlers.Disconnected(9); });
+  await expect(state).toContainText("try 1");
+  await mute.click();
+  await expect(mute).toHaveAttribute("aria-pressed", "true");
+  await page.clock.runFor(5_000);
+  await expect.poll(async () => (await app.asked("joinCall")).length).toBe(6);
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await page.clock.runFor(1_000);
+  await expect(mute).toHaveAttribute("aria-pressed", "true");
+  expect(await heard(app), "still muted once joined again").toBe(false);
+});
+
+test("a caller waits for someone who answers at the last moment, and no longer for no one", async ({ page }) => {
+  const app = await open(page);
+  await ringing(app);
+  await page.clock.runFor(70_000);
+  await app.lk((lk) => lk.room.enter("ana"));
+  await page.clock.runFor(20_000);
+  await expect(app.state, "on their way in").toHaveText("Calling…");
+  await keys(app, ["mine", ME], ["ana", ANA]);
+  await expect(app.state).toHaveText("Connected");
+  await app.bar.getByRole("button", { name: "Leave call" }).click();
+  expect(await app.asked("callNote"), "no missed call").toEqual([]);
+
+  await ringing(app);
+  // Meant for a call before this one.
+  await declines(app, 600_000);
+  await page.clock.runFor(70_000);
+  await expect(app.state).toHaveText("Calling…");
+  await page.clock.runFor(10_000);
+  await expect(app.bar).toContainText("Ana didn't answer");
+  expect(await app.asked("callNote")).toMatchObject([{ note: "missed" }]);
+  await app.bar.getByRole("button", { name: "Close" }).click();
+
+  await ringing(app);
+  await declines(app, 0);
+  await expect(app.bar).toContainText("Ana declined");
+});
+
+test("joining again says who is heard, and calls those who have left", async ({ page }) => {
+  const app = await open(page);
+  const again = app.bar.getByRole("button", { name: "Join again" });
+  /// The call drops, and every try to come back fails.
+  const cutOff = async () => {
+    const { length } = await app.asked("joinCall");
+    await app.lk((lk) => {
+      lk.hold = Promise.reject(new Error("no route"));
+      lk.hold.catch(() => {});
+      lk.room.handlers.Disconnected(9);
+    });
+    for (let tries = 1; tries <= 5; tries += 1) {
+      await expect(app.state).toContainText(`try ${tries} of 5`);
+      await page.clock.runFor(15_000);
+      await expect.poll(async () => (await app.asked("joinCall")).length).toBe(length + tries);
+      await token(app);
+    }
+    await expect(again).toBeVisible();
+    await app.lk((lk) => { lk.hold = null; });
+  };
+  await talking(app);
+
+  // Ana is still in it, and the call's keys are yet to come.
+  await cutOff();
+  await app.lk((lk) => { lk.there = ["ana"]; });
+  await again.click();
+  await token(app);
+  await expect.poll(() => heard(app)).toBe(true);
+  await expect(app.state).toHaveText("Connecting…");
+  await keys(app, ["mine", ME], ["ana", ANA]);
+  await expect(app.state).toHaveText("Connected");
+
+  // Ana has left meanwhile: it rings for her again.
+  await cutOff();
+  await app.lk((lk) => { lk.there = []; });
+  await again.click();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect(app.state).toHaveText("Calling…");
+  await page.clock.runFor(80_000);
+  await expect(app.bar).toContainText("Ana didn't answer");
+});

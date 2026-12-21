@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use comvoip_bot::{Config, Incoming, Outgoing, State, parse_command, run};
+use comvoip_bot::{Config, Handing, Incoming, Outgoing, State, parse_command, run};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
@@ -134,7 +134,8 @@ async fn go(args: Args) -> Result<(), String> {
             }
             let printer = tokio::spawn(async move {
                 while let Some(event) = incoming.recv().await {
-                    print(&event, json);
+                    print(&event.incoming, json);
+                    event.done();
                 }
             });
             let ran = run(&args.state, config, incoming_tx, outgoing_rx).await;
@@ -150,7 +151,7 @@ async fn go(args: Args) -> Result<(), String> {
 /// of input.
 async fn read_sends(
     outgoing: mpsc::UnboundedSender<Outgoing>,
-    incoming: mpsc::WeakUnboundedSender<Incoming>,
+    incoming: mpsc::WeakUnboundedSender<Handing>,
 ) {
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -165,9 +166,12 @@ async fn read_sends(
             }
             Err(e) => {
                 if let Some(incoming) = incoming.upgrade() {
-                    let _ = incoming.send(Incoming::Error {
-                        message: format!("A line isn't an operation ({e}): {line}"),
-                    });
+                    let _ = incoming.send(
+                        Incoming::Error {
+                            message: format!("A line isn't an operation ({e}): {line}"),
+                        }
+                        .into(),
+                    );
                 }
             }
         }

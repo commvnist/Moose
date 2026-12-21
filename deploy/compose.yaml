@@ -2,9 +2,8 @@
 # processes and LiveKit share), LiveKit for calls, and Caddy for HTTPS.
 # install.sh writes .env beside this file; see it for the settings.
 #
-# More server processes, to spread the load, are configuration only: set
-# COMVOIP_PROCESSES=2 in .env, then run install.sh --update (or
-# docker compose up -d). Updates keep the count.
+# More server processes, to spread the load, are configuration only: run
+# moose set COMVOIP_PROCESSES=2. Updates keep the count.
 name: comvoip
 
 # Every container's log is kept by Docker's local driver and bounded, so
@@ -66,7 +65,7 @@ services:
       COMVOIP_LIVEKIT_URL: wss://${COMVOIP_DOMAIN}/livekit
       COMVOIP_LIVEKIT_API_URL: http://livekit:7880
       COMVOIP_LIVEKIT_API_KEY: comvoip
-      COMVOIP_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}
+      COMVOIP_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}
       # Whether calls may run on a nearer server, and this one's call
       # service for others' calls.
       COMVOIP_FEDERATED_CALLS: ${COMVOIP_FEDERATED_CALLS:-true}
@@ -118,9 +117,9 @@ services:
         condition: service_healthy
     command: ["--config", "/etc/livekit.yaml"]
     environment:
-      LIVEKIT_KEYS: "comvoip: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}"
+      LIVEKIT_KEYS: "comvoip: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}"
       # The address clients send call media to.
-      NODE_IP: ${COMVOIP_PUBLIC_IP:?run install.sh --update, which sets it}
+      NODE_IP: ${COMVOIP_PUBLIC_IP:?run sudo moose update, which sets it}
     ports:
       - "7881:7881"
       - "7882:7882/udp"

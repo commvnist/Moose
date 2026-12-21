@@ -1,0 +1,538 @@
+// The list of messages on a history of 100,000, in a real browser: the page
+// as it is, on a made-up worker (tests/fake/client.ts), with no server.
+
+import { test, expect, type Page } from "@playwright/test";
+import react from "@vitejs/plugin-react";
+import { fileURLToPath } from "node:url";
+import { createServer, type ViteDevServer } from "vite";
+import type { KeptUnsent, Saved } from "../src/store";
+import type { Fake } from "./fake/client";
+import { shippedPolicy } from "./fake/policy";
+import { watchConsole } from "./console";
+
+watchConsole();
+
+const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
+let server: ViteDevServer;
+let origin: string;
+
+/// Counts each time a row is made, under its message's id.
+const COUNTED = "export const MessageRow = memo(function MessageRow(props: RowProps) {";
+
+test.beforeAll(async () => {
+  server = await createServer({
+    root: path(".."),
+    configFile: false,
+    logLevel: "error",
+    cacheDir: path("../node_modules/.vite-log"),
+    server: { host: "127.0.0.1", port: 0, hmr: false, headers: { "content-security-policy": shippedPolicy() } },
+    plugins: [
+      {
+        name: "stand-in",
+        enforce: "pre",
+        resolveId: (id) => (/^\.\.?\/client$/.test(id) ? path("./fake/client.ts") : undefined),
+        transform(code, id) {
+          if (!id.endsWith("/log/MessageRow.tsx")) return;
+          if (!code.includes(COUNTED)) throw new Error("the row to count isn't where the test looks for it");
+          return code.replace(COUNTED, `${COUNTED}\n  ((globalThis as any).drawn ??= []).push(props.k);`);
+        },
+      },
+      react(),
+    ],
+  });
+  await server.listen();
+  origin = server.resolvedUrls!.local[0];
+});
+
+test.afterAll(() => server.close());
+
+async function open(page: Page, query = "n=100000") {
+  await page.goto(`${origin}?${query}`);
+  await expect(page.getByRole("log", { name: "Messages in general" }).locator(".message").last()).toBeVisible();
+  await settled(page);
+}
+
+/// Waits until nothing has been drawn for a while.
+async function settled(page: Page) {
+  await page.evaluate(async () => {
+    const all = () => ((globalThis as unknown as { drawn?: string[] }).drawn ?? []).length;
+    for (let was = -1, still = 0; still < 15; ) {
+      await new Promise((done) => requestAnimationFrame(done));
+      still = all() === was ? still + 1 : 0;
+      was = all();
+    }
+  });
+}
+
+const tell = (page: Page, act: (fake: Fake) => unknown) =>
+  page.evaluate((source) => {
+    const fake = (window as unknown as { fake: Fake }).fake;
+    return (0, eval)(`(${source})`)(fake) as unknown;
+  }, act.toString());
+
+/// Where each row in view is.
+const places = (page: Page) =>
+  page.evaluate(() => {
+    const view = document.querySelector(".messages")!.getBoundingClientRect();
+    const out: Record<string, number> = {};
+    for (const row of document.querySelectorAll<HTMLElement>(".log-row")) {
+      const r = row.getBoundingClientRect();
+      if (r.top >= view.top && r.top < view.bottom) out[row.dataset.key!] = r.top - view.top;
+    }
+    return out;
+  });
+
+const scroll = async (page: Page, by: number) => {
+  await page.locator(".messages").evaluate((el, by) => (el.scrollTop += by), by);
+  await settled(page);
+};
+
+test("a message that arrives, or a reaction to one, draws no other message again", async ({ page }) => {
+  await open(page);
+  const drawn = async (act: (fake: Fake) => unknown) => {
+    await page.evaluate(() => ((globalThis as unknown as { drawn: string[] }).drawn = []));
+    const id = await tell(page, act);
+    await settled(page);
+    return { id: String(id), rows: await page.evaluate(() => [...new Set((globalThis as unknown as { drawn: string[] }).drawn)]) };
+  };
+  // The newest row is where the Tab key goes, so the one before gives that up.
+  const arrived = await drawn((fake) => fake.arrive({ text: "hello" }));
+  expect(arrived.rows.sort()).toEqual(["100000", arrived.id].sort());
+  const reacted = await drawn((fake) => (fake.arrive({ reaction: { target: 99998, emoji: "🎉", remove: false }, targetRef: "ref99998" }), 99998));
+  expect(reacted.rows).toEqual(["99998"]);
+});
+
+test("what is being read stays where it is", async ({ page }) => {
+  await open(page);
+  await scroll(page, -6000);
+  // Past one that fills the window, to where several begin.
+  while (Object.keys(await places(page)).length < 4) await scroll(page, -300);
+  const stays = async (what: string, change: () => Promise<unknown>, first = false) => {
+    const was = await places(page);
+    await change();
+    await settled(page);
+    const now = await places(page);
+    const rows = Object.keys(was).slice(0, first ? 1 : undefined);
+    expect(rows.length, what).toBeGreaterThan(0);
+    for (const row of rows) expect(Math.abs((now[row] ?? Infinity) - was[row]), `${what}: message ${row}`).toBeLessThan(1.5);
+  };
+  const above = () =>
+    page.evaluate(() => {
+      const top = document.querySelector(".messages")!.getBoundingClientRect().top;
+      const rows = [...document.querySelectorAll<HTMLElement>(".log-row [data-message]")].filter((r) => r.getBoundingClientRect().bottom < top);
+      return Number(rows.at(-1)!.dataset.message);
+    });
+  const id = await above();
+  await stays("messages arrive", () => tell(page, (fake) => [1, 2, 3].map((n) => fake.arrive({ text: `new ${n}` }))));
+  await stays("a reaction above", () =>
+    page.evaluate((id) => (window as unknown as { fake: Fake }).fake.arrive({ reaction: { target: id, emoji: "🎉", remove: false }, targetRef: `ref${id}` }), id));
+  await stays("a message above is deleted", () => page.evaluate((id) => (window as unknown as { fake: Fake }).fake.remove(id), id));
+  await stays("a lower window", () => page.setViewportSize({ width: 1280, height: 500 }));
+  // Every line breaks elsewhere: the first row holds its place.
+  await stays("a narrower window", () => page.setViewportSize({ width: 700, height: 500 }), true);
+  await stays("text twice as large", () => page.addStyleTag({ content: ".messages { font-size: 200%; line-height: 2 }" }), true);
+});
+
+test("under a finger a message's tools open below it, cover no words and move nothing above", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await open(page);
+  const tools = page.getByRole("toolbar", { name: "Message actions" });
+  const keys = Object.keys(await places(page));
+  // One in the middle, then the newest, whose tools need room made for them.
+  for (const key of [keys.at(-3)!, keys.at(-1)!]) {
+    const before = await places(page);
+    await page.locator(`[data-message="${key}"] .said`).tap();
+    await settled(page);
+    await expect(tools).toBeInViewport({ ratio: 1 });
+    const now = await page.evaluate((key) => {
+      const row = document.querySelector(`[data-key="${key}"]`)!;
+      const bar = row.querySelector("[role=toolbar]")!.getBoundingClientRect();
+      const said = [...document.querySelectorAll(".said")].map((s) => s.getBoundingClientRect());
+      return { top: row.getBoundingClientRect().top, over: said.filter((s) => s.bottom > bar.top + 1 && s.top < bar.bottom - 1).length };
+    }, key);
+    expect(now.over).toBe(0);
+    if (key !== keys.at(-1)) {
+      const view = (await page.locator(".messages").boundingBox())!;
+      expect(Math.abs(now.top - view.y - before[key])).toBeLessThan(1.5);
+    }
+  }
+  // Put away, the list is at its end again, and stays there as the newest grows.
+  const tap = (key: string) => page.locator(`[data-message="${key}"] .said`).tap();
+  await tap(keys.at(-1)!);
+  await tap(keys.at(-3)!);
+  await expect(tools).toHaveCount(1);
+  await tap(keys.at(-3)!);
+  await expect(tools).toHaveCount(0);
+  await tell(page, (fake) => fake.arrive({ reaction: { target: 100000, emoji: "🎉", remove: false }, targetRef: "ref100000" }));
+  await expect(page.locator('[data-message="100000"] .reaction')).toBeInViewport({ ratio: 1 });
+  await context.close();
+});
+
+test("on a phone a warning about the account counts as seen once Home's list no longer hides it", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await page.goto(`${origin}?n=10`);
+  await page.waitForFunction(() => "fake" in window);
+  await tell(page, (fake) =>
+    fake.set({
+      warning: "Some drafts couldn't be opened.",
+      atHome: true,
+      home: {
+        ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
+        ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null },
+        ...{ heardMove: null, heardKeys: false, signedOut: [] },
+      },
+    }),
+  );
+  const friends = page.getByRole("button", { name: "Friends" });
+  const line = page.getByText("Some drafts couldn't be opened.");
+  const warned = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.warned);
+  await expect(friends).toBeInViewport();
+  await expect(line).toBeAttached();
+  // Were it seen, the page would say so with one of the next frames.
+  await settled(page);
+  expect(await warned()).toEqual([]);
+  await friends.tap();
+  await expect(line).toBeInViewport();
+  await expect.poll(warned).toEqual(["Some drafts couldn't be opened."]);
+  await context.close();
+});
+
+test("reading back through 100,000 messages moves each row as far as the scroll, and keeps few of them", async ({ page }) => {
+  test.slow();
+  await open(page);
+  const seen = await page.evaluate(async () => {
+    const el = document.querySelector<HTMLElement>(".messages")!;
+    const fake = (window as unknown as { fake: Fake }).fake;
+    const look = () => new Map([...document.querySelectorAll<HTMLElement>(".log-row")].map((r) => [r.dataset.key!, r.getBoundingClientRect()]));
+    const out = { off: 0, blank: 0, rows: 0, held: 0, oldest: Infinity };
+    let was = look();
+    for (let i = 0; i < 700; i++) {
+      el.scrollTop -= 300;
+      await new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
+      const now = look();
+      const view = el.getBoundingClientRect();
+      let top = Infinity;
+      for (const [key, r] of now) {
+        if (r.bottom < view.top || r.top > view.bottom) continue;
+        top = Math.min(top, r.top);
+        const before = was.get(key);
+        if (before) out.off = Math.max(out.off, Math.abs(r.top - before.top - 300));
+        out.oldest = Math.min(out.oldest, Number(key));
+      }
+      if (top > view.top + 1) out.blank += 1;
+      out.rows = Math.max(out.rows, now.size);
+      out.held = Math.max(out.held, fake.held());
+      was = now;
+    }
+    return out;
+  });
+  expect(seen.oldest).toBeLessThan(98_500);
+  expect(seen.off).toBeLessThan(1.5);
+  expect(seen.blank).toBe(0);
+  expect(seen.rows).toBeLessThan(80);
+  expect(seen.held).toBeLessThan(1700);
+  // And the scroll bar goes anywhere at once.
+  await page.locator(".messages").evaluate((el) => (el.scrollTop = 0));
+  await expect(page.locator('[data-message="1"]')).toBeVisible();
+  await page.getByRole("button", { name: /Jump to present/ }).click();
+  await expect(page.locator('[data-message="100000"]')).toBeVisible();
+});
+
+test("a message shows as Enter is pressed, and as sent only once the server has it", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => void fake.hold());
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("first words");
+  // Read before anything else can run, and so before the next frame.
+  const now = await field.evaluate(async (el) => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await Promise.resolve();
+    const row = [...document.querySelectorAll(".message")].at(-1)!;
+    return { text: row.querySelector(".text")?.textContent, sending: row.querySelector('[aria-label="Sending"]') !== null };
+  });
+  expect(now).toEqual({ text: "first words", sending: true });
+  // The worker never answered, and the connection goes: it is still not sent.
+  await tell(page, (fake) => fake.set({ connection: "offline" }));
+  const row = page.locator(".message", { hasText: "first words" });
+  await expect(row.getByRole("img", { name: "Waiting for a connection" })).toBeVisible();
+  await tell(page, (fake) => (fake.set({ connection: "online" }), fake.release()));
+  await expect(page.locator("[data-message]", { hasText: "first words" })).toHaveCount(1);
+  await expect(row).toHaveCount(1);
+  await expect(row.locator(".sending")).toHaveCount(0);
+});
+
+test("a connection lost for a second isn't shown, and one lost for five is", async ({ page }) => {
+  await open(page);
+  // Whether the line was ever on screen, however briefly.
+  await page.evaluate(() => {
+    const seen = () => document.querySelector(".link-state") !== null;
+    new MutationObserver(() => ((globalThis as any).lineShown ||= seen())).observe(document.body, { childList: true, subtree: true });
+  });
+  const shown = () => page.evaluate(() => (globalThis as any).lineShown === true);
+  await tell(page, (fake) => fake.set({ connection: "offline" }));
+  await page.waitForTimeout(500);
+  await tell(page, (fake) => fake.set({ connection: "connecting" }));
+  await page.waitForTimeout(500);
+  await tell(page, (fake) => fake.set({ connection: "online" }));
+  // Past when the line would have come.
+  await page.waitForTimeout(3_500);
+  expect(await shown()).toBe(false);
+
+  const line = page.getByText("You're offline. Messages go when you're back.");
+  await tell(page, (fake) => fake.set({ connection: "offline" }));
+  await page.waitForTimeout(1_000);
+  expect(await shown()).toBe(false);
+  await expect(line).toBeVisible({ timeout: 4_000 });
+  await tell(page, (fake) => fake.set({ connection: "online" }));
+  await expect(line).toHaveCount(0);
+});
+
+test("a message that won't go keeps its words while looking elsewhere, and goes when tried again", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => fake.refuse("The app is busy."));
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("words to keep");
+  await field.press("Enter");
+  const row = page.locator(".message", { hasText: "words to keep" });
+  await expect(row).toContainText("Not sent");
+  await page.getByRole("button", { name: "design", exact: true }).click();
+  await expect(row).toHaveCount(0);
+  await page.getByRole("button", { name: "general", exact: true }).click();
+  await tell(page, (fake) => fake.refuse(""));
+  await row.getByRole("button", { name: "Try again" }).click();
+  await expect(page.locator("[data-message]", { hasText: "words to keep" })).toHaveCount(1);
+  await expect(row).toHaveCount(1);
+});
+
+test("a press on a message ends on what it began on while a newer one comes, and the list follows after", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => fake.arrive({ reaction: { target: 100000, emoji: "🎉", remove: false }, targetRef: "ref100000" }));
+  const chip = page.locator('[data-message="100000"] .reaction');
+  await expect(chip).toBeInViewport({ ratio: 1 });
+  await settled(page);
+  const box = (await chip.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await tell(page, (fake) => fake.arrive({ text: "came during the press" }));
+  await expect(page.locator(".message", { hasText: "came during the press" })).toHaveCount(1);
+  await settled(page);
+  await page.mouse.up();
+  // Pressed, it is now this person's reaction too.
+  await expect(chip).toContainText("2");
+  await expect(page.locator(".message", { hasText: "came during the press" })).toBeInViewport({ ratio: 1 });
+});
+
+test("a press that ends where the page doesn't hear it leaves the list following the newest", async ({ page }) => {
+  await open(page);
+  const last = page.getByRole("log", { name: "Messages in general" }).locator(".message").last();
+  const box = (await last.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  // Let go in another window: this one only loses focus.
+  await page.evaluate(() => dispatchEvent(new Event("blur")));
+  await tell(page, (fake) => fake.arrive({ text: "came after the press" }));
+  await expect(page.locator(".message", { hasText: "came after the press" })).toBeInViewport({ ratio: 1 });
+});
+
+test("the messages are one stop of the Tab key, and the arrows go from one to the next", async ({ page }) => {
+  await open(page);
+  const log = page.getByRole("log", { name: "Messages in general" });
+  await expect(log.locator('[tabindex="0"]')).toHaveCount(1);
+  await page.getByRole("textbox", { name: "Message #general" }).focus();
+  const on = () => page.evaluate(() => document.activeElement?.getAttribute("data-message"));
+  await log.locator('[tabindex="0"]').focus();
+  expect(await on()).toBe("100000");
+  for (let i = 0; i < 30; i++) await page.keyboard.press("ArrowUp");
+  // Reactions aren't rows, so more ids than presses were passed.
+  const reached = Number(await on());
+  expect(reached).toBeLessThanOrEqual(100_000 - 30);
+  await expect(page.locator(`[data-message="${reached}"]`)).toBeInViewport();
+  // Taking the message away leaves the keyboard on the one in its place.
+  await page.evaluate((id) => (window as unknown as { fake: Fake }).fake.remove(id), reached);
+  await expect.poll(on).not.toBe(String(reached));
+  expect(Math.abs(Number(await on()) - reached)).toBeLessThan(6);
+});
+
+test("the Delete key asks how to delete one's own message, also after that was closed", async ({ page }) => {
+  await open(page);
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("regretted");
+  await field.press("Enter");
+  const row = page.locator("[data-message]", { hasText: "regretted" });
+  const way = page.getByRole("button", { name: "Delete for everyone" });
+  for (let time = 0; time < 2; time++) {
+    await row.focus();
+    await page.keyboard.press("Delete");
+    await expect(way).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(way).toHaveCount(0);
+  }
+});
+
+test("the keyboard reaches and scrolls the list in every state", async ({ page }) => {
+  const log = page.getByRole("log", { name: "Messages in general" });
+  const states: [string, string, ((fake: Fake) => void) | null][] = [
+    ["text without links", "n=300&kind=plain", null],
+    ["read only", "n=300&kind=plain", (fake) => fake.readOnly()],
+    ["empty", "n=300&kind=plain", (fake) => fake.set({ messages: { 1: [], 2: [] }, earlier: [], spans: {} })],
+    ["loading", "n=300&kind=plain", (fake) => fake.set({ messages: { 1: [], 2: [] }, earlier: [], spans: {}, ready: [] })],
+  ];
+  for (const [state, query, change] of states) {
+    await open(page, query);
+    if (change) await tell(page, change);
+    await settled(page);
+    // What a list without messages says, longer than the window is high.
+    await page.evaluate(() => {
+      const empty = document.querySelector<HTMLElement>(".messages .empty");
+      if (empty) empty.style.minHeight = "200vh";
+    });
+    expect(await log.evaluate((el) => el.scrollHeight > el.clientHeight), `${state}: it scrolls`).toBe(true);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    const inside = () => log.evaluate((el) => el.contains(document.activeElement));
+    for (let i = 0; i < 40 && !(await inside()); i++) await page.keyboard.press("Tab");
+    expect(await inside(), `${state}: the Tab key reaches it`).toBe(true);
+    // Chromium also stops at a scrolling list by itself; others don't.
+    expect(await page.evaluate(() => (document.activeElement as HTMLElement).tabIndex), `${state}: in every browser`).toBe(0);
+    const was = await log.evaluate((el) => el.scrollTop);
+    await page.keyboard.press(was > 0 ? "PageUp" : "PageDown");
+    await expect.poll(() => log.evaluate((el, was) => Math.abs(el.scrollTop - was), was), state).toBeGreaterThan(100);
+  }
+});
+
+test("a message sent as a file is chosen for it goes with the file", async ({ page }) => {
+  await open(page);
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("the minutes");
+  // Both in one task: the worker has not heard of the file yet.
+  await field.evaluate((el) => {
+    const input = document.querySelector<HTMLInputElement>('.composer input[type="file"]')!;
+    const chosen = new DataTransfer();
+    chosen.items.add(new File(["x"], "minutes.txt", { type: "text/plain" }));
+    input.files = chosen.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  const row = page.locator("[data-message]", { hasText: "the minutes" });
+  await expect(row).toContainText("minutes.txt");
+  await expect(field).toHaveValue("");
+});
+
+test("a message that may have arrived says so, and is sent again only once that is agreed to", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => {
+    const row = { channel: 1, at: Math.floor(Date.now() / 1000), failed: true, unsure: true } as const;
+    fake.set({
+      pending: [
+        { ...row, key: "a", text: "before the keys changed", files: [] },
+        { ...row, key: "b", text: "with a picture", files: [{ name: "a.png", type: "image/png", size: 9 }], filesGone: true },
+      ],
+    });
+  });
+  await expect(page.locator(".message", { hasText: "with a picture" })).toContainText(
+    "Not sent: it may have arrived. Its files have to be chosen again.",
+  );
+  const row = page.locator(".message", { hasText: "before the keys changed" });
+  await expect(row).toContainText("Not sent: it may have arrived");
+  const again = row.getByRole("button", { name: "Try again" });
+  const question = page.getByRole("alertdialog", { name: "Send this message again?" });
+  await again.click();
+  await question.getByRole("button", { name: "Cancel" }).click();
+  await expect(question).toHaveCount(0);
+  await expect(row).toContainText("Not sent: it may have arrived");
+  await again.click();
+  await question.getByRole("button", { name: "Send again" }).click();
+  await expect.poll(() => tell(page, (fake) => fake.again)).toEqual(["a"]);
+});
+
+test("a sound plays in place", async ({ page }) => {
+  await open(page, "n=24");
+  const row = page.locator("[data-message]", { hasText: "voice-22.mp3" });
+  await row.getByRole("button", { name: "Play", exact: true }).click();
+  await expect.poll(() => row.locator("audio").evaluate((a: HTMLAudioElement) => a.readyState)).toBeGreaterThan(1);
+});
+
+test("a draft is stored about once a second while it is typed, and goes with the message sent", async ({ page }) => {
+  await open(page);
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.pressSequentially("a thought that takes some three seconds to write", { delay: 60 });
+  await field.press("Enter");
+  await expect(page.locator("[data-message]", { hasText: "a thought that takes" })).toHaveCount(1);
+  const stored = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.stored.map((s) => ({ at: s.at, draft: Object.values(s.drafts)[0] })));
+  const erased = stored.pop()!;
+  expect(erased.draft).toBeNull();
+  expect(stored.length).toBeGreaterThan(0);
+  for (let i = 1; i < stored.length; i++) expect(stored[i].at - stored[i - 1].at).toBeGreaterThan(900);
+  expect("a thought that takes some three seconds to write").toContain(stored.at(-1)!.draft!.text);
+});
+
+test("drafts are kept sealed, open again after a first lock, and go with the account", async ({ page }) => {
+  await page.goto(origin);
+  const seen = await page.evaluate(async () => {
+    const { Store } = (await import("/src/store.ts" as string)) as typeof import("../src/store");
+    const raw = () =>
+      new Promise<Record<string, unknown>>((done, fail) => {
+        const r = indexedDB.open("comvoip", 1);
+        r.onerror = () => fail(r.error);
+        r.onsuccess = () => {
+          const s = r.result.transaction("kv").objectStore("kv");
+          const keys = s.getAllKeys();
+          const all = s.getAll();
+          all.onsuccess = () => (r.result.close(), done(Object.fromEntries(keys.result.map((k, i) => [k, all.result[i]]))));
+        };
+      });
+    const readable = async () =>
+      Object.values(await raw()).some((v) => {
+        const data = (v as { data?: ArrayBuffer }).data;
+        return data ? new TextDecoder().decode(data).includes("secret") : JSON.stringify(v).includes("secret");
+      });
+    const store = await Store.open();
+    const other = await Store.open();
+    await Promise.all([
+      store.changeWritten("ada", { drafts: { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } } } }),
+      other.changeWritten("ada", { drafts: { design: { text: "from another tab" } } }),
+    ]);
+    const before = { mine: (await store.written("ada")).drafts, another: (await store.written("bea")).drafts, readable: await readable() };
+    const secret = crypto.getRandomValues(new Uint8Array(32));
+    const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } as const;
+    await store.relock(null, { pin: { secret, way }, passkey: null }, false, null, null);
+    const locked = await Store.open();
+    const shut = locked.locked() !== null && !(await readable());
+    const names = Object.keys(await raw());
+    await locked.unlock({ kind: "pin", secret }, false, null as never);
+    const after = (await locked.written("ada")).drafts;
+    // A message that wasn't sent takes the place of its draft.
+    const message = { where: "", pending: { key: "k" }, request: { op: "send", text: "from another tab" } } as KeptUnsent;
+    await locked.save({ home: "here" } as Saved, [], { of: "ada", changes: { drafts: { design: null }, unsent: { k: message } } });
+    const left = { saved: await locked.load(), ...(await locked.written("ada")) };
+    // What became of it is kept with the texts beside the account, or
+    // neither is: not once another tab saved its own.
+    const beside = (how: "arrived" | "removed") =>
+      locked.saveQueued([{ place: "here", text: how }], { of: "ada", changes: { gone: { s: how } } });
+    const kept = async () => ({ gone: (await locked.written("ada")).gone, texts: await locked.loadQueued() });
+    const signs = [await beside("removed"), await kept()];
+    const tab = await Store.open();
+    await tab.unlock({ kind: "pin", secret }, false, null as never);
+    await tab.save({ home: "there" } as Saved, []);
+    signs.push(await beside("arrived"), await kept());
+    await locked.forget();
+    return { before, shut, names, after, left, signs, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
+  });
+  const both = { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } }, design: { text: "from another tab" } };
+  expect(seen.before).toEqual({ mine: both, another: {}, readable: false });
+  expect(seen.shut).toBe(true);
+  expect(seen.names).toContain("drafts@2");
+  expect(seen.names).not.toContain("drafts");
+  expect(seen.after).toEqual(both);
+  expect(seen.left).toMatchObject({ saved: { home: "here" }, unsent: { k: { request: { text: "from another tab" } } } });
+  expect(Object.keys(seen.left.drafts)).toEqual(["general"]);
+  const removed = { s: "removed" };
+  expect(seen.signs).toEqual([
+    true,
+    { gone: removed, texts: [{ place: "here", text: "removed" }] },
+    false,
+    { gone: removed, texts: [] },
+  ]);
+  expect(seen.gone).toEqual([]);
+});

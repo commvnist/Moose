@@ -6,24 +6,62 @@ use std::time::Duration;
 /// How often [`watch`] looks.
 const WATCH_EVERY: Duration = Duration::from_secs(10);
 
+/// The limit, once [`raise_limit`] has found it.
+#[cfg(target_os = "linux")]
+static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
 /// Raises this process's limit on open files to the most the system lets
 /// it have (container runtimes often start it at 1,024), and logs it. A
 /// limit that can't be raised stays as it is.
 pub fn raise_limit() {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
-        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-        let was = getrlimit(Resource::Nofile);
-        let most = Rlimit {
-            current: was.maximum,
-            ..was
+        use rustix::process::{Resource, Rlimit, prlimit};
+        // Not by `getrlimit`, which can't say that a container's rules
+        // refused the call, and then gives any number.
+        let listed = std::fs::read_to_string("/proc/self/limits");
+        let Some((was, maximum)) = listed.ok().as_deref().and_then(limits) else {
+            tracing::warn!(
+                "/proc/self/limits doesn't tell the limit on open files: it stays as it is, and no warning will come before connections fail for want of them"
+            );
+            return;
         };
-        if let Err(e) = setrlimit(Resource::Nofile, most) {
-            tracing::warn!(error = %e, limit = ?was.current, "could not raise the limit on open files");
+        let most = Rlimit {
+            current: maximum,
+            maximum,
+        };
+        let limit = match prlimit(None, Resource::Nofile, most) {
+            Ok(_) => {
+                tracing::info!(
+                    ?was,
+                    limit = ?maximum,
+                    "open files, one for each connection"
+                );
+                maximum
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, limit = ?was, ?maximum, "could not raise the limit on open files, one for each connection");
+                was
+            }
+        };
+        if let Some(limit) = limit {
+            let _ = LIMIT.set(limit);
         }
-        let limit = getrlimit(Resource::Nofile).current;
-        tracing::info!(was = ?was.current, ?limit, "open files, one for each connection");
     }
+}
+
+/// The limit on open files and the most it may be raised to, as
+/// `/proc/self/limits` lists them; each None where there is none.
+#[cfg(target_os = "linux")]
+fn limits(listed: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let line = listed
+        .lines()
+        .find_map(|l| l.strip_prefix("Max open files"))?;
+    let mut limits = line.split_whitespace().map(|limit| match limit {
+        "unlimited" => Some(None),
+        number => number.parse().ok().map(Some),
+    });
+    Some((limits.next()??, limits.next()??))
 }
 
 /// Warns while there is still room to act: once each time four fifths of
@@ -51,8 +89,7 @@ pub async fn watch() {
 fn usage() -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
-        use rustix::process::{Resource, getrlimit};
-        let limit = getrlimit(Resource::Nofile).current?;
+        let limit = *LIMIT.get()?;
         // Reading the folder takes a file too: it fails once none is left.
         let open = std::fs::read_dir("/proc/self/fd").map_or(limit, |files| files.count() as u64);
         Some((open, limit))

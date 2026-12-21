@@ -162,6 +162,18 @@ message Text {
   WebhookMark webhook = 40;
   // A command for a bot, which only the bot can open; `body` is empty.
   Command command = 41;
+  // What became of a conversation's call, for which this text stands: its
+  // body says the same in words, for apps that don't know the value. Sealed
+  // and sent as any text: the server isn't told what it is, though it can
+  // guess from its timing, since it sees who joins and leaves a call. An
+  // app shows a note only for a text of a conversation that is nothing more.
+  CallNote call = 110;
+}
+
+enum CallNote {
+  CALL_NOTE_NONE = 0;     // an ordinary text
+  CALL_NOTE_MISSED = 1;   // the sender called, and no one answered
+  CALL_NOTE_DECLINED = 2; // the sender declined the call they were rung for
 }
 
 message WebhookMark {
@@ -219,6 +231,10 @@ message Edit {
   repeated CustomEmoji emoji = 3;
   repeated LinkPreview previews = 4;
   bytes target_ref = 5; // as Text.reply_ref
+  // The sender deletes the message for everyone: readers drop what it
+  // said and show nothing of this. `body` then says so in words, which
+  // apps before 0.7 show in the message's place, as of any edit.
+  bool deleted = 60;
 }
 
 // A file sent with a text: where it is, how to fetch it and how to open
@@ -235,6 +251,12 @@ message Attachment {
   // before sealing. Readers fetch the sealed length of this and keep the
   // first `size` bytes. Any other value is refused.
   uint64 padded_size = 7;
+  // A picture's or video's width and height in pixels as the sender's app
+  // saw them, so a reader keeps its place free before fetching it; 0 for a
+  // file without any, or one not measured. Nothing checks them: a reader
+  // takes them for a shape to keep free, never for the file's own.
+  uint32 width = 8;
+  uint32 height = 9;
 }
 
 // Sent by a device new to a group: asks a member to hand over the epoch

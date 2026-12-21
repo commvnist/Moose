@@ -15,6 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::kept::*;
 use common::*;
 use comvoip_core::address::Host;
+use comvoip_server::media::CopiedFile;
 use comvoip_server::peer;
 
 const A: &str = "a.example";
@@ -277,6 +278,18 @@ async fn a_conversation_moves_with_its_file_where_another_copy_holds_the_id() {
         } else {
             let mut other = conversation(c, pb::SpaceKind::Group).await;
             let client = &mut other.at_a_alice;
+            // The stored file's channel, 5, is in the log: each server's
+            // sweep at start deletes the messages of one that isn't, once
+            // the log is past it.
+            for name in ["more", "files"] {
+                let text = Change::CreateChannel(pb::CreateChannel {
+                    kind: pb::ChannelKind::Text.into(),
+                    name: name.into(),
+                    ..Default::default()
+                });
+                let entry = client.entry(&other.alice.identity, text).await;
+                assert!(client.submit(entry).await.unwrap().sequence <= 5);
+            }
             join_by_invite(c, client, &other.alice, &chat.bob, "bob@b.example").await;
             stored_file(c, other.space).await;
             (other.space, other.root)
@@ -400,13 +413,12 @@ async fn no_hub_can_tell_the_id_a_file_is_kept_under_beside_anothers() {
             .await
             .unwrap();
         }
-        let media = &server.app.media;
         for id in [vec![7; 16]].into_iter().chain(learnt.clone()) {
             listed.id = id;
-            assert!(media.store_copy(21, &listed, &[21; 4], None).await.unwrap());
+            bring(server, 21, &listed, &[21; 4]).await;
         }
         listed.id = vec![7; 16];
-        assert!(media.store_copy(22, &listed, &[22; 4], None).await.unwrap());
+        bring(server, 22, &listed, &[22; 4]).await;
         learnt = sqlx::query_scalar("SELECT id FROM blobs WHERE space = 22")
             .fetch_all(&server.pool)
             .await
@@ -447,6 +459,9 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,
     };
+    for space in [21, 22] {
+        note(a, space, &listed).await;
+    }
     // Each in turn has written the bytes it was sent, and waits for the
     // total, the first ahead of the second.
     let mut held = a.pool.begin().await.unwrap();
@@ -478,7 +493,7 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
     }
     held.commit().await.unwrap();
     for copy in copies {
-        assert!(copy.await.unwrap());
+        assert_eq!(copy.await.unwrap(), CopiedFile::Stored);
     }
     let (space, _) = holds_file(a).await.unwrap();
     assert_eq!(std::fs::read(file_of(a)).unwrap(), [space as u8; 4]);
@@ -487,4 +502,302 @@ async fn copies_given_one_file_id_at_once_never_mix_their_bytes() {
         let bytes = axum::body::to_bytes(served, 4).await.unwrap();
         assert_eq!(bytes, [space as u8; 4][..]);
     }
+}
+
+/// Reads from `server`'s database how many files its spaces' messages hold.
+async fn files_held(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM blobs WHERE complete AND message IS NOT NULL")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// A copy stopped between a message and its file (a restart, an error)
+/// goes on with the file, though what it stored says it has the message.
+#[tokio::test]
+async fn a_copy_stopped_at_a_file_goes_on_with_it() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    stored_file(a, chat.space).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    for stop in [
+        "CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'stopped'; END $$",
+        "CREATE TRIGGER stop BEFORE INSERT OR UPDATE ON blobs FOR EACH ROW
+         WHEN (NEW.complete) EXECUTE FUNCTION stop()",
+    ] {
+        sqlx::query(stop).execute(&b.pool).await.unwrap();
+    }
+    ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    until("the copier stopping", || async {
+        b.app.copies.available_permits() == comvoip_server::moves::COPIES_AT_ONCE
+    })
+    .await;
+
+    for resumed in [
+        "DROP TRIGGER stop ON blobs",
+        "UPDATE spaces SET progress_at = NULL",
+    ] {
+        sqlx::query(resumed).execute(&b.pool).await.unwrap();
+    }
+    comvoip_server::moves::sweep(&b.app).await.unwrap();
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM spaces")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    until_complete(b, copy as u64).await;
+    assert_eq!(holds_file(b).await, Some((copy as u64, Some(100))));
+}
+
+/// A replica goes on past a file its server has no room for, and
+/// the conversation moves there only once it has the file too: the old hub
+/// deletes its own a week later.
+#[tokio::test]
+async fn a_replica_that_lacks_a_file_takes_no_move_before_it_has_it() {
+    let all = servers_with(&[A, B], |c| c.recount_every = Duration::from_secs(1)).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let at_b = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    // Its 4 bytes fit in the cap, but not in what one server's copies may
+    // take of the 6 bytes left.
+    sqlx::query("UPDATE media_usage SET bytes = 19999999994")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    stored_file(a, chat.space).await;
+    until("the replica's later messages", || async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM messages WHERE id > 100)")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+
+    let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root).await;
+    assert_eq!(code(&asked.unwrap_err()), ErrorCode::Unavailable);
+    let base_sequence = chat.at_a_alice.head().await.sequence;
+    let moved = Change::HubMove(pb::HubMove {
+        space: at_b,
+        to_domain: B.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence,
+        reachability: vec![],
+    });
+    let moved = chat.at_a_alice.entry(&chat.alice.identity, moved).await;
+    let early = chat.at_a_alice.submit(moved.clone()).await;
+    early.expect_err("the old hub took a move to a copy that lacks a file");
+    assert_eq!(files_held(b).await, 0);
+
+    sqlx::query("UPDATE media_usage SET bytes = 0")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    until("the file being fetched", || async {
+        files_held(b).await == 1
+    })
+    .await;
+    chat.at_a_alice.submit(moved).await.unwrap();
+    assert_eq!(holds_file(b).await, Some((at_b, Some(100))));
+}
+
+/// A copy is its asker's, never charged to another member who has an
+/// account here; and since anyone can sign in with a new identity, all
+/// those without an account share one bound, which holds no one else back.
+#[tokio::test]
+async fn copies_asked_for_without_an_account_are_bounded_together_and_charged_to_no_one_else() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    at_home(b, &chat.bob, "bob@b.example").await;
+    let document = chat.alice.document_at("alice@a.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(b, &chat.alice, document).await;
+    ask_move(&mut at_b_alice, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    let charged: Vec<Vec<u8>> = sqlx::query_scalar("SELECT creator FROM spaces")
+        .fetch_all(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(charged, [chat.alice.id().as_bytes().to_vec()]);
+
+    let other = conversation(c, pb::SpaceKind::Group).await;
+    let document = other.alice.document_at("alice@a.example", 1);
+    let (mut at_b_other, _) = Client::login_with(b, &other.alice, document).await;
+
+    // 100 others' copies on their way from servers of their own.
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root, progress_at)
+         SELECT n, sha256(int8send(n)), 1, false, n || '.example', n, sha256(int8send(n)), now()
+         FROM generate_series(1, 100) n",
+    )
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    let refused = ask_move(&mut at_b_other, C, other.space, &other.root).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::RateLimited);
+    sqlx::query("DELETE FROM spaces WHERE moved_from <> $1")
+        .bind(A)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+
+    // 500 others' copies from one server, each of another identity whose
+    // document isn't kept here, as past the first new people of a site.
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         SELECT n, sha256(int8send(n)), 1, true, 'c.example', n, sha256(int8send(n))
+         FROM generate_series(1, 500) n",
+    )
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    let document = other.bob.document_at("bob@b.example", 1);
+    let (mut at_b_bob, _) = Client::login_with(b, &other.bob, document).await;
+    make_home_account(b, &other.bob, "other").await;
+    let refused = ask_move(&mut at_b_other, C, other.space, &other.root).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::RateLimited);
+    ask_move(&mut at_b_bob, C, other.space, &other.root)
+        .await
+        .unwrap();
+}
+
+/// A copy someone without an account here asked for becomes a member's once
+/// they ask for it too: one who is in the conversation, and has no other
+/// under way.
+#[tokio::test]
+async fn a_visitors_copy_becomes_the_members_who_asks_for_it_too() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let eve = Person::new();
+    let mut at_b_eve = at_home(b, &eve, "eve@b.example").await;
+    let document = chat.alice.document_at("alice@a.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(b, &chat.alice, document).await;
+    ask_move(&mut at_b_alice, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    let charged = async || {
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT creator FROM spaces WHERE moved_from = $1")
+            .bind(A)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    };
+    let (alice, bob) = (chat.alice.id(), chat.bob.id());
+
+    ask_move(&mut at_b_eve, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    assert_eq!(charged().await, alice.as_bytes());
+
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         VALUES (70, $1, 1, false, 'other.example', 1, $2)",
+    )
+    .bind(bob.as_bytes().as_slice())
+    .bind([7u8; 32].as_slice())
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    assert_eq!(charged().await, alice.as_bytes());
+
+    sqlx::query("DELETE FROM spaces WHERE id = 70")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    assert_eq!(charged().await, bob.as_bytes());
+}
+
+/// Two conversations here hold a file of one id: each is read by the
+/// conversation the app names, also after the server's own key changed, and
+/// looking for files that aren't here is limited per network, reading those
+/// that are isn't.
+#[tokio::test]
+async fn a_file_is_read_from_the_conversation_the_app_names() {
+    let mut all = servers(&[A]).await;
+    let a = &all[0];
+    let listed = pb::PeerBlob {
+        id: vec![7; 16],
+        channel: 5,
+        uploader: vec![7; 32],
+        size: 4,
+        read_hash: comvoip_core::attachment::read_hash(b"secret").to_vec(),
+        message: 100,
+        attached_at: 1_700_000_001,
+        created_at: 1_700_000_000,
+    };
+    for space in [21u8, 22] {
+        sqlx::query(
+            "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+             VALUES ($1, $2, 1, true, 'b.example', $1, $3)",
+        )
+        .bind(i64::from(space))
+        .bind(Person::new().id().as_bytes().as_slice())
+        .bind([space; 32].as_slice())
+        .execute(&a.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+             VALUES (100, $1, 5, '\\x01', 2, '\\x01', 1700000000, false)",
+        )
+        .bind(i64::from(space))
+        .execute(&a.pool)
+        .await
+        .unwrap();
+        bring(a, space.into(), &listed, &[space; 4]).await;
+    }
+    let read = async |at: SocketAddr, path: String| {
+        reqwest::Client::new()
+            .get(format!("http://{at}/v1/media/{path}"))
+            .bearer_auth(URL_SAFE_NO_PAD.encode(b"secret"))
+            .send()
+            .await
+            .unwrap()
+    };
+    let file = "07".repeat(16);
+    for rekeyed in [false, true] {
+        if rekeyed {
+            let server = all.remove(0);
+            sqlx::query("DELETE FROM server_key")
+                .execute(&server.pool)
+                .await
+                .unwrap();
+            let files = server.app.config.media_dir.clone();
+            let server = server
+                .restart_with(|c| {
+                    for file in std::fs::read_dir(&files).unwrap() {
+                        let file = file.unwrap();
+                        std::fs::copy(file.path(), c.media_dir.join(file.file_name())).unwrap();
+                    }
+                })
+                .await;
+            all.push(server);
+        }
+        for space in [21u8, 22] {
+            let named = read(all[0].addr, format!("{file}?space={space}")).await;
+            assert_eq!(named.bytes().await.unwrap(), [space; 4][..], "{rekeyed}");
+        }
+    }
+
+    // One after another: many at once would use the allowance up for as
+    // long as they take, even if none were charged for.
+    let mut asked = 1;
+    while read(all[0].addr, "08".repeat(16)).await.status() != 429 {
+        asked += 1;
+        assert!(asked <= 200, "200 files that aren't here were looked for");
+    }
+    let named = read(all[0].addr, format!("{file}?space=22")).await;
+    assert_eq!(named.status(), 200);
 }

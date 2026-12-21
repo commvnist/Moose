@@ -1,0 +1,199 @@
+# Your server and other servers
+
+Nothing here needs doing: a server works with others by itself. This page
+says what yours does for them and they for yours, and how to turn each part
+off. The [hosting guide](self-hosting.md) has everything else, and
+`sudo moose set` lists the settings named here.
+
+## Calls
+
+A conversation's call can run on the call service of one of its members'
+homes, or of a server in the hosting server's network that keeps copies of
+it (see [Server networks](#server-networks)), when that is nearer to its
+callers than the server hosting the conversation. Your server answers such
+calls only for its own accounts and the members of its community, or for
+calls a server in its network vouches for, and only for calls another server
+vouches for with its server key; the call's encryption keys still come from
+its callers alone. To keep every call of your server on your own call
+service and run none for other servers, run
+`sudo moose set COMVOIP_FEDERATED_CALLS=false`.
+
+## Conversations that move
+
+A member of a conversation can move it to the home server of one of its
+members, for example when the server hosting it is slow for them. Your
+server then copies the conversation, still encrypted, from the server
+hosting it, and serves it once a member signs the move; a conversation
+hosted on your server can move away the same way, and your server keeps what
+it stored of it for a week after it moved. Your server takes a conversation
+only when one of its members has an account on your server, one conversation
+at a time for each such account, and at most a tenth of
+`COMVOIP_MEDIA_MAX_GB` for each conversation, messages and files together.
+It answers other servers only about conversations whose members it is home
+to, or that a member asked it to copy for another server, and a conversation
+moves at most once a week. To keep conversations where they were started,
+run `sudo moose set COMVOIP_HUB_MOVES=false`.
+
+## Copies of conversations
+
+Your server also keeps a copy of each conversation hosted elsewhere that one
+of its accounts is in, still encrypted, kept up to date within seconds, so
+its members still read the conversation's history when the server hosting it
+is down or gone. Each copy is held to the same tenth of
+`COMVOIP_MEDIA_MAX_GB`, at most 500 for each account, and its files count
+towards `COMVOIP_MEDIA_MAX_GB`. A copy is deleted once no member of the
+conversation has an account on your server, or once any member turns copies
+on members' servers off for that conversation; your server can't make other
+servers delete theirs. Copies let your server see who is in those
+conversations and when messages are sent, as the hosting server does, but
+not what they say. To keep no copies, run
+`sudo moose set COMVOIP_REPLICAS=false`: the copies your server holds are
+then deleted.
+
+## When a server is gone
+
+When the server hosting a conversation has been out of reach from your
+server for 15 minutes, a member at home on your server can take the
+conversation over to your server's copy, so its members can send again: your
+server then hosts it, as after a move. Such a takeover counts as the
+conversation's move for the week, unless most members signed that they
+couldn't reach the old server either. Within a week of the conversation's
+last move, your server takes it over only when the home servers of all its
+other members can't reach the old server either: it asks each, for at most 5
+seconds, and one that doesn't answer counts as cut off too. Your server then
+tells the old server, and every server keeping a copy, until each answers.
+If the old server was only cut off and took changes meanwhile, the takeover
+still wins, unless the member who signed it was removed on the old server's
+side or that side moved the conversation itself; the side that loses stops
+taking writes, its members' apps move to the side that won, and copies that
+took the losing side are deleted and copied again. Until a member's app
+carries over what the losing side removed (members kicked or banned,
+permissions taken), the side that won holds members to it. An old server
+that can still be reached refuses a takeover within a week of the
+conversation's last move, unless most members signed or no other member
+reached it meanwhile (by sending it something, or by their home server
+keeping its copy up to date from it), and one by a member who sent it
+something after they reported it out of reach. Your server then gives way to
+the old server, as when the old server's side wins: it stops taking writes
+there, its members' apps move back to the old server and send their texts
+again, and copies that took the takeover are deleted and copied again. A
+copy your server keeps of a conversation whose server it can still reach
+stays with that server when told of a takeover, and follows it only once
+that server takes it or can't be reached. Your server answers about a
+takeover only to servers that conversation's log names. A community whose
+copy your server keeps for your network is taken over the same way, by a
+member with "Manage community"; such a takeover needs reports from more than
+half of all its members (bots aside) to happen within a week of its last
+move, unless every other server keeping its copy can't reach its server
+either. If your server's own community is taken over elsewhere while your
+server was cut off, it gives way the same way once back: it keeps its
+accounts, sign-in and conversations, as after a move. To take no
+conversations or communities over, run
+`sudo moose set COMVOIP_FAILOVER=false`; your server still settles
+takeovers made elsewhere, and members can still move conversations by hand.
+
+## Passing traffic on
+
+For the conversations it keeps a copy of, your server also passes its
+accounts' traffic on to the server hosting each one, so their apps need one
+connection, to your server, rather than one to every server their
+conversations are on. Each request is signed by the member's device for the
+hosting server, which checks it as if the device had connected directly, so
+your server can't make or repeat a request its members didn't; it sees what
+the hosting server would see of them (who sends when, and how much), not
+what they say. In the same way, the servers your members are at home on pass
+their traffic on to the conversations your server hosts, at up to 20
+requests a second for each device and up to 10,000 open conversations for
+each of those servers at once, in each server process (past that, their apps
+connect directly). Files and calls still go to the hosting server directly.
+To have apps connect to every conversation's server themselves, and to take
+no traffic passed on by other servers, run
+`sudo moose set COMVOIP_RELAY=false`.
+
+## Choosing the nearest server
+
+Apps move a conversation by themselves to the server nearest its members
+once it has been clearly nearer for a day, among the servers that would take
+it. Your server publishes how busy it is at `/.well-known/comvoip/load` (the
+share of CPU it left unused over the last minute, signed with its server
+key), and apps pass it over while it has less than a tenth spare.
+
+Your server can also host conversations for people who aren't at home on it
+but all belong to its community, so that members who share your community
+can talk through your server when it is the nearest for all of them. This
+costs your server bandwidth and storage for people it isn't home to, so it
+is off unless you run `sudo moose set COMVOIP_HOST_FOR_MEMBERS=true`. Each
+such conversation counts against the member who asked for it as one of the
+500 conversations an account may keep, one copy at a time, within the same
+size bounds. Once your community moves to another server, your server hosts
+no more such conversations: the new server keeps its members.
+
+## Server networks
+
+Servers can join into a network so that each keeps copies of the others'
+conversations, still encrypted, and their history outlives any one of them.
+One server keeps the network's list. Its operator lists the other servers,
+with commas between:
+
+```sh
+sudo moose set COMVOIP_NETWORK_SERVERS=friend.example.net,other.example.com
+```
+
+then prints the network's invite and sends it to the other operators:
+
+```sh
+cd /opt/comvoip && sudo docker compose exec comvoipd comvoipd network-invite
+```
+
+Each other operator runs this, which asks for the invite:
+
+```sh
+sudo moose set COMVOIP_NETWORK
+```
+
+A server is in the network while the keeping server lists it and its own
+settings name the invite; servers notice a change within the hour. Members
+of a conversation hosted on a server in a network then see "Keep copies on
+chat.example.org's network" (naming that server) under the conversation's
+server: any member turns it on, which names the network's servers in the
+conversation's signed log, and each of them copies it within a minute and
+keeps it up to date, as a member's home does (the same bounds, at most 500
+for each server hosting them). While the hosting server can't be reached,
+members read the conversation's history from those copies, and once it has
+been out of reach for 15 minutes a member's app can move the conversation to
+the server whose copy it reads, which then hosts it, as a member's home
+server would. Any member can turn it off again ("Stop keeping copies on the
+network"), and those servers then delete their copies. They see who is in
+those conversations and when messages are sent, as the hosting server does,
+but not what they say.
+
+To leave a network, run `sudo moose set COMVOIP_NETWORK=` (or, on the
+keeping server, set `COMVOIP_NETWORK_SERVERS` without that server): the
+copies kept for the network are deleted within about 70 minutes. Your server
+can't make other servers delete theirs. A server keeps no copies for its
+network while `COMVOIP_REPLICAS=false`.
+
+The servers of a network also keep copies of each other's communities once
+the community's log names them: a member with the "Manage community" permission
+names them, never members' home servers. A server keeping one sees the
+community's whole log (its name, channels, roles, members and their
+nicknames, and its invites, though never a code that still lets anyone join)
+and when messages are sent, as the community's own server does, but not what
+they say. Apps don't offer this yet.
+
+A member with "Manage community" can also move the community to a server
+keeping its copy, which then hosts it; members' apps follow it there. Your
+server keeps its accounts, sign-in and the conversations it hosts, and keeps
+serving the community's history, but takes no more changes to it, and makes
+no more accounts by its invites: an old invite link sends people to the new
+server, with the same code. A server that a community moved to makes
+accounts for people invited to it, and lets members move their account
+there, as for its own community. To make accounts only for your own
+community:
+
+```sh
+sudo moose set COMVOIP_ACCOUNTS_FOR_HOSTED=false
+```
+
+People invited to a community that moved to your server then make their
+account on another server and join from there.

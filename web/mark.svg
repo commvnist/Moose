@@ -1,0 +1,40 @@
+<!-- The mark: a moose from the front, its head under two broad antlers, in
+     one shape. Every icon of the web, desktop and Android apps is made from
+     this file: change it, then run `npm run mark` in web/. The smallest
+     sizes have drawings of their own, without ears and with a wider gap
+     between the antlers. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <rect x="2" y="2" width="44" height="44" rx="14" fill="#5b5bd6" />
+  <g id="mark" fill="#fff" stroke="#fff" stroke-width="1.8" stroke-linejoin="round">
+    <path d="M24 20.4C26.4 20.4 27.8 19.2 27.8 16.8L27.8 12L29 13.1C29.8 13.9 31.1 13.7 31.7 12.6
+      L33.8 8.6C35.6 12.4 36.5 12.9 38.2 12.2L41.2 11C41.4 15.8 38 19 33.3 19
+      C32.2 19 31.4 19.8 31.4 20.9C31.4 22 32.2 22.8 33.3 22.8
+      C35.4 22.8 37.2 23.6 38.6 25.2C36.8 26.7 34.8 27.2 32.9 27.2
+      C31.2 27.2 30.4 28.1 30.5 29.7C30.6 31.3 31.4 32.6 31.4 34.4C31.4 38 28.4 40 24 40
+      C19.6 40 16.6 38 16.6 34.4C16.6 32.6 17.4 31.3 17.5 29.7
+      C17.6 28.1 16.8 27.2 15.1 27.2C13.2 27.2 11.2 26.7 9.4 25.2
+      C10.8 23.6 12.6 22.8 14.7 22.8C15.8 22.8 16.6 22 16.6 20.9C16.6 19.8 15.8 19 14.7 19
+      C10 19 6.6 15.8 6.8 11L9.8 12.2C11.5 12.9 12.4 12.4 14.2 8.6L16.3 12.6
+      C16.9 13.7 18.2 13.9 19 13.1L20.2 12L20.2 16.8C20.2 19.2 21.6 20.4 24 20.4Z" />
+  </g>
+  <defs>
+    <svg id="at16" viewBox="0 0 16 16">
+      <rect width="16" height="16" rx="4.5" fill="#5b5bd6" />
+      <g fill="#fff" stroke="#fff" stroke-width=".5" stroke-linejoin="round">
+        <path d="M8 7.25L9.25 7.25L9.25 4.25L10.4 5.25L11.4 3.1L12.4 5L13.75 4.25
+          C13.75 7.3 12.4 8.8 10 9.2C10.3 10.1 10.75 10.7 10.75 11.3
+          C10.75 12.3 9.7 12.75 8 12.75C6.3 12.75 5.25 12.3 5.25 11.3C5.25 10.7 5.7 10.1 6 9.2
+          C3.6 8.8 2.25 7.3 2.25 4.25L3.6 5L4.6 3.1L5.6 5.25L6.75 4.25L6.75 7.25L8 7.25Z" />
+      </g>
+    </svg>
+    <svg id="at20" viewBox="0 0 20 20">
+      <rect width="20" height="20" rx="5.5" fill="#5b5bd6" />
+      <g fill="#fff" stroke="#fff" stroke-width=".6" stroke-linejoin="round">
+        <path d="M10 8.7L11.3 8.7L11.3 5.2L13 6.6L14.2 3.8L15.4 6.2L17.2 5.2
+          C17.2 9 15.4 11.2 12.4 11.6C12.8 13 13.2 13.8 13.2 14.6C13.2 16.2 12 17 10 17
+          C8 17 6.8 16.2 6.8 14.6C6.8 13.8 7.2 13 7.6 11.6C4.6 11.2 2.8 9 2.8 5.2L4.6 6.2
+          L5.8 3.8L7 6.6L8.7 5.2L8.7 8.7L10 8.7Z" />
+      </g>
+    </svg>
+  </defs>
+</svg>

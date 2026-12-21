@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use comvoip_core::address::Host;
+use comvoip_core::community::Community;
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, ErrorCode};
@@ -284,6 +285,42 @@ impl Spaces {
     /// Every space now.
     pub async fn all(&self) -> Vec<Arc<CommunityService>> {
         self.map.read().await.values().cloned().collect()
+    }
+
+    /// Every space stored, those only other processes have served so far
+    /// among them, for what must miss none: an error if one can't be read.
+    pub async fn all_stored(&self) -> Result<Vec<Arc<CommunityService>>, ServerError> {
+        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM spaces WHERE {SERVED} ORDER BY id"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut all = Vec::with_capacity(ids.len());
+        for id in ids {
+            all.extend(self.find(id as u64, true).await?);
+        }
+        Ok(all)
+    }
+
+    /// Whether `host` is a member's home, the old hub or a keeper of
+    /// copies of a space here.
+    pub async fn deal_with(&self, host: &Host) -> Result<bool, ServerError> {
+        for space in self.all().await {
+            let home = |c: &Community| {
+                let mut members = c.members.values();
+                members.any(|m| m.identity.document().address.host() == host)
+            };
+            if space.inspect(home).await == Some(true) {
+                return Ok(true);
+            }
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM space_replicas WHERE domain = $1)
+                 OR EXISTS (SELECT 1 FROM spaces WHERE moved_from = $1)",
+        )
+        .bind(host.to_string())
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Makes an empty space for a conversation of `kind` that only

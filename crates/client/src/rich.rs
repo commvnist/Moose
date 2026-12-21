@@ -42,7 +42,14 @@ pub enum Kind {
     /// New text for message `target`; it counts only if the same identity
     /// sent both, which readers check.
     Edit { target: u64 },
+    /// Message `target` is deleted for everyone; as an edit, it counts
+    /// only from the identity that sent it.
+    Deletion { target: u64 },
 }
+
+/// What a deletion says in the message's place to apps that know none and
+/// take it for an edit.
+pub const DELETED: &str = "This message was deleted.";
 
 /// A person's message as opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +69,9 @@ pub struct Shown {
     pub previews: Vec<pb::LinkPreview>,
     /// A text's sender profile key (32 bytes), or empty.
     pub profile_key: Vec<u8>,
+    /// The call a text stands for; `None` on an ordinary text and for a
+    /// value this app doesn't know, which shows as its words.
+    pub call: pb::CallNote,
 }
 
 /// The message `content` shows, if it is a person's message. Malformed
@@ -83,6 +93,18 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             } else {
                 Vec::new()
             },
+            call: pb::CallNote::try_from(t.call).unwrap_or_default(),
+        }),
+        pb::content::Kind::Edit(e) if e.deleted => Some(Shown {
+            kind: Kind::Deletion { target: e.target },
+            text: String::new(),
+            attachments: Vec::new(),
+            reply_to: None,
+            target_ref: Some(reference(&e.target_ref)?),
+            emoji: Vec::new(),
+            previews: Vec::new(),
+            profile_key: Vec::new(),
+            call: pb::CallNote::None,
         }),
         pb::content::Kind::Edit(e) => Some(Shown {
             kind: Kind::Edit { target: e.target },
@@ -93,6 +115,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             emoji: kept_emoji(&e.emoji),
             previews: kept_previews(&e.previews, &e.body),
             profile_key: Vec::new(),
+            call: pb::CallNote::None,
         }),
         pb::content::Kind::Reaction(r) => reaction_problem(r).is_none().then(|| Shown {
             kind: Kind::Reaction {
@@ -107,6 +130,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
             emoji: r.custom.clone().into_iter().collect(),
             previews: Vec::new(),
             profile_key: Vec::new(),
+            call: pb::CallNote::None,
         }),
         _ => None,
     }
@@ -335,6 +359,19 @@ mod tests {
                 .previews
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_call_note_this_app_does_not_know_shows_as_its_words() {
+        let note = |call: i32| {
+            let mut t = text("Missed call");
+            t.call = call;
+            let shown = shown(&content(pb::content::Kind::Text(t))).unwrap();
+            (shown.text, shown.call)
+        };
+        let words = || "Missed call".to_owned();
+        assert_eq!(note(1), (words(), pb::CallNote::Missed));
+        assert_eq!(note(9), (words(), pb::CallNote::None));
     }
 
     #[test]

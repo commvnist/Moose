@@ -3,16 +3,24 @@
 //
 // The page (HTML) is fetched from the network first and taken from the
 // cache when the network fails, answers with a server error or takes over
-// 3 seconds, so an open with the server up runs its current release.
+// 0.8 seconds, so an open with the server up runs its current release.
 // Files under /assets/ carry a hash in their names, so a cached copy is
-// always right. Only page loads and files under /assets/ are answered
-// here; API, gateway and relay requests pass by.
+// always right. Only page loads and files under /assets/ (this release's,
+// and the release before's for a tab still running it) are answered here;
+// everything else passes by.
+//
+// A browser lets the next release's worker in only once this one has
+// nothing left to do, for up to five minutes. So nothing here may wait on
+// the network without an end: one page request on a dead connection would
+// keep the old release in charge of every tab.
 
 const RELEASE = __RELEASE__;
 const ASSETS = __ASSETS__;
+/// The app's mark, on its pages and on notifications.
+const PICTURES = ["/favicon.svg", "/icon-192.png", "/badge.png"];
 const CACHE = `comvoip-${RELEASE}`;
 const PAGE = "/";
-const PAGE_WAIT_MS = 3000;
+const PAGE_WAIT_MS = 800;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -25,7 +33,7 @@ self.addEventListener("install", (event) => {
       if (!response.ok) throw new Error(`the page answered ${response.status}`);
       const unkept = await notOwnPage(response.clone());
       if (unkept) throw new Error(unkept);
-      await cache.addAll(["/favicon.svg", ...ASSETS.map((a) => `/${a}`)]);
+      await cache.addAll([...PICTURES, ...ASSETS.map((a) => `/${a}`)]);
       await cache.put(PAGE, response);
       await self.skipWaiting();
     })(),
@@ -35,17 +43,29 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      for (const name of await caches.keys()) {
-        if (name.startsWith("comvoip-") && name !== CACHE) await caches.delete(name);
-      }
+      // A tab still open on the release before asks for that release's
+      // files under their own names (LiveKit as a call starts, the emoji
+      // as the picker opens), and the server has them no more: its cache
+      // stays until the release after next, or now when no tab is open.
+      // Only a cache whose install finished holds the page (put last), so
+      // one left empty by a failed install never takes the place of the
+      // release a tab runs. Caches are listed oldest first.
+      const before = (await caches.keys()).filter((name) => name.startsWith("comvoip-") && name !== CACHE);
+      const whole = [];
+      for (const name of before) if (await (await caches.open(name)).match(PAGE)) whole.push(name);
+      const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      const kept = open.length > 0 ? whole.at(-1) : undefined;
+      for (const name of before) if (name !== kept) await caches.delete(name);
       await self.clients.claim();
     })(),
   );
 });
 
 /// Tells a page this release's assets, so it can tell whether the
-/// release it runs is still current.
+/// release it runs is still current; and asks again to be let in, for a
+/// page that finds this worker waiting (src/offline.ts).
 self.addEventListener("message", (event) => {
+  if (event.data === "enter") self.skipWaiting();
   if (event.data === "assets" && event.ports[0]) event.ports[0].postMessage(ASSETS);
 });
 
@@ -56,16 +76,22 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (request.mode === "navigate") {
     event.respondWith(page(event));
-  } else if (url.pathname.startsWith("/assets/") || url.pathname === "/favicon.svg") {
+  } else if (ASSETS.includes(url.pathname.slice(1)) || PICTURES.includes(url.pathname)) {
     event.respondWith(asset(request));
+  } else if (url.pathname.startsWith("/assets/")) {
+    event.respondWith(earlier(request));
   }
 });
+
+function isPage(response) {
+  return (response.headers.get("content-type") ?? "").startsWith("text/html");
+}
 
 /// Why `response` is no page of this release, or null when it is one: an
 /// HTML page naming files under /assets/, all of them this release's.
 async function notOwnPage(response) {
   if (!response.ok) return `the page answered ${response.status}`;
-  if (!(response.headers.get("content-type") ?? "").startsWith("text/html")) return "the answer is no page";
+  if (!isPage(response)) return "the answer is no page";
   const names = [...(await response.text()).matchAll(/["'\/](assets\/[^"'\s>]+)/g)].map((m) => m[1]);
   if (names.length === 0) return "the page names none of the app's files";
   const missing = names.find((name) => !ASSETS.includes(name));
@@ -74,15 +100,21 @@ async function notOwnPage(response) {
 
 /// The page from the network; this release's kept page when the network
 /// fails, answers with a server error (a proxy's 502 while the server is
-/// down, say) or is slow. A path that isn't the app (`/healthz`, say)
-/// passes through as the server answers it, unless that answer is a server
-/// error or comes after 3 seconds. A page from the network is kept only
-/// when it is this release's, whose files the cache holds (a newer
-/// release's names files it doesn't), so the kept page stays current with
-/// what the server puts on it (its headers included) within the release.
+/// down, say) or hasn't sent all of it within 0.8 seconds, and then the
+/// request is given up. A path that isn't the app (`/healthz`, say) passes
+/// through as the server answers it, unless that answer is a server error
+/// or comes after 0.8 seconds. A page from the network is kept only when it
+/// is this release's, whose files the cache holds (a newer release's names
+/// files it doesn't), so the kept page stays current with what the server
+/// puts on it (its headers included) within the release.
 async function page(event) {
   const cache = await caches.open(CACHE);
-  const fromNetwork = fetch(event.request);
+  const asked = new AbortController();
+  const fromNetwork = fetch(event.request, { signal: asked.signal }).then(async (response) => {
+    // Read to its end, so a page that stops half way doesn't count.
+    if (isPage(response)) await response.clone().text();
+    return response;
+  });
   event.waitUntil(
     fromNetwork
       .then(async (response) => {
@@ -98,9 +130,10 @@ async function page(event) {
   const first = await Promise.race([usable, late]);
   if (first) return first;
   const kept = await cache.match(PAGE);
-  if (kept) return kept;
   // Nothing kept: wait for the network after all, and fail as it does.
-  return fromNetwork;
+  if (!kept) return fromNetwork;
+  asked.abort();
+  return kept;
 }
 
 async function asset(request) {
@@ -108,13 +141,21 @@ async function asset(request) {
   return kept ?? fetch(request);
 }
 
+/// A file of the release before, for a tab still running it: from that
+/// release's kept cache, else the network.
+async function earlier(request) {
+  const kept = await caches.match(request);
+  return kept ?? fetch(request);
+}
+
 // -- Pushes ----------------------------------------------------------------------
 //
 // A push carries no message: only `{t, k}`, the wake token's id and what
-// kind of thing arrived ("message", "mention" or "all"), padded to one
-// size. The app keeps each token id's place and its name in the
-// `comvoip-push` database (worker.ts, nameToken); the notification names
-// that place, and opening it opens the app, which reads the message.
+// kind of thing arrived ("message", "mention", "all", or "account" for a
+// changed password), padded to one size. The app keeps each token id's
+// place and its name in the `comvoip-push` database (worker.ts, nameToken);
+// the notification names that place, and opening it opens the app, which
+// reads the message.
 
 self.addEventListener("push", (event) => {
   event.waitUntil(showPush(event));
@@ -132,12 +173,28 @@ async function showPush(event) {
   // The app is open and looked at: it shows what arrived itself.
   if (windows.some((w) => w.visibilityState === "visible" && w.focused)) return;
   const where = typeof wake.t === "string" ? await placeOf(wake.t) : null;
+  if (wake.k === "account") {
+    // Its own tag: a message's notification must not take its place.
+    await self.registration.showNotification("Your password was changed", {
+      body: "Not you? Open Moose now.",
+      tag: "comvoip-account",
+      icon: "/icon-192.png",
+      badge: "/badge.png",
+      data: null,
+    });
+    return;
+  }
   const title = wake.k === "mention" ? "You were mentioned" : "New message";
-  const body = where ? `In ${where.name}` : "Open ComVOIP to read it.";
+  // Locked, with message text off, the app keeps no name here.
+  const body = where?.name ? `In ${where.name}` : "Open Moose to read it.";
   await self.registration.showNotification(title, {
     body,
     tag: where ? where.place : "comvoip",
-    icon: "/favicon.svg",
+    icon: "/icon-192.png",
+    // Android keeps only its shape, for the bar at the top of the screen.
+    badge: "/badge.png",
+    // Muted for a time: listed, as a push must show something, but unheard.
+    silent: where?.until > Date.now(),
     data: where ? { place: where.place, conversation: where.conversation } : null,
   });
 }

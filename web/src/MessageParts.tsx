@@ -4,21 +4,23 @@
 
 import {
   Fragment,
-  useEffect,
   useMemo,
-  useRef,
   useState,
   useSyncExternalStore,
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { linkHost, visible, webLink } from "./clean";
 import { parse, plain, type Inline } from "./markdown";
 import type { CustomEmoji, LinkPreview } from "./protocol";
 import type { Reacted } from "./rich";
-import { COMMON, emojiUrl, forget, keep, library, shrink, validName } from "./emoji";
+import { emojiUrl, forget, keep, library, shrink, validName } from "./emoji";
 import { CloseIcon } from "./icons";
 import { MentionsIn } from "./mentions";
+import { Add } from "./ui/Add";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice } from "./ui/Notice";
 
 let kept = library();
 const subscribe = (changed: () => void) => {
@@ -63,26 +65,26 @@ export function Markdown({
       {blocks.map((b, i) => {
         switch (b.t) {
           case "p":
-            return <p key={i}>{lines(b.lines)}</p>;
+            return <p key={i} dir="auto">{lines(b.lines)}</p>;
           case "quote":
-            return <blockquote key={i}>{lines(b.lines)}</blockquote>;
+            return <blockquote key={i} dir="auto">{lines(b.lines)}</blockquote>;
           case "pre":
             return (
-              <pre key={i} className="code-block">
+              <pre key={i} className="code-block" tabIndex={-1} aria-label="Code" dir="ltr">
                 <code>{b.text}</code>
               </pre>
             );
           case "h": {
             const Tag = (["h3", "h4", "h5"] as const)[b.level - 1];
             return (
-              <Tag key={i} className="message-heading">
+              <Tag key={i} className="message-heading" dir="auto">
                 {inline(b.c, emoji, mentions)}
               </Tag>
             );
           }
           case "ul":
             return (
-              <ul key={i}>
+              <ul key={i} dir="auto">
                 {b.items.map((item, j) => (
                   <li key={j}>{inline(item, emoji, mentions)}</li>
                 ))}
@@ -90,7 +92,7 @@ export function Markdown({
             );
           case "ol":
             return (
-              <ol key={i} start={b.start}>
+              <ol key={i} start={b.start} dir="auto">
                 {b.items.map((item, j) => (
                   <li key={j}>{inline(item, emoji, mentions)}</li>
                 ))}
@@ -120,7 +122,7 @@ function inline(nodes: Inline[], emoji: Map<string, string>, mentions: Map<strin
         return <Spoiler key={i}>{inline(n.c, emoji, mentions)}</Spoiler>;
       case "link":
         return (
-          <a key={i} href={n.href} target="_blank" rel="noopener noreferrer">
+          <a key={i} tabIndex={-1} dir="ltr" href={n.href} target="_blank" rel="noopener noreferrer">
             {n.text}
           </a>
         );
@@ -145,7 +147,7 @@ function Spoiler({ children }: { children: ReactNode }) {
     <span
       className="spoiler"
       role="button"
-      tabIndex={0}
+      tabIndex={-1}
       aria-label="Spoiler, select to show"
       onClick={show}
       onKeyDown={(e: KeyboardEvent) => {
@@ -170,64 +172,6 @@ export function emojiMap(emoji: CustomEmoji[]): Map<string, string> {
   return new Map(emoji.map((e) => [e.name, emojiUrl(e)]));
 }
 
-/// A popover of emoji to pick from: the common ones, then this device's
-/// custom ones. Closes on Escape or a click outside.
-export function EmojiPicker({
-  label,
-  onPick,
-  onClose,
-}: {
-  label: string;
-  onPick: (emoji: string, custom?: CustomEmoji) => void;
-  onClose: () => void;
-}) {
-  const custom = useEmojiLibrary();
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    box.current?.querySelector("button")?.focus();
-    const away = (e: MouseEvent) => {
-      if (box.current && !box.current.contains(e.target as Node)) onClose();
-    };
-    document.addEventListener("mousedown", away);
-    return () => document.removeEventListener("mousedown", away);
-  }, [onClose]);
-  return (
-    <div
-      ref={box}
-      className="emoji-picker"
-      role="dialog"
-      aria-label={label}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.stopPropagation();
-          onClose();
-        }
-      }}
-    >
-      <div className="emoji-grid">
-        {COMMON.map((e) => (
-          <button key={e} type="button" className="emoji-choice" aria-label={e} onClick={() => onPick(e)}>
-            {e}
-          </button>
-        ))}
-        {custom.map((e) => (
-          <button
-            key={e.name}
-            type="button"
-            className="emoji-choice"
-            aria-label={`:${e.name}:`}
-            title={`:${e.name}:`}
-            onClick={() => onPick(`:${e.name}:`, e)}
-          >
-            <img className="emoji" src={emojiUrl(e)} alt="" />
-          </button>
-        ))}
-      </div>
-      {custom.length === 0 && <p className="fine">Add your own emoji in Settings.</p>}
-    </div>
-  );
-}
-
 /// The reactions under a message; selecting one adds or takes back this
 /// member's own.
 export function Reactions({
@@ -236,18 +180,20 @@ export function Reactions({
   onToggle,
 }: {
   reactions: Reacted[];
-  names: (identity: string) => string;
+  /// Who reacted with each, as one text.
+  names: string[];
   onToggle?: (r: Reacted) => void;
 }) {
   if (reactions.length === 0) return null;
   return (
     <div className="reactions">
-      {reactions.map((r) => {
-        const who = r.who.map(names).join(", ");
+      {reactions.map((r, i) => {
+        const who = names[i] ?? "";
         return (
           <button
             key={r.key}
             type="button"
+            tabIndex={-1}
             className={r.mine ? "reaction mine" : "reaction"}
             aria-pressed={r.mine}
             aria-label={`${r.emoji}, ${r.who.length} ${r.who.length === 1 ? "reaction" : "reactions"} from ${who}`}
@@ -268,27 +214,27 @@ export function Reactions({
 /// message.
 export function RepliedTo({
   replied,
-  names,
-  as,
+  name,
+  onGo,
 }: {
-  replied: { message: { id: number; sender: string; commandFor?: string | null }; text: string } | null;
-  names: (identity: string) => string;
-  /// The name it shows under, where not its sender's (a webhook's post).
-  as?: string;
+  replied: { message: { id: number; commandFor?: string | null }; text: string } | "deleted" | null;
+  /// Who it shows under.
+  name: string;
+  onGo: (id: number) => void;
 }) {
-  const text = replied?.text ?? "";
-  const snippet = useMemo(() => plain(text.slice(0, 1000)).slice(0, 120), [text]);
+  const text = replied && replied !== "deleted" ? replied.text : "";
+  const snippet = useMemo(() => {
+    const words = plain(text.slice(0, 1000));
+    return words.length > 120 || text.length > 1000 ? `${words.slice(0, 120).trimEnd()}…` : words;
+  }, [text]);
+  if (replied === "deleted") return <div className="replied muted">Message deleted</div>;
   if (!replied) return <div className="replied muted">Replying to a message that isn't loaded</div>;
   return (
-    <button
-      type="button"
-      className="replied"
-      onClick={() =>
-        document.getElementById(`message-${replied.message.id}`)?.scrollIntoView({ block: "center", behavior: "smooth" })
-      }
-    >
-      <strong>{as ?? names(replied.message.sender)}</strong>{" "}
-      <span className="muted">{snippet || (replied.message.commandFor ? "a command" : "a file")}</span>
+    <button type="button" tabIndex={-1} className="replied" onClick={() => onGo(replied.message.id)}>
+      <span dir="auto">{name}</span>{" "}
+      <span className="muted" dir="auto">
+        {snippet || (replied.message.commandFor ? "a command" : "a file")}
+      </span>
     </button>
   );
 }
@@ -298,12 +244,13 @@ export function Previews({ previews }: { previews: LinkPreview[] }) {
   return (
     <>
       {previews.map((p, i) => (
-        <a key={i} className="link-preview" href={p.url} target="_blank" rel="noopener noreferrer">
+        <a key={i} tabIndex={-1} className="link-preview" href={webLink(p.url)?.href} target="_blank" rel="noopener noreferrer">
           {p.image && <img src={emojiUrl({ type: p.imageType, image: p.image })} alt="" />}
           <span>
-            {p.site && <small className="muted">{p.site}</small>}
-            {p.title && <strong>{p.title}</strong>}
-            {p.description && <small>{p.description}</small>}
+            {/* The site it opens, not the one its sender says it is. */}
+            <small className="muted">{linkHost(p.url)}</small>
+            {p.title && <strong dir="auto">{visible(p.title)}</strong>}
+            {p.description && <small dir="auto">{visible(p.description)}</small>}
           </span>
         </a>
       ))}
@@ -318,9 +265,8 @@ export function CustomEmojiSettings() {
   const [file, setFile] = useState<File | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const picker = useRef<HTMLInputElement>(null);
 
-  async function add(event: FormEvent) {
+  async function add(event: FormEvent, close: () => void) {
     event.preventDefault();
     if (!validName(name)) {
       setProblem("A name is 2 to 32 letters, digits or underscores.");
@@ -336,7 +282,7 @@ export function CustomEmojiSettings() {
       keep({ name, ...(await shrink(file)) });
       setName("");
       setFile(null);
-      if (picker.current) picker.current.value = "";
+      close();
     } catch (e) {
       setProblem(e instanceof Error ? e.message : String(e));
     } finally {
@@ -346,9 +292,8 @@ export function CustomEmojiSettings() {
 
   return (
     <>
-      <h3 className="dialog-section">Custom emoji</h3>
       <p className="fine">
-        Write <code>:name:</code> to use one. It travels inside each message that uses it, encrypted, so everyone sees it.
+        Write <code>:name:</code> to use one. It travels inside each message that uses it, encrypted, so everyone sees it. Kept on this device.
       </p>
       {custom.length > 0 && (
         <ul className="emoji-list" aria-label="Your custom emoji">
@@ -363,46 +308,48 @@ export function CustomEmojiSettings() {
                 title="Remove"
                 onClick={() => forget(e.name)}
               >
-                <CloseIcon size={14} />
+                <CloseIcon size={16} />
               </button>
             </li>
           ))}
         </ul>
       )}
-      <form className="stack emoji-add" onSubmit={(e) => void add(e)}>
-        <div className="field-row">
-          <label>
-            <span>Emoji name</span>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ""))}
-              placeholder="party_parrot"
-              maxLength={32}
+      <Add what="Add emoji…" empty={custom.length === 0 && "None yet."}>
+        {(close) => (
+          <form className="stack emoji-add" onSubmit={(e) => void add(e, close)}>
+            <div className="field-row">
+              <label>
+                <span>Emoji name</span>
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value.replace(/[^A-Za-z0-9_]/g, ""))}
+                  placeholder="party_parrot"
+                  maxLength={32}
+                />
+              </label>
+              <label className="button-like">
+                <span>{file ? file.name : "Image…"}</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif,image/webp"
+                  className="visually-hidden"
+                  aria-label="Emoji image"
+                  onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                />
+              </label>
+            </div>
+            {problem && <Notice kind="error">{problem}</Notice>}
+            <FormEnd
+              action="Add emoji"
+              busy={busy && "Adding…"}
+              onCancel={() => {
+                setProblem(null);
+                close();
+              }}
             />
-          </label>
-          <label className="button-like">
-            <span>{file ? file.name : "Image…"}</span>
-            <input
-              ref={picker}
-              type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
-              className="visually-hidden"
-              aria-label="Emoji image"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-            />
-          </label>
-        </div>
-        <div className="actions">
-          <button type="submit" disabled={busy}>
-            Add emoji
-          </button>
-        </div>
-      </form>
-      {problem && (
-        <p className="error" role="alert">
-          {problem}
-        </p>
-      )}
+          </form>
+        )}
+      </Add>
     </>
   );
 }

@@ -1,71 +1,370 @@
-# Hosting a ComVOIP server
+# Hosting a Moose server
 
-You need a Linux server with Docker (with Compose) and a domain name whose
-DNS record points at it, with ports 80 and 443 open, and TCP 7881 and UDP
-7882 for calls. Then run:
+- [Before you start](#before-you-start): the machine, Docker, the name
+- [Install](#install)
+- [Day to day](#day-to-day): the commands, and the settings most people look for
+- [Updating](#updating), and going back a version
+- [Backups](#backups), [putting one back](#putting-a-backup-back), [a new machine](#moving-to-a-new-machine)
+- [When something is wrong](#when-something-is-wrong)
+- [Taking the server down](#taking-the-server-down)
+- [Every setting](#every-setting)
+- [More](#more): pinning a release, calls on strict networks, privacy, bots
+
+How your server works with other servers is [on its own page](other-servers.md).
+
+## Before you start
+
+**A machine.** Any Linux server, rented or at home, with a 64-bit Intel or
+AMD processor. It's tested on Ubuntu 22.04 and 24.04 and Debian 12 and 13.
+2 GB of memory is ample for a quiet server. The software takes about 1 GB of
+disk; members' files take what you allow them.
+
+**Docker,** with Compose:
+
+| On | Run |
+|---|---|
+| Ubuntu | `sudo apt install docker.io docker-compose-v2` |
+| Debian 13 | `sudo apt install docker.io docker-compose` |
+| Debian 12 and others | Docker's own packages: [docs.docker.com/engine/install](https://docs.docker.com/engine/install/) |
+
+**A name,** such as `chat.example.org`, in a domain you own. Where you manage
+the domain's DNS, add a record of type A with that name and your machine's
+public address, such as 203.0.113.7 (and one of type AAAA if the machine has
+IPv6). If you use a proxy such as Cloudflare's, turn it off for this name
+("DNS only"). **Choose a name you'll keep:** members' accounts and invite
+links carry it, so it can't change later. One machine runs one server.
+
+**Open ports.** If your provider or router has a firewall, let these in:
+
+| Port | For |
+|---|---|
+| TCP 80 and 443, UDP 443 | the app, over HTTPS |
+| TCP 7881, UDP 7882 | calls |
+
+A firewall on the machine itself, such as `ufw`, usually doesn't stop these,
+since Docker opens them ahead of it.
+
+You need no email server and no account with anyone. There is no sign-in
+with other services (single sign-on).
+
+## Install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
 ```
 
-It checks that `chat.example.org` reaches this machine, starts the server
-with HTTPS, and prints a link. Open the link to become the server's owner.
-If something is missing (Docker, DNS, a free port), it says what and stops
-before starting anything.
+It checks that the name reaches this machine, starts the server with HTTPS,
+and prints a link. Open the link to set the server up and become its owner.
+It works once; until someone opens it, running the same command again prints
+a new one. If something is missing, the installer says what, and stops before
+it starts anything.
 
-Calls go to the address the domain points at when the server is installed,
-kept as `COMVOIP_PUBLIC_IP` in `/opt/comvoip/.env`. If the domain's DNS goes
-through a proxy (such as Cloudflare's), or the server's address changes,
-give its own public address: `curl … | sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh -s chat.example.org`
-when installing, or `sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh /opt/comvoip/install.sh --update`
-afterwards.
+**"doesn't reach this machine",** though everything is right: behind some
+home routers a machine can't use its own public name. Run the command again
+with `--skip-dns-check` at the end, and open the server on a phone off your
+Wi-Fi.
 
-The link works once. Until someone opens it, running the same command again
-prints a new one.
+**Calls go to the address the name points at** when you install. If the
+machine has another public address, or its address changes, set it:
+`sudo moose set COMVOIP_PUBLIC_IP=203.0.113.7`.
+
+## Day to day
+
+| Type | To |
+|---|---|
+| `sudo moose doctor` | see how the server is doing, and what to mend |
+| `sudo moose update` | get the newest version |
+| `sudo moose rollback` | go back to the version before |
+| `sudo moose backup` | back up now; it also happens each night |
+| `sudo moose restore` | put a backup back, here or on a new machine |
+| `sudo moose restored yes` (or `no`) | after you put a database in place by hand: say whether it went back in time |
+| `sudo moose set` | see the settings, and `set NAME=value` to change one |
+| `sudo moose start` | start the server, after it or a part of it stopped |
+| `sudo moose logs` | read what the server wrote in the last 2 days |
+| `sudo moose uninstall` | stop the server and keep its data |
+
+Every command checks what it can before it changes anything, can be run
+again, and says whether your data is safe and what to type next. Only one
+change runs at a time.
+
+A server installed with 0.6.2 or earlier gets the command `moose` on its
+second update. Until then, `sudo sh /opt/comvoip/install.sh --update` does
+the same.
+
+Another program is called `moose` too. If the machine has it, the installer
+leaves it alone and says so: use `sudo /opt/comvoip/moose` then wherever this
+guide says `sudo moose`.
+
+Some settings people look for (all are [below](#every-setting)):
+
+- **Let anyone sign up:** `sudo moose set COMVOIP_OPEN_SIGNUP=yes`. By
+  default an account here takes an invite. Accounts made without one join no
+  community: they can add friends, talk with them and join communities by
+  invite. Each network can make at most 3 accounts an hour this way, per
+  server process. Nothing else checks that a person is signing up, and no
+  tool removes accounts in bulk, so turn it on only where you share the
+  address with people you know.
+- **Bigger files:** `sudo moose set COMVOIP_MAX_FILE_MB=200`.
+- **More room for files:** `sudo moose set COMVOIP_MEDIA_MAX_GB=50`. The
+  installer allows half of the disk space that is free when it installs, so
+  files never fill the disk the database needs. At the limit, members are
+  told the server is out of space for files, and text keeps working.
+  A quarter of the limit is kept for your community's channels, and a
+  quarter of the rest for your members' conversations. Files in
+  conversations are refused once their part is full, so raise the limit if
+  your people mostly write each other directly. Of what is left, no one
+  person or other server takes more than a share. If your conversations
+  already held more than their part when you updated to 0.7, their files are
+  still taken for 30 days, and the log says each day how many are left. In
+  the last quarter of the limit, the 1 GB of files each person may start an
+  hour shrinks as space runs out.
+
+Notifications need no setting up.
 
 ## Updating
 
 ```sh
-sudo sh /opt/comvoip/install.sh --update
+sudo moose update
 ```
 
-or run the `curl … | sudo sh -s -- --update` form of the command above.
+It downloads the new version and checks your settings with it while the
+server runs on. If there is something new, it backs up the database, reads
+that backup back, and starts the new version. If that doesn't start, or
+HTTPS stops working, it goes back by itself to the version that ran, and
+says why. Then nothing was lost. An update that would leave less than 1 GB
+free stops with nothing changed.
 
-Before it changes anything, an update backs up the server to
-`/opt/comvoip/backups/<time>`: the database (`postgres.dump`, from
-`pg_dump`), members' files (`media.tar`), `compose.yaml`, `Caddyfile`,
-`livekit.yaml`, `.env`, and which server image was running (`image`; not
-kept when the update brings that same image and the same three files
-again). The three newest
-backups are kept, and also the newest that holds an image, so `--rollback`
-keeps one to go back to. If the database can't be dumped, or the disk
-hasn't room for the files and 1 GB more, the update stops with nothing
-changed.
+Updating from 0.6: run the update twice, with
+`sudo sh /opt/comvoip/install.sh --update`. The second run installs the
+moose command and nightly backups.
 
-If the updated server doesn't start, or misbehaves, go back:
+If a new version runs but misbehaves:
 
 ```sh
-sudo sh /opt/comvoip/install.sh --rollback
+sudo moose rollback
 ```
 
-This puts back the `compose.yaml`, `Caddyfile` and `livekit.yaml` of the
-newest backup that holds an image, pins `COMVOIP_IMAGE` in `.env` to the
-image that ran before (updates then keep it, until you delete that line),
-and starts the server. To go back to another backup, name it:
-`install.sh --rollback 20261219T101500Z`.
-It leaves the database as the update left it, since restoring it loses
-everything written since the backup. Before starting the server, it
-prints the commands that restore the database and files from the backup
-too, for when the earlier version doesn't run on the updated database.
+This runs the version before again, with your messages, files and settings
+as they are now. Updates then stay on that version, and say so, until you
+run `sudo moose update --newest`. To go back to another version, name its
+backup: `sudo moose rollback 20261219T101500Z`.
 
-Restoring a database older than the members' last change isn't supported
-yet: people may be unable to send. Members' apps then give the server the
-changes it lost, in order. The server refuses one that lists a device
-belonging to another member, and no later change comes back past it. Its
-log then says "refused a change that lists another member's device" with
-`given_back=true`, the member who made the change and the member the
-device belongs to. Outside a restore, that line is someone trying to stop
-another member reading: remove the member it names.
+If the earlier version can't use the database as it is now, the rollback
+says so and leaves the server as it was. Then you can go back with that
+version's own database, by adding `--with-data`. That is a restore: read
+"Putting a backup back" first.
+
+Going back to a version before 0.7.0 soon after a restore: channels and
+conversations nobody has opened since the restore would stay silent there.
+The rollback counts them and asks first.
+
+## Backups
+
+Your server backs itself up each night at about 3:30, and before each
+update. Each backup is a folder in `/opt/comvoip/backups`, readable only by
+root and named by its time (UTC). It holds the database, members' files,
+`.env` with the server's secrets, and which version ran. It is read back
+once it is written. Files that didn't change are stored once, however many
+backups hold them.
+
+Kept are all backups of the last 24 hours, the newest of each of the last 7
+days and 4 weeks, and the newest of an earlier version, for `rollback`.
+
+**These are on the same disk as the server.** If the disk or the machine
+goes, so do they. Copy them elsewhere too, with a line like this in
+`sudo crontab -e`, for a machine you can reach by SSH as root does:
+
+```sh
+30 5 * * * rsync -aH /opt/comvoip/backups/ backup@nas.example.net:comvoip-backups/ && touch /opt/comvoip/backups/.copied
+```
+
+`moose doctor` reads the mark it leaves at the end, and says so when
+the copies stop or were never made. It deletes nothing there, so that
+losing the backups here doesn't empty the copy too. Delete old ones
+there yourself now and then.
+
+Whoever can read a copy can't read messages or files, which are end-to-end
+encrypted, but can see who is in what and when they wrote, and can pretend
+to be your server. Keep it where only you can read it.
+
+`sudo moose doctor` says when the last one was made. To turn them off:
+`sudo systemctl disable --now moose-backup.timer`.
+
+## Putting a backup back
+
+```sh
+sudo moose restore latest
+```
+
+or name one: `sudo moose restore 20261219T101500Z`. It checks that the
+backup is whole and loads it while the server runs on, then tells you what
+would go and asks. Before it changes anything it backs up what there is
+now, so you can take the restore back the same way. If the server doesn't
+start with the backup, it goes back by itself to how it was.
+
+Restore only when the data itself is lost or broken. For a new version that
+misbehaves, `sudo moose rollback` keeps everything.
+
+**What is gone afterwards:** every message, account, group and setting made
+since the backup is gone from the server. Messages that people's apps had
+received stay on their devices.
+
+**What comes back by itself:** who joined, left or was removed since the
+backup, and changes to channels and roles. People's apps hold a record of
+these and give the server what it lost when they connect. Then they set up
+the channels' encryption again, which takes some seconds, and go on.
+
+**What to do, in this order:**
+
+1. Before you change members, channels or roles, open the app yourself and
+   wait a minute. If someone changes a community before its lost changes are
+   back, they can't come back: the record on the server and the one in the
+   apps differ from there on. Taking the restore back cures that. Otherwise
+   each member whose app holds the old record has to remove the community
+   from it and join again, and you repeat the changes made since the backup.
+2. Look at who is a member. People and devices you removed after the backup
+   may be back until an app that saw it connects. Remove again whoever is
+   still there.
+
+Someone who joined after the backup can't get in until the app of another
+member who saw them join has connected. If none has it, invite them again.
+
+**Tell people who made their account here after the backup to open the app and
+press "Make it again…", and not to clear its data before.** Their account is
+gone from the server, with its password and passkeys, and its keys are only on
+their devices. They choose a new password, and their name, friends, servers
+and conversations come back from the device. On their other devices they then
+press "Sign in again…" and use that password. If someone took the name
+meanwhile, the account gets a number after it, and the app shows the new
+name. The same goes for someone who changed their keys after the backup.
+
+A device whose "Remote wipe" was turned on, or whose PIN was changed with it
+on, after the backup can't be unlocked any more: half of what opens it was on
+the server. Taking the restore back opens it again. Tell people not to erase
+such a device or clear its data before: it may hold the only copy of their
+account.
+
+A bot built from the Rust crate of a version before 0.7.0 can stay silent
+after a restore until you build it again.
+
+**What can be refused:** the server takes the changes back in order. It
+refuses one that lists a device belonging to another member, and no later
+change comes back past it. Its log then says "refused a change that
+lists another member's device" with `given_back=true` and the community's
+number. Outside a restore, that line is someone trying to stop another
+member reading; the change was refused and nothing else changed. The log
+doesn't say who, as it keeps no one's keys.
+
+Use the command rather than `pg_restore` or a copy of the disk. A restored
+server has to skip the message numbers given out since the backup, or
+nobody sees new messages, and have the channels' encryption start again.
+
+**If you did it by hand all the same,** tell the server:
+
+- `sudo moose restored yes` if what was written after the backup is missing.
+- `sudo moose restored no` if nothing is, as when you moved the database to
+  another machine or a new PostgreSQL after stopping the server.
+
+The server notices a database loaded into another PostgreSQL, skips message
+numbers at once, and `moose doctor` asks which of the two it was. It doesn't
+notice when a copy or snapshot of the whole disk is put back, nor a backup
+made before 0.7.0: say `restored yes` then.
+
+## Moving to a new machine
+
+1. On the old machine: `sudo moose backup`, then `sudo moose uninstall`,
+   which stops the server and keeps its data.
+2. Copy the newest folder in `/opt/comvoip/backups` to the new machine, with
+   everything in it (`rsync -aH`).
+3. Point your domain's DNS record at the new machine.
+4. On the new machine, with Docker installed:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s restore /root/20261219T101500Z
+```
+
+People's apps carry on by themselves once DNS points at the new machine. The
+same command brings a server back after its machine is lost.
+
+## When something is wrong
+
+Start with `sudo moose doctor`. It has a line for each part, and what to do
+where one needs it. It prints no secrets and no addresses of members, so you
+can show it to someone who helps.
+
+| What you see | What it is | What to do |
+|---|---|---|
+| The page doesn't open, or the browser warns about it | The name, port 80 or 443, or the certificate | `doctor` says which. After a DNS change, wait a few minutes. |
+| "Back in a moment" | The server is starting, or stopped | If it stays for more than 2 minutes: `doctor`. |
+| Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `COMVOIP_PUBLIC_IP` with `sudo moose set`. |
+| Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/comvoip/backups` can go. |
+| People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
+| Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
+| You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. |
+
+**Logs.** `sudo moose logs` shows the server's; add `calls`, `database` or
+`https` for the other parts, and `-f` to go on reading as it writes. Lines
+with `ERROR` matter; `WARN` ones are worth a look if they repeat. Times are
+in UTC. What Docker said during the last change is in
+`/opt/comvoip/last.log`.
+
+## Taking the server down
+
+`sudo moose uninstall` stops the server and keeps its data. The command
+that installed it starts it again. To delete everything for good (accounts,
+messages, files, and the backups on this machine), add `--delete-data`; it
+asks you to type the server's name first.
+
+## Every setting
+
+`sudo moose set` shows each with its value. `sudo moose set NAME=value`
+checks the value and starts the server with it. If it doesn't start, it goes
+back to the value before. A setting changes no messages or files, so no
+backup is made. They are kept in `/opt/comvoip/.env`.
+
+| Setting | If not set | What it does |
+|---|---|---|
+| `COMVOIP_OPEN_SIGNUP` | `false` | Whether anyone may make an account here without an invite |
+| `COMVOIP_BOTS` | `false` | Whether admins may add bots and webhooks |
+| `COMVOIP_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
+| `COMVOIP_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
+| `COMVOIP_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
+| `COMVOIP_PROCESSES` | `1` | How many server processes share the load |
+| `COMVOIP_PUBLIC_IP` | where the name points | The address apps send calls to: this machine's public one |
+| `COMVOIP_HUB_MOVES` | `true` | Whether conversations may move between this server and others |
+| `COMVOIP_REPLICAS` | `true` | Whether this server keeps copies of its members' conversations on other servers |
+| `COMVOIP_RELAY` | `true` | Whether members' traffic to those conversations goes through this server |
+| `COMVOIP_FAILOVER` | `true` | Whether a conversation may go on here when its own server is gone |
+| `COMVOIP_HOST_FOR_MEMBERS` | `false` | Whether conversations between members without an account here may move here |
+| `COMVOIP_ACCOUNTS_FOR_HOSTED` | `true` | Whether people invited to a community that moved here may make an account |
+| `COMVOIP_FEDERATED_CALLS` | `true` | Whether calls may use another server's call service, and others this one's |
+| `COMVOIP_NETWORK_SERVERS` |  | The other servers of a network this server keeps, with commas between |
+| `COMVOIP_NETWORK` |  | The invite of a network this server joined |
+| `COMVOIP_GROUP_MODE` | `shared` | How channels are encrypted: shared, or per-channel if sharing must be off |
+
+On and off are `yes` and `no`. The ones about other servers are explained
+in [Your server and other servers](other-servers.md).
+
+## More
+
+### Where things are
+
+Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
+`.env` with the settings, the database's password and the call server's key,
+and `backups`. Only root can read the last two. The data is in Docker
+volumes: `comvoip_postgres` holds the database, `comvoip_media` the files
+members attach, and `comvoip_caddy_data` the HTTPS certificates. Messages and
+files are end-to-end encrypted: the server can't read them.
+
+An update replaces `compose.yaml`, `Caddyfile` and `livekit.yaml`. To add
+something of your own, put it in another Compose file and name that in
+`COMPOSE_FILE`, as [below](#calls-on-restricted-networks).
+
+### Checking what you run
+
+Releases from v0.3.0 on are signed, and rebuild from source to the same
+bytes. [releases.md](releases.md) says how to check a release's signature,
+rebuild it yourself, and compare the server in your image with it.
 
 Not yet: an update checks no signature. It runs, as root, the
 `install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
@@ -76,22 +375,16 @@ among the files a release signs (its digest isn't in `SHA256SUMS`), so
 [releases.md](releases.md) can check the server binary inside it, but not
 the image. To choose what runs, pin a release (see "Pinning a release").
 
-## Checking what you run
-
-Releases from v0.3.0 on are signed, and rebuild from source to the same
-bytes. [releases.md](releases.md) says how to check a release's signature,
-rebuild it yourself, and compare the server in your image with it.
-
-## Pinning a release
+### Pinning a release
 
 By default the server runs `ghcr.io/commvnist/comvoip:latest`, the newest
 build of `main`, and each update moves to it. A published release also has
-an image under its version, such as `ghcr.io/commvnist/comvoip:v0.6.2`.
+an image under its version, such as `ghcr.io/commvnist/comvoip:v0.7.0`.
 
-**Check first that the release is published.** This page names v0.6.2 ahead
-of that: when 0.6.2 was merged it had no tag and no image, and the commands
+**Check first that the release is published.** This page names v0.7.0 ahead
+of that: when 0.7.0 was merged it had no tag and no image, and the commands
 below fail until it has both. It is published once
-`docker pull ghcr.io/commvnist/comvoip:v0.6.2` works and `v0.6.2` is among
+`docker pull ghcr.io/commvnist/comvoip:v0.7.0` works and `v0.7.0` is among
 the repository's tags.
 
 A release's image expects the `compose.yaml` of the same release, so pin
@@ -99,41 +392,24 @@ both: `COMVOIP_IMAGE` names the image, and `COMVOIP_SOURCE` the release's
 `deploy` folder to take the stack's files from. To install a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.2/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.6.2 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.2/deploy sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy sh -s chat.example.org
 ```
 
 The installer keeps `COMVOIP_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
 `COMVOIP_SOURCE`, so give that on every update. To pin a server that is
-already installed, or to move to a later release, set `COMVOIP_IMAGE` in
-`.env` to the release's image yourself (an update doesn't replace a value
-`.env` already has), then update from that release:
+already installed, or to move to a later release, give both:
 
 ```sh
-sudo COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.6.2/deploy sh /opt/comvoip/install.sh --update
+sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy moose update
 ```
 
-To follow `main` again, delete the `COMVOIP_IMAGE` line from `.env` and run
-the update command without `COMVOIP_SOURCE`. Read
+To follow `main` again, delete the `COMVOIP_IMAGE` line from
+`/opt/comvoip/.env` and run `sudo moose update`. Read
 [CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
 A server updated past 0.1.0 can't move back to 0.1.0: its database no
-longer has a key 0.1.0 needs to store members' key requests. To go back,
-run `install.sh --rollback` and restore the database and files it names
-(see "Updating"), which loses everything written since and may leave people
-unable to send.
+longer has a key 0.1.0 needs to store members' key requests.
 
-## Where things live
-
-Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
-`.env` with the generated database password and LiveKit key (readable
-only by root), and `backups`, the backups updates take (also readable only
-by root). The data is in
-Docker volumes: `comvoip_postgres` holds the server's database,
-`comvoip_media` the files members attach, and `comvoip_caddy_data` its HTTPS
-certificates. Back up `comvoip_postgres` and `comvoip_media` together, so a
-restore brings messages back with their files. Messages and files are
-end-to-end encrypted: the server can't read them.
-
-## What the server keeps about people
+### What the server keeps about people
 
 By default the server keeps as little as it can about who uses it. It writes
 no client's network address to its logs or its database, and when someone
@@ -141,31 +417,20 @@ deletes a friend request or invite from their inbox, it forgets who sent it.
 Caddy keeps no log of visits. It notes a request only when it fails on the
 way, as while the server restarts: when, which method, and what went wrong,
 never who asked or the address asked for. Servers before 0.6.1 noted those
-too; see the [changelog](../CHANGELOG.md) for clearing them. Its rate limits by network address
-live in memory only and reset when it restarts. Your database backups hold
-what the database held when they were taken, so rotate them.
+too; see the [changelog](../CHANGELOG.md) for clearing them. Its rate limits
+by network address live in memory only and reset when it restarts. Backups
+hold what the server held when they were taken: up to 4 weeks of it here,
+and as long as you keep the copies you make.
 
 A ban holds the banned person's identity. To also hold, for 30 days, the
 network they last connected from, so that joining from it needs an invite
-made after the ban, set `COMVOIP_NETWORK_BANS=true` in `/opt/comvoip/.env`
-and run the update command. The server then keeps each member's last
-network address for 30 days. Carrier networks share addresses between many
-people, so this can catch others too. Turning it off again deletes every
-address it kept, the next time the server starts.
+made after the ban, run `sudo moose set COMVOIP_NETWORK_BANS=yes`. The
+server then keeps each member's last network address for 30 days. Carrier
+networks share addresses between many people, so this can catch others too.
+Turning it off again deletes every address it kept, the next time the server
+starts.
 
-## Files
-
-Members can attach files of up to 100 MB. To change that, set
-`COMVOIP_MAX_FILE_MB` in `/opt/comvoip/.env` and run the update command.
-All files together are capped by `COMVOIP_MEDIA_MAX_GB`, which the installer
-sets to half the disk space free when it installs (or on the first update
-that brings attachments), so files never fill
-the disk the database needs. Once the cap is reached, members are told the
-server is out of space for files, and text keeps working. To allow more
-(after adding disk space, say), raise it in `.env` and run the update
-command; the installer keeps the value you set.
-
-## Notifications
+### Notifications
 
 Members turn notifications on in the app's Settings. With the app closed,
 your server wakes their devices with standard Web Push (RFC 8030, 8291 and
@@ -177,16 +442,16 @@ it in the database.
 
 A push carries no message: only which of the device's wake tokens woke it
 and whether it was a message or a mention, encrypted to the device and
-padded to one size. The push service sees when a device is woken and which home server sent the push, nothing else. Servers send these wakes to their members'
-homes over HTTPS (`POST /v1/push/wake`); the home pushes to its own
-accounts' devices only. The server holding a community learns which
-members each message mentions, so it can wake them; it stores none of it.
+padded to one size. The push service sees when a device is woken and which
+home server sent the push, nothing else. Servers send these wakes to their
+members' homes over HTTPS (`POST /v1/push/wake`); the home pushes to its own
+accounts' devices only. The server holding a community learns which members
+each message mentions, so it can wake them; it stores none of it.
 
 Pushes need outbound HTTPS from the server to the push services, which a
-default install has. The desktop app shows notifications only while it
-runs.
+default install has. The desktop app shows notifications only while it runs.
 
-## Calls on restricted networks
+### Calls on restricted networks
 
 Call media goes straight to your server: over UDP 7882, or over TCP 7881
 where UDP is blocked. A network that lets out only HTTPS (port 443),
@@ -209,7 +474,7 @@ services:
 ```
 
 then add this line to `/opt/comvoip/.env`, open UDP 3478 in any
-firewall in front of the machine, and run the update command:
+firewall in front of the machine, and run `sudo moose update`:
 
 ```sh
 COMPOSE_FILE=compose.yaml:compose.turn.yaml
@@ -217,11 +482,11 @@ COMPOSE_FILE=compose.yaml:compose.turn.yaml
 
 Updates replace `compose.yaml`, `Caddyfile` and `livekit.yaml`, but not
 this file or `.env`, so the setting stays. Once it runs,
-`cd /opt/comvoip && sudo docker compose logs livekit | grep 'Starting TURN server'`
+`sudo moose logs calls | grep 'Starting TURN server'`
 shows LiveKit's TURN server started.
 Clients reach TURN at your domain, so its DNS record must point at this
 machine, not at a proxy. To turn it off, delete the `COMPOSE_FILE` line
-and run the update command.
+and run `sudo moose update`.
 
 TURN over TLS on port 443, which gets calls through networks that allow
 only HTTPS, isn't available in this stack: Caddy holds port 443, and
@@ -229,217 +494,34 @@ sharing it with TURN needs routing by TLS server name (a Caddy built with
 the layer4 module, and a `turn.` name of its own), or a second public
 address for TURN.
 
-## Calls for other servers
-
-A conversation's call can run on the call service of one of its members'
-homes, or of a server in the hosting server's network that keeps copies of
-it (see "Server networks"), when that is nearer to its callers than the
-server hosting the conversation. Your server answers such calls only for
-its own accounts and the members of its community, or for calls a server
-in its network vouches for, and only for calls another server vouches for
-with its server key; the call's encryption keys still come from its
-callers alone. To keep every call of your server on your own call service
-and run none for other servers, set `COMVOIP_FEDERATED_CALLS=false` in
-`/opt/comvoip/.env` and run the update command.
-
-A member of a conversation can move it to the home server of one of its
-members, for example when the server hosting it is slow for them. Your
-server then copies the conversation, still encrypted, from the server
-hosting it, and serves it once a member signs the move; a conversation
-hosted on your server can move away the same way, and your server keeps
-what it stored of it for a week after it moved. Your server takes a
-conversation only when one of its members has an account on your server,
-one conversation at a time for each such account, and at most a tenth of
-`COMVOIP_MEDIA_MAX_GB` for each conversation, messages and files together.
-It answers other servers only about conversations whose members it is home
-to, or that a member asked it to copy for another server, and a
-conversation moves at most once a week. To keep
-conversations where they were started, set `COMVOIP_HUB_MOVES=false` in
-`/opt/comvoip/.env` and run the update command.
-
-Your server also keeps a copy of each conversation hosted elsewhere that
-one of its accounts is in, still encrypted, kept up to date within
-seconds, so its members still read the conversation's history when the
-server hosting it is down or gone. Each copy is held to the same tenth of
-`COMVOIP_MEDIA_MAX_GB`, at most 500 for each account, and its files count
-towards `COMVOIP_MEDIA_MAX_GB`. A copy is deleted once no member of the
-conversation has an account on your server, or once any member turns
-copies on members' servers off for that conversation; your server can't
-make other servers delete theirs. Copies let your server see who is in
-those conversations and when messages are sent, as the hosting server
-does, but not what they say. To keep no copies, set
-`COMVOIP_REPLICAS=false` in `/opt/comvoip/.env` and run the update
-command: the copies your server holds are then deleted.
-
-When the server hosting a conversation has been out of reach from your
-server for 15 minutes, a member at home on your server can take the
-conversation over to your server's copy, so its members can send again:
-your server then hosts it, as after a move. Such a takeover counts as the
-conversation's move for the week, unless most members signed that they
-couldn't reach the old server either. Within a week of the conversation's
-last move, your server takes it over only when the home servers of all
-its other members can't reach the old server either: it asks each, for
-at most 5 seconds, and one that doesn't answer counts as cut off too. Your server then tells the old
-server, and every server keeping a copy, until each answers. If the old
-server was only cut off and took changes meanwhile, the takeover still
-wins, unless the member who signed it was removed on the old server's
-side or that side moved the conversation itself; the side that loses
-stops taking writes, its members' apps move to the side that won, and
-copies that took the losing side are deleted and copied again. Until a
-member's app carries over what the losing side removed (members kicked
-or banned, permissions taken), the side that won holds members to it.
-An old server that can still be reached refuses a takeover within a
-week of the conversation's last move, unless most members signed or no
-other member reached it meanwhile (by sending it something, or by their
-home server keeping its copy up to date from it), and one by a member
-who sent it something after they reported it out of reach. Your server
-then gives way to the old server, as when the old server's side wins:
-it stops taking writes there, its members' apps move back to the old
-server and send their texts again, and copies that took the takeover are
-deleted and copied again. A copy your server keeps of a conversation whose server it can
-still reach stays with that server when told of a takeover, and follows
-it only once that server takes it or can't be reached. Your server
-answers about a takeover only to servers that
-conversation's log names. A community whose copy your server keeps for
-your network is taken over the same way, by a member with "Manage
-server"; such a takeover needs reports from more than half of all its
-members (bots aside) to happen within a week of its last move, unless every other
-server keeping its copy can't reach its server either. If your server's
-own community is taken over elsewhere while your server was cut off, it
-gives way the same way once back: it keeps its accounts, sign-in and
-conversations, as after a move. To take no conversations or communities
-over, set `COMVOIP_FAILOVER=false` in `/opt/comvoip/.env` and run the
-update command; your server still settles takeovers made elsewhere, and
-members can still move conversations by hand.
-
-For the conversations it keeps a copy of, your server also passes its
-accounts' traffic on to the server hosting each one, so their apps need
-one connection, to your server, rather than one to every server their
-conversations are on. Each request is signed by the member's device for
-the hosting server, which checks it as if the device had connected
-directly, so your server can't make or repeat a request its members
-didn't; it sees what the hosting server would see of them (who sends
-when, and how much), not what they say. In the same way, the servers
-your members are at home on pass their traffic on to the conversations
-your server hosts, at up to 20 requests a second for each device and up
-to 10,000 open conversations for each of those servers at once, in each
-server process (past that, their apps connect directly). Files and calls
-still go to the hosting server directly. To have apps connect
-to every conversation's server themselves, and to take no traffic
-passed on by other servers, set `COMVOIP_RELAY=false` in
-`/opt/comvoip/.env` and run the update command.
-
-Apps move a conversation by themselves to the server nearest its members
-once it has been clearly nearer for a day, among the servers that would
-take it. Your server publishes how busy it is at
-`/.well-known/comvoip/load` (the share of CPU it left unused over the last
-minute, signed with its server key), and apps pass it over while it has
-less than a tenth spare.
-
-Your server can also host conversations for people who aren't at home on
-it but all belong to its community, so that members who share your
-community can talk through your server when it is the nearest for all of
-them. This costs your server bandwidth and storage for people it isn't
-home to, so it is off unless you set `COMVOIP_HOST_FOR_MEMBERS=true` in
-`/opt/comvoip/.env` and run the update command. Each such conversation
-counts against the member who asked for it as one of the 500
-conversations an account may keep, one copy at a time, within the same
-size bounds. Once your community moves to another server, your server
-hosts no more such conversations: the new server keeps its members.
-
-## Open sign-up
-
-By default only people with an invite (and you, by the setup link) can make
-an account on your server. To let anyone make one from its front page, set
-`COMVOIP_OPEN_SIGNUP=true` in `/opt/comvoip/.env` and run the update
-command. Accounts made that way join no community: they can add friends,
-talk with them and join communities by invite, yours included, but your
-community still needs an invite. Each network can make at most 3 accounts
-an hour this way, per server process. There is no other check that a person, rather than a
-script, is signing up, so turn it on only if you're prepared to remove
-accounts made in bulk.
-
-## Server networks
-
-Servers can join into a network so that each keeps copies of the others'
-conversations, still encrypted, and their history outlives any one of
-them. One server keeps the network's list. Its operator lists the other
-servers in `/opt/comvoip/.env`, comma-separated, and runs the update
-command:
-
-```sh
-COMVOIP_NETWORK_SERVERS=friend.example.net,other.example.com
-```
-
-then prints the network's invite and sends it to the other operators:
-
-```sh
-cd /opt/comvoip && sudo docker compose exec comvoipd comvoipd network-invite
-```
-
-Each other operator pastes the invite into their own `.env` and runs the
-update command:
-
-```sh
-COMVOIP_NETWORK=comvoip-network:…#chat.example.org
-```
-
-A server is in the network while the keeping server lists it and its own
-`.env` names the invite; servers notice a change within the hour. Members
-of a conversation hosted on a server in a network then see "Keep copies on
-chat.example.org's network" (naming that server) under the conversation's
-server: any member turns it on, which names the network's servers in the
-conversation's signed log, and each of them copies it within a minute and
-keeps it up to date, as a member's home does (the same bounds, at most 500
-for each server hosting them). While the hosting server can't be reached,
-members read the conversation's history from those copies, and once it has
-been out of reach for 15 minutes a member's app can move the conversation
-to the server whose copy it reads, which then hosts it, as a member's home
-server would. Any member can turn it off again ("Stop keeping copies on the
-network"), and those servers then delete their copies. They see who is in
-those conversations and when messages are sent, as the hosting server
-does, but not what they say.
-
-To leave a network, remove `COMVOIP_NETWORK` (or, on the keeping server,
-the server from `COMVOIP_NETWORK_SERVERS`) and run the update command: the
-copies kept for the network are deleted within about 70 minutes. Your server
-can't make other servers delete theirs. A server keeps no copies for its
-network while `COMVOIP_REPLICAS=false`.
-
-The servers of a network also keep copies of each other's communities
-once the community's log names them: a member with the "Manage server"
-permission names them, never members' home servers. A server keeping one
-sees the community's whole log (its name, channels, roles, members and
-their nicknames, and its invites, though never a code that still lets
-anyone join) and when messages are sent, as the community's own server does,
-but not what they say. Apps don't offer this yet.
-
-A member with "Manage server" can also move the community to a server
-keeping its copy, which then hosts it; members' apps follow it there. Your
-server keeps its accounts, sign-in and the conversations it hosts, and
-keeps serving the community's history, but takes no more changes to it,
-and makes no more accounts by its invites: an old invite link sends people
-to the new server, with the same code. A server that a community moved to
-makes accounts for people invited to it, and lets members move their
-account there, as for its own community. To make accounts only for your
-own community, set this in `/opt/comvoip/.env` and run the update command:
-
-```sh
-COMVOIP_ACCOUNTS_FOR_HOSTED=false
-```
-
-People invited to a community that moved to your server then make their
-account on another server and join from there.
-
-## Limits per network
+### Limits per network
 
 A server holds at most 256 signed-in connections of its community's
 members from one network (an IPv4 address or IPv6 /64) and 512 from one
-IPv6 /56, and 8 and 16 for people who aren't members. A larger crowd
+IPv6 /56, and 8 and 16 for people who are neither members nor have an
+account on the server that an invite made (an open sign-up doesn't
+count until it joins). Someone who joins counts as a member at once, so
+a class that opens one invite link gets in a few at a time, within a
+minute or so. A larger crowd
 behind one address, such as a big school on one carrier NAT, sees some
 devices refused with "too many requests" until others close.
 
-## Limits on a community's log
+Each server process works on at most 5,000 requests at once, and 2,000 from
+one IPv4 address or IPv6 /56, uploads included. Past that the request that
+has been moving the fewest bytes lately ends, so unfinished requests kept
+open on purpose make room for new ones. Requests the server itself is still
+working on don't end, so those that can wait for long have limits of their
+own: at most 100 from one IPv4 address or IPv6 /56, and 1,000 in all, wait
+for the card of a server that no community or group here has anything to
+do with; more are told to try again in a moment. Changes over 1 MiB that
+members send through their own servers share 64.5 MiB of memory, and
+further ones end what servers unknown here are sending first. At most 20
+people from one server, and 200 in all, wait to join a call that way.
+`/healthz` and people's connections are answered in any case. A
+request other than an upload has a minute to arrive, and longer if it is
+large. The log says when requests start being ended.
+
+### Limits on a community's log
 
 Changes to a community or group (who is in it, its channels, roles and
 invites, names, deleted messages) go in a log every member's app reads and
@@ -480,11 +562,18 @@ server starts there with nothing spent and no newcomers; after restoring
 an old backup, people whose joining the backup didn't hold count as
 newcomers for a day.
 
-## More capacity
+### More capacity
 
-To spread the load over several server processes, set `COMVOIP_PROCESSES=2`
-(or more) in `/opt/comvoip/.env` and run the update command. They share
-events through Valkey, and updates keep the count.
+To spread the load over several server processes, run
+`sudo moose set COMVOIP_PROCESSES=2` (or more). They share events through
+Valkey, and updates keep the count.
+
+If you start the processes yourself, stop those of the old version before
+you start the first of a new one, or of an older one on the way back.
+Processes of one version take turns bringing the database up to date. One
+of version 0.6.2 or earlier that starts at the same moment can end either
+of them with "deadlock detected"; nothing is lost, and starting that one
+again is enough.
 
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its
@@ -497,34 +586,33 @@ fewer. More processes raise the first; only more memory helps with the
 second.
 
 Channels whose readers are the same people share one encryption group, so
-someone joining is added once rather than once per channel. Should that
-ever need turning off, set `COMVOIP_GROUP_MODE=per-channel` in `.env` and
-run the update command; apps then give each channel a group of its own
-again.
+someone joining is added once rather than once per channel. Should that ever
+need turning off, run `sudo moose set COMVOIP_GROUP_MODE=per-channel`;
+apps then give each channel a group of its own again.
 
-## Bots and webhooks
+### Bots and webhooks
 
 A community's admins can add bots (members with keys of their own, run by
 whoever set them up with `comvoip-bot`) and incoming webhooks; see
-[bots.md](bots.md). Servers take neither until you turn them on: set
-`COMVOIP_BOTS=true` in `/opt/comvoip/.env` and run the update command.
+[bots.md](bots.md). Servers take neither until you turn them on:
+`sudo moose set COMVOIP_BOTS=yes`.
 
 Turn them on only once your members' desktop and Android apps are on a
 release whose changelog lists bots and webhooks (the first release after
-0.3.0). An older app can't read a community's log once it holds a bot or
-a webhook, and stops at that entry until it is updated; the web app
-updates with the server.
+0.3.0). An older app can't read a community's log once it holds a bot or a
+webhook, and stops at that entry until it is updated; the web app updates
+with the server.
 
-While they are off, the server refuses adding a bot or making a webhook,
-and every webhook URL answers 404. Removing a bot and deleting a webhook
-always work, so turning the switch off again stops new ones without
-stranding the ones that exist.
+While they are off, the server refuses adding a bot or making a webhook, and
+every webhook URL answers 404. Removing a bot and deleting a webhook always
+work, so turning the switch off again stops new ones without stranding the
+ones that exist.
 
-Posts to a webhook reach the server unencrypted and wait in its database
-for a member's app, or the webhook's bot, to encrypt them into the
-channel: at most 100 per webhook, for at most a day. The server never logs
-a webhook URL, whose last part is its secret, and from 0.6.1 on neither does
-the bundled Caddy. If you put another proxy in front, keep it from logging
-`/v1/hooks/` paths, and the `access_token` in `/livekit/` ones. The
-limits on webhook posts (30 a minute each, bursts of 10) and bot messages
-(1 a second, bursts of 10) are counted per server process.
+Posts to a webhook reach the server unencrypted and wait in its database for
+a member's app, or the webhook's bot, to encrypt them into the channel: at
+most 100 per webhook, for at most a day. The server never logs a webhook
+URL, whose last part is its secret, and from 0.6.1 on neither does the
+bundled Caddy. If you put another proxy in front, keep it from logging
+`/v1/hooks/` paths, and the `access_token` in `/livekit/` ones. The limits
+on webhook posts (30 a minute each, bursts of 10) and bot messages (1 a
+second, bursts of 10) are counted per server process.

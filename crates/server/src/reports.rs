@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use comvoip_core::keys::PublicKey;
 use comvoip_core::report::{MAX_COPIES, MAX_COPY_BYTES, verify_report_key};
+use comvoip_core::wait;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 
@@ -26,10 +27,17 @@ use crate::limits::Limiter;
 const REPORTS_PER_HOUR: f64 = 10.0;
 /// The most open reports one listing holds.
 const MAX_LISTED: i64 = 200;
+/// The most closed reports one listing holds.
+const MAX_LISTED_CLOSED: i64 = 50;
 /// The most envelope bytes of sealed messages one listing carries.
 const MAX_LISTED_ENVELOPES: usize = 4 << 20;
-/// Days an open report is kept before it is removed unclosed.
+/// Days a report is kept after it was filed, closed or not.
 const KEPT_DAYS: i64 = 30;
+
+/// In SQL: the message row `m` is held for an open report, whose evidence
+/// it is, though its sender deleted it ([`crate::delivery::clear_deleted`]).
+pub(crate) const HELD: &str = "EXISTS (SELECT 1 FROM reports r
+     WHERE r.space = m.space AND r.message = m.id AND r.closed_at IS NULL)";
 
 pub struct Reports {
     pool: PgPool,
@@ -152,8 +160,9 @@ impl Reports {
         if !devices.is_subset(&allowed) {
             return Err(ApiError::not_permitted().into());
         }
-        let stored: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM messages WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins",
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT sender_device FROM messages WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins
+               AND deleted_hash IS NULL",
         )
         .bind(i(community.space()))
         .bind(i(r.channel))
@@ -161,10 +170,34 @@ impl Reports {
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        if stored.is_none() {
+        let Some(sender) = stored else {
             return Err(ApiError::new(
                 ErrorCode::NotFound,
                 "This message is no longer here, so it can't be reported.",
+            )
+            .into());
+        };
+        // A report never reaches who wrote the message. Of a message sent
+        // sealed this server doesn't know who did: the reporter's app
+        // leaves them out, and an app from before it did may not. Of one
+        // sent signed in, whoever lists the device may be its author, so
+        // none of them gets it.
+        let holders = community.holders_of(&sender).await;
+        let authors: HashSet<&[u8]> = holders
+            .iter()
+            .filter_map(|a| moderators.get(a))
+            .flatten()
+            .map(|d| d.as_bytes().as_slice())
+            .collect();
+        let copies: Vec<_> = r
+            .copies
+            .iter()
+            .filter(|c| !authors.contains(c.device.as_slice()))
+            .collect();
+        if copies.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::NotPermitted,
+                "The only moderator here wrote this message, so nobody else can take a report of it.",
             )
             .into());
         }
@@ -177,8 +210,8 @@ impl Reports {
                 ApiError::new(
                     ErrorCode::RateLimited,
                     format!(
-                        "You've sent a lot of reports. You can send another in {} minutes.",
-                        wait.div_ceil(60)
+                        "You've sent a lot of reports. You can send another {}.",
+                        wait::after(wait)
                     ),
                 )
             })?;
@@ -206,7 +239,7 @@ impl Reports {
             }
             Err(e) => return Err(ServerError::from(e).into()),
         };
-        for copy in &r.copies {
+        for copy in copies {
             sqlx::query(
                 "INSERT INTO report_copies (space, report, device, sealed) VALUES ($1, $2, $3, $4)",
             )
@@ -219,16 +252,19 @@ impl Reports {
             .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
-        self.changed(community, moderators.into_keys().collect());
+        let told = moderators.into_keys().filter(|m| !holders.contains(m));
+        self.changed(community, told.collect());
         Ok(())
     }
 
     /// Open reports holding a copy for this device, in channels where its
-    /// member holds Manage Messages now, newest first.
+    /// member holds Manage Messages now, newest first, then if asked for
+    /// those closed: never one of a message this member's device sent.
     pub async fn list(
         &self,
         community: &CommunityService,
         session: &Session,
+        g: &pb::GetReports,
         now: u64,
     ) -> Result<pb::Reports, Failure> {
         let channels: Vec<i64> = community
@@ -240,19 +276,28 @@ impl Reports {
         if channels.is_empty() {
             return Ok(pb::Reports::default());
         }
+        let own = community.devices_ever(&session.identity).await;
         let rows = sqlx::query(
             "SELECT r.id, r.channel, r.message, r.created_at, c.sealed, m.sender_device, m.epoch,
-                    CASE WHEN m.sender_device = '' THEN m.envelope END
-             FROM report_copies c
-             JOIN reports r ON r.space = c.space AND r.id = c.report
+                    CASE WHEN m.sender_device = '' THEN m.envelope END, r.closed_at, r.closed_by
+             FROM (SELECT *, row_number() OVER (PARTITION BY closed_at IS NULL ORDER BY id DESC) AS n
+                   FROM reports r
+                   WHERE space = $1 AND channel = ANY($3) AND ($6 OR closed_at IS NULL)
+                     AND EXISTS (SELECT 1 FROM report_copies c
+                                 WHERE c.space = r.space AND c.report = r.id AND c.device = $2)) r
+             JOIN report_copies c ON c.space = r.space AND c.report = r.id AND c.device = $2
              JOIN messages m ON m.space = r.space AND m.id = r.message
-             WHERE c.space = $1 AND c.device = $2 AND r.channel = ANY($3)
-             ORDER BY r.id DESC LIMIT $4",
+             WHERE r.n <= CASE WHEN r.closed_at IS NULL THEN $4 ELSE $5 END
+               AND NOT (m.sender_device = ANY($7))
+             ORDER BY r.closed_at IS NOT NULL, r.id DESC",
         )
         .bind(i(community.space()))
         .bind(session.device.as_bytes().as_slice())
         .bind(&channels)
         .bind(MAX_LISTED)
+        .bind(MAX_LISTED_CLOSED)
+        .bind(g.closed)
+        .bind(&own)
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -278,13 +323,16 @@ impl Reports {
                     sender_device: r.get(5),
                     epoch: u(r.get(6)),
                     envelope: envelope.unwrap_or_default(),
+                    closed_at: r.get::<Option<i64>, _>(8).map_or(0, u),
+                    closed_by: r.get::<Option<Vec<u8>>, _>(9).unwrap_or_default(),
                 }
             })
             .collect();
         Ok(pb::Reports { reports })
     }
 
-    /// Closes a report for every moderator.
+    /// Closes a report for every moderator: by one who was given a copy,
+    /// and whose own message it isn't about.
     pub async fn close(
         &self,
         community: &CommunityService,
@@ -292,27 +340,45 @@ impl Reports {
         c: &pb::CloseReport,
         now: u64,
     ) -> Result<(), Failure> {
-        let channel: Option<i64> =
-            sqlx::query_scalar("SELECT channel FROM reports WHERE space = $1 AND id = $2")
-                .bind(i(community.space()))
-                .bind(i(c.id))
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(ServerError::from)?;
-        let channel = u(channel.ok_or_else(closed)?);
-        let moderators = community.moderators(channel, now).await;
-        if !moderators.contains_key(&session.identity) {
+        let own = community.devices_ever(&session.identity).await;
+        let row = sqlx::query(
+            "SELECT r.channel, m.sender_device = ANY($3),
+                    EXISTS (SELECT 1 FROM report_copies c
+                            WHERE c.space = r.space AND c.report = r.id AND c.device = ANY($3))
+             FROM reports r JOIN messages m ON m.space = r.space AND m.id = r.message
+             WHERE r.space = $1 AND r.id = $2 AND r.closed_at IS NULL",
+        )
+        .bind(i(community.space()))
+        .bind(i(c.id))
+        .bind(&own)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?
+        .ok_or_else(closed)?;
+        let moderators = community.moderators(u(row.get(0)), now).await;
+        let (wrote, given): (bool, bool) = (row.get(1), row.get(2));
+        if wrote || !given || !moderators.contains_key(&session.identity) {
             return Err(ApiError::not_permitted().into());
         }
-        let removed = sqlx::query("DELETE FROM reports WHERE space = $1 AND id = $2")
-            .bind(i(community.space()))
-            .bind(i(c.id))
-            .execute(&self.pool)
-            .await
-            .map_err(ServerError::from)?;
-        if removed.rows_affected() == 0 {
+        let done = sqlx::query(
+            "UPDATE reports SET closed_at = $3, closed_by = $4
+             WHERE space = $1 AND id = $2 AND closed_at IS NULL",
+        )
+        .bind(i(community.space()))
+        .bind(i(c.id))
+        .bind(i(now))
+        .bind(session.identity.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        if done.rows_affected() == 0 {
             return Err(closed().into());
         }
+        // What was kept for it of a message its sender deleted goes now.
+        let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
+        crate::delivery::clear_deleted(&mut conn, i(community.space()), 0)
+            .await
+            .map_err(ServerError::from)?;
         self.changed(community, moderators.into_keys().collect());
         Ok(())
     }
@@ -327,7 +393,39 @@ impl Reports {
     }
 }
 
-/// Removes open reports filed more than 30 days ago, in every space.
+/// Deletes the report keys of devices in none of `spaces`, a day after the
+/// device gave its key: one that joins gives it again when it next connects.
+pub async fn expire_keys(pool: &PgPool, spaces: &[&CommunityService]) -> Result<(), sqlx::Error> {
+    const OLD: &str = "updated_at < now() - interval '1 day'";
+    let old: Vec<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT device FROM report_keys WHERE {OLD}"
+    )))
+    .fetch_all(pool)
+    .await?;
+    let mut old: HashSet<Vec<u8>> = old.into_iter().collect();
+    for space in spaces {
+        if old.is_empty() {
+            return Ok(());
+        }
+        let old = &mut old;
+        space
+            .with_member_devices(|devices| async move {
+                for device in devices {
+                    old.remove(&device);
+                }
+            })
+            .await;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM report_keys WHERE {OLD} AND device = ANY($1)"
+    )))
+    .bind(old.into_iter().collect::<Vec<_>>())
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Removes reports filed more than 30 days ago, in every space.
 pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM reports WHERE created_at < $1")
         .bind(i(now).saturating_sub(KEPT_DAYS * 86_400))

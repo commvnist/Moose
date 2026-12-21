@@ -26,7 +26,7 @@ R3. **A passkey lock** where the browser gives a passkey's PRF output, alone or 
 - On a browser with PRF, "Passkey" is offered first; on start one passkey prompt unlocks; with a PIN beside it, "Use your PIN instead" opens with the PIN. In the desktop and Android apps, which have passkeys off, only the PIN is offered. A passkey that gives no PRF output is refused at setup with "This passkey can't lock this device. Use a PIN instead."
 
 R4. **Remote wipe** (optional): with it on, unlocking needs the home's share, which the home gives only for a device the account still lists, and after at most 10 wrong PINs never again (owner: option 3, "remote wipe").
-- A device removed from the account, or every other device after a key change, shows on its next start "This device's data can't be opened" and offers to erase it and sign in again; a copy of its profile taken before the removal opens nothing either.
+- A device removed from the account, or every other device after a key change, shows on its next start "This device's data can't be opened" and asks for the account's name: only once the home is seen to have that account does it offer to erase the device and sign in again, since after the home was put back to a backup the device may hold the only copy of the account; a copy of its profile taken before the removal opens nothing either.
 - The 10th wrong PIN with remote wipe on makes the data unopenable, counted since the lock was last set (a right PIN doesn't reset the count, or a copy's holder would get 9 guesses between each of the owner's unlocks); the 5th and later say how many tries are left, and an unlock after wrong tries says "N wrong tries were made on this device's lock since it was last opened" with the advice to remove the device if those weren't the owner's. While the home's count is 5 or more, every unlock also offers "Set the lock again", which stores a new share whose count starts at 0.
 
 R5. **Nothing is lost by changing the lock.** Turning it on, off, or from one way to another keeps the account and every kept message; a tab closed or a crash part way leaves the device opening as before or as after, never neither (engineering: a device's kept messages may be the only copy, record 0005 item 9).
@@ -36,7 +36,7 @@ R6. **Changes need the current unlock.** Turning the lock off, changing the PIN 
 
 R7. **Idle lock.** The lock applies again after a chosen time without input: 5 minutes, 15 minutes, 1 hour (default) or only when the app closes, but never during a call (owner: "wiped after a period of inactivity"). While locked the app connects nowhere, so calls don't ring and messages wait; the setting says so, which is why the default is an hour rather than minutes.
 
-R8. **A way back for a lost unlock.** A locked device offers "Forgot your PIN?" (or "Lost your passkey?", where no PIN is beside it): it erases this device's data and goes to sign-in, after a warning that kept messages, and a recovery key not yet saved, are lost (engineering: driver 5 of record 0007).
+R8. **A way back for a lost unlock.** A locked device offers "Forgot your PIN?" (or "Lost your passkey?", where no PIN is beside it): it asks for the account's name and, only once the home is seen to have that account, offers to erase this device's data and go to sign-in, after a warning that kept messages, and a recovery key not yet saved, are lost (engineering: driver 5 of record 0007).
 
 R9. **Off stays as today.** With no lock, the app opens with no prompt and its stored data keeps today's format until a lock is first turned on (driver 6).
 
@@ -82,9 +82,10 @@ In the `comvoip` database's `kv` store:
 | key | before any lock (today) | once a lock was first turned on |
 |---|---|---|
 | `key` | the non-extractable storage key | deleted once re-keying ends |
-| `account`, `signing-in` | sealed under `key` | deleted once re-keying ends |
+| `account`, `signing-in`, `desk` (the last place) | sealed under `key` | deleted once re-keying ends |
 | `lock` | absent | `{v: 1, generation, ways, idle, server?, stale?, rekeying?}`, in the clear |
-| `account@2`, `signing-in@2` | absent | sealed under `K` |
+| `account@2`, `signing-in@2`, `desk@2` | absent | sealed under `K` |
+| `drafts`, then `drafts@2` | what is written and not sent, messages on their way and those that failed to send included, with the identity that wrote it, sealed under `key` | sealed again under `K`, and the old one deleted, as the account is |
 | `lock-auths@2` | absent | each way's `auth` with that way's salt (a proof is used only for the way whose salt it carries), and the last failure count seen, sealed under `K` |
 
 - `ways`: a list of one or two of `{kind: "pin", salt, m, t, p, digits, wrap}` (`digits` true for a PIN, so the screen shows a number pad), `{kind: "passkey", credentialId, salt, wrap}`; or the single `{kind: "device", key, auth, wrap}`.
@@ -93,14 +94,15 @@ In the `comvoip` database's `kv` store:
 - A change with remote wipe on stores the new share first (`PUT` with `keep` naming the current one, so the home holds both), then writes the lock naming it, adding the current id to `stale` in the same transaction. Each id in `stale` is deleted at the home (`DELETE`) after the change and at every opening until the home answers 204, then dropped. A crash before the lock is written leaves the device on the current lock, its share kept; the new row is deleted by the device's next `PUT`. A crash after leaves the device on the new lock, with the old id in `stale` (R5).
 - `generation`: 16 random bytes, new each time `K` changes (only at the first lock); `rekeying`: the old storage key while re-keying is under way.
 - `idle`: minutes, or null for "when the app closes".
+- `drafts`: one record, changed at most about once a second while something is written, and at once when it is emptied. As a message is sent, arrives or fails, it changes in the same write as `account`, or before it: whenever the app ends, the words are in it. It is the one record tabs change together (read, changed and written under the Web Lock `comvoip-drafts`), where each tab writes its own `account` over the others'; so a message on its way is in both, with the tab that sends it. That tab holds the lock `comvoip-tab-{id}`: once nobody does, the message wasn't sent. A release from before it (0.6.0) leaves it alone: after a first lock set there it no longer opens, and after a sign-out there it stays, sealed, until a release that knows it starts.
 - The history database's `meta` store keeps the same `generation`.
 
 Re-keying, at the first lock only (the old key is non-extractable and can't be wrapped):
 1. Make `K` and the wrap; with remote wipe on, store the share at the home (`PUT`) and seal the wrap again under it.
 2. In one transaction: write `lock` with `rekeying` holding the old key and a new `generation`. Then write the history database's `generation`. From here every read tries `K`, then the old key.
-3. Seal `account` and `signing-in` again under `K` as `account@2`, `signing-in@2`.
+3. Seal `account`, `signing-in`, `desk` and `drafts` again under `K` as `account@2`, `signing-in@2`, `desk@2`, `drafts@2`.
 4. Seal every kept message again, 500 at a time: a batch is read, opened with the old key (rows that open under `K` are already done), sealed under `K`, and put back in a transaction that writes only rows still holding what was read.
-5. Delete `key`, `account`, `signing-in` and `rekeying`.
+5. Delete `key`, `account`, `signing-in`, `desk`, `drafts` and `rekeying`.
 
 A start that finds `rekeying` unlocks, writes the history database's `generation` again, and resumes at step 3; every step is safe to repeat. Every write of the account or of messages reads `generation` in its own transaction and aborts when it changed, so a tab opened before the change reloads (R10). A tab of a release from before this change writes `account` under the old key, which the new release ignores and deletes once a lock exists: its unsaved changes since the lock are lost, as after any reload, and the engine catches up from its servers.
 
@@ -108,7 +110,7 @@ A start that finds `rekeying` unlocks, writes the history database's `generation
 
 **Worker requests** (page to worker; `web/src/protocol.ts`):
 - `init` answers `{account: false}`, `{account: true}`, or `{locked: {pin?: {digits}, passkey?: {credentialId, salt}, remote?: home}}`. A device whose lock is `device` without remote wipe opens without asking, as today.
-- `unlock {pin} | {prf}` answers `{account: true, wrongTries, totalTries}` (`wrongTries`: those the home counted since this device last opened, and `totalTries`: the home's whole count, both 0 without remote wipe), or fails with code `WRONG` ("That PIN isn't right." and, with remote wipe, "N tries left" once 5 or fewer remain; the wrong try that uses the last one fails with `GONE` instead), `GONE` ("This device's data can't be opened. It was removed from your account, or too many wrong PINs were tried."), or `UNREACHABLE` ("Your home server, {home}, can't be reached, and this device needs it to unlock. Try again once you're online.").
+- `unlock {pin} | {prf}` answers `{account: true, wrongTries, totalTries}` (`wrongTries`: those the home counted since this device last opened, and `totalTries`: the home's whole count, both 0 without remote wipe), or fails with code `WRONG` ("That PIN isn't right." and, with remote wipe, "N tries left" once 5 or fewer remain; the wrong try that uses the last one fails with `GONE` instead), `GONE` ("This device's data can't be opened. It was removed from your account, too many wrong PINs were tried, or your server was put back to an older backup."), or `UNREACHABLE` ("Your home server, {home}, can't be reached, and this device needs it to unlock. Try again once you're online.").
 - `lockState` answers `{pin: boolean, passkey: {credentialId, salt} | null, remote, remoteOffered, idle}`; `remoteOffered` is false off the home's own site or signed out.
 - `lockSet {current: {pin} | {prf} | null, pin: {pin} | "keep" | null, passkey: {credentialId, salt, prf} | "keep" | null, remote}`: `current` is the R6 proof (null only when the lock is off); `"keep"` keeps that way's wrap; both null turns the lock off. Each `lockSet` with remote wipe on stores a new share and id at the home, so wraps a copy holds under the old share no longer open, and the failure count starts again. Fails with `WRONG`, `UNREACHABLE` as above, or `AUTH_MISSING` when a kept way's proof isn't known on this device (a lock set before S4 and never opened with that way since).
 - `lockIdle {idle}` changes the idle time alone; it needs no proof, since it only shortens or lengthens when the app locks next.
@@ -145,7 +147,7 @@ Not built. The app runs on its home's site, and its data belongs to that site's 
 | another tab of this release open | it reloads to the unlock screen | `generation` check on each write |
 | a tab of an older release open | its writes after the lock are ignored | `account@2` key |
 | home down, remote wipe on | "can't be reached" and no access, including kept messages | the setting's text; turning it off needs the home once, or erase |
-| forgotten PIN, lost passkey, 10 wrong tries since the lock was set, the owner's own typos included | "Forgot your PIN?" erases and signs in again; kept messages and an unsaved recovery key lost | R8's warning |
+| forgotten PIN, lost passkey, 10 wrong tries since the lock was set, the owner's own typos included | "Forgot your PIN?" erases, once the home is seen to have the account, and signs in again; kept messages and an unsaved recovery key lost | R8's warning |
 | session with no device (before S11a) | remote wipe can't be turned on: "Sign in again on this device to use remote wipe." | 400 `NOT_PERMITTED` |
 
 ### Threats (STRIDE)

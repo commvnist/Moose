@@ -3,7 +3,7 @@
 // virtual authenticator.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
@@ -12,6 +12,9 @@ import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
@@ -19,8 +22,8 @@ const DB = process.env.E2E_DB ?? "comvoip_e2e";
 
 /// A browser profile with a platform passkey authenticator, with or
 /// without the PRF extension.
-async function person(browser: Browser, prf = true): Promise<{ context: BrowserContext; page: Page }> {
-  const context = await browser.newContext();
+async function person(browser: Browser, prf = true, phone = false): Promise<{ context: BrowserContext; page: Page }> {
+  const context = await browser.newContext(phone ? { viewport: { width: 1280, height: 720 }, isMobile: true, hasTouch: true } : {});
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
@@ -37,6 +40,38 @@ async function person(browser: Browser, prf = true): Promise<{ context: BrowserC
     },
   });
   return { context, page };
+}
+
+/// Presses the button that goes ahead, in the question the page asks.
+async function agree(page: Page) {
+  await page.getByRole("alertdialog").locator(".actions > button").last().click();
+}
+
+/// Opens the page's own settings at `section`.
+async function settingsOf(page: Page, section: string): Promise<Locator> {
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await page.getByRole("button", { name: "Settings", exact: true }).click({ timeout: 30_000 });
+  await dialog.getByRole("button", { name: section, exact: true }).click();
+  return dialog.getByRole("region", { name: section, exact: true });
+}
+
+/// Closes the settings that `settingsOf` opened.
+async function closeSettings(page: Page) {
+  await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Close" }).click();
+}
+
+/// Waits until a dialog just closed has taken its entry out of the page's
+/// history: a reload in the same moment would be called off.
+async function dialogGone(page: Page) {
+  await page.waitForFunction(() => !(history.state as { layers?: number } | null)?.layers);
+}
+
+/// Deletes `row`, the person's own message on `page`, for everyone.
+async function takeBack(page: Page, row: Locator) {
+  await row.hover();
+  await row.getByRole("button", { name: "Delete message" }).click();
+  await page.getByRole("button", { name: "Delete for everyone" }).click();
+  await agree(page);
 }
 
 function databaseUrl(db: string): string {
@@ -61,10 +96,9 @@ function sql(statement: string): string {
   return execFileSync("psql", [databaseUrl(DB), "-tAc", statement]).toString();
 }
 
-/// Uses up this machine's sign-in allowance on the server at `port` (the
-/// second server's unless named), as a flood of bare sign-in requests
-/// would.
-async function exhaustSignIns(port = PORT_B) {
+/// Uses up this machine's sign-in allowance on the server at `port`, as a
+/// flood of bare sign-in requests would.
+async function exhaustSignIns(port: number) {
   const url = `ws://127.0.0.1:${port}/v1/gateway`;
   // Until the server refuses one for its rate (close code 1013), in
   // batches: a network may have only 16 sockets signing in at once, and
@@ -88,6 +122,68 @@ async function exhaustSignIns(port = PORT_B) {
     if (closes.includes(1013)) return;
   }
   throw new Error("the server never refused a sign-in for its rate");
+}
+
+/// Whether the server at `port` refused a bare sign-in for its rate (close
+/// code 1013), rather than taking one from this machine's allowance.
+function signInRefused(port: number): Promise<boolean> {
+  return new Promise((done) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/gateway`);
+    ws.binaryType = "arraybuffer";
+    // ClientFrame { request_id: 1, auth: {} }
+    ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
+    ws.onclose = (event) => done(event.code === 1013);
+    setTimeout(() => ws.close(), 5_000);
+  });
+}
+
+/// Sign-ins the engine worker of `cuttable` holds, by page.
+const holds = new Map<Page | BrowserContext, string>();
+type Holding = { __gateway: { hold: string | null; held: unknown[]; pass(): void } };
+
+/// Runs `during` while the server at `port` refuses `page`'s sign-ins for
+/// their rate. The page's engine worker (`cuttable`) holds each of them
+/// until a sign-in of the test's own has just taken the last of this
+/// machine's allowance, which grows back by one in half a second: the
+/// page's comes with none left, however slowly anything runs.
+async function whileSignInsAreRefused(page: Page, port: number, during: () => Promise<void>) {
+  const hold = `:${port}/`;
+  holds.set(page, hold);
+  const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()));
+  // A worker served before `cuttable` has no gateway to hold; `during`
+  // then reloads the page into one that reads the hold as it starts.
+  await engine()?.evaluate((h) => {
+    const gateway = (globalThis as Partial<Holding>).__gateway;
+    if (gateway) gateway.hold = h;
+  }, hold);
+  let over = false;
+  const passing = (async () => {
+    while (!over) {
+      const worker = engine();
+      const held = await worker?.evaluate(() => (globalThis as unknown as Holding).__gateway.held.length).catch(() => 0);
+      if (!worker || !held) {
+        await new Promise((wait) => setTimeout(wait, 50));
+        continue;
+      }
+      await exhaustSignIns(port);
+      while (await signInRefused(port));
+      await worker.evaluate(() => (globalThis as unknown as Holding).__gateway.pass()).catch(() => {});
+    }
+  })();
+  try {
+    await during();
+  } finally {
+    over = true;
+    await passing;
+    holds.delete(page);
+    await engine()
+      ?.evaluate(() => {
+        const gateway = (globalThis as unknown as Holding).__gateway;
+        gateway.hold = null;
+        gateway.pass();
+      })
+      .catch(() => {});
+  }
 }
 
 /// The version of an account's sealed server list on the first server:
@@ -131,10 +227,41 @@ async function screen(page: Page, name: string) {
     const { violations } = await new AxeBuilder({ page })
       .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
       .analyze();
+    // The rule for it speaks only of a list that happens to scroll now.
+    const shut = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>("[role=log]")]
+        .filter((log) => log.checkVisibility() && ![log, ...log.querySelectorAll<HTMLElement>("*")].some((e) => e.tabIndex >= 0 && e.checkVisibility()))
+        .map((log) => log.ariaLabel),
+    );
+    expect.soft(shut, `lists in ${name} the keyboard can't reach`).toEqual([]);
     const found = violations.map((v) => `${v.id}: ${v.help} at ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
     expect.soft(found, `accessibility of ${name} (${colorScheme})`).toEqual([]);
   }
   await page.emulateMedia({ colorScheme: null });
+}
+
+/// The `screen` check at two phones' widths, and that everything in `part`
+/// of the page fits them: nothing sticks out of the screen, and no button
+/// cuts its words.
+async function phones(page: Page, part: Locator, name: string) {
+  for (const [width, height] of [
+    [360, 740],
+    [412, 915],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await expect(part).toBeVisible();
+    const wide = await part.evaluate((root) =>
+      [root, ...root.querySelectorAll("*")]
+        .filter((e) => {
+          const box = e.getBoundingClientRect();
+          return box.left < -0.5 || box.right > innerWidth + 0.5 || (e.matches("button") && e.scrollWidth > e.clientWidth);
+        })
+        .map((e) => `${e.tagName} ${e.textContent?.slice(0, 60)}`),
+    );
+    expect.soft(wide, `${name} at ${width}`).toEqual([]);
+    await screen(page, `${name}-${width}`);
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
 }
 
 /// Keeps a message with `text` on `page`'s device as an app that knows
@@ -239,6 +366,12 @@ function indexedWords(page: Page): Promise<string[]> {
 
 function log(page: Page) {
   return page.getByRole("log", { name: "Messages in general" });
+}
+
+/// Does `what` to a message: its buttons are there while it is pointed at.
+async function act(message: Locator, what: string) {
+  await message.hover();
+  await message.getByRole("button", { name: what, exact: true }).click();
 }
 
 /// Keeps the page's peer connections, so a test can read what its
@@ -361,10 +494,13 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// `__gateway.mute` is set, the server is heard but nothing sent reaches it.
 /// Connections whose address holds one of the strings in `self.__away`,
 /// set before it runs, never open. The worker's clock runs
-/// `__gateway.skew` milliseconds off.
+/// `__gateway.skew` milliseconds off. While `__gateway.hold` is set, the
+/// first frame of each connection whose address holds it, its sign-in,
+/// waits in `held` for `pass()`; it starts as `self.__hold`.
 const GATEWAY_CUT = `(() => {
   const Original = WebSocket;
   const sockets = new Set();
+  const begun = new WeakSet();
   const now = Date.now.bind(Date);
   Date.now = () => now() + self.__gateway.skew;
   self.__gateway = {
@@ -375,6 +511,13 @@ const GATEWAY_CUT = `(() => {
     /// Connections opened since mark() whose sends mute dropped.
     dropped: new Set(),
     old: new Set(),
+    hold: self.__hold,
+    held: [],
+    pass() {
+      const held = this.held;
+      this.held = [];
+      for (const [socket, data] of held) if (socket.readyState === 1) Original.prototype.send.call(socket, data);
+    },
     mark() {
       this.old = new Set(sockets);
       this.dropped.clear();
@@ -397,6 +540,11 @@ const GATEWAY_CUT = `(() => {
       });
     }
     send(data) {
+      if (sockets.has(this) && !begun.has(this)) {
+        begun.add(this);
+        const hold = self.__gateway.hold;
+        if (hold && this.url.includes(hold)) return void self.__gateway.held.push([this, data]);
+      }
       if (sockets.has(this) && self.__gateway.mute && !self.__gateway.old.has(this)) self.__gateway.dropped.add(this);
       if (sockets.has(this) && (self.__gateway.cut || self.__gateway.mute)) return;
       super.send(data);
@@ -434,7 +582,7 @@ async function cuttable(page: Page | BrowserContext, away: string[] = []) {
     await route.fulfill({
       status: response.status(),
       headers,
-      body: `self.__away = ${JSON.stringify(away)};` + GATEWAY_CUT + (await response.text()),
+      body: `self.__away = ${JSON.stringify(away)}; self.__hold = ${JSON.stringify(holds.get(page) ?? null)};` + GATEWAY_CUT + (await response.text()),
     });
   });
 }
@@ -465,6 +613,54 @@ function kept(page: Page) {
       }),
   );
 }
+
+/// The size of the sealed record of what was written in the page's browser
+/// and not sent, 0 for none: it grows as a message is added.
+function writtenBytes(page: Page) {
+  return page.evaluate(
+    () =>
+      new Promise<number>((done, fail) => {
+        const request = indexedDB.open("comvoip");
+        request.onerror = () => fail(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const record = db.transaction("kv").objectStore("kv").get("drafts");
+          record.onsuccess = () => {
+            db.close();
+            done((record.result as { data: ArrayBuffer } | undefined)?.data.byteLength ?? 0);
+          };
+          record.onerror = () => fail(record.error);
+        };
+      }),
+  );
+}
+
+/// Keeps anything from being written to `store` of the page's database
+/// `name` until `letGo`, or until the page ends.
+function holdShut(page: Page, name: string, store: string) {
+  return page.evaluate(
+    ([name, store]) =>
+      new Promise<void>((held, fail) => {
+        const request = indexedDB.open(name);
+        request.onerror = () => fail(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const records = db.transaction(store, "readwrite").objectStore(store);
+          let shut = true;
+          Object.assign(globalThis, { __letGo: () => (shut = false) });
+          const hold = () => {
+            held();
+            if (shut) records.count().onsuccess = hold;
+            else db.close();
+          };
+          records.count().onsuccess = hold;
+        };
+      }),
+    [name, store],
+  );
+}
+
+const letGo = (page: Page) => page.evaluate(() => void (globalThis as unknown as { __letGo: () => void }).__letGo());
 
 /// How many messages the page's browser keeps (sealed) for `where`: a
 /// community's host, or a conversation's key; for every place without it.
@@ -536,6 +732,19 @@ function stop(server: ChildProcess, signal: NodeJS.Signals = "SIGTERM") {
     server.once("exit", () => done());
     server.kill(signal);
   });
+}
+
+/// Serves the app's own files to the page while its server is stopped, as
+/// the service worker does, which these tests run without.
+function serveAppAlone(page: Page, origin: string) {
+  return page.context().route(
+    (url) => url.origin === origin,
+    (route) => {
+      const { pathname } = new URL(route.request().url());
+      const file = `dist${pathname === "/" ? "/index.html" : pathname}`;
+      return existsSync(file) ? route.fulfill({ path: file }) : route.abort("connectionrefused");
+    },
+  );
 }
 
 /// The document a server at `origin` serves for `name`, as base64, or the
@@ -614,20 +823,32 @@ test.describe.serial("a community from its setup link", () => {
     expect(new URL(owner.url()).pathname).toBe("/");
     await expect(owner.getByText("Save your recovery key")).toBeVisible();
 
-    // "Later" puts the offer off until the next visit.
-    const check = owner.getByRole("region", { name: "Server check" });
-    await check.getByRole("button", { name: "Later" }).click();
-    await expect(check).toHaveCount(0);
+    // "Later" puts what is left to do off for a week, across visits.
+    const setup = owner.getByRole("region", { name: "Finish setting up" });
+    await expect(setup).toContainText("1 of 3");
+    await setup.getByRole("button", { name: "Later" }).click();
+    await expect(setup).toHaveCount(0);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(check).toBeVisible();
+    await expect(setup).toHaveCount(0);
+    await owner.evaluate(() => {
+      const kept = JSON.parse(localStorage.getItem("comvoip.setup")!);
+      localStorage.setItem("comvoip.setup", JSON.stringify({ ...kept, until: Date.now() - 1 }));
+    });
+    await owner.reload();
+    await setup.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "I've saved it" }).click();
+    await expect(setup).toContainText("2 of 3");
 
     // The owner checks that calls reach the server, with no microphone.
-    // Leaving the test call part way tests nothing.
+    // Closing it part way tests nothing and leaves no call behind.
+    const check = owner.getByRole("dialog", { name: "Test a call" });
     await mediaBlocked(true);
+    await setup.getByRole("button", { name: "Test a call" }).click();
     await check.getByRole("button", { name: "Test a call" }).click();
-    await owner.getByRole("button", { name: "Leave call" }).click();
-    await expect(check.getByRole("button", { name: "Test a call" })).toBeEnabled();
+    await check.getByRole("button", { name: "Close" }).click();
+    await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
+    await setup.getByRole("button", { name: "Test a call" }).click();
     await expect(check.getByRole("alert")).toHaveCount(0);
     // The call server is down: the owner is told it doesn't answer.
     signalBlocked = true;
@@ -636,23 +857,34 @@ test.describe.serial("a community from its setup link", () => {
     signalBlocked = false;
     // Its media ports are blocked: the owner is told which to open.
     await check.getByRole("button", { name: "Try again" }).click();
-    await expect(check.getByRole("alert")).toContainText("allow TCP port 7881 and UDP port 7882", { timeout: 30_000 });
+    await expect(check.getByRole("alert")).toContainText("Allow TCP port 7881 and UDP port 7882", { timeout: 30_000 });
     await mediaBlocked(false);
     await check.getByRole("button", { name: "Try again" }).click();
     await expect(check.getByRole("status")).toHaveText("Calls work on this server.", { timeout: 30_000 });
     await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
     await check.getByRole("button", { name: "Done" }).click();
-    await expect(check).toHaveCount(0);
+    // What is left until someone joins.
+    await expect(setup).toContainText("Nobody else is here yet");
+    await dialogGone(owner);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(check).toHaveCount(0);
+    await expect(setup.getByRole("button")).toHaveText(["Later", "Invite…"]);
 
     await owner.getByRole("button", { name: "Invite people" }).click();
     invite = await owner.getByLabel("Community invite link").inputValue();
     await screen(owner, "1a-invite");
+    // A browser that doesn't allow copying: the button doesn't say it
+    // copied, and the link is there to copy by hand.
+    await owner.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new DOMException("Write permission denied.", "NotAllowedError"));
+    });
+    const inviting = owner.getByRole("dialog");
+    await inviting.getByRole("button", { name: "Copy", exact: true }).first().click();
+    await expect(inviting.getByRole("alert")).toHaveText("The browser didn't allow copying. Select the link above and copy it.");
+    await expect(inviting.getByRole("button", { name: "Copied" })).toHaveCount(0);
     // The link names the community's root, so no server can pass off
     // another community as this one.
-    expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#[\\w-]+\\.[\\w-]{43}$`));
+    expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#[\\w-]+\\.[\\w-]{43}\\.[\\w-]{43}$`));
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(log(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
     await send(owner, "the club starts here");
@@ -695,7 +927,7 @@ test.describe.serial("a community from its setup link", () => {
     // What was said before she joined reaches her too.
     await expect(log(erin).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
     // Only the person who set the server up is offered the test call.
-    await expect(erin.getByRole("region", { name: "Server check" })).toHaveCount(0);
+    await expect(erin.getByText("Check that people can call each other here.")).toHaveCount(0);
     await send(erin, "hello from Erin");
     await expect(log(erin).getByText("hello from Erin")).toBeVisible({ timeout: 60_000 });
     await expect(erin.locator(".message.pending")).toHaveCount(0);
@@ -752,11 +984,12 @@ test.describe.serial("a community from its setup link", () => {
     // Sounds are this device's own setting, kept across the reload below.
     const settings = erin.getByRole("dialog", { name: "Settings" });
     const effects = settings.getByRole("checkbox", { name: /Sound effects/ });
-    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(erin, "Notifications");
     await expect(effects).toBeChecked();
     await screen(erin, "3c-settings");
     await effects.uncheck();
     await settings.getByRole("button", { name: "Close" }).click();
+    await dialogGone(erin);
 
     // After a reload the device picks up where it was: same identity,
     // history from the server, and it can still send.
@@ -766,7 +999,7 @@ test.describe.serial("a community from its setup link", () => {
     await send(erin, "back after a reload");
     await expect(log(owner).getByText("back after a reload")).toBeVisible({ timeout: 30_000 });
     await expect(erin.getByRole("heading", { name: "Book club" })).toBeVisible();
-    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(erin, "Notifications");
     await expect(effects).not.toBeChecked();
     await settings.getByRole("button", { name: "Close" }).click();
   });
@@ -825,11 +1058,12 @@ test.describe.serial("a community from its setup link", () => {
     chooser = owner.waitForEvent("filechooser");
     await owner.getByRole("button", { name: "Attach files" }).click();
     await (await chooser).setFiles({ name: "broken.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(10) });
+    await expect(chips.getByText("broken.bin")).toBeVisible();
     await box.fill("with the broken file");
     await box.press("Enter");
     await expect(owner.getByRole("button", { name: "Sending after upload…" })).toBeDisabled();
     fail();
-    await expect(owner.getByText(/^broken\.bin: The upload failed/)).toBeVisible({ timeout: 30_000 });
+    await expect(owner.getByText(/^broken\.bin: The server can't be reached/)).toBeVisible({ timeout: 30_000 });
     await expect(chips).toHaveCount(0);
     await expect(box).toHaveValue("with the broken file");
     await expect(owner.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
@@ -840,10 +1074,11 @@ test.describe.serial("a community from its setup link", () => {
     chooser = owner.waitForEvent("filechooser");
     await owner.getByRole("button", { name: "Attach files" }).click();
     await (await chooser).setFiles({ name: "notes.html", mimeType: "text/html", buffer: notes });
-    await expect(chips.getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    await expect(chips.getByText("notes.html")).toBeVisible();
+    await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
     await send(owner, "the notes");
 
-    const image = log(erin).getByRole("img", { name: "cover.png" });
+    const image = log(erin).getByRole("button", { name: "Open cover.png" }).locator("img");
     await expect(image).toBeVisible({ timeout: 30_000 });
     // The page's security policy keeps it from fetching its own object
     // URLs, so the image is read back by its pixels: red, then blue.
@@ -894,12 +1129,44 @@ test.describe.serial("a community from its setup link", () => {
     await card.getByRole("button", { name: "Download" }).click();
     await expect(card.getByText("This file couldn't be opened.")).toBeVisible();
 
+    // A file still being read when Enter is pressed goes with the words:
+    // the picture's size is held back, so the worker hasn't heard of it.
+    await owner.evaluate(() => {
+      const g = globalThis as { releasePictures?: () => void };
+      const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
+      const held: [HTMLImageElement, string][] = [];
+      Object.defineProperty(HTMLImageElement.prototype, "src", {
+        configurable: true,
+        get: src.get,
+        set(this: HTMLImageElement, url: string) {
+          if (url.startsWith("blob:")) held.push([this, url]);
+          else src.set!.call(this, url);
+        },
+      });
+      g.releasePictures = () => {
+        Object.defineProperty(HTMLImageElement.prototype, "src", src);
+        for (const [img, url] of held.splice(0)) img.src = url;
+      };
+    });
+    chooser = owner.waitForEvent("filechooser");
+    await owner.getByRole("button", { name: "Attach files" }).click();
+    await (await chooser).setFiles({ name: "late.png", mimeType: "image/png", buffer: png });
+    await box.fill("with the late picture");
+    await box.press("Enter");
+    await expect(owner.getByRole("button", { name: "Sending after upload…" })).toBeDisabled();
+    await expect(box).toHaveValue("with the late picture");
+    await owner.evaluate(() => (globalThis as { releasePictures?: () => void }).releasePictures!());
+    await expect(chips).toHaveCount(0, { timeout: 30_000 });
+    const late = log(erin).getByRole("article").filter({ hasText: "with the late picture" });
+    await expect(late.getByRole("button", { name: "Open late.png" })).toBeVisible({ timeout: 30_000 });
+
   });
 
   test("members reply to, react to and edit messages, formatted and with their own emoji, all sealed", async () => {
     // Erin's own emoji: redrawn small on her device, carried in each message.
-    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(erin, "Emoji");
     const settings = erin.getByRole("dialog", { name: "Settings" });
+    await settings.getByRole("button", { name: "Add emoji…" }).click();
     await settings.getByLabel("Emoji name").fill("wave");
     await settings.getByLabel("Emoji image").setInputFiles({
       name: "wave.png",
@@ -909,7 +1176,7 @@ test.describe.serial("a community from its setup link", () => {
         "base64",
       ),
     });
-    await settings.getByRole("button", { name: "Add emoji" }).click();
+    await settings.getByRole("button", { name: "Add emoji", exact: true }).click();
     await expect(settings.getByRole("list", { name: "Your custom emoji" }).getByText(":wave:")).toBeVisible();
     await settings.getByRole("button", { name: "Close" }).click();
 
@@ -930,7 +1197,7 @@ test.describe.serial("a community from its setup link", () => {
     // A reaction, and another member's on top of it.
     await reply.hover();
     await reply.getByRole("button", { name: "Add reaction" }).click();
-    await owner.getByRole("dialog", { name: "Reaction" }).getByRole("button", { name: "🎉" }).click();
+    await owner.getByRole("dialog", { name: "Reaction" }).getByRole("button", { name: "party popper" }).click();
     const party = log(erin).getByRole("button", { name: /^🎉, 1 reaction from Ada/ });
     await expect(party).toBeVisible({ timeout: 30_000 });
     await party.click();
@@ -956,9 +1223,10 @@ test.describe.serial("a community from its setup link", () => {
     // The up arrow edits one's newest message; readers see the new text.
     const box = owner.getByRole("textbox", { name: "Message #general" });
     await box.press("ArrowUp");
-    await expect(box).toHaveValue("is **anyone** reading the _first_ chapter?");
-    await box.fill("is anyone reading the second chapter?");
-    await box.press("Enter");
+    const editing = owner.getByRole("textbox", { name: "Edit your message" });
+    await expect(editing).toHaveValue("is **anyone** reading the _first_ chapter?");
+    await editing.fill("is anyone reading the second chapter?");
+    await editing.press("Enter");
     const edited = log(erin).locator(".message .text", { hasText: "is anyone reading the second chapter?" });
     await expect(edited).toBeVisible({ timeout: 30_000 });
     await expect(edited.getByText("(edited)")).toBeVisible();
@@ -968,7 +1236,7 @@ test.describe.serial("a community from its setup link", () => {
     // by the words the edit took out; picking it shows it.
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("first");
-    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await expect(search.getByRole("status")).toContainText("Nothing found here since");
     await find("chapter");
     await expect(matches).toHaveCount(1);
     await expect(matches.first()).toContainText("second chapter");
@@ -999,7 +1267,9 @@ test.describe.serial("a community from its setup link", () => {
     const { page } = await person(browser);
     await page.goto(`${ORIGIN}/invite#AAAAAAAAAAAAAAAAAAAAAA`);
     await expect(page.getByRole("heading", { name: "This invite doesn't work" })).toBeVisible();
-    await expect(page.getByText("Ask whoever sent it for a new link.")).toBeVisible();
+    // The server's reason says what to do, once.
+    await expect(page.getByText("This invite doesn't exist. Check the link, or ask for a new one.")).toBeVisible();
+    await expect(page.getByText("Ask whoever sent it for a new link.")).toHaveCount(0);
     await screen(page, "4a-wrong-invite");
   });
 
@@ -1020,7 +1290,7 @@ test.describe.serial("a community from its setup link", () => {
     await send(owner, "the reading list is up");
     const listed = log(owner).locator(".message", { hasText: "the reading list is up" });
     await expect(listed).toBeVisible({ timeout: 30_000 });
-    await listed.getByRole("button", { name: "Pin message" }).click();
+    await act(listed, "Pin message");
     await expect(erin.getByRole("button", { name: "Pinned messages 1" })).toBeVisible({ timeout: 30_000 });
     await erin.getByRole("button", { name: "Pinned messages 1" }).click();
     const pins = erin.getByRole("dialog", { name: "Pinned in #general" });
@@ -1030,7 +1300,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // Erin replies in its thread: the reply shows there, and the channel
     // shows only how many replies it has.
-    await log(erin).locator(".message", { hasText: "the reading list is up" }).getByRole("button", { name: "Reply in thread" }).click();
+    await act(log(erin).locator(".message", { hasText: "the reading list is up" }), "Reply in thread");
     const reply = erin.getByRole("textbox", { name: "Reply in thread" });
     await reply.fill("can we add a mystery?");
     await reply.press("Enter");
@@ -1100,7 +1370,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Create channel" }).last().click();
     await owner.getByRole("button", { name: "Edit #chess" }).click();
     await owner.getByRole("combobox", { name: "Category" }).selectOption({ label: "Projects" });
-    await owner.getByRole("button", { name: "Save changes" }).click();
+    await owner.getByRole("button", { name: "Save" }).click();
     await screen(owner, "4c-channel");
     await owner.getByRole("button", { name: "Close" }).click();
     const projects = (page: Page) =>
@@ -1108,7 +1378,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(projects(erin).getByRole("button", { name: "chess", exact: true })).toBeVisible({ timeout: 30_000 });
     await owner.getByRole("button", { name: "Edit General" }).click();
     await owner.getByLabel("Channel name").fill("Lounge");
-    await owner.getByRole("button", { name: "Save changes" }).click();
+    await owner.getByRole("button", { name: "Save" }).click();
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "Join Lounge", exact: true })).toBeVisible({ timeout: 30_000 });
 
@@ -1123,18 +1393,19 @@ test.describe.serial("a community from its setup link", () => {
     // A moderator's deletion reaches everyone.
     await send(erin, "delete me");
     await expect(log(owner).getByText("delete me")).toBeVisible({ timeout: 30_000 });
-    owner.once("dialog", (d) => d.accept());
-    await log(owner).locator(".message", { hasText: "delete me" }).getByRole("button", { name: "Delete message" }).click();
+    await act(log(owner).locator(".message", { hasText: "delete me" }), "Delete message");
+    await agree(owner);
     await expect(log(erin).getByText("delete me")).toHaveCount(0, { timeout: 30_000 });
     await expect(log(erin).getByText("hello from Erin")).toBeVisible();
 
     // A role that may kick, given to Erin.
     await owner.getByRole("button", { name: "Community settings" }).click();
-    await owner.getByRole("tab", { name: "Roles" }).click();
+    await owner.getByRole("button", { name: "Roles", exact: true }).click();
+    await owner.getByRole("button", { name: "New role…" }).click();
     await owner.getByLabel("New role name").fill("Moderator");
     await owner.getByRole("button", { name: "Create", exact: true }).click();
     await owner.getByRole("button", { name: "Moderator" }).click();
-    await owner.getByRole("checkbox", { name: "Kick Members" }).check();
+    await owner.getByRole("checkbox", { name: "Remove members" }).check();
     await screen(owner, "5-roles");
     await owner.getByRole("button", { name: "Close" }).click();
     const members = owner.getByRole("complementary", { name: "Members" });
@@ -1147,12 +1418,11 @@ test.describe.serial("a community from its setup link", () => {
 
     // Private: Erin loses the channel, then gets it back through her role.
     await owner.getByRole("button", { name: "Edit #road-map" }).click();
-    await owner.getByRole("tab", { name: "Permissions" }).click();
+    await owner.getByRole("button", { name: "Permissions", exact: true }).click();
     await owner.getByRole("checkbox", { name: /Private channel/ }).check();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toHaveCount(0, { timeout: 30_000 });
-    await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
+    await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
     await owner.getByRole("button", { name: "Add", exact: true }).click();
-    await owner.getByRole("radiogroup", { name: "View Channel for Moderator" }).getByText("Allow").click();
     await screen(owner, "6-channel-permissions");
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toBeVisible({ timeout: 30_000 });
@@ -1164,10 +1434,11 @@ test.describe.serial("a community from its setup link", () => {
     // A role's own deny hides the channel from its members, and the list
     // leaves them out.
     await owner.getByRole("button", { name: "Edit #chess" }).click();
-    await owner.getByRole("tab", { name: "Permissions" }).click();
-    await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
+    await owner.getByRole("button", { name: "Permissions", exact: true }).click();
+    await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
     await owner.getByRole("button", { name: "Add", exact: true }).click();
-    await owner.getByRole("radiogroup", { name: "View Channel for Moderator" }).getByText("Deny").click();
+    await owner.getByRole("button", { name: "Permissions of Moderator" }).click();
+    await owner.getByRole("radiogroup", { name: "View channels for Moderator" }).getByText("Deny").click();
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "chess", exact: true })).toHaveCount(0, { timeout: 30_000 });
     await nav.getByRole("button", { name: "chess", exact: true }).click();
@@ -1176,25 +1447,25 @@ test.describe.serial("a community from its setup link", () => {
 
     // Erin may kick now, but not the owner.
     await erin.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Ada/ }).click();
-    await expect(erin.getByRole("button", { name: "Kick" })).toHaveCount(0);
+    await expect(erin.getByRole("button", { name: "Remove…" })).toHaveCount(0);
     await erin.getByRole("button", { name: "Close" }).click();
 
     // The owner removes the second Erin.
     await members.locator('button[title^="erin"]:not([title="erin@localhost"])').click();
-    owner.once("dialog", (d) => d.accept());
-    await owner.getByRole("button", { name: "Kick" }).click();
+    await owner.getByRole("button", { name: "Remove…" }).click();
+    await owner.getByRole("dialog", { name: /^Remove or ban/ }).getByRole("button", { name: "Remove", exact: true }).click();
     await expect(members.locator("button.member")).toHaveCount(2, { timeout: 30_000 });
     await expect(sam.getByRole("heading", { name: "You're no longer in Book club" })).toBeVisible({ timeout: 30_000 });
 
     // Each change is in the audit log, by whom it was made.
     await owner.getByRole("button", { name: "Community settings" }).click();
-    await owner.getByRole("tab", { name: "Audit log" }).click();
+    await owner.getByRole("button", { name: "Audit log", exact: true }).click();
     const audit = owner.getByRole("list", { name: "Audit log" });
-    await expect(audit).toContainText("Ada created a category");
-    await expect(audit).toContainText("Ada created a role");
-    await expect(audit).toContainText("Ada changed the roles of Erin");
-    await expect(audit).toContainText("Ada changed a channel's permissions");
-    await expect(audit).toContainText("Ada kicked Erin");
+    await expect(audit).toContainText("Ada made the category ");
+    await expect(audit).toContainText("Ada made the role ");
+    await expect(audit).toContainText("Ada gave Erin the role ");
+    await expect(audit).toContainText(/Ada in #.+, for .+: (allowed|denied)/);
+    await expect(audit).toContainText("Ada removed Erin");
     await expect(audit).toContainText("Ada deleted a message");
     await screen(owner, "7-audit");
     await owner.getByRole("button", { name: "Close" }).click();
@@ -1239,8 +1510,9 @@ test.describe.serial("a community from its setup link", () => {
     await ownerNav.getByRole("button", { name: "general", exact: true }).click();
 
     // Cy leaves again, so the community is as the later tests expect.
-    cy.once("dialog", (d) => d.accept());
+    await cy.getByRole("button", { name: "Community settings" }).click();
     await cy.getByRole("button", { name: "Leave Book club" }).click();
+    await agree(cy);
     await expect(
       owner.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Cy/ }),
     ).toHaveCount(0, { timeout: 30_000 });
@@ -1265,9 +1537,10 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(owner).locator(".message", { hasText: "for the notes" })).not.toHaveClass(/\bmentioned\b/);
     // Editing it shows the name, not its token, and keeps the mention.
     await box.press("ArrowUp");
-    await expect(box).toHaveValue("thanks @Erin for the notes");
-    await box.fill("thanks @Erin for all the notes");
-    await box.press("Enter");
+    const editing = owner.getByRole("textbox", { name: "Edit your message" });
+    await expect(editing).toHaveValue("thanks @Erin for the notes");
+    await editing.fill("thanks @Erin for all the notes");
+    await editing.press("Enter");
     const edited = log(erin).locator(".message", { hasText: "for all the notes" });
     await expect(edited.locator(".mention")).toHaveText("@Erin", { timeout: 30_000 });
 
@@ -1303,12 +1576,55 @@ test.describe.serial("a community from its setup link", () => {
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
     await nav.getByRole("button", { name: "general", exact: true }).click();
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
+    await expect(log(erin).getByText("for all the notes")).toBeVisible();
+    // The device writes down where she is in a moment; nothing shows when.
+    await erin.waitForTimeout(500);
     await erin.reload();
     await expect(log(erin).getByText("for all the notes")).toBeVisible({ timeout: 30_000 });
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
     // Unread counts are in the navigation; a pin count shows in the header.
     await expect(erin.locator("nav .count")).toHaveCount(0);
     await ownerNav.getByRole("button", { name: "general", exact: true }).click();
+  });
+
+  test("a message the app was closed on before its server had it goes out when it opens again, once", async () => {
+    const box = erin.getByRole("textbox", { name: "Message #general" });
+    await box.fill("sent as the lid closed");
+    await gatewayOf(erin).evaluate(() => {
+      (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
+    });
+    const saved = () =>
+      erin.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((done) => {
+          const opening = indexedDB.open("comvoip");
+          opening.onsuccess = () => done(opening.result);
+        });
+        const store = db.transaction(db.objectStoreNames[0]!).objectStore(db.objectStoreNames[0]!);
+        const read = <T>(reading: IDBRequest<T>) => new Promise<T>((done) => (reading.onsuccess = () => done(reading.result)));
+        const [keys, all] = await Promise.all([read(store.getAllKeys()), read(store.getAll())]);
+        db.close();
+        const iv = (all[keys.indexOf("account")] as { iv: Uint8Array }).iv;
+        return { mark: iv.join(), beside: keys.some((k) => String(k).endsWith("-queued")) };
+      });
+    // Once what came before is saved, nothing but the message is left to
+    // save: it stays beside the saved state for a moment.
+    let last = "";
+    await expect
+      .poll(
+        async () => {
+          const before = last;
+          last = (await saved()).mark;
+          return last === before;
+        },
+        { intervals: [2_000], timeout: 30_000 },
+      )
+      .toBe(true);
+    await box.press("Enter");
+    await expect.poll(async () => (await saved()).beside, { intervals: [10], timeout: 10_000 }).toBe(true);
+    await erin.reload();
+    for (const page of [owner, erin]) {
+      await expect(log(page).locator(".message:not(.pending)", { hasText: "sent as the lid closed" })).toHaveCount(1, { timeout: 30_000 });
+    }
   });
 
   test("a mention notifies while the page isn't looked at, and nothing else does; push says why it is off", async () => {
@@ -1328,7 +1644,7 @@ test.describe.serial("a community from its setup link", () => {
       (globalThis as { Notification: unknown }).Notification = Recorded;
     });
     const shown = () => erin.evaluate(() => (globalThis as { shownNotifications?: unknown[] }).shownNotifications);
-    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(erin, "Notifications");
     const settings = erin.getByRole("dialog", { name: "Settings" });
     await settings.getByRole("checkbox", { name: /Show notifications/ }).check();
     // The tests run without the app's service worker: no pushes, and the
@@ -1391,7 +1707,7 @@ test.describe.serial("a community from its setup link", () => {
     );
     await owner.goto(goInvite);
     await expect(owner.getByRole("heading", { name: "Go club" })).toBeVisible();
-    await owner.getByRole("button", { name: "Already have a ComVOIP account?" }).click();
+    await owner.getByRole("button", { name: "Already have a Moose account?" }).click();
     await owner.getByLabel("Your address").fill("ada@localhost");
     await owner.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
@@ -1404,7 +1720,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(owner.getByRole("heading", { name: "Go club" })).toBeVisible();
 
     const rail = owner.getByRole("navigation", { name: "Servers" });
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "GC", ""]);
+    await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", "GC", ""]);
     await expect(log(owner).getByText("first stone")).toBeVisible({ timeout: 30_000 });
     await send(owner, "hello from another server");
     await expect(log(bea).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
@@ -1457,9 +1773,10 @@ test.describe.serial("a community from its setup link", () => {
     // the messages this browser kept of it go.
     const goClub = `${DOMAIN_B}:${PORT_B}`;
     expect(await keptMessages(owner, goClub)).toBeGreaterThan(0);
-    owner.once("dialog", (d) => d.accept());
+    await owner.getByRole("button", { name: "Community settings" }).click();
     await owner.getByRole("button", { name: "Leave Go club" }).click();
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""], { timeout: 30_000 });
+    await agree(owner);
+    await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""], { timeout: 30_000 });
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible();
     await expect(bea.getByRole("complementary", { name: "Members" }).locator('button[title="ada@localhost"]')).toHaveCount(0, {
       timeout: 30_000,
@@ -1469,13 +1786,13 @@ test.describe.serial("a community from its setup link", () => {
     expect(await keptMessages(owner)).toBeGreaterThan(0);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
+    await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
 
     // A session unused for 30 days lapses; the list then can't be saved,
     // and the app says so instead of failing quietly.
     sql(`UPDATE account_sessions SET expires_at = now() - interval '1 day' WHERE name = 'ada'`);
     await owner.reload();
-    await expect(owner.getByRole("status").filter({ hasText: "can't be saved to your account" })).toBeVisible({
+    await expect(owner.getByRole("region", { name: "You're signed out" })).toContainText("You're signed out on this device", {
       timeout: 30_000,
     });
   });
@@ -1493,12 +1810,12 @@ test.describe.serial("a community from its setup link", () => {
     await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
     await join.getByRole("button", { name: "Cancel" }).click();
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
+    await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
   });
 
   test("an invite whose community the server doesn't serve joins nothing", async () => {
     // The same server and code, naming another community's root.
-    const forged = goInvite.replace(/\.[\w-]+$/, `.${"A".repeat(43)}`);
+    const forged = goInvite.replace(/(#[\w-]+\.)[\w-]+/, `$1${"A".repeat(43)}`);
     expect(forged).not.toBe(goInvite);
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
@@ -1508,7 +1825,7 @@ test.describe.serial("a community from its setup link", () => {
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
     await join.getByRole("button", { name: "Cancel" }).click();
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
+    await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
   });
 
   for (const [what, root] of [
@@ -1516,7 +1833,7 @@ test.describe.serial("a community from its setup link", () => {
     // 43 characters, but the last one sets bits past the root's 32 bytes.
     ["with a mangled root", `${"A".repeat(42)}B`],
   ]) test(`an invite link ${what} says so, and the app still starts`, async () => {
-    const cut = goInvite.replace(/\.[\w-]+$/, `.${root}`);
+    const cut = goInvite.replace(/(#[\w-]+\.).+$/, `$1${root}`);
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(cut);
@@ -1525,23 +1842,30 @@ test.describe.serial("a community from its setup link", () => {
     await expect(join.getByRole("alert")).toContainText("That invite link is incomplete");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
     await join.getByRole("button", { name: "Cancel" }).click();
+    await dialogGone(owner);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
+    await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
   });
 
-  test("a server that refuses the sign-in says why, and nothing is kept", async () => {
+  test("a server that turns sign-ins away for their rate is tried again, and nothing is kept once cancelled", async () => {
+    await cuttable(owner);
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(goInvite);
     await owner.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
     await expect(join).toContainText("has 1 member");
-    await exhaustSignIns();
-    await join.getByRole("button", { name: "Join Go club" }).click();
-    await expect(join.getByRole("alert")).toContainText("Slow down", { timeout: 30_000 });
+    await whileSignInsAreRefused(owner, PORT_B, async () => {
+      await join.getByRole("button", { name: "Join Go club" }).click();
+      await expect(join.getByRole("status")).toContainText("Many people are joining from your network. Trying again…", {
+        timeout: 30_000,
+      });
+    });
     await join.getByRole("button", { name: "Cancel" }).click();
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
+    await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
   });
 
   test("two people on different servers become friends, then talk directly and in a group", async ({ browser }) => {
@@ -1673,7 +1997,22 @@ test.describe.serial("a community from its setup link", () => {
     await group.getByLabel("Group name").fill("Weekend plans");
     await group.getByLabel("Bea").check();
     await screen(erin, "11a-start-group");
+    // The home keeps the invite until Bea's app has stored what it says.
+    const invited = bea.context().waitForEvent("response", {
+      predicate: async (r) => r.url().endsWith("/v1/inbox") && r.ok() && ((await r.json()) as { items: unknown[] }).items.length > 0,
+      timeout: 60_000,
+    });
+    const taken: string[] = [];
+    bea.context().on("request", (r) => {
+      if (r.method() === "DELETE" && r.url().includes("/v1/inbox/")) taken.push(r.url());
+    });
+    await holdShut(bea, "comvoip", "kv");
     await group.getByRole("button", { name: "Start group" }).click();
+    await invited;
+    await bea.waitForTimeout(1500);
+    expect(taken).toEqual([]);
+    await letGo(bea);
+    await expect.poll(() => taken.length, { timeout: 30_000 }).toBeGreaterThan(0);
     await expect(group).toHaveCount(0, { timeout: 30_000 });
     const erinGroupBox = erin.getByRole("textbox", { name: "Message Weekend plans" });
     await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Say hello!")).toBeVisible({
@@ -1689,7 +2028,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // A refused join to the server hosting a conversation leaves the
     // conversation going.
-    const forged = goInvite.replace(/\.[\w-]+$/, `.${"A".repeat(43)}`);
+    const forged = goInvite.replace(/(#[\w-]+\.)[\w-]+/, `$1${"A".repeat(43)}`);
     await erinRail.getByRole("button", { name: "Add a server" }).click();
     await erin.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
     await erin.getByRole("button", { name: "Continue" }).click();
@@ -1862,10 +2201,11 @@ test.describe.serial("a community from its setup link", () => {
     const rail = bea2.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: /^Home/ }).click();
     await expect(bea2.getByRole("region", { name: "Your friends" })).toContainText("Erin", { timeout: 30_000 });
-    const devices = bea2.getByRole("region", { name: "Your devices" });
+    const devices = await settingsOf(bea2, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(3, { timeout: 30_000 });
     await expect(devices.getByRole("listitem").filter({ hasText: "This device" })).toHaveCount(1);
     await expect(devices.getByRole("listitem").first()).not.toContainText("This device");
+    await closeSettings(bea2);
     await bea2.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Erin/ }).click({ timeout: 30_000 });
     const chat = bea2.getByRole("log", { name: "Messages in Erin" });
     await expect(chat.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 60_000 });
@@ -1882,10 +2222,10 @@ test.describe.serial("a community from its setup link", () => {
 
     // Her first browser learns of the new devices without a reload.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
-    const first = bea.getByRole("region", { name: "Your devices" });
+    const first = await settingsOf(bea, "Devices");
     await expect(first.getByRole("listitem")).toHaveCount(3, { timeout: 30_000 });
     await expect(first.getByRole("listitem").first()).toContainText("This device");
+    await closeSettings(bea);
     await laptop.close();
 
     // Gil joins with a passkey, then opens the app where nothing of his is
@@ -1937,8 +2277,7 @@ test.describe.serial("a community from its setup link", () => {
     await signIn(tablet);
     await expect.poll(() => keptMessages(phone)).toBeGreaterThan(0);
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
-    const devices = bea.getByRole("region", { name: "Your devices" });
+    const devices = await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
     const sql = (db: string, query: string) => execFileSync("psql", [databaseUrl(db), "-tAc", query]).toString().trim();
     const beaKey = sql(
@@ -1955,11 +2294,12 @@ test.describe.serial("a community from its setup link", () => {
       (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
     });
     for (let i = 0; i < 2; i++) {
-      bea.once("dialog", (d) => d.accept());
       await devices.getByRole("listitem").last().getByRole("button", { name: /^Remove/ }).click();
+      await agree(bea);
       await expect(devices.getByRole("listitem")).toHaveCount(4 - i, { timeout: 30_000 });
     }
     expect(Number(version(`${DB}_b`))).toBe(before + 2);
+    await closeSettings(bea);
 
     // The phone hears of it at once: it keeps nothing and says so.
     await expect(phone.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({
@@ -2003,8 +2343,10 @@ test.describe.serial("a community from its setup link", () => {
     await signIn(tablet);
     await expect(log(tablet).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await closeSettings(bea);
+    await dialogGone(bea);
     await phoneContext.close();
     await tabletContext.close();
   });
@@ -2027,7 +2369,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // Bea pastes it on her first browser; three wrong codes end the link
     // with nothing sent, and the new device stays signed out.
-    const devices = bea.getByRole("region", { name: "Your devices" });
+    const devices = await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
     await devices.getByRole("button", { name: "Link a device…" }).click();
     let dialog = bea.getByRole("dialog", { name: "Link a device" });
@@ -2052,7 +2394,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByRole("alert")).toContainText("That code doesn't match either. Nothing was sent");
     await expect(dialog.getByLabel("Code shown on the new device")).toHaveCount(0);
     await dialog.getByRole("button", { name: "Close" }).click();
-    await expect(fresh.getByRole("status")).toHaveText("Waiting for your other device…");
+    await expect(fresh.getByRole("status").filter({ hasText: "Waiting for your other device…" })).toBeVisible();
     await expect(devices.getByRole("listitem")).toHaveCount(4);
 
     // A new link, opened on her first browser as a scanned QR code would
@@ -2099,11 +2441,12 @@ test.describe.serial("a community from its setup link", () => {
     // browser reads the home's document when it starts.)
     await bea.reload();
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
-    bea.once("dialog", (d) => d.accept());
     await devices.getByRole("listitem").last().getByRole("button", { name: /^Remove/ }).click();
+    await agree(bea);
     await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await closeSettings(bea);
     await fresh.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(fresh.getByRole("alert")).toContainText("That sign-in has ended.", { timeout: 30_000 });
     await fresh.getByRole("button", { name: "Show a new link" }).click();
@@ -2139,8 +2482,9 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(bea).getByText("Bea on a linked device")).toBeVisible({ timeout: 60_000 });
     await screen(fresh, "14-linked-device");
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
+    await closeSettings(bea);
     await context.close();
   });
 
@@ -2149,7 +2493,7 @@ test.describe.serial("a community from its setup link", () => {
     const enter = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();
       await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-      await expect(page.getByText("Offline. Reconnecting…")).toHaveCount(0, { timeout: 30_000 });
+      await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
     };
     await enter(owner);
     await enter(erin);
@@ -2157,12 +2501,12 @@ test.describe.serial("a community from its setup link", () => {
 
     await owner.getByRole("button", { name: "Join Lounge" }).click();
     const ownerBar = owner.getByRole("region", { name: "Call" });
-    await expect(ownerBar).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(ownerBar).toContainText("Connected", { timeout: 30_000 });
     // Erin, not in the call, sees who is, by the server's word.
     await expect(inLounge(erin)).toContainText("Ada", { timeout: 30_000 });
 
     await erin.getByRole("button", { name: "Join Lounge" }).click();
-    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
     // Each hears the other: audio shows as speaking only where this
     // browser decrypted it with the key the call's group gave.
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
@@ -2289,7 +2633,7 @@ test.describe.serial("a community from its setup link", () => {
     await share.click();
     await expect(owner.getByRole("button", { name: "Camera" })).toHaveAttribute("aria-pressed", "false");
 
-    // Erin loses Connect, but a hostile server leaves her in the call's
+    // Erin may no longer join calls, but a hostile server leaves her in the call's
     // room, and her device never hears of the change. The call's group
     // drops her device, so from then on neither browser can decrypt the
     // other's audio.
@@ -2302,15 +2646,13 @@ test.describe.serial("a community from its setup link", () => {
     });
     const connect = async (setting: "Deny" | "Default") => {
       await owner.getByRole("button", { name: "Edit Lounge" }).click();
-      await owner.getByRole("tab", { name: "Permissions" }).click();
-      const subjects = owner.getByRole("region", { name: "Permissions by role and member" });
+      await owner.getByRole("button", { name: "Permissions", exact: true }).click();
       if (setting === "Deny") {
-        await subjects.getByLabel("Role to add").selectOption({ label: "Moderator" });
-        await subjects.getByRole("button", { name: "Add", exact: true }).click();
-      } else {
-        await subjects.getByRole("button", { name: "Moderator" }).click();
+        await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
+        await owner.getByRole("button", { name: "Add", exact: true }).click();
       }
-      await subjects.getByRole("radiogroup", { name: "Connect for Moderator" }).getByText(setting).click();
+      await owner.getByRole("button", { name: "Permissions of Moderator" }).click();
+      await owner.getByRole("radiogroup", { name: "Join calls for Moderator" }).getByText(setting).click();
       await owner.getByRole("button", { name: "Close" }).click();
     };
     await connect("Deny");
@@ -2333,7 +2675,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("button", { name: "Join Lounge" })).toBeDisabled({ timeout: 30_000 });
     await connect("Default");
     await erin.getByRole("button", { name: "Join Lounge" }).click();
-    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
 
     // Deafened, Erin plays nothing and is muted too; undeafened, her
@@ -2352,7 +2694,7 @@ test.describe.serial("a community from its setup link", () => {
   });
 
   test("the voice settings choose devices and test the microphone", async () => {
-    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(erin, "Voice and video");
     const voiceSettings = erin.getByRole("dialog", { name: "Settings" });
     await voiceSettings.getByRole("button", { name: "Choose devices…" }).click();
     await expect(voiceSettings.getByLabel("Microphone", { exact: true })).toBeVisible();
@@ -2411,14 +2753,14 @@ test.describe.serial("a community from its setup link", () => {
     });
     await erin.getByRole("button", { name: "Call", exact: true }).click();
     const erinBar = erin.getByRole("region", { name: "Call" });
-    await expect(erinBar).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(erinBar).toContainText("Calling…", { timeout: 30_000 });
 
     const ring = (page: Page) => page.getByRole("region", { name: "Incoming call" });
-    await expect(ring(bea)).toContainText("Erin is calling Weekend plans", { timeout: 30_000 });
+    await expect(ring(bea)).toContainText("Erin is calling", { timeout: 30_000 });
     await screen(bea, "16-ringing");
-    await ring(bea).getByRole("button", { name: "Join" }).click();
+    await ring(bea).getByRole("button", { name: "Answer" }).click();
     await expect(ring(bea)).toHaveCount(0);
-    await expect(bea.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(bea.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
 
     // Each hears the other through Erin's server, which hosts the group.
     const people = (page: Page) => page.getByRole("list", { name: "In this call" });
@@ -2436,7 +2778,7 @@ test.describe.serial("a community from its setup link", () => {
       timeout: 30_000,
     });
     await erin.getByRole("button", { name: "Call", exact: true }).click();
-    await expect(erinBar).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(erinBar).toContainText("Calling…", { timeout: 30_000 });
     await expect(ring(bea)).toBeVisible({ timeout: 30_000 });
     await ring(bea).getByRole("button", { name: "Decline" }).click();
     await expect(ring(bea)).toHaveCount(0);
@@ -2445,6 +2787,10 @@ test.describe.serial("a community from its setup link", () => {
     await expect(bea.getByRole("button", { name: "Join the call" })).toBeVisible();
     await erin.getByRole("button", { name: "Leave call" }).click();
     await expect(bea.getByRole("button", { name: "Call", exact: true })).toBeVisible({ timeout: 30_000 });
+    // Nobody came, so the call leaves a line for those it rang for, and
+    // none did for the first, which Bea answered.
+    await expect(bea.getByText("Missed call from Erin")).toHaveCount(1, { timeout: 30_000 });
+    await expect(erin.getByText("You called. No one answered.")).toHaveCount(1);
 
     // Their direct conversation lives on Bea's server, which has no call
     // service here: calling there says so, and the connection carries on.
@@ -2517,17 +2863,16 @@ test.describe.serial("a community from its setup link", () => {
     // Home shows the banner too: wait for the community's own, or the click
     // can land on Home's just before it goes.
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
-    const banner = bea.getByRole("region", { name: "Recovery key" });
-    await expect(banner).toContainText("Save your recovery key, so you can lock out a lost device that someone else may be using.");
-    await banner.getByRole("button", { name: "Show key" }).click();
-    await expect(banner).toContainText("You need it to lock out a lost device that someone else may be using.");
+    await bea.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    const banner = bea.getByRole("dialog", { name: "Save your recovery key" });
     const recovery = (await banner.locator("code.recovery-key").textContent())!.trim();
     expect(recovery.length).toBeGreaterThan(20);
+    await banner.getByRole("button", { name: "Close" }).click();
 
+    await box(bea).fill("half a thought");
     await home(bea);
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
-    const devices = bea.getByRole("region", { name: "Your devices" });
-    await devices.getByRole("button", { name: "Change keys…" }).click();
+    const account = await settingsOf(bea, "Account");
+    await account.getByRole("button", { name: "Change keys…" }).click();
     const dialog = bea.getByRole("dialog", { name: "Change keys" });
     // Her account has a password, so she makes a new one, beside a passkey.
     await expect(dialog.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
@@ -2540,10 +2885,27 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByRole("alert")).toContainText("That isn't your recovery key.");
     // The home takes the change, but a proxy answers 502: the browser
     // finds the change at its home and goes on with the keys it kept.
+    // A message comes meanwhile, and the store of messages is busy until
+    // the page ends: when the old keys' engines end, it is only beside the
+    // account, and must still be there under the new keys.
+    await holdShut(bea, "comvoip-history", "messages");
+    await gatewayOf(bea).evaluate(() => {
+      const g = globalThis as unknown as { __beside: boolean };
+      const { put } = IDBObjectStore.prototype;
+      g.__beside = false;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (typeof key === "string" && key.startsWith("unkept+")) g.__beside = true;
+        return put.call(this, value, key);
+      };
+    });
+    const beside = () => gatewayOf(bea).evaluate(() => (globalThis as unknown as { __beside: boolean }).__beside);
+    await open(erin, /^Bea/);
     const finish = (url: URL) => url.pathname === "/v1/account/rotate/finish";
     await bea.context().route(finish, async (route) => {
       const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
       expect(landed.status()).toBe(204);
+      await say(erin, "Bea", "said while the keys change");
+      await expect.poll(beside, { timeout: 30_000 }).toBe(true);
       await route.fulfill({ status: 502, body: "" });
     });
     await dialog.getByLabel("Recovery key").fill(recovery);
@@ -2551,9 +2913,12 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog).toHaveCount(0, { timeout: 60_000 });
     await bea.context().unroute(finish);
     await expect(bea.getByText("Your keys were changed.")).toBeVisible();
+    await closeSettings(bea);
+    const devices = await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(1);
     await expect(devices.getByRole("listitem")).toContainText("This device");
     await screen(bea, "18-keys-changed");
+    await closeSettings(bea);
 
     // The phone hears of it from the community's log at once: it keeps
     // nothing and says so.
@@ -2564,10 +2929,16 @@ test.describe.serial("a community from its setup link", () => {
 
     // The account goes on, with new keys, in her community and in both
     // conversations, the one hosted on Erin's server too.
-    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    // What she was writing is still there, kept under the new keys.
+    await bea.reload();
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click({ timeout: 60_000 });
+    await expect(box(bea)).toHaveValue("half a thought", { timeout: 60_000 });
     await send(bea, "said after the key change");
     await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
     await open(bea, /^Erin/);
+    await expect(bea.getByRole("log", { name: "Messages in Erin" }).getByText("said while the keys change")).toBeVisible({
+      timeout: 60_000,
+    });
     await say(bea, "Erin", "new keys, same Bea");
     await open(erin, /^Bea/);
     await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("new keys, same Bea")).toBeVisible({
@@ -2656,8 +3027,10 @@ test.describe.serial("a community from its setup link", () => {
     // kept the keys it held, though every other device of hers is gone.
     await expect(log(tablet).getByText("first stone")).toBeVisible({ timeout: 60_000 });
     await home(bea);
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await settingsOf(bea, "Devices");
     await expect(devices.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await closeSettings(bea);
+    await dialogGone(bea);
     await phoneContext.close();
 
     // The new passkey opens her account too, where nothing of hers is kept;
@@ -2694,8 +3067,7 @@ test.describe.serial("a community from its setup link", () => {
       g.mute = true;
     });
     await home(bea);
-    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
-    await devices.getByRole("button", { name: "Change keys…" }).click();
+    await (await settingsOf(bea, "Account")).getByRole("button", { name: "Change keys…" }).click();
     await expect(dialog.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
     let first: { url: string; headers: Record<string, string>; body: string } | null = null;
     await bea.context().route(finish, async (route) => {
@@ -2718,7 +3090,7 @@ test.describe.serial("a community from its setup link", () => {
     await dialog.getByLabel("Recovery key").fill(recovery);
     await dialog.getByLabel("New password").fill("battery staple horse");
     await dialog.getByRole("button", { name: "Change keys" }).click();
-    await expect(dialog.getByRole("alert")).toContainText("502");
+    await expect(dialog.getByRole("alert")).toContainText("can't be reached right now");
     await dialog.getByRole("button", { name: "Change keys" }).click();
     await expect(dialog).toHaveCount(0, { timeout: 60_000 });
     await bea.context().unroute(finish);
@@ -2730,6 +3102,8 @@ test.describe.serial("a community from its setup link", () => {
       })
       .toBe(2);
     await bea.reload();
+    // It opens where she left it, on Home.
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click({ timeout: 30_000 });
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
 
@@ -2811,8 +3185,7 @@ test.describe.serial("a community from its setup link", () => {
       await stop(serverC);
       await ana.reload();
       await rail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
-      await ana.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
-      await expect(ana.getByRole("region", { name: "Your home" })).toContainText("ana@c.localhost");
+      await expect(await settingsOf(ana, "Account")).toContainText("ana@c.localhost");
       await ana.getByRole("button", { name: "Move home…" }).click();
       const dialog = ana.getByRole("dialog", { name: "Move home" });
       const [moving] = await Promise.all([
@@ -2830,6 +3203,7 @@ test.describe.serial("a community from its setup link", () => {
       // The page that handed the account over takes the moved document.
       await expect(dialog.getByRole("status")).toContainText("It's ana@localhost now.", { timeout: 30_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
+      await closeSettings(ana);
 
       // The new home's device reads what was said before and talks; Book
       // club's log names Ana's new address.
@@ -2882,10 +3256,6 @@ test.describe.serial("a community from its setup link", () => {
     const atE = `http://127.0.0.1:${portE}`;
     const served = (origin: string) => servedDocument(origin, "eve");
     const document = async (origin: string) => Buffer.from(await served(origin), "base64").toString("latin1");
-    const friends = async (page: Page) => {
-      await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
-      await page.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
-    };
     let serverE = await startServer(dbE, domainE, portE);
     try {
       // Eve founds Rook club at her home, with the app kept by the
@@ -2924,15 +3294,14 @@ test.describe.serial("a community from its setup link", () => {
       await laptop.getByLabel("Password").fill("correct horse battery");
       await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(laptop.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
-      await friends(laptop);
-      const devices = laptop.getByRole("region", { name: "Your devices" });
+      const devices = await settingsOf(laptop, "Devices");
       await expect(devices.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
       await laptop.close();
 
       // Her home goes down and she moves it to the first server.
       await stop(serverE);
       await eve.reload();
-      await friends(eve);
+      await settingsOf(eve, "Account");
       await eve.getByRole("button", { name: "Move home…" }).click();
       const dialog = eve.getByRole("dialog", { name: "Move home" });
       const [moving] = await Promise.all([
@@ -2958,12 +3327,12 @@ test.describe.serial("a community from its setup link", () => {
       await cuttable(laptop, [`//localhost:${PORT}/`]);
       await laptop.goto(originE);
       await expect(laptop.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
-      await friends(laptop);
-      await expect(laptop.getByRole("region", { name: "Your home" })).toContainText("eve@e.localhost");
-      const left = laptop.getByRole("region", { name: "Your devices" });
+      await expect(await settingsOf(laptop, "Account")).toContainText("eve@e.localhost");
+      await closeSettings(laptop);
+      const left = await settingsOf(laptop, "Devices");
       await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
-      laptop.once("dialog", (d) => d.accept());
       await left.getByRole("button", { name: /^Remove/ }).click();
+      await agree(laptop);
       await expect(left.getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
       await expect.poll(() => document(atE), { timeout: 30_000 }).toContain("eve@e.localhost");
       const removal = await served(atE);
@@ -2974,8 +3343,15 @@ test.describe.serial("a community from its setup link", () => {
       // told.
       await laptop.unroute(ENGINE_WORKER);
       await laptop.reload();
-      await friends(laptop);
-      await expect(laptop.getByRole("region", { name: "Your home" })).toContainText("eve@localhost", { timeout: 60_000 });
+      // Only a device that is signed in tells her home of a move, so the
+      // laptop asks before it follows what a log says.
+      const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+      await expect(asked).toContainText("Did you move your account to eve@localhost?", { timeout: 60_000 });
+      await expect(laptop.locator("footer.me")).toContainText("eve@e.localhost");
+      await asked.getByRole("button", { name: "I moved it" }).click();
+      await expect(await settingsOf(laptop, "Account")).toContainText("eve@localhost", { timeout: 60_000 });
+      await closeSettings(laptop);
+      await settingsOf(laptop, "Devices");
       await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
       await expect.poll(() => served(atE), { timeout: 30_000 }).not.toBe(removal);
       expect(await document(atE)).toContain("eve@localhost");
@@ -2995,8 +3371,7 @@ test.describe.serial("a community from its setup link", () => {
       // The page at the new home takes it too, and her new home serves it.
       const here = await context.newPage();
       await here.goto(ORIGIN);
-      await friends(here);
-      await expect(here.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, {
+      await expect((await settingsOf(here, "Devices")).getByRole("listitem")).toHaveCount(2, {
         timeout: 60_000,
       });
       await here.reload();
@@ -3075,7 +3450,8 @@ test.describe.serial("a community from its setup link", () => {
       // Her page knows of the laptop before it goes off, as a move starts
       // from the newest document.
       await friendsOf(uma);
-      await expect(uma.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      await expect((await settingsOf(uma, "Devices")).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      await closeSettings(uma);
       await laptop.close();
 
       // Fay and Gus, at home on the first server, become her friends: Uma
@@ -3168,6 +3544,7 @@ test.describe.serial("a community from its setup link", () => {
       );
 
       // Uma moves home to the first server.
+      await settingsOf(uma, "Account");
       await uma.getByRole("button", { name: "Move home…" }).click();
       const dialog = uma.getByRole("dialog", { name: "Move home" });
       const [moving] = await Promise.all([
@@ -3180,6 +3557,7 @@ test.describe.serial("a community from its setup link", () => {
       await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
       await expect(dialog.getByRole("status")).toContainText("It's uma@localhost now.", { timeout: 30_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
+      await closeSettings(uma);
       // The page left at her old home starts nothing there any more.
       await expect(uma.getByRole("region", { name: "Your account moved" })).toBeVisible({ timeout: 30_000 });
       await uma.getByRole("button", { name: "Start a group" }).click();
@@ -3194,7 +3572,7 @@ test.describe.serial("a community from its setup link", () => {
       // friends list hasn't arrived, and is replaced once it has.
       await toHome(moving);
       await expect(chatsOf(moving).getByRole("button", { name: /^Moss talk/ })).toBeVisible({ timeout: 60_000 });
-      await expect(chatsOf(moving).getByRole("button", { name: "chat", exact: true })).toHaveCount(2);
+      await expect(chatsOf(moving).getByRole("button", { name: /^(Fay|Gus)/ })).toHaveCount(2);
       hideFriends = false;
       await moving.reload();
 
@@ -3204,7 +3582,7 @@ test.describe.serial("a community from its setup link", () => {
       await laptop.goto(originM);
       const banner = laptop.getByRole("region", { name: "Your account moved" });
       await expect(banner).toContainText("Your account moved to uma@localhost.", { timeout: 60_000 });
-      await banner.getByRole("button", { name: "Sign in at localhost" }).click();
+      await banner.getByRole("button", { name: "Sign in there" }).click();
       await expect(laptop).toHaveURL(`${ORIGIN}/`);
       await signIn(laptop, ORIGIN, "correct horse battery staple");
       const laptopRail = laptop.getByRole("navigation", { name: "Servers" });
@@ -3239,7 +3617,10 @@ test.describe.serial("a community from its setup link", () => {
       await expect(moving.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move").first()).toBeVisible({
         timeout: 30_000,
       });
-      const reconnecting = moving.getByText(/^(Offline\. Reconnecting…|Connecting…)$/);
+      const oldMoss = `${domainM}:${portM}/${execFileSync("psql", [databaseUrl(dbM), "-tAc", "SELECT id FROM spaces WHERE kind = 2"]).toString().trim()}`;
+      // Shown before it is stored, and only her device has it from here on.
+      await expect.poll(() => keptMessages(moving, oldMoss), { timeout: 30_000 }).toBeGreaterThan(0);
+      const reconnecting = moving.getByText(/^(You're offline\.|Connecting…)/);
       await expect(reconnecting).toHaveCount(0, { timeout: 30_000 });
       const skew = (ms: number) =>
         gatewayOf(moving).evaluate((ms) => {
@@ -3274,7 +3655,6 @@ test.describe.serial("a community from its setup link", () => {
         .toBe(2);
       // The old group stays listed, read-only, with what this device kept
       // of it, across a reload too.
-      const oldMoss = `${domainM}:${portM}/${execFileSync("psql", [databaseUrl(dbM), "-tAc", "SELECT id FROM spaces WHERE kind = 2"]).toString().trim()}`;
       const replaced = moving.getByRole("region", { name: "This conversation was replaced" });
       for (const reload of [false, true]) {
         if (reload) {
@@ -3296,8 +3676,8 @@ test.describe.serial("a community from its setup link", () => {
       expect(await keptMessages(laptop, oldMoss)).toBeGreaterThan(0);
       // Removed, it goes from the list, and what each of her devices kept
       // of it is deleted.
-      moving.once("dialog", (d) => d.accept());
       await replaced.getByRole("button", { name: "Remove from list" }).click();
+      await agree(moving);
       await expect(chatsOf(moving).getByRole("button", { name: /^Moss talk/ })).toHaveCount(1, { timeout: 30_000 });
       await expect.poll(() => keptMessages(moving, oldMoss), { timeout: 30_000 }).toBe(0);
       await expect
@@ -3399,16 +3779,60 @@ test.describe.serial("a community from its setup link", () => {
     const club = page.getByRole("heading", { name: "Go club" });
     await expect(club).toBeVisible({ timeout: 30_000 });
 
+    // The device is in the channel's encryption: it can write there.
+    await send(page, "from the new device");
+    await expect(log(page).locator("[data-message]", { hasText: "from the new device" })).toHaveCount(1, { timeout: 30_000 });
+
     // With no network, the app opens from what the device kept, and says
     // it is offline.
     await context.setOffline(true);
     await page.reload();
     await expect(club).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByText("Offline. Reconnecting…")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toBeVisible({ timeout: 30_000 });
+    // What is written meanwhile is still there after another reload, and
+    // goes once: the same words twice are two messages.
+    const going = log(page).locator(".message.pending", { hasText: "back on Monday" });
+    for (const n of [1, 2]) {
+      const before = await writtenBytes(page);
+      await send(page, "back on Monday");
+      await expect(going).toHaveCount(n);
+      // Shown before it is stored, which a reload must wait for.
+      await expect.poll(() => writtenBytes(page)).toBeGreaterThan(before);
+    }
+    await page.reload();
+    await expect(going).toHaveCount(2, { timeout: 30_000 });
     await context.setOffline(false);
-    await expect(page.getByText("Offline. Reconnecting…")).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
+    await expect(log(page).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
+    await expect(going).toHaveCount(0);
 
-    // A server that doesn't answer the page within 3 seconds: the kept
+    // Another tab saves its own copy of the account over this one's, which
+    // holds the message on its way: the words stay, and go when asked to.
+    const other = await context.newPage();
+    await other.goto(ORIGIN_B);
+    await expect(log(other).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
+    await context.setOffline(true);
+    await page.reload(); // a connection already open stays so
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toBeVisible({ timeout: 30_000 });
+    const before = await writtenBytes(page);
+    await send(page, "the hall is booked");
+    const booked = log(page).locator(".message", { hasText: "the hall is booked" });
+    await expect(booked).toHaveCount(1);
+    await expect.poll(() => writtenBytes(page)).toBeGreaterThan(before);
+    await other.getByRole("button", { name: "Add emoji" }).click();
+    await other.getByRole("button", { name: "thumbs up", exact: true }).first().click();
+    await page.reload();
+    await expect(booked).toContainText("Not sent", { timeout: 30_000 });
+    await context.setOffline(false);
+    await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
+    await booked.getByRole("button", { name: "Try again" }).click();
+    for (const tab of [page, other]) {
+      await expect(log(tab).locator("[data-message]", { hasText: "the hall is booked" })).toHaveCount(1, { timeout: 30_000 });
+    }
+    await expect(booked).toHaveCount(1);
+    await other.close();
+
+    // A server that doesn't answer the page within 0.8 seconds: the kept
     // page opens instead.
     const isPage = (url: URL) => url.host === `${DOMAIN_B}:${PORT_B}` && url.pathname === "/";
     let stall!: () => void;
@@ -3481,6 +3905,11 @@ test.describe.serial("a community from its setup link", () => {
     const next = "assets/index-nextrelease.js";
     const renamed = new URL(next, dist);
     copyFileSync(new URL(script, dist), renamed);
+    // The emoji, fetched when the picker first opens, change name with the
+    // next release too, and the server has the old ones no more.
+    const emoji = /"(assets\/emojiData-[^"]+\.js)"/.exec(released)![1];
+    const nextEmoji = "assets/emojiData-nextrelease.js";
+    const heldEmoji = new URL(`${emoji}.held`, dist);
     try {
       const nextPage = async (route: import("@playwright/test").Route) => {
         const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
@@ -3505,6 +3934,15 @@ test.describe.serial("a community from its setup link", () => {
       await page.reload();
       await expect(club).toBeVisible({ timeout: 30_000 });
 
+      // Another tab's page request hangs, as on a dead connection: it is
+      // given up, or it would hold up the worker that comes next.
+      const hung = await context.newPage();
+      const asked = new Promise<void>((done) => {
+        void context.route(isPage, () => done(), { times: 1 });
+      });
+      void hung.goto(ORIGIN_B).catch(() => undefined);
+      await asked;
+
       // A worker whose release only differs in bytes offers nothing; one of
       // another release, found when the tab is shown again, takes over the
       // open tab, which offers to reload.
@@ -3512,6 +3950,7 @@ test.describe.serial("a community from its setup link", () => {
       const before = await takenOver();
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await expect.poll(takenOver, { timeout: 30_000 }).toBeGreaterThan(before);
+      await hung.close();
       await expect(page.getByText("A new version is ready.")).toHaveCount(0);
       // That worker settles before the next release is looked for.
       await expect
@@ -3540,13 +3979,28 @@ test.describe.serial("a community from its setup link", () => {
       expect(installed).toBe("redundant");
 
       await context.route(isPage, nextPage);
-      serveWorker(`${released.replace(`"${script}"`, `"${next}"`)}\n// installed once the page is the release's\n`);
+      copyFileSync(new URL(emoji, dist), new URL(nextEmoji, dist));
+      renameSync(new URL(emoji, dist), heldEmoji);
+      serveWorker(
+        `${released.replace(`"${script}"`, `"${next}"`).replace(`"${emoji}"`, `"${nextEmoji}"`)}\n// installed once the page is the release's\n`,
+      );
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await expect(page.getByText("A new version is ready.")).toBeVisible({ timeout: 30_000 });
+      // The tab not reloaded yet still opens the emoji under their old
+      // name, kept from its release. The route stands for a browser whose
+      // own cache no longer holds them: only the worker's cache may.
+      const oldEmoji = (url: URL) => url.pathname === `/${emoji}`;
+      await context.route(oldEmoji, (route) => route.fulfill({ status: 404, body: "" }));
+      await page.getByRole("button", { name: "Add emoji" }).click();
+      await expect(page.getByRole("button", { name: "thumbs up", exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      await page.keyboard.press("Escape");
+      await context.unroute(oldEmoji);
     } finally {
       // The release as built, byte for byte.
       serveWorker(builtWorker);
       rmSync(renamed, { force: true });
+      if (existsSync(heldEmoji)) renameSync(heldEmoji, new URL(emoji, dist));
+      rmSync(new URL(nextEmoji, dist), { force: true });
       await context.unroute(isPage);
     }
     // The reloaded tab runs the server's page under the server's release
@@ -3646,6 +4100,78 @@ test("a community founded from its setup link gets its channels and invite after
     });
     expect(preview.status).toBe(200);
     expect(await preview.json()).toMatchObject({ name: "Pottery club" });
+    await context.close();
+  } finally {
+    await stop(server);
+  }
+});
+
+/// Put before the app's engine worker: once `__break` is set, the session
+/// saved next breaks off inside that call. As after a Rust panic, it
+/// answers no call from then on, and can't be freed.
+const BREAKABLE_ENGINE = `(() => {
+  const broken = new Set();
+  const load = WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming = async (...args) => {
+    const { instance, module } = await load.apply(WebAssembly, args);
+    const exports = { ...instance.exports };
+    for (const [name, call] of Object.entries(instance.exports)) {
+      if (!/^(session_|__wbg_session_free$)/.test(name)) continue;
+      exports[name] = (session, ...rest) => {
+        if (self.__break && name === "session_snapshot") {
+          self.__break = false;
+          broken.add(session);
+        }
+        if (broken.has(session)) throw new Error("recursive use of an object detected");
+        return call(session, ...rest);
+      };
+    }
+    return { instance: { exports }, module };
+  };
+})();
+`;
+
+test("a community whose engine breaks goes on from what the device saved, and keeps what is written after", async ({ browser }) => {
+  const portF = PORT + 5;
+  const domainF = "f.localhost";
+  const originF = `http://${domainF}:${portF}`;
+  const dbF = `${DB}_broken`;
+  freshDatabase(dbF);
+  const server = await startServer(dbF, domainF, portF);
+  try {
+    const { context, page } = await person(browser);
+    await page.route(ENGINE_WORKER, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({ status: response.status(), headers, body: BREAKABLE_ENGINE + (await response.text()) });
+    });
+    await page.goto(setupLink(dbF, domainF, originF));
+    await page.getByLabel("Community name").fill("Pottery club");
+    await page.getByLabel("What should people call you?").fill("Pia");
+    await page.getByRole("button", { name: "Use a passkey instead" }).click();
+    await page.getByRole("button", { name: "Create community" }).click();
+    await page.getByRole("button", { name: "general", exact: true }).click({ timeout: 30_000 });
+    await send(page, "before it breaks");
+    await expect(log(page).getByText("before it breaks")).toBeVisible({ timeout: 30_000 });
+    const breaks = () => gatewayOf(page).evaluate(() => (globalThis as unknown as { __break?: boolean }).__break);
+    await gatewayOf(page).evaluate(() => {
+      (globalThis as unknown as { __break: boolean }).__break = true;
+    });
+    await send(page, "as it breaks");
+    await expect.poll(breaks, { timeout: 30_000 }).toBe(false);
+    await send(page, "after it broke");
+    const stored = () =>
+      Number(
+        execFileSync("psql", [databaseUrl(dbF), "-Atc", "SELECT count(*) FROM messages WHERE NOT control"], { encoding: "utf8" }),
+      );
+    await expect.poll(stored, { timeout: 30_000 }).toBe(3);
+    await page.reload();
+    for (const text of ["before it breaks", "as it breaks", "after it broke"]) {
+      await expect(log(page).getByText(text)).toHaveCount(1, { timeout: 60_000 });
+    }
+    expect(stored()).toBe(3);
     await context.close();
   } finally {
     await stop(server);
@@ -3774,7 +4300,7 @@ test("a conversation's call runs on the server nearest its callers, which admits
       (route) => route.fulfill({ status: 503 }),
     );
     await hana.page.goto(invite);
-    await hana.page.getByRole("button", { name: "Already have a ComVOIP account?" }).click();
+    await hana.page.getByRole("button", { name: "Already have a Moose account?" }).click();
     await hana.page.getByLabel("Your address").fill(`hana@${domainH}`);
     await hana.page.getByRole("button", { name: "Continue" }).click();
     const join = hana.page.getByRole("dialog", { name: "Join Valley" });
@@ -3807,10 +4333,10 @@ test("a conversation's call runs on the server nearest its callers, which admits
       },
     );
     await vera.page.getByRole("button", { name: "Call", exact: true }).click();
-    await expect(vera.page.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(vera.page.getByRole("region", { name: "Call" })).toContainText("Calling…", { timeout: 30_000 });
     const ring = hana.page.getByRole("region", { name: "Incoming call" });
-    await ring.getByRole("button", { name: "Join" }).click({ timeout: 30_000 });
-    await expect(hana.page.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await ring.getByRole("button", { name: "Answer" }).click({ timeout: 30_000 });
+    await expect(hana.page.getByRole("region", { name: "Call" })).toContainText("Connected", { timeout: 30_000 });
 
     // Each hears the other, still only through the call's own keys.
     const people = (page: Page) => page.getByRole("list", { name: "In this call" });
@@ -3889,11 +4415,8 @@ test("a device keeps showing what it received after the server that hosted it is
       await expect(log(bob).getByText(text)).toBeVisible({ timeout: 30_000 });
     }
     // Deleted while Bob is online: it goes from his device too.
-    const taken = (text: string) => {
-      alice.once("dialog", (d) => d.accept());
-      const row = log(alice).locator(".message").filter({ has: alice.getByText(text, { exact: true }) });
-      return row.hover().then(() => row.getByRole("button", { name: "Delete message" }).click());
-    };
+    const taken = (text: string) =>
+      takeBack(alice, log(alice).locator(".message").filter({ has: alice.getByText(text, { exact: true }) }));
     await taken("this one is taken back");
     await expect(log(bob).getByText("this one is taken back", { exact: true })).toHaveCount(0, { timeout: 30_000 });
 
@@ -3933,7 +4456,7 @@ test("a device keeps showing what it received after the server that hosted it is
     await alice.context().close();
     await stop(serverX);
     execFileSync("psql", [process.env.COMVOIP_TEST_DATABASE_URL!, "-qc", `DROP DATABASE ${x.db} WITH (FORCE)`]);
-    await expect(bob.getByText(/^(Offline\. Reconnecting…|Connecting…)$/)).toBeVisible({ timeout: 30_000 });
+    await expect(bob.getByText(/^(You're offline\.|Connecting…)/)).toBeVisible({ timeout: 30_000 });
     await gateway.evaluate(() => {
       (globalThis as unknown as { __gateway: { skew: number } }).__gateway.skew = 0;
     });
@@ -4121,6 +4644,8 @@ test("a member reads a conversation's history through their home while its serve
       await alice.getByRole("textbox", { name: "Message Bob" }).fill(text);
       await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
       await expect(aliceLog.getByText(text)).toBeVisible({ timeout: 30_000 });
+      // Shown while it is still being sent: her server holds it from here.
+      await expect(aliceLog.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
     };
     await say("meet at the harbour?");
     const openAlice = () =>
@@ -4439,15 +4964,14 @@ test("a community moves to a server keeping its copy, its members follow it, and
     await alice.getByRole("button", { name: "Create community" }).click();
     await expect(alice.getByRole("heading", { name: "Lantern club" })).toBeVisible({ timeout: 30_000 });
 
-    // Copies on the network, once the invite for anyone that would show
-    // them its code is revoked; then a new one, which a join proves.
+    // Copies on the network: the invite made at founding shows them no
+    // code, so none is in the way. Then a new one, which a join proves.
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
     const oldInvite = await newInvite(alice, origin(x));
-    expect(oldInvite).toMatch(new RegExp(`^${origin(x)}/invite#[\\w-]+\\.[\\w-]{43}$`));
+    expect(oldInvite).toMatch(new RegExp(`^${origin(x)}/invite#[\\w-]+\\.[\\w-]{43}\\.[\\w-]{43}$`));
 
     const bob = await browserFor();
     await joinByInvite(bob, oldInvite, "Bob");
@@ -4472,10 +4996,10 @@ test("a community moves to a server keeping its copy, its members follow it, and
     // makes an account there by it, and reads what was said before the
     // move.
     const hubOrigin = `http://${y.domain}`;
-    expect(await newInvite(alice, hubOrigin)).toMatch(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+$`));
+    expect(await newInvite(alice, hubOrigin)).toMatch(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`));
     const carol = await browserFor();
     await carol.goto(oldInvite);
-    await expect(carol).toHaveURL(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+$`), { timeout: 30_000 });
+    await expect(carol).toHaveURL(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`), { timeout: 30_000 });
     // Opened again at its port, which a page here can't do without (the
     // routes above carry requests, not a page's own origin).
     await joinByInvite(carol, carol.url().replace(hubOrigin, origin(y)), "Carol");
@@ -4593,7 +5117,6 @@ test("a member reads a community from its network's copy while its server is sto
     const alice = await browserFor();
     await found(alice, x, "Lantern club", "Alice");
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
@@ -4698,13 +5221,17 @@ test("a member reads a community from its network's copy while its server is sto
     expect(Number(count(y, "SELECT count(*) FROM identities WHERE address LIKE 'm-%@member.invalid'"))).toBeGreaterThanOrEqual(2);
 
     // Alice's app still signs in at x, her home, for what it hosts there
-    // besides the community; refused that sign-in, it says so.
-    await exhaustSignIns(x.port);
-    await alice.reload();
-    await expect(alice.getByRole("alert").filter({ hasText: `${x.domain} refused this device's sign-in` })).toContainText(
-      "Slow down",
-      { timeout: 30_000 },
-    );
+    // besides the community; refused that sign-in, it says so. Her page
+    // takes the engine that can hold its sign-in only now, at the reload:
+    // with it from the start, the move above never landed.
+    await cuttable(alice);
+    await whileSignInsAreRefused(alice, x.port, async () => {
+      await alice.reload();
+      await expect(alice.getByRole("alert").filter({ hasText: `${x.domain} refused this device's sign-in` })).toContainText(
+        "Slow down",
+        { timeout: 30_000 },
+      );
+    });
   } finally {
     for (const context of contexts) await context.close();
     for (const server of servers) await stop(server);
@@ -4800,7 +5327,6 @@ test("an admin's app fails a community over to its network's copy while its serv
     await found(alice, x, "Lantern club", "Alice");
     await alice.getByRole("button", { name: "Community settings" }).click();
     await expect(copies(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
@@ -4986,6 +5512,8 @@ test("a member whose home keeps no copy reads a conversation from its server's n
     await alice.getByRole("textbox", { name: "Message Bob" }).fill("the boat leaves at six");
     await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
     await expect(aliceLog.getByText("the boat leaves at six")).toBeVisible({ timeout: 30_000 });
+    // Shown while it is still being sent: her server holds it from here.
+    await expect(aliceLog.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
     const texts = (s: typeof x, which: string) =>
       execFileSync("psql", [
         databaseUrl(s.db),
@@ -5200,14 +5728,9 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     const sql = (statement: string) => execFileSync("psql", [databaseUrl(s.db), "-tAc", statement]).toString().trim();
     const toHome = (page: Page) =>
       page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
-    const settings = async (page: Page) => {
-      await page.locator("footer.me").getByRole("button", { name: "Settings" }).click();
-      return page.getByRole("dialog", { name: "Settings" });
-    };
     const recoveryShown = async (page: Page) => {
-      const banner = page.getByRole("region", { name: "Recovery key" });
-      await banner.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
-      return (await banner.locator("code.recovery-key").textContent())!;
+      const dialog = page.getByRole("dialog", { name: "Save your recovery key" });
+      return (await dialog.locator("code.recovery-key").textContent({ timeout: 30_000 }))!;
     };
 
     // Before its owner claims it, the server offers no sign-up.
@@ -5238,7 +5761,9 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await screen(bob, "20-open-signup-home");
     expect(sql("SELECT count(*) FROM home_accounts")).toBe("2");
     await expect(bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Lighthouse/ })).toHaveCount(0);
+    await bob.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
     const firstRecovery = await recoveryShown(bob);
+    await bob.getByRole("dialog").getByRole("button", { name: "Later" }).click();
 
     // Friends, then a direct conversation.
     await bob.getByLabel("Add a friend by their address").fill(`alice@${s.domain}`);
@@ -5250,22 +5775,22 @@ test("someone makes an account by open sign-up with a password, a friend sees th
 
     // Alice fills in her profile: a picture, a status and a description,
     // and a new display name.
-    const dialog = await settings(alice);
-    await dialog.getByRole("button", { name: "Edit profile…" }).click();
-    const profile = alice.getByRole("dialog", { name: "Your profile" });
+    const profile = await settingsOf(alice, "Profile");
     // A 2x2 PNG.
     const png = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGM4YaMBRAwQCgAjXgSxbgN+HAAAAABJRU5ErkJggg==",
       "base64",
     );
     await profile.locator('input[type="file"]').setInputFiles({ name: "me.png", mimeType: "image/png", buffer: png });
-    await expect(profile.getByRole("img", { name: "Your picture" })).toBeVisible();
+    await expect(profile.locator("img.avatar")).toBeVisible();
     await profile.getByLabel("Display name").fill("Alice Lamp");
     await profile.getByLabel("Status").fill("Out sailing");
     await profile.getByLabel("About you").fill("Keeps the light on.");
     await screen(alice, "21-edit-profile");
-    await profile.getByRole("button", { name: "Save" }).click();
-    await expect(profile).toHaveCount(0, { timeout: 30_000 });
+    await alice.getByRole("button", { name: "Save", exact: true }).click();
+    // It says "Saving…" until the server has it.
+    await expect(alice.getByRole("button", { name: /^(Save|Saving…)$/ })).toHaveCount(0, { timeout: 30_000 });
+    await closeSettings(alice);
     // The server holds the profile only sealed, at one padded size.
     const stored = sql("SELECT encode(sealed, 'escape') FROM profiles");
     expect(stored).not.toContain("Out sailing");
@@ -5292,29 +5817,32 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     // it isn't asked for. The new one shows for saving.
     const recoveryOf = () => sql(`SELECT encode(i.recovery_key, 'hex') FROM identities i JOIN home_accounts a USING (identity_key) WHERE a.name = 'bob'`);
     const pinned = recoveryOf();
-    let bobSettings = await settings(bob);
+    let bobSettings = await settingsOf(bob, "Account");
     await bobSettings.getByRole("button", { name: "Replace recovery key…" }).click();
     let replace = bob.getByRole("dialog", { name: "New recovery key" });
     await expect(replace.getByText("This device still has your current recovery key")).toBeVisible();
-    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await replace.getByRole("button", { name: "Make a new key" }).click();
     await expect(replace).toHaveCount(0, { timeout: 30_000 });
     const secondRecovery = await recoveryShown(bob);
     expect(secondRecovery).not.toBe(firstRecovery);
     expect(recoveryOf()).not.toBe(pinned);
     await bob.getByRole("button", { name: "I've saved it" }).click();
-    await expect(bob.getByRole("region", { name: "Recovery key" })).toHaveCount(0);
+    await closeSettings(bob);
+    await expect(bob.getByRole("region", { name: "Finish setting up" })).toHaveCount(0);
 
     // Now it asks for the current key, and the replaced one opens nothing.
-    bobSettings = await settings(bob);
+    bobSettings = await settingsOf(bob, "Account");
     await bobSettings.getByRole("button", { name: "Replace recovery key…" }).click();
     replace = bob.getByRole("dialog", { name: "New recovery key" });
     await replace.getByLabel("Your current recovery key").fill(firstRecovery);
-    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await replace.getByRole("button", { name: "Make a new key" }).click();
     await expect(replace.getByRole("alert")).toHaveText("That isn't your recovery key.");
     await replace.getByLabel("Your current recovery key").fill(secondRecovery);
-    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await replace.getByRole("button", { name: "Make a new key" }).click();
     await expect(replace).toHaveCount(0, { timeout: 30_000 });
     expect(await recoveryShown(bob)).not.toBe(secondRecovery);
+    await bob.getByRole("button", { name: "I've saved it" }).click();
+    await closeSettings(bob);
 
     // The conversation goes on: its log follows Bob's new recovery key.
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click();
@@ -5324,6 +5852,823 @@ test("someone makes an account by open sign-up with a password, a friend sees th
   } finally {
     for (const context of contexts) await context.close();
     await stop(server);
+  }
+});
+
+test("a replaced recovery key opens the account's vault, and still changes keys in a community at another server", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
+  const [x, y] = [at(62, "r"), at(63, "v")];
+  freshDatabase(x.db);
+  freshDatabase(y.db);
+  const servers = [await startServer(x.db, x.domain, x.port), await startServer(y.db, y.domain, y.port)];
+  const contexts: BrowserContext[] = [];
+  try {
+    const found = async (s: typeof x, community: string, name: string) => {
+      const { context, page } = await person(browser);
+      contexts.push(context);
+      await page.goto(setupLink(s.db, s.domain, `http://${s.domain}:${s.port}`));
+      await page.getByLabel("Community name").fill(community);
+      await page.getByLabel("What should people call you?").fill(name);
+      await page.getByLabel("Choose a password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Create community" }).click();
+      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+      return page;
+    };
+    const rosa = await found(x, "Rowing", "Rosa");
+    const vera = await found(y, "Velo", "Vera");
+    await vera.getByRole("button", { name: "Invite people" }).click();
+    const invite = await vera.getByLabel("Community invite link").inputValue();
+    await vera.getByRole("button", { name: "Close" }).click();
+
+    // Away from her home, Rosa takes part under a key of its own, whose
+    // recovery key is sealed to her first one.
+    await rosa.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
+    const add = rosa.getByRole("dialog", { name: "Add a server" });
+    await add.getByLabel("Invite link").fill(invite);
+    await add.getByRole("button", { name: "Continue" }).click();
+    await rosa.getByRole("dialog", { name: "Join Velo" }).getByRole("button", { name: "Join Velo" }).click();
+    await expect(rosa.getByRole("heading", { name: "Velo" })).toBeVisible({ timeout: 30_000 });
+
+    await (await settingsOf(rosa, "Account")).getByRole("button", { name: "Replace recovery key…" }).click();
+    const replace = rosa.getByRole("dialog", { name: "New recovery key" });
+    await replace.getByRole("button", { name: "Make a new key" }).click();
+    // The new one shows next, for saving.
+    const save = rosa.getByRole("dialog", { name: "Save your recovery key" });
+    const recovery = (await save.locator("code.recovery-key").textContent({ timeout: 30_000 }))!;
+    await save.getByRole("button", { name: "I've saved it" }).click();
+    await closeSettings(rosa);
+    const opensVault = async () => {
+      await expect((await settingsOf(rosa, "Account")).getByText("opens what your server keeps for you")).toBeVisible({ timeout: 30_000 });
+      await closeSettings(rosa);
+    };
+    await opensVault();
+
+    await (await settingsOf(rosa, "Account")).getByRole("button", { name: "Change keys…" }).click();
+    const change = rosa.getByRole("dialog", { name: "Change keys" });
+    await change.getByLabel("Recovery key").fill(recovery);
+    await change.getByLabel("New password").fill("staple horse battery");
+    // Who takes part at the other server, by key: Vera and Rosa.
+    const known = () => execFileSync("psql", [databaseUrl(y.db), "-tAc", "SELECT count(*) FROM identities"]).toString().trim();
+    expect(known()).toBe("2");
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(change).toHaveCount(0, { timeout: 60_000 });
+    await closeSettings(rosa);
+    await opensVault();
+    await rosa.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Velo/ }).click();
+    // The community's names come back with the first message.
+    await send(vera, "still here?");
+    await expect(log(rosa).getByText("still here?")).toBeVisible({ timeout: 60_000 });
+    await send(rosa, "under new keys");
+    await expect(log(vera).getByText("under new keys")).toBeVisible({ timeout: 60_000 });
+    expect(known()).toBe("3");
+
+    // The key as someone saved it, tried on what the home holds.
+    await (await settingsOf(rosa, "Account")).getByRole("button", { name: "Check recovery key…" }).click();
+    const check = rosa.getByRole("dialog", { name: "Check your recovery key" });
+    await check.getByLabel("Recovery key").fill("not my recovery key");
+    await check.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(check.getByRole("alert")).toHaveText("That isn't your recovery key.");
+    await check.getByLabel("Recovery key").fill(recovery);
+    await check.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(check.getByRole("status")).toContainText("it opens what your server keeps for you", { timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    for (const server of servers) await stop(server);
+  }
+});
+
+const LONG_NAME = "Quinn-Alexandrina Featherstonehaugh";
+
+/// Quinn, at home on one server with two browsers signed in, starts to move
+/// their home to another whose community they are in: `page` and `laptop`
+/// are the browsers, `moving` the new home's window, open on its form.
+/// With `ended`, the browsers' sign-ins at the first server end before.
+/// With `long`, the browsers are phones, and Quinn goes by a long name.
+/// `founder` is who the other community is of: with the same name, Quinn's
+/// account gets another there.
+async function startedMove(
+  browser: Browser,
+  ports: number,
+  names: [string, string],
+  { ended = false, long = false, founder = long ? LONG_NAME : "Yves" }: { ended?: boolean; long?: boolean; founder?: string } = {},
+) {
+  const [x, y] = names.map((name, i) => ({ port: PORT + ports + i, domain: `${name}.localhost`, db: `${DB}_move${ports + i}` }));
+  const who = long ? LONG_NAME : "Quinn";
+  const servers: Awaited<ReturnType<typeof startServer>>[] = [];
+  const contexts: BrowserContext[] = [];
+  const end = async () => {
+    for (const context of contexts) await context.close();
+    for (const server of servers) await stop(server);
+  };
+  const originOf = (s: typeof x) => `http://${s.domain}:${s.port}`;
+  try {
+    for (const s of [x, y]) {
+      freshDatabase(s.db);
+      servers.push(await startServer(s.db, s.domain, s.port));
+    }
+    const found = async (s: typeof x, community: string, name: string) => {
+      const { context, page } = await person(browser, true, long);
+      contexts.push(context);
+      await page.goto(setupLink(s.db, s.domain, originOf(s)));
+      await page.getByLabel("Community name").fill(community);
+      await page.getByLabel("What should people call you?").fill(name);
+      await page.getByLabel("Choose a password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Create community" }).click();
+      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+      return page;
+    };
+    const page = await found(x, "Quilting", who);
+    const name = execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT name FROM home_accounts"]).toString().trim();
+    const other = await found(y, "Yarn", founder);
+    await other.getByRole("button", { name: "Invite people" }).click();
+    const invite = await other.getByLabel("Community invite link").inputValue();
+    await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
+    const add = page.getByRole("dialog", { name: "Add a server" });
+    await add.getByLabel("Invite link").fill(invite);
+    await add.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("dialog", { name: "Join Yarn" }).getByRole("button", { name: "Join Yarn" }).click();
+    await expect(page.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+
+    const { context, page: laptop } = await person(browser, true, long);
+    contexts.push(context);
+    await laptop.goto(originOf(x));
+    await expect(laptop.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+    await laptop.getByLabel("Your name here").fill(name);
+    await laptop.getByLabel("Password").fill("correct horse battery");
+    await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+
+    await expect((await settingsOf(page, "Devices")).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await closeSettings(page);
+    if (ended) execFileSync("psql", [databaseUrl(x.db), "-qc", "UPDATE account_sessions SET expires_at = now() - interval '1 minute'"]);
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Move home…" }).click();
+    await expect(page.getByRole("dialog", { name: "Move home" }).getByRole("status")).toHaveCount(ended ? 1 : 0, { timeout: 30_000 });
+    if (ended && !long) await screen(page, "48-move-untold");
+    if (long) await phones(page, page.getByRole("dialog", { name: "Move home" }), "50-phone-move-home");
+    const [moving] = await Promise.all([
+      page.context().waitForEvent("page"),
+      page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).click(),
+    ]);
+    await expect(moving.getByRole("heading", { name: `Make ${y.domain} your home` })).toBeVisible({ timeout: 30_000 });
+    await moving.getByLabel("Choose a password").fill("correct horse battery staple");
+    /// The address the first server serves for Quinn.
+    const serves = async () =>
+      new RegExp(`${name}@[a-z.-]+localhost`).exec(
+        Buffer.from(await servedDocument(`http://127.0.0.1:${x.port}`, name), "base64").toString("latin1"),
+      )?.[0];
+    return { page, laptop, moving, serves, here: `${name}@${x.domain}`, there: `${name}@${y.domain}`, end };
+  } catch (error) {
+    await end();
+    throw error;
+  }
+}
+
+test("a move no signed-in device made changes nothing at home, is asked about, and is refused for good", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, laptop, moving, serves, here, there, end } = await startedMove(browser, 72, ["qa", "qb"]);
+  try {
+    // The window holds the account's keys, and the page that could tell
+    // its home is gone: as with keys someone copied.
+    await page.close();
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+
+    const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+    await expect(asked).toContainText(`Did you move your account to ${there}?`, { timeout: 60_000 });
+    await screen(laptop, "46-did-you-move");
+    expect(await serves()).toBe(here);
+    await expect(laptop.locator("footer.me")).toContainText(here);
+    // The account goes on meanwhile.
+    await send(laptop, "still at home");
+    await expect(log(laptop).getByText("still at home")).toBeVisible({ timeout: 30_000 });
+    // As an app up to 0.6.2 left open here, which believes the log, tells
+    // the home of it: that the home serves it is no answer either.
+    const sql = (db: string, query: string) => execFileSync("psql", [databaseUrl(`${DB}_move${db}`), "-tAc", query]).toString().trim();
+    const row = sql("73", `SELECT version || ',' || encode(document, 'hex') FROM identities WHERE address = '${there}'`);
+    const [version, document] = row.split(",");
+    sql("72", `UPDATE identities SET address = '${there}', version = ${version}, document = decode('${document}', 'hex') WHERE address = '${here}'`);
+    expect(await serves()).toBe(there);
+    await laptop.reload();
+    await expect(asked).toBeVisible({ timeout: 30_000 });
+    await expect(laptop.locator("footer.me")).toContainText(here);
+
+    await asked.getByRole("button", { name: "I didn't move it" }).click();
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    const stays = laptop.getByRole("dialog", { name: "Your account stays" });
+    await expect(stays).toBeVisible({ timeout: 30_000 });
+    await screen(laptop, "47-account-stays");
+    await expect(asked).toHaveCount(0);
+    // The device that came with the move is off the account, and deletes
+    // what it kept once its person says so.
+    const off = moving.getByRole("region", { name: "Did you remove this device?" });
+    await expect(off).toContainText(`move the account to ${here}`, { timeout: 60_000 });
+    await off.getByRole("button", { name: "I removed it" }).click();
+    await agree(moving);
+    await expect(moving.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({
+      timeout: 60_000,
+    });
+    await stays.getByRole("button", { name: "Change keys…" }).click();
+    await laptop.getByRole("dialog", { name: "Change keys" }).getByRole("button", { name: "Cancel" }).click();
+    expect(await serves()).toBe(here);
+    await laptop.reload();
+    await expect(await settingsOf(laptop, "Account")).toContainText(here);
+    await closeSettings(laptop);
+    await laptop.waitForTimeout(15_000);
+    await expect(asked).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
+test("a move from a device whose sign-in ended says that the old home doesn't know", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, moving, serves, here, there, end } = await startedMove(browser, 76, ["qe", "qf"], { ended: true });
+  try {
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click({ timeout: 30_000 });
+    await closeSettings(page);
+    const moved = page.getByRole("region", { name: "Your account moved" });
+    await expect(moved).toContainText(`Your account moved to ${there}.`);
+    await expect(moved).toContainText("That server doesn't know", { timeout: 30_000 });
+    await screen(page, "49-moved-untold");
+    expect(await serves()).toBe(here);
+    // It tries again each time the app starts.
+    await dialogGone(page);
+    await page.reload();
+    await expect(moved).toContainText("That server doesn't know", { timeout: 60_000 });
+
+    // The account's session alone tells the old home, once it holds.
+    const signIns = (hold: string) =>
+      execFileSync("psql", [databaseUrl(`${DB}_move76`), "-qc", `UPDATE account_sessions SET expires_at = now() ${hold} interval '1 hour'`]);
+    signIns("+");
+    await moving.close();
+    await cuttable(page, ["//qe.localhost:"]);
+    await page.reload();
+    await expect.poll(serves, { timeout: 30_000 }).toBe(there);
+    await expect(moved).toBeVisible({ timeout: 30_000 });
+    await expect(moved).not.toContainText("doesn't know");
+
+    // Told, the old home gives the account back only to a device signed in.
+    signIns("-");
+    await moved.getByRole("button", { name: "I didn't move it" }).click();
+    await page.getByRole("button", { name: "Keep it here" }).click();
+    await expect(page.getByRole("dialog", { name: "Keep your account here" }).getByRole("alert")).toHaveText(
+      "This device's sign-in at qe.localhost has ended. Sign in there in another browser: that brings your account back to it.",
+    );
+    expect(await serves()).toBe(there);
+  } finally {
+    await end();
+  }
+});
+
+test("a device whose sign-in ended refuses a move its old home wasn't told of, and the mover is asked", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, laptop, moving, serves, here, there, end } = await startedMove(browser, 88, ["qp", "qq"], { ended: true });
+  try {
+    const version = () => execFileSync("psql", [databaseUrl(`${DB}_move88`), "-tAc", "SELECT version FROM identities"]).toString().trim();
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Done" }).click({ timeout: 30_000 });
+    await closeSettings(page);
+    await expect(page.getByRole("region", { name: "Your account moved" })).toContainText("That server doesn't know", { timeout: 30_000 });
+    expect(await serves()).toBe(here);
+    const before = version();
+
+    // The laptop, whose sign-in there ended too, holds the keys and stays:
+    // it refuses, which brings the old home a later version with the
+    // address it has, as anyone with the keys can. The page stays where it
+    // moved, and asks.
+    const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+    await asked.getByRole("button", { name: "I didn't move it" }).click({ timeout: 60_000 });
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect.poll(version, { timeout: 30_000 }).not.toBe(before);
+    expect(await serves()).toBe(here);
+    await dialogGone(page);
+    await page.reload();
+    await expect(page.getByRole("region", { name: "Did you move your account?" })).toContainText(`Did you move your account to ${here}?`, { timeout: 60_000 });
+    await expect(page.getByRole("region", { name: "Your account moved" })).toContainText(`Your account moved to ${there}.`);
+  } finally {
+    await end();
+  }
+});
+
+test("a refused move stays refused when this device changed the account meanwhile", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, laptop, moving, serves, here, there, end } = await startedMove(browser, 64, ["qg", "qh"]);
+  try {
+    await page.close();
+    // Out of reach of the other server, the laptop hears of no move and
+    // makes the same next version of the account's document.
+    await cuttable(laptop, ["//qh.localhost:"]);
+    await laptop.reload();
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    const devices = await settingsOf(laptop, "Devices");
+    await devices.getByRole("button", { name: /^Remove/ }).click();
+    await agree(laptop);
+    await expect(devices.getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
+    await closeSettings(laptop);
+
+    await laptop.unroute(ENGINE_WORKER);
+    await dialogGone(laptop);
+    await laptop.reload();
+    const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+    await expect(asked).toContainText(`Did you move your account to ${there}?`, { timeout: 60_000 });
+    await asked.getByRole("button", { name: "I didn't move it" }).click();
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    expect(await serves()).toBe(here);
+    await dialogGone(laptop);
+    await laptop.reload();
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await laptop.waitForTimeout(15_000);
+    await expect(asked).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
+test("what is said of a move fits a phone, with long names and addresses", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const { page, laptop, moving, here, end } = await startedMove(
+    browser,
+    78,
+    ["reading-circle.old-harbour-and-lighthouse-quarter", "gardeners.the-long-meadow-allotment-society"],
+    { ended: true, long: true },
+  );
+  const banner = (p: Page, name: string) => p.getByRole("region", { name, exact: true });
+  try {
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await phones(moving, banner(moving, "Your new name"), "51-phone-renamed");
+    const done = page.getByRole("dialog", { name: "Move home" });
+    await expect(done.getByRole("status")).toContainText("Your account moved.", { timeout: 30_000 });
+    await done.getByRole("button", { name: "Done" }).click();
+    await closeSettings(page);
+    await expect(banner(page, "Your account moved")).toContainText("doesn't know", { timeout: 30_000 });
+    await phones(page, banner(page, "Your account moved"), "52-phone-moved-untold");
+
+    const asked = banner(laptop, "Did you move your account?");
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    await phones(laptop, asked, "53-phone-did-you-move");
+    // Out of reach of its home, it can't take the account back yet.
+    const lookup = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/id/");
+    await laptop.context().route(lookup, (route) => route.abort());
+    await asked.getByRole("button", { name: "I didn't move it" }).click();
+    const keep = laptop.getByRole("dialog", { name: "Keep your account here" });
+    await keep.getByRole("button", { name: "Keep it here" }).click();
+    await expect(keep.getByRole("alert")).toContainText("has ended.");
+    await phones(laptop, keep, "54-phone-keep-refused");
+    await laptop.context().unroute(lookup);
+    await keep.getByRole("button", { name: "Keep it here" }).click();
+    const stays = laptop.getByRole("dialog", { name: "Your account stays" });
+    await expect(stays).toBeVisible({ timeout: 30_000 });
+    await phones(laptop, stays, "55-phone-account-stays");
+    await stays.getByRole("button", { name: "Later" }).click();
+    await expect(await settingsOf(laptop, "Account")).toContainText(here);
+    const off = banner(moving, "Did you remove this device?");
+    await expect(off).toContainText(here, { timeout: 60_000 });
+    await phones(moving, off, "56-phone-did-you-remove");
+  } finally {
+    await end();
+  }
+});
+
+test("a removal no signed-in device made deletes nothing, and refusing it brings every device back", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, laptop, moving, serves, here, end } = await startedMove(browser, 80, ["qg", "qh"], { founder: "Quinn" });
+  const db = databaseUrl(`${DB}_move80`);
+  const asked = laptop.getByRole("region", { name: "Did you remove this device?" });
+  const refuse = async () => {
+    await asked.getByRole("button", { name: "I didn't remove it" }).click();
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect(asked).toHaveCount(0);
+    await expect((await settingsOf(laptop, "Devices")).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await closeSettings(laptop);
+    await expect(laptop.locator("footer.me")).toContainText("Quinn");
+    await expect(laptop.locator("footer.me")).toContainText(here);
+  };
+  try {
+    const address = laptop.url();
+    // With a move, under another name, whose maker leaves out every device
+    // the account had, while the laptop is away: its home refuses it then.
+    await laptop.goto("about:blank");
+    await page.close();
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    const theirs = (await settingsOf(moving, "Devices")).getByRole("listitem");
+    for (let left = await theirs.count(); left > 1; left--) {
+      await theirs.filter({ hasNotText: "This device" }).first().getByRole("button", { name: /^Remove/ }).click();
+      await agree(moving);
+      await expect(theirs).toHaveCount(left - 1, { timeout: 30_000 });
+    }
+    await laptop.goto(address);
+    await expect(asked).toContainText(/move the account to quinn\d{4}@qh\.localhost/, { timeout: 60_000 });
+    await refuse();
+    await laptop.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Quilting/ }).click();
+    await send(laptop, "still at home");
+    await expect(log(laptop).locator(".message:not(.pending)", { hasText: "still at home" })).toBeVisible({ timeout: 60_000 });
+    expect(await serves()).toBe(here);
+
+    // At the home itself, as after a sign-in with the identity key alone:
+    // the home serves the removal, the laptop's sign-in goes on, and no
+    // signed-in device gave its word.
+    await laptop.goto("about:blank");
+    execFileSync("psql", [db, "-qc", "CREATE TABLE signed_in AS SELECT * FROM account_sessions"]);
+    const home = await page.context().newPage();
+    await home.goto(address);
+    const devices = (await settingsOf(home, "Devices")).getByRole("listitem");
+    await devices.getByRole("button", { name: /^Remove/ }).click();
+    await agree(home);
+    await expect(devices).toHaveCount(1, { timeout: 30_000 });
+    execFileSync("psql", [db, "-qc", "CREATE TABLE gone AS SELECT * FROM removed_devices; DELETE FROM removed_devices; INSERT INTO account_sessions SELECT * FROM signed_in ON CONFLICT DO NOTHING"]);
+    await laptop.goto(address);
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    await screen(laptop, "50-did-you-remove");
+    await refuse();
+    await expect(devices).toHaveCount(2, { timeout: 30_000 });
+
+    // A signed-in device's word holds whatever the documents say.
+    execFileSync("psql", [db, "-qc", "INSERT INTO removed_devices SELECT * FROM gone"]);
+    await laptop.reload();
+    await expect(laptop.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await end();
+  }
+});
+
+/// What `page`'s device keeps of its account, before `patch` changes it:
+/// its fields `set` to new values, and those in `drop` deleted. With a
+/// patch, the app must not be running, since every start of it writes
+/// what it keeps.
+function keptAccount(page: Page, patch?: { set?: Record<string, unknown>; drop?: string[] }): Promise<Record<string, unknown>> {
+  return page.evaluate(async (patch) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const opening = indexedDB.open("comvoip");
+      opening.onsuccess = () => resolve(opening.result);
+      opening.onerror = () => reject(opening.error);
+    });
+    const done = <T,>(r: IDBRequest<T>) =>
+      new Promise<T>((resolve, reject) => {
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+    const store = () => db.transaction("kv", "readwrite").objectStore("kv");
+    const key = (await done(store().get("key"))) as CryptoKey;
+    const sealed = (await done(store().get("account"))) as { iv: Uint8Array<ArrayBuffer>; data: ArrayBuffer };
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv }, key, sealed.data);
+    const account = JSON.parse(new TextDecoder().decode(plain)) as Record<string, unknown>;
+    if (patch) {
+      const changed: Record<string, unknown> = { ...account, ...patch.set };
+      for (const field of patch.drop ?? []) delete changed[field];
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(changed)));
+      await done(store().put({ iv, data }, "account"));
+    }
+    db.close();
+    return account;
+  }, patch);
+}
+
+/// Changes what `page`'s device keeps, while its app isn't running.
+async function changeKept(page: Page, patch: { set?: Record<string, unknown>; drop?: string[] }) {
+  const address = page.url();
+  await page.route("**/*.js", (route) => route.abort());
+  await page.goto(address);
+  await keptAccount(page, patch);
+  await page.unroute("**/*.js");
+  await page.reload();
+}
+
+/// The account's keys as the app makes them, run here, for documents
+/// signed with the identity key alone.
+interface Core {
+  initSync(input: { module: Buffer }): unknown;
+  document_info(document: string): string;
+  public_key_of(seed: string): string;
+  merge_fork(seed: string, winner: string, loser: string): string;
+  with_address(seed: string, document: string, address: string): string;
+  without_device(seed: string, document: string, device: string): string;
+}
+let loaded: Core | null = null;
+async function core(): Promise<Core> {
+  if (!loaded) {
+    const wasm = (await import(pathToFileURL(`${process.cwd()}/src/wasm/comvoip_wasm.js`).href)) as Core;
+    wasm.initSync({ module: readFileSync(`${process.cwd()}/src/wasm/comvoip_wasm_bg.wasm`) });
+    loaded = wasm;
+  }
+  return loaded;
+}
+
+/// Quinn's home alone, with the community Quilting, and Quinn's first
+/// browser there: `signIn` adds another, `sql` asks the home's database,
+/// and `document` and `store` read and write the document the home serves,
+/// as one brought at its gateway is.
+async function oneHome(browser: Browser, port: number, name: string) {
+  const s = { port: PORT + port, domain: `${name}.localhost`, db: `${DB}_${name}` };
+  const origin = `http://${s.domain}:${s.port}`;
+  const contexts: BrowserContext[] = [];
+  freshDatabase(s.db);
+  const server = await startServer(s.db, s.domain, s.port);
+  const end = async () => {
+    for (const context of contexts) await context.close();
+    await stop(server);
+  };
+  try {
+    const { context, page } = await person(browser);
+    contexts.push(context);
+    await page.goto(setupLink(s.db, s.domain, origin));
+    await page.getByLabel("Community name").fill("Quilting");
+    await page.getByLabel("What should people call you?").fill("Quinn");
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    const signIn = async () => {
+      const { context, page } = await person(browser);
+      contexts.push(context);
+      await page.goto(origin);
+      await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+      await page.getByLabel("Your name here").fill("quinn");
+      await page.getByLabel("Password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+      return page;
+    };
+    const sql = (query: string) => execFileSync("psql", [databaseUrl(s.db), "-tAc", query]).toString().trim();
+    const here = `quinn@${s.domain}`;
+    const document = () => Buffer.from(sql(`SELECT encode(document, 'hex') FROM identities WHERE address = '${here}'`), "hex").toString("base64url");
+    const store = (document: string, version: number) =>
+      sql(
+        `UPDATE identities SET document = decode('${Buffer.from(document, "base64url").toString("hex")}', 'hex'), version = ${version} WHERE address = '${here}'`,
+      );
+    // The page's devices, in its settings, opened anew.
+    const devices = async (p: Page) => {
+      if (await p.getByRole("dialog", { name: "Settings", exact: true }).isVisible()) await closeSettings(p);
+      return (await settingsOf(p, "Devices")).getByRole("listitem");
+    };
+    const keys = async (p: Page) => JSON.parse((await keptAccount(p)).identity as string) as { identitySeed: string; deviceSeed: string };
+    return { page, origin, here, signIn, sql, document, store, devices, keys, end };
+  } catch (error) {
+    await end();
+    throw error;
+  }
+}
+
+/// Someone with a copy of the account's keys leaves the phone out of the
+/// home's document, without revoking it, and puts a move that lists the
+/// phone again where the laptop hears of it; the person refuses the move on
+/// the laptop, while the phone is away. With `lapsed`, the phone's sign-in
+/// has ended by then.
+async function refusedWhileAway(browser: Browser, port: number, name: string, lapsed: boolean) {
+  const home = await oneHome(browser, port, name);
+  const { page: laptop, signIn, document, store, keys } = home;
+  const wasm = await core();
+  const version = (d: string) => (JSON.parse(wasm.document_info(d)) as { version: number }).version;
+  const next = (seed: string, d: string) => wasm.merge_fork(seed, d, d);
+  try {
+    const alone = document();
+    const phone = await signIn();
+    await send(phone, "from the phone");
+    await expect(log(phone).locator(".message:not(.pending)", { hasText: "from the phone" })).toBeVisible({ timeout: 60_000 });
+    const { identitySeed: seed, deviceSeed } = await keys(phone);
+    await phone.goto("about:blank");
+    if (lapsed) home.sql(`UPDATE account_sessions SET expires_at = now() - interval '1 minute' WHERE device_key = decode('${Buffer.from(wasm.public_key_of(deviceSeed), "base64url").toString("hex")}', 'hex')`);
+    const both = document();
+    let left = alone;
+    while (version(left) <= version(both)) left = next(seed, left);
+    const away = wasm.with_address(seed, next(seed, both), "quinn@elsewhere.localhost");
+    store(left, version(left));
+    await changeKept(laptop, { set: { heardMove: away } });
+    const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+    await asked.getByRole("button", { name: "I didn't move it" }).click({ timeout: 60_000 });
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await phone.goto(home.origin);
+    return { ...home, phone };
+  } catch (error) {
+    await home.end();
+    throw error;
+  }
+}
+
+test("refusing a move keeps every device signed in to the account, though the home's document left one out", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, phone, devices, end } = await refusedWhileAway(browser, 84, "ql", false);
+  try {
+    await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 60_000 });
+    await expect(await devices(laptop)).toHaveCount(2, { timeout: 30_000 });
+    await phone.waitForTimeout(15_000);
+    await expect(phone.getByRole("heading", { name: "This device was removed from your account." })).toHaveCount(0);
+    await expect(phone.getByRole("region", { name: "Did you remove this device?" })).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
+test("a device of the person's that a refusal signed out keeps its messages, asks, and comes back", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, phone, devices, end } = await refusedWhileAway(browser, 85, "qm", true);
+  try {
+    const asked = phone.getByRole("region", { name: "Did you remove this device?" });
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 30_000 });
+    await expect(await devices(laptop)).toHaveCount(1, { timeout: 30_000 });
+    await asked.getByRole("button", { name: "I didn't remove it" }).click();
+    await phone.getByRole("button", { name: "Keep it here" }).click();
+    await phone.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect(asked).toHaveCount(0);
+    await laptop.reload();
+    await expect(await devices(laptop)).toHaveCount(2, { timeout: 30_000 });
+    await phone.reload();
+    await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 60_000 });
+  } finally {
+    await end();
+  }
+});
+
+test("a device left out while away keeps the one added meanwhile, and only Remove, or Erase it, deletes one", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const { page: laptop, origin, signIn, document, store, devices, keys, end } = await oneHome(browser, 86, "qn");
+  const wasm = await core();
+  try {
+    const phone = await signIn();
+    await send(phone, "from the phone");
+    await expect(log(phone).locator(".message:not(.pending)", { hasText: "from the phone" })).toBeVisible({ timeout: 60_000 });
+    const { identitySeed: seed, deviceSeed } = await keys(phone);
+    await phone.goto("about:blank");
+    const tablet = await signIn();
+    await expect(await devices(laptop)).toHaveCount(3, { timeout: 30_000 });
+    const dropped = wasm.without_device(seed, document(), wasm.public_key_of(deviceSeed));
+    store(dropped, (JSON.parse(wasm.document_info(dropped)) as { version: number }).version);
+    // A document only brought to the home left the phone out: the laptop
+    // takes it, but offers nothing to erase.
+    await laptop.reload();
+    const left = await devices(laptop);
+    await expect(left.filter({ has: laptop.getByRole("button", { name: /^Remove/ }) })).toHaveCount(1, { timeout: 30_000 });
+    await expect(left).toHaveCount(2);
+
+    await phone.goto(origin);
+    const asked = phone.getByRole("region", { name: "Did you remove this device?" });
+    await asked.getByRole("button", { name: "I didn't remove it" }).click({ timeout: 60_000 });
+    await phone.getByRole("button", { name: "Keep it here" }).click();
+    await phone.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect(log(phone).getByText("from the phone")).toBeVisible({ timeout: 30_000 });
+    await laptop.reload();
+    const listed = await devices(laptop);
+    await expect(listed).toHaveCount(3, { timeout: 30_000 });
+    await tablet.reload();
+    await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect(tablet.getByRole("heading", { name: "This device was removed from your account." })).toHaveCount(0);
+
+    // Removed as an app up to 0.6.2 removes a device, which gives the home
+    // no word: the tablet is signed out, and the laptop says it may still
+    // hold messages until it is erased.
+    const word = (url: URL) => url.pathname === "/v1/account/remove-device";
+    await laptop.route(word, (route) => route.fulfill({ status: 404, body: "" }));
+    await laptop.reload();
+    const { deviceSeed: tabletSeed } = await keys(tablet);
+    const tabletKey = wasm.public_key_of(tabletSeed);
+    const theTablet = (await devices(laptop)).filter({ has: laptop.getByRole("button", { name: /^Remove/ }) }).last();
+    await theTablet.getByRole("button", { name: /^Remove/ }).click();
+    await agree(laptop);
+    const out = (await devices(laptop)).filter({ hasText: "Signed out. It may still hold messages." });
+    await expect(out).toHaveCount(1, { timeout: 30_000 });
+    expect(JSON.parse(wasm.document_info(document())).revoked).toContain(tabletKey);
+    await tablet.reload();
+    await expect(tablet.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
+    await laptop.unroute(word);
+    // Erase asks first, and says how it left; cancelled, it says nothing.
+    await out.getByRole("button", { name: /^Erase/ }).click();
+    const sure = laptop.getByRole("alertdialog");
+    await expect(sure).toContainText("No device signed in to your account removed it.");
+    await phones(laptop, sure, "57-phone-erase-it");
+    await sure.getByRole("button", { name: "Cancel" }).click();
+    await tablet.reload();
+    await expect(tablet.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
+    await expect(out).toHaveCount(1);
+    await phones(laptop, out, "58-phone-signed-out-device");
+    await out.getByRole("button", { name: /^Erase/ }).click();
+    await agree(laptop);
+    await expect(out).toHaveCount(0, { timeout: 30_000 });
+    await expect(tablet.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({ timeout: 60_000 });
+    await expect(log(phone).getByText("from the phone")).toBeVisible();
+  } finally {
+    await end();
+  }
+});
+
+test("new keys in a log delete nothing until a home has them from a signed-in device", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, signIn, end } = await oneHome(browser, 87, "qo");
+  try {
+    const phone = await signIn();
+    await send(phone, "from the phone");
+    await expect(log(phone).locator(".message:not(.pending)", { hasText: "from the phone" })).toBeVisible({ timeout: 60_000 });
+    // As where someone with the recovery key alone put new keys in the
+    // community's log: no home of the account has them.
+    const said = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/rotation/");
+    await phone.context().route(said, (route) => route.fulfill({ status: 404, body: "" }));
+    await laptop.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    const banner = laptop.getByRole("dialog", { name: "Save your recovery key" });
+    const recovery = (await banner.locator("code.recovery-key").textContent())!.trim();
+    await banner.getByRole("button", { name: "Close" }).click();
+    await (await settingsOf(laptop, "Account")).getByRole("button", { name: "Change keys…" }).click();
+    const dialog = laptop.getByRole("dialog", { name: "Change keys" });
+    await dialog.getByLabel("Recovery key").fill(recovery);
+    await dialog.getByLabel("New password").fill("battery staple horse");
+    await dialog.getByRole("button", { name: "Change keys" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 });
+
+    const asked = phone.getByRole("region", { name: "Did you change your keys?" });
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+    // It keeps the account, and what it held of it.
+    expect((await keptAccount(phone)).identity).toBeTruthy();
+    // The safe answer comes first, and the other says what it does.
+    await expect(asked.getByRole("button")).toHaveText(["I didn't change them", "I changed them: delete everything on this device…"]);
+    await asked.getByRole("button", { name: "I didn't change them" }).click();
+    await expect(asked.getByRole("status")).toContainText("Then someone else has your recovery key.");
+    await phones(phone, asked, "59-phone-did-you-change-keys");
+    await asked.getByRole("button", { name: /^I changed them/ }).click();
+    const sure = phone.getByRole("alertdialog", { name: "Delete your account from this device?" });
+    await sure.getByRole("button", { name: "Cancel" }).click();
+    await expect(sure).toHaveCount(0);
+    expect((await keptAccount(phone)).identity).toBeTruthy();
+    await phone.reload();
+    await expect(asked).toBeVisible({ timeout: 60_000 });
+
+    // The home has them, from the laptop's change while signed in.
+    await phone.context().unroute(said);
+    await phone.reload();
+    await expect(phone.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
+      timeout: 60_000,
+    });
+  } finally {
+    await end();
+  }
+});
+
+test("a device that followed a move with an earlier app asks, and takes the account back under its own name", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, laptop, moving, serves, here, end } = await startedMove(browser, 82, ["qi", "qj"], { founder: "Quinn" });
+  const db = databaseUrl(`${DB}_move82`);
+  try {
+    await page.close();
+    await moving.getByRole("button", { name: "Move here" }).click();
+    const asked = laptop.getByRole("region", { name: "Did you move your account?" });
+    await asked.getByRole("button", { name: "I moved it" }).click({ timeout: 60_000 });
+    await expect(laptop.getByRole("region", { name: "Your account moved" })).toContainText(/quinn\d{4}@qj\.localhost/, { timeout: 30_000 });
+    const stored = () => execFileSync("psql", [db, "-tAc", "SELECT address FROM identities ORDER BY address LIMIT 1"]).toString().trim();
+    await expect.poll(stored, { timeout: 30_000 }).toMatch(/^quinn\d{4}@qj\.localhost$/);
+
+    // Every start of the app writes what it keeps: the page is left first.
+    // As an app up to 0.6.2 keeps it.
+    execFileSync("psql", [db, "-qc", "DELETE FROM announced_moves"]);
+    await changeKept(laptop, { drop: ["nameHere", "documentHere", "moveMine"] });
+    await expect(asked).toContainText("Until you answer, this device sends nothing there.", { timeout: 60_000 });
+    await asked.getByRole("button", { name: "I didn't move it" }).click();
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    await expect(laptop.getByRole("dialog", { name: "Your account stays" })).toBeVisible({ timeout: 30_000 });
+    expect(await serves()).toBe(here);
+    await expect(asked).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
+test("an account moved away can be taken back on a device left at its old home", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, laptop, moving, serves, here, there, end } = await startedMove(browser, 74, ["qc", "qd"]);
+  try {
+    await moving.getByRole("button", { name: "Move here" }).click();
+    await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
+    // The page that moved it tells the old home, so no device is asked.
+    await expect.poll(serves, { timeout: 30_000 }).toBe(there);
+    await page.close();
+    const moved = laptop.getByRole("region", { name: "Your account moved" });
+    await expect(moved).toContainText(`Your account moved to ${there}.`, { timeout: 60_000 });
+    await expect(moved).not.toContainText("doesn't know");
+    await expect(laptop.getByRole("region", { name: "Did you move your account?" })).toHaveCount(0);
+
+    await moved.getByRole("button", { name: "I didn't move it" }).click();
+    await laptop.getByRole("button", { name: "Keep it here" }).click();
+    await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
+    await expect(moved).toHaveCount(0);
+    expect(await serves()).toBe(here);
+    await send(laptop, "back at home");
+    await expect(log(laptop).getByText("back at home")).toBeVisible({ timeout: 30_000 });
+
+    // The other home's device, which only the move listed, asks in turn.
+    await expect(moving.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
+    await expect(await settingsOf(laptop, "Account")).toContainText(here);
+    await closeSettings(laptop);
+  } finally {
+    await end();
   }
 });
 
@@ -5360,7 +6705,9 @@ test("a member searches the messages their device kept, finds files by name, nev
     const chooser = erin.waitForEvent("filechooser");
     await erin.getByRole("button", { name: "Attach files" }).click();
     await (await chooser).setFiles({ name: "minutes.txt", mimeType: "text/plain", buffer: Buffer.from("the meeting's minutes") });
-    await expect(erin.getByRole("list", { name: "Files to send" }).getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    const chips = erin.getByRole("list", { name: "Files to send" });
+    await expect(chips.getByText("minutes.txt")).toBeVisible();
+    await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
     await erin.getByRole("textbox", { name: "Message #general" }).press("Enter");
     await expect(log(erin).getByText("minutes.txt")).toBeVisible({ timeout: 30_000 });
 
@@ -5381,12 +6728,11 @@ test("a member searches the messages their device kept, finds files by name, nev
 
     // A message deleted for everyone is no longer found, and its words
     // leave the index this device keeps.
-    erin.once("dialog", (d) => d.accept());
-    await log(erin).locator(".message", { hasText: "a secret pancake plan" }).getByRole("button", { name: "Delete message" }).click();
+    await takeBack(erin, log(erin).locator(".message", { hasText: "a secret pancake plan" }));
     await expect(log(erin).getByText("a secret pancake plan")).toHaveCount(0, { timeout: 30_000 });
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("pancake");
-    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await expect(search.getByRole("status")).toContainText("Nothing found here since");
     await expect.poll(() => indexedWords(erin), { timeout: 10_000 }).not.toContain("pancake");
     expect(await indexedWords(erin)).toContain("crepes");
     await search.getByRole("button", { name: "Close" }).click();
@@ -5406,14 +6752,14 @@ test("a member searches the messages their device kept, finds files by name, nev
     await find("hidden");
     await expect(matches).toHaveCount(1);
     await search.getByRole("button", { name: "Close" }).click();
-    erin.once("dialog", (d) => d.accept());
     await erin.getByRole("button", { name: "Edit #secrets" }).click();
     await erin.getByRole("button", { name: "Delete channel" }).click();
+    await agree(erin);
     await expect(erin.getByRole("button", { name: "secrets", exact: true })).toHaveCount(0, { timeout: 30_000 });
     await erin.getByRole("button", { name: "general", exact: true }).click();
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("hidden");
-    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await expect(search.getByRole("status")).toContainText("Nothing found here since");
     await search.getByRole("button", { name: "Close" }).click();
 
     // A match older than what the channel shows is shown from what the
@@ -5436,6 +6782,7 @@ test("a member searches the messages their device kept, finds files by name, nev
       )
       .toBe(1);
     await search.getByRole("button", { name: "Close" }).click();
+    await dialogGone(erin);
     // The first start after them shows them all; the next shows only the
     // newest.
     await erin.reload();
@@ -5443,6 +6790,18 @@ test("a member searches the messages their device kept, finds files by name, nev
     await erin.reload();
     await expect(log(erin).getByText("filler 59")).toBeVisible({ timeout: 30_000 });
     await expect(log(erin).getByText("Crêpes at Anna's on Friday")).toHaveCount(0);
+    // Older ones are read back to by scrolling.
+    await expect
+      .poll(
+        async () => {
+          await log(erin).evaluate((el) => el.scrollBy(0, -500));
+          return log(erin).getByText("Crêpes at Anna's on Friday").count();
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(1);
+    await erin.reload();
+    await expect(log(erin).getByText("filler 59")).toBeVisible({ timeout: 30_000 });
     await erin.getByRole("button", { name: "Search messages" }).click();
     await find("crepes");
     await matches.first().getByRole("button").click();
@@ -5599,7 +6958,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
 
     // Locking stops right after the lock is recorded.
     await gatewayOf(page).evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = true));
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(page, "Devices");
     const settings = page.getByRole("dialog", { name: "Settings" });
     await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
     await settings.getByLabel("PIN or passphrase").fill("12345");
@@ -5615,8 +6974,12 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     expect(cut.lock).toContain("rekeying");
     expect(cut.keys).toContain("account");
     // The tab opened before the lock, which no broadcast told, writes
-    // nothing under the old key: its next save finds the lock changed.
-    await send(other, "sent from the tab opened before the lock");
+    // nothing under the old key: its next save finds the lock changed. That
+    // is the message's, unless one under way finds it sooner.
+    await box(other)
+      .fill("sent from the tab opened before the lock", { timeout: 5_000 })
+      .then(() => box(other).press("Enter", { timeout: 5_000 }))
+      .catch(() => undefined);
     await expect(other.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
 
     // Reopened with the server out of reach: only the PIN opens it, and
@@ -5639,9 +7002,10 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     expect(await keptMessages(page)).toBe(keptBefore);
     // The browser keeps no key that opens anything, and nothing sealed
     // under the one it made.
+    // What was queued beside the state joins it within moments.
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2"]);
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
-    expect(shape.keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
     expect(shape.lock).not.toContain("rekeying");
     // Search finds what was kept before the lock: its index, sealed under
     // the key before, is made again under the new one.
@@ -5681,7 +7045,16 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     await other.getByRole("button", { name: "Forgot your PIN?" }).click();
     await expect(other.getByRole("heading", { name: "Erase this device?" })).toBeVisible();
     await screen(other, "lock-2-erase");
-    await other.getByRole("button", { name: "Erase and sign in again" }).click();
+    // Erasing is offered only once the home is seen to have the account.
+    const erase = other.getByRole("button", { name: "Erase and sign in again" });
+    await other.getByLabel("Your name here").fill("nobody");
+    await other.getByRole("button", { name: "Look for my account" }).click();
+    await expect(other.getByRole("alert")).toContainText("no account named nobody");
+    await expect(erase).toHaveCount(0);
+    await other.getByRole("button", { name: "Try another name" }).click();
+    await other.getByLabel("Your name here").fill("lou");
+    await other.getByRole("button", { name: "Look for my account" }).click();
+    await erase.click();
     await expect(other.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     expect((await storeShape(other)).keys.filter((k) => k !== "key")).toEqual([]);
     expect(await keptMessages(other)).toBe(0);
@@ -5727,7 +7100,7 @@ test("a device's lock changes or turns off only with its current PIN, and what i
     await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
 
     const settings = page.getByRole("dialog", { name: "Settings" });
-    const openSettings = () => page.getByRole("button", { name: "Settings", exact: true }).click();
+    const openSettings = () => settingsOf(page, "Devices");
     const unlock = async (pin: string) => {
       await page.reload();
       await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
@@ -5762,6 +7135,7 @@ test("a device's lock changes or turns off only with its current PIN, and what i
       timeout: 30_000,
     });
     await search.getByRole("button", { name: "Close" }).click();
+    await dialogGone(page);
     await page.reload();
     await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
     await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
@@ -5887,7 +7261,7 @@ for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change 
     const settings = page.getByRole("dialog", { name: "Settings" });
     const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()))!;
     await engine().evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = true));
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(page, "Devices");
     await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
     await settings.getByLabel("PIN or passphrase").fill("112233");
     await settings.getByLabel("Again").fill("112233");
@@ -5903,7 +7277,7 @@ for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change 
     await other.getByRole("button", { name: "Unlock" }).click();
     await expect(other.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
     const s2 = other.getByRole("dialog", { name: "Settings" });
-    await other.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(other, "Devices");
     await s2.getByRole("button", { name: "Change PIN or passphrase…" }).click();
     await s2.getByLabel("Current PIN or passphrase").fill("112233");
     await s2.getByLabel("New PIN or passphrase").fill("998877");
@@ -5912,7 +7286,7 @@ for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change 
     await expect(s2.getByRole("button", { name: "Turn off the lock…" })).toBeVisible({ timeout: 30_000 });
 
     // The first tab, with the old PIN or none, changes nothing and reloads.
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(page, "Devices");
     if (action === "idle") {
       await settings.getByLabel("Lock again after").selectOption("15");
     } else {
@@ -5959,7 +7333,7 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await expect.poll(() => keptMessages(page), { timeout: 30_000 }).toBeGreaterThan(0);
 
     const settings = page.getByRole("dialog", { name: "Settings" });
-    const openSettings = () => page.getByRole("button", { name: "Settings", exact: true }).click();
+    const openSettings = () => settingsOf(page, "Devices");
     const reopened = async () => {
       await page.reload();
       await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
@@ -5974,9 +7348,8 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
     await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
-    const shape = await storeShape(page);
-    expect(shape.cryptoKeys).toEqual([]);
-    expect(shape.keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2"]);
+    expect((await storeShape(page)).cryptoKeys).toEqual([]);
     await reopened();
     await expect(page.getByLabel(/^Your (PIN|passphrase)$/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Lost your passkey?" })).toBeVisible();
@@ -6069,47 +7442,62 @@ test("moderators set automod and slow mode, members report a message, and modera
 
     // Ada adds a rule and turns slow mode on in #general.
     await ada.getByRole("button", { name: "Community settings" }).click();
-    await ada.getByRole("tab", { name: "Moderation" }).click();
+    await ada.getByRole("button", { name: "Moderation", exact: true }).click();
+    await ada.getByRole("button", { name: "New rule…" }).click();
     await ada.getByLabel("Rule name").fill("No swearing");
     await ada.getByLabel("Words and phrases, one per line").fill("darn");
-    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByRole("button", { name: "Create rule" }).click();
     await expect(ada.getByText("No swearing")).toBeVisible();
     await screen(ada, "moderation-settings");
     await ada.getByRole("button", { name: "Close" }).click();
     await ada.getByRole("button", { name: "Edit #general" }).click();
     await ada.getByLabel("Slow mode").selectOption({ label: "1 minute" });
-    await ada.getByRole("button", { name: "Save changes" }).click();
+    await ada.getByRole("button", { name: "Save" }).click();
     await ada.getByRole("button", { name: "Close" }).click();
 
     // Ben's app refuses the text the rule matches, then holds him to slow mode.
     await expect(ben.getByText("Slow mode is on: one message every 1 minute.")).toBeVisible({ timeout: 30_000 });
     await send(ben, "oh darn");
     await expect(ben.getByText('it matches this server\'s rule "No swearing"')).toBeVisible();
+    // What he wrote stays his, after a reload too, until he removes it.
+    const refused = log(ben).locator(".message.failed", { hasText: "oh darn" });
+    await expect(refused).toContainText("Not sent");
+    await ben.reload();
+    await expect(refused).toContainText("Not sent", { timeout: 60_000 });
+    await refused.getByRole("button", { name: "Remove" }).click();
+    await expect(refused).toHaveCount(0);
     await send(ben, "the tomatoes are in");
     await expect(log(ada).getByText("the tomatoes are in")).toBeVisible({ timeout: 30_000 });
     await expect(ben.getByText(/Slow mode: you can send again in \d+ seconds\./)).toBeVisible();
     await expect(ben.getByRole("button", { name: "Send" })).toBeDisabled();
 
-    // Ben reports a message of Ada's that she edited; she sees the edit as
-    // she wrote it, and deleting it from the report deletes the message.
-    await send(ada, "buy my seeds");
-    const adaBox = ada.getByRole("textbox", { name: "Message #general" });
-    await expect(log(ada).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
-    await expect(ada.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    await adaBox.press("ArrowUp");
-    await expect(adaBox).toHaveValue("buy my seeds");
-    await adaBox.fill("buy my seeds at seeds.example");
-    await adaBox.press("Enter");
-    const said = log(ben).locator(".message", { hasText: "buy my seeds at seeds.example" });
+    // Ada reports a message Ben edited; she sees the edit as he wrote it,
+    // and deleting it from the report deletes the message.
+    await ada.getByRole("button", { name: "Edit #general" }).click();
+    await ada.getByLabel("Slow mode").selectOption({ label: "Off" });
+    await ada.getByRole("button", { name: "Save" }).click();
+    await ada.getByRole("button", { name: "Close" }).click();
+    await expect(ben.getByText("Slow mode is on: one message every 1 minute.")).toHaveCount(0, { timeout: 30_000 });
+    await send(ben, "buy my seeds");
+    const benBox = ben.getByRole("textbox", { name: "Message #general" });
+    await expect(log(ben).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
+    // What the rule refused stays, as not sent.
+    await expect(ben.locator(".message.pending:not(.failed)")).toHaveCount(0, { timeout: 30_000 });
+    await benBox.press("ArrowUp");
+    const editing = ben.getByRole("textbox", { name: "Edit your message" });
+    await expect(editing).toHaveValue("buy my seeds");
+    await editing.fill("buy my seeds at seeds.example");
+    await editing.press("Enter");
+    const said = log(ada).locator(".message", { hasText: "buy my seeds at seeds.example" });
     await expect(said.getByText("(edited)")).toBeVisible({ timeout: 30_000 });
     await said.hover();
     await said.getByRole("button", { name: "Report message" }).click();
-    const dialog = ben.getByRole("dialog", { name: "Report message" });
+    const dialog = ada.getByRole("dialog", { name: "Report message" });
     await expect(dialog.getByText("Moderators will see this message and your reason, but not who reported it.")).toBeVisible();
     await dialog.getByLabel("Anything moderators should know (optional)").fill("posted in every channel");
-    await screen(ben, "report-dialog");
+    await screen(ada, "report-dialog");
     await dialog.getByRole("button", { name: "Send report" }).click();
-    await expect(ben.getByText("Reported to the moderators.")).toBeVisible({ timeout: 30_000 });
+    await expect(ada.getByText("Reported to the moderators.")).toBeVisible({ timeout: 30_000 });
 
     await expect(ada.getByRole("button", { name: "Reports (1)" })).toBeVisible({ timeout: 30_000 });
     await ada.getByRole("button", { name: "Reports (1)" }).click();
@@ -6118,8 +7506,8 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(reports.getByText("posted in every channel")).toBeVisible();
     await expect(reports.getByText("This is an edit: deleting it deletes the message it changed too.")).toBeVisible();
     await screen(ada, "reports");
-    ada.once("dialog", (d) => d.accept());
     await reports.getByRole("button", { name: "Delete message" }).click();
+    await agree(ada);
     await expect(log(ben).getByText("buy my seeds")).toHaveCount(0, { timeout: 30_000 });
     // Deleting the message closed its report.
     await reports.getByRole("button", { name: "Close", exact: true }).click();
@@ -6140,19 +7528,30 @@ test("moderators set automod and slow mode, members report a message, and modera
     await ben.getByRole("textbox", { name: "New post" }).fill("bring yours");
     await ben.getByRole("textbox", { name: "New post" }).press("Enter");
     await expect(posts(ben).getByRole("button", { name: /Seed swap/ })).toBeVisible({ timeout: 30_000 });
+    // A post refused keeps its title and its text.
+    await ben.getByRole("textbox", { name: "Post title" }).fill("Darn frost");
+    await ben.getByRole("textbox", { name: "New post" }).fill("every bean is gone");
+    await ben.getByRole("textbox", { name: "New post" }).press("Enter");
+    const unsent = posts(ben).getByRole("listitem").filter({ hasText: "Not sent" });
+    await expect(unsent).toContainText(/Darn frost.*every bean is gone/);
+    await expect(unsent.getByRole("button", { name: "Try again" })).toBeVisible();
+    await unsent.getByRole("button", { name: "Remove" }).click();
+    await expect(unsent).toHaveCount(0);
     await ada.getByRole("button", { name: "Community settings" }).click();
-    await ada.getByRole("tab", { name: "Moderation" }).click();
+    await ada.getByRole("button", { name: "Moderation", exact: true }).click();
+    await ada.getByRole("button", { name: "New rule…" }).click();
     await ada.getByLabel("Rule name").fill("No swaps");
     await ada.getByLabel("Words and phrases, one per line").fill("swap");
-    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByRole("button", { name: "Create rule" }).click();
     await ada.getByRole("button", { name: "Close" }).click();
     await expect(posts(ben).getByText("Hidden post")).toBeVisible({ timeout: 30_000 });
     await posts(ben).getByRole("button", { name: /Hidden post/ }).click();
     const reply = ben.getByRole("textbox", { name: "Reply in thread" });
     await reply.press("ArrowUp");
-    await expect(reply).toHaveValue("bring yours");
-    await reply.fill("bring your seeds");
-    await reply.press("Enter");
+    const rewriting = ben.getByRole("textbox", { name: "Edit your message" });
+    await expect(rewriting).toHaveValue("bring yours");
+    await rewriting.fill("bring your seeds");
+    await rewriting.press("Enter");
     await forum(ada).click();
     await expect(posts(ada).getByText("bring your seeds")).toBeVisible({ timeout: 30_000 });
     await ben.reload();
@@ -6165,10 +7564,11 @@ test("moderators set automod and slow mode, members report a message, and modera
     // only a moderator may show it. A 10-minute wait holds Ben back, who
     // joined minutes ago, and says until when.
     await ada.getByRole("button", { name: "Community settings" }).click();
-    await ada.getByRole("tab", { name: "Moderation" }).click();
+    await ada.getByRole("button", { name: "Moderation", exact: true }).click();
+    await ada.getByRole("button", { name: "New rule…" }).click();
     await ada.getByLabel("Rule name").fill("No tomatoes");
     await ada.getByLabel("Words and phrases, one per line").fill("tomatoes");
-    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByRole("button", { name: "Create rule" }).click();
     await ada.getByLabel("Wait 10 minutes").check();
     await ada.getByRole("button", { name: "Close" }).click();
     await expect(ben.getByPlaceholder(/^You can send here in \d+ minutes?\.$/)).toBeVisible({ timeout: 30_000 });
@@ -6180,7 +7580,7 @@ test("moderators set automod and slow mode, members report a message, and modera
     await ben.getByRole("button", { name: "Search messages" }).click();
     const benSearch = ben.getByRole("dialog", { name: "Search Garden club" });
     await benSearch.getByRole("searchbox", { name: "Search messages" }).fill("tomatoes");
-    await expect(benSearch.getByRole("status")).toHaveText("No messages found.", { timeout: 30_000 });
+    await expect(benSearch.getByRole("status")).toContainText("Nothing found here since", { timeout: 30_000 });
     await benSearch.getByRole("button", { name: "Close" }).click();
     await ada.reload();
     await log(ada).locator(".message", { hasText: hidden }).getByRole("button", { name: "Show" }).click({ timeout: 60_000 });
@@ -6224,8 +7624,9 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     await expect(log(page).getByText("in the vault")).toBeVisible({ timeout: 30_000 });
 
     const settings = page.getByRole("dialog", { name: "Settings" });
-    const openSettings = () => page.getByRole("button", { name: "Settings", exact: true }).click();
+    const openSettings = () => settingsOf(page, "Devices");
     const locked = async () => {
+      await dialogGone(page);
       await page.reload();
       await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
     };
@@ -6349,6 +7750,9 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     });
     await expect(page.getByRole("button", { name: "Back" })).toHaveCount(0);
     await screen(page, "lock-remote-gone");
+    const name = execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT name FROM home_accounts"]).toString().trim();
+    await page.getByLabel("Your name here").fill(name);
+    await page.getByRole("button", { name: "Look for my account" }).click();
     await page.getByRole("button", { name: "Erase and sign in again" }).click();
     await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
     expect(await keptMessages(page)).toBe(0);
@@ -6405,14 +7809,14 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
     const crash = (on: boolean) =>
       engine().evaluate((on) => ((globalThis as { __crashAuths?: boolean }).__crashAuths = on), on);
 
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await settingsOf(page, "Devices");
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
     await settings.getByRole("button", { name: "Add a PIN or passphrase…" }).click();
     await settings.getByLabel("PIN or passphrase").fill("246810");
     await settings.getByLabel("Again").fill("246810");
     await settings.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(settings.getByText(/with your PIN or passphrase as the other way in/)).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByText(/^This device is locked with a passkey, with your PIN or passphrase/)).toBeVisible({ timeout: 30_000 });
     // The PIN changes, proven by the passkey; the new PIN's proof isn't kept.
     await crash(true);
     await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
@@ -6472,16 +7876,30 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
 
     // The admin adds it by its card to #general.
     await page.getByRole("button", { name: "Community settings" }).click();
-    await page.getByRole("tab", { name: "Bots" }).click();
-    await page.getByLabel("Add a bot: paste its card").fill(card);
+    await page.getByRole("button", { name: "Bots", exact: true }).click();
+    await page.getByRole("button", { name: "Add bot…" }).click();
+    await page.getByLabel("Its card").fill(card);
     await page.getByRole("button", { name: "Read card" }).click();
     await page.getByRole("checkbox", { name: "#general" }).check();
     await screen(page, "bots-add");
     await page.getByRole("button", { name: "Add Weather" }).click();
     await expect(page.getByRole("list", { name: "Bots" })).toContainText("#general", { timeout: 30_000 });
 
+    // A webhook asked for offline waits for the connection; its form can
+    // still be put away, and the webhook is made once back online.
+    await page.getByRole("button", { name: "Webhooks", exact: true }).click();
+    await context.setOffline(true);
+    await page.getByRole("button", { name: "New webhook…" }).click();
+    await page.getByLabel("Webhook name").fill("Nightly");
+    await page.getByRole("button", { name: "Create webhook" }).click();
+    await expect(page.getByRole("button", { name: "Creating…" })).toBeVisible();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByLabel("Webhook name")).toHaveCount(0);
+    await context.setOffline(false);
+    await expect(page.getByLabel("URL of Nightly")).toBeVisible({ timeout: 30_000 });
+
     // And a webhook for #general, whose URL is shown once.
-    await page.getByRole("tab", { name: "Webhooks" }).click();
+    await page.getByRole("button", { name: "New webhook…" }).click();
     await page.getByLabel("Webhook name").fill("Deploys");
     await page.getByRole("button", { name: "Create webhook" }).click();
     const url = page.getByLabel("URL of Deploys");
@@ -6521,9 +7939,11 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await expect(post).toContainText("relayed by Gil");
     await screen(page, "bot-and-webhook-messages");
     // The member whose app relayed it can't edit it: the words aren't theirs.
+    await post.hover();
+    await expect(post.getByRole("button", { name: "Reply", exact: true })).toBeVisible();
     await expect(post.getByRole("button", { name: "Edit message" })).toHaveCount(0);
     await box.press("ArrowUp");
-    await expect(page.getByText("Editing your message")).toHaveCount(0);
+    await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveCount(0);
     // A reply to it, and a search that finds it, name the webhook, not
     // the member whose app relayed it.
     await post.hover();
@@ -6531,7 +7951,7 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await expect(page.getByRole("status").filter({ hasText: "Replying to" })).toContainText("Replying to Deploys");
     await send(page, "Thanks");
     const thanks = log(page).locator(".message", { hasText: "Thanks" });
-    await expect(thanks.locator(".replied strong")).toHaveText("Deploys", { timeout: 30_000 });
+    await expect(thanks.locator(".replied")).toHaveText(/^Deploys/, { timeout: 30_000 });
     await page.getByRole("button", { name: "Search messages" }).click();
     const search = page.getByRole("dialog", { name: "Search Garden club" });
     await search.getByRole("searchbox", { name: "Search messages" }).fill("deploy");
@@ -6543,9 +7963,9 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
 
     // The audit log records both.
     await page.getByRole("button", { name: "Community settings" }).click();
-    await page.getByRole("tab", { name: "Audit log" }).click();
+    await page.getByRole("button", { name: "Audit log", exact: true }).click();
     await expect(page.getByRole("list", { name: "Audit log" })).toContainText("added the bot");
-    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("created a webhook");
+    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("made the webhook");
     await context.close();
   } finally {
     bot?.stdin?.end();
@@ -6630,16 +8050,11 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await owner.reload();
     await expect(general(owner).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
     expect(await atEnd(owner)).toBe(true);
-    // Reaching the top loads earlier messages above, and the rows read stay
-    // where they were rather than the list jumping to the newest.
-    const firstShown = await general(owner).locator("[data-message]").first().getAttribute("data-message");
-    const wasFirst = general(owner).locator(`[data-message="${firstShown}"]`);
-    const earlier = general(owner).getByRole("button", { name: "Show earlier messages" });
-    await expect(earlier).toBeVisible({ timeout: 30_000 });
-    // Near the top they load by themselves, with no click on the button.
+    // The list is as long as the whole history from the start: its top is
+    // the first message, which loads once it is gone to.
+    const wasFirst = general(owner).getByText("note 1", { exact: true });
     await general(owner).evaluate((el) => (el.scrollTop = 0));
-    await expect(general(owner).getByText("note 1", { exact: true })).toBeAttached({ timeout: 30_000 });
-    await expect(wasFirst).toBeInViewport();
+    await expect(wasFirst).toBeInViewport({ timeout: 30_000 });
     expect(await atEnd(owner)).toBe(false);
 
     // A message arriving meanwhile doesn't move the list; a bar offers it.
@@ -6653,13 +8068,32 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect(jump).toHaveCount(0);
   });
 
+  test("search finds every message one just sent, whether the server has it yet or not", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    const box = owner.getByRole("textbox", { name: "Message #general" });
+    // Sent faster than the server takes them, so most still wait their
+    // turn when search opens.
+    for (let i = 0; i < 45; i++) {
+      await box.fill(`kettle number ${i}`);
+      await box.press("Enter");
+    }
+    await expect(general(owner).getByText("kettle number 44", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "Search messages" }).click();
+    const search = owner.getByRole("dialog", { name: "Search Reading room" });
+    await search.getByRole("searchbox", { name: "Search messages" }).fill("kettle");
+    const status = search.getByRole("status");
+    await expect(status).not.toHaveText(/Searching…|Finds messages/, { timeout: 30_000 });
+    await expect(status).toHaveText(/^45 matches/, { timeout: 1 });
+    await search.getByRole("button", { name: "Close" }).click();
+  });
+
   test("a draft stays with its channel, and the keyboard moves between channels", async () => {
     await owner.getByRole("button", { name: "Create channel", exact: true }).click();
     await owner.getByLabel("Channel name").fill("notes");
     await owner.getByRole("button", { name: "Create channel" }).last().click();
     const notes = owner.getByRole("button", { name: "notes", exact: true });
     await expect(notes).toBeVisible({ timeout: 30_000 });
-    await expect(owner).toHaveTitle("#general · Reading room – ComVOIP");
+    await expect(owner).toHaveTitle("#general · Reading room – Moose");
 
     await box(owner).fill("half a thought about @Max");
     await notes.click();
@@ -6668,6 +8102,20 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await notesBox.fill("for the notes channel");
     await owner.getByRole("button", { name: "general", exact: true }).click();
     await expect(box(owner)).toHaveValue("half a thought about @Max");
+
+    // It is there after the app was closed, until it is emptied.
+    await owner.waitForTimeout(1500);
+    await owner.reload();
+    await expect(box(owner)).toHaveValue("half a thought about @Max", { timeout: 30_000 });
+    await notes.click();
+    await expect(notesBox).toHaveValue("for the notes channel");
+    await notesBox.fill("");
+    await owner.waitForTimeout(500);
+    await owner.reload();
+    await notes.click({ timeout: 30_000 });
+    await expect(notesBox).toHaveValue("");
+    await notesBox.fill("for the notes channel");
+    await owner.getByRole("button", { name: "general", exact: true }).click();
 
     // Ctrl+K finds a channel by a few of its letters.
     await owner.keyboard.press("Control+k");
@@ -6691,6 +8139,63 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveCount(0);
   });
 
+  test("a message that arrived just before the app ends is there when it opens with its server gone", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    const at = owner.url();
+    // The store of messages is busy until the page ends, so none is written.
+    await holdShut(owner, "comvoip-history", "messages");
+    // And what is written beside the account takes a second and a half.
+    await gatewayOf(owner).evaluate(() => {
+      const { put, get } = IDBObjectStore.prototype;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (typeof key === "string" && key.startsWith("unkept+")) {
+          const until = performance.now() + 1500;
+          const hold = () => {
+            if (performance.now() < until) get.call(this, "lock").onsuccess = hold;
+          };
+          hold();
+        }
+        return put.call(this, value, key);
+      };
+    });
+    await send(reader, "just before the end");
+    await expect(general(owner).getByText("just before the end", { exact: true })).toBeVisible({ timeout: 30_000 });
+    // The app ends the moment it shows it.
+    await owner.goto("about:blank");
+    await stop(server);
+    await serveAppAlone(owner, origin);
+    await owner.goto(at);
+    await expect(general(owner).getByText("just before the end", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await owner.context().unrouteAll();
+    server = await startServer(db, domain, port);
+    await owner.reload();
+  });
+
+  test("messages that can't be stored don't stop sending, are said to be at risk, and are there once they can be", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click({ timeout: 30_000 });
+    await gatewayOf(owner).evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (...args) {
+        if (this.name === "messages") throw new DOMException("full", "QuotaExceededError");
+        return put.apply(this, args);
+      };
+    });
+    await send(reader, "to a full disk");
+    await expect(general(owner).getByText("to a full disk", { exact: true })).toBeVisible({ timeout: 30_000 });
+    const warning = owner.getByText("New messages can't be stored on this device right now.");
+    await expect(warning).toBeVisible({ timeout: 30_000 });
+    await send(owner, "from a full disk");
+    await expect(general(reader).getByText("from a full disk", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(owner.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+
+    // Opened again, with room again.
+    await owner.reload();
+    for (const text of ["to a full disk", "from a full disk"]) {
+      await expect(general(owner).getByText(text, { exact: true })).toHaveCount(1, { timeout: 30_000 });
+    }
+    await expect(warning).toHaveCount(0);
+  });
+
   test("the New line counts replies in threads but marks only the first unread message shown", async () => {
     await owner.getByRole("button", { name: "general", exact: true }).click();
     await send(reader, "probe top 0");
@@ -6700,7 +8205,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect(owner.getByRole("button", { name: "general", exact: true })).toBeVisible();
     await send(reader, "probe top 1");
     await expect(reader.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    await general(reader).locator(".message", { hasText: "probe top 0" }).getByRole("button", { name: "Reply in thread" }).click();
+    await act(general(reader).locator(".message", { hasText: "probe top 0" }), "Reply in thread");
     const reply = reader.getByRole("textbox", { name: "Reply in thread" });
     await reply.fill("probe reply 1");
     await reply.press("Enter");
@@ -6716,5 +8221,55 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect
       .poll(() => owner.evaluate(() => document.querySelector(".new-divider")?.nextElementSibling?.textContent ?? "NO DIVIDER"))
       .toContain("probe top 1");
+  });
+
+  test("an account its server lost is made again from the device with its lists, and an ended sign-in is renewed", async () => {
+    const sql = (statement: string) => execFileSync("psql", [databaseUrl(db), "-tAc", statement]).toString();
+    const password = "harbour lantern quiet 8";
+    const name = (await reader.locator("footer.me").innerText()).match(/(\S+)@s\.localhost/)![1];
+    const lists = () =>
+      sql(`SELECT string_agg(item, ',' ORDER BY item) FROM vault_items WHERE name = '${name}' AND item NOT LIKE 'wrap/%'`).trim();
+    const had = lists();
+    const key = () => sql(`SELECT encode(identity_key, 'hex') FROM home_accounts WHERE name = '${name}'`).trim();
+    const identity = key();
+    // As after the server is put back to before the account was made.
+    sql(`DELETE FROM home_accounts WHERE name = '${name}'`);
+    await reader.reload();
+    const banner = reader.getByRole("region", { name: "You're signed out" });
+    await banner.getByRole("button", { name: "Make it again…" }).click({ timeout: 30_000 });
+    await reader.getByRole("dialog").getByLabel("Choose a password").fill(password);
+    await reader.getByRole("button", { name: "Make account" }).click();
+    await dialogGone(reader);
+    await expect(banner).toHaveCount(0);
+    expect(key()).toBe(identity);
+    for (const item of had.split(",")) expect(lists().split(",")).toContain(item);
+
+    sql(`DELETE FROM account_sessions WHERE name = '${name}'`);
+    await reader.reload();
+    await banner.getByRole("button", { name: "Sign in again…" }).click({ timeout: 30_000 });
+    await reader.getByRole("dialog").getByLabel("Password").fill(password);
+    await reader.getByRole("dialog").getByRole("button", { name: "Sign in", exact: true }).click();
+    await dialogGone(reader);
+    await expect(banner).toHaveCount(0);
+    await send(reader, "probe after signing in again");
+    await expect(general(owner).getByText("probe after signing in again", { exact: true })).toBeVisible({ timeout: 30_000 });
+
+    // Lost again, and someone else took the name: the app shows the new one.
+    sql(`DELETE FROM home_accounts WHERE name = '${name}'`);
+    sql(`INSERT INTO identities (identity_key, document, version, recovery_key, address)
+         SELECT decode(repeat('07', 32), 'hex'), document, version, recovery_key, '${name}@s.localhost'
+         FROM identities WHERE identity_key <> decode('${identity}', 'hex') LIMIT 1`);
+    sql(`INSERT INTO home_accounts (name, identity_key, user_handle)
+         VALUES ('${name}', decode(repeat('07', 32), 'hex'), decode(repeat('07', 16), 'hex'))`);
+    await reader.reload();
+    await banner.getByRole("button", { name: "Make it again…" }).click({ timeout: 30_000 });
+    await reader.getByRole("dialog").getByLabel("Choose a password").fill(password);
+    await reader.getByRole("button", { name: "Make account" }).click();
+    const told = reader.getByRole("dialog", { name: "Your account has a new name" });
+    const address = await told.locator("strong").innerText();
+    expect(address).toMatch(new RegExp(`^${name}\\d{4}@s\\.localhost$`));
+    await told.getByRole("button", { name: "Done" }).click();
+    await expect(reader.locator("footer.me")).toContainText(address);
+    expect(sql(`SELECT name FROM home_accounts WHERE identity_key = decode('${identity}', 'hex')`).trim()).toBe(address.split("@")[0]);
   });
 });

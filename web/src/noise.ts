@@ -9,6 +9,9 @@ import workletUrl from "./noiseWorklet.ts?worker&url";
 /// RNNoise works on 48 kHz audio; the browser resamples the microphone to
 /// this context's rate.
 const RATE = 48_000;
+/// How long the filter may take to start. LiveKit changes nothing else
+/// about the microphone meanwhile.
+const START_MS = 5_000;
 
 export class NoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions> {
   name = "rnnoise";
@@ -19,13 +22,23 @@ export class NoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProces
   private context: AudioContext | null = null;
   private node: AudioWorkletNode | null = null;
 
+  /// `failed` is called when a filter that had started can't go on.
+  constructor(private failed: (error: unknown) => void) {}
+
   async init({ track }: AudioProcessorOptions) {
-    await this.build(track);
+    await this.start(track);
   }
 
+  /// LiveKit captured the microphone again, on another device or after a
+  /// new connection. Were this to throw, it would send nothing; without a
+  /// processed track it sends the microphone as captured.
   async restart({ track }: AudioProcessorOptions) {
     await this.destroy();
-    await this.build(track);
+    try {
+      await this.start(track);
+    } catch (e) {
+      this.failed(e);
+    }
   }
 
   async destroy() {
@@ -39,11 +52,27 @@ export class NoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProces
     await context?.close().catch(() => undefined);
   }
 
+  private async start(track: MediaStreamTrack) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("the noise filter took too long to start")), START_MS);
+    });
+    try {
+      await Promise.race([this.build(track), late]);
+    } catch (e) {
+      await this.destroy();
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async build(track: MediaStreamTrack) {
     this.input = track;
     const context = new AudioContext({ sampleRate: RATE, latencyHint: "interactive" });
     this.context = context;
     await context.audioWorklet.addModule(workletUrl);
+    if (this.context !== context) return;
     const node = new AudioWorkletNode(context, "comvoip-denoise", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
@@ -52,6 +81,10 @@ export class NoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProces
       outputChannelCount: [1],
     });
     this.node = node;
+    // It gives only silence from then on.
+    node.onprocessorerror = () => {
+      if (this.node === node) this.failed(new Error("the noise filter stopped"));
+    };
     const out = context.createMediaStreamDestination();
     out.channelCount = 1;
     context.createMediaStreamSource(new MediaStream([track])).connect(node).connect(out);

@@ -96,6 +96,9 @@ When the community is on Erin's home itself (a self-hoster's own users), the hom
 - `POST /v1/push/wake` `{"wakes": [{"token": base64url, "kind": "message" | "mention" | "all"}]}`, at most 100 → `{"gone": [index, …]}`: the indexes of tokens this home doesn't know (never made, or their session ended), which the caller forgets. 400 for a malformed body; 429 past 100 requests a second, 200 at once, per sending network. A known token's device is pushed at most once each 30 s; wakes within that are answered as taken and dropped, except that a mention or direct message after an "all" wake is pushed.
 - The push sent: RFC 8291 `aes128gcm` content, one record, 64 bytes of plaintext before padding: `{"t": token id, "k": kind}` padded with spaces, so every push has the same size. `TTL: 86400`, `Urgency: high` for mention and message, `normal` for all. VAPID (RFC 8292) JWT with `aud` the endpoint's origin, `sub` `https://{domain}`, expiry 12 h. A 404 or 410 from the push service deletes the subscription; 429 and 5xx are logged and not retried (the next wake tries again).
 - Inbox items (friend requests, conversation invites) wake the recipient's devices at the home directly, kind `message`.
+- A changed password wakes the account's other devices at the home directly, kind `account`, whatever was pushed before it. No request can ask for this kind. An app from before it shows "New message".
+- A message marked `quiet` (`SendMessage`) wakes no device: the one by which a new group's names key travels, which no app shows.
+- The page keeps each wake token's place name for the service worker. With an app lock set and message text off it keeps none, and the notification names no place.
 
 **Gateway: a device's wake at a server.** A new request (`ClientFrame` request 50), on any space (the community, 0, or a conversation hosted or relayed here):
 
@@ -124,7 +127,7 @@ enum WakeLevel {
 
 An older server answers `SetWake` with an error; the app then counts that server as giving no wakes until its next connection, and doesn't retry. "No connection to this process" is per process: with several processes (`COMVOIP_PROCESSES`), a device connected to another one may be woken too; its push notification and the app's own carry the same tag, so the device shows one.
 
-A device's wake is coalesced per space to one each 30 s (a mention after an "all" wake still goes). Wakes go out from a queue of at most 10,000, 16 requests at once, batched per home; past the queue's size wakes are dropped and counted in a log line. A wake row unused and unrenewed for 30 days is deleted; a device renews it on every connection.
+A device's wake is coalesced per space to one each 30 s (a mention after an "all" wake still goes). Wakes go out from a queue of at most 10,000, 16 requests at once, batched per home; past the queue's size wakes are dropped and counted in a log line. A wake row unused and unrenewed for 30 days is deleted; a device renews it on every connection. The app asks once for each place: when it signs in there, or, where the log doesn't list the device yet, as soon as it does (a conversation begun or joined while the app runs, a device linked later). It asks again when the level changes, and, at a server a conversation or community has just moved to, for about two minutes while that server refuses it because the move hasn't landed.
 
 ### Stored data
 

@@ -1,6 +1,6 @@
 # Releases: checking and rebuilding them
 
-Each ComVOIP release from v0.3.0 on is signed, and anyone can rebuild it
+Each Moose release from v0.3.0 on is signed, and anyone can rebuild it
 from its source to the same bytes. That lets you check that a release's
 files are the published source code and nothing else, and that the server
 and web app in your image are the release's.

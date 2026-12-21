@@ -3,10 +3,28 @@
 // as a small image sealed with the message, so readers need nothing from
 // the server or from anyone else to show it.
 
+import { APP } from "./name";
 import type { CustomEmoji } from "./protocol";
+import { client } from "./session";
 
 /// The emoji offered first when reacting or writing.
 export const COMMON = ["👍", "❤️", "😂", "😮", "😢", "🎉", "👀", "🙏", "🔥", "✅", "👏", "😅"];
+
+/// The emoji last used on this device, the newest first. What someone answers
+/// with says something of what they read: the worker keeps them sealed with
+/// the account, and they go with it.
+let last: string[] = [];
+const LAST = 18;
+
+client.onEmoji((used) => (last = used));
+client.onRemoved(() => (last = []));
+
+export const recent = () => last;
+
+export function used(emoji: string) {
+  last = [emoji, ...last.filter((e) => e !== emoji)].slice(0, LAST);
+  client.request({ op: "keepEmoji", used: last }).catch((e: unknown) => console.error("comvoip: the emoji used weren't kept:", e));
+}
 
 /// The largest image a custom emoji may have, in bytes
 /// (crates/client/src/rich.rs MAX_EMOJI_BYTES).
@@ -96,7 +114,7 @@ export async function shrink(
   try {
     bitmap = await createImageBitmap(file);
   } catch {
-    throw new Error("That file isn't an image ComVOIP can read.");
+    throw new Error(`That file isn't an image ${APP} can read.`);
   }
   const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));

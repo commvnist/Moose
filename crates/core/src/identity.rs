@@ -341,6 +341,55 @@ pub fn next_document(
     next_carrying(identity, current, change, None)
 }
 
+/// The version after `newest` that takes back what it changed: the name of
+/// the first of `documents`, the address `address`, and of the devices that
+/// they or `newest` list, those in `stay`. The others are revoked, as is
+/// every device that any of them revoked and `stay` doesn't name. The
+/// recovery key stays as `newest` has it: only its holder changes it.
+pub fn take_back(
+    identity: &SigningKey,
+    newest: &Signed,
+    documents: &[Signed],
+    stay: &[PublicKey],
+    address: Address,
+) -> Result<Signed, IdentityError> {
+    let mut devices: Vec<(PublicKey, Signed)> = Vec::new();
+    let mut revoked = Vec::new();
+    let mut name = None;
+    for signed in documents.iter().chain([newest]) {
+        let document = verify_document(signed)?;
+        if document.identity_key != identity.public() {
+            return Err(IdentityError::NotCurrentIdentity);
+        }
+        name.get_or_insert(document.display_name);
+        let body: IdentityDocument = decode(&signed.body)?;
+        for (device, certificate) in document.devices.iter().zip(body.devices) {
+            if !devices.iter().any(|(key, _)| *key == device.device_key) {
+                devices.push((device.device_key, certificate));
+            }
+        }
+        // The first document's last: past the most a document keeps, the
+        // first of these are dropped.
+        revoked.splice(0..0, document.revoked);
+    }
+    next_document(identity, newest, |content| {
+        content.address = address;
+        content.display_name = name.unwrap_or_default();
+        content.devices.clear();
+        content.revoked.clear();
+        for (key, certificate) in devices {
+            if stay.contains(&key) {
+                content.devices.push(certificate);
+            } else {
+                revoked.push(key);
+            }
+        }
+        for key in revoked.iter().filter(|k| !stay.contains(k)) {
+            revoke_device(content, key);
+        }
+    })
+}
+
 /// [`next_document`], also carrying `recovery_change` after the changes
 /// `current` carries, keeping the newest [`MAX_RECOVERY_CHANGES`].
 fn next_carrying(

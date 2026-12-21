@@ -10,14 +10,23 @@
 
 use std::collections::BTreeMap;
 
-use comvoip_core::community::{Id, VERIFICATION_WAIT_SECONDS, Verification};
+use comvoip_core::community::{Community, Id, VERIFICATION_WAIT_SECONDS, Verification};
 use comvoip_core::encryption::{VerifiedSealed, verify_sealed};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_core::report::{self, Listed, MAX_COMMENT, MAX_COPIES};
+use comvoip_core::wait;
+use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, client_frame::Request};
 
 use crate::{Engine, Event, Pending};
+
+/// The member who wrote the sealed message `sealed`, by the key they hold
+/// now: they may have changed it since.
+fn author_now(c: &Community, sealed: &[u8]) -> Option<PublicKey> {
+    let written = verify_sealed(sealed).ok()?;
+    c.member_with_key(&written.identity).ok()
+}
 
 /// Moderation state of one engine.
 #[derive(Debug, Default)]
@@ -54,6 +63,8 @@ pub struct Report {
     /// record of it; `None` where it doesn't (the reason is in `problem`).
     pub reported: Option<Reported>,
     pub problem: Option<String>,
+    /// When it was closed (Unix seconds) and by whom, once it was.
+    pub closed: Option<(u64, Option<PublicKey>)>,
 }
 
 /// The message a report carries, verified as its author signed it.
@@ -87,7 +98,12 @@ impl Engine {
             return Some(why);
         }
         let wait = self.slowmode_wait(channel);
-        (wait > 0).then(|| format!("Slow mode is on here. You can send again in {wait} seconds."))
+        (wait > 0).then(|| {
+            format!(
+                "Slow mode is on here. You can send again {}.",
+                wait::after(wait)
+            )
+        })
     }
 
     /// Why `text` may not be sent in `channel` under the automod rules
@@ -198,7 +214,10 @@ impl Engine {
             return;
         }
         self.moderation.reports_asked = true;
-        self.request(Pending::Reports, Request::GetReports(pb::GetReports {}));
+        self.request(
+            Pending::Reports,
+            Request::GetReports(pb::GetReports { closed: true }),
+        );
     }
 
     /// Closes a report for every moderator.
@@ -278,8 +297,10 @@ impl Engine {
     /// The moderators' report keys came: the report is sealed to those
     /// this device's own replay shows are moderators' devices here, one
     /// device per moderator first (their newest), then more up to 50.
+    /// Who wrote the message isn't one of them.
     pub(crate) fn report_to(&mut self, filing: Filing, sealed: Vec<u8>, keys: Vec<pb::Signed>) {
         let Some(c) = &self.community else { return };
+        let author = author_now(c, &sealed);
         let mut by_moderator: BTreeMap<PublicKey, Vec<(u64, PublicKey, [u8; 32])>> =
             BTreeMap::new();
         for signed in &keys {
@@ -296,8 +317,9 @@ impl Engine {
             let Some((member, issued)) = owner else {
                 continue;
             };
-            if c.channel_permissions(&member, filing.channel, self.now)
-                .contains(Permissions::MANAGE_MESSAGES)
+            if Some(member) != author
+                && c.channel_permissions(&member, filing.channel, self.now)
+                    .contains(Permissions::MANAGE_MESSAGES)
             {
                 by_moderator
                     .entry(member)
@@ -306,9 +328,13 @@ impl Engine {
             }
         }
         if by_moderator.is_empty() {
+            let alone = author.is_some_and(|a| {
+                c.channel_permissions(&a, filing.channel, self.now)
+                    .contains(Permissions::MANAGE_MESSAGES)
+            });
             return self.fail(
                 Some(filing.channel),
-                "No moderator here can receive reports yet, so this wasn't sent.",
+                if alone { "No moderator but who wrote this message can receive reports here yet, so this wasn't sent." } else { "No moderator here can receive reports yet, so this wasn't sent." },
             );
         }
         // Every moderator the replay shows here, key or none, so a report
@@ -317,8 +343,9 @@ impl Engine {
             .members
             .keys()
             .filter(|m| {
-                c.channel_permissions(m, filing.channel, self.now)
-                    .contains(Permissions::MANAGE_MESSAGES)
+                Some(**m) != author
+                    && c.channel_permissions(m, filing.channel, self.now)
+                        .contains(Permissions::MANAGE_MESSAGES)
             })
             .count();
         for devices in by_moderator.values_mut() {
@@ -372,12 +399,48 @@ impl Engine {
         );
     }
 
+    /// Whether this community's log shows `identity` holding `device`, now
+    /// or while they were a member: a report outlives a ban. The log was
+    /// checked as it was applied, so its entries are only decoded here.
+    fn ever_held(&self, identity: &PublicKey, device: &PublicKey) -> bool {
+        use comvoip_proto::v1::community_entry::Change;
+        let Some(c) = &self.community else {
+            return false;
+        };
+        if let Some(m) = c.members.get(identity) {
+            let d = m.identity.document();
+            return d.devices.iter().any(|x| x.device_key == *device) || d.revoked.contains(device);
+        }
+        self.log().iter().any(|signed| {
+            let document = pb::CommunityEntry::decode(signed.body.as_slice())
+                .ok()
+                .and_then(|e| match e.change? {
+                    Change::Found(f) => f.owner_document,
+                    Change::Join(j) => j.identity_document,
+                    Change::UpdateIdentity(u) => u.document,
+                    Change::RotateIdentity(r) => r.new_document,
+                    _ => None,
+                })
+                .and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok());
+            document.is_some_and(|d| {
+                d.identity_key == identity.as_bytes()
+                    && d.devices.iter().any(|x| {
+                        pb::DeviceCertificate::decode(x.body.as_slice())
+                            .is_ok_and(|x| x.device_key == device.as_bytes())
+                    })
+            })
+        })
+    }
+
     /// The open reports came: each is opened with this device's key and
-    /// checked against the server's record of the message it names.
+    /// checked against the server's record of the message it names. One of
+    /// this member's own message is left out: an older app may have sealed
+    /// a copy to them all the same.
     pub(crate) fn reports(&mut self, listed: Vec<pb::Report>) {
+        let me = self.identity();
         let reports = listed
             .into_iter()
-            .map(|r| {
+            .filter_map(|r| {
                 let mut report = Report {
                     id: r.id,
                     channel: r.channel,
@@ -387,14 +450,20 @@ impl Engine {
                     comment: String::new(),
                     reported: None,
                     problem: None,
+                    closed: (r.closed_at > 0)
+                        .then(|| (r.closed_at, PublicKey::from_bytes(&r.closed_by).ok())),
                 };
                 let body = match report::open(&self.keys.device, &r.sealed) {
                     Ok(body) => body,
                     Err(e) => {
                         report.problem = Some(e.to_string());
-                        return report;
+                        return Some(report);
                     }
                 };
+                let c = self.community.as_ref();
+                if c.and_then(|c| author_now(c, &body.sealed_message)) == Some(me) {
+                    return None;
+                }
                 report.reason = body.reason();
                 report.comment = body.comment.clone();
                 let listed = Listed {
@@ -402,15 +471,6 @@ impl Engine {
                     message: r.message,
                     sender_device: &r.sender_device,
                     epoch: r.epoch,
-                };
-                let member_device = |identity: &PublicKey, device: &PublicKey| {
-                    self.community.as_ref().is_some_and(|c| {
-                        c.members.get(identity).is_some_and(|m| {
-                            let d = m.identity.document();
-                            d.devices.iter().any(|x| x.device_key == *device)
-                                || d.revoked.contains(device)
-                        })
-                    })
                 };
                 // A message stored sealed has no sending device on record:
                 // this device opens the stored envelope itself.
@@ -424,9 +484,9 @@ impl Engine {
                     // signature, so the author is the one this community's
                     // log shows holding that device, never the certificate's
                     // word alone.
-                    Ok(checked) if !member_device(&checked.identity, &checked.device) => {
+                    Ok(checked) if !self.ever_held(&checked.identity, &checked.device) => {
                         report.problem = Some(
-                            "Who sent this can't be confirmed: no member here holds the device that signed it."
+                            "Who sent this can't be confirmed: nobody who is or was a member here holds the device that signed it."
                                 .into(),
                         );
                     }
@@ -457,7 +517,7 @@ impl Engine {
                     }
                     Err(e) => report.problem = Some(e),
                 }
-                report
+                Some(report)
             })
             .collect();
         self.events.push(Event::Reports(reports));

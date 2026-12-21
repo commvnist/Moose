@@ -59,6 +59,13 @@ pub fn media_dir() -> std::path::PathBuf {
 }
 
 pub async fn fresh_database() -> PgPool {
+    comvoip_server::db::connect(&empty_database().await)
+        .await
+        .unwrap()
+}
+
+/// The URL of a new database without a schema.
+pub async fn empty_database() -> String {
     let admin_url = std::env::var("COMVOIP_TEST_DATABASE_URL")
         .expect("set COMVOIP_TEST_DATABASE_URL to a PostgreSQL URL that may create databases (scripts/test-db.sh)");
     let admin = PgPool::connect(&admin_url)
@@ -72,11 +79,10 @@ pub async fn fresh_database() -> PgPool {
         .execute(&admin)
         .await
         .unwrap();
-    let url = match admin_url.rsplit_once('/') {
+    match admin_url.rsplit_once('/') {
         Some((base, _)) => format!("{base}/{name}"),
         None => panic!("COMVOIP_TEST_DATABASE_URL needs a database path"),
-    };
-    comvoip_server::db::connect(&url).await.unwrap()
+    }
 }
 
 impl TestServer {
@@ -105,7 +111,20 @@ impl TestServer {
         configure: impl FnOnce(&mut Config),
     ) -> Self {
         let (_, go) = tokio::sync::watch::channel(true);
-        Self::start_listening_once(listener, pool, configure, go).await
+        let server = Self::start_listening_once(listener, pool, configure, go).await;
+        server.swept().await;
+        server
+    }
+
+    /// Waits until the upkeep at start, which is the hourly one, is over, so
+    /// that it deletes nothing of what a test stores and nobody lists yet.
+    async fn swept(&self) {
+        let mut swept = self.app.swept.subscribe();
+        let over = swept.wait_for(|swept| *swept);
+        let within = std::time::Duration::from_secs(30);
+        let over = tokio::time::timeout(within, over).await;
+        over.expect("the upkeep at start ends within 30 seconds")
+            .unwrap();
     }
 
     /// As [`TestServer::start_listening`], serving (and running its rounds
@@ -236,7 +255,8 @@ impl Person {
         self.document_with(address, version, vec![])
     }
 
-    fn document_with(&self, address: &str, version: u64, revoked: Vec<PublicKey>) -> Signed {
+    /// A document naming `address`, with `revoked` removed.
+    pub fn document_with(&self, address: &str, version: u64, revoked: Vec<PublicKey>) -> Signed {
         sign_document(
             &self.identity,
             &DocumentContent {
@@ -611,6 +631,9 @@ pub async fn servers_each(
         started.push(server);
     }
     go.send_replace(true);
+    for server in &started {
+        server.swept().await;
+    }
     started
 }
 

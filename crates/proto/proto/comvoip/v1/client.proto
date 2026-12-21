@@ -54,6 +54,19 @@ message ClientState {
   // server sends again under another id after a reload is still shown
   // once.
   repeated OpenedBody opened = 90;
+  // Up to which message this device has heard of every deletion in each
+  // channel. `deletions_kept` is unset in a state saved before: it may
+  // have missed any.
+  repeated HeardDeletions deletions = 60;
+  bool deletions_kept = 61;
+}
+
+message HeardDeletions {
+  uint64 channel = 1;
+  uint64 up_to = 2;
+  // It heard of none before this message: a new device reads the newest
+  // messages first.
+  uint64 from = 3;
 }
 
 // A message opened: the SHA-256 of its signed body, which only its sender
@@ -180,11 +193,24 @@ message ChannelGroup {
   // not from the channel moving between groups: with shared groups, only
   // then may this device start a group for the channel.
   bool left_out = 12;
+  // How long this device, connected, has waited for a member to add it to
+  // the channel's group, before it starts the group again.
+  uint64 waited_seconds = 13;
   // Every other kept key, as CarriedChannel.more_keys, whose epoch_keys
   // and more_keys these are written as.
   repeated HeldKey more_keys = 91;
   // As CarriedChannel.keys_checked.
   bool keys_checked = 92;
+}
+
+// A text queued since the state was last saved, or one that left the queue
+// since, kept beside the state until it is saved again.
+message QueuedSince {
+  uint64 channel = 1;
+  QueuedText text = 2;
+  // The server took the text or it was given up: it isn't sent again, also
+  // when it has been deleted since. `text` then names only its send_id.
+  bool done = 3;
 }
 
 message QueuedText {
@@ -197,6 +223,12 @@ message QueuedText {
   // `attachments` repeat for a text so an older app restoring this still
   // sends it. Unset: a text of `body` and `attachments`.
   Content content = 4;
+  // When it was queued, Unix seconds; 0 where an older app queued it.
+  uint64 queued_at = 5;
+  // It went to the server before and no answer came: it may be stored.
+  bool tried = 6;
+  // It went on the signed connection, so it goes sealed no more.
+  bool signed = 7;
   // As Text.thread, .thread_hash and .title.
   uint64 thread = 10;
   bytes thread_hash = 11;
@@ -204,4 +236,14 @@ message QueuedText {
   // A webhook post it relays (its webhook, and the post's id), or 0.
   uint64 webhook = 40;
   uint64 webhook_post = 41;
+  // The messages a deletion deletes, the one it names first.
+  repeated QueuedDeletion deletes = 60;
+  // Who a deletion may tell the server its messages are from: nobody (0),
+  // the server when there is no way round it (1), or it knows (2).
+  uint32 signing = 61;
+}
+
+message QueuedDeletion {
+  uint64 id = 1;
+  bytes message_ref = 2; // comvoip-core `message_ref`, 16 bytes
 }

@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
@@ -38,13 +38,14 @@ use comvoip_core::address::Host;
 use comvoip_core::keys::{PublicKey, Purpose};
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request, server_frame::Frame};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
 use crate::error::ApiError;
 use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
 use crate::identity::{self, Session};
+use crate::limits::Episodes;
 use crate::{App, community, peer};
 
 /// Relayed requests one home's network may send each second, and at once,
@@ -60,22 +61,25 @@ pub const SIGNED_WITHIN: u64 = 300;
 /// The largest relayed request: a whole commit, as a connection assembles
 /// one from parts, with the signatures and document around it.
 pub const MAX_RELAYED_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 256 * 1024;
-/// Bodies past this take one of the places kept for large relayed bodies
-/// (`App::relay_bodies`) while they are read, so large ones are few at
-/// once.
-const SMALL_BODY: usize = 1024 * 1024;
-/// Large relayed bodies read at once, per process: apart from the places
-/// members' own connections assemble commits in, so relaying servers
-/// can't take those.
-pub const RELAY_BODIES: usize = 4;
-/// Large relayed bodies read at once from one network. A body's sender
-/// is verified only once the body is read, so any network can name a
-/// server with a card while it sends one slowly: it holds this many
-/// places at most, leaving the rest to other networks' servers.
-pub const RELAY_BODIES_PER_NETWORK: usize = 1;
+/// Bodies past this count apart from others while they are held
+/// (`requests::Most::bytes_relayed`): whose they are shows only once all of
+/// one is read.
+pub(crate) const SMALL_BODY: usize = 1024 * 1024;
+/// Relayed requests that may wait for others' large replies at once, from
+/// one network (`community::site`) and in all.
+pub const WAITING_OF_ONE: usize = 100;
+pub const WAITING: usize = 1000;
+/// Relayed requests to join a call that may wait for LiveKit at once, from
+/// one home and in all.
+pub const JOINS_OF_ONE: usize = 20;
+pub const JOINS: usize = 200;
+/// How long a home is known by the network it relayed a member from.
+const HOME_KNOWN: Duration = Duration::from_secs(24 * 3600);
+/// Homes known at once, and networks of each: those used last.
+const HOMES: usize = 10_000;
+const HOME_SITES: usize = 8;
 /// How long a relayed body may take to arrive, beyond the time its length
-/// needs on the slowest link: a sender trickling it holds its place no
-/// longer.
+/// needs on the slowest link.
 const BODY_WITHIN: Duration = Duration::from_secs(10);
 /// How often a stream with nothing to say says it is alive.
 pub const KEEPALIVE: Duration = Duration::from_secs(20);
@@ -105,8 +109,145 @@ const STREAM_LASTS: Duration = Duration::from_secs(24 * 3600);
 const STREAMS_PER_SERVER: usize = 10 * MAX_RELAYS;
 /// The stream's frames held while a request is in flight, at most.
 const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes this home holds at once of what it relays, from a frame's first
+/// byte until it is written to the device: for one person (two of the
+/// largest frames), from one hub, and in all. More waits its turn, unread,
+/// but for what is small.
+const HELD_BY_ONE: usize = 2 * gateway::MAX_FRAME_BYTES;
+const HELD_FROM_HUB: usize = 8 * gateway::MAX_FRAME_BYTES;
+const HELD: usize = 16 * gateway::MAX_FRAME_BYTES;
+const SMALL: usize = 16 * 1024;
+/// How long a frame begun may take to arrive, beyond the time what came of
+/// it needs on the slowest link.
+const FRAME_WITHIN: Duration = Duration::from_secs(10);
 /// A refusal's largest body.
 const REFUSAL_BYTES: usize = 64 * 1024;
+
+/// The bytes this home may still hold of what it relays.
+pub struct Room {
+    all: Arc<Semaphore>,
+    people: Mutex<HashMap<PublicKey, Weak<Semaphore>>>,
+    hubs: Mutex<HashMap<Host, Weak<Semaphore>>>,
+    waits: Episodes<Host>,
+}
+
+/// Bytes held of what is relayed, given back when dropped.
+pub struct Held {
+    _bytes: [OwnedSemaphorePermit; 3],
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(HELD)),
+            people: Mutex::default(),
+            hubs: Mutex::default(),
+            waits: Episodes::default(),
+        }
+    }
+}
+
+impl Room {
+    fn of<K: Eq + std::hash::Hash + Clone>(
+        kept: &Mutex<HashMap<K, Weak<Semaphore>>>,
+        key: &K,
+        bytes: usize,
+    ) -> Arc<Semaphore> {
+        let mut kept = kept.lock().expect("room lock");
+        if let Some(room) = kept.get(key).and_then(Weak::upgrade) {
+            return room;
+        }
+        kept.retain(|_, room| room.strong_count() > 0);
+        let room = Arc::new(Semaphore::new(bytes));
+        kept.insert(key.clone(), Arc::downgrade(&room));
+        room
+    }
+
+    /// Who `bytes` from or for `hub` count for, the narrowest first, so
+    /// what waits for one person or hub holds none of the rest's.
+    fn shares(&self, person: &PublicKey, hub: &Host) -> [Arc<Semaphore>; 3] {
+        [
+            Self::of(&self.people, person, HELD_BY_ONE),
+            Self::of(&self.hubs, hub, HELD_FROM_HUB),
+            self.all.clone(),
+        ]
+    }
+
+    /// Holds `bytes` now, if there is room; what is small always fits.
+    fn now(&self, person: &PublicKey, hub: &Host, bytes: usize) -> Option<Option<Held>> {
+        if bytes <= SMALL {
+            return Some(None);
+        }
+        let count = u32::try_from(bytes).ok()?;
+        let [person, hub, all] = self
+            .shares(person, hub)
+            .map(|share| share.try_acquire_many_owned(count).ok());
+        Some(Some(Held {
+            _bytes: [person?, hub?, all?],
+        }))
+    }
+
+    /// Holds `bytes` (at most a frame's) once there is room.
+    async fn hold(&self, person: &PublicKey, hub: &Host, bytes: usize) -> Option<Held> {
+        if let Some(held) = self.now(person, hub, bytes) {
+            return held;
+        }
+        if self.waits.first(hub.clone(), Instant::now()) {
+            tracing::warn!(
+                hub = %hub,
+                "relayed conversations fill the memory kept for one person, one server or all; more of them wait"
+            );
+        }
+        let count = u32::try_from(bytes).ok()?;
+        let [person, hub, all] = self.shares(person, hub);
+        Some(Held {
+            _bytes: [
+                person.acquire_many_owned(count).await.ok()?,
+                hub.acquire_many_owned(count).await.ok()?,
+                all.acquire_many_owned(count).await.ok()?,
+            ],
+        })
+    }
+}
+
+/// A frame for the device, and what is held of it until it is written.
+pub struct ToDevice {
+    pub frame: WsMessage,
+    pub held: Option<Held>,
+}
+
+/// Homes that relayed a request of a member here, and the networks they did
+/// so from: what a request says of its sender is taken from there, until
+/// its signature is checked.
+#[derive(Default)]
+pub struct Homes(Mutex<HashMap<Host, Vec<(String, Instant)>>>);
+
+impl Homes {
+    /// Whether `home` relayed a member from `site` in the last day.
+    pub fn know(&self, home: &Host, site: &str) -> bool {
+        let homes = self.0.lock().expect("homes lock");
+        let sites = homes.get(home).into_iter().flatten();
+        let mut theirs = sites.filter(|(known, _)| known == site);
+        theirs.any(|(_, at)| at.elapsed() < HOME_KNOWN)
+    }
+
+    fn note(&self, home: &Host, site: String, now: Instant) {
+        let mut homes = self.0.lock().expect("homes lock");
+        if homes.len() >= HOMES && !homes.contains_key(home) {
+            let last = |sites: &[(String, Instant)]| sites.iter().map(|(_, at)| *at).max();
+            let oldest = homes.iter().min_by_key(|(_, sites)| last(sites));
+            if let Some(oldest) = oldest.map(|(home, _)| home.clone()) {
+                homes.remove(&oldest);
+            }
+        }
+        let sites = homes.entry(home.clone()).or_default();
+        sites.retain(|(known, _)| *known != site);
+        if sites.len() >= HOME_SITES {
+            sites.remove(0);
+        }
+        sites.push((site, now));
+    }
+}
 
 fn unsigned(cause: &str) -> Failure {
     peer::refused(
@@ -145,7 +286,7 @@ async fn relayed(
     // its signature covers, before any of the body is read: the header's
     // form and time, and that the server it names has a card. That it
     // sent the request is known only once the body is read.
-    let header = peer::PeerHeader::read(headers)?;
+    let header = peer::PeerHeader::read(headers, ip)?;
     header.sender_known(app).await?;
     let length: usize = headers
         .get(header::CONTENT_LENGTH)
@@ -159,17 +300,6 @@ async fn relayed(
             "That's too large to send.",
         ));
     }
-    let _place = if length > SMALL_BODY {
-        Some(app.relay_bodies.take(community::site(ip)).ok_or_else(|| {
-            Failure::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                ErrorCode::RateLimited,
-                "The server is taking in other large changes. The app will try again in a moment.",
-            )
-        })?)
-    } else {
-        None
-    };
     let within = BODY_WITHIN
         + Duration::from_secs(length as u64 / app.config.slowest_link_bytes_per_second.max(1));
     let body = tokio::time::timeout(within, axum::body::to_bytes(body, length))
@@ -237,7 +367,8 @@ async fn relayed(
         ));
     }
     let known = service.member_identity(&claimed.identity_key).await;
-    let (newest, _) = identity::accept_document(&app.pool, &app.events, &presented, known).await?;
+    let (newest, _) =
+        identity::accept_document(&app.pool, &app.events, &presented, known, None).await?;
     if newest.device(&device).is_err() {
         return Err(Failure::new(
             StatusCode::UNAUTHORIZED,
@@ -262,6 +393,7 @@ async fn relayed(
     if !fresh {
         return Err(unsigned("a relayed request taken before"));
     }
+    app.homes.note(&peer, community::site(ip), Instant::now());
     Ok(Relayed {
         service,
         server: peer,
@@ -291,7 +423,8 @@ pub async fn submit(
             "A conversation is opened through its stream.",
         ));
     }
-    let reply = gateway::answer_relayed(&app, &r.service, &r.session, r.ip, r.frame).await;
+    let from = (&r.server, r.ip);
+    let reply = gateway::answer_relayed(&app, &r.service, &r.session, from, r.frame).await;
     Ok(peer::answer_bytes(reply))
 }
 
@@ -324,7 +457,7 @@ pub async fn listen(
     let ready = gateway::opened_ready(
         &app,
         community,
-        &r.session.identity,
+        &r.session,
         crate::random_bytes::<16>().to_vec(),
     )
     .await;
@@ -613,6 +746,7 @@ struct Job {
     body: Vec<u8>,
     /// Its answer may be as large as a frame, or it carries a commit.
     large: bool,
+    held: Option<Held>,
 }
 
 /// A conversation this connection relays: its requests' queue, and the
@@ -623,6 +757,7 @@ struct Relay {
     /// The device's identity document as this server held it when the
     /// relay opened, sent with each request.
     document: pb::Signed,
+    hub: Host,
 }
 
 impl Drop for Relay {
@@ -642,13 +777,13 @@ struct Parts {
 pub struct Relays {
     app: Arc<App>,
     session: Session,
-    out: mpsc::Sender<WsMessage>,
+    out: mpsc::Sender<ToDevice>,
     open: HashMap<u64, Relay>,
     parts: Option<Parts>,
 }
 
 impl Relays {
-    pub fn new(app: Arc<App>, session: Session, out: mpsc::Sender<WsMessage>) -> Self {
+    pub fn new(app: Arc<App>, session: Session, out: mpsc::Sender<ToDevice>) -> Self {
         Self {
             app,
             session,
@@ -713,12 +848,23 @@ impl Relays {
             identity_document: Some(relay.document.clone()),
         }
         .encode_to_vec();
-        match relay.jobs.try_send(Job { id, body, large }) {
+        let slow_down = |cause: &str| {
+            let e = ApiError::new(ErrorCode::RateLimited, "Slow down. Try again in a moment.");
+            Some(to.error(id, &e, cause))
+        };
+        let room = &self.app.relay_room;
+        let Some(held) = room.now(&self.session.identity, &relay.hub, body.len()) else {
+            return slow_down("relayed bytes held");
+        };
+        let job = Job {
+            id,
+            body,
+            large,
+            held,
+        };
+        match relay.jobs.try_send(job) {
             Ok(()) => None,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let e = ApiError::new(ErrorCode::RateLimited, "Slow down. Try again in 1 seconds.");
-                Some(to.error(id, &e, "relay queue full"))
-            }
+            Err(mpsc::error::TrySendError::Full(_)) => slow_down("relay queue full"),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.open.remove(&space);
                 Some(to.error(id, &not_relayed(), "relay ended"))
@@ -822,8 +968,9 @@ impl Relays {
         let (jobs, queue) = mpsc::channel(JOBS);
         let link = Link {
             app: self.app.clone(),
+            person: self.session.identity,
             space,
-            hub,
+            hub: hub.clone(),
             hub_space: request.space,
             out: self.out.clone(),
         };
@@ -834,6 +981,7 @@ impl Relays {
                 jobs,
                 task,
                 document,
+                hub,
             },
         );
         None
@@ -852,10 +1000,11 @@ enum Failed {
 /// One relayed conversation: replica `space` here, `hub_space` at `hub`.
 struct Link {
     app: Arc<App>,
+    person: PublicKey,
     space: u64,
     hub: Host,
     hub_space: u64,
-    out: mpsc::Sender<WsMessage>,
+    out: mpsc::Sender<ToDevice>,
 }
 
 impl Link {
@@ -892,29 +1041,26 @@ impl Link {
                     Some(e) => to.error(id, &e, "the hub refused the relay"),
                     None => relay_ended(self.space, "The conversation's server didn't answer."),
                 };
-                let _ = self.out.send(message).await;
+                self.send(message, None).await;
                 return;
             }
             Err(e) => {
                 tracing::info!(error = %e, hub = %self.hub, "a conversation's hub couldn't be reached to relay it");
-                let _ = self
-                    .out
-                    .send(relay_ended(
-                        self.space,
-                        "The conversation's server can't be reached.",
-                    ))
-                    .await;
+                let ended = "The conversation's server can't be reached.";
+                self.send(relay_ended(self.space, ended), None).await;
                 return;
             }
         };
-        let mut stream = Frames::new(response);
+        let mut stream = Frames::new(&self, response);
         let ended = loop {
             tokio::select! {
                 frame = stream.next() => match frame {
                     Ok(frame) => {
+                        let at = Instant::now();
                         if !self.pass(frame).await {
                             return;
                         }
+                        stream.paused_since(at);
                     }
                     Err(why) => break why,
                 },
@@ -932,7 +1078,7 @@ impl Link {
                             answer = &mut answer => break Ok(answer),
                             frame = stream.next() => match frame {
                                 Ok(frame) => {
-                                    held_bytes += frame.len();
+                                    held_bytes += frame.0.len();
                                     if held_bytes > MAX_HELD_BYTES {
                                         break Err("held too many events for a request");
                                     }
@@ -943,15 +1089,17 @@ impl Link {
                         }
                     };
                     let reply = match answer {
-                        Ok(Ok(reply)) => gateway::frame(self.space, Frame::FromHub(reply)),
-                        Ok(Err(Failed::Refused(e))) => to.error(job.id, &e, "the hub refused a relayed request"),
+                        Ok(Ok((reply, held))) => (gateway::frame(self.space, Frame::FromHub(reply)), held),
+                        Ok(Err(Failed::Refused(e))) => (to.error(job.id, &e, "the hub refused a relayed request"), None),
                         Ok(Err(Failed::Unreachable(e))) => {
                             tracing::info!(error = %e, hub = %self.hub, "a relayed request's answer didn't come");
                             break "the conversation's server didn't answer";
                         }
                         Err(why) => break why,
                     };
-                    if self.out.send(reply).await.is_err() {
+                    drop(job.held);
+                    let at = Instant::now();
+                    if !self.send(reply.0, reply.1).await {
                         return;
                     }
                     for frame in held {
@@ -959,30 +1107,28 @@ impl Link {
                             return;
                         }
                     }
+                    stream.paused_since(at);
                 }
             }
         };
         tracing::debug!(why = ended, hub = %self.hub, "a relay ended");
-        let _ = self
-            .out
-            .send(relay_ended(
-                self.space,
-                "The conversation's server stopped answering.",
-            ))
-            .await;
+        let ended = "The conversation's server stopped answering.";
+        self.send(relay_ended(self.space, ended), None).await;
     }
 
     /// Passes a frame of the stream on to the device; false once its
     /// connection is gone.
-    async fn pass(&self, frame: Vec<u8>) -> bool {
-        self.out
-            .send(gateway::frame(self.space, Frame::FromHub(frame)))
+    async fn pass(&self, (frame, held): (Vec<u8>, Option<Held>)) -> bool {
+        self.send(gateway::frame(self.space, Frame::FromHub(frame)), held)
             .await
-            .is_ok()
     }
 
-    /// Relays one request: the hub's encoded reply.
-    async fn request(&self, body: Vec<u8>, large: bool) -> Result<Vec<u8>, Failed> {
+    async fn send(&self, frame: WsMessage, held: Option<Held>) -> bool {
+        self.out.send(ToDevice { frame, held }).await.is_ok()
+    }
+
+    /// Relays one request: the hub's encoded reply, and what is held of it.
+    async fn request(&self, body: Vec<u8>, large: bool) -> Result<(Vec<u8>, Option<Held>), Failed> {
         let path = format!("/v1/peer/spaces/{}/submit", self.hub_space);
         let signature = peer::sign(&self.app, &self.hub, "POST", &path, &body, now_seconds());
         // A commit, or an answer that may fill a frame, gets the time it
@@ -996,21 +1142,45 @@ impl Link {
         } else {
             ANSWER_TIMEOUT
         };
-        let (status, bytes) = self
+        let mut response = self
             .app
             .peers
-            .post(
-                &self.hub,
-                &path,
-                &signature,
-                body,
-                timeout,
-                gateway::MAX_FRAME_BYTES,
-            )
+            .post_streaming(&self.hub, &path, &signature, body, timeout, timeout)
             .await
             .map_err(Failed::Unreachable)?;
+        let status = response.status();
+        // Held whole before it is read: an answer that doesn't say its size
+        // may be as large as a frame.
+        let most = gateway::MAX_FRAME_BYTES;
+        let length = response
+            .content_length()
+            .map_or(most, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        if length > most {
+            return Err(Failed::Unreachable(format!(
+                "{} answered more than {most} bytes",
+                self.hub
+            )));
+        }
+        let room = &self.app.relay_room;
+        let held = tokio::time::timeout(timeout, room.hold(&self.person, &self.hub, length))
+            .await
+            .map_err(|_| Failed::Unreachable("no room to hold the answer".into()))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| Failed::Unreachable(e.to_string()))?
+        {
+            if bytes.len() + chunk.len() > length {
+                return Err(Failed::Unreachable(format!(
+                    "{} answered more than {length} bytes",
+                    self.hub
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if status == reqwest::StatusCode::OK {
-            return Ok(bytes);
+            return Ok((bytes, held));
         }
         Err(match refusal(&bytes) {
             Some(e) => Failed::Refused(e),
@@ -1027,22 +1197,38 @@ fn refusal(body: &[u8]) -> Option<ApiError> {
 }
 
 /// The frames of a hub's stream, each after its length.
-struct Frames {
+struct Frames<'a> {
+    link: &'a Link,
     response: reqwest::Response,
     buffer: Vec<u8>,
+    /// Since when the frame begun is read, and what is held of it once its
+    /// length is known.
+    begun: Option<Instant>,
+    held: Option<Option<Held>>,
 }
 
-impl Frames {
-    fn new(response: reqwest::Response) -> Self {
+impl<'a> Frames<'a> {
+    fn new(link: &'a Link, response: reqwest::Response) -> Self {
         Self {
+            link,
             response,
             buffer: Vec::new(),
+            begun: None,
+            held: None,
         }
     }
 
-    /// The next frame, keepalives skipped; why the stream ended otherwise.
-    /// Safe to cancel: a chunk read is kept whole.
-    async fn next(&mut self) -> Result<Vec<u8>, &'static str> {
+    /// Leaves the time since `at`, when nothing was read, out of what a
+    /// frame may take.
+    fn paused_since(&mut self, at: Instant) {
+        if let Some(begun) = &mut self.begun {
+            *begun += at.elapsed();
+        }
+    }
+
+    /// The next frame, keepalives skipped, and what is held of it; why the
+    /// stream ended otherwise. Safe to cancel: a chunk read is kept whole.
+    async fn next(&mut self) -> Result<(Vec<u8>, Option<Held>), &'static str> {
         loop {
             if self.buffer.len() >= 4 {
                 let length =
@@ -1050,20 +1236,39 @@ impl Frames {
                 if length > gateway::MAX_FRAME_BYTES {
                     return Err("the stream sent a frame past the limit");
                 }
+                if self.held.is_none() {
+                    let app = &self.link.app;
+                    let room = &app.relay_room;
+                    let held = room.hold(&self.link.person, &self.link.hub, length).await;
+                    self.held = Some(held);
+                    self.begun = Some(Instant::now());
+                }
                 if self.buffer.len() >= 4 + length {
                     let frame = self.buffer[4..4 + length].to_vec();
                     self.buffer.drain(..4 + length);
+                    self.begun = None;
+                    let held = self.held.take().flatten();
                     if length == 0 {
                         continue;
                     }
-                    return Ok(frame);
+                    return Ok((frame, held));
                 }
             }
-            match tokio::time::timeout(STREAM_IDLE, self.response.chunk()).await {
+            let within = if self.buffer.is_empty() {
+                STREAM_IDLE
+            } else {
+                let link = &self.link.app.config;
+                let slowest = link.slowest_link_bytes_per_second.max(1);
+                let needs = Duration::from_secs(self.buffer.len() as u64 / slowest);
+                let begun = *self.begun.get_or_insert_with(Instant::now);
+                (FRAME_WITHIN + needs).saturating_sub(begun.elapsed())
+            };
+            match tokio::time::timeout(within, self.response.chunk()).await {
                 Ok(Ok(Some(chunk))) => self.buffer.extend_from_slice(&chunk),
                 Ok(Ok(None)) => return Err("the stream ended"),
                 Ok(Err(_)) => return Err("the stream broke"),
-                Err(_) => return Err("the stream fell silent"),
+                Err(_) if self.buffer.is_empty() => return Err("the stream fell silent"),
+                Err(_) => return Err("the stream's frame didn't come whole in time"),
             }
         }
     }

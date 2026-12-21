@@ -283,6 +283,9 @@ message Leave {}
 
 message Kick {
   bytes member = 1;
+  // Why, as in Ban; releases from before it skip it.
+  string reason = 2;
+  bytes sealed_reason = 30;
 }
 
 message Ban {
@@ -304,6 +307,9 @@ message Timeout {
   // in the past (1, or 2 where the member's is 1), so releases that read
   // this as a plain timeout see one that ended long ago.
   bool approve = 20;
+  // Why, as in Ban; releases from before it skip it.
+  string reason = 3;
+  bytes sealed_reason = 30;
 }
 
 message SetNickname {

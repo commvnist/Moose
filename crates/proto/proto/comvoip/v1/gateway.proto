@@ -158,6 +158,11 @@ message Ready {
   // or permission taken there holds for what members send and for calls.
   // Who may read a channel otherwise changes only once carried.
   LostBranch lost_branch = 7;
+  // The key packages held here for this device, so it publishes only when
+  // it must: the reference of its last-resort one (empty: none, or a
+  // server before this field) and how many others are left.
+  bytes last_resort_held = 8;
+  uint32 key_packages_held = 9;
 }
 
 // The side of a split of a conversation's log that won against this
@@ -282,7 +287,9 @@ message InvitePreview {
 // extension), which a claim returns once the others are gone, so claiming
 // every package never stops the device from being added. It also replaces
 // every package of the same kind (`call`) published before it: an app that
-// lost its state can't open a welcome to those. A member who joins again
+// lost its state can't open a welcome to those. `Ready` says what is held,
+// so an app publishes only when that isn't its newest set or little of it
+// is left. A member who joins again
 // starts with none from before; their other connected devices that had
 // some are disconnected, and publish as they connect again. One whose
 // packages the hourly sweep deleted while its member was out isn't, and
@@ -442,7 +449,9 @@ message SendMessage {
   // 16 random bytes the device chose when it queued the text, sent again
   // with every retry of it: a server that already stored a message with
   // this id from this device in this space answers with that message's
-  // acceptance and stores nothing. Empty: none (keyring messages).
+  // acceptance and stores nothing. Empty: none (keyring messages). Sent
+  // sealed, the same `delete_tag` stands for "this device": every reader
+  // knows the send id, and only the sender can make the tag.
   bytes send_id = 5;
   // Files uploaded for this message (CreateUpload), at most 10: each
   // uploaded by this identity for this space and channel, complete, never
@@ -475,6 +484,45 @@ message SendMessage {
   // ALREADY_DONE and stores nothing. NOT_PERMITTED unless the sender may
   // relay that webhook and the channel is its channel.
   uint64 webhook_post = 40;
+  // What lets this message's sender, and nobody else, have the server
+  // delete it later: SHA-256("comvoip.v1 delete-tag" || secret), where
+  // `secret` is made from the sender's identity key and the message's ref
+  // (comvoip-core `deletion`), so any device of theirs can make it again.
+  // It names no one and differs for every message. 32 bytes, or empty.
+  // Servers give it to no reader, only to the space's other servers.
+  bytes delete_tag = 60;
+  // This message takes back earlier ones of its sender's in the channel
+  // (a message and its edits), at most 50: deleted in the transaction
+  // that stores this one. NOT_PERMITTED, storing nothing, when one isn't
+  // shown to be the sender's. Such a message may come from any reader,
+  // passes slow mode, wakes nobody, and shows nothing but the deletion.
+  // MALFORMED with `control`, `pins`, `webhook_post` or attachments.
+  //
+  // One that takes back nothing of its sender's that was still here is a
+  // text like any other: its sender must be allowed to send, and slow mode
+  // holds it. Sealed, CONTROL tokens pay for a deletion that takes
+  // something back; ALREADY_DONE when it would take back nothing, which
+  // SEND tokens pay for. SEND_SIGNED_IN when the server knows which device
+  // sent one named: only that device's member deletes it, signed in.
+  repeated Deletion deletes = 61;
+  // It shows nothing (it only carries a key), so it wakes no device. A
+  // server from before this wakes them as for any message.
+  bool quiet = 52;
+}
+
+// One message to delete, shown to be the sender's by the secret its
+// `delete_tag` was made from. One stored with no tag (by an app before
+// 0.7) is theirs if one of their devices sent it signed in
+// (SEND_SIGNED_IN otherwise); one sent sealed with no tag can't be shown
+// to be anyone's, and stays.
+message Deletion {
+  uint64 id = 1;
+  bytes secret = 2; // 32 bytes
+}
+
+// What a deletion message deletes, as a server stores it.
+message Deletions {
+  repeated Deletion deletions = 1;
 }
 
 // The mentions a message's text names (design 0011). Identities and roles
@@ -507,6 +555,10 @@ enum WakeLevel {
 message MessageAccepted {
   uint64 id = 1;
   uint64 server_time = 2;
+  // Those of SendMessage.deletes this server no longer holds, also when
+  // they were gone before. One left out stays stored, sealed. `id` itself,
+  // where the message was stored by an earlier try and deleted since.
+  repeated uint64 deleted = 60;
 }
 
 message StoredMessage {
@@ -521,6 +573,13 @@ message StoredMessage {
   bool pins = 51;            // as SendMessage.pins
   uint32 replies = 52;       // in history answers: messages in the thread this one roots
   uint64 last_reply_at = 53; // the newest of those's server time, 0 for none
+  // Stored with SendMessage.deletes: readers take nothing from it but the
+  // deletion its sealed content names.
+  bool deletion = 60;
+  // Its sender deleted it, and replies in its thread remain: the SHA-256
+  // its envelope had, which they name it by. `envelope` is then empty.
+  // Only in answers to GetHistory.deleted_roots.
+  bytes deleted_hash = 61;
 }
 
 // Messages before `before` (0: the newest), newest first, at most `limit`
@@ -537,6 +596,15 @@ message GetHistory {
   // Only these messages of the channel (at most 50, else MALFORMED),
   // whatever their thread; the other filters are ignored.
   repeated uint64 ids = 52;
+  // Also the roots their senders deleted whose threads have replies
+  // (StoredMessage.deleted_hash). Apps before 0.7 can't show them.
+  bool deleted_roots = 60;
+  // Only deletions (StoredMessage.deletion) of the channel and all its
+  // threads, with ids above `after`, oldest first; `before` and the other
+  // filters are ignored. A server from before 0.7 ignores this and answers
+  // the channel's newest page.
+  bool deletions = 61;
+  uint64 after = 62;
 }
 
 message Messages {
@@ -576,10 +644,16 @@ message GroupBehind {
 message ClaimCommit {
   uint64 group = 1;
   uint64 head_sequence = 2;
+  // Not 0: the device starts the group again at this epoch, the group's
+  // newest (STALE_EPOCH otherwise), which no log head shows. While another
+  // device holds the group, the answer is its lease, marked `other`.
+  // Servers before this field answer as for any change.
+  uint64 restart_at = 3;
 }
 
 message CommitLease {
   uint64 expires_at = 1; // unix seconds
+  bool other = 2; // another device's, on a claim with restart_at
 }
 
 // A text channel's segments: the groups its epochs ran in, oldest first.
@@ -762,6 +836,9 @@ message Error {
   // for one who can't read the log (a joiner, an invite's preview).
   string moved_domain = 90;
   uint64 moved_space = 91;
+  // With DEVICE_REVOKED at sign-in: the newest document this server knows
+  // of the identity, which leaves the device out. Absent up to 0.6.2.
+  Signed newest_document = 92;
 }
 
 enum ErrorCode {
@@ -847,8 +924,9 @@ message WebhookPost {
 // ask for posts (GetWebhookPosts).
 message WebhookPostsWaiting {}
 
-// Space 0, to the recipient's signed-in devices: their home inbox
-// changed; fetch it (GET /v1/inbox).
+// Space 0, to the account's signed-in devices: their home inbox, vault or
+// identity document changed; fetch them (GET /v1/inbox,
+// GET /v1/account/vault, GET /.well-known/comvoip/id/{name}).
 message InboxChanged {}
 
 // Members only: who has a device connected now. Presence events keep the
@@ -1068,7 +1146,11 @@ message ReportCopy {
 
 // Open reports holding a copy for this device, in channels where its
 // member holds Manage Messages now, newest first, at most 200.
-message GetReports {}
+// A member's own messages reported are never listed to them.
+message GetReports {
+  // Also those closed, up to 50, until 30 days after they were filed.
+  bool closed = 1;
+}
 
 message Reports {
   repeated Report reports = 1;
@@ -1088,10 +1170,14 @@ message Report {
   // the stored envelope, which the moderator's device opens itself to
   // check the report's copy. The listing stops before these pass 4 MiB.
   bytes envelope = 30;
+  // Once closed: when (Unix seconds), and by whom (their member key).
+  uint64 closed_at = 31;
+  bytes closed_by = 32;
 }
 
 // Closes a report for every moderator, by a member holding Manage
-// Messages in its channel. NOT_FOUND when it is already closed.
+// Messages in its channel, with a device that was given a copy, and who
+// didn't write the message. NOT_FOUND when it is already closed.
 message CloseReport {
   uint64 id = 1;
 }

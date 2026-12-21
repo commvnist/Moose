@@ -1,0 +1,562 @@
+/* The shared parts (web/src/ui), and what holds for every control: size
+   under a finger, high contrast. Loaded after styles.css, so these win.
+   docs/design/interface.md says when to use which. */
+
+/* -- The end of a form or dialog ------------------------------------------ */
+
+/* At the right, the main button last, every one as wide as the widest. */
+.actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  width: fit-content;
+  max-width: 100%;
+  margin-left: auto;
+  gap: var(--space-8);
+}
+
+.actions > button {
+  min-width: 6rem;
+  overflow-wrap: anywhere;
+}
+
+/* As wide as the column of buttons over them. */
+.dialog .actions:not(:has(> :nth-child(3))) > button {
+  min-width: var(--action);
+}
+
+/* A button for what stands over it, in the same column. */
+.dialog .aside {
+  display: flex;
+  margin-left: auto;
+}
+
+/* A button's words, and those it has while it works, in one place. */
+.words {
+  display: grid;
+}
+
+.words > span {
+  grid-area: 1 / 1;
+}
+
+.unseen {
+  visibility: hidden;
+}
+
+@media (max-width: 37.5em) {
+  .actions {
+    width: 100%;
+  }
+
+  .actions > button {
+    min-width: 0;
+    padding-inline: var(--space-8);
+  }
+
+  /* More than two: two by two. */
+  .actions:has(> :nth-child(3)) {
+    grid-auto-flow: row;
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+/* -- Notices -------------------------------------------------------------- */
+
+.notice.warning {
+  color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.notice.info {
+  color: var(--text);
+  background: var(--sunken);
+}
+
+/* With the button that answers it. */
+.notice.answered {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8) var(--space-12);
+}
+
+.notice.answered > span {
+  flex: 1 1 16rem;
+}
+
+.notice.answered > button {
+  color: var(--text);
+}
+
+/* Over the composer, as wide as it. */
+.conversation > .notice,
+.friends-body > .notice {
+  flex: none;
+  margin: 0 var(--space-16) var(--space-8);
+}
+
+.friends-body > .notice {
+  margin-inline: 0;
+}
+
+/* A word on something in a row, in the colour of what it means. */
+small.error {
+  color: var(--danger);
+}
+
+small.warning {
+  display: block;
+  color: var(--warning);
+}
+
+/* What was done, said at the window's foot for a moment, above the
+   composer, whose height it is told (clear.ts). */
+.sayings {
+  position: fixed;
+  inset: auto 0 calc(var(--space-16) + var(--clear, 0px));
+  width: fit-content;
+  max-width: calc(100vw - var(--space-32));
+  margin: 0 auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.sayings:not(:has(> *)) {
+  position: absolute;
+}
+
+.toast {
+  padding: var(--space-8) var(--space-16);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-8);
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: var(--shadow-overlay);
+}
+
+/* A choice and, under it, what it does. */
+fieldset.choice label > span:has(> small) {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* -- Panels beside what opened them ---------------------------------------- */
+
+.popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-12);
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: var(--shadow-overlay);
+  max-width: calc(100vw - var(--space-16));
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  font-weight: var(--regular);
+  white-space: normal;
+  text-align: left;
+  /* It isn't hidden with what it belongs to. */
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.popover:focus-visible {
+  outline: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .popover {
+    animation: rise var(--motion-160) var(--ease);
+  }
+}
+
+/* -- Settings -------------------------------------------------------------- */
+
+/* One size whatever it shows, so nothing under the pointer moves. */
+.dialog.surface {
+  width: min(55rem, calc(100vw - var(--space-32)));
+  height: min(40rem, calc(100dvh - 4rem));
+  max-height: none;
+}
+
+.settings-surface {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+}
+
+.settings-surface > nav {
+  width: 12.5rem;
+  padding: var(--space-16) var(--space-12);
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  overflow-y: auto;
+}
+
+.settings-surface > nav ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+button.surface-item {
+  width: 100%;
+  justify-content: space-between;
+  padding: var(--space-4) var(--space-12);
+  border: none;
+  background: none;
+  color: var(--muted);
+  text-align: left;
+}
+
+@media (hover: hover) {
+  button.surface-item:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+
+button.surface-item.active,
+button.surface-item.active:hover:not(:disabled) {
+  background: var(--chosen);
+  color: var(--text);
+  font-weight: var(--strong);
+}
+
+.surface-pane {
+  grid-column: -2 / -1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.surface-pane[hidden] {
+  display: none;
+}
+
+.surface-section {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: var(--space-16) var(--space-24) var(--space-24);
+}
+
+.surface-section > h3 {
+  margin-bottom: var(--space-16);
+  font-size: var(--text-xl);
+  line-height: var(--line-xl);
+  font-weight: var(--strong);
+}
+
+.surface-section > h3:focus {
+  outline: none;
+}
+
+.surface-foot:not(:empty) {
+  flex: none;
+  /* As the section above it, whose scrollbar keeps its own room. */
+  overflow: hidden;
+  scrollbar-gutter: stable;
+  padding: var(--space-12) var(--space-24);
+  border-top: 1px solid var(--line);
+}
+
+/* Rows reach past the text by their own padding, so what is in them lines
+   up with what is above and below. */
+.surface-section .people {
+  margin-inline: calc(-1 * var(--space-8));
+}
+
+@media (max-width: 37.5em) {
+  .dialog.surface {
+    width: 100vw;
+    max-width: none;
+    height: 100dvh;
+    margin: 0;
+    border: none;
+    border-radius: 0;
+  }
+
+  .settings-surface {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-surface > nav {
+    width: auto;
+    padding: var(--space-8);
+    border-right: none;
+    background: none;
+  }
+
+  button.surface-item {
+    padding: var(--space-8) var(--space-16);
+    color: var(--text);
+  }
+
+  button.surface-item .icon {
+    color: var(--muted);
+  }
+
+  .surface-section,
+  .surface-foot:not(:empty) {
+    scrollbar-gutter: auto;
+  }
+}
+
+/* -- Under a finger --------------------------------------------------------- */
+
+/* Every target is 44 high and wide, and fields hold text of 16px or more,
+   below which iPhones zoom the page on focus. */
+@media (pointer: coarse) {
+  button,
+  input:not([type="checkbox"], [type="radio"], [type="range"]),
+  textarea,
+  select,
+  label.button-like {
+    min-height: var(--height-44);
+  }
+
+  input,
+  textarea,
+  select {
+    font-size: var(--text-lg);
+    line-height: var(--line-lg);
+  }
+
+  .icon-button,
+  .icon-button.small {
+    min-width: var(--height-44);
+    height: var(--height-44);
+  }
+
+  .sidebar {
+    --slot: var(--height-44);
+    --row: var(--height-44);
+  }
+
+  .sidebar .icon-button {
+    min-height: 0;
+  }
+
+  .sidebar h3.category {
+    padding-top: var(--space-4);
+    padding-bottom: 0;
+  }
+
+  .server {
+    width: var(--height-44);
+    height: var(--height-44);
+  }
+
+  .members .member,
+  .members-dialog .member,
+  .segmented label,
+  label.toggle,
+  fieldset > label {
+    min-height: var(--height-44);
+  }
+
+  .segmented label {
+    padding-block: var(--space-12);
+  }
+
+  .channel-header {
+    gap: 0;
+    padding-block: var(--space-2);
+    padding-right: var(--space-8);
+  }
+
+  .channel-header .back {
+    margin-left: calc(-1 * var(--space-12));
+  }
+
+  .dialog-header {
+    padding-block: var(--space-8);
+  }
+
+  .dialog-header .close {
+    margin-right: calc(-1 * var(--space-12));
+  }
+
+  .dialog-header .dialog-back {
+    margin-left: calc(-1 * var(--space-12));
+  }
+
+  .people .icon-button + .icon-button {
+    margin-left: calc(-1 * var(--space-8));
+  }
+
+  .people .icon-button:last-child {
+    margin-right: calc(-1 * var(--space-12));
+  }
+
+  .composer textarea,
+  .composer textarea:focus-visible {
+    min-height: var(--height-44);
+    padding-block: var(--space-8);
+  }
+
+  .composer > .icon-button,
+  .composer .send,
+  .composer .send.icon-only {
+    width: var(--height-44);
+    height: var(--height-44);
+  }
+
+  /* Chips and links in the log keep their size; what can be hit is 44. */
+  .reaction,
+  .replied,
+  .message .replies,
+  .message .plain-button,
+  .call-details-toggle,
+  .person-name {
+    position: relative;
+    min-height: 0;
+  }
+
+  .reaction {
+    padding: var(--space-4) var(--space-12);
+  }
+
+  .person-name {
+    min-height: var(--height-44);
+  }
+
+  /* A quote clips its text, so its room is its own: it reaches over the
+     space above it and the name below, and its line keeps its height. */
+  button.replied {
+    min-height: var(--height-44);
+    margin-block: calc(-1 * var(--space-12)) calc(-1 * var(--space-8));
+    border-inline-start-color: transparent;
+  }
+
+  button.replied::before {
+    content: "";
+    position: absolute;
+    inset-block: var(--space-12);
+    inset-inline-start: 0;
+    width: 2px;
+    background: var(--control);
+  }
+
+  .message:has(button.replied) {
+    padding-top: var(--space-8);
+  }
+
+  :is(.reaction, .message .replies, .jump-present button, .call-details-toggle)::after {
+    content: "";
+    position: absolute;
+    inset: 50% 0 auto;
+    height: var(--height-44);
+    min-width: var(--height-44);
+    translate: 0 -50%;
+  }
+}
+
+/* -- High contrast ---------------------------------------------------------- */
+
+/* Those modes draw no grounds or shadows: what they say here is said by a
+   line, and what is a picture keeps its colours. */
+@media (forced-colors: active) {
+  .channel.active,
+  .surface-item.active,
+  .server.active,
+  .role-item.active,
+  .segmented label.on,
+  .quick-switcher li.active,
+  .mention-picker li[aria-selected="true"],
+  .message.focused {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  button.primary {
+    border: 2px solid ButtonText;
+  }
+
+  .avatar,
+  .swatch,
+  .dot,
+  .count,
+  .qr {
+    forced-color-adjust: none;
+  }
+
+  .call-control[aria-pressed="true"] {
+    border-color: Highlight;
+  }
+}
+
+/* -- Very large text on a phone -------------------------------------------- */
+
+/* Names and words get the width: things stack, and what only repeats what
+   is known makes way. */
+@media (max-width: 17em) {
+  .lock,
+  .channel-title > .muted,
+  .channel-title .sigil {
+    display: none;
+  }
+
+  /* As large as your own picture beside them. */
+  .server {
+    width: var(--space-32);
+    height: var(--space-32);
+  }
+
+  .dialog:not(.surface) {
+    width: calc(100vw - var(--space-16));
+    max-height: calc(100dvh - var(--space-16));
+  }
+
+  .dialog .dialog-header,
+  .dialog .dialog-body {
+    padding-inline: var(--space-12);
+  }
+
+  /* The main button, last, stays the nearest to the thumb. */
+  .actions,
+  .actions:has(> :nth-child(3)) {
+    grid-auto-flow: row;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .segmented {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .segmented label + label {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .setting,
+  .field-row {
+    flex-wrap: wrap;
+  }
+
+  .composer {
+    gap: var(--space-2);
+    padding-inline: var(--space-4);
+  }
+}

@@ -4,6 +4,8 @@
 // quality of the sound and shared screens it sends.
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { canShareScreens } from "./call";
+import { APP } from "./name";
 import { desktop } from "./desktop";
 import { LevelMeter, levelShare } from "./micLevel";
 import {
@@ -162,7 +164,6 @@ export function VoiceSettingsSection() {
   const setTalkKey = (talkKey: string | null) => setVoiceSettings({ talkKey });
   return (
     <>
-      <h3 className="dialog-section">Voice and video</h3>
       <Choice
         label="Noise suppression"
         about={about}
@@ -185,7 +186,7 @@ export function VoiceSettingsSection() {
           about={
             voice.talkKey
               ? desktop
-                ? "Hold it to talk while ComVOIP is in front. Your system doesn't tell apps when a key held elsewhere is let go, so it can't work in the background."
+                ? `Hold it to talk while ${APP} is in front. Your system doesn't tell apps when a key held elsewhere is let go, so it can't work in the background.`
                 : "Hold it to talk while this page is in front."
               : "The key you hold to talk."
           }
@@ -199,7 +200,7 @@ export function VoiceSettingsSection() {
         about={
           voice.muteKey
             ? desktop
-              ? "Mutes and unmutes you in a call, even while ComVOIP is in the background."
+              ? `Mutes and unmutes you in a call, even while ${APP} is in the background.`
               : "Mutes and unmutes you in a call while this page is in front."
             : "A key that mutes and unmutes you in a call."
         }
@@ -352,6 +353,59 @@ function DeviceSelect({
   );
 }
 
+/// The devices and the shared screen's quality, short enough to open from
+/// a call's controls. Settings > Voice has the rest.
+export function CallDevices() {
+  const voice = useVoiceSettings();
+  const devices = useDevices(0);
+  const of = (kind: MediaDeviceKind) => devices.filter((d) => d.kind === kind && d.deviceId !== "");
+  const id = useId();
+  return (
+    <>
+      <DeviceSelect
+        label="Microphone"
+        kind="audioinput"
+        devices={of("audioinput")}
+        value={voice.microphone}
+        onChange={(microphone) => setVoiceSettings({ microphone })}
+      />
+      {canChooseSpeaker && (
+        <DeviceSelect
+          label="Speaker"
+          kind="audiooutput"
+          devices={of("audiooutput")}
+          value={voice.speaker}
+          onChange={(speaker) => setVoiceSettings({ speaker })}
+        />
+      )}
+      <DeviceSelect
+        label="Camera"
+        kind="videoinput"
+        devices={of("videoinput")}
+        value={voice.camera}
+        onChange={(camera) => setVoiceSettings({ camera })}
+      />
+      {canShareScreens && (
+        <div className="setting device-setting">
+          <label htmlFor={id}>
+            <strong>Screen sharing</strong>
+          </label>
+          <select id={id} aria-describedby={`${id}-about`} value={voice.screen} onChange={(e) => setVoiceSettings({ screen: e.target.value as ScreenQuality })}>
+            {SCREENS.map((s) => (
+              <option key={s.value} value={s.value}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+          <small id={`${id}-about`} className="muted">
+            {SCREENS.find((s) => s.value === voice.screen)?.about}
+          </small>
+        </div>
+      )}
+    </>
+  );
+}
+
 /// Listens to the chosen microphone, with the browser's own processing,
 /// and shows how loud it is until stopped. Nothing is sent anywhere.
 function MicrophoneTest({ deviceId, onNamed }: { deviceId: string | null; onNamed: () => void }) {
@@ -359,6 +413,8 @@ function MicrophoneTest({ deviceId, onNamed }: { deviceId: string | null; onName
   const [error, setError] = useState<string | null>(null);
   const bar = useRef<HTMLSpanElement>(null);
   const [level, setLevel] = useState(0);
+  // Left with its section, it doesn't start by itself on the way back.
+  useEffect(() => () => setTesting(false), []);
   useEffect(() => {
     if (!testing) return;
     let stopped = false;

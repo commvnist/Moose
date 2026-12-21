@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_core::tokens::{self as token, Class, Token, TokenKey};
+use comvoip_core::wait;
 use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest, Sha256};
@@ -139,7 +140,11 @@ async fn entitled(
                     .await
                     .contains(Permissions::ATTACH_FILES)
         }
-        Class::Control => community.is_reader(channel, &session.device),
+        // Signed in while timed out, so what they store is counted.
+        Class::Control => {
+            community.is_reader(channel, &session.device)
+                && !community.timed_out(&session.identity, now).await
+        }
         Class::Upload => {
             channel == 0
                 && community
@@ -260,6 +265,7 @@ fn not_paid() -> ApiError {
 pub(crate) struct Paid {
     hashes: Vec<Vec<u8>>,
     period: u64,
+    pub(crate) class: Class,
 }
 
 /// Checks that `payment` holds exactly `count` distinct tokens of `class`
@@ -315,6 +321,7 @@ pub(crate) async fn check(
             .map(|t| Sha256::digest(&t.input).to_vec())
             .collect(),
         period: payment.period,
+        class,
     })
 }
 
@@ -383,7 +390,7 @@ pub async fn post(
             0,
             &ApiError::new(
                 ErrorCode::RateLimited,
-                format!("Slow down. Try again in {wait} seconds."),
+                format!("Slow down. Try again {}.", wait::after(wait)),
             ),
             "sealed requests",
         ));
@@ -424,6 +431,7 @@ pub async fn post(
                     &app.delivery,
                     community,
                     crate::media::Uploader::Sealed(&app.tokens),
+                    true,
                     &c,
                     now,
                 )

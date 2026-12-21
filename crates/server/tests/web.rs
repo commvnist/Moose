@@ -55,6 +55,7 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
             "script-src 'self' 'wasm-unsafe-eval';",
             "connect-src 'self' wss: https:;",
             "frame-ancestors 'none'",
+            "media-src blob:;",
             "object-src 'none'",
             "base-uri 'none'",
         ] {
@@ -97,6 +98,16 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
     assert_eq!(dated.status(), 200);
     assert_eq!(header(&dated, "last-modified"), "");
     assert!(dated.text().await.unwrap().contains("the app"));
+
+    // Nor a part of one, which a browser could join to another release's.
+    let part = reqwest::Client::new()
+        .get(format!("http://{}/", server.addr))
+        .header("range", "bytes=10-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(part.status(), 200);
+    assert!(part.text().await.unwrap().starts_with("<!doctype html>"));
 
     let asset = get(&server, "/assets/index-abc123.js").await;
     assert_eq!(asset.status(), 200);

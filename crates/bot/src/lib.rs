@@ -8,13 +8,13 @@
 //! the caller gives, and, with a forward URL, posts each one as signed
 //! JSON. The `comvoip-bot` CLI wraps it, speaking JSON lines.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys};
+use comvoip_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
 use comvoip_core::address::{Address, suggest_name};
 use comvoip_core::bot_commands::{self, CommandSecret};
 use comvoip_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
@@ -43,6 +43,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(10);
 /// A forward POST's timeout, and the pauses before its retries.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 const FORWARD_RETRIES: [u64; 3] = [1, 3, 9];
+/// How long a run that ends waits for its receivers to be done.
+const LAST_RECEIPTS: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum BotError {
@@ -82,15 +84,66 @@ struct Saved {
 pub struct State {
     dir: PathBuf,
     saved: Saved,
-    /// The id of the newest message handed on in each channel, kept in a
-    /// file of its own ([`HANDED_FILE`]), written each time it changes.
-    handed: BTreeMap<Id, u64>,
+    /// What was handed on in each channel, kept in a file of its own
+    /// ([`HANDED_FILE`]), written each time it changes.
+    handed: BTreeMap<Id, Handed>,
 }
 
-/// Where a bot keeps the newest message id it handed on in each channel,
-/// beside [`STATE_FILE`]: small, so it is written after every message
-/// handed on, where the engine's state is written only now and then.
-pub const HANDED_FILE: &str = "handed.json";
+/// Where a bot keeps which messages it handed on in each channel, beside
+/// [`STATE_FILE`]: small, so it is written after every message handed on,
+/// where the engine's state is written only now and then.
+pub const HANDED_FILE: &str = "handed-on.json";
+/// Its form before, read once where [`HANDED_FILE`] isn't there yet: the
+/// newest id handed on in each channel. A bot of then still reads it.
+const NEWEST_HANDED_FILE: &str = "handed.json";
+
+/// Which messages of a channel were handed on. The newest id alone can't
+/// say it: what was said while the bot was stopped comes as a page of
+/// history, after messages sent as it starts, so one stopped again in
+/// between would never hand on that page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Handed {
+    /// Messages up to this id aren't handed on from history: they were
+    /// said before the bot first read here, or went long ago.
+    start: u64,
+    /// The newest ids handed on after `start`, at most a page of history,
+    /// since a restart reads only that. Replies in threads aren't noted:
+    /// the page holds none.
+    ids: BTreeSet<u64>,
+}
+
+impl Handed {
+    fn from(start: u64) -> Self {
+        Self {
+            start,
+            ids: BTreeSet::new(),
+        }
+    }
+
+    fn lacks(&self, id: u64) -> bool {
+        id > self.start && !self.ids.contains(&id)
+    }
+
+    fn add(&mut self, id: u64) {
+        if id > self.start {
+            self.ids.insert(id);
+        }
+        while self.ids.len() > HISTORY_PAGE as usize {
+            self.start = self.ids.pop_first().expect("more than a page");
+        }
+    }
+}
+
+/// What the JSON file at `path` holds; `None` where there is none.
+fn read_json<T: serde::de::DeserializeOwned>(path: PathBuf) -> Result<Option<T>, BotError> {
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| BotError::BadState(path, e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 
 fn seed(text: &str) -> Option<[u8; 32]> {
     B64.decode(text).ok()?.try_into().ok()
@@ -158,12 +211,13 @@ impl State {
         };
         let saved: Saved = serde_json::from_str(&text)
             .map_err(|e| BotError::BadState(path.clone(), e.to_string()))?;
-        let handed_path = dir.join(HANDED_FILE);
-        let handed = match std::fs::read_to_string(&handed_path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| BotError::BadState(handed_path, e.to_string()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e.into()),
+        let handed = match read_json(dir.join(HANDED_FILE))? {
+            Some(handed) => handed,
+            None => read_json::<BTreeMap<Id, u64>>(dir.join(NEWEST_HANDED_FILE))?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(channel, newest)| (channel, Handed::from(newest)))
+                .collect(),
         };
         let state = Self {
             dir: dir.to_owned(),
@@ -355,6 +409,48 @@ pub enum Incoming {
     },
 }
 
+/// An [`Incoming`] on its way to whoever reads the bot's messages.
+#[derive(Debug)]
+pub struct Handing {
+    pub incoming: Incoming,
+    receipt: Option<Receipt>,
+}
+
+impl Handing {
+    /// Takes what came, once it is dealt with. A message or command this
+    /// wasn't said of comes again when the bot next starts.
+    pub fn done(self) -> Incoming {
+        Receipt::give(self.receipt);
+        self.incoming
+    }
+}
+
+impl From<Incoming> for Handing {
+    fn from(incoming: Incoming) -> Self {
+        Self {
+            incoming,
+            receipt: None,
+        }
+    }
+}
+
+/// Says that one receiver of message `id` of `channel` is done with it.
+#[derive(Clone, Debug)]
+struct Receipt {
+    channel: Id,
+    id: u64,
+    done: mpsc::UnboundedSender<(Id, u64)>,
+}
+
+impl Receipt {
+    fn give(receipt: Option<Self>) {
+        if let Some(Self { channel, id, done }) = receipt {
+            // Where the run has ended, nobody notes it any more.
+            let _ = done.send((channel, id));
+        }
+    }
+}
+
 /// What the bot is asked to do.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
@@ -364,14 +460,14 @@ pub enum Outgoing {
 }
 
 /// Runs the bot in `dir` until `outgoing` closes: connects, reconnecting
-/// after 1 s doubling to 30 s; gives each message and command as an
-/// [`Incoming`] to `incoming`; sends each [`Outgoing`]; saves the engine's
-/// state before sending anything that changes it, every 10 s, and on
-/// return.
+/// after 1 s doubling to 30 s; gives each message and command to
+/// `incoming`, again at the next run unless [`Handing::done`] was said of
+/// it; sends each [`Outgoing`]; saves the engine's state before sending
+/// anything that changes it, every 10 s, and on return.
 pub async fn run(
     dir: &Path,
     config: Config,
-    incoming: mpsc::UnboundedSender<Incoming>,
+    incoming: mpsc::UnboundedSender<Handing>,
     mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
 ) -> Result<(), BotError> {
     let mut state = State::load(dir)?;
@@ -383,9 +479,12 @@ pub async fn run(
     let mut engine = match state.engine(&server_name) {
         Ok(engine) => engine,
         Err(e) => {
-            let _ = incoming.send(Incoming::Error {
-                message: format!("The saved state didn't restore ({e}); starting afresh."),
-            });
+            let _ = incoming.send(
+                Incoming::Error {
+                    message: format!("The saved state didn't restore ({e}); starting afresh."),
+                }
+                .into(),
+            );
             state.saved.engine = None;
             state
                 .engine(&server_name)
@@ -394,11 +493,21 @@ pub async fn run(
     };
     let (_, _, secret, forward_key, _, _) = state.parts().expect("checked at load");
     let me = state.identity();
+    let (done, given) = mpsc::unbounded_channel();
+    let mut receipts = Receipts {
+        done,
+        given,
+        waiting: BTreeMap::new(),
+    };
     let forward = config.forward.clone().map(|url| Forward {
         url,
         key: forward_key,
         client: reqwest::Client::new(),
     });
+    // What was handed on before this run, the only messages the engine may
+    // show again: within one run it shows none twice, live and again from
+    // history, however old a message it opens late.
+    let mut before = state.handed.clone();
     let mut pause = RECONNECT_FIRST;
     loop {
         let session = Session {
@@ -411,30 +520,48 @@ pub async fn run(
         let ended = match tokio_tungstenite::connect_async(gateway.as_str()).await {
             Ok((socket, _)) => {
                 session
-                    .run(socket, &mut outgoing, &mut state, &mut pause)
+                    .run(
+                        socket,
+                        &mut outgoing,
+                        &mut receipts,
+                        &mut before,
+                        &mut state,
+                        &mut pause,
+                    )
                     .await
             }
             Err(e) => {
-                let _ = incoming.send(Incoming::Error {
-                    message: format!(
-                        "Couldn't reach {gateway} ({e}); trying again in {}s.",
-                        pause.as_secs()
-                    ),
-                });
+                let _ = incoming.send(
+                    Incoming::Error {
+                        message: format!(
+                            "Couldn't reach {gateway} ({e}); trying again in {}s.",
+                            pause.as_secs()
+                        ),
+                    }
+                    .into(),
+                );
                 Ended::Dropped
             }
         };
         engine.disconnected();
         state.saved.engine = Some(B64.encode(engine.snapshot()));
         state.save()?;
-        if ended == Ended::Closed {
-            return Ok(());
-        }
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
-            // Sends asked for while away wait in the channel; a closed one
-            // ends the run.
-            () = outgoing.closed_or_never() => return Ok(()),
+        let closed = ended == Ended::Closed
+            || tokio::select! {
+                () = tokio::time::sleep(pause) => false,
+                // Sends asked for while away wait in the channel; a closed
+                // one ends the run.
+                () = outgoing.closed_or_never() => true,
+            };
+        if closed {
+            // What was just handed on is likely dealt with in a moment.
+            let _ = tokio::time::timeout(LAST_RECEIPTS, async {
+                while !receipts.waiting.is_empty() {
+                    receipts.next(&mut state.handed).await;
+                }
+            })
+            .await;
+            return state.save_handed();
         }
         pause = (pause * 2).min(RECONNECT_MOST);
     }
@@ -456,6 +583,42 @@ impl<T> ClosedOrNever for mpsc::UnboundedReceiver<T> {
     }
 }
 
+/// The messages handed on whose receivers aren't done with them yet.
+struct Receipts {
+    done: mpsc::UnboundedSender<(Id, u64)>,
+    given: mpsc::UnboundedReceiver<(Id, u64)>,
+    /// How many receivers of each are left: who reads the bot's messages,
+    /// and the URL they are forwarded to.
+    waiting: BTreeMap<(Id, u64), usize>,
+}
+
+impl Receipts {
+    fn expect(&mut self, channel: Id, id: u64, receivers: usize) -> Receipt {
+        self.waiting.insert((channel, id), receivers);
+        Receipt {
+            channel,
+            id,
+            done: self.done.clone(),
+        }
+    }
+
+    /// Waits for a receipt, and notes in `handed` each message that every
+    /// receiver is done with.
+    async fn next(&mut self, handed: &mut BTreeMap<Id, Handed>) {
+        let mut given = self.given.recv().await;
+        while let Some((channel, id)) = given {
+            if let Some(left) = self.waiting.get_mut(&(channel, id)) {
+                *left -= 1;
+                if *left == 0 {
+                    self.waiting.remove(&(channel, id));
+                    handed.entry(channel).or_default().add(id);
+                }
+            }
+            given = self.given.try_recv().ok();
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum Ended {
     /// The connection dropped: connect again.
@@ -473,7 +636,12 @@ struct Forward {
 impl Forward {
     /// POSTs `body` signed with `X-ComVOIP-Signature: sha256=<hex HMAC>`,
     /// retried after 1, 3 and 9 s; a body that never lands is reported.
-    fn send(&self, body: String, incoming: mpsc::UnboundedSender<Incoming>) {
+    fn send(
+        &self,
+        receipt: Option<Receipt>,
+        body: String,
+        incoming: mpsc::UnboundedSender<Handing>,
+    ) {
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.key).expect("any key length");
         mac.update(body.as_bytes());
         let signature = format!("sha256={}", hex(&mac.finalize().into_bytes()));
@@ -491,16 +659,23 @@ impl Forward {
                     .send()
                     .await;
                 match sent {
-                    Ok(r) if r.status().is_success() => return,
+                    Ok(r) if r.status().is_success() => {
+                        Receipt::give(receipt);
+                        return;
+                    }
                     Ok(r) => last = format!("answered {}", r.status()),
                     Err(e) => last = e.to_string(),
                 }
             }
-            let _ = incoming.send(Incoming::Error {
-                message: format!(
-                    "A message couldn't be forwarded to {url} ({last}); it was dropped."
-                ),
-            });
+            let _ = incoming.send(
+                Incoming::Error {
+                    message: format!(
+                        "A message couldn't be forwarded to {url} ({last}); it was dropped."
+                    ),
+                }
+                .into(),
+            );
+            Receipt::give(receipt);
         });
     }
 }
@@ -509,7 +684,7 @@ struct Session<'a> {
     engine: &'a mut Engine,
     secret: &'a CommandSecret,
     me: PublicKey,
-    incoming: &'a mpsc::UnboundedSender<Incoming>,
+    incoming: &'a mpsc::UnboundedSender<Handing>,
     forward: Option<&'a Forward>,
 }
 
@@ -526,18 +701,42 @@ impl Session<'_> {
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
         outgoing: &mut mpsc::UnboundedReceiver<Outgoing>,
+        receipts: &mut Receipts,
+        before: &mut BTreeMap<Id, Handed>,
         state: &mut State,
         pause: &mut Duration,
     ) -> Ended {
         let mut save = tokio::time::interval(SAVE_EVERY);
-        // What was handed on before this connection: a history message goes
-        // only if newer, so what was said while the bot was stopped goes
-        // once, however live messages and history pages interleave.
-        // (The engine itself shows no message twice in one run, live and
-        // again from history.)
-        let mut floor = state.handed.clone();
         loop {
             let (frames, events) = self.engine.take();
+            // Not needed beside a state saved whole; left there they pile up.
+            self.engine.take_queued();
+            // Events first: the engine shows each once, and a frame that can't
+            // be sent ends the connection.
+            let saved = state.handed.clone();
+            // History of a channel the bot never read before is what was
+            // said before it could read there: it only marks where to start,
+            // opened or not (an empty one starts at 0).
+            for event in &events {
+                if let Event::HistoryRead { channel, newest } = *event {
+                    for known in [&mut *before, &mut state.handed] {
+                        known
+                            .entry(channel)
+                            .or_insert_with(|| Handed::from(newest.unwrap_or(0)));
+                    }
+                }
+            }
+            for event in events {
+                if matches!(event, Event::SignedIn { .. }) {
+                    *pause = RECONNECT_FIRST;
+                }
+                self.heard(event, before, receipts, &mut state.handed);
+            }
+            if state.handed != saved
+                && let Err(e) = state.save_handed()
+            {
+                self.tell(format!("The state couldn't be saved ({e})."));
+            }
             // Saved before the server sees what the frames change, so a
             // bot stopped at any moment restarts with the groups it holds.
             if !frames.is_empty() {
@@ -551,33 +750,6 @@ impl Session<'_> {
                 if socket.send(WsMessage::Binary(frame.into())).await.is_err() {
                     return Ended::Dropped;
                 }
-            }
-            let before = state.handed.clone();
-            // History of a channel the bot never read before is what was
-            // said before it could read there: it only marks where to start,
-            // opened or not (an empty one starts at 0).
-            for event in &events {
-                if let Event::HistoryRead { channel, newest } = *event
-                    && !floor.contains_key(&channel)
-                {
-                    let newest = newest.unwrap_or(0);
-                    floor.insert(channel, newest);
-                    let entry = state.handed.entry(channel).or_default();
-                    *entry = (*entry).max(newest);
-                }
-            }
-            for event in events {
-                if matches!(event, Event::SignedIn { .. }) {
-                    *pause = RECONNECT_FIRST;
-                }
-                self.heard(event, &floor, &mut state.handed);
-            }
-            // Written once handed on: a bot killed in between hands a
-            // message on twice rather than never.
-            if state.handed != before
-                && let Err(e) = state.save_handed()
-            {
-                self.tell(format!("The state couldn't be saved ({e})."));
             }
             let wakeup = self.engine.next_wakeup().map(|at| {
                 tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now_ms()))
@@ -600,6 +772,13 @@ impl Session<'_> {
                         return Ended::Closed;
                     }
                 },
+                // Written once its receivers are done with a message: a bot
+                // killed in between hands it on twice, not never.
+                () = receipts.next(&mut state.handed) => {
+                    if let Err(e) = state.save_handed() {
+                        self.tell(format!("The state couldn't be saved ({e})."));
+                    }
+                }
                 () = sleep_until(wakeup) => self.engine.tick(now_ms()),
                 _ = save.tick() => {
                     state.saved.engine = Some(B64.encode(self.engine.snapshot()));
@@ -612,90 +791,119 @@ impl Session<'_> {
     }
 
     fn tell(&self, message: String) {
-        let _ = self.incoming.send(Incoming::Error { message });
+        let _ = self.incoming.send(Incoming::Error { message }.into());
     }
 
-    fn heard(&mut self, event: Event, floor: &BTreeMap<Id, u64>, handed: &mut BTreeMap<Id, u64>) {
-        let incoming = match event {
-            Event::SignedIn { member } => Incoming::Ready { member },
-            Event::Failed { message, .. } => Incoming::Error { message },
+    /// Hands on what `event` says, unless `before` holds it already.
+    fn heard(
+        &mut self,
+        event: Event,
+        before: &mut BTreeMap<Id, Handed>,
+        receipts: &mut Receipts,
+        handed: &mut BTreeMap<Id, Handed>,
+    ) {
+        match event {
+            Event::SignedIn { member } => {
+                let _ = self.incoming.send(Incoming::Ready { member }.into());
+            }
+            Event::Failed { message, .. } => self.tell(message),
+            // Nothing said: a program would take it for a text.
+            Event::Message(m) if matches!(m.kind, rich::Kind::Deletion { .. }) => {}
             Event::Message(m) if m.sender != self.me => {
-                if m.history && floor.get(&m.channel).is_none_or(|f| m.id <= *f) {
+                let (channel, id) = (m.channel, m.id);
+                if m.history && !before.get(&channel).is_some_and(|g| g.lacks(id)) {
                     return;
                 }
-                let entry = handed.entry(m.channel).or_default();
-                *entry = (*entry).max(m.id);
-                let community = self.engine.community();
-                // Names as members see them: sealed ones opened, and a
-                // member key's holder by the identity its profile names.
-                let names_key = self.engine.names_key();
-                let channel_name = community
-                    .and_then(|c| c.channels.get(&m.channel))
-                    .map(|c| {
-                        names::show(
-                            names_key.as_ref(),
-                            names::Field::ChannelName,
-                            &c.name,
-                            &c.sealed_name,
-                        )
-                    })
-                    .unwrap_or_default();
-                let sender_name = match self.engine.member_profile(&m.sender) {
-                    Some(document) => document.display_name.clone(),
-                    None => community
-                        .and_then(|c| c.members.get(&m.sender))
-                        .map(|s| s.identity.document().display_name.clone())
-                        .unwrap_or_default(),
-                };
-                let bot = community.is_some_and(|c| c.is_bot(&m.sender));
-                match &m.command {
-                    Some(command) if command.bot == self.me.as_bytes().as_slice() => {
-                        let Some((name, args)) =
-                            bot_commands::open(self.secret, command, m.channel, &m.sender)
-                        else {
-                            self.tell(format!(
-                                "A command for this bot in #{channel_name} from {sender_name} didn't open, or names another channel or sender; it was dropped."
-                            ));
-                            return;
-                        };
-                        Incoming::Command {
-                            channel: m.channel,
-                            channel_name,
-                            id: m.id,
-                            sender: hex(m.sender.as_bytes()),
-                            sender_name,
-                            name,
-                            args,
-                        }
-                    }
-                    // Another bot's.
-                    Some(_) => return,
-                    None => Incoming::Message {
-                        channel: m.channel,
-                        channel_name,
-                        id: m.id,
-                        sender: hex(m.sender.as_bytes()),
-                        sender_name,
-                        text: m.text,
-                        bot,
-                        webhook: m.webhook,
-                    },
+                // The first message read in a channel, where its history
+                // hasn't come yet, marks where the bot started.
+                for known in [&mut *before, &mut *handed] {
+                    known
+                        .entry(channel)
+                        .or_insert_with(|| Handed::from(id.saturating_sub(1)));
                 }
+                let reply = m.thread.is_some();
+                let Some(incoming) = self.opened(*m) else {
+                    if !reply {
+                        handed.entry(channel).or_default().add(id);
+                    }
+                    return;
+                };
+                // A channel's page of history holds no replies, so none
+                // comes again, and noting them would push out messages
+                // that do.
+                let receivers = 1 + usize::from(self.forward.is_some());
+                let receipt = (!reply).then(|| receipts.expect(channel, id, receivers));
+                if let Some(forward) = self.forward {
+                    forward.send(
+                        receipt.clone(),
+                        serde_json::to_string(&incoming).expect("serialises"),
+                        self.incoming.clone(),
+                    );
+                }
+                let _ = self.incoming.send(Handing { incoming, receipt });
             }
-            _ => return,
-        };
-        if let Some(forward) = self.forward
-            && matches!(
-                incoming,
-                Incoming::Message { .. } | Incoming::Command { .. }
-            )
-        {
-            forward.send(
-                serde_json::to_string(&incoming).expect("serialises"),
-                self.incoming.clone(),
-            );
+            _ => {}
         }
-        let _ = self.incoming.send(incoming);
+    }
+
+    /// The message or command `m` is to the bot; `None` where it is a
+    /// command for another bot, or one that doesn't open.
+    fn opened(&self, m: Message) -> Option<Incoming> {
+        let community = self.engine.community();
+        // Names as members see them: sealed ones opened, and a member
+        // key's holder by the identity its profile names.
+        let names_key = self.engine.names_key();
+        let channel_name = community
+            .and_then(|c| c.channels.get(&m.channel))
+            .map(|c| {
+                names::show(
+                    names_key.as_ref(),
+                    names::Field::ChannelName,
+                    &c.name,
+                    &c.sealed_name,
+                )
+            })
+            .unwrap_or_default();
+        let sender_name = match self.engine.member_profile(&m.sender) {
+            Some(document) => document.display_name.clone(),
+            None => community
+                .and_then(|c| c.members.get(&m.sender))
+                .map(|s| s.identity.document().display_name.clone())
+                .unwrap_or_default(),
+        };
+        let bot = community.is_some_and(|c| c.is_bot(&m.sender));
+        match &m.command {
+            Some(command) if command.bot == self.me.as_bytes().as_slice() => {
+                let Some((name, args)) =
+                    bot_commands::open(self.secret, command, m.channel, &m.sender)
+                else {
+                    self.tell(format!(
+                        "A command for this bot in #{channel_name} from {sender_name} didn't open, or names another channel or sender; it was dropped."
+                    ));
+                    return None;
+                };
+                Some(Incoming::Command {
+                    channel: m.channel,
+                    channel_name,
+                    id: m.id,
+                    sender: hex(m.sender.as_bytes()),
+                    sender_name,
+                    name,
+                    args,
+                })
+            }
+            Some(_) => None,
+            None => Some(Incoming::Message {
+                channel: m.channel,
+                channel_name,
+                id: m.id,
+                sender: hex(m.sender.as_bytes()),
+                sender_name,
+                text: m.text,
+                bot,
+                webhook: m.webhook,
+            }),
+        }
     }
 }
 
@@ -709,6 +917,16 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bot_goes_on_from_the_newest_id_an_earlier_version_kept() {
+        let dir = std::env::temp_dir().join(format!("comvoip-bot-kept-{}", std::process::id()));
+        State::init(&dir, "Weather").unwrap();
+        std::fs::write(dir.join(NEWEST_HANDED_FILE), r#"{"7":41}"#).unwrap();
+        let handed = State::load(&dir).unwrap().handed;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((handed[&7].lacks(41), handed[&7].lacks(42)), (false, true));
+    }
 
     #[test]
     fn a_bot_is_named_within_what_a_community_takes() {

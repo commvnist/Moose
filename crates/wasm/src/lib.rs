@@ -13,7 +13,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys, MoveStage, Notice, Trust, rich};
+use comvoip_client::{
+    Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Signing, Trust, Unsent,
+    rich,
+};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
 use comvoip_core::attachment;
@@ -34,6 +37,7 @@ use opaque_ke::{
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
+mod audit;
 mod inbox;
 mod manage;
 mod servers;
@@ -146,6 +150,12 @@ fn err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
+/// What a member key is called until its profile arrives: "Member" and its
+/// key's first characters, from its address.
+fn member_name(address: &str) -> String {
+    format!("Member {}", address.get(2..8).unwrap_or_default())
+}
+
 fn hex(key: &PublicKey) -> String {
     key.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -159,7 +169,7 @@ pub fn suggest_name(display_name: &str) -> String {
 }
 
 /// A new identity for `name@host` shown as `display_name`, with this
-/// browser as its first device. Returns JSON: `identitySeed`,
+/// browser as its first device, named `label`. Returns JSON: `identitySeed`,
 /// `deviceSeed`, `recovery` (the recovery key to show for
 /// saving), `document` and `certificate` (encoded, signed).
 #[wasm_bindgen]
@@ -167,18 +177,15 @@ pub fn new_identity(
     display_name: &str,
     name: &str,
     host: &str,
+    label: &str,
     now_ms: f64,
 ) -> Result<String, JsError> {
     let address = Address::parse(&format!("{name}@{host}")).map_err(err)?;
     let identity = SigningKey::generate();
     let device = SigningKey::generate();
     let recovery = RecoveryKey::generate();
-    let certificate = issue_device_certificate(
-        &identity,
-        device.public(),
-        "Browser",
-        (now_ms / 1000.0) as u64,
-    );
+    let certificate =
+        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
     let document = sign_document(
         &identity,
         &DocumentContent {
@@ -486,6 +493,36 @@ pub fn with_address(identity_seed: &str, document: &str, address: &str) -> Resul
     Ok(b64(&next.encode_to_vec()))
 }
 
+/// The version after `newest` with the name the first of `documents` has,
+/// `address`, and the devices in `stay` that any of them lists: the person
+/// takes back what `newest` changed.
+#[wasm_bindgen]
+pub fn take_back(
+    identity_seed: &str,
+    newest: &str,
+    documents: Vec<String>,
+    stay: Vec<String>,
+    address: &str,
+) -> Result<String, JsError> {
+    let documents = documents
+        .iter()
+        .map(|d| signed(d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stay = stay
+        .iter()
+        .map(|k| public_key(k))
+        .collect::<Result<Vec<_>, _>>()?;
+    let next = comvoip_core::identity::take_back(
+        &signing_key(identity_seed)?,
+        &signed(newest)?,
+        &documents,
+        &stay,
+        Address::parse(address).map_err(err)?,
+    )
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
 /// Of two documents of this identity at one version, the one every device
 /// keeps: `"a"` or `"b"`.
 #[wasm_bindgen]
@@ -625,6 +662,26 @@ pub fn rotate_member(
         json!({ "seed": b64(&new.to_seed()), "statement": b64(&statement.encode_to_vec()) })
             .to_string(),
     )
+}
+
+/// A member recovery key's seed, sealed to the identity's recovery key
+/// `recovery` (as shown or typed), sealed to the one `document` names
+/// instead: a change of recovery key does this for every member key, or
+/// none could be replaced afterwards. Fails when `recovery` doesn't open it.
+#[wasm_bindgen]
+pub fn reseal_member(
+    sealed_recovery: &str,
+    recovery: &str,
+    document: &str,
+) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let identity = verify_document(&signed(document)?).map_err(err)?;
+    let member_recovery = comvoip_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?)
+        .ok_or_else(|| JsError::new("That recovery key doesn't open this member key's."))?;
+    Ok(b64(&comvoip_core::member::seal_recovery(
+        &member_recovery,
+        &identity.recovery.seal_key,
+    )))
 }
 
 /// A new recovery key, in the form shown for saving.
@@ -865,6 +922,24 @@ pub fn wrap_for_password(vault_key: &str, export_key: &str) -> Result<String, Js
     Ok(b64(&key.wrap_for_password(&unb64(export_key)?)))
 }
 
+/// The vault key sealed to the recovery key `document` names, so whoever
+/// holds that recovery key, and nobody else, opens it.
+#[wasm_bindgen]
+pub fn wrap_for_recovery(vault_key: &str, document: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let identity = verify_document(&signed(document)?).map_err(err)?;
+    Ok(b64(&key.seal_to_recovery(&identity.recovery.seal_key)))
+}
+
+/// The vault key [`wrap_for_recovery`] sealed, opened with the recovery
+/// key `recovery` as shown or typed; fails for another one.
+#[wasm_bindgen]
+pub fn unwrap_for_recovery(wrapped: &str, recovery: &str) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let key = VaultKey::open_with_recovery(&recovery, &unb64(wrapped)?).map_err(err)?;
+    Ok(b64(key.as_bytes()))
+}
+
 /// `plaintext` sealed as vault item `item`.
 #[wasm_bindgen]
 pub fn vault_seal(vault_key: &str, item: &str, plaintext: &[u8]) -> Result<String, JsError> {
@@ -900,6 +975,20 @@ pub fn mark_server(
 pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
     let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(err);
     Ok(servers::merge(&parse(a)?, &parse(b)?).to_string())
+}
+
+/// A new invite code, base64url, that a join proves rather than reveals.
+#[wasm_bindgen]
+pub fn new_invite_code() -> String {
+    b64(&comvoip_core::community::new_invite_code())
+}
+
+/// The id [`Session::invites`] gives the invite of `code` (base64url).
+#[wasm_bindgen]
+pub fn invite_id(code: &str) -> Result<String, JsError> {
+    Ok(b64(&comvoip_core::community::invite_code_hash(&unb64(
+        code,
+    )?)))
 }
 
 /// An account list (JSON) keyed on `key` with entry `id` added
@@ -1046,9 +1135,22 @@ impl PasswordRegistration {
 #[wasm_bindgen]
 pub struct Session {
     engine: Engine,
-    /// Display names from the log (see [`manage::add_names`]), and how
-    /// many entries they cover, read on from there as the log grows.
-    names: std::cell::RefCell<(usize, std::collections::HashMap<Vec<u8>, String>)>,
+    /// Names from the log (see [`manage::add_names`]), and how many
+    /// entries they cover, read on from there as the log grows.
+    names: std::cell::RefCell<(usize, manage::Names)>,
+    /// Asked for something since the last [`Session::take`] that may change
+    /// what [`Session::view`] gives, perhaps with no event.
+    changed: bool,
+}
+
+impl Session {
+    /// The engine, for a call that may change what [`Session::view`] gives.
+    /// Sending, reading back and what arrives use the engine itself: they
+    /// come with each message, and what they change has an event.
+    fn changing(&mut self) -> &mut Engine {
+        self.changed = true;
+        &mut self.engine
+    }
 }
 
 #[wasm_bindgen]
@@ -1090,19 +1192,19 @@ impl Session {
     /// Makes this space 0 session sign in only, for conversations on its
     /// connection, once its server's community moved to another hub.
     pub fn sign_in_only(&mut self) {
-        self.engine.sign_in_only();
+        self.changing().sign_in_only();
     }
 
     /// Opens this session's space on its connection (see
     /// [`Session::in_space`]); its answer signs it in.
     pub fn open_space(&mut self, now_ms: f64) {
-        self.engine.open_space(now_ms as u64);
+        self.changing().open_space(now_ms as u64);
     }
 
     /// Asks the server for an empty space for a conversation of `kind`
     /// ("direct" or "group"); a `spaceCreated` event names it.
     pub fn create_space(&mut self, kind: &str, now_ms: f64) -> Result<(), JsError> {
-        self.engine
+        self.changing()
             .create_space(inbox::space_kind(kind)?, now_ms as u64);
         Ok(())
     }
@@ -1124,7 +1226,7 @@ impl Session {
         let root: [u8; 32] = unb64(root)?
             .try_into()
             .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
-        self.engine.ask_move(from, space, root, now_ms as u64);
+        self.changing().ask_move(from, space, root, now_ms as u64);
         Ok(())
     }
 
@@ -1147,7 +1249,9 @@ impl Session {
         } else {
             pb::MoveReason::Manual
         };
-        Ok(self.engine.move_hub(domain, space, reason, now_ms as u64))
+        Ok(self
+            .changing()
+            .move_hub(domain, space, reason, now_ms as u64))
     }
 
     /// Whether this device is due to share its round trips with this
@@ -1161,7 +1265,7 @@ impl Session {
     /// (only they can read them).
     pub fn measure(&mut self, round_trips: &str, now_ms: f64) -> Result<(), JsError> {
         let round_trips: Vec<(String, u32)> = serde_json::from_str(round_trips).map_err(err)?;
-        self.engine.measure(&round_trips, now_ms as u64);
+        self.changing().measure(&round_trips, now_ms as u64);
         Ok(())
     }
 
@@ -1205,7 +1309,7 @@ impl Session {
     /// failover to the copy, after which a `moved` event follows to it.
     /// False when not reading a copy as a member, or too soon.
     pub fn fail_over(&mut self, since_ms: f64, now_ms: f64) -> bool {
-        self.engine.fail_over(since_ms as u64, now_ms as u64)
+        self.changing().fail_over(since_ms as u64, now_ms as u64)
     }
 
     /// While reading a copy of this conversation because its hub has been
@@ -1214,7 +1318,7 @@ impl Session {
     /// failover elsewhere to carry. False when not reading a copy as a
     /// member, or too soon.
     pub fn leave_report(&mut self, since_ms: f64, now_ms: f64) -> bool {
-        self.engine.leave_report(since_ms as u64, now_ms as u64)
+        self.changing().leave_report(since_ms as u64, now_ms as u64)
     }
 
     /// Follows this conversation to the hub its log names (a `moved`
@@ -1224,7 +1328,7 @@ impl Session {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.engine.move_to(domain, space).map_err(err)
+        self.changing().move_to(domain, space).map_err(err)
     }
 
     /// Asks this server (a space 0 session) to keep a replica of the
@@ -1244,7 +1348,8 @@ impl Session {
         let root: [u8; 32] = unb64(root)?
             .try_into()
             .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
-        self.engine.ask_replica(from, space, root, now_ms as u64);
+        self.changing()
+            .ask_replica(from, space, root, now_ms as u64);
         Ok(())
     }
 
@@ -1255,7 +1360,7 @@ impl Session {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.engine.read_at(domain, space).map_err(err)
+        self.changing().read_at(domain, space).map_err(err)
     }
 
     /// Reaches this conversation's hub through this device's home
@@ -1266,20 +1371,20 @@ impl Session {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        self.engine.relay_through(domain, space).map_err(err)
+        self.changing().relay_through(domain, space).map_err(err)
     }
 
     /// Stops reading a replica, or relaying through the home: send this
     /// session's frames on the connection it was on, then open it on its
     /// hub's connection. False when neither.
     pub fn back_to_hub(&mut self) -> bool {
-        self.engine.back_to_hub()
+        self.changing().back_to_hub()
     }
 
     /// Signs the change that turns copies of this conversation on its
     /// members' homes on or off.
     pub fn set_replicas_on_homes(&mut self, on: bool, now_ms: f64) -> bool {
-        self.engine.set_replicas_on_homes(on, now_ms as u64)
+        self.changing().set_replicas_on_homes(on, now_ms as u64)
     }
 
     /// Signs the change that adds `add` to the servers keeping copies of
@@ -1290,7 +1395,7 @@ impl Session {
         remove: Vec<String>,
         now_ms: f64,
     ) -> bool {
-        self.engine
+        self.changing()
             .set_replica_servers(&add, &remove, now_ms as u64)
     }
 
@@ -1334,6 +1439,7 @@ impl Session {
         Ok(Self {
             engine,
             names: Default::default(),
+            changed: false,
         })
     }
 
@@ -1342,7 +1448,24 @@ impl Session {
         Ok(Self {
             engine: Engine::restore(state, server).map_err(err)?,
             names: Default::default(),
+            changed: false,
         })
+    }
+
+    /// Queues a text that [`Session::take`] gave as `queued` after the
+    /// state this session is restored from was saved.
+    pub fn queue_again(&mut self, text: &[u8]) -> Result<(), JsError> {
+        self.engine.queue_again(text).map_err(err)
+    }
+
+    /// Drops the text of `send_id` (16 bytes) if one still waits to be
+    /// sent, and answers what to keep beside the state of that, as
+    /// [`Session::take`] gives as `queued`; undefined where none does.
+    pub fn forget_queued(&mut self, send_id: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+        let id = send_id
+            .try_into()
+            .map_err(|_| JsError::new("a send id is 16 bytes"))?;
+        Ok(self.engine.forget_queued(&id))
     }
 
     /// Gives a session restored as a member the `{"found": ...}` or
@@ -1350,7 +1473,7 @@ impl Session {
     /// while its setup isn't yet seen done: once caught up, it adds the
     /// channels and invites the log lacks (see [`Engine::resume_setup`]).
     pub fn resume_setup(&mut self, intent: &str) -> Result<(), JsError> {
-        self.engine.resume_setup(intent_of(intent)?.0);
+        self.changing().resume_setup(intent_of(intent)?.0);
         Ok(())
     }
 
@@ -1361,9 +1484,60 @@ impl Session {
         Ok(self.engine.is_set_up(&intent_of(intent)?.0))
     }
 
-    /// Display names from the log, read on from where the last call
-    /// stopped.
-    fn names(&self) -> std::cell::Ref<'_, std::collections::HashMap<Vec<u8>, String>> {
+    /// What the log last called each of `ids` (a JSON list of hex
+    /// identities) that isn't a member now: `{id: {identity, address, name,
+    /// nickname}}`, without those it never named. A member key's name is in
+    /// the profile its messages carry, so someone who joined later has it
+    /// from those; until then it is named as [`Session::view`] names it.
+    pub fn former(&self, ids: &str) -> Result<String, JsError> {
+        let ids: Vec<String> =
+            serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON list"))?;
+        let names = self.names();
+        let mut people = serde_json::Map::new();
+        for id in ids {
+            let Some(key) = manage::key_hex(&id)
+                .ok()
+                .and_then(|b| PublicKey::from_bytes(&b).ok())
+            else {
+                continue;
+            };
+            let Some(named) = names.get(key.as_bytes().as_slice()) else {
+                continue;
+            };
+            let nickname = comvoip_core::names::open_nickname(
+                self.engine.names_key().as_ref(),
+                &named.nickname,
+                &named.sealed_nickname,
+            );
+            let (identity, address, name) = match self.engine.member_profile(&key) {
+                Some(d) => (
+                    hex(&d.identity_key),
+                    d.address.to_string(),
+                    d.display_name.clone(),
+                ),
+                None if named.member_key => (
+                    id.clone(),
+                    named.address.clone(),
+                    member_name(&named.address),
+                ),
+                None => (id.clone(), named.address.clone(), named.name.clone()),
+            };
+            people.insert(
+                id,
+                json!({"identity": identity, "address": address, "name": name, "nickname": nickname}),
+            );
+        }
+        Ok(Value::Object(people).to_string())
+    }
+
+    /// The community's disputed keys, none before it is known.
+    fn disputed(&self) -> &std::collections::BTreeMap<PublicKey, u64> {
+        static NONE: std::collections::BTreeMap<PublicKey, u64> = std::collections::BTreeMap::new();
+        self.engine.community().map_or(&NONE, |c| &c.disputed)
+    }
+
+    /// Names from the log, read on from where the last call stopped.
+    fn names(&self) -> std::cell::Ref<'_, manage::Names> {
         {
             let log = self.engine.log();
             let mut names = self.names.borrow_mut();
@@ -1385,6 +1559,13 @@ impl Session {
         self.engine.tick(now_ms as u64);
     }
 
+    /// Asks the server something whose answer changes nothing, so the
+    /// connection isn't closed as idle: call it on a connection that has
+    /// sent nothing for a minute.
+    pub fn keep_open(&mut self, now_ms: f64) {
+        self.engine.keep_open(now_ms as u64);
+    }
+
     /// When to call [`Session::tick`] next (Unix ms), or undefined.
     pub fn next_wakeup(&self) -> Option<f64> {
         self.engine.next_wakeup().map(|t| t as f64)
@@ -1392,7 +1573,13 @@ impl Session {
 
     /// The connection closed; call before using a new one.
     pub fn disconnected(&mut self) {
-        self.engine.disconnected();
+        self.changing().disconnected();
+    }
+
+    /// Whether this space's log lists this device: until it does, the
+    /// server refuses its wakes.
+    pub fn lists_this_device(&self) -> bool {
+        self.engine.log_lists_this_device()
     }
 
     /// Asks this space's server to wake this device through its home
@@ -1406,7 +1593,8 @@ impl Session {
             "none" => pb::WakeLevel::None,
             _ => return Err(JsError::new("level is all, mentions or none")),
         };
-        self.engine.set_wake(unb64(token)?, level, now_ms as u64);
+        self.changing()
+            .set_wake(unb64(token)?, level, now_ms as u64);
         Ok(())
     }
 
@@ -1455,7 +1643,7 @@ impl Session {
 
     /// Whether this app relays webhook posts it may relay (on by default).
     pub fn set_relaying(&mut self, on: bool, now_ms: f64) {
-        self.engine.set_relaying(on, now_ms as u64);
+        self.changing().set_relaying(on, now_ms as u64);
     }
 
     /// As send_text, with uploaded files: `attachments` is a JSON array
@@ -1467,13 +1655,14 @@ impl Session {
         text: &str,
         attachments: &str,
         now_ms: f64,
-    ) -> Result<(), JsError> {
+    ) -> Result<String, JsError> {
         self.send_placed(channel, "", "", text, attachments, now_ms)
     }
 
     /// As send_message, placed: `thread` is `""` for none, else the JSON
     /// `{id, hash}` (hash base64url) of the thread's root as its message
     /// event gave them; `title` is a forum post's title, else `""`.
+    /// Answers as send_content.
     pub fn send_placed(
         &mut self,
         channel: f64,
@@ -1482,7 +1671,7 @@ impl Session {
         text: &str,
         attachments: &str,
         now_ms: f64,
-    ) -> Result<(), JsError> {
+    ) -> Result<String, JsError> {
         let thread = if thread.is_empty() {
             None
         } else {
@@ -1494,9 +1683,10 @@ impl Session {
         let list: Value = serde_json::from_str(attachments)
             .map_err(|_| JsError::new("attachments are a JSON array"))?;
         let parsed = attachments_of(&list)?;
-        self.engine
-            .send_placed(channel as Id, thread, title, text, parsed, now_ms as u64);
-        Ok(())
+        let reference =
+            self.engine
+                .send_placed(channel as Id, thread, title, text, parsed, now_ms as u64);
+        Ok(b64(&reference))
     }
 
     /// Replaces a channel's pins: `pins` is a JSON array of `{id, hash}`
@@ -1505,7 +1695,7 @@ impl Session {
         let list: Vec<Value> =
             serde_json::from_str(pins).map_err(|_| JsError::new("pins are a JSON array"))?;
         let pins = list.iter().map(thread_ref).collect::<Result<Vec<_>, _>>()?;
-        self.engine.set_pins(channel as Id, pins, now_ms as u64);
+        self.changing().set_pins(channel as Id, pins, now_ms as u64);
         Ok(())
     }
 
@@ -1524,7 +1714,8 @@ impl Session {
     }
 
     /// Sends a person's message given as JSON: `{kind: "text", text,
-    /// attachments, replyTo?, emoji?, previews?, thread?, title?}`,
+    /// attachments, replyTo?, emoji?, previews?, thread?, title?, call?}`
+    /// (`call`: "missed" or "declined", for a text that stands for a call),
     /// `{kind: "reaction", target, emoji, custom?, remove}` or `{kind:
     /// "edit", target, text, emoji?, previews?}`; `targetRef` (base64url)
     /// is the `ref` of the message replied to, reacted to or edited.
@@ -1532,14 +1723,18 @@ impl Session {
     /// send_placed takes them (`thread` as `{id, hash}`; for a reaction or
     /// edit, the thread of the message it names); an emoji is
     /// `{name, type, image}` and a preview `{url, title, description, site,
-    /// imageType, image}`, bytes base64url. A message the engine refuses
-    /// gets a failed event.
+    /// imageType, image}`, bytes base64url. `quiet: true` is for one that
+    /// shows nothing, which wakes no device. A message the engine refuses
+    /// gets a failed event. `sendId` (16 random bytes, base64url) makes
+    /// later tries of it one message: those have the same one, and `again`.
+    /// Answers the `ref` its message event has once it
+    /// is sent, and its failed event in `unsent` if it isn't.
     pub fn send_content(
         &mut self,
         channel: f64,
         message: &str,
         now_ms: f64,
-    ) -> Result<(), JsError> {
+    ) -> Result<String, JsError> {
         let m: Value = serde_json::from_str(message)
             .map_err(|_| JsError::new("a message is a JSON object"))?;
         let text = || m["text"].as_str().unwrap_or_default().to_owned();
@@ -1567,6 +1762,12 @@ impl Session {
                 // The engine puts the profile key on as it seals.
                 profile_key: Vec::new(),
                 title: m["title"].as_str().unwrap_or_default().to_owned(),
+                call: match m["call"].as_str() {
+                    Some("missed") => pb::CallNote::Missed,
+                    Some("declined") => pb::CallNote::Declined,
+                    _ => pb::CallNote::None,
+                }
+                .into(),
                 ..Default::default()
             }),
             Some("reaction") => pb::content::Kind::Reaction(pb::Reaction {
@@ -1585,16 +1786,94 @@ impl Session {
                 emoji: emoji_of(&m["emoji"])?,
                 previews: previews_of(&m["previews"])?,
                 target_ref: target_ref()?,
+                ..Default::default()
             }),
             _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
         };
-        self.engine.send_content(
-            channel as Id,
-            pb::Content { kind: Some(kind) },
-            thread,
-            now_ms as u64,
-        );
+        let (channel, now_ms) = (channel as Id, now_ms as u64);
+        let content = pb::Content { kind: Some(kind) };
+        let reference = match m["sendId"].as_str() {
+            None if m["quiet"] == json!(true) => self.engine.send_quietly(channel, content, now_ms),
+            None => self.engine.send_content(channel, content, thread, now_ms),
+            Some(id) => {
+                let id = unb64(id)?
+                    .try_into()
+                    .map_err(|_| JsError::new("a send id is 16 bytes"))?;
+                if m["again"].as_bool().unwrap_or_default() {
+                    self.engine.send_again(channel, content, thread, id, now_ms)
+                } else {
+                    self.engine.send_as(channel, content, thread, id, now_ms)
+                }
+            }
+        };
+        Ok(b64(&reference))
+    }
+
+    /// The messages written here that their servers haven't taken, an
+    /// earlier run's too, as a JSON array in the order they go: `{ref,
+    /// sendId, channel, queuedAt, thread, title, text, attachments, replyTo,
+    /// targetRef, emoji, previews}`, each as its message event gives it;
+    /// `queuedAt` is in Unix seconds, 0 where that isn't known.
+    pub fn queued(&self) -> String {
+        Value::from(
+            self.engine
+                .queued()
+                .iter()
+                .map(unsent_json)
+                .collect::<Vec<_>>(),
+        )
+        .to_string()
+    }
+
+    /// Deletes this member's own message for everyone
+    /// ([`Engine::delete_message`]). `named` is JSON: `[{id, ref}]`, the
+    /// message and then its edits; `thread` as `{id, hash}`, or empty;
+    /// `signing` is `known` when the server knows who sent them, `agreed`
+    /// when the person agreed that it may learn it, or empty.
+    pub fn delete_message(
+        &mut self,
+        channel: f64,
+        named: &str,
+        thread: &str,
+        signing: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let named: Vec<Value> =
+            serde_json::from_str(named).map_err(|_| JsError::new("messages are a JSON list"))?;
+        let named = named
+            .iter()
+            .map(|m| {
+                let id = m["id"].as_u64()?;
+                let reference = unb64(m["ref"].as_str()?).ok()?.try_into().ok()?;
+                Some((id, reference))
+            })
+            .collect::<Option<Vec<(u64, [u8; 16])>>>()
+            .ok_or_else(|| JsError::new("a message to delete has an id and a ref"))?;
+        let thread = match thread {
+            "" => None,
+            t => Some(thread_ref(
+                &serde_json::from_str(t).map_err(|_| JsError::new("a thread is a JSON object"))?,
+            )?),
+        };
+        let signing = match signing {
+            "known" => Signing::Known,
+            "agreed" => Signing::IfNeeded,
+            _ => Signing::Never,
+        };
+        self.engine
+            .delete_message(channel as Id, &named, thread, signing, now_ms as u64);
         Ok(())
+    }
+
+    /// Whether a deletion in `channel` may go without telling the server
+    /// who sends it ([`Engine::seals_deletions`]).
+    pub fn seals_deletions(&self, channel: f64) -> bool {
+        self.engine.seals_deletions(channel as Id)
+    }
+
+    /// The deletions still to be sent: JSON `[[channel, id]]`.
+    pub fn deletions_queued(&self) -> String {
+        json!(self.engine.deletions_queued()).to_string()
     }
 
     /// Asks for an upload of `size` sealed bytes to `channel`; answered
@@ -1623,7 +1902,8 @@ impl Session {
     /// home or read from it: pushed to this server and carried into its
     /// log. An older one, or one no longer listing this device, is ignored.
     pub fn set_document(&mut self, document: &str, now_ms: f64) -> Result<(), JsError> {
-        self.engine.set_document(signed(document)?, now_ms as u64);
+        self.changing()
+            .set_document(signed(document)?, now_ms as u64);
         Ok(())
     }
 
@@ -1631,14 +1911,14 @@ impl Session {
     /// `profile`), sent sealed in its next text in each channel; empty for
     /// a session on the identity itself.
     pub fn set_member_profile(&mut self, profile: &str) -> Result<(), JsError> {
-        self.engine.set_member_profile(unb64(profile)?);
+        self.changing().set_member_profile(unb64(profile)?);
         Ok(())
     }
 
     /// The profile key (unpadded base64url, 32 bytes) sent with each text
     /// from now on; empty to send none.
     pub fn set_profile_key(&mut self, key: &str) -> Result<(), JsError> {
-        self.engine.set_profile_key(unb64(key)?);
+        self.changing().set_profile_key(unb64(key)?);
         Ok(())
     }
 
@@ -1647,7 +1927,7 @@ impl Session {
     /// follows, or a `callTicket` to redeem at the server the call is
     /// held on, then `callKeys` events as its group moves.
     pub fn join_call(&mut self, channel: f64, via: &str, now_ms: f64) {
-        self.engine.join_call(channel as Id, via, now_ms as u64);
+        self.changing().join_call(channel as Id, via, now_ms as u64);
     }
 
     /// LiveKit's participants in the call's room, as the JSON array of
@@ -1664,13 +1944,13 @@ impl Session {
             .iter()
             .filter_map(|i| PublicKey::from_bytes(&unb64(i).ok()?).ok())
             .collect();
-        self.engine
+        self.changing()
             .call_room(channel as Id, &devices, now_ms as u64);
         Ok(())
     }
 
     pub fn leave_call(&mut self, channel: f64, now_ms: f64) {
-        self.engine.leave_call(channel as Id, now_ms as u64);
+        self.changing().leave_call(channel as Id, now_ms as u64);
     }
 
     /// Asks for a change to the community, as JSON (see
@@ -1684,7 +1964,7 @@ impl Session {
             (Some("approve"), Some(c)) => manage::approval(c, &action)?,
             _ => manage::change_of(&action)?,
         };
-        self.engine.change(change, now_ms as u64);
+        self.changing().change(change, now_ms as u64);
         Ok(())
     }
 
@@ -1698,7 +1978,7 @@ impl Session {
             "harmful" => pb::ReportReason::Harmful,
             _ => pb::ReportReason::Other,
         };
-        self.engine
+        self.changing()
             .report(channel as Id, id as u64, reason, comment, now_ms as u64);
     }
 
@@ -1716,21 +1996,19 @@ impl Session {
     /// Asks again for the open reports this device holds, for a moderator:
     /// a `reports` event follows.
     pub fn fetch_reports(&mut self) {
-        self.engine.fetch_reports(true);
+        self.changing().fetch_reports(true);
     }
 
     /// Closes report `id` for every moderator.
     pub fn close_report(&mut self, id: f64, now_ms: f64) {
-        self.engine.close_report(id as u64, now_ms as u64);
+        self.changing().close_report(id as u64, now_ms as u64);
     }
 
     /// Creates an invite that lapses after `hours` (0: never) and allows
     /// `max_uses` joins (0: any number); returns its secret code, which
-    /// the invite link carries after `#`. `keyed`: the invite carries a key
-    /// derived from its code, so a join proves the code rather than
-    /// revealing it to the servers keeping copies (apps before 0.3.0 reveal
-    /// the code, which the log refuses, so they can't join by such an
-    /// invite).
+    /// the invite link carries after `#`. A join proves the code rather
+    /// than revealing it, so nobody reading the log learns a link that
+    /// still works (apps before 0.3.0 can't join by it).
     /// Errs when the change is refused at once (the reason also comes as a
     /// `failed` event).
     pub fn create_invite(
@@ -1738,17 +2016,8 @@ impl Session {
         hours: f64,
         max_uses: f64,
         now_ms: f64,
-        keyed: bool,
     ) -> Result<String, JsError> {
-        // A keyed invite's code has the form its joiner proves rather than
-        // reveals.
-        let code = if keyed {
-            comvoip_core::community::new_invite_code()
-        } else {
-            let mut code = vec![0u8; 16];
-            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
-            code
-        };
+        let code = comvoip_core::community::new_invite_code();
         let expires_at = if hours > 0.0 {
             (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
         } else {
@@ -1759,17 +2028,13 @@ impl Session {
                 code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
                 expires_at,
                 max_uses: max_uses as u32,
-                code_key: if keyed {
-                    comvoip_core::community::invite_code_key(&code)
-                        .public()
-                        .to_vec()
-                } else {
-                    Vec::new()
-                },
+                code_key: comvoip_core::community::invite_code_key(&code)
+                    .public()
+                    .to_vec(),
                 ..Default::default()
             },
         );
-        if !self.engine.change(change, now_ms as u64) {
+        if !self.changing().change(change, now_ms as u64) {
             return Err(JsError::new("The invite couldn't be made."));
         }
         Ok(b64(&code))
@@ -1790,12 +2055,87 @@ impl Session {
                     code_hash: hash.to_vec(),
                 },
             );
-            self.engine.change(change, now_ms as u64)
+            self.changing().change(change, now_ms as u64)
         })
     }
 
-    /// The audit log, newest first, as JSON (see [`manage::audit`]); built
-    /// only when asked for, since it reads up to 200 entries.
+    /// The name the log last had for `identity` (hex), also once they left.
+    pub fn name_of(&self, identity: &str) -> Option<String> {
+        let id =
+            comvoip_core::keys::PublicKey::from_bytes(&manage::key_hex(identity).ok()?).ok()?;
+        match self.engine.member_profile(&id) {
+            Some(behind) => Some(behind.display_name.clone()),
+            None => self
+                .names()
+                .get(id.as_bytes().as_slice())
+                .map(|n| n.name.clone()),
+        }
+    }
+
+    /// Every key the holder of `identity` (hex) has had, the one they have
+    /// now first, all hex (see [`manage::keys_of`]).
+    pub fn keys_of(&self, identity: &str) -> Vec<String> {
+        let key = manage::key_hex(identity).ok();
+        let Some(key) = key.and_then(|k| PublicKey::from_bytes(&k).ok()) else {
+            return vec![identity.to_owned()];
+        };
+        let keys = manage::keys_of(self.engine.log(), self.disputed(), key);
+        keys.iter().map(hex).collect()
+    }
+
+    /// How many changes the server hasn't answered for yet.
+    pub fn changes_waiting(&self) -> f64 {
+        self.engine.changes_waiting() as f64
+    }
+
+    /// The community's invites, newest first, as JSON (see
+    /// [`manage::invites`]); built only when asked for, since it reads the
+    /// whole log.
+    pub fn invites(&self, now_ms: f64) -> String {
+        let names = self.names();
+        let list = self
+            .engine
+            .community()
+            .map(|c| manage::invites(c, self.engine.log(), &names, (now_ms / 1000.0) as u64));
+        Value::from(list.unwrap_or_default()).to_string()
+    }
+
+    /// What someone with `role` and no other may do in each channel, as a
+    /// JSON list of `{channel, permissions}`.
+    pub fn view_as(&self, role: f64) -> String {
+        let seen: Vec<Value> = self.engine.community().map_or_else(Vec::new, |c| {
+            let may = |id| c.role_permissions(role as u64, id).0;
+            c.channels
+                .keys()
+                .map(|&id| json!({"channel": id, "permissions": may(id)}))
+                .collect()
+        });
+        Value::Array(seen).to_string()
+    }
+
+    /// The audit log in sentences, newest first, as JSON (see
+    /// [`audit::read`]): the newest `limit` entries, of one
+    /// `kind`, and done by or to `person` (hex) where those are given,
+    /// under whichever key they held at the time.
+    pub fn audit_log(&self, person: Option<String>, kind: Option<String>, limit: u32) -> String {
+        let person = person.map_or_else(Vec::new, |id| self.keys_of(&id));
+        let query = audit::Query {
+            person,
+            kind,
+            limit: limit as usize,
+        };
+        let names_key = self.engine.names_key();
+        audit::read(
+            self.engine.log(),
+            self.disputed(),
+            names_key.as_ref(),
+            &query,
+        )
+        .to_string()
+    }
+
+    /// The newest 200 entries by kind, as JSON (see [`manage::audit`]), for
+    /// what the app itself looks up in the log.
     pub fn audit(&self) -> String {
         let names = self.names();
         Value::Array(manage::audit(self.engine.log(), &names)).to_string()
@@ -1804,7 +2144,7 @@ impl Session {
     /// What the engine has for the app since the last call: an object
     /// Sends texts sealed where the server allows (decision record 0006).
     pub fn set_sealed_sending(&mut self, on: bool) {
-        self.engine.set_sealed_sending(on);
+        self.changing().set_sealed_sending(on);
     }
 
     /// The server has no sealed path: request `id` and later texts go
@@ -1823,8 +2163,9 @@ impl Session {
     /// POST to the server's `/v1/sealed` (the answer's body goes to
     /// [`Session::receive`]; a failed post to [`Session::sealed_unposted`]),
     /// `events` a JSON string (see [`event_json`]), `save` whether the state
-    /// holds something to keep even with nothing to send, and `logMoved`
-    /// whether an entry joined the log.
+    /// holds something to keep even with nothing to send, `logMoved`
+    /// whether an entry joined the log, and `viewMoved` whether
+    /// [`Session::view`] may give something else with no event to tell.
     pub fn take(&mut self) -> Result<js_sys::Object, JsError> {
         let (frames, events) = self.engine.take();
         let log_moved = self.engine.take_log_moved();
@@ -1855,14 +2196,37 @@ impl Session {
             .map_err(|_| JsError::new("sealed"))?;
         js_sys::Reflect::set(&out, &"events".into(), &events.into())
             .map_err(|_| JsError::new("events"))?;
-        // Something to keep with nothing to send (a names key a received
-        // message carried, a text waiting for tokens): the app saves the
-        // state anyway.
-        let save = JsValue::from_bool(self.engine.take_unsaved());
-        js_sys::Reflect::set(&out, &"save".into(), &save).map_err(|_| JsError::new("save"))?;
+        // What to save, and whether before sending (the engine's `Keep`).
+        let keep = match self.engine.take_keep() {
+            Keep::Nothing => "nothing",
+            Keep::Soon => "soon",
+            Keep::Queued => "queued",
+            Keep::Now => "now",
+            Keep::State => "state",
+        };
+        js_sys::Reflect::set(&out, &"keep".into(), &keep.into())
+            .map_err(|_| JsError::new("keep"))?;
+        let queued: js_sys::Array = self
+            .engine
+            .take_queued()
+            .iter()
+            .map(|text| js_sys::Uint8Array::from(text.as_slice()))
+            .collect();
+        js_sys::Reflect::set(&out, &"queued".into(), &queued)
+            .map_err(|_| JsError::new("queued"))?;
         js_sys::Reflect::set(&out, &"logMoved".into(), &log_moved.into())
             .map_err(|_| JsError::new("logMoved"))?;
+        let view_moved = self.engine.take_names_moved() | std::mem::take(&mut self.changed);
+        js_sys::Reflect::set(&out, &"viewMoved".into(), &view_moved.into())
+            .map_err(|_| JsError::new("viewMoved"))?;
         Ok(out)
+    }
+
+    /// Whether what [`Session::view`] gives may have changed since the
+    /// last [`Session::take`], with what that would tell of it still here:
+    /// a view made before is then not shown again.
+    pub fn view_pending(&self) -> bool {
+        self.changed || self.engine.view_may_have_moved()
     }
 
     pub fn snapshot(&self) -> Vec<u8> {
@@ -1911,7 +2275,7 @@ impl Session {
             .into_iter()
             .map(|(channel, keys)| Ok((channel, inherited_keys(&keys)?)))
             .collect::<Result<_, JsError>>()?;
-        self.engine.inherit_keys(keys);
+        self.changing().inherit_keys(keys);
         Ok(())
     }
 
@@ -1922,10 +2286,10 @@ impl Session {
     /// callStarted: Unix ms the call was seen to begin, or null}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
     /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
-    /// permissions (this member's, across the community),
-    /// permissionNames}}`; `community` is null before the log loads.
+    /// permissions (this member's, across the community)}}`; `community` is
+    /// null before the log loads.
     /// `viewers` are the members who may view the channel. See [`manage`]
-    /// for roles, overwrites and permission names.
+    /// for roles and overwrites.
     pub fn view(&self, now_ms: f64) -> String {
         let me = self.engine.identity();
         // Names as members see them: sealed names opened with the names
@@ -1988,13 +2352,15 @@ impl Session {
                     let member_key = comvoip_core::member::is_member_address(&own.address);
                     let document = behind.unwrap_or(own);
                     let name = if member_key && behind.is_none() {
-                        let key = own.address.name();
-                        format!("Member {}", &key[2..key.len().min(8)])
+                        member_name(own.address.name())
                     } else {
                         document.display_name.clone()
                     };
+                    let mut earlier = m.identity.key_history();
+                    earlier.retain(|key| key != id);
                     json!({
                         "id": hex(id),
+                        "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
                         "identity": hex(&document.identity_key),
                         "memberKey": member_key,
                         "name": name,
@@ -2017,7 +2383,7 @@ impl Session {
                 .map(|(id, reason)| {
                     json!({
                         "id": hex(id),
-                        "name": names.get(id.as_bytes().as_slice()),
+                        "name": names.get(id.as_bytes().as_slice()).map(|n| &n.name),
                         "reason": reason,
                     })
                 })
@@ -2060,7 +2426,6 @@ impl Session {
                 // stand while servers keep copies of a community.
                 "revealingInvites": c.revealing_invites(now).len(),
                 "permissions": c.base_permissions(&me).0,
-                "permissionNames": manage::permission_names(),
                 "webhooks": manage::webhooks(c),
             })
         });
@@ -2104,8 +2469,8 @@ fn emoji_json(e: &pb::CustomEmoji) -> Value {
     json!({"name": e.name, "type": e.r#type, "image": b64(&e.image)})
 }
 
-/// A JSON array of `{blob, readSecret, key, name, type, size}`, bytes
-/// base64url; null or absent is none.
+/// A JSON array of `{blob, readSecret, key, name, type, size, paddedSize?,
+/// width?, height?}`, bytes base64url; null or absent is none.
 fn attachments_of(list: &Value) -> Result<Vec<pb::Attachment>, JsError> {
     let field = |a: &Value, name: &str| -> Result<Vec<u8>, JsError> {
         unb64(
@@ -2125,6 +2490,8 @@ fn attachments_of(list: &Value) -> Result<Vec<pb::Attachment>, JsError> {
                 r#type: a["type"].as_str().unwrap_or_default().to_owned(),
                 size: a["size"].as_f64().unwrap_or_default() as u64,
                 padded_size: a["paddedSize"].as_f64().unwrap_or_default() as u64,
+                width: a["width"].as_f64().unwrap_or_default() as u32,
+                height: a["height"].as_f64().unwrap_or_default() as u32,
             })
         })
         .collect()
@@ -2167,11 +2534,60 @@ fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
         .collect()
 }
 
+fn attachment_json(a: &pb::Attachment) -> Value {
+    json!({
+        "blob": b64(&a.blob),
+        "readSecret": b64(&a.read_secret),
+        "key": b64(&a.key),
+        "name": a.name,
+        "type": a.r#type,
+        "size": a.size,
+        "paddedSize": a.padded_size,
+        "width": a.width,
+        "height": a.height,
+    })
+}
+
+fn preview_json(p: &pb::LinkPreview) -> Value {
+    json!({
+        "url": p.url,
+        "title": p.title,
+        "description": p.description,
+        "site": p.site,
+        "imageType": p.image_type,
+        "image": b64(&p.image),
+    })
+}
+
+/// A message not sent, its parts as its message event gives them.
+fn unsent_json(u: &Unsent) -> Value {
+    let t = &u.text;
+    json!({
+        "ref": b64(&u.reference),
+        "sendId": b64(&u.send_id),
+        "channel": u.channel,
+        "queuedAt": u.queued_at,
+        "thread": u.thread.as_ref().map(thread_json),
+        "title": t.title,
+        "text": t.body,
+        "attachments": t.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
+        "replyTo": <[u8; 8]>::try_from(t.reply_to.as_slice()).ok().map(u64::from_be_bytes),
+        "targetRef": (!t.reply_ref.is_empty()).then(|| b64(&t.reply_ref)),
+        "emoji": t.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
+        "previews": t.previews.iter().map(preview_json).collect::<Vec<_>>(),
+    })
+}
+
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
-/// newest}`, `{type: "message", channel, id,
+/// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
+/// "contested", by}` (`by`, the members who list this device, only with
+/// "contested"), `{type: "takenOut", channels, by, times}`,
+/// `{type: "restored", state: "over" | "settingUp" | "joinLost" |
+/// "differs"}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
-/// channel, message}` or `{type: "notice", notice: "hidingChanges" |
+/// channel, message, unsent}` (`unsent` as `Session::queued` lists them,
+/// or null) or `{type: "notice", notice: "hidingChanges" |
 /// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
 /// trust?: "fine" | "warn" | "paused"}`.
 fn event_json(event: &Event) -> Value {
@@ -2179,6 +2595,30 @@ fn event_json(event: &Event) -> Value {
         Event::SignedIn { member } => json!({"type": "signedIn", "member": member}),
         Event::CommunityChanged => json!({"type": "changed"}),
         Event::ChannelReady { channel } => json!({"type": "ready", "channel": channel}),
+        Event::Place { channel, place } => match place {
+            Place::In => json!({"type": "place", "channel": channel, "place": "in"}),
+            Place::Out => json!({"type": "place", "channel": channel, "place": "out"}),
+            Place::Waiting => {
+                json!({"type": "place", "channel": channel, "place": "waiting"})
+            }
+            Place::Contested { by } => json!({
+                "type": "place",
+                "channel": channel,
+                "place": "contested",
+                "by": by.iter().map(hex).collect::<Vec<_>>(),
+            }),
+        },
+        Event::Restored(state) => json!({"type": "restored", "state": match state {
+            Restored::Over => "over",
+            Restored::SettingUp => "settingUp",
+            Restored::JoinLost => "joinLost",
+            Restored::Differs => "differs",
+        }}),
+        Event::TakenOut {
+            channels,
+            by,
+            times,
+        } => json!({"type": "takenOut", "channels": channels, "by": hex(by), "times": times}),
         Event::HistoryRead { channel, newest } => {
             json!({"type": "historyRead", "channel": channel, "newest": newest})
         }
@@ -2190,28 +2630,13 @@ fn event_json(event: &Event) -> Value {
             "sentAt": m.sent_at,
             "serverTime": m.server_time,
             "text": m.text,
-            "attachments": m.attachments.iter().map(|a| json!({
-                "blob": b64(&a.blob),
-                "readSecret": b64(&a.read_secret),
-                "key": b64(&a.key),
-                "name": a.name,
-                "type": a.r#type,
-                "size": a.size,
-                "paddedSize": a.padded_size,
-            })).collect::<Vec<_>>(),
+            "attachments": m.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
             "ref": b64(&m.reference),
             "replyTo": m.reply_to,
             "targetRef": m.target_ref.map(|r| b64(&r)),
             "emoji": m.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
-            "previews": m.previews.iter().map(|p| json!({
-                "url": p.url,
-                "title": p.title,
-                "description": p.description,
-                "site": p.site,
-                "imageType": p.image_type,
-                "image": b64(&p.image),
-            })).collect::<Vec<_>>(),
+            "previews": m.previews.iter().map(preview_json).collect::<Vec<_>>(),
             "reaction": match &m.kind {
                 rich::Kind::Reaction { target, emoji, remove } => json!({
                     "target": target,
@@ -2225,16 +2650,26 @@ fn event_json(event: &Event) -> Value {
                 rich::Kind::Edit { target } => json!({"target": target}),
                 _ => Value::Null,
             },
+            "deletion": match &m.kind {
+                rich::Kind::Deletion { target } => json!({"target": target}),
+                _ => Value::Null,
+            },
             "history": m.history,
             "held": m.held,
             "thread": m.thread.map(|t| thread_json(&t)),
             "title": m.title,
             "hash": b64(&m.hash),
             "replies": m.replies,
+            "serverKnows": m.server_knows,
             "lastReplyAt": m.last_reply_at,
             // A relayed webhook post's webhook (shown under its name), or
             // null; a command's bot (hex identity), or null.
             "webhook": m.webhook,
+            "call": match m.call {
+                pb::CallNote::Missed => Some("missed"),
+                pb::CallNote::Declined => Some("declined"),
+                pb::CallNote::None => None,
+            },
             "commandFor": m.command.as_ref().and_then(|c| PublicKey::from_bytes(&c.bot).ok()).map(|b| hex(&b)),
         }),
         Event::Pins {
@@ -2269,6 +2704,8 @@ fn event_json(event: &Event) -> Value {
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
                 "edits": r.reported.as_ref().and_then(|m| m.edits).map(|(id, r)| json!({"id": id, "ref": b64(&r)})),
                 "problem": r.problem,
+                "closedAt": r.closed.as_ref().map(|c| c.0),
+                "closedBy": r.closed.as_ref().and_then(|c| c.1).map(|k| hex(&k)),
             })).collect::<Vec<_>>(),
         }),
         Event::Reported {
@@ -2296,13 +2733,53 @@ fn event_json(event: &Event) -> Value {
         Event::UploadRefused { handle, message } => {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
         }
-        Event::WakeRefused { message } => json!({"type": "wakeRefused", "message": message}),
+        Event::WakeRefused { message, again } => {
+            json!({"type": "wakeRefused", "message": message, "again": again})
+        }
+        Event::DeletedRoot {
+            channel,
+            id,
+            hash,
+            server_time,
+            replies,
+            last_reply_at,
+        } => json!({
+            "type": "deletedRoot",
+            "channel": channel,
+            "id": id,
+            "hash": b64(hash),
+            "serverTime": server_time,
+            "replies": replies,
+            "lastReplyAt": last_reply_at,
+        }),
+        Event::DeletionRefused {
+            channel,
+            id,
+            message,
+            ask,
+        } => json!({
+            "type": "deletionRefused",
+            "channel": channel,
+            "id": id,
+            "message": message,
+            "ask": ask,
+        }),
+        Event::DeletionKept { channel, id } => {
+            json!({"type": "deletionKept", "channel": channel, "id": id})
+        }
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }
-        Event::Failed { channel, message } => {
-            json!({"type": "failed", "channel": channel, "message": message})
-        }
+        Event::Failed {
+            channel,
+            message,
+            unsent,
+        } => json!({
+            "type": "failed",
+            "channel": channel,
+            "message": message,
+            "unsent": unsent.as_deref().map(unsent_json),
+        }),
         Event::AdmissionRefused { message } => {
             json!({"type": "admissionRefused", "message": message})
         }

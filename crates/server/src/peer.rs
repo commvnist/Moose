@@ -39,7 +39,9 @@ use sha2::{Digest, Sha256};
 
 use crate::account::Failure;
 use crate::community::CommunityService;
+use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
+use crate::servers::NoKey;
 use crate::{App, community};
 
 /// The header a server's request is signed in.
@@ -133,24 +135,13 @@ pub async fn authenticate(
     app.peer_ip_limits
         .take(&community::prefix(ip), Instant::now())
         .map_err(Failure::limited)?;
-    let from = signed_by(app, method, path, headers, body).await?;
+    let from = PeerHeader::read(headers, ip)?
+        .verify(app, method, path, body)
+        .await?;
     app.peer_limits
         .take(&from, Instant::now())
         .map_err(Failure::limited)?;
     Ok(from)
-}
-
-/// The server that signed this request, once it passes checks 2 and 3;
-/// the caller applies the rate limits.
-pub async fn signed_by(
-    app: &App,
-    method: &str,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<Host, Failure> {
-    let header = PeerHeader::read(headers)?;
-    header.verify(app, method, path, body).await
 }
 
 /// A request's `ComVOIP-Peer` header, read, and signed within
@@ -160,10 +151,39 @@ pub struct PeerHeader {
     from: Host,
     time: u64,
     signature: Vec<u8>,
+    /// Where the request came from.
+    ip: IpAddr,
+}
+
+/// The server a request says it is from, which nothing shows yet.
+pub fn named(headers: &HeaderMap) -> Option<Host> {
+    let value = headers.get(HEADER)?.to_str().ok()?;
+    Host::parse(value.split(' ').next()?).ok()
+}
+
+/// The key of `server`, which a request from `ip` names, by its card, read
+/// again with `again`. Only a server of this one's network, or one a space
+/// here has dealings with, is no stranger: others' names never keep it
+/// waiting, not after a restart either.
+pub async fn key_of(
+    app: &App,
+    server: &Host,
+    again: bool,
+    ip: IpAddr,
+) -> Result<Result<PublicKey, NoKey>, ServerError> {
+    if app.network.lists(server) {
+        return Ok(app.peers.key_known(server, again).await);
+    }
+    match app.peers.key_for(server, again, ip).await {
+        Err(NoKey::Limited(_)) if app.spaces.deal_with(server).await? => {
+            Ok(app.peers.key_known(server, again).await)
+        }
+        read => Ok(read),
+    }
 }
 
 impl PeerHeader {
-    pub fn read(headers: &HeaderMap) -> Result<PeerHeader, Failure> {
+    pub fn read(headers: &HeaderMap, ip: IpAddr) -> Result<PeerHeader, Failure> {
         let malformed =
             || Failure::bad_request("A server's request carried no valid ComVOIP-Peer header.");
         let value = headers
@@ -186,6 +206,7 @@ impl PeerHeader {
             from,
             time,
             signature,
+            ip,
         })
     }
 
@@ -198,11 +219,16 @@ impl PeerHeader {
     /// its body is: the card is read, or found cached, for the signature
     /// anyway.
     pub async fn sender_known(&self, app: &App) -> Result<(), Failure> {
-        app.peers
-            .key(&self.from, false)
-            .await
-            .map(|_| ())
-            .map_err(|e| unknown(&e.to_string()))
+        self.key(app, false).await.map(|_| ())
+    }
+
+    /// The sender's key as its card gives it, read again with `again`.
+    async fn key(&self, app: &App, again: bool) -> Result<PublicKey, Failure> {
+        let read = key_of(app, &self.from, again, self.ip).await?;
+        read.map_err(|e| match e {
+            NoKey::Unread(e) => unknown(&e.to_string()),
+            NoKey::Limited(wait) => Failure::limited(wait),
+        })
     }
 
     /// The server that signed `method`, `path` and `body` with this
@@ -226,22 +252,15 @@ impl PeerHeader {
             signature: self.signature.clone(),
         };
         let verifies = |key: PublicKey| key.verify(Purpose::PeerRequest, &signed).is_ok();
-        let key = app
-            .peers
-            .key(&self.from, false)
-            .await
-            .map_err(|e| unknown(&e.to_string()))?;
+        let key = self.key(app, false).await?;
         if !verifies(key) {
             // Its key may have changed since its card was read.
-            let again = app
-                .peers
-                .key(&self.from, true)
-                .await
-                .map_err(|e| unknown(&e.to_string()))?;
+            let again = self.key(app, true).await?;
             if !verifies(again) {
                 return Err(unknown("a peer request its sender's key didn't sign"));
             }
         }
+        app.waited.heard_of(&self.from);
         Ok(self.from.clone())
     }
 }
@@ -597,9 +616,13 @@ pub async fn messages(
         Option<Vec<u8>>,
         i64,
         bool,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
     );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins
+        "SELECT id, channel, sender_device, epoch, CASE WHEN deleted_hash IS NULL THEN envelope ELSE '' END,
+                server_time, control, send_id, thread, pins, delete_tag, deletes, deleted_hash
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(space)
@@ -620,6 +643,9 @@ pub async fn messages(
         send_id,
         thread,
         pins,
+        delete_tag,
+        deletes,
+        deleted_hash,
     ) in rows
     {
         if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
@@ -637,6 +663,12 @@ pub async fn messages(
             send_id: send_id.unwrap_or_default(),
             thread: u(thread),
             pins,
+            delete_tag: delete_tag.unwrap_or_default(),
+            deletes: deletes
+                .and_then(|d| <pb::Deletions as comvoip_proto::Message>::decode(d.as_slice()).ok())
+                .map(|d| d.deletions)
+                .unwrap_or_default(),
+            deleted_hash: deleted_hash.unwrap_or_default(),
         });
     }
     // Rows are read in id order, so every message in (after, through] is
@@ -647,7 +679,10 @@ pub async fn messages(
     let blobs: Vec<BlobRow> = sqlx::query_as(
         "SELECT CASE WHEN substr(token_hash, 17) = $3 THEN substr(token_hash, 1, 16) ELSE id END,
            channel, uploader, size, read_hash, message, attached_at, created_at FROM blobs
-         WHERE space = $1 AND message = ANY($2) AND complete AND NOT doomed ORDER BY message, id",
+         WHERE space = $1 AND message = ANY($2) AND complete AND NOT doomed
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.space = blobs.space AND m.id = blobs.message
+                           AND m.deleted_hash IS NOT NULL)
+         ORDER BY message, id",
     )
     .bind(space)
     .bind(&ids)
@@ -814,6 +849,8 @@ pub enum PullError {
         domain: String,
         code: String,
         message: String,
+        /// In how many seconds to ask again, if it named a time.
+        retry_after: Option<u64>,
     },
 }
 
@@ -853,7 +890,7 @@ pub async fn pull_bytes(
 ) -> Result<Vec<u8>, PullError> {
     let signature = sign(app, domain, "GET", path, &[], now_seconds());
     let grant = grant.map(|g| B64.encode(g.encode_to_vec()));
-    let (status, body) = app
+    let answer = app
         .peers
         .get(
             domain,
@@ -865,16 +902,25 @@ pub async fn pull_bytes(
         )
         .await
         .map_err(PullError::Unreachable)?;
+    let status = answer.status;
     if status != reqwest::StatusCode::OK {
-        let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(&body).ok();
+        let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(&answer.body).ok();
         return Err(match refusal {
             Some(r) => PullError::Refused {
                 domain: domain.to_string(),
                 code: r.code,
                 message: r.message,
+                retry_after: answer.retry_after,
+            },
+            // As a proxy before it answers.
+            None if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PullError::Refused {
+                domain: domain.to_string(),
+                code: "RATE_LIMITED".into(),
+                message: format!("{path} answered {status}"),
+                retry_after: answer.retry_after,
             },
             None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
         });
     }
-    Ok(body)
+    Ok(answer.body)
 }

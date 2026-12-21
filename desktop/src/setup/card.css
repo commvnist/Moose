@@ -1,0 +1,268 @@
+/* Written by web/scripts/styles.mjs from web/src/card.css: change that, then
+   run `node scripts/styles.mjs --write` in web/. */
+
+body {
+  font-family: var(--font);
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  color: var(--text);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  accent-color: var(--accent);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  border-radius: var(--corner-8);
+  min-height: var(--height-36);
+  padding: var(--space-4) var(--space-16);
+  font-weight: var(--medium);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-8);
+  transition:
+    background var(--motion-100),
+    border-color var(--motion-100),
+    color var(--motion-100),
+    box-shadow var(--motion-100),
+    transform var(--motion-100) var(--ease);
+}
+
+@media (hover: hover) {
+  button:hover:not(:disabled) {
+    background: var(--hover);
+  }
+}
+
+button:active:not(:disabled) {
+  transform: scale(var(--press));
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: var(--strong);
+}
+
+@media (hover: hover) {
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-strong);
+    border-color: var(--accent-strong);
+  }
+}
+
+button.link {
+  border: none;
+  background: none;
+  color: var(--accent);
+  padding: var(--space-4);
+}
+
+@media (hover: hover) {
+  button.link:hover:not(:disabled) {
+    background: none;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+}
+
+input,
+textarea {
+  width: 100%;
+  min-height: var(--height-36);
+  border: 1px solid var(--control);
+  border-radius: var(--corner-8);
+  padding: var(--space-4) var(--space-12);
+  background: var(--canvas);
+  transition:
+    border-color var(--motion-100),
+    box-shadow var(--motion-100);
+}
+
+/* Tick boxes and radios keep their own size, beside their words. */
+input[type="checkbox"],
+input[type="radio"] {
+  flex: none;
+  width: auto;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+/* A text field shows focus by its accent border and a soft ring around it,
+   in place of an outline drawn apart from it. */
+input:not([type="checkbox"], [type="radio"], [type="color"]):focus-visible,
+textarea:focus-visible {
+  outline: 2px solid transparent;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+/* What went wrong, in a page or a form. Its other kinds are in ui.css. */
+.notice {
+  margin: 0;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid transparent;
+  border-radius: var(--corner-8);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.notice.error {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+/* -- The card -------------------------------------------------------------- */
+
+.centered {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: var(--space-24);
+  background: var(--surface);
+}
+
+/* It lies on the page, so it has an edge and no shadow. */
+.card {
+  width: min(26rem, 100%);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  padding: var(--space-32);
+  border: 1px solid var(--line);
+  border-radius: var(--corner-12);
+  background: var(--canvas);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.card > .logo {
+  display: block;
+  align-self: center;
+  width: var(--space-48);
+  height: var(--space-48);
+}
+
+.card h1 {
+  font-size: var(--text-2xl);
+  line-height: var(--line-2xl);
+  font-weight: var(--strong);
+}
+
+/* The start of a card's second part, below its title's size. */
+.card h2 {
+  margin-top: var(--space-16);
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+  font-weight: var(--strong);
+}
+
+.card .stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  margin-top: var(--space-12);
+  text-align: left;
+}
+
+/* A field's name above it, as in every form. */
+.card label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
+}
+
+.card label :is(input, small) {
+  font-weight: var(--regular);
+}
+
+.card label input {
+  font-size: var(--text-md);
+  line-height: var(--line-md);
+}
+
+.card > p + .primary {
+  margin-top: var(--space-12);
+}
+
+/* A card is the whole page, so what is pressed and filled in is large. */
+.card :is(button:not(.link, .icon-button), input:not([type="checkbox"], [type="radio"])) {
+  min-height: var(--height-44);
+}
+
+/* The buttons a card ends with share its width. */
+.card .row {
+  align-items: stretch;
+  margin-top: var(--space-12);
+}
+
+.card .row > button {
+  flex: 1 1 8rem;
+}
+
+/* Below 16px an iPhone zooms the page when the field takes focus. */
+@media (pointer: coarse) {
+  .card input:not([type="checkbox"], [type="radio"]) {
+    font-size: var(--text-lg);
+    line-height: var(--line-lg);
+  }
+}

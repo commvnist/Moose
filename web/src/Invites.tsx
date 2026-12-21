@@ -1,0 +1,239 @@
+// Invite links: making one, and those a community has, with who made
+// each, who came by it and how to cancel it. The links of others aren't
+// known here: the log holds only what tells a right code from a wrong one.
+
+import { useEffect, useState } from "react";
+import { Client } from "./client";
+import { full, time } from "./dates";
+import { act, can, type Community } from "./Manage";
+import { P } from "./permissions";
+import { listed } from "./Moderate";
+import { ask } from "./ui/ask";
+import { CopyButton, useCopy } from "./ui/Copy";
+import { Dialog } from "./ui/Dialog";
+import { FormEnd } from "./ui/FormEnd";
+import { Notice, Told } from "./ui/Notice";
+import type { Invite, Screen } from "./protocol";
+
+/// The community's invites as they are now, newest first; null until read.
+function useInvites(client: Client, screen: Screen): Invite[] | null {
+  const [invites, setInvites] = useState<Invite[] | null>(null);
+  useEffect(() => {
+    let current = true;
+    void client.request<Invite[]>({ op: "invites" }).then(
+      (list) => current && setInvites(list),
+      () => undefined,
+    );
+    return () => {
+      current = false;
+    };
+  }, [client, screen.view]);
+  return invites;
+}
+
+const OVER: Record<Exclude<Invite["state"], "open">, string> = {
+  cancelled: "Cancelled",
+  banned: "Stopped: its maker is banned",
+  used: "Used up",
+  expired: "Expired",
+};
+
+/// Every link for whoever manages the community, one's own for others.
+export function Invites({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
+  const invites = useInvites(client, screen);
+  const [over, setOver] = useState(false);
+  const me = screen.view?.me;
+  const all = can(community.permissions, P.manageServer);
+  // An invite for one person is how a conversation's server lets them in,
+  // not a link to hand out.
+  const shown = invites?.filter((i) => !i.invitee && (all || i.maker === me)) ?? [];
+  const open = shown.filter((i) => i.state === "open");
+  const closed = shown.filter((i) => i.state !== "open");
+  const row = (i: Invite) => {
+    const maker = community.members.find((m) => m.id === i.maker);
+    const mine = i.maker === me;
+    const by = mine ? "you" : (maker && (maker.nickname || maker.name)) || i.makerName || "someone who left";
+    const uses = i.joined.length;
+    return (
+      <li key={i.id} className="stack">
+        <div className="row spread">
+          <span>
+            <strong dir="auto">{mine ? "Your link" : `Link by ${by}`}</strong>{" "}
+            {i.made !== null && (
+              <small className="muted" title={full(i.made)}>
+                {time(i.made)}
+              </small>
+            )}
+            <small className="muted line">
+              {i.maxUses ? `${uses} of ${i.maxUses} uses` : uses === 1 ? "1 use" : `${uses} uses`}
+              {" · "}
+              {i.state !== "open" ? OVER[i.state] : i.expiresAt ? `expires ${time(i.expiresAt)}` : "doesn't expire"}
+              {uses > 0 && ` · ${listed(i.joined.map((j) => j.name ?? "someone"))} came by it`}
+            </small>
+          </span>
+          {i.state === "open" && (
+            <button
+              aria-label={`Cancel link by ${by}${i.made !== null ? `, ${time(i.made)}` : ""}`}
+              onClick={async () => {
+                const yes = await ask({
+                  title: mine ? "Cancel your link?" : `Cancel the link by ${by}?`,
+                  about: "Nobody can join by it from now on. Those who already did stay.",
+                  act: "Cancel link",
+                  keep: "Keep it",
+                });
+                if (yes) void act(client, { kind: "revokeInvite", invite: i.id });
+              }}
+            >
+              Cancel link
+            </button>
+          )}
+        </div>
+        {i.state === "open" && i.revealing && (
+          <Notice kind="warning" still>Made by an older version: members can read this link. Cancel it and make a new one.</Notice>
+        )}
+        {i.state === "open" && i.link && <CopyLink link={i.link} label={`Link by ${by}`} />}
+      </li>
+    );
+  };
+  return (
+    <div className="stack">
+      <Told fresh notice={screen.notice} />
+      {invites === null ? (
+        <p className="muted">Loading links…</p>
+      ) : open.length === 0 ? (
+        <p className="muted">No link lets anyone in now. Make one with “Invite people”.</p>
+      ) : (
+        <>
+          <p className="muted">
+            Anyone who has one of these links can join. A link can be copied only on the device that made it.
+          </p>
+          <ul className="plain links">{open.map(row)}</ul>
+        </>
+      )}
+      {closed.length > 0 && (
+        <>
+          <button type="button" className="link start" aria-expanded={over} onClick={() => setOver(!over)}>
+            {over ? "Hide links that no longer work" : `Show links that no longer work (${closed.length})`}
+          </button>
+          {over && <ul className="plain links">{closed.map(row)}</ul>}
+        </>
+      )}
+    </div>
+  );
+}
+
+const EXPIRY: [string, number][] = [
+  ["1 hour", 1],
+  ["1 day", 24],
+  ["7 days", 7 * 24],
+  ["Never", 0],
+];
+const USES: [string, number][] = [
+  ["No limit", 0],
+  ["1 use", 1],
+  ["5 uses", 5],
+  ["10 uses", 10],
+  ["25 uses", 25],
+  ["100 uses", 100],
+];
+
+/// `standing` is the link the community was founded with, which doesn't
+/// lapse; anyone may also make a link that lapses or allows a set number
+/// of joins.
+export function InviteDialog({
+  client,
+  screen,
+  standing: founding,
+  onClose,
+}: {
+  client: Client;
+  screen: Screen;
+  standing: string | null;
+  onClose: () => void;
+}) {
+  const [hours, setHours] = useState(7 * 24);
+  const [uses, setUses] = useState(0);
+  // The link, and the failures counted when it was made: a later failure
+  // may be the server refusing it, so the link is no longer offered.
+  const [made, setMade] = useState<{ link: string; failures: number } | null>(null);
+  const shown = made && made.failures === screen.failures ? made.link : null;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Not offered once it no longer works, as when it was cancelled.
+  const works = useInvites(client, screen)?.find((i) => i.link === founding)?.state ?? "open";
+  const standing = works === "open" ? founding : null;
+  async function make() {
+    setBusy(true);
+    setError(null);
+    try {
+      const link = await client.request<string>({ op: "createInvite", hours, maxUses: uses });
+      setMade({ link, failures: screen.failures });
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog title="Invite people" onClose={onClose}>
+      <div className="stack">
+        {standing && (
+          <>
+            <p className="muted">Send this link to people you want in the community. It doesn't expire.</p>
+            <CopyLink link={standing} label="Community invite link" main={!shown} />
+          </>
+        )}
+        {standing && <h3 className="dialog-section">Make a link that expires</h3>}
+        <div className="field-pair">
+          <label>
+            <span>Expires after</span>
+            <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
+              {EXPIRY.map(([text, h]) => (
+                <option key={h} value={h}>
+                  {text}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>Can be used</span>
+            <select value={uses} onChange={(e) => setUses(Number(e.target.value))}>
+              {USES.map(([text, n]) => (
+                <option key={n} value={n}>
+                  {text}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {error && (
+          <Notice kind="error">{error}</Notice>
+        )}
+        <Told fresh notice={screen.notice} />
+        {shown && <CopyLink link={shown} label="Invite link" main />}
+        <FormEnd
+          action="Create link"
+          busy={busy && "Making a link…"}
+          quiet={!!(standing || shown)}
+          onAction={() => void make()}
+          onCancel={standing || shown ? undefined : onClose}
+        />
+      </div>
+    </Dialog>
+  );
+}
+
+/// `main` marks the link the dialog was opened for, so its button is the
+/// dialog's main one.
+export function CopyLink({ link, label, main = false }: { link: string; label: string; main?: boolean }) {
+  const copying = useCopy(link, "link");
+  return (
+    <>
+      <div className="row">
+        <input readOnly value={link} aria-label={label} onFocus={(e) => e.target.select()} />
+        <CopyButton copying={copying} className={main ? "primary" : undefined} />
+      </div>
+      {copying.failure}
+    </>
+  );
+}

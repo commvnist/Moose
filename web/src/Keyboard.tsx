@@ -1,32 +1,49 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Client } from "./client";
-import { Dialog } from "./Manage";
-import type { Screen } from "./protocol";
+import { Dialog } from "./ui/Dialog";
+import type { FoundMessage, Screen } from "./protocol";
 
 // -- Going to a channel ---------------------------------------------------------
 
-/// A channel asked for by the quick switcher, until the community it is in
-/// is shown and takes it.
-let wanted: { host: string; channel: number } | null = null;
+/// A channel, and perhaps a message in it, asked for until the community
+/// or conversation it is in is shown and takes it.
+let wanted: { host: string; channel: number; message?: number } | null = null;
 const wanting = new Set<() => void>();
+/// The channel each community shows when it is opened: the last one shown.
+export const lastChannel = new Map<string, number>();
 
-/// Shows `channel` of the community at `host`, switching to it first.
-export function goToChannel(client: Client, screen: Screen, host: string, channel: number) {
+/// Shows `channel` of the community at `host`, switching to it first unless
+/// `screen` already shows it.
+export function goToChannel(client: Client, screen: Screen | null, host: string, channel: number, go = true) {
   wanted = { host, channel };
-  if (screen.atHome || screen.host !== host) void client.request({ op: "switch", host });
+  lastChannel.set(host, channel);
+  if (go && (!screen || screen.atHome || screen.host !== host)) {
+    // A server left since: what is shown stays.
+    client.request({ op: "switch", host }).catch(() => (wanted = null));
+  }
   for (const f of wanting) f();
 }
 
-/// Calls `show` with each channel asked for of the community at `host`.
-export function useWantedChannel(host: string, show: (channel: number) => void) {
+/// Shows the message a search found, in its community or conversation.
+export function goToMessage(client: Client, screen: Screen | null, hit: FoundMessage) {
+  if (!hit.conversation) goToChannel(client, screen, hit.where, hit.channel);
+  // One not sent yet has no id: it waits at the end of its channel.
+  wanted = { host: hit.where, channel: hit.channel, message: hit.pending ? undefined : hit.id };
+  if (hit.conversation) void client.request({ op: "home", conversation: hit.where });
+  for (const f of wanting) f();
+}
+
+/// Calls `show` with each channel, and message, asked for of the community
+/// at `host` or the conversation of that key.
+export function useWantedChannel(host: string, show: (channel: number, message?: number) => void) {
   const latest = useRef(show);
   latest.current = show;
   useEffect(() => {
     const take = () => {
       if (wanted?.host !== host) return;
-      const channel = wanted.channel;
+      const { channel, message } = wanted;
       wanted = null;
-      latest.current(channel);
+      latest.current(channel, message);
     };
     take();
     wanting.add(take);
@@ -161,7 +178,7 @@ export function QuickSwitcher({ all, onClose }: { all: Destination[]; onClose: (
     <Dialog title="Jump to a channel or conversation" onClose={onClose}>
       <div className="quick-switcher">
         <input
-          autoFocus
+          autoFocus data-autofocus
           type="text"
           role="combobox"
           aria-label="Find a channel, conversation or community"
@@ -218,26 +235,33 @@ const SHORTCUTS: [string, string][] = [
   ["Esc", "Done with what's new: back to the newest messages"],
   ["↑ in an empty message box", "Edit your last message"],
   ["Enter / Shift Enter", "Send / new line"],
+  ["Shift F10 on a channel or conversation", "Mute it, or choose what it notifies of"],
   [`${MOD} /`, "This list"],
 ];
+
+export function ShortcutsList() {
+  return (
+    <div className="shortcuts-help">
+      <table className="shortcuts">
+        <tbody>
+          {SHORTCUTS.map(([keys, what]) => (
+            <tr key={keys}>
+              <th scope="row">
+                <kbd>{keys}</kbd>
+              </th>
+              <td>{what}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 export function ShortcutsHelp({ onClose }: { onClose: () => void }) {
   return (
     <Dialog title="Keyboard shortcuts" onClose={onClose}>
-      <div className="shortcuts-help">
-        <table className="shortcuts">
-          <tbody>
-            {SHORTCUTS.map(([keys, what]) => (
-              <tr key={keys}>
-                <th scope="row">
-                  <kbd>{keys}</kbd>
-                </th>
-                <td>{what}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <ShortcutsList />
     </Dialog>
   );
 }

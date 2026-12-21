@@ -581,10 +581,18 @@ async fn unfinished_relay_from(
     stream
 }
 
+/// The status answered on `stream`, within `within`.
+async fn status(stream: &mut tokio::net::TcpStream, within: Duration) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut head = [0; 12];
+    let read = tokio::time::timeout(within, stream.read_exact(&mut head)).await;
+    read.ok()?.ok()?;
+    Some(String::from_utf8_lossy(&head[9..]).into_owned())
+}
+
 /// Large relayed bodies that never finish take none of the places members'
 /// own connections assemble commits in: unsigned ones are refused before
-/// their body is read, and one a real server signed holds a place kept
-/// for relayed bodies only until its time runs out.
+/// their body is read, and one a real server signed ends in time.
 #[tokio::test]
 async fn unfinished_relayed_bodies_hold_no_members_place_and_end_in_time() {
     // The time a body may take is then the fixed part alone.
@@ -594,58 +602,55 @@ async fn unfinished_relayed_bodies_hold_no_members_place_and_end_in_time() {
     .await;
     let (a, b) = (&all[0], &all[1]);
     let length = 2_000_000;
-    let mut held = Vec::new();
-    for _ in 0..4 {
-        held.push(unfinished_relay(a, length, None).await);
-    }
-    let path = "/v1/peer/spaces/1/submit";
+    let mut unsigned = unfinished_relay(a, length, None).await;
+    let soon = Duration::from_secs(5);
+    assert_eq!(status(&mut unsigned, soon).await.as_deref(), Some("400"));
     let signed = peer::sign(
         &b.app,
         &Host::parse(A).unwrap(),
         "POST",
-        path,
+        "/v1/peer/spaces/1/submit",
         &vec![0u8; length],
         now(),
     );
-    held.push(unfinished_relay(a, length, Some(&signed)).await);
-    until("the signed body to take a relayed body's place", || async {
-        a.app.relay_bodies.held() == 1
-    })
-    .await;
+    let mut held = unfinished_relay(a, length, Some(&signed)).await;
+    assert_eq!(status(&mut held, Duration::from_secs(1)).await, None);
     assert_eq!(a.app.assembling.available_permits(), 4);
-    let started = std::time::Instant::now();
-    until("the unfinished body's place to be given back", || async {
-        a.app.relay_bodies.held() == 0
-    })
-    .await;
-    assert!(started.elapsed() < Duration::from_secs(15));
-    assert_eq!(a.app.assembling.available_permits(), 4);
-    drop(held);
+    let in_time = Duration::from_secs(14);
+    assert_eq!(status(&mut held, in_time).await.as_deref(), Some("400"));
 }
 
-/// Large relayed bodies from one network hold one of the places kept for
-/// them, whoever their header names: bodies from one network naming a
-/// known server, with a signature that is never checked because the body
-/// never ends, leave a place for a server's signed body from another
-/// network, which is read and checked.
+/// Large relayed bodies name their server, and nothing shows that they are
+/// from it until all of one is read. Those from networks that relayed no
+/// member here before give way to one from where a member's home is.
 #[tokio::test]
-async fn one_network_holds_one_place_for_large_relayed_bodies() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn strangers_large_bodies_give_way_to_one_from_a_member_s_home() {
+    use tokio::io::AsyncWriteExt;
     let all = servers_each(&[A, B], |_, _, c| {
         c.behind_proxy = true;
     })
     .await;
     let (a, b) = (&all[0], &all[1]);
-    let length = 2_000_000;
-    let forged = format!("{B} {} {}", now(), "A".repeat(88));
-    let mut held = Vec::new();
-    for _ in 0..comvoip_server::relay::RELAY_BODIES {
-        held.push(unfinished_relay_from(a, length, Some(&forged), Some("203.0.113.7")).await);
-    }
-    // Each forged body has reached the server before the signed one.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = id;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
 
-    let body = vec![0u8; length];
+    // Fifteen networks, each with less of one than the home sends.
+    let length = 10_000_000;
+    let forged = format!("{B} {} {}", now(), "A".repeat(88));
+    let mut strangers = Vec::new();
+    for n in 1..=15 {
+        let from = format!("203.0.113.{n}");
+        let mut one = unfinished_relay_from(a, length, Some(&forged), Some(&from)).await;
+        one.write_all(&vec![0; 4_000_000]).await.unwrap();
+        strangers.push(one);
+    }
+    let body = vec![0u8; 30_000_000];
     let signed = peer::sign(
         &b.app,
         &Host::parse(A).unwrap(),
@@ -654,23 +659,19 @@ async fn one_network_holds_one_place_for_large_relayed_bodies() {
         &body,
         now(),
     );
-    let mut stream = tokio::net::TcpStream::connect(a.addr).await.unwrap();
-    let head = relay_head(length, Some(&signed), Some("198.51.100.1"));
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(&body).await.unwrap();
-    let mut status = [0u8; 12];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut status))
-        .await
-        .expect("no answer to the signed body within 10 s")
-        .unwrap();
-    // Past its place and its signature, the body itself is refused: it is
-    // no relayed request.
-    assert_eq!(
-        std::str::from_utf8(&status).unwrap(),
-        "HTTP/1.1 400",
-        "the signed body from another network wasn't read"
-    );
-    drop(held);
+    let mut home = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    let head = relay_head(body.len(), Some(&signed), None);
+    home.write_all(head.as_bytes()).await.unwrap();
+    home.write_all(&body).await.unwrap();
+    // All of it was read, and it is no relayed request.
+    let soon = Duration::from_secs(5);
+    assert_eq!(status(&mut home, soon).await.as_deref(), Some("400"));
+    let mut ended = 0;
+    for one in &mut strangers {
+        let answer = status(one, Duration::from_millis(100)).await;
+        ended += usize::from(answer.as_deref() == Some("429"));
+    }
+    assert!((4..15).contains(&ended), "{ended} gave way");
 }
 
 /// What a member may write to a conversation's log is theirs at its hub,
@@ -725,4 +726,62 @@ async fn a_member_who_spent_what_they_may_write_gets_no_more_through_their_home(
         .await
         .expect_err("300 entries and one more were taken");
     assert_eq!(code(&refused), ErrorCode::RateLimited);
+}
+
+/// Relayed requests that wait for others' large replies are few from one
+/// network, so they never fill what the hub may have under way.
+#[tokio::test]
+async fn few_relayed_requests_of_one_network_wait_for_large_replies() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = id;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let commits = Request::GetCommits(pb::GetCommits {
+        channel: chat.channel,
+        ..Default::default()
+    });
+    let site = comvoip_server::community::site("127.0.0.1".parse().unwrap());
+    let mut waiting = Vec::new();
+    while let Some(one) = a.app.relay_waits.take(site.clone()) {
+        waiting.push(one);
+    }
+    let mut ask =
+        async || through_home(&mut at_b_bob, &chat.bob, chat.space, commits.clone()).await;
+    let e = ask().await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::RateLimited);
+    drop(waiting);
+    ask().await.unwrap();
+}
+
+/// A home's requests to join calls that wait for LiveKit are few.
+#[tokio::test]
+async fn few_requests_of_one_home_wait_to_join_a_call() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = id;
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut at_b_bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    let mut waiting = Vec::new();
+    while let Some(one) = a.app.relay_joins.take(Host::parse(B).unwrap()) {
+        waiting.push(one);
+    }
+    let join = Request::JoinVoice(pb::JoinVoice::default());
+    let mut ask = async || {
+        let asked = through_home(&mut at_b_bob, &chat.bob, chat.space, join.clone());
+        code(&asked.await.unwrap_err())
+    };
+    assert_eq!(ask().await, ErrorCode::RateLimited);
+    drop(waiting);
+    assert_ne!(ask().await, ErrorCode::RateLimited);
 }

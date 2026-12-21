@@ -1,5 +1,5 @@
 // @ts-check
-// The ComVOIP desktop app. It shows the web app from its own files under
+// The Moose desktop app. It shows the web app from its own files under
 // the address of the server it talks to, so the page works exactly as on
 // the website while its code comes from this package, never from a server
 // (docs/adr/0001-technology-stack.md, "the end-to-end guarantee").
@@ -26,12 +26,18 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promise
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { autostartEntry, LOGIN_ARG } from "./login.js";
+import { APP } from "./name.js";
+import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+/// The app's id on Windows, the same as the installer's (electron-builder.yml
+/// `appId`): its notifications show the installed shortcut's name and icon.
+const WINDOWS_ID = "io.github.commvnist.comvoip";
+/// What versions up to 0.6.0 were called among Windows' login programs.
+const OLD_LOGIN_NAME = "electron.app.ComVOIP";
 const SETUP_URL = "comvoip://setup/index.html";
 
 const TYPES = {
@@ -54,7 +60,7 @@ function appHeaders(/** @type {URL} */ url) {
   return {
     "content-security-policy":
       "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; " +
-      `connect-src 'self' ${connect}; img-src 'self' data: blob:; style-src 'self'; ` +
+      `connect-src 'self' ${connect}; img-src 'self' data: blob:; media-src blob:; style-src 'self'; ` +
       "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
@@ -165,6 +171,28 @@ function setCloseToTray(/** @type {boolean} */ on) {
 const autostartPath = () =>
   path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "autostart", "comvoip.desktop");
 
+/// An AppImage runs from a temporary mount; APPIMAGE names the file.
+const programPath = () => process.env.APPIMAGE || process.execPath;
+
+/// Brings the entry that opens the app at login up to date, if there is one:
+/// an update can leave it naming a program that has moved, or a former name.
+async function refreshLogin() {
+  try {
+    if (process.platform === "win32") {
+      const old = app.getLoginItemSettings().launchItems.find((item) => item.name === OLD_LOGIN_NAME);
+      if (!old) return;
+      app.setLoginItemSettings({ openAtLogin: true, enabled: old.enabled, args: [LOGIN_ARG] });
+      app.setLoginItemSettings({ openAtLogin: false, name: OLD_LOGIN_NAME });
+    } else if (process.platform === "linux" && existsSync(autostartPath())) {
+      const kept = await readFile(autostartPath(), "utf8");
+      const entry = refreshedEntry(kept, programPath());
+      if (entry && entry !== kept) await writeFile(autostartPath(), entry);
+    }
+  } catch (error) {
+    console.error(`couldn't bring the entry that opens the app at login up to date: ${error}`);
+  }
+}
+
 /// Whether the app opens (in the tray) when the person logs in.
 function opensAtLogin() {
   if (process.platform === "linux") return existsSync(autostartPath());
@@ -178,15 +206,14 @@ async function setOpenAtLogin(/** @type {boolean} */ on) {
     } else if (!on) {
       await rm(autostartPath(), { force: true });
     } else {
-      // An AppImage runs from a temporary mount; APPIMAGE names the file.
-      const entry = autostartEntry(process.env.APPIMAGE || process.execPath);
+      const entry = autostartEntry(programPath());
       if (!entry) throw new Error("the app's path can't be written in an autostart entry");
       await mkdir(path.dirname(autostartPath()), { recursive: true });
       await writeFile(autostartPath(), entry);
     }
   } catch (error) {
     console.error(`couldn't ${on ? "add the app to" : "remove the app from"} the programs opened at login: ${error}`);
-    dialog.showErrorBox("ComVOIP", `Couldn't change whether ComVOIP opens at login: ${error}`);
+    dialog.showErrorBox(APP, `Couldn't change whether ${APP} opens at login: ${error}`);
   }
   menu();
 }
@@ -365,7 +392,7 @@ ipcMain.handle("comvoip:badge", (event, /** @type {unknown} */ count) => {
   if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
   if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return false;
   unread = count;
-  tray?.setToolTip(count > 0 ? `ComVOIP: ${count} unread` : "ComVOIP");
+  tray?.setToolTip(count > 0 ? `${APP}: ${count} unread` : APP);
   return process.platform === "win32" || app.setBadgeCount(count);
 });
 
@@ -436,12 +463,12 @@ function menu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
   tray?.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "Open ComVOIP", click: () => reveal() },
+      { label: `Open ${APP}`, click: () => reveal() },
       { label: "Mute or Unmute", click: () => toggleMute() },
       { type: "separator" },
       ...settingItems(),
       { type: "separator" },
-      { label: "Quit ComVOIP", click: () => app.quit() },
+      { label: `Quit ${APP}`, click: () => app.quit() },
     ]),
   );
 }
@@ -474,7 +501,7 @@ function settingItems() {
   ];
 }
 
-/// The invite or setup link among a launch's arguments (a comvoip:// link
+/// The invite or setup link among a launch's arguments (a moose:// link
 /// the system passes on Windows and Linux), or null.
 function linkIn(/** @type {readonly string[]} */ argv) {
   for (const arg of argv) {
@@ -486,6 +513,7 @@ function linkIn(/** @type {readonly string[]} */ argv) {
 
 protocol.registerSchemesAsPrivileged([{ scheme: "comvoip", privileges: { standard: true, secure: true } }]);
 app.enableSandbox();
+if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId(WINDOWS_ID);
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -505,7 +533,7 @@ if (!app.requestSingleInstanceLock()) {
       height: 800,
       minWidth: 420,
       minHeight: 520,
-      title: "ComVOIP",
+      title: APP,
       show: false,
       webPreferences: {
         preload: path.join(here, "preload.cjs"),
@@ -605,7 +633,7 @@ if (!app.requestSingleInstanceLock()) {
     if (link) take(link);
     else if (ready) reveal();
   });
-  // macOS hands comvoip:// links over here, before or after start.
+  // macOS hands moose:// links over here, before or after start.
   app.on("open-url", (event, url) => {
     event.preventDefault();
     take(linkFromAppLink(url));
@@ -620,6 +648,10 @@ if (!app.requestSingleInstanceLock()) {
   app
     .whenReady()
     .then(async () => {
+      // Electron has named the data folder and the keychain entry after
+      // package.json's `productName` by now, which stays as it was so that an
+      // update finds both. What people see from here on is the app's name.
+      app.setName(APP);
       await serveApp(session.defaultSession);
       // Previews are fetched by Node, apart from the app's session, so no
       // site sees the app's cookies or keeps any of its own.
@@ -638,13 +670,17 @@ if (!app.requestSingleInstanceLock()) {
         return makePreview(direct, link);
       });
       await loadState();
+      if (app.isPackaged) await refreshLogin();
       // Windows takes the scheme at run time; macOS and Linux from the
       // installed app's description (electron-builder.yml `protocols`).
-      if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("comvoip");
+      if (process.platform === "win32" && app.isPackaged) for (const scheme of ["moose", "comvoip"]) app.setAsDefaultProtocolClient(scheme);
       powerMonitor.on("shutdown", () => (quitting = true));
       if (TRAY) {
-        tray = new Tray(path.join(here, "..", "build", "icons", "32x32.png"));
-        tray.setToolTip(unread > 0 ? `ComVOIP: ${unread} unread` : "ComVOIP");
+        // Windows shows it at 16 pixels times the screen's scale, for which
+        // build/tray has a picture each; Linux desktops fit the one they get.
+        const icon = process.platform === "win32" ? ["tray", "tray.png"] : ["icons", "32x32.png"];
+        tray = new Tray(path.join(here, "..", "build", ...icon));
+        tray.setToolTip(unread > 0 ? `${APP}: ${unread} unread` : APP);
         tray.on("click", () => reveal());
       }
       menu();
@@ -659,7 +695,7 @@ if (!app.requestSingleInstanceLock()) {
     })
     .catch((error) => {
       console.error(error);
-      dialog.showErrorBox("ComVOIP couldn't start", String(error.message ?? error));
+      dialog.showErrorBox(`${APP} couldn't start`, String(error.message ?? error));
       app.exit(1);
     });
 }

@@ -2,6 +2,9 @@
 
 import { test, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 // The build closes a block left open at the end of the file without a
 // word, so every rule after an unclosed @media would apply only under
