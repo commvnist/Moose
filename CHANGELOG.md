@@ -19,6 +19,8 @@ doesn't exist.
   Someone timed out can't make invites, and a moderator who is timed out
   can't moderate meanwhile. The owner still can.
 - **The rule against links reads the address a link really opens.**
+- **A moderator's sign of activity counts only up to now,** in the warning
+  about missing moderators and the pause that follows it.
 
 ## [0.8.0] - 2026-12-21
 

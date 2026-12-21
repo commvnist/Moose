@@ -103,6 +103,9 @@ struct Double {
     backdate_s: u64,
     /// Requests for the stored attestations are never answered.
     ignore_attestations: bool,
+    /// Attestations the device makes are answered as kept without reaching
+    /// the server, as by one whose clock moved on with the device's.
+    keep_attestations: bool,
     /// Requests for entries fail as the server failing.
     fail_entries: bool,
     /// Control messages the device sent.
@@ -564,6 +567,19 @@ impl Peer {
                     }
                 }
                 Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
+                Some(Request::Attest(_)) if self.double.keep_attestations => {
+                    let kept = pb::ServerFrame {
+                        frame: Some(Frame::Response(pb::Response {
+                            request_id: decoded.request_id,
+                            result: Some(Reply::Ok(pb::Empty {})),
+                        })),
+                        space: decoded.space,
+                    };
+                    self.engine
+                        .receive(&kept.encode_to_vec(), self.clock())
+                        .unwrap();
+                    continue;
+                }
                 Some(Request::GetEntries(_)) if self.double.fail_entries => {
                     self.engine
                         .receive(&refuse(ErrorCode::Internal).encode_to_vec(), self.clock())
@@ -2962,10 +2978,39 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
     .await;
 }
 
+/// Stores on the server what `who` would attest `ahead_ms` from now of the
+/// head `peer` holds, as it will have by then, and returns the event that
+/// tells members of it.
+async fn attested_later(server: &TestServer, who: &Person, peer: &Peer, ahead_ms: u64) -> Vec<u8> {
+    let at = (now_ms() + ahead_ms) / 1000;
+    let c = peer.engine.community().unwrap();
+    let signed = moose_core::community::sign_attestation(&who.identity, c, at);
+    let done = sqlx::query(
+        "UPDATE attestations SET attestation = $2, created_at = $3 WHERE space = 0 AND signer = $1",
+    )
+    .bind(who.id().to_vec())
+    .bind(signed.encode_to_vec())
+    .bind(at as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let event = pb::event::Event::Attestation(pb::AttestationEvent {
+        signer: who.id().to_vec(),
+        attestation: Some(signed),
+    });
+    pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        space: 0,
+    }
+    .encode_to_vec()
+}
+
 #[tokio::test]
 async fn a_moderators_later_attestation_keeps_a_member_trusted() {
-    let (server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
-    // The owner comes back a day later and attests.
+    let (server, owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    // The owner comes back most of a day later and attests.
+    let attested = attested_later(&server, &owner, &owner_peer, 20 * HOUR_MS).await;
     let state = owner_peer.engine.snapshot();
     owner_peer.socket.close(None).await.unwrap();
     drop(owner_peer);
@@ -2978,14 +3023,18 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         events: Vec::new(),
         claims: 0,
         double: Double::default(),
-        clock_ahead_ms: 25 * HOUR_MS,
+        clock_ahead_ms: 20 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
         deleted_keys: false,
         addr: server.addr,
     };
-    // Bob hears it before his own clock moves on.
+    // Bob, whose clock runs slow, hears it before his own reaches its time.
+    bob_peer
+        .engine
+        .receive(&attested, bob_peer.clock())
+        .unwrap();
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
     bob_peer.clock_ahead_ms = 26 * HOUR_MS;
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -3023,7 +3072,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
             .any(|e| matches!(e, Event::Notice(Notice::Trust(_))))
     );
     // A day after that attestation, the warning comes.
-    bob_peer.clock_ahead_ms = 50 * HOUR_MS;
+    bob_peer.clock_ahead_ms = 45 * HOUR_MS;
     bob_peer.engine.tick(bob_peer.clock());
     alongside(
         &mut owner_peer,
@@ -3169,7 +3218,11 @@ async fn a_moderator_back_after_a_day_is_not_warned_about_their_own_absence() {
     let (server, _owner, owner_peer, _bob_peer, _general) = with_bob().await;
     // The stored attestations hold only the owner's day-old one; the
     // owner's own new attestation answers it.
-    let mut owner_peer = reconnect(&server, owner_peer, 25 * HOUR_MS, Double::default()).await;
+    let double = Double {
+        keep_attestations: true,
+        ..Double::default()
+    };
+    let mut owner_peer = reconnect(&server, owner_peer, 25 * HOUR_MS, double).await;
     owner_peer.run_for(Duration::from_secs(3)).await;
     assert!(
         !owner_peer
@@ -3269,6 +3322,7 @@ async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
     // A week on, the owner is back and attests; Bob's app restarts and
     // sends at once.
     let week = 8 * 24 * HOUR_MS;
+    attested_later(&server, &owner, &owner_peer, week).await;
     let mut owner_peer = reconnect(&server, owner_peer, week, Double::default()).await;
     owner_peer.run_for(Duration::from_secs(2)).await;
     let mut bob_peer = reconnect(&server, bob_peer, week, Double::default()).await;

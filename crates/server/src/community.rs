@@ -2912,7 +2912,15 @@ impl CommunityService {
     }
 
     /// Keeps a member's latest attestation of a head this server holds.
-    pub async fn attest(&self, signer: &PublicKey, signed: &Signed) -> Result<(), Failure> {
+    /// One dated ahead of `now` (Unix seconds) past what clocks differ by is
+    /// refused, or it would vouch for its signer until its time; where a
+    /// server before this rule kept one, the next takes its place.
+    pub async fn attest(
+        &self,
+        signer: &PublicKey,
+        signed: &Signed,
+        now: u64,
+    ) -> Result<(), Failure> {
         // Held until the row is stored, so a removal (which deletes the
         // member's attestation) cannot land between the check and the insert.
         let guard = self.state.read().await;
@@ -2927,6 +2935,10 @@ impl CommunityService {
                 _ => ApiError::malformed(),
             })?
         };
+        let latest = now.saturating_add(MAX_CLOCK_SKEW_SECONDS);
+        if attested.created_at > latest {
+            return Err(clock_off(attested.created_at, now).into());
+        }
         let stored: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
         )
@@ -2946,13 +2958,14 @@ impl CommunityService {
             "INSERT INTO attestations (space, signer, head_sequence, created_at, attestation) VALUES ($5, $1, $2, $3, $4)
              ON CONFLICT (space, signer) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
                created_at = EXCLUDED.created_at, attestation = EXCLUDED.attestation
-             WHERE attestations.created_at < EXCLUDED.created_at",
+             WHERE attestations.created_at < EXCLUDED.created_at OR attestations.created_at > $6",
         )
         .bind(signer.as_bytes().as_slice())
         .bind(attested.head_sequence as i64)
         .bind(attested.created_at.min(i64::MAX as u64) as i64)
         .bind(signed.encode_to_vec())
         .bind(self.sql_space())
+        .bind(latest.min(i64::MAX as u64) as i64)
         .execute(&self.pool)
         .await
         .map_err(ServerError::from)?;

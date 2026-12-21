@@ -364,6 +364,26 @@ async fn a_member_attests_only_a_head_this_server_holds() {
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::StaleHead);
 
+    // Nor one dated ahead; where one is kept from before this rule, the next
+    // takes its place.
+    let mut state = Community::replay(&entries).unwrap();
+    let ahead = sign_attestation(&owner.identity, &state, now() + 3600);
+    let err = owner_client.request(attest(ahead)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Clock);
+    sqlx::query("UPDATE attestations SET created_at = created_at + 3600")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    // Dated a second on: what is kept was signed over the same head.
+    let next = sign_attestation(&owner.identity, &state, now() + 1);
+    owner_client.request(attest(next.clone())).await.unwrap();
+    let kept: Vec<u8> = sqlx::query_scalar("SELECT attestation FROM attestations")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, next.encode_to_vec());
+    state.head_hash = [9; 32];
+
     let stranger = Person::new();
     let (mut client, _) = Client::login(&server, &stranger).await;
     let err = client

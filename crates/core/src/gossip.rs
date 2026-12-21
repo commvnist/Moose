@@ -282,6 +282,11 @@ pub const WARN_AFTER_SECONDS: u64 = 24 * 60 * 60;
 /// After this long, sending pauses in channels @everyone cannot view.
 pub const PAUSE_AFTER_SECONDS: u64 = 7 * 24 * 60 * 60;
 
+/// How far ahead (seconds) of whoever judges it an attestation may be
+/// dated: past this it counts for nothing, or it would keep its signer
+/// recently seen until its time.
+pub const ATTESTED_AHEAD_SECONDS: u64 = 300;
+
 /// The permissions whose holders' attestations keep a community trusted:
 /// those who can remove a reader.
 pub const MODERATION: Permissions = Permissions::KICK_MEMBERS
@@ -301,15 +306,18 @@ pub enum Trust {
 
 /// The newest time a current moderator attested a head this client's log
 /// holds. `attestations` pairs each signer with its verified attestation;
-/// one whose head is not in `log` (not yet caught up, or made up) counts
-/// for nothing.
+/// one whose head is not in `log` (not yet caught up, or made up) or dated
+/// further ahead of `now` than [`ATTESTED_AHEAD_SECONDS`] counts for
+/// nothing.
 pub fn moderator_last_seen(
     community: &Community,
     log: &[Signed],
     attestations: &[(PublicKey, Attested)],
+    now: u64,
 ) -> Option<u64> {
     attestations
         .iter()
+        .filter(|(_, a)| !dated_ahead(a, now))
         .filter(|(signer, _)| community.base_permissions(signer).intersects(MODERATION))
         .filter(|(_, a)| {
             usize::try_from(a.head_sequence)
@@ -319,6 +327,11 @@ pub fn moderator_last_seen(
         })
         .map(|(_, a)| a.created_at)
         .max()
+}
+
+/// Whether an attestation is dated further ahead of `now` than any counts.
+pub fn dated_ahead(attested: &Attested, now: u64) -> bool {
+    attested.created_at > now.saturating_add(ATTESTED_AHEAD_SECONDS)
 }
 
 /// The trust to show at `now` in a log of `kind`, given the last moderator

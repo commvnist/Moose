@@ -1926,7 +1926,10 @@ async fn handle(
             let Some(attestation) = a.attestation else {
                 return to.error(id, &ApiError::malformed(), "no attestation");
             };
-            match community.attest(&session.identity, &attestation).await {
+            match community
+                .attest(&session.identity, &attestation, now_seconds())
+                .await
+            {
                 Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
                 Err(f) => to.failure(id, f),
             }

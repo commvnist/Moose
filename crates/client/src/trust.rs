@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 
 use moose_core::community::{Attested, Id, sign_attestation, verify_attestation};
 use moose_core::gossip::{
-    self, PAUSE_AFTER_SECONDS, Trust, WARN_AFTER_SECONDS, moderator_last_seen,
+    self, ATTESTED_AHEAD_SECONDS, PAUSE_AFTER_SECONDS, Trust, WARN_AFTER_SECONDS,
+    moderator_last_seen,
 };
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
@@ -30,6 +31,9 @@ const LOAD_WAIT_MS: u64 = 10_000;
 pub(crate) struct Attestations {
     /// Each member's newest verified attestation, by identity.
     latest: BTreeMap<PublicKey, Attested>,
+    /// Each member's earliest one dated further ahead than counts: kept
+    /// until it does, for a device whose clock runs slow.
+    early: BTreeMap<PublicKey, Attested>,
     /// When this member last attested on this connection (ms).
     attested_ms: Option<u64>,
     /// The stored attestations were asked for on this connection, with
@@ -57,6 +61,38 @@ impl Attestations {
         self.stored_done = false;
         self.own_pending = false;
         self.loaded = false;
+    }
+
+    /// Takes in `signer`'s attestation, heard at `now`.
+    fn take(&mut self, signer: PublicKey, a: Attested, now: u64) {
+        let ahead = gossip::dated_ahead(&a, now);
+        let kept = if ahead {
+            &mut self.early
+        } else {
+            &mut self.latest
+        };
+        let better = kept
+            .get(&signer)
+            .is_none_or(|old| (a.created_at > old.created_at) != ahead);
+        if better {
+            kept.insert(signer, a);
+        }
+    }
+
+    /// Counts each early one whose time has come.
+    fn settle(&mut self, now: u64) {
+        let ripe: Vec<_> = self
+            .early
+            .extract_if(.., |_, a| !gossip::dated_ahead(a, now))
+            .collect();
+        for (signer, a) in ripe {
+            self.take(signer, a, now);
+        }
+    }
+
+    /// Those that may count, by signer.
+    fn heard(&self) -> Vec<(PublicKey, Attested)> {
+        self.latest.iter().map(|(k, a)| (*k, a.clone())).collect()
     }
 }
 
@@ -137,14 +173,8 @@ impl Engine {
             // The server holds that head; it counts once replayed.
             self.fetch_entries();
         }
-        let newer = self
-            .attestations
-            .latest
-            .get(&signer)
-            .is_none_or(|old| old.created_at < a.created_at);
-        if newer {
-            self.attestations.latest.insert(signer, a);
-        }
+        self.attestations.settle(self.now);
+        self.attestations.take(signer, a, self.now);
         self.update_trust();
     }
 
@@ -182,18 +212,14 @@ impl Engine {
             return None;
         };
         let joined = c.members.get(&self.identity())?.joined_at;
-        let heard: Vec<_> = self
-            .attestations
-            .latest
-            .iter()
-            .map(|(k, a)| (*k, a.clone()))
-            .collect();
-        let last = moderator_last_seen(c, &self.log, &heard);
+        let heard = self.attestations.heard();
+        let last = moderator_last_seen(c, &self.log, &heard, self.now);
         Some(gossip::trust(c.kind, self.now, last, joined))
     }
 
     /// Shows the trust when it changes.
     pub(crate) fn update_trust(&mut self) {
+        self.attestations.settle(self.now);
         if !self.attestations.loaded {
             return;
         }
@@ -252,13 +278,8 @@ impl Engine {
             return None;
         }
         let joined = c.members.get(&self.identity())?.joined_at;
-        let heard: Vec<_> = self
-            .attestations
-            .latest
-            .iter()
-            .map(|(k, a)| (*k, a.clone()))
-            .collect();
-        let since = moderator_last_seen(c, &self.log, &heard)
+        let heard = self.attestations.heard();
+        let since = moderator_last_seen(c, &self.log, &heard, self.now)
             .unwrap_or(joined)
             .max(joined);
         let change = [WARN_AFTER_SECONDS, PAUSE_AFTER_SECONDS]
@@ -270,6 +291,16 @@ impl Engine {
             .attestations
             .due_ms
             .filter(|_| !self.attestations.loaded);
-        change.into_iter().chain(attest).chain(load).min()
+        let counts = |a: &Attested| {
+            let from = a.created_at.saturating_sub(ATTESTED_AHEAD_SECONDS);
+            from.saturating_mul(1000)
+        };
+        let early = self.attestations.early.values().map(counts).min();
+        change
+            .into_iter()
+            .chain(attest)
+            .chain(load)
+            .chain(early)
+            .min()
     }
 }

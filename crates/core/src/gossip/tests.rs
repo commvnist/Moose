@@ -345,7 +345,8 @@ fn only_a_moderators_attestation_of_a_held_head_counts() {
         moderator_last_seen(
             &log.state,
             &log.entries,
-            &[(owner.id(), owners.clone()), (bob.id(), bobs)]
+            &[(owner.id(), owners.clone()), (bob.id(), bobs)],
+            6000,
         ),
         Some(5000)
     );
@@ -359,10 +360,60 @@ fn only_a_moderators_attestation_of_a_held_head_counts() {
         moderator_last_seen(
             &log.state,
             &log.entries,
-            &[(owner.id(), ahead), (owner.id(), other)]
+            &[(owner.id(), ahead), (owner.id(), other)],
+            6000,
         ),
         None
     );
+}
+
+/// The owner and Bob, a moderator, and a log that says so.
+fn moderators() -> (Person, Person, Log) {
+    let (owner, bob, mut log) = community();
+    make_moderator(&mut log, &owner, &bob);
+    (owner, bob, log)
+}
+
+fn make_moderator(log: &mut Log, owner: &Person, member: &Person) {
+    log.by(
+        owner,
+        Change::CreateRole(pb::CreateRole {
+            name: "Moderators".into(),
+            permissions: Permissions::KICK_MEMBERS.0,
+            ..Default::default()
+        }),
+    );
+    let role = log.state.head_sequence;
+    log.by(
+        owner,
+        Change::SetMemberRoles(pb::SetMemberRoles {
+            member: member.id().to_vec(),
+            roles: vec![role],
+        }),
+    );
+}
+
+/// `who`'s attestation of the log's head, made at `at`.
+fn attested(log: &Log, who: &Person, at: u64) -> (PublicKey, Attested) {
+    let signed = sign_attestation(&who.key, &log.state, at);
+    let attested = verify_attestation(&log.state, &who.id(), &signed).unwrap();
+    (who.id(), attested)
+}
+
+#[test]
+fn the_newest_attestation_counts_and_none_from_the_future() {
+    let (owner, bob, log) = moderators();
+    let now = 7000;
+    let ahead = now + ATTESTED_AHEAD_SECONDS;
+    let heard = [
+        attested(&log, &owner, 5000),
+        attested(&log, &bob, 4000),
+        attested(&log, &owner, ahead + 1),
+    ];
+    let last = |heard: &[_], now| moderator_last_seen(&log.state, &log.entries, heard, now);
+    assert_eq!(last(&heard, now), Some(5000));
+    // Clocks differ by a little, and its time comes.
+    assert_eq!(last(&heard, now + 1), Some(ahead + 1));
 }
 
 #[test]
@@ -556,7 +607,7 @@ fn an_attestation_counts_from_a_member_holding_only_one_moderation_permission() 
     )
     .unwrap();
     assert_eq!(
-        moderator_last_seen(&log.state, &log.entries, &[(bob.id(), bobs)]),
+        moderator_last_seen(&log.state, &log.entries, &[(bob.id(), bobs)], 6000),
         Some(6000)
     );
 }
