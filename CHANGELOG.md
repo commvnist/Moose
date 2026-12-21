@@ -37,6 +37,9 @@ doesn't exist.
   own sign: with the owner away for a week, each of only two moderators
   pauses in private channels. Where fewer than three moderators are
   active, the owner needs to open the app at least once a week.
+- **A channel says when it waits for someone.** Where only someone else
+  who is online can let your device into a channel, it says so instead of
+  "Setting up encryption".
 
 ## [0.8.0] - 2026-12-21
 
