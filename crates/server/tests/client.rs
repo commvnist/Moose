@@ -10203,6 +10203,160 @@ async fn send_and_forget(
     (peer, reference)
 }
 
+/// Sends `content` as `send_id` and closes before the answer, then starts
+/// again from the state saved while it was queued, as a 0.6 app saved it:
+/// with no `queued_at`, `tried` or `signed`.
+async fn sent_then_restored_from_older(
+    server: &TestServer,
+    mut peer: Peer,
+    channel: u64,
+    content: pb::Content,
+    send_id: [u8; 16],
+) -> Peer {
+    let now = peer.clock();
+    peer.engine.send_as(channel, content, None, send_id, now);
+    let mut state = pb::ClientState::decode(peer.engine.snapshot().as_slice()).unwrap();
+    let mut held = 0;
+    for text in state.groups.iter_mut().flat_map(|g| g.queued.iter_mut()) {
+        (text.queued_at, text.tried, text.signed) = (0, false, false);
+        held += 1;
+    }
+    assert_eq!(held, 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while stored_as(server, send_id).await == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "not stored in 20 s");
+        let (frames, _) = peer.engine.take();
+        for frame in frames {
+            peer.socket
+                .send(WsMessage::Binary(frame.into()))
+                .await
+                .unwrap();
+        }
+        for (_, frame) in peer.engine.take_sealed() {
+            let url = format!("http://{}/v1/sealed", server.addr);
+            reqwest::Client::new()
+                .post(url)
+                .body(frame)
+                .send()
+                .await
+                .unwrap();
+        }
+        peer.step(deadline).await;
+    }
+    drop(peer);
+    let engine = Engine::restore(&state.encode_to_vec(), DOMAIN).unwrap();
+    assert_eq!(engine.queued().len(), 1);
+    Peer::connect_engine(server, engine, Double::default()).await
+}
+
+/// Runs `peer` until nothing is queued, and a little after.
+async fn drained(peer: &mut Peer) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    peer.run_for(Duration::from_millis(500)).await;
+    while !peer.engine.queued().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "still queued after 20 s"
+        );
+        peer.run_for(Duration::from_millis(200)).await;
+    }
+    peer.run_for(Duration::from_millis(700)).await;
+}
+
+/// Makes the sealed row of `send_id` as a 0.6 app's post leaves it here:
+/// hashed with no tag, and no tag kept.
+async fn as_posted_untagged(server: &TestServer, send_id: [u8; 16]) {
+    let changed = sqlx::query(
+        "UPDATE messages SET send_id = substring(sha256('comvoip.v1 sealed-send-id'::bytea || $1) FOR 16),
+             delete_tag = NULL
+         WHERE sender_device = ''
+           AND send_id = substring(sha256('comvoip.v1 sealed-send-id'::bytea || $1 || delete_tag) FOR 16)",
+    )
+    .bind(send_id.as_slice())
+    .execute(&server.pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(changed, 1);
+}
+
+fn text_content(body: &str) -> pb::Content {
+    pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: body.into(),
+            ..Default::default()
+        })),
+    }
+}
+
+#[tokio::test]
+async fn a_text_an_older_app_sent_signed_in_is_stored_once_after_the_update() {
+    let (server, _owner, _owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.engine.set_sealed_sending(true);
+    bob_peer.send(general, "first").await;
+    // Its first try went signed in, as 0.6 sent one its tokens didn't pay.
+    bob_peer.engine.set_sealed_sending(false);
+    let id = [7; 16];
+    let before = signed_texts(&server).await;
+    let mut bob_peer =
+        sent_then_restored_from_older(&server, bob_peer, general, text_content("second"), id).await;
+    assert_eq!(signed_texts(&server).await, before + 1);
+    bob_peer.engine.set_sealed_sending(true);
+    drained(&mut bob_peer).await;
+    assert_eq!(stored_as(&server, id).await, 1, "stored twice");
+}
+
+#[tokio::test]
+async fn a_text_an_older_app_posted_sealed_is_stored_once_after_the_update() {
+    let (server, _owner, _owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.engine.set_sealed_sending(true);
+    bob_peer.send(general, "first").await;
+    let id = [6; 16];
+    let mut bob_peer =
+        sent_then_restored_from_older(&server, bob_peer, general, text_content("second"), id).await;
+    assert_eq!(sealed_texts(&server).await, 2);
+    as_posted_untagged(&server, id).await;
+    bob_peer.engine.set_sealed_sending(true);
+    drained(&mut bob_peer).await;
+    assert_eq!(stored_as(&server, id).await, 1, "stored twice");
+}
+
+#[tokio::test]
+async fn a_text_an_older_app_posted_sealed_and_deleted_since_stays_deleted_after_the_update() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.engine.set_sealed_sending(true);
+    bob_peer.send(general, "first").await;
+    let id = [8; 16];
+    let mut bob_peer =
+        sent_then_restored_from_older(&server, bob_peer, general, text_content("regretted"), id)
+            .await;
+    as_posted_untagged(&server, id).await;
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE send_id = substring(sha256('comvoip.v1 sealed-send-id'::bytea || $1) FOR 16)",
+    )
+    .bind(id.as_slice())
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    let now = owner_peer.clock();
+    let deletion = Change::DeleteMessage(pb::DeleteMessage {
+        channel: general,
+        message_id: stored.to_be_bytes().to_vec(),
+    });
+    assert!(owner_peer.engine.change(deletion, now));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while stored_as(&server, id).await != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not deleted in 20 s"
+        );
+        owner_peer.run_for(Duration::from_millis(100)).await;
+    }
+    bob_peer.engine.set_sealed_sending(true);
+    drained(&mut bob_peer).await;
+    assert_eq!(stored_as(&server, id).await, 0, "back after its deletion");
+}
+
 async fn stored_as(server: &TestServer, send_id: [u8; 16]) -> i64 {
     // A sealed one is stored under a hash of it and its deletion tag.
     let sealed = "sha256('comvoip.v1 sealed-send-id'::bytea || $1 || coalesce(delete_tag, ''))";

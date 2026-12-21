@@ -1057,8 +1057,12 @@ impl Queued {
     }
 
     /// As [`Queued::saved`] kept it; one saved before `content` was kept
-    /// is a text of its body and files.
+    /// is a text of its body and files. One an older app queued (it kept
+    /// no `queued_at`, nor whether it was tried) may have gone signed in or
+    /// sealed with no tag, its answer lost: it goes signed in, which finds
+    /// either first try, where a sealed one finds no signed row.
     fn restored(q: pb::QueuedText, send_id: [u8; 16]) -> Self {
+        let older = q.queued_at == 0;
         let thread = match <[u8; 32]>::try_from(q.thread_hash.as_slice()) {
             Ok(hash) if q.thread != 0 => Some(ThreadRef { id: q.thread, hash }),
             _ => None,
@@ -1082,8 +1086,8 @@ impl Queued {
             pay: Pay::first(signing),
             relay: (q.webhook_post != 0).then_some((q.webhook, q.webhook_post)),
             queued_at: q.queued_at,
-            tried: q.tried,
-            signed: q.signed,
+            tried: q.tried || older,
+            signed: q.signed || older,
             deletes: q
                 .deletes
                 .iter()
