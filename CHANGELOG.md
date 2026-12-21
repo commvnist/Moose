@@ -10,6 +10,10 @@ doesn't exist.
 
 ### Fixed
 
+- **A link pasted into a message can't hold up the desktop app any more.**
+  Some pages took it a long time to read for a preview, and windows and
+  calls stood still meanwhile. Pages are now read quickly, apart from the
+  rest of the app, and a preview that takes too long is left out.
 - **The install test (`scripts/install-test.sh`) stops on a machine that
   has a Moose server,** before it changes anything. It used to delete that
   server's data when it cleaned up after itself.
