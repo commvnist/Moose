@@ -36,6 +36,7 @@ import init, {
   fork_winner,
   merge_fork,
   move_proof,
+  session_proof,
   moved_document,
   new_device,
   new_identity,
@@ -7919,6 +7920,7 @@ async function signedInAgain(token: string, name: string) {
   accountLost = false;
   await persist();
   push();
+  void proveSession();
   const newest = await homeDocument(name);
   // A move this device heard of stays asked about: signing in again says
   // nothing of it.
@@ -8189,6 +8191,37 @@ async function wasRemoved(device: string): Promise<boolean> {
   return (await accountWords(device)).some((w) => w.removed);
 }
 
+/// What shows the home that this device holds the key its sign-in names,
+/// and whose it is: the token and device it was sent for.
+let proof: { of: string; done: Promise<boolean> } | null = null;
+
+/// Shows the home that this device holds the key its sign-in names, which
+/// is public: a home asks for that before it takes this device's word on
+/// another one, or on a move. Sent once for each sign-in while the app
+/// runs, and again after a failure. Never throws. A home up to 0.8.0 has
+/// no such path, and asks for nothing of it.
+function proveSession(): Promise<boolean> {
+  if (!saved?.token) return Promise.resolve(false);
+  const { token } = saved;
+  const { deviceSeed } = keysOf(saved);
+  const of = `${token} ${public_key_of(deviceSeed)}`;
+  if (proof?.of === of) return proof.done;
+  const sent = async () => {
+    try {
+      const signature = session_proof(deviceSeed, location.hostname, token);
+      const said = await authed(token, "PUT", "/v1/account/session/proof", { signature });
+      if (said.ok || said.status === 404 || said.status === 405) return true;
+      console.warn(`moose: the home didn't take this device's proof: ${said.status}`);
+    } catch (error) {
+      console.warn("moose: this device's proof didn't reach the home:", error);
+    }
+    if (proof?.of === of) proof = null;
+    return false;
+  };
+  proof = { of, done: sent() };
+  return proof.done;
+}
+
 /// The account's devices as its home knows them: those signed in, and
 /// those the person removed. Null where it can't be asked, or is up to
 /// 0.6.2.
@@ -8226,6 +8259,7 @@ async function lookAtSignedOut() {
 /// Tells the home that the person removes `device`, which then deletes
 /// what it kept.
 async function sayRemoved(token: string, device: string) {
+  await proveSession();
   const said = await authed(token, "POST", "/v1/account/remove-device", { device_key: device });
   // A home up to 0.6.2 takes no such word, and has no such path.
   if (said.status !== 404 && said.status !== 405) await refusal(said);
@@ -8311,6 +8345,8 @@ let moveUnsure = false;
 /// session. Looked at again each time the app starts.
 async function tellHome() {
   if (saved?.moveMine && saved.token) {
+    await proveSession();
+    if (!saved?.token) return;
     // The account's other devices here follow on this word.
     const { address, version } = info(keysOf(saved).document);
     await authed(saved.token, "PUT", "/v1/account/move", { address, version }).catch(() => undefined);
@@ -8430,6 +8466,8 @@ async function signOutHere(anyway: boolean) {
   signingOut = true;
   try {
     if (!token) throw new Problem("This device's sign-in has lapsed.");
+    // The home then knows that this device left by itself.
+    await proveSession();
     await withoutDevices(token, (d) => d === own);
   } catch (error) {
     if (!anyway) {
@@ -8797,6 +8835,8 @@ async function takeNewKeys(change: KeptKeyChange) {
   for (const host of Object.keys(s.servers)) open(host);
   for (const key of Object.keys(s.spaces)) openSpace(key);
   push();
+  // The home's session names the new device now.
+  void proveSession();
   void lockToRecovery();
 }
 
@@ -10250,6 +10290,7 @@ async function finishAccount(state: Saved, session: { token: string }) {
   saved = state;
   whoAmI(state);
   await persist();
+  void proveSession();
   void lockToRecovery();
   active = state.home;
   openHome();
@@ -10401,7 +10442,12 @@ async function openAccount(step?: string): Promise<Opened> {
   if (saved.token) {
     // A home up to 0.6.2 named another device for an account moved there.
     const device_key = public_key_of(keysOf(saved).deviceSeed);
-    void authed(saved.token, "PUT", "/v1/account/session", { device_key }).catch(() => undefined);
+    void authed(saved.token, "PUT", "/v1/account/session", { device_key })
+      // A home up to 0.8.0 answers nothing.
+      .then(async (said) => {
+        if (said.status === 200 && !((await said.json()) as { proved: boolean }).proved) await proveSession();
+      })
+      .catch(() => undefined);
   }
   void moveProfile();
   void settleRecoveryChange()
