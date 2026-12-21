@@ -8228,9 +8228,18 @@ function proveSession(): Promise<boolean> {
 }
 
 /// The account's devices as its home knows them: those signed in, and
-/// those the person removed. Null where it can't be asked, or is up to
-/// 0.6.2.
-async function homeDevices(): Promise<{ signed_in: string[]; removed: string[]; signed_out?: string[] } | null> {
+/// those the person removed; and, from a home past 0.8.0, those this
+/// device may have delete what they kept, and whether it may move the
+/// account. Null where it can't be asked, or is up to 0.6.2.
+async function homeDevices(): Promise<{
+  signed_in: string[];
+  removed: string[];
+  signed_out?: string[];
+  erasable?: string[];
+  may_move?: boolean;
+} | null> {
+  if (!saved?.token) return null;
+  await proveSession();
   if (!saved?.token) return null;
   try {
     const response = await authed(saved.token, "GET", "/v1/account/devices");
@@ -8262,12 +8271,16 @@ async function lookAtSignedOut() {
 }
 
 /// Tells the home that the person removes `device`, which then deletes
-/// what it kept.
-async function sayRemoved(token: string, device: string) {
+/// what it kept, unless it was on the account before this one: that is
+/// only signed out. Returns false for that.
+async function sayRemoved(token: string, device: string): Promise<boolean> {
   await proveSession();
   const said = await authed(token, "POST", "/v1/account/remove-device", { device_key: device });
   // A home up to 0.6.2 takes no such word, and has no such path.
-  if (said.status !== 404 && said.status !== 405) await refusal(said);
+  if (said.status === 404 || said.status === 405) return true;
+  await refusal(said);
+  // One up to 0.8.0 answers nothing, and has every device delete.
+  return said.status !== 200 || ((await said.json()) as { erases: boolean }).erases;
 }
 
 /// Whether this device's sign-in at its home holds: false only once the
@@ -11338,7 +11351,8 @@ async function serve(request: Request): Promise<unknown> {
       const remove = (current: string) =>
         info(current).revoked.includes(request.device) ? null : without_device(keys.identitySeed, current, request.device);
       // First, so the device deletes what it kept whatever becomes of the
-      // rest, or if the account leaves it out already.
+      // rest, or if the account leaves it out already. One only signed out
+      // is listed so once it is off the account.
       await sayRemoved(saved.token, request.device);
       const current = (await homeDocument(homeName(saved))) ?? keys.document;
       const first = remove(current);
@@ -11349,9 +11363,15 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "eraseOther":
       if (!saved?.token) throw new Problem("Sign in again on this device to change your devices.");
-      await sayRemoved(saved.token, request.device);
+      if (!(await sayRemoved(saved.token, request.device))) {
+        throw new Problem(
+          "That device was on your account before this one, so this one can't erase it. Erase it from a device you've had longer, or change your keys: that shuts it out for good.",
+        );
+      }
       await lookAtSignedOut();
       return null;
+    case "removalErases":
+      return (await homeDevices())?.erasable?.includes(request.device) ?? true;
     case "followKeys":
       if (saved?.heardKeys) await removed(true);
       return null;
@@ -11689,6 +11709,8 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "canTellHome":
       return signedInAtHome();
+    case "mayMove":
+      return (await homeDevices())?.may_move ?? true;
     case "renamedRead": {
       if (saved?.renamedFrom) {
         delete saved.renamedFrom;

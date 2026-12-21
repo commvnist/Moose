@@ -3333,14 +3333,16 @@ test.describe.serial("a community from its setup link", () => {
       await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
       await left.getByRole("button", { name: /^Remove/ }).click();
       await agree(laptop);
-      await expect(left.getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
+      // The browser was on the account before the laptop, so it's only
+      // signed out, and stays shown as that.
+      const listed = left.getByRole("listitem").filter({ hasNotText: "Signed out." });
+      await expect(listed).toHaveCount(1, { timeout: 30_000 });
       await expect.poll(() => document(atE), { timeout: 30_000 }).toContain("eve@e.localhost");
       const removal = await served(atE);
 
       // Back in reach of the first server, the laptop meets the move in
       // Book club's log at the same version as its removal: the move
-      // stands, the removal is made again on top of it, and her home is
-      // told.
+      // stands, and the removal is made again on top of it.
       await laptop.unroute(ENGINE_WORKER);
       await laptop.reload();
       // Only a device that is signed in tells her home of a move, so the
@@ -3352,12 +3354,18 @@ test.describe.serial("a community from its setup link", () => {
       await expect(await settingsOf(laptop, "Account")).toContainText("eve@localhost", { timeout: 60_000 });
       await closeSettings(laptop);
       await settingsOf(laptop, "Devices");
-      await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
-      await expect.poll(() => served(atE), { timeout: 30_000 }).not.toBe(removal);
-      expect(await document(atE)).toContain("eve@localhost");
+      await expect(listed).toHaveCount(2, { timeout: 30_000 });
+      await closeSettings(laptop);
+      // Her old home takes no move from the laptop, as the browser was on
+      // the account before it, and the laptop says so.
+      await expect(laptop.getByRole("region", { name: "Your account moved" })).toContainText("this device can't tell it", {
+        timeout: 60_000,
+      });
+      expect(await served(atE)).toBe(removal);
       // Book club's log, on the new home, carries the merged document,
       // before any device at the new home could have put it there.
-      const merged = Buffer.from(await served(atE), "base64").toString("hex");
+      const { document: kept } = JSON.parse((await keptAccount(laptop)).identity as string) as { document: string };
+      const merged = Buffer.from(kept, "base64url").toString("hex");
       const logged = () =>
         execFileSync("psql", [
           databaseUrl(DB),
@@ -3375,7 +3383,7 @@ test.describe.serial("a community from its setup link", () => {
         timeout: 60_000,
       });
       await here.reload();
-      await expect.poll(() => served(ORIGIN), { timeout: 30_000 }).toBe(await served(atE));
+      await expect.poll(() => served(ORIGIN), { timeout: 30_000 }).toBe(Buffer.from(merged, "hex").toString("base64"));
       await context.close();
       await laptopContext.close();
     } finally {
@@ -6172,7 +6180,8 @@ test("a refused move stays refused when this device changed the account meanwhil
     const devices = await settingsOf(laptop, "Devices");
     await devices.getByRole("button", { name: /^Remove/ }).click();
     await agree(laptop);
-    await expect(devices.getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
+    // The one it signed out was on the account before it.
+    await expect(devices.getByRole("listitem").filter({ hasText: "Signed out." })).toHaveCount(1, { timeout: 30_000 });
     await closeSettings(laptop);
 
     await laptop.unroute(ENGINE_WORKER);
@@ -6546,7 +6555,7 @@ test("a device left out while away keeps the one added meanwhile, and only Remov
     // Erase asks first, and says how it left; cancelled, it says nothing.
     await out.getByRole("button", { name: /^Erase/ }).click();
     const sure = laptop.getByRole("alertdialog");
-    await expect(sure).toContainText("No device signed in to your account removed it.");
+    await expect(sure).toContainText("This device was signed out but not told to delete its messages.");
     await phones(laptop, sure, "57-phone-erase-it");
     await sure.getByRole("button", { name: "Cancel" }).click();
     await tablet.reload();
@@ -6587,6 +6596,29 @@ test("a server only named as the account's next home makes no device delete what
     await page.waitForTimeout(5_000);
     await expect(removed).toHaveCount(0);
     await expect(log(page).getByText("kept here")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await end();
+  }
+});
+
+test("a device added later signs an earlier one out, and says that it keeps its messages", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page: laptop, signIn, devices, end } = await oneHome(browser, 90, "qx");
+  try {
+    await send(laptop, "from the laptop");
+    await expect(log(laptop).locator(".message:not(.pending)", { hasText: "from the laptop" })).toBeVisible({ timeout: 60_000 });
+    const phone = await signIn();
+    await (await devices(phone)).getByRole("button", { name: /^Remove/ }).click();
+    await expect(phone.getByRole("alertdialog")).toContainText("so it keeps the messages it has");
+    await agree(phone);
+    const out = (await devices(phone)).filter({ hasText: "Signed out. It may still hold messages." });
+    await expect(out).toHaveCount(1, { timeout: 30_000 });
+    await out.getByRole("button", { name: /^Erase/ }).click();
+    await agree(phone);
+    await expect(phone.getByRole("alert")).toContainText("this one can't erase it", { timeout: 30_000 });
+    await laptop.reload();
+    await expect(laptop.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
+    await expect(log(laptop).getByText("from the laptop")).toBeVisible();
   } finally {
     await end();
   }
@@ -6649,6 +6681,9 @@ test("a device that followed a move with an earlier app asks, and takes the acco
   try {
     await page.close();
     await moving.getByRole("button", { name: "Move here" }).click();
+    // The home kept no order of the account's devices then, so the laptop
+    // may tell it of the move as the page may.
+    execFileSync("psql", [db, "-qc", "DELETE FROM listed_devices"]);
     const asked = laptop.getByRole("region", { name: "Did you move your account?" });
     await asked.getByRole("button", { name: "I moved it" }).click({ timeout: 60_000 });
     await expect(laptop.getByRole("region", { name: "Your account moved" })).toContainText(/quinn\d{4}@qj\.localhost/, { timeout: 30_000 });

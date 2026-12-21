@@ -21,8 +21,8 @@ doesn't exist.
   that your account moved, until they are updated.
 - **Only a device that was on your account before another can make that
   one delete its messages, or move your account.** A newer one signs it
-  out. If you lost your oldest device, change your keys: that leaves it
-  behind for good.
+  out, and the app says that it keeps its messages. If you lost your
+  oldest device, change your keys: that leaves it behind for good.
 - **Changing your password signs out everyone who got in with the old one,
   except on devices they added to your account.** Look under Settings ›
   Devices first and remove any you don't know; if you find one, change your

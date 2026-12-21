@@ -207,7 +207,9 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   const [opened, setOpened] = useState<string | null>(null);
   const [from] = useState(address);
   const [canTell, setCanTell] = useState(true);
+  const [mayMove, setMayMove] = useState(true);
   useEffect(() => {
+    client.request<boolean>({ op: "mayMove" }).then(setMayMove, () => undefined);
     client.request<boolean>({ op: "canTellHome" }).then(setCanTell, () => undefined);
   }, []);
   // The identity goes only to a server whose community this account is
@@ -248,6 +250,12 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
               goes on giving people your old address. Move from a device that is signed in, if you have one.
             </Notice>
           )}
+          {canTell && !mayMove && (
+            <Notice kind="warning">
+              Another device was on your account before this one, so this one can't move it. Move from the one you've had
+              longest. If you no longer have it, change your keys first.
+            </Notice>
+          )}
           {others.length === 0 ? (
             <p>Join the community of the server you want as your home first, from its invite link.</p>
           ) : (
@@ -258,7 +266,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
                     <strong>{s.name ?? serverName(s.host)}</strong>
                     <small className="muted">{serverName(s.host)}</small>
                   </span>
-                  <button type="button" onClick={() => moveTo(s.host)}>
+                  <button type="button" disabled={canTell && !mayMove} onClick={() => moveTo(s.host)}>
                     Make this my home
                   </button>
                 </li>
@@ -417,9 +425,12 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 title="Remove device"
                 disabled={busy}
                 onClick={async () => {
+                  const erases = await client.request<boolean>({ op: "removalErases", device: d.device }).catch(() => true);
                   const yes = await ask({
                     title: `Remove ${claimedName(d.label) || "Unnamed device"} from your account?`,
-                    about: "It's signed out everywhere and deletes what it kept.",
+                    about: erases
+                      ? "It's signed out everywhere and deletes what it kept."
+                      : "It's signed out everywhere. It was on your account before this device, so it keeps the messages it has.",
                     act: "Remove",
                   });
                   if (yes) void run(() => client.request({ op: "removeDevice", device: d.device }));
@@ -444,7 +455,7 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 const yes = await ask({
                   title: `Erase ${d.label || "Unnamed device"}?`,
                   about:
-                    "No device signed in to your account removed it. If it's yours and you didn't remove it, someone has your account's keys: keep it, and change your keys.",
+                    "This device was signed out but not told to delete its messages. If it's yours and you didn't sign it out, someone has your account's keys: keep it, and change your keys.",
                   act: "Erase",
                 });
                 if (yes) void run(() => client.request({ op: "eraseOther", device: d.device }));

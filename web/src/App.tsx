@@ -2581,7 +2581,7 @@ function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved
         Your account moved to {moved.address}. Sign in there to go on with it: here it only shows what this device has,
         and sends nothing to {here}.
         {moved.untold &&
-          " That server doesn't know, because this device's sign-in there has ended. It still gives people your old address, so tell them the new one."}
+          " That server doesn't know, and this device can't tell it. It still gives people your old address, so tell them the new one."}
       </p>
       <div className="row">
         <button onClick={() => location.assign(originOf(moved.host))}>Sign in there</button>
