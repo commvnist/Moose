@@ -39,6 +39,8 @@ import init, {
   moved_document,
   new_device,
   new_identity,
+  new_invite_code,
+  invite_id,
   new_recovery_key,
   recovery_public,
   open_inbox_item,
@@ -70,10 +72,15 @@ import init, {
 import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
 import { UNOPENABLE, cutToSize, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
+import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
+import { recentOf, remove, type Hands } from "./removal";
 import type {
   AuditEntry,
+  AuditPage,
+  RoleSees,
   Action,
+  Invite,
   CommunityCopies,
   ConversationCall,
   Admission,
@@ -520,6 +527,7 @@ function emptyScreen(host: string): Screen {
     banner: null,
     failures: 0,
     reports: null,
+    closedReports: [],
     atHome: false,
     home: null,
     notify: null,
@@ -1892,7 +1900,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         changed = true;
         break;
       case "reports":
-        screen.reports = event.reports;
+        {
+          const name = (id: string | null) => (id ? nameOf(engineOf(c), id) : null);
+          const all = event.reports.map((r) => ({ ...r, senderName: name(r.sender), closedByName: name(r.closedBy) }));
+          screen.reports = all.filter((r) => r.closedAt === null);
+          screen.closedReports = all.filter((r) => r.closedAt !== null);
+        }
         changed = true;
         break;
       case "reported":
@@ -4980,6 +4993,12 @@ function carryName(s: Space) {
   });
 }
 
+/// What someone in a log is called, members of before included.
+function nameOf(engine: Session | null | undefined, id: string): string | null {
+  const name = engine?.name_of(id);
+  return name == null ? null : personName(name);
+}
+
 function isGroup(s: Space): boolean {
   return saved?.conversations.find((e) => e.conversation === s.key)?.kind === "group";
 }
@@ -5591,7 +5610,7 @@ async function lookUp(
     version: number;
   };
   if (found.address !== text) throw new Problem(`${domain} gave a different person for ${text}.`);
-  return found;
+  return { ...found, name: personName(found.name) };
 }
 
 /// Senders whose homes confirmed them, as `identity address`, and those
@@ -7191,7 +7210,7 @@ async function inboxOnce() {
         drop(id, false);
         continue;
       }
-      const who = { identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name };
+      const who = { identity: opened.sender, hex: opened.senderHex, address: opened.address, name: personName(opened.name) };
       const friend = present(saved.friends).find((f) => f.identity === who.identity);
       const asked = saved.asked[who.identity];
       const dms = opened.kind.dmsAtHome === true;
@@ -7758,14 +7777,7 @@ function info(document: string): DocumentInfo {
 
 /// What `session` shows, its names as they may be shown.
 function viewOf(session: Session): View {
-  const view = readable(JSON.parse(session.view(Date.now())) as View);
-  const c = view.community;
-  if (!c) return view;
-  c.name = legible(c.name);
-  for (const named of [...c.channels, ...c.categories, ...c.roles, ...c.members, ...c.webhooks]) named.name = legible(named.name);
-  for (const channel of c.channels) channel.topic = legible(channel.topic);
-  for (const member of c.members) member.nickname = legible(member.nickname);
-  for (const ban of c.bans) if (ban.name) ban.name = legible(ban.name);
+  const view = cleaned(readable(JSON.parse(session.view(Date.now())) as View));
   learnBlocked(view);
   return view;
 }
@@ -9110,7 +9122,7 @@ function newAccount(
   let setup: string | undefined;
   let hosted: [string, SavedServer] | null = null;
   if ("claimToken" in admission) {
-    const code = b64(crypto.getRandomValues(new Uint8Array(16)));
+    const code = new_invite_code();
     const found = { name: communityName || "My community", inviteCode: code };
     intent = { found: { claimToken: admission.claimToken, ...found } };
     setup = JSON.stringify({ found });
@@ -9842,6 +9854,65 @@ function reading(request: { conversation?: string; channel: number }): Reading |
 /// it: what a first visit shows doesn't wait for a megabyte to arrive.
 const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen"]);
 
+/// The shown community's invites, each with its link where this device made
+/// it. Links that no longer work are forgotten.
+function invitesOf(c: Conn): Invite[] {
+  const list = JSON.parse(engineOf(c)!.invites(Date.now())) as Omit<Invite, "link">[];
+  const kept = keptOf(c);
+  const links: Record<string, string> = { ...kept?.links };
+  const standing = kept?.inviteLink;
+  const invites = list.map((i) => ({ ...i, link: links[i.id] ?? null }));
+  if (standing) {
+    const id = invite_id(new URL(standing).hash.slice(1).split(".")[0]);
+    for (const i of invites) if (i.id === id) i.link = standing;
+  }
+  const over = invites.filter((i) => i.state !== "open" && links[i.id]);
+  if (kept && over.length > 0) {
+    for (const i of over) delete links[i.id];
+    kept.links = links;
+    void persist();
+  }
+  return invites;
+}
+
+/// What removing someone from `c`'s community is done with (removal.ts).
+function handsOn(c: Conn): Hands {
+  let failures = c.screen.failures;
+  return {
+    view: () => c.screen.view,
+    invites: () => invitesOf(c),
+    keysOf: (member) => engineOf(c)!.keys_of(member),
+    act(action) {
+      const before = c.screen.failures;
+      engineOf(c)!.act(JSON.stringify(action), Date.now());
+      flush(c);
+      if (c.screen.failures === before) return;
+      failures += c.screen.failures - before;
+      throw new Problem(c.screen.notice ?? "The change couldn't be made.");
+    },
+    async settled() {
+      // As long as answers come; a server gone quiet isn't waited for.
+      const left = () => engineOf(c)?.changes_waiting() ?? 0;
+      let before = Infinity;
+      for (let quiet = 0; quiet < 100 && left() > 0; quiet += 1) {
+        if (left() < before) quiet = 0;
+        before = left();
+        await new Promise((done) => setTimeout(done, 100));
+      }
+      push();
+      const refused = c.screen.failures === failures ? null : c.screen.notice;
+      failures = c.screen.failures;
+      return { refused, waiting: left() > 0 };
+    },
+    async page(channel, before) {
+      const place = placeOf(c.host, c);
+      if (place) return history!.earlier(place, channel, before, 500);
+      const held = (c.screen.messages[channel] ?? []).filter((m) => m.id < before);
+      return { messages: held, more: false };
+    },
+  };
+}
+
 async function serve(request: Request): Promise<unknown> {
   if (!BEFORE_ENGINE.has(request.op)) await ready;
   switch (request.op) {
@@ -9990,7 +10061,7 @@ async function serve(request: Request): Promise<unknown> {
         const sealed = names && preview.sealed_name;
         if (sealed) await ready;
         const opened = sealed ? open_community_name(names, preview.sealed_name!) : undefined;
-        return { name: opened ?? preview.name, member_count: preview.member_count };
+        return { name: thingName(opened ?? preview.name), member_count: preview.member_count };
       };
       try {
         return await ask(host);
@@ -10644,11 +10715,12 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "act": {
       const c = shown();
+      const { failures } = c.screen;
       c.screen.notice = null;
       engineOf(c)!.act(JSON.stringify(request.action), Date.now());
       flush(c);
       push();
-      return null;
+      return c.screen.failures === failures;
     }
     case "report": {
       const c = shown();
@@ -10677,11 +10749,7 @@ async function serve(request: Request): Promise<unknown> {
       c.screen.notice = null;
       let code: string | null = null;
       try {
-        // Where servers keep copies, a join proves the code rather than
-        // revealing it to them; the log already holds what apps before
-        // 0.3.0 refuse, so this needs no flag.
-        const keyed = (c.screen.view?.community?.replicaServers.length ?? 0) > 0;
-        code = engineOf(c)!.create_invite(request.hours, request.maxUses, Date.now(), keyed);
+        code = engineOf(c)!.create_invite(request.hours, request.maxUses, Date.now());
       } catch {
         // Refused: the engine says why in a failed event, handled below.
       }
@@ -10694,10 +10762,45 @@ async function serve(request: Request): Promise<unknown> {
       const link = at
         ? `${originOf(at.host)}/invite#${code}.${root ?? ""}.${at.space}`
         : `${originOf(c.host)}/invite#${code}${root ? `.${root}` : ""}`;
-      return withNames(link, c.screen.view);
+      const named = withNames(link, c.screen.view);
+      const kept = keptOf(c);
+      if (kept) {
+        kept.links = { ...kept.links, [invite_id(code)]: named };
+        void persist();
+      }
+      return named;
     }
-    case "audit":
-      return JSON.parse(engineOf(shown())!.audit()) as unknown;
+    case "invites":
+      return invitesOf(shown());
+    case "recentOf":
+      return recentOf(handsOn(shown()), request.member, Math.floor(Date.now() / 1000));
+    case "remove": {
+      const c = shown();
+      c.screen.notice = null;
+      const removed = await remove(handsOn(c), request.removal);
+      c.screen.notice = removed.problem;
+      push();
+      return removed;
+    }
+    case "viewAs":
+      return JSON.parse(engineOf(shown())!.view_as(request.role)) as RoleSees;
+    case "audit": {
+      const engine = engineOf(shown())!;
+      const page = JSON.parse(engine.audit_log(request.person, request.kind, request.limit)) as AuditPage;
+      const name = (id: string) => nameOf(engine, id);
+      page.entries = page.entries.map((e) => ({
+        ...e,
+        removed: e.removed && { id: e.removed as unknown as string, name: name(e.removed as unknown as string) },
+        authorName: name(e.author),
+        reason: e.reason && visible(e.reason),
+        parts: e.parts.map((p) => {
+          if (typeof p === "string") return p;
+          if ("member" in p) return { ...p, name: name(p.member) };
+          return "name" in p ? { name: visible(p.name) } : p;
+        }),
+      }));
+      return page;
+    }
     case "signInPasskeyStart": {
       const started = await api<{ ceremony: string; options: unknown }>("/v1/account/passkey/login/start", {});
       signInCeremony = started.ceremony;

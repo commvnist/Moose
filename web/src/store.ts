@@ -37,6 +37,9 @@ export interface SavedServer {
   intent: string | null;
   /// A link that invites people, when this device made one.
   inviteLink: string | null;
+  /// The other links this device made, by their invite's id, while they
+  /// work: the log holds no link itself.
+  links?: Record<string, string>;
   /// Epoch keys this browser held before a key change (from
   /// `Session.epoch_keys`), for every session made from `intent`, until
   /// that intent is done with.

@@ -170,6 +170,8 @@ export type Request =
   /// only for the image types shown inline. `where` is the server's host,
   /// or the conversation's key.
   | { op: "openFile"; where: string; channel: number; message: number; index: number }
+  /// Answers whether this device found nothing against it; the server may
+  /// still refuse it.
   | { op: "act"; action: Action }
   /// Reports a message of the shown community to its moderators: answers
   /// how many moderators it reached.
@@ -177,7 +179,18 @@ export type Request =
   | { op: "fetchReports" }
   | { op: "closeReport"; id: number }
   | { op: "createInvite"; hours: number; maxUses: number }
-  | { op: "audit" }
+  /// The shown community's invites, newest first: Invite[].
+  | { op: "invites" }
+  /// How many messages of `member` this account could delete, by age:
+  /// RecentMessages.
+  | { op: "recentOf"; member: string }
+  /// Removes or bans someone, and what was picked of what they leave.
+  /// Answers with a `Removed`; what isn't done after the removal itself is
+  /// said on the screen too.
+  | { op: "remove"; removal: Removal }
+  /// Answers an `AuditPage`: the newest `limit` entries, of one kind and
+  /// done by or to one person where those are given.
+  | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
   | { op: "recoverySaved" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
@@ -197,6 +210,8 @@ export type Request =
     }
   /// The test call is done with on the server shown.
   | { op: "callChecked" }
+  /// What someone with `role` and no other may do in each channel: `RoleSees`.
+  | { op: "viewAs"; role: number }
   /** Signs this browser in to an existing account by passkey (the page
    * runs the passkey prompt between start and finish) or by password. */
   | { op: "signInPasskeyStart" }
@@ -399,12 +414,15 @@ export type Action =
       mentionable?: boolean;
     }
   | { kind: "deleteRole"; role: number }
+  | { kind: "moveRole"; role: number; position: number }
   | { kind: "setMemberRoles"; member: string; roles: number[] }
   | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
-  | { kind: "kick"; member: string }
+  | { kind: "kick"; member: string; reason?: string }
   | { kind: "ban"; member: string; reason?: string }
   | { kind: "unban"; member: string }
-  | { kind: "timeout"; member: string; until: number }
+  | { kind: "timeout"; member: string; until: number; reason?: string }
+  /// `invite`: its id.
+  | { kind: "revokeInvite"; invite: string }
   | { kind: "setNickname"; member: string; nickname: string }
   | { kind: "rename"; name: string }
   | { kind: "setVerification"; level: Verification }
@@ -437,6 +455,62 @@ export interface AutomodRule {
   exemptChannels: number[];
 }
 
+/// An invite, as the log has it.
+export interface Invite {
+  id: string;
+  /// Hex; `makerName` as the log names them, once known.
+  maker: string;
+  makerName: string | null;
+  /// Unix seconds.
+  made: number | null;
+  /// 0: never.
+  expiresAt: number;
+  /// 0: any number.
+  maxUses: number;
+  /// Whether someone can join by it, or why not: "banned" is its maker.
+  state: "open" | "cancelled" | "banned" | "used" | "expired";
+  /// Made by an older version: who joined by it left its code in the log,
+  /// for every member to read.
+  revealing: boolean;
+  /// The only person it is for, hex.
+  invitee: string | null;
+  /// Who came by it, oldest first.
+  joined: { member: string; name: string | null; at: number }[];
+  /// The link itself, where this device made it: no other holds it.
+  link: string | null;
+}
+
+/// Messages of someone this account could delete, by age.
+export interface RecentMessages {
+  hour: number;
+  day: number;
+  week: number;
+}
+
+/// What removing someone does.
+export interface Removal {
+  member: string;
+  /// Else they may come back by another invite.
+  ban: boolean;
+  reason?: string;
+  /// Cancels the invite links they made.
+  invites: boolean;
+  /// Cancels the links they came in by.
+  cameBy: boolean;
+  /// Deletes the webhooks whose URL they made.
+  webhooks: boolean;
+  /// Deletes what they sent since then, Unix seconds.
+  since: number | null;
+}
+
+/// What came of a `Removal` once they were out.
+export interface Removed {
+  /// Messages known to be deleted.
+  deleted: number;
+  /// What isn't done, or not known to be, and why; null once all is.
+  problem: string | null;
+}
+
 /// Why a message is reported.
 export type ReportReason = "spam" | "harassment" | "harmful" | "other";
 
@@ -460,6 +534,12 @@ export interface Report {
   /// `ref`.
   edits: { id: number; ref: string } | null;
   problem: string | null;
+  /// When it was closed, Unix seconds, and by whom; null while open.
+  closedAt: number | null;
+  closedBy: string | null;
+  /// As the log names them, also once they left.
+  senderName: string | null;
+  closedByName: string | null;
 }
 
 export interface ChannelGrant {
@@ -488,6 +568,8 @@ export interface Webhook {
   relayBot: string | null;
   /// SHA-256 of its URL's token, base64url.
   tokenHash: string;
+  /// Who made its present URL, hex: they know it.
+  maker: string;
 }
 
 export type Reply =
@@ -549,6 +631,36 @@ export interface Role {
   mentionable: boolean;
 }
 
+/// What an entry of the audit log did, in the order it reads.
+export type AuditPart =
+  | string
+  | { name: string }
+  | { member: string; name: string | null }
+  | { permissions: number }
+  | { until: number }
+  | { seconds: number };
+
+export type AuditKind = "people" | "channels" | "roles" | "messages" | "community" | "devices";
+
+export interface AuditLine {
+  sequence: number;
+  author: string;
+  authorName: string | null;
+  /// Unix seconds.
+  time: number;
+  kind: AuditKind;
+  parts: AuditPart[];
+  /// Whom it removed without banning them: the key they have now.
+  removed: { id: string; name: string | null } | null;
+  reason: string | null;
+}
+
+export interface AuditPage {
+  entries: AuditLine[];
+  more: boolean;
+}
+
+/// What the app itself looks up in the log.
 export interface AuditEntry {
   sequence: number;
   author: string;
@@ -568,6 +680,8 @@ export interface Category {
 export interface Member {
   /// The key the member takes part under, hex: a member key or the identity.
   id: string;
+  /// The keys they had before it, hex: what they sent then keeps those.
+  earlier?: string[];
   /// The identity behind it, hex: `id` itself unless `memberKey`, where it
   /// is the identity the member's profile names, once one was received.
   identity: string;
@@ -577,6 +691,8 @@ export interface Member {
   name: string;
   address: string;
   nickname: string;
+  /// Another member's name looks like this one's, so both show their address.
+  alike?: boolean;
   owner: boolean;
   roles: number[];
   timeoutUntil: number;
@@ -601,6 +717,8 @@ export type Former = Pick<Member, "identity" | "address" | "name" | "nickname">;
 export function conversationChannel(view: View | null): Channel | null {
   return view?.community?.channels.find((c) => c.kind === "text" && (c.canView || view.removed)) ?? null;
 }
+
+export type RoleSees = { channel: number; permissions: number }[];
 
 export interface View {
   me: string;
@@ -638,8 +756,6 @@ export interface View {
     revealingInvites: number;
     /// This member's permissions across the community.
     permissions: number;
-    /// `channel`: one overwrites can change.
-    permissionNames: { value: number; name: string; channel: boolean }[];
     webhooks: Webhook[];
   } | null;
 }
@@ -922,6 +1038,8 @@ export interface Screen {
   failures: number;
   /// Open reports for this moderator, newest first; null until fetched.
   reports: Report[] | null;
+  /// Those closed, newest first, until 30 days after they were filed.
+  closedReports: Report[];
   /// Home is shown in place of a server.
   atHome: boolean;
   /// People this account verified, and the key changes of friends and

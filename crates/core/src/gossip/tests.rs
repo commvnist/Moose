@@ -231,6 +231,7 @@ fn entries_the_server_withholds_are_taken_from_the_member_and_resubmitted() {
         &owner,
         Change::Kick(pb::Kick {
             member: bob.id().to_vec(),
+            ..Default::default()
         }),
     );
     let head = log.rename(&owner, "C");

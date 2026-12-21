@@ -1716,6 +1716,7 @@ async fn a_kicked_member_reads_nothing_sent_after() {
             &owner.identity,
             Change::Kick(pb::Kick {
                 member: alice.id().to_vec(),
+                ..Default::default()
             }),
         )
         .await;
@@ -3546,7 +3547,13 @@ async fn take_out(
 ) -> u64 {
     let id = member.id().to_vec();
     let (by, change) = match gone {
-        Gone::Kicked => (owner, Change::Kick(pb::Kick { member: id.clone() })),
+        Gone::Kicked => (
+            owner,
+            Change::Kick(pb::Kick {
+                member: id.clone(),
+                ..Default::default()
+            }),
+        ),
         Gone::Banned => (
             owner,
             Change::Ban(pb::Ban {
@@ -4683,7 +4690,13 @@ async fn nobody_is_named_for_adding_a_returned_members_device_anew() {
         } else {
             let mut raw = Client::login(&server, &owner).await.0;
             let member = bob.id().to_vec();
-            let kick = raw.entry(&owner.identity, Change::Kick(pb::Kick { member }));
+            let kick = raw.entry(
+                &owner.identity,
+                Change::Kick(pb::Kick {
+                    member,
+                    ..Default::default()
+                }),
+            );
             let kick = kick.await;
             raw.submit(kick).await.unwrap();
         }
@@ -4836,6 +4849,7 @@ async fn a_member_manages_the_community_as_far_as_their_permissions_reach() {
     owner_peer.engine.change(
         Change::Kick(pb::Kick {
             member: bob.to_vec(),
+            ..Default::default()
         }),
         now,
     );
@@ -4902,6 +4916,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
             &owner.identity,
             Change::Kick(pb::Kick {
                 member: bob.to_vec(),
+                ..Default::default()
             }),
         )
         .await;
@@ -6726,6 +6741,7 @@ async fn a_move_signed_by_anyone_but_a_member_is_followed_by_no_one() {
     let now = owner_peer.clock();
     let kick = Change::Kick(pb::Kick {
         member: bob.id().to_vec(),
+        ..Default::default()
     });
     assert!(owner_peer.in_space(space).change(kick, now));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -7388,10 +7404,8 @@ fn invites_and_joins(entries: &[Signed]) -> (Vec<pb::CreateInvite>, Vec<pb::Join
 }
 
 #[tokio::test]
-async fn an_app_writes_invites_and_joins_that_released_apps_replay_whatever_its_codes_form() {
-    // Released apps refuse an invite with a code key and a Join proving
-    // a code, so the app writes neither, even given a code of the form
-    // made for code keys.
+async fn an_app_proves_an_invites_code_and_never_writes_it_into_the_log() {
+    // Any member reads the log, and could hand on a code found there.
     let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
     let owner = Person::new();
     let code = comvoip_core::community::new_invite_code();
@@ -7425,8 +7439,10 @@ async fn an_app_writes_invites_and_joins_that_released_apps_replay_whatever_its_
         .unwrap();
     let (invites, joins) = invites_and_joins(&entries);
     assert_eq!((invites.len(), joins.len()), (1, 1));
-    assert!(invites[0].code_key.is_empty());
-    assert!(joins[0].code_proof.is_empty() && joins[0].invite_code == code);
+    assert!(!invites[0].code_key.is_empty());
+    assert!(joins[0].invite_code.is_empty() && !joins[0].code_proof.is_empty());
+    let holds = |e: &pb::Signed| e.body.windows(code.len()).any(|w| w == code);
+    assert!(!entries.iter().any(holds));
 }
 
 #[tokio::test]
@@ -7700,20 +7716,21 @@ async fn a_pin_change_queued_when_the_connection_drops_is_sent_on_the_next() {
 
 #[tokio::test]
 async fn a_report_reaches_the_moderator_who_sees_the_message_as_its_author_sent_it() {
-    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
-    owner_peer.send(general, "buy cheap watches").await;
-    let text = alongside(&mut owner_peer, bob_peer.text(general, "buy cheap watches")).await;
+    let (_server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.send(general, "buy cheap watches").await;
+    let text = alongside(&mut bob_peer, owner_peer.text(general, "buy cheap watches")).await;
 
-    bob_peer.engine.report(
+    let now = owner_peer.clock();
+    owner_peer.engine.report(
         general,
         text.id,
         pb::ReportReason::Spam,
         "posted everywhere",
-        bob_peer.clock(),
+        now,
     );
     let reported = alongside(
-        &mut owner_peer,
-        bob_peer.until(|e| matches!(e, Event::Reported { .. })),
+        &mut bob_peer,
+        owner_peer.until(|e| matches!(e, Event::Reported { .. })),
     )
     .await;
     assert_eq!(
@@ -7741,14 +7758,14 @@ async fn a_report_reaches_the_moderator_who_sees_the_message_as_its_author_sent_
     let shown = report.reported.as_ref().unwrap();
     assert_eq!(
         (shown.sender, shown.text.as_str()),
-        (owner.id(), "buy cheap watches")
+        (bob_peer.engine.identity(), "buy cheap watches")
     );
 
     owner_peer
         .engine
         .close_report(report.id, owner_peer.clock());
     owner_peer
-        .until(|e| matches!(e, Event::Reports(r) if r.is_empty()))
+        .until(|e| matches!(e, Event::Reports(r) if r.iter().any(|r| r.closed.is_some())))
         .await;
 }
 
@@ -8034,6 +8051,7 @@ async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
 
     let kick = Change::Kick(pb::Kick {
         member: bot.id().to_vec(),
+        ..Default::default()
     });
     assert!(owner_peer.engine.change(kick, now));
     owner_peer.run_for(Duration::from_millis(500)).await;
@@ -8260,6 +8278,37 @@ async fn a_webhook_post_shows_once_when_two_member_apps_may_relay_it() {
             .count()
     };
     assert_eq!((again(&owner_peer), again(&alice_peer)), (0, 0));
+}
+
+/// Whoever made a webhook knows its URL: it stops with their ban, also
+/// where the one banning may not delete webhooks, and starts again for
+/// whoever gives it a new one.
+#[tokio::test]
+async fn a_webhook_takes_no_posts_while_its_maker_is_banned() {
+    use sha2::Digest;
+    let (server, owner, owner_peer, general) = set_up_with_bots().await;
+    drop(owner_peer);
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let mallory = Person::new();
+    let (mut theirs, _) = Client::login(&server, &mallory).await;
+    submitted(&mut theirs, &mallory, join(&mallory, b"welcome")).await;
+    let manage = comvoip_core::permissions::Permissions::MANAGE_CHANNELS.0;
+    given_role(&mut admin, &owner, &mallory, manage).await;
+    let hook = submitted(&mut theirs, &mallory, create_webhook(general, b"theirs")).await;
+    let post = r#"{"content":"hi"}"#;
+    assert_eq!(post_hook(&server, hook, b"theirs", post).await, 204);
+    let ban = Change::Ban(pb::Ban {
+        member: mallory.id().to_vec(),
+        ..Default::default()
+    });
+    submitted(&mut admin, &owner, ban).await;
+    assert_eq!(post_hook(&server, hook, b"theirs", post).await, 404);
+    let rotate = Change::RotateWebhook(pb::RotateWebhook {
+        webhook: hook,
+        token_hash: sha2::Sha256::digest(b"new").to_vec(),
+    });
+    submitted(&mut admin, &owner, rotate).await;
+    assert_eq!(post_hook(&server, hook, b"new", post).await, 204);
 }
 
 #[tokio::test]
@@ -9676,22 +9725,19 @@ async fn a_text_waiting_for_tokens_is_saved_before_anything_is_sent_for_it() {
 
 #[tokio::test]
 async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelope() {
-    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
-    owner_peer.engine.set_sealed_sending(true);
-    owner_peer.send(general, "sealed spam").await;
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.engine.set_sealed_sending(true);
+    bob_peer.send(general, "sealed spam").await;
     assert_eq!(sealed_texts(&server).await, 1);
-    let text = alongside(&mut owner_peer, bob_peer.text(general, "sealed spam")).await;
+    let text = alongside(&mut bob_peer, owner_peer.text(general, "sealed spam")).await;
 
-    bob_peer.engine.report(
-        general,
-        text.id,
-        pb::ReportReason::Spam,
-        "",
-        bob_peer.clock(),
-    );
+    let now = owner_peer.clock();
+    owner_peer
+        .engine
+        .report(general, text.id, pb::ReportReason::Spam, "", now);
     alongside(
-        &mut owner_peer,
-        bob_peer.until(|e| matches!(e, Event::Reported { .. })),
+        &mut bob_peer,
+        owner_peer.until(|e| matches!(e, Event::Reported { .. })),
     )
     .await;
     let Event::Reports(reports) = owner_peer
@@ -9707,8 +9753,92 @@ async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelop
     let shown = report.reported.as_ref().unwrap();
     assert_eq!(
         (shown.sender, shown.text.as_str()),
-        (owner.id(), "sealed spam")
+        (bob_peer.engine.identity(), "sealed spam")
     );
+}
+
+/// Submits `change` by `who` and returns its sequence.
+async fn submitted(client: &mut Client, who: &Person, change: Change) -> u64 {
+    let entry = client.entry(&who.identity, change).await;
+    client.submit(entry).await.unwrap().sequence
+}
+
+/// Gives `member` a role with `permissions`; returns the entry's sequence.
+async fn given_role(admin: &mut Client, owner: &Person, member: &Person, permissions: u64) -> u64 {
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "Helpers".into(),
+        permissions,
+        ..Default::default()
+    });
+    let role = submitted(admin, owner, role).await;
+    let give = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: member.id().to_vec(),
+        roles: vec![role],
+    });
+    submitted(admin, owner, give).await
+}
+
+/// Of a message sent sealed only the apps know who wrote it. A moderator
+/// who wrote one and changed keys since gets no copy of its report, and
+/// doesn't see one an older app sealed to them all the same.
+#[tokio::test]
+async fn a_moderator_who_changed_keys_doesnt_see_the_report_of_their_own_message() {
+    use comvoip_core::permissions::Permissions;
+    use comvoip_core::report;
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let manage = Permissions::MANAGE_MESSAGES.0;
+    let given = given_role(&mut admin, &owner, &alice, manage).await;
+    alongside(&mut owner_peer, alice_peer.at_head(given)).await;
+    alice_peer.engine.set_sealed_sending(true);
+    alice_peer.send(general, "sealed spam").await;
+    let text = alongside(&mut alice_peer, owner_peer.text(general, "sealed spam")).await;
+    assert_eq!(sealed_texts(&server).await, 1);
+
+    let (keys, statement) = changed_keys(&alice);
+    let (device, seal) = report::verify_report_key(&report::report_key(&keys.device)).unwrap();
+    let new = keys.identity.public();
+    let mut alice_peer = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    // Until her new device has given the server its report key too.
+    let settled = alice_peer.run_for(Duration::from_secs(4));
+    alongside(&mut owner_peer, settled).await;
+    assert!(owner_peer.engine.community().unwrap().is_member(&new));
+
+    let now = owner_peer.clock();
+    owner_peer
+        .engine
+        .report(general, text.id, pb::ReportReason::Spam, "", now);
+    let reported = owner_peer.until(|e| matches!(e, Event::Reported { .. }));
+    alongside(&mut alice_peer, reported).await;
+    let copies: Vec<(i64, i64, Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT space, report, device, sealed FROM report_copies")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    let [(space, id, to, sealed)] = copies.as_slice() else {
+        panic!("one copy expected, got {}", copies.len())
+    };
+    assert_eq!(*to, owner.device.public().to_vec());
+
+    let body = report::open(&owner.device, sealed).unwrap();
+    sqlx::query(
+        "INSERT INTO report_copies (space, report, device, sealed) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(space)
+    .bind(id)
+    .bind(device.to_vec())
+    .bind(report::seal(&seal, &body))
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    alice_peer.events.clear();
+    alice_peer.engine.fetch_reports(true);
+    let listed = alice_peer.until(|e| matches!(e, Event::Reports(_)));
+    let listed = alongside(&mut owner_peer, listed).await;
+    assert_eq!(listed, Event::Reports(vec![]));
 }
 
 #[tokio::test]
@@ -10667,7 +10797,13 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     let mut raw = Client::login(&server, &owner).await.0;
     let member = cleo.id().to_vec();
     let kick = raw
-        .entry(&owner.identity, Change::Kick(pb::Kick { member }))
+        .entry(
+            &owner.identity,
+            Change::Kick(pb::Kick {
+                member,
+                ..Default::default()
+            }),
+        )
         .await;
     raw.submit(kick).await.unwrap();
     together(&mut [&mut a], 2).await;
@@ -11566,4 +11702,39 @@ async fn a_text_deleted_on_one_device_is_not_kept_to_send_again_on_another() {
     );
     alongside(&mut phone, laptop.until(|e| deletes(e, &text))).await;
     assert_eq!(kept(&laptop), 0);
+}
+
+#[tokio::test]
+async fn a_member_let_back_into_a_channel_reads_what_was_said_meanwhile() {
+    let (server, owner, mut owner_peer, mut bob_peer, _) = with_bob().await;
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let create = Change::CreateChannel(pb::CreateChannel {
+        name: "plans".into(),
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, create).await;
+    let plans = admin.submit(entry).await.unwrap().sequence;
+    tokio::join!(owner_peer.ready(plans), bob_peer.ready(plans));
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let everyone = comvoip_core::community::EVERYONE;
+    let bob = bob_peer.engine.identity().to_vec();
+    let overwrite = |subject, allow, deny| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(plans)),
+            subject: Some(subject),
+            allow,
+            deny,
+        })
+    };
+    let hide = overwrite(pb::set_overwrite::Subject::Role(everyone), 0, view);
+    let entry = admin.entry(&owner.identity, hide).await;
+    let hidden = admin.submit(entry).await.unwrap().sequence;
+    alongside(&mut bob_peer, owner_peer.at_head(hidden)).await;
+    alongside(&mut bob_peer, owner_peer.send(plans, "without bob")).await;
+
+    let show = overwrite(pb::set_overwrite::Subject::Member(bob), view, 0);
+    let entry = admin.entry(&owner.identity, show).await;
+    admin.submit(entry).await.unwrap();
+    let got = alongside(&mut owner_peer, bob_peer.text(plans, "without bob")).await;
+    assert!(got.history);
 }

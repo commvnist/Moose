@@ -1176,7 +1176,7 @@ button.primary.danger {
 /* Two short fields side by side, equally wide. */
 .field-pair {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-12);
 }
 
@@ -1476,6 +1476,28 @@ label.toggle > span:not(.role-tag) {
   padding-right: var(--space-16);
 }
 
+.view-as li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--space-12);
+  padding: var(--space-4) 0;
+}
+
+/* Its two buttons go under its words where those would be squeezed. */
+.role-order .setting:has(> .row) > span {
+  flex: 1 1 18rem;
+}
+
+.view-as span {
+  flex: 1 0 45%;
+  overflow-wrap: anywhere;
+}
+
+.view-as small {
+  text-align: end;
+}
+
 /* The roles' column is too narrow for a button beside anything. */
 .dialog .role-list .add :is(.row, .actions) > button {
   flex: 1 1 0;
@@ -1501,20 +1523,6 @@ label.toggle > span:not(.role-tag) {
   .add > .row > span:empty {
     display: none;
   }
-}
-
-.subjects {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.subject {
-  width: 100%;
-  justify-content: flex-start;
-  text-align: left;
-  margin-top: var(--space-8);
-  font-weight: var(--strong);
 }
 
 .tristate {
@@ -1607,11 +1615,7 @@ label.toggle > span:not(.role-tag) {
 }
 
 .audit li {
-  display: flex;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-  align-items: baseline;
-  padding: var(--space-4) 0;
+  padding: var(--space-8) 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -1619,8 +1623,12 @@ label.toggle > span:not(.role-tag) {
   border-bottom: none;
 }
 
+.audit p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .audit time {
-  margin-left: auto;
   font-size: var(--text-xs);
   line-height: var(--line-xs);
 }
@@ -1918,6 +1926,24 @@ ul.reports {
   gap: var(--space-16);
 }
 
+blockquote.reported button.link {
+  padding: 0;
+  min-height: 0;
+  color: inherit;
+}
+
+/* One line each: who, and what it said. */
+.closed-reports {
+  gap: var(--space-12);
+}
+
+.closed-reports p {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Four buttons: two by two where they don't fit one line. */
 @media (max-width: 43.75em) {
   .report .actions > button {
@@ -1928,6 +1954,26 @@ ul.reports {
 .report + .report {
   padding-top: var(--space-16);
   border-top: 1px solid var(--line);
+}
+
+/* What is said under a name in a list. */
+.line {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.links {
+  gap: var(--space-12);
+}
+
+.links > li + li {
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--line);
+}
+
+button.link.start {
+  align-self: start;
+  padding-inline: 0;
 }
 
 .narrow-only {

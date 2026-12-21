@@ -290,6 +290,59 @@ async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
 }
 
 #[tokio::test]
+async fn a_banned_persons_invite_lets_nobody_in_even_dated_back_and_vouched_for() {
+    let (server, owner, mut owner_client) = founded().await;
+    let root = entry_hash(&owner_client.entries().await.unwrap()[0]).to_vec();
+    let mallory = Person::new();
+    let entry = owner_client.entry(&owner.identity, invite(b"first")).await;
+    owner_client.submit(entry).await.unwrap();
+    let (mut mallory_client, _) = Client::login(&server, &mallory).await;
+    let entry = mallory_client
+        .entry(&mallory.identity, join(&mallory, b"first"))
+        .await;
+    mallory_client.submit(entry).await.unwrap();
+    let entry = mallory_client
+        .entry(&mallory.identity, invite(b"left behind"))
+        .await;
+    mallory_client.submit(entry).await.unwrap();
+    let ban = Change::Ban(pb::Ban {
+        member: mallory.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = owner_client.entry(&owner.identity, ban).await;
+    owner_client.submit(entry).await.unwrap();
+
+    // They come back under a new identity, by the invite they made.
+    let again = Person::new();
+    let (mut again_client, _) = Client::login(&server, &again).await;
+    let entry = again_client
+        .entry(&again.identity, join(&again, b"left behind"))
+        .await;
+    assert_eq!(
+        code(&again_client.submit(entry.clone()).await.unwrap_err()),
+        ErrorCode::EntryRefused
+    );
+    // A vouch by a member who may not ban doesn't let them in either.
+    let helper = Person::new();
+    let made = owner_client.entry(&owner.identity, invite(b"helper")).await;
+    owner_client.submit(made).await.unwrap();
+    let (mut helper_client, _) = Client::login(&server, &helper).await;
+    let joining = helper_client
+        .entry(&helper.identity, join(&helper, b"helper"))
+        .await;
+    helper_client.submit(joining).await.unwrap();
+    let dated_back = again_client
+        .entry(&again.identity, join(&again, b"left behind"))
+        .await;
+    let sequence = owner_client.head().await.sequence + 1;
+    let relay = vouch(&helper, &root, sequence, &entry_hash(&dated_back));
+    assert_eq!(
+        code(&helper_client.relay(dated_back, relay).await.unwrap_err()),
+        ErrorCode::EntryRefused
+    );
+}
+
+#[tokio::test]
 async fn a_member_attests_only_a_head_this_server_holds() {
     let (server, owner, mut owner_client) = founded().await;
     let entries = owner_client.entries().await.unwrap();
@@ -1398,6 +1451,7 @@ async fn a_class_behind_one_address_joins_and_stays_connected() {
     let (person, client) = class.pop().unwrap();
     let kick = Change::Kick(pb::Kick {
         member: person.id().to_vec(),
+        ..Default::default()
     });
     let entry = admin.entry(&owner.identity, kick).await;
     let sequence = admin.submit(entry).await.unwrap().sequence;

@@ -19,6 +19,7 @@ import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
 import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
+import { visible } from "./clean";
 import { useTitle } from "./title";
 import { APP } from "./name";
 import { passwordProblem } from "./password";
@@ -48,7 +49,6 @@ import {
   CommunitySettings,
   CreateCategory,
   CreateChannel,
-  InviteDialog,
   MemberCard,
   RoleTag,
   act,
@@ -82,7 +82,11 @@ import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from 
 import { FriendSetting } from "./Befriend";
 import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
+import { InviteDialog } from "./Invites";
 import { SetupCard } from "./Setup";
+import { RemoveDialog, deleting } from "./Moderate";
+import { ReportDialog, ReportsDialog } from "./Reports";
+import { WaitingDialog, waitingIn } from "./Waiting";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { P } from "./permissions";
 import { plain } from "./markdown";
@@ -108,8 +112,6 @@ import type {
   Admission,
   Badge,
   Channel,
-  Report,
-  ReportReason,
   ChatMessage,
   Contacts,
   ConversationCall,
@@ -1620,9 +1622,11 @@ type Open =
   | { dialog: "category"; id: number }
   | { dialog: "channel"; id: number }
   | { dialog: "member"; id: string }
+  | { dialog: "remove"; id: string; name: string }
   | { dialog: "members" }
   | { dialog: "search" }
   | { dialog: "reports" }
+  | { dialog: "waiting" }
   | { dialog: "report"; message: ChatMessage; name: string }
   | null;
 
@@ -1783,6 +1787,8 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const mutedChannel = (id: number) => (screen.places[channelPlace(screen.host, id)]?.muted ?? null) !== null;
   const close = () => setOpen(null);
   openReport = (message, name) => setOpen({ dialog: "report", message, name });
+  const approves = community.verification === "approval" && can(community.permissions, P.timeoutMembers);
+  const waiting = approves ? waitingIn(community).length : 0;
   const banners = (
     <>
       <ConnectionBanner connection={screen.connection} />
@@ -1799,7 +1805,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             <SettingsIcon size={16} />
           </button>
         </header>
-        {(can(community.permissions, P.createInvite) || community.moderates) && (
+        {(can(community.permissions, P.createInvite) || approves || community.moderates) && (
           <ul className="sidebar-actions">
             {can(community.permissions, P.createInvite) && (
               <li className="channel-row">
@@ -1808,6 +1814,22 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                     <UsersIcon size={16} />
                   </span>
                   <span className="channel-name">Invite people</span>
+                </button>
+              </li>
+            )}
+            {approves && (
+              <li className="channel-row">
+                <button className={waiting ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "waiting" })}>
+                  <span className="sigil" aria-hidden="true">
+                    <ShieldCheckIcon size={16} />
+                  </span>
+                  <span className="channel-name">New members</span>
+                  {waiting > 0 && (
+                    <>
+                      <span className="visually-hidden">{` (${waiting} waiting)`}</span>
+                      <Count n={waiting} />
+                    </>
+                  )}
                 </button>
               </li>
             )}
@@ -1929,7 +1951,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             </section>
           ))}
         </nav>
-        <SetupCard screen={screen} />
+        <SetupCard screen={screen} onInvite={can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined} />
         <CallBar />
         <Me screen={screen} members={members} />
       </aside>
@@ -2021,10 +2043,12 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         <ReportsDialog
           screen={screen}
           community={community}
-          members={members}
           onMember={(id) => setOpen({ dialog: "member", id })}
           onClose={close}
         />
+      )}
+      {open?.dialog === "waiting" && (
+        <WaitingDialog screen={screen} community={community} onMember={(id) => setOpen({ dialog: "member", id })} onClose={close} />
       )}
       {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
       {open?.dialog === "createChannel" && (
@@ -2050,6 +2074,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               screen={screen}
               community={community}
               member={m}
+              onRemove={() => setOpen({ dialog: "remove", id: m.id, name: m.nickname || m.name })}
               onClose={close}
               profile={<MemberProfile member={m} />}
               first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
@@ -2057,6 +2082,17 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             />
           ) : null;
         })()}
+      {open?.dialog === "remove" && (
+        <RemoveDialog
+          client={client}
+          screen={screen}
+          community={community}
+          member={open}
+          name={open.name}
+          onClose={close}
+          onCancel={() => setOpen(members.has(open.id) ? { dialog: "member", id: open.id } : null)}
+        />
+      )}
     </div>
   );
 }
@@ -2144,7 +2180,8 @@ function MemberName({ member }: { member: Member }) {
   return (
     <span className="member-text">
       <span className="member-name">{label(member)}</span>
-      {status && <small className="member-status">{status}</small>}
+      {member.alike && <small className="member-status">{member.address}</small>}
+      {status && <small className="member-status">{visible(status)}</small>}
     </span>
   );
 }
@@ -3381,7 +3418,7 @@ function Conversation({
                     : channel.canSend
                       ? `Message ${here}`
                       : heldBack === "approval"
-                        ? "A moderator must approve you"
+                        ? "Waiting for a moderator"
                         : heldBack === "wait" && verifyWait > 0
                           ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
                           : "You can't send messages here"
@@ -3447,6 +3484,9 @@ function Conversation({
             </ul>
           )}
         </Dialog>
+      )}
+      {heldBack === "approval" && !channel.canSend && (
+        <p className="slowmode muted">You can read now. You can write once a moderator approves you. They can see that you're waiting.</p>
       )}
       {maySend && channel.slowmode > 0 && (
         <p className="slowmode muted" role="status">
@@ -3570,190 +3610,6 @@ function useCountdown(seconds: number): number {
 
 /// Opens the report dialog for a message; set by the community screen.
 let openReport: ((m: ChatMessage, name: string) => void) | null = null;
-
-const REASONS: [ReportReason, string][] = [
-  ["spam", "Spam"],
-  ["harassment", "Harassment"],
-  ["harmful", "Harmful or illegal"],
-  ["other", "Something else"],
-];
-
-function ReportDialog({ message, name, onClose }: { message: ChatMessage; name: string; onClose: () => void }) {
-  const [reason, setReason] = useState<ReportReason>("spam");
-  const [comment, setComment] = useState("");
-  return (
-    <Dialog title="Report message" onClose={onClose}>
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void client.request({ op: "report", channel: message.channel, id: message.id, reason, comment: comment.trim() });
-          onClose();
-        }}
-      >
-        <blockquote className="reported">
-          <strong>{name}</strong>
-          {message.title && <p className="report-title">{message.title}</p>}
-          <p>{message.text || "(files only)"}</p>
-        </blockquote>
-        <p className="muted">
-          Moderators will see this message and your reason, but not who reported it. This server's operator can see that you
-          filed a report, but not which one.
-        </p>
-        <fieldset className="choice stack">
-          <legend>Reason</legend>
-          {REASONS.map(([value, text]) => (
-            <label key={value}>
-              <input type="radio" name="report-reason" checked={reason === value} onChange={() => setReason(value)} /> {text}
-            </label>
-          ))}
-        </fieldset>
-        <label>
-          <span>Anything moderators should know (optional)</span>
-          <textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={3} maxLength={1000} />
-        </label>
-        <FormEnd action="Send report" onCancel={onClose} />
-      </form>
-    </Dialog>
-  );
-}
-
-/// Open reports for a moderator: each message as its author signed it,
-/// checked on this device, with what can be done about it.
-function ReportsDialog({
-  screen,
-  community,
-  members,
-  onMember,
-  onClose,
-}: {
-  screen: Screen;
-  community: Community;
-  members: Map<string, Member>;
-  onMember: (id: string) => void;
-  onClose: () => void;
-}) {
-  useEffect(() => {
-    void client.request({ op: "fetchReports" });
-  }, []);
-  const reports = screen.reports;
-  const mayTimeout = can(community.permissions, P.timeoutMembers);
-  return (
-    <Dialog title="Reports" onClose={onClose} wide>
-      <div className="stack">
-        {reports === null ? (
-          <p className="muted">Loading reports…</p>
-        ) : reports.length === 0 ? (
-          <p className="muted">No open reports.</p>
-        ) : (
-          <ul className="reports">
-            {reports.map((r) => (
-              <ReportItem
-                key={r.id}
-                report={r}
-                channel={community.channels.find((c) => c.id === r.channel)?.name ?? "a deleted channel"}
-                sender={r.sender ? members.get(r.sender) : undefined}
-                edited={editedBy(r, screen)}
-                mayTimeout={mayTimeout}
-                onMember={onMember}
-              />
-            ))}
-          </ul>
-        )}
-        <Told notice={screen.notice} />
-      </div>
-    </Dialog>
-  );
-}
-
-/// The message a reported edit changes, where this device has it and its
-/// sender sent the edit too (as `editsMessage` checks); null when it
-/// doesn't, undefined when the report isn't of an edit.
-function editedBy(r: Report, screen: Screen): ChatMessage | null | undefined {
-  if (!r.edits || r.sender === null) return undefined;
-  const { id, ref } = r.edits;
-  const list = [...(screen.messages[r.channel] ?? []), ...(screen.loaded[r.channel] ?? [])];
-  return list.find((m) => m.id === id && m.ref === ref && m.sender === r.sender && id < r.message) ?? null;
-}
-
-function ReportItem({
-  report,
-  channel,
-  sender,
-  edited,
-  mayTimeout,
-  onMember,
-}: {
-  report: Report;
-  channel: string;
-  sender: Member | undefined;
-  /// The message a reported edit changes: deleted with it.
-  edited: ChatMessage | null | undefined;
-  mayTimeout: boolean;
-  onMember: (id: string) => void;
-}) {
-  const reason = REASONS.find(([v]) => v === report.reason)?.[1] ?? "Something else";
-  const who = sender ? label(sender) : "someone no longer here";
-  return (
-    <li className="report">
-      <p className="muted">
-        {reason} in #{channel} · {time(report.createdAt)}
-      </p>
-      {report.problem ? (
-        <Notice kind="warning" still>This report's message couldn't be checked, so it isn't shown: {report.problem}.</Notice>
-      ) : (
-        <blockquote className="reported">
-          <strong>{who}</strong>
-          {report.title && <p className="report-title">{report.title}</p>}
-          <p>{report.text || "(files only)"}</p>
-        </blockquote>
-      )}
-      {edited !== undefined && (
-        <p className="muted">
-          {edited
-            ? "This is an edit: deleting it deletes the message it changed too."
-            : "This is an edit of a message not loaded on this device: deleting it leaves that message. Open the channel or thread it was sent in to delete that too."}
-        </p>
-      )}
-      {report.comment && <p>“{report.comment}”</p>}
-      <div className="actions">
-        {sender && (
-          <button aria-label={`Open profile of ${who}`} onClick={() => onMember(sender.id)}>
-            Open profile
-          </button>
-        )}
-        {sender && mayTimeout && !sender.owner && (
-          <button
-            onClick={async () => {
-              if (!(await ask({ title: `Time ${who} out for 1 hour?`, about: "They can read but not send or speak.", act: "Time out" }))) return;
-              void act(client, { kind: "timeout", member: sender.id, until: Math.floor(Date.now() / 1000) + 3600 });
-            }}
-          >
-            Time out 1 hour
-          </button>
-        )}
-        {!report.problem && (
-          <button
-            onClick={async () => {
-              if (!(await ask(deleting(who)))) return;
-              void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message });
-              if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id });
-            }}
-          >
-            Delete message
-          </button>
-        )}
-        <button onClick={() => void client.request({ op: "closeReport", id: report.id })}>Close report</button>
-      </div>
-    </li>
-  );
-}
-
-const deleting = (sender: string) => ({
-  title: `Delete this message from ${sender}?`,
-  about: "It goes for everyone, and can't be brought back.",
-  act: "Delete",
-});
 
 async function deleteMessage(m: ChatMessage, sender: string) {
   if (!(await ask(deleting(sender)))) return;

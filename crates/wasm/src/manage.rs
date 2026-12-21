@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use comvoip_core::community::{Community, Subject};
+use comvoip_core::community::{Community, Subject, invite_named};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::Message as _;
@@ -141,6 +141,7 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
         member: id,
         until: if stored == 1 { 2 } else { 1 },
         approve: true,
+        ..Default::default()
     }))
 }
 
@@ -151,11 +152,13 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// `{kind: "createRole", name, color?, permissions?, hoist?,
 /// mentionable?}`, `{kind: "editRole", role, name?, color?, permissions?,
 /// hoist?, mentionable?}`, `{kind: "deleteRole", role}`,
+/// `{kind: "moveRole", role, position}` (1 is just above @everyone),
 /// `{kind: "setMemberRoles", member, roles}`, `{kind: "setOverwrite",
-/// channel, role? | member?, allow, deny}`, `{kind: "kick" | "unban",
-/// member}`, `{kind: "ban", member, reason?}`, `{kind: "timeout", member,
-/// until}`, `{kind: "setNickname", member, nickname}`, `{kind: "rename",
-/// name}`, `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
+/// channel, role? | member?, allow, deny}`, `{kind: "unban", member}`,
+/// `{kind: "kick" | "ban", member, reason?}`, `{kind: "timeout", member,
+/// until, reason?}`, `{kind: "revokeInvite", invite}` (its id, as
+/// [`invites`] gives it), `{kind: "setNickname", member, nickname}`,
+/// `{kind: "rename", name}`, `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
 /// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]),
 /// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
 /// "editBot", member, channels}`, `{kind: "removeBot", member}`, `{kind:
@@ -235,6 +238,10 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "deleteRole" => Change::DeleteRole(pb::DeleteRole {
             role: number(action, "role")?,
         }),
+        "moveRole" => Change::MoveRole(pb::MoveRole {
+            role: number(action, "role")?,
+            position: u32::try_from(number(action, "position")?).map_err(|_| bad("position"))?,
+        }),
         "setMemberRoles" => Change::SetMemberRoles(pb::SetMemberRoles {
             member: member(action)?,
             roles: action["roles"]
@@ -257,6 +264,8 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         }),
         "kick" => Change::Kick(pb::Kick {
             member: member(action)?,
+            reason: optional_text(action, "reason").unwrap_or_default(),
+            sealed_reason: Default::default(),
         }),
         "ban" => Change::Ban(pb::Ban {
             sealed_reason: Default::default(),
@@ -269,7 +278,11 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "timeout" => Change::Timeout(pb::Timeout {
             member: member(action)?,
             until: number(action, "until")?,
+            reason: optional_text(action, "reason").unwrap_or_default(),
             ..Default::default()
+        }),
+        "revokeInvite" => Change::RevokeInvite(pb::RevokeInvite {
+            code_hash: crate::unb64(&text(action, "invite")?).map_err(|_| bad("invite"))?,
         }),
         "setNickname" => Change::SetNickname(pb::SetNickname {
             sealed_nickname: Default::default(),
@@ -381,7 +394,8 @@ pub fn card_preview(code: &str) -> Result<Value, JsError> {
 }
 
 /// The bots and webhooks: bots by member id, `{commands, grants: [{channel,
-/// permissions}], reads: [channel]}`; webhooks `[{id, channel, name, relayBot, tokenHash}]`.
+/// permissions}], reads: [channel]}`; webhooks `[{id, channel, name,
+/// relayBot, tokenHash, maker}]`, `maker` who made its present URL.
 pub fn bot_of(c: &Community, member: &PublicKey) -> Value {
     match c.bot(member) {
         Some(bot) => json!({
@@ -403,6 +417,79 @@ pub fn webhooks(c: &Community) -> Vec<Value> {
                 "name": w.name,
                 "relayBot": w.relay_bot.as_ref().map(hex),
                 "tokenHash": crate::b64(&w.token_hash),
+                "maker": hex(&w.maker),
+            })
+        })
+        .collect()
+}
+
+/// Every invite the log holds, newest first: `[{id, maker, makerName, made,
+/// expiresAt, maxUses, state, revealing, invitee, joined: [{member, name, at}]}]`.
+/// `id` is its code's hash, base64url; times are Unix seconds, 0 for never;
+/// `state` is "open", or why nobody can join with it: "cancelled",
+/// "banned" (its maker is), "used" up or "expired". `revealing` marks one
+/// whose code its joins leave in the log. `joined` are those who came by
+/// it, oldest first, under the keys they have now.
+pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Value> {
+    let mut made = HashMap::new();
+    let mut joined: HashMap<_, Vec<Value>> = HashMap::new();
+    for signed in log {
+        let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
+            continue;
+        };
+        match &entry.change {
+            Some(Change::CreateInvite(_)) => {
+                made.insert(entry.sequence, entry.created_at);
+            }
+            Some(Change::Join(join)) => {
+                if let (Ok(Some(invite)), Ok(member)) =
+                    (invite_named(join), PublicKey::from_bytes(&entry.author))
+                {
+                    joined.entry(invite).or_default().push(json!({
+                        "member": hex(&member),
+                        "name": names.get(&entry.author).map(|n| &n.name),
+                        "at": entry.created_at,
+                    }));
+                }
+            }
+            Some(Change::RotateIdentity(change)) => {
+                if let Some((old, new)) = key_change(change) {
+                    for who in joined.values_mut().flatten() {
+                        if who["member"] == hex(&old) {
+                            who["member"] = json!(hex(&new));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut list: Vec<_> = c.invites.iter().collect();
+    list.sort_by_key(|(_, i)| std::cmp::Reverse(i.created));
+    list.into_iter()
+        .map(|(hash, i)| {
+            let state = if i.revoked {
+                "cancelled"
+            } else if c.maker_banned(i) {
+                "banned"
+            } else if i.max_uses != 0 && i.uses >= i.max_uses {
+                "used"
+            } else if i.expires_at != 0 && now > i.expires_at {
+                "expired"
+            } else {
+                "open"
+            };
+            json!({
+                "id": crate::b64(hash),
+                "maker": hex(&i.creator),
+                "makerName": names.get(i.creator.as_bytes().as_slice()).map(|n| &n.name),
+                "made": made.get(&i.created),
+                "expiresAt": i.expires_at,
+                "maxUses": i.max_uses,
+                "state": state,
+                "revealing": i.reveals(),
+                "invitee": i.invitee.as_ref().map(hex),
+                "joined": joined.remove(hash).unwrap_or_default(),
             })
         })
         .collect()
@@ -447,22 +534,47 @@ pub fn overwrites(c: &Community, channel: u64) -> Vec<Value> {
         .collect()
 }
 
-/// Every permission with the name the app shows: `[{value, name,
-/// channel}]`, `channel` true for those overwrites can change.
-pub fn permission_names() -> Vec<Value> {
-    Permissions::NAMED
-        .iter()
-        .map(|(p, name)| {
-            json!({"value": p.0, "name": name, "channel": Permissions::CHANNEL.contains(*p)})
-        })
-        .collect()
-}
-
 /// The identity key a bot card's document names.
-fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
+pub(crate) fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
     let card = pb::BotCard::decode(card?.body.as_slice()).ok()?;
     let document = pb::IdentityDocument::decode(card.identity_document?.body.as_slice()).ok()?;
     Some(document.identity_key)
+}
+
+/// The old key and the new one of an accepted change of identity key.
+pub(crate) fn key_change(change: &pb::RotateIdentity) -> Option<(PublicKey, PublicKey)> {
+    let statement = change.statement.as_ref()?;
+    let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
+    let key = |bytes| PublicKey::from_bytes(bytes).ok();
+    Some((key(&named.old_identity_key)?, key(&named.new_identity_key)?))
+}
+
+/// Every key the holder of `identity` has had by `log`, the one they have
+/// now first. The log knows them also once they left or were banned.
+pub fn keys_of(log: &[Signed], identity: PublicKey) -> Vec<PublicKey> {
+    let changes: Vec<_> = log
+        .iter()
+        .filter_map(|signed| {
+            match CommunityEntry::decode(signed.body.as_slice())
+                .ok()?
+                .change?
+            {
+                Change::RotateIdentity(change) => key_change(&change),
+                _ => None,
+            }
+        })
+        .collect();
+    let now = changes.iter().fold(
+        identity,
+        |now, (old, new)| if *old == now { *new } else { now },
+    );
+    let mut keys = vec![now];
+    for (old, new) in changes.iter().rev() {
+        if keys.last() == Some(new) {
+            keys.push(*old);
+        }
+    }
+    keys
 }
 
 /// What the log last called someone.
@@ -598,6 +710,36 @@ pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
 mod tests {
     use super::*;
 
+    fn key() -> PublicKey {
+        comvoip_core::keys::SigningKey::generate().public()
+    }
+
+    fn entry(change: Change) -> Signed {
+        let body = CommunityEntry {
+            change: Some(change),
+            ..Default::default()
+        };
+        Signed {
+            body: body.encode_to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn change(old: PublicKey, new: PublicKey) -> Signed {
+        let statement = pb::RotationStatement {
+            old_identity_key: old.to_vec(),
+            new_identity_key: new.to_vec(),
+            ..Default::default()
+        };
+        entry(Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(Signed {
+                body: statement.encode_to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
     #[test]
     fn someone_banned_keeps_the_name_and_nickname_the_log_last_gave_them() {
         let document = |name: &str| {
@@ -649,5 +791,37 @@ mod tests {
 
         add_names(&mut names, &[join()]);
         assert_eq!(names[[7; 32].as_slice()].nickname, "");
+    }
+
+    #[test]
+    fn a_removal_names_whom_it_took_out_by_the_key_they_have_now() {
+        let [first, second, third] = [key(), key(), key()];
+        let kick = entry(Change::Kick(pb::Kick {
+            member: first.to_vec(),
+            ..Default::default()
+        }));
+        let log = [kick, change(first, second), change(second, third)];
+        let query = crate::audit::Query {
+            person: Vec::new(),
+            kind: None,
+            limit: 10,
+        };
+        let page = crate::audit::read(&log, None, &query);
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.last().unwrap()["removed"], json!(hex(&third)));
+    }
+
+    #[test]
+    fn someones_keys_are_found_from_any_of_them() {
+        let [first, second, third, other, others] = [key(), key(), key(), key(), key()];
+        let log = [
+            change(first, second),
+            change(other, others),
+            change(second, third),
+        ];
+        for one in [first, second, third] {
+            assert_eq!(keys_of(&log, one), [third, second, first]);
+        }
+        assert_eq!(keys_of(&[], first), [first]);
     }
 }

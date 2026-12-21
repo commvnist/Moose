@@ -12,6 +12,8 @@ interface Question {
   about: string;
   /// The button, named for the act: "Ban".
   act: string;
+  /// What not going on says, where "Cancel" would read as the act.
+  keep?: string;
 }
 
 let asked: { question: Question; answer: (yes: boolean) => void } | null = null;
@@ -31,13 +33,13 @@ export function ask(question: Question): Promise<boolean> {
 }
 
 /// The question, over everything else. Focus starts on Cancel.
-export function ConfirmDialog({ title, about, act, onAnswer }: Question & { onAnswer: (yes: boolean) => void }) {
+export function ConfirmDialog({ title, about, act, keep, onAnswer }: Question & { onAnswer: (yes: boolean) => void }) {
   const id = useId();
   return (
     <Dialog title={title} onClose={() => onAnswer(false)} asks={id}>
       <div className="stack">
         <p id={id}>{about}</p>
-        <FormEnd action={act} danger onAction={() => onAnswer(true)} onCancel={() => onAnswer(false)} />
+        <FormEnd action={act} danger onAction={() => onAnswer(true)} cancel={keep} onCancel={() => onAnswer(false)} />
       </div>
     </Dialog>
   );

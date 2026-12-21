@@ -67,6 +67,8 @@ export interface RowProps {
   name: string;
   /// The sender's address, whose profile picture shows.
   address?: string;
+  /// Another member's name looks like the sender's: the address shows.
+  alike?: boolean;
   /// Marks a message a webhook posted, one a bot sent, or one from someone
   /// no longer here.
   mark?: "webhook" | "bot" | "former";
@@ -205,6 +207,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
                 {name}
               </strong>
             )}
+            {props.alike && <small className="muted author-address">{props.address}</small>}
             {mark === "webhook" && (
               <>
                 <span className="badge">Webhook</span>

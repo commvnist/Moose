@@ -3,7 +3,7 @@
 
 import { Fragment, useEffect, useRef, useState } from "react";
 import { time } from "./dates";
-import { legible } from "./legible";
+import { fileName } from "./clean";
 import type { FoundMessage, SearchReply } from "./protocol";
 import { segments, terms } from "./search";
 import { client } from "./session";
@@ -117,7 +117,7 @@ export function SearchDialog({
                   {hit.text && <Marked text={hit.text} terms={marked} />}
                   {hit.files.map((name, i) => (
                     <span key={i} className="file-name muted">
-                      <Marked text={legible(name)} terms={marked} />
+                      <Marked text={fileName(name)} terms={marked} />
                     </span>
                   ))}
                 </button>

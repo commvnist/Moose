@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { linkHost, visible, webLink } from "./clean";
 import { parse, plain, type Inline } from "./markdown";
 import type { CustomEmoji, LinkPreview } from "./protocol";
 import type { Reacted } from "./rich";
@@ -121,7 +122,7 @@ function inline(nodes: Inline[], emoji: Map<string, string>, mentions: Map<strin
         return <Spoiler key={i}>{inline(n.c, emoji, mentions)}</Spoiler>;
       case "link":
         return (
-          <a key={i} tabIndex={-1} href={n.href} target="_blank" rel="noopener noreferrer">
+          <a key={i} tabIndex={-1} dir="ltr" href={n.href} target="_blank" rel="noopener noreferrer">
             {n.text}
           </a>
         );
@@ -243,12 +244,13 @@ export function Previews({ previews }: { previews: LinkPreview[] }) {
   return (
     <>
       {previews.map((p, i) => (
-        <a key={i} tabIndex={-1} className="link-preview" href={p.url} target="_blank" rel="noopener noreferrer">
+        <a key={i} tabIndex={-1} className="link-preview" href={webLink(p.url)?.href} target="_blank" rel="noopener noreferrer">
           {p.image && <img src={emojiUrl({ type: p.imageType, image: p.image })} alt="" />}
           <span>
-            {p.site && <small className="muted">{p.site}</small>}
-            {p.title && <strong>{p.title}</strong>}
-            {p.description && <small>{p.description}</small>}
+            {/* The site it opens, not the one its sender says it is. */}
+            <small className="muted">{linkHost(p.url)}</small>
+            {p.title && <strong dir="auto">{visible(p.title)}</strong>}
+            {p.description && <small dir="auto">{visible(p.description)}</small>}
           </span>
         </a>
       ))}

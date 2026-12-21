@@ -181,6 +181,7 @@ fn overwrite(
 fn kick(member: &Person) -> PbChange {
     PbChange::Kick(pb::Kick {
         member: member.id().to_vec(),
+        ..Default::default()
     })
 }
 
@@ -662,6 +663,13 @@ fn a_synced_channel_follows_its_category_until_its_own_overwrite_is_set() {
         log.state.channel_viewers(room),
         BTreeSet::from([owner.id(), alice.id()])
     );
+    // What a role is shown to do is what those who hold only it can do.
+    for (holder, held) in [(&alice, staff), (&bob, EVERYONE)] {
+        assert_eq!(
+            log.state.role_permissions(held, room),
+            log.state.channel_permissions(&holder.id(), room, 0)
+        );
+    }
 
     // Letting Bob in on the channel itself copies the category's overwrites
     // first, so Staff keeps its access and the channel stops following.
@@ -2381,6 +2389,7 @@ fn approve(member: &Person, until: u64) -> PbChange {
         member: member.id().to_vec(),
         until,
         approve: true,
+        ..Default::default()
     })
 }
 
@@ -3546,4 +3555,120 @@ fn a_new_entry_holds_nothing_longer_than_its_fields_need() {
     let leave = || PbChange::Leave(pb::Leave {});
     assert_eq!(judged(leave(), 1000), Ok(()));
     assert!(judged(leave(), 16_000).is_err());
+}
+
+// -- Who may let whom in, judged where an entry is made ---------------------
+
+#[test]
+fn nobody_new_comes_in_by_a_banned_persons_invite_though_a_log_that_holds_one_still_replays() {
+    let (owner, mod_, mallory) = (Person::new(), Person::new(), Person::new());
+    let (friend, other) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mod_);
+    log.admit(&owner, &mallory);
+    let banning = log
+        .by(&owner, role("Moderators", Permissions::BAN_MEMBERS))
+        .sequence;
+    log.by(&owner, set_roles(&mod_, &[banning]));
+    log.by(&mallory, invite(b"left behind", 0, 0));
+    log.by(&mod_, ban(&mallory));
+
+    // Refused, and no better with a vouch by the joiner, or by a member
+    // who doesn't decide on bans.
+    let joining = log.next(&friend.key, join(&friend, b"left behind"));
+    let refused = Err(EntryError::Invalid("the invite is no longer valid"));
+    assert_eq!(log.state.check_new(&joining), refused);
+    assert_eq!(log.state.check_vouched(&joining, &friend.id()), refused);
+    let mut with_member = log.clone();
+    with_member.admit(&owner, &other);
+    assert_eq!(
+        with_member.state.check_vouched(&joining, &other.id()),
+        refused
+    );
+    // Someone who does may give back a join made before this rule.
+    assert_eq!(log.state.check_vouched(&joining, &mod_.id()), Ok(()));
+
+    // A server from before this rule took it: every version replays that
+    // log to the same state.
+    let mut older = log.clone();
+    older.state.apply(&joining).unwrap();
+    older.entries.push(joining);
+    let replayed = Community::replay(&older.entries).unwrap();
+    assert_eq!(replayed.head_hash, older.state.head_hash);
+    assert!(replayed.is_member(&friend.id()));
+
+    // Unbanned, their invites let people in again unless cancelled.
+    log.by(
+        &owner,
+        PbChange::Unban(pb::Unban {
+            member: mallory.id().to_vec(),
+        }),
+    );
+    let joining = log.next(&friend.key, join(&friend, b"left behind"));
+    assert_eq!(log.state.check_new(&joining), Ok(()));
+}
+
+#[test]
+fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_still_replay() {
+    use pb::set_overwrite::Target;
+    let (owner, mallory, keeper) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mallory);
+    log.admit(&owner, &keeper);
+    let channels = log
+        .by(&owner, role("Channels", Permissions::MANAGE_CHANNELS))
+        .sequence;
+    let keeping = Permissions::MANAGE_CHANNELS.union(Permissions::MANAGE_ROLES);
+    let keepers = log.by(&owner, role("Keepers", keeping)).sequence;
+    log.by(&owner, set_roles(&mallory, &[channels]));
+    log.by(&owner, set_roles(&keeper, &[keepers]));
+    let closed = log.by(&owner, category("Staff")).sequence;
+    let everyone = Subject::Role(EVERYONE);
+    let hide = |to| overwrite(to, everyone, Permissions::NONE, VIEW);
+    log.by(&owner, hide(Target::Category(closed)));
+    let room = log.by(&owner, channel("room", closed)).sequence;
+    let open = log.by(&mallory, category("Open")).sequence;
+    let sees = |c: &Community| c.channel_permissions(&mallory.id(), room, 0).contains(VIEW);
+    assert!(!sees(&log.state));
+
+    // Each way an app could be changed to open it.
+    let edit = |f: &dyn Fn(&mut pb::EditChannel)| {
+        let mut e = pb::EditChannel {
+            channel: room,
+            ..Default::default()
+        };
+        f(&mut e);
+        PbChange::EditChannel(e)
+    };
+    let ways = [
+        edit(&|e| e.category = Some(0)),
+        edit(&|e| e.category = Some(open)),
+        edit(&|e| e.synced_with_category = Some(false)),
+    ];
+    for way in ways {
+        let signed = log.next(&mallory.key, way.clone());
+        assert_eq!(log.state.check_new(&signed), Err(EntryError::OpensChannel));
+        assert_eq!(
+            log.state.check_vouched(&signed, &mallory.id()),
+            Err(EntryError::OpensChannel)
+        );
+        assert_eq!(log.state.check_vouched(&signed, &owner.id()), Ok(()));
+        // Releases before this rule took it, and every one replays it.
+        let mut older = log.clone();
+        older.state.apply(&signed).unwrap();
+        older.entries.push(signed);
+        assert!(sees(&Community::replay(&older.entries).unwrap()));
+
+        // Who manages roles may, as they may by its permissions.
+        let signed = log.next(&keeper.key, way);
+        assert_eq!(log.state.check_new(&signed), Ok(()));
+    }
+    // What doesn't change who sees it needs Manage Channels alone.
+    let renamed = edit(&|e| e.name = Some("lounge".into()));
+    let signed = log.next(&mallory.key, renamed);
+    assert_eq!(log.state.check_new(&signed), Ok(()));
+    let second = log.by(&owner, category("Staff too")).sequence;
+    log.by(&owner, hide(Target::Category(second)));
+    let signed = log.next(&mallory.key, edit(&|e| e.category = Some(second)));
+    assert_eq!(log.state.check_new(&signed), Ok(()));
 }

@@ -82,6 +82,8 @@ pub enum EntryError {
     NotAMember,
     #[error("the author lacks the permission to do this")]
     NotPermitted,
+    #[error("this would change who can see the channel, which needs the Manage Roles permission")]
+    OpensChannel,
     #[error("the author's highest role is not above the target")]
     Hierarchy,
     #[error("no such {0}")]
@@ -203,6 +205,14 @@ pub struct Invite {
     /// The key a Join's proof of the code verifies with, when the invite
     /// has one; without one, the Join reveals the code.
     pub code_key: Option<PublicKey>,
+}
+
+impl Invite {
+    /// Whether a `Join` by it leaves its code in the log, for every member
+    /// to read: made for anyone, by a version from before code keys.
+    pub fn reveals(&self) -> bool {
+        self.invitee.is_none() && self.code_key.is_none()
+    }
 }
 
 /// What applying an entry changed that callers act on beyond reading state
@@ -365,9 +375,8 @@ pub fn invite_code_hash(code: &[u8]) -> Hash {
 }
 
 /// The first byte of an invite code made for an invite with a code key:
-/// this byte and 16 random ones. Apps from 0.3.0 make such codes only
-/// where servers keep copies of the community, whose log apps before 0.3.0
-/// can't follow anyway (design 0002, "Older apps"). A joiner proves a code
+/// this byte and 16 random ones. Every app makes such codes now; apps
+/// before 0.3.0 can't follow a log that holds one. A joiner proves a code
 /// only where the server's head says its invite has a key, and shows any
 /// other, whatever its form, since apps before 0.3.0 replay no proof.
 pub const PROVEN_CODE_TAG: u8 = 1;
@@ -411,6 +420,22 @@ pub fn invite_proof(code: &[u8], root: &Hash, joiner: &PublicKey, previous: &Has
             invite_proof_body(root, joiner, previous),
         )
         .signature
+}
+
+/// The invite a Join names, if it names one: by the code it shows, or by
+/// the hash beside the proof it carries.
+pub fn invite_named(join: &pb::Join) -> Result<Option<Hash>, EntryError> {
+    match (join.invite_code.is_empty(), join.code_proof.is_empty()) {
+        (true, true) => Ok(None),
+        (false, true) => Ok(Some(invite_code_hash(&join.invite_code))),
+        (true, false) => join
+            .code_hash
+            .as_slice()
+            .try_into()
+            .map(Some)
+            .map_err(|_| EntryError::Malformed),
+        (false, false) => Err(EntryError::Malformed),
+    }
 }
 
 fn check_text(text: &str, min: usize, max: usize, what: &'static str) -> Result<(), EntryError> {
@@ -745,6 +770,27 @@ impl Community {
         })
     }
 
+    /// What a member holding `role` and no other could do in one channel,
+    /// with nothing set for them alone.
+    pub fn role_permissions(&self, role: Id, channel: Id) -> Permissions {
+        let (Some(r), Some(c)) = (self.roles.get(&role), self.channels.get(&channel)) else {
+            return Permissions::NONE;
+        };
+        let overwrites = self.overwrites_of(c);
+        let get = |id| overwrites.get(&Subject::Role(id)).copied();
+        let held = role != EVERYONE;
+        permissions::in_channel(&Evaluation {
+            is_owner: false,
+            everyone: self.roles[&EVERYONE].permissions,
+            roles: held.then_some(r.permissions).into_iter().collect(),
+            everyone_overwrite: get(EVERYONE).unwrap_or_default(),
+            role_overwrites: held.then(|| get(role)).flatten().into_iter().collect(),
+            member_overwrite: Overwrite::default(),
+            timed_out: false,
+            unverified: false,
+        })
+    }
+
     /// Whether the verification level still holds a member back at `now`:
     /// they may read but not send, speak or share video. The owner and
     /// members holding any role are exempt. Under [`Verification::Wait`]
@@ -787,8 +833,8 @@ impl Community {
     /// version agrees on which entries stand, whichever version stored
     /// them. Everything else about the entry is [`Community::apply`]'s.
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
-        let (entry, _) = open_entry(signed)?;
-        match entry.change {
+        let (entry, author) = open_entry(signed)?;
+        match &entry.change {
             Some(PbChange::SetCommunity(c)) => {
                 // A group's members may all hold Manage Server, to name
                 // it, which must not let one of them have its messages
@@ -801,7 +847,7 @@ impl Community {
                         names_key_id: c.names_key_id.clone(),
                         ..Default::default()
                     };
-                    if c != naming {
+                    if *c != naming {
                         return Err(EntryError::Invalid(
                             "only a community has settings besides its name",
                         ));
@@ -829,10 +875,106 @@ impl Community {
                         "only a member who isn't approved or timed out can be approved",
                     ));
                 }
+                check_text(&c.reason, 0, MAX_TOPIC, "reason")?;
+            }
+            Some(
+                PbChange::Timeout(pb::Timeout { reason, .. })
+                | PbChange::Kick(pb::Kick { reason, .. }),
+            ) => {
+                check_text(reason, 0, MAX_TOPIC, "reason")?;
             }
             _ => {}
         }
-        Ok(())
+        self.check_standing(&author, entry.change.as_ref())
+    }
+
+    /// Checks an entry made before and given back now (a server restored
+    /// from a backup), as `voucher`, the member vouching for it, signs: its
+    /// author must have been entitled to it by the rules of
+    /// [`Community::check_new`] on who may let whom in, or `voucher`,
+    /// another member, must be. So nobody gets past those rules by dating
+    /// an entry back and vouching for it themselves, and a log written
+    /// before them is still given back by someone who manages it.
+    pub fn check_vouched(&self, signed: &Signed, voucher: &PublicKey) -> Result<(), EntryError> {
+        let (entry, author) = open_entry(signed)?;
+        let change = entry.change.as_ref();
+        self.check_standing(&author, change).or_else(|e| {
+            if *voucher == author {
+                return Err(e);
+            }
+            self.check_standing(voucher, change)
+        })
+    }
+
+    /// Whether `who` may let people in as `change` does, by rules the
+    /// replay doesn't know. They bind an entry where it is made (by the
+    /// server taking it, and the app before signing it): an app or server
+    /// from before a rule replays entries that break it, so refusing one
+    /// in the replay would part it from those that hold it.
+    ///
+    /// Nobody comes in by the invite of someone banned, unless who decides
+    /// on bans vouches for it. Moving a channel between categories, or
+    /// setting it to follow its category, changes who can see it as setting
+    /// its overwrites does, and needs the same: Manage Roles, a place above
+    /// each role and member it touches, and what it changes held.
+    fn check_standing(&self, who: &PublicKey, change: Option<&PbChange>) -> Result<(), EntryError> {
+        match change {
+            Some(PbChange::Join(c)) => {
+                let banned = invite_named(c)?
+                    .and_then(|hash| self.invites.get(&hash))
+                    .is_some_and(|invite| self.maker_banned(invite));
+                if banned
+                    && !self
+                        .base_permissions(who)
+                        .contains(Permissions::BAN_MEMBERS)
+                {
+                    return Err(EntryError::Invalid("the invite is no longer valid"));
+                }
+                Ok(())
+            }
+            Some(PbChange::EditChannel(c)) => {
+                let Some(channel) = self.channels.get(&c.channel) else {
+                    return Ok(());
+                };
+                let mut moved = channel.clone();
+                if let Some(category) = c.category {
+                    moved.category = (category != 0).then_some(category);
+                }
+                if let Some(synced) = c.synced_with_category {
+                    moved.synced = synced;
+                }
+                let (before, after) = (self.overwrites_of(channel), self.overwrites_of(&moved));
+                if before == after {
+                    return Ok(());
+                }
+                self.require(who, Permissions::MANAGE_ROLES)
+                    .map_err(|_| EntryError::OpensChannel)?;
+                for subject in before.keys().chain(after.keys()) {
+                    let was = before.get(subject).copied().unwrap_or_default();
+                    let is = after.get(subject).copied().unwrap_or_default();
+                    if was == is {
+                        continue;
+                    }
+                    let changed = (was.allow.0 ^ is.allow.0) | (was.deny.0 ^ is.deny.0);
+                    self.require_grantable(who, Permissions::from_bits(changed))?;
+                    match subject {
+                        Subject::Role(EVERYONE) => {}
+                        Subject::Role(role) => self.require_role_below(who, *role)?,
+                        Subject::Member(member) if member == who => {}
+                        Subject::Member(member) => self.require_above(who, member)?,
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether whoever made `invite` is banned from this community: it
+    /// lets nobody in then. A group's invites name who they are for, whom
+    /// its owner keeps out apart from who asked them in.
+    pub fn maker_banned(&self, invite: &Invite) -> bool {
+        !self.is_conversation() && self.bans.contains_key(&invite.creator)
     }
 
     fn check_automod(&self, rules: &pb::AutomodRules) -> Result<(), EntryError> {
@@ -1497,18 +1639,7 @@ impl Community {
                     return Err(EntryError::Invalid("the document is for another identity"));
                 }
                 let disputed_at = self.disputed.get(&author).copied();
-                let named = match (c.invite_code.is_empty(), c.code_proof.is_empty()) {
-                    (true, true) => None,
-                    (false, true) => Some(invite_code_hash(&c.invite_code)),
-                    (true, false) => Some(
-                        c.code_hash
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| EntryError::Malformed)?,
-                    ),
-                    (false, false) => return Err(EntryError::Malformed),
-                };
-                let invite = if let Some(hash) = named {
+                let invite = if let Some(hash) = invite_named(&c)? {
                     let invite = self
                         .invites
                         .get(&hash)
@@ -1918,8 +2049,7 @@ impl Community {
             .iter()
             .filter(|(_, i)| {
                 !i.revoked
-                    && i.invitee.is_none()
-                    && i.code_key.is_none()
+                    && i.reveals()
                     && (i.expires_at == 0 || time <= i.expires_at)
                     && (i.max_uses == 0 || i.uses < i.max_uses)
             })
@@ -2176,12 +2306,15 @@ impl Community {
         for invite in self.invites.values_mut().filter(|i| i.creator == old) {
             invite.creator = new;
         }
+        for webhook in self.webhooks.values_mut().filter(|w| w.maker == old) {
+            webhook.maker = new;
+        }
     }
 
     /// The member whose identity has, or once had, this key. Statements
     /// name the key they act on, so finding their subject needs no
     /// signature checks; the subject's own rules then verify the statement.
-    fn member_with_key(&self, identity_key: &PublicKey) -> Result<PublicKey, EntryError> {
+    pub fn member_with_key(&self, identity_key: &PublicKey) -> Result<PublicKey, EntryError> {
         if self.members.contains_key(identity_key) {
             return Ok(*identity_key);
         }

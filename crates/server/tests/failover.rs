@@ -225,6 +225,7 @@ async fn failover_entry_naming(
 fn kick(person: &Person) -> Change {
     Change::Kick(pb::Kick {
         member: person.id().to_vec(),
+        ..Default::default()
     })
 }
 

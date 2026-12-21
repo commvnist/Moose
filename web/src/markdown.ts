@@ -7,7 +7,10 @@
 // **bold**, __underline__, *italic* or _italic_, ~~strike~~, ||spoiler||,
 // http(s) links, and `:name:` for a custom emoji the message carries. A
 // backslash shows the character after it as written. Links show where
-// they lead: "[text](url)" stays as written, so no text can hide a link.
+// they lead (clean.ts): "[text](url)" stays as written, so no text can
+// hide a link.
+
+import { webLink } from "./clean";
 
 export type Inline =
   | string
@@ -65,7 +68,9 @@ export function onlyEmoji(text: string, known: Map<string, string>): boolean {
 const UNICODE =
   /\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}\ufe0f?|\p{Extended_Pictographic}\ufe0f)[\u{1f3fb}-\u{1f3ff}\u{e0020}-\u{e007f}]*(?:\u200d\p{Extended_Pictographic}\ufe0f?[\u{1f3fb}-\u{1f3ff}]?)*|\p{Emoji_Modifier_Base}[\u{1f3fb}-\u{1f3ff}]/gu;
 
-export function parse(text: string): Block[] {
+export function parse(written: string): Block[] {
+  // Characters that turn all text after them around would turn links too.
+  const text = written.replace(/[\u202D\u202E]/g, "");
   if (text.length > MAX_FORMATTED) return [{ t: "p", lines: text.split("\n").map((l) => [l]) }];
   const lines = text.split("\n");
   const out: Block[] = [];
@@ -142,15 +147,11 @@ function inline(text: string, depth: number): Inline[] {
   return out;
 }
 
-/// A web address as a link to it, shown as written; anything else as text.
+/// A web address as a link showing the site it opens; anything else as
+/// text.
 function link(text: string): Inline {
-  try {
-    const url = new URL(text);
-    if (url.protocol === "https:" || url.protocol === "http:") return { t: "link", href: url.href, text };
-  } catch {
-    // Not an address: shown as written.
-  }
-  return text;
+  const to = webLink(text);
+  return to ? { t: "link", ...to } : text;
 }
 
 /// `text` as it reads with its marks taken away, on one line: for a

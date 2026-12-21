@@ -162,6 +162,10 @@ const WRONG_COMMUNITY: &str = "This server isn't serving the community your invi
 fn change_refused(e: &EntryError) -> String {
     match e {
         EntryError::NotPermitted => "You don't have permission to do that.".into(),
+        EntryError::OpensChannel => {
+            "That would change who can see the channel, which needs the “Manage roles” permission."
+                .into()
+        }
         EntryError::Hierarchy => {
             "Your highest role has to be above theirs (and above any role you give or take).".into()
         }
@@ -3934,6 +3938,11 @@ impl Engine {
         true
     }
 
+    /// How many changes the server hasn't answered for yet.
+    pub fn changes_waiting(&self) -> usize {
+        self.changes.len() + usize::from(self.submitting)
+    }
+
     /// When [`Engine::tick`] should next be called (Unix ms): requests
     /// are waiting for the rate allowance. None when nothing waits. Every
     /// time given is one that `tick` acts on, offline too: one it left
@@ -5700,7 +5709,9 @@ impl Engine {
     /// restart cut off part way gets only what is missing. Empty for any
     /// other intent, or before the log is known.
     fn setup_missing(&self, intent: &Intent) -> Vec<Change> {
-        use comvoip_core::community::{ChannelKind, invite_code_hash};
+        use comvoip_core::community::{
+            ChannelKind, invite_code_hash, invite_code_key, is_proven_code,
+        };
         let Some(c) = &self.community else {
             return Vec::new();
         };
@@ -5738,6 +5749,11 @@ impl Engine {
                 missing.push(Change::CreateInvite(pb::CreateInvite {
                     code_hash: code_hash.to_vec(),
                     invitee: invitee.map(|i| i.to_vec()).unwrap_or_default(),
+                    code_key: if is_proven_code(code) {
+                        invite_code_key(code).public().to_vec()
+                    } else {
+                        Vec::new()
+                    },
                     ..Default::default()
                 }));
             }
@@ -8502,22 +8518,59 @@ mod tests {
 
     #[test]
     fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
-        use comvoip_core::identity::issue_device_certificate;
-        use comvoip_core::keys::Purpose;
+        use comvoip_core::address::Address;
+        use comvoip_core::community::{invite_code_hash, sign_entry};
+        use comvoip_core::identity::{
+            DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+        };
+        use comvoip_core::keys::{Purpose, SigningKey};
         use comvoip_core::report;
         let built = comvoip_core::community::benchmark_log(3, 10).unwrap();
+        // The author joins last, with a device whose key is known here.
+        let (author, device) = (SigningKey::generate(), &SigningKey::generate());
+        let (mut log, mut state) = (built.log.clone(), built.state.clone());
+        let mut add = |by: &SigningKey, change| {
+            let at = built.state.members[&built.newcomer.public()].joined_at + 1;
+            let head = Some(state.head_hash);
+            let entry = sign_entry(by, state.head_sequence + 1, head, at, change);
+            state.apply(&entry).unwrap();
+            log.push(entry);
+        };
+        let code = b"a code for the author".to_vec();
+        add(
+            &built.owner,
+            pb::community_entry::Change::CreateInvite(pb::CreateInvite {
+                code_hash: invite_code_hash(&code).to_vec(),
+                ..Default::default()
+            }),
+        );
+        let document = DocumentContent {
+            recovery: RecoveryKey::generate().public(),
+            address: Address::parse("author@home.example").unwrap(),
+            display_name: "Author".into(),
+            devices: vec![issue_device_certificate(&author, device.public(), "", 1)],
+            revoked: vec![],
+            version: 1,
+        };
+        add(
+            &author,
+            pb::community_entry::Change::Join(pb::Join {
+                invite_code: code,
+                identity_document: Some(sign_document(&author, &document)),
+                ..Default::default()
+            }),
+        );
         let state = pb::ClientState {
             identity_seed: built.newcomer.to_seed().to_vec(),
             device_seed: built.newcomer_device.to_seed().to_vec(),
             document: Some(built.newcomer_document.clone()),
             certificate: Some(built.newcomer_certificate.clone()),
-            log: built.log.clone(),
+            log,
             ..Default::default()
         }
         .encode_to_vec();
         let mut engine = Engine::restore(&state, "chat.example").unwrap();
         let channel = *built.state.channels.keys().next().unwrap();
-        let device = &built.newcomer_device;
         let body = pb::SealedBody {
             group_id: channel.to_be_bytes().to_vec(),
             epoch: 3,
@@ -8531,17 +8584,18 @@ mod tests {
             ..Default::default()
         };
         let signed = device.sign(Purpose::Message, body.encode_to_vec());
-        // The same body the member's device signed, under its own
+        // The same body the author's device signed, under its own
         // certificate, under one a stranger issued for that device, and
         // under one another member issued for it.
-        let stranger = comvoip_core::keys::SigningKey::generate();
-        let report_of = |id: u64, by: &comvoip_core::keys::SigningKey| {
+        let stranger = SigningKey::generate();
+        let report_of = |id: u64, by: &SigningKey| {
             let sealed = pb::Sealed {
                 body: Some(signed.clone()),
                 device_certificate: Some(issue_device_certificate(by, device.public(), "", 1)),
                 padding: Vec::new(),
             };
-            let (_, seal_key) = report::verify_report_key(&report::report_key(device)).unwrap();
+            let (_, seal_key) =
+                report::verify_report_key(&report::report_key(&built.newcomer_device)).unwrap();
             pb::Report {
                 id,
                 channel,
@@ -8559,12 +8613,14 @@ mod tests {
                 ),
                 sender_device: device.public().to_vec(),
                 epoch: 3,
+                closed_at: 0,
+                closed_by: Vec::new(),
                 envelope: Vec::new(),
             }
         };
         engine.events.clear();
         engine.reports(vec![
-            report_of(1, &built.newcomer),
+            report_of(1, &author),
             report_of(2, &stranger),
             report_of(3, &built.owner),
         ]);
@@ -8577,11 +8633,7 @@ mod tests {
             .collect();
         assert_eq!(
             shown,
-            [
-                (Some(built.newcomer.public()), false),
-                (None, true),
-                (None, true)
-            ]
+            [(Some(author.public()), false), (None, true), (None, true)]
         );
     }
 

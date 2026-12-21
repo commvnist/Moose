@@ -124,20 +124,65 @@ async function exhaustSignIns(port: number) {
   throw new Error("the server never refused a sign-in for its rate");
 }
 
-/// Runs `during` while the server at `port` refuses this machine's sign-ins
-/// for their rate. It allows another each second, so they are used up until
-/// `during` is over, however long a page takes.
-async function whileSignInsAreRefused(port: number, during: () => Promise<void>) {
-  await exhaustSignIns(port);
+/// Whether the server at `port` refused a bare sign-in for its rate (close
+/// code 1013), rather than taking one from this machine's allowance.
+function signInRefused(port: number): Promise<boolean> {
+  return new Promise((done) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/gateway`);
+    ws.binaryType = "arraybuffer";
+    // ClientFrame { request_id: 1, auth: {} }
+    ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
+    ws.onclose = (event) => done(event.code === 1013);
+    setTimeout(() => ws.close(), 5_000);
+  });
+}
+
+/// Sign-ins the engine worker of `cuttable` holds, by page.
+const holds = new Map<Page | BrowserContext, string>();
+type Holding = { __gateway: { hold: string | null; held: unknown[]; pass(): void } };
+
+/// Runs `during` while the server at `port` refuses `page`'s sign-ins for
+/// their rate. The page's engine worker (`cuttable`) holds each of them
+/// until a sign-in of the test's own has just taken the last of this
+/// machine's allowance, which grows back by one in half a second: the
+/// page's comes with none left, however slowly anything runs.
+async function whileSignInsAreRefused(page: Page, port: number, during: () => Promise<void>) {
+  const hold = `:${port}/`;
+  holds.set(page, hold);
+  const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()));
+  // A worker served before `cuttable` has no gateway to hold; `during`
+  // then reloads the page into one that reads the hold as it starts.
+  await engine()?.evaluate((h) => {
+    const gateway = (globalThis as Partial<Holding>).__gateway;
+    if (gateway) gateway.hold = h;
+  }, hold);
   let over = false;
-  const usedUp = (async () => {
-    while (!over) await exhaustSignIns(port);
+  const passing = (async () => {
+    while (!over) {
+      const worker = engine();
+      const held = await worker?.evaluate(() => (globalThis as unknown as Holding).__gateway.held.length).catch(() => 0);
+      if (!worker || !held) {
+        await new Promise((wait) => setTimeout(wait, 50));
+        continue;
+      }
+      await exhaustSignIns(port);
+      while (await signInRefused(port));
+      await worker.evaluate(() => (globalThis as unknown as Holding).__gateway.pass()).catch(() => {});
+    }
   })();
   try {
     await during();
   } finally {
     over = true;
-    await usedUp;
+    await passing;
+    holds.delete(page);
+    await engine()
+      ?.evaluate(() => {
+        const gateway = (globalThis as unknown as Holding).__gateway;
+        gateway.hold = null;
+        gateway.pass();
+      })
+      .catch(() => {});
   }
 }
 
@@ -425,10 +470,13 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// `__gateway.mute` is set, the server is heard but nothing sent reaches it.
 /// Connections whose address holds one of the strings in `self.__away`,
 /// set before it runs, never open. The worker's clock runs
-/// `__gateway.skew` milliseconds off.
+/// `__gateway.skew` milliseconds off. While `__gateway.hold` is set, the
+/// first frame of each connection whose address holds it, its sign-in,
+/// waits in `held` for `pass()`; it starts as `self.__hold`.
 const GATEWAY_CUT = `(() => {
   const Original = WebSocket;
   const sockets = new Set();
+  const begun = new WeakSet();
   const now = Date.now.bind(Date);
   Date.now = () => now() + self.__gateway.skew;
   self.__gateway = {
@@ -439,6 +487,13 @@ const GATEWAY_CUT = `(() => {
     /// Connections opened since mark() whose sends mute dropped.
     dropped: new Set(),
     old: new Set(),
+    hold: self.__hold,
+    held: [],
+    pass() {
+      const held = this.held;
+      this.held = [];
+      for (const [socket, data] of held) if (socket.readyState === 1) Original.prototype.send.call(socket, data);
+    },
     mark() {
       this.old = new Set(sockets);
       this.dropped.clear();
@@ -461,6 +516,11 @@ const GATEWAY_CUT = `(() => {
       });
     }
     send(data) {
+      if (sockets.has(this) && !begun.has(this)) {
+        begun.add(this);
+        const hold = self.__gateway.hold;
+        if (hold && this.url.includes(hold)) return void self.__gateway.held.push([this, data]);
+      }
       if (sockets.has(this) && self.__gateway.mute && !self.__gateway.old.has(this)) self.__gateway.dropped.add(this);
       if (sockets.has(this) && (self.__gateway.cut || self.__gateway.mute)) return;
       super.send(data);
@@ -498,7 +558,7 @@ async function cuttable(page: Page | BrowserContext, away: string[] = []) {
     await route.fulfill({
       status: response.status(),
       headers,
-      body: `self.__away = ${JSON.stringify(away)};` + GATEWAY_CUT + (await response.text()),
+      body: `self.__away = ${JSON.stringify(away)}; self.__hold = ${JSON.stringify(holds.get(page) ?? null)};` + GATEWAY_CUT + (await response.text()),
     });
   });
 }
@@ -741,7 +801,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // "Later" puts what is left to do off for a week, across visits.
     const setup = owner.getByRole("region", { name: "Finish setting up" });
-    await expect(setup).toContainText("1 of 2");
+    await expect(setup).toContainText("1 of 3");
     await setup.getByRole("button", { name: "Later" }).click();
     await expect(setup).toHaveCount(0);
     await owner.reload();
@@ -754,7 +814,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.reload();
     await setup.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
     await owner.getByRole("button", { name: "I've saved it" }).click();
-    await expect(setup).toContainText("2 of 2");
+    await expect(setup).toContainText("2 of 3");
 
     // The owner checks that calls reach the server, with no microphone.
     // Closing it part way tests nothing and leaves no call behind.
@@ -779,11 +839,12 @@ test.describe.serial("a community from its setup link", () => {
     await expect(check.getByRole("status")).toHaveText("Calls work on this server.", { timeout: 30_000 });
     await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
     await check.getByRole("button", { name: "Done" }).click();
-    await expect(setup).toHaveCount(0);
+    // What is left until someone joins.
+    await expect(setup).toContainText("Nobody else is here yet");
     await dialogGone(owner);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(setup).toHaveCount(0);
+    await expect(setup.getByRole("button")).toHaveText(["Later", "Invite…"]);
 
     await owner.getByRole("button", { name: "Invite people" }).click();
     invite = await owner.getByLabel("Community invite link").inputValue();
@@ -1294,10 +1355,8 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Permissions", exact: true }).click();
     await owner.getByRole("checkbox", { name: /Private channel/ }).check();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toHaveCount(0, { timeout: 30_000 });
-    await owner.getByRole("button", { name: "Add role…" }).click();
-    await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
-    await owner.getByRole("button", { name: "Add role", exact: true }).click();
-    await owner.getByRole("radiogroup", { name: "View channels for Moderator" }).getByText("Allow").click();
+    await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
+    await owner.getByRole("button", { name: "Add", exact: true }).click();
     await screen(owner, "6-channel-permissions");
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toBeVisible({ timeout: 30_000 });
@@ -1310,9 +1369,9 @@ test.describe.serial("a community from its setup link", () => {
     // leaves them out.
     await owner.getByRole("button", { name: "Edit #chess" }).click();
     await owner.getByRole("button", { name: "Permissions", exact: true }).click();
-    await owner.getByRole("button", { name: "Add role…" }).click();
-    await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
-    await owner.getByRole("button", { name: "Add role", exact: true }).click();
+    await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
+    await owner.getByRole("button", { name: "Add", exact: true }).click();
+    await owner.getByRole("button", { name: "Permissions of Moderator" }).click();
     await owner.getByRole("radiogroup", { name: "View channels for Moderator" }).getByText("Deny").click();
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "chess", exact: true })).toHaveCount(0, { timeout: 30_000 });
@@ -1322,13 +1381,13 @@ test.describe.serial("a community from its setup link", () => {
 
     // Erin may kick now, but not the owner.
     await erin.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Ada/ }).click();
-    await expect(erin.getByRole("button", { name: "Remove", exact: true })).toHaveCount(0);
+    await expect(erin.getByRole("button", { name: "Remove…" })).toHaveCount(0);
     await erin.getByRole("button", { name: "Close" }).click();
 
     // The owner removes the second Erin.
     await members.locator('button[title^="erin"]:not([title="erin@localhost"])').click();
-    await owner.getByRole("button", { name: "Remove", exact: true }).click();
-    await agree(owner);
+    await owner.getByRole("button", { name: "Remove…" }).click();
+    await owner.getByRole("dialog", { name: /^Remove or ban/ }).getByRole("button", { name: "Remove", exact: true }).click();
     await expect(members.locator("button.member")).toHaveCount(2, { timeout: 30_000 });
     await expect(sam.getByRole("heading", { name: "You're no longer in Book club" })).toBeVisible({ timeout: 30_000 });
 
@@ -1336,11 +1395,11 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Community settings" }).click();
     await owner.getByRole("button", { name: "Audit log", exact: true }).click();
     const audit = owner.getByRole("list", { name: "Audit log" });
-    await expect(audit).toContainText("Ada created a category");
-    await expect(audit).toContainText("Ada created a role");
-    await expect(audit).toContainText("Ada changed the roles of Erin");
-    await expect(audit).toContainText("Ada changed a channel's permissions");
-    await expect(audit).toContainText("Ada kicked Erin");
+    await expect(audit).toContainText("Ada made the category ");
+    await expect(audit).toContainText("Ada made the role ");
+    await expect(audit).toContainText("Ada gave Erin the role ");
+    await expect(audit).toContainText(/Ada in #.+, for .+: (allowed|denied)/);
+    await expect(audit).toContainText("Ada removed Erin");
     await expect(audit).toContainText("Ada deleted a message");
     await screen(owner, "7-audit");
     await owner.getByRole("button", { name: "Close" }).click();
@@ -1724,13 +1783,16 @@ test.describe.serial("a community from its setup link", () => {
   });
 
   test("a server that turns sign-ins away for their rate is tried again, and nothing is kept once cancelled", async () => {
+    await cuttable(owner);
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(goInvite);
     await owner.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
     await expect(join).toContainText("has 1 member");
-    await whileSignInsAreRefused(PORT_B, async () => {
+    await whileSignInsAreRefused(owner, PORT_B, async () => {
       await join.getByRole("button", { name: "Join Go club" }).click();
       await expect(join.getByRole("status")).toContainText("Many people are joining from your network. Trying again…", {
         timeout: 30_000,
@@ -2505,7 +2567,7 @@ test.describe.serial("a community from its setup link", () => {
     await share.click();
     await expect(owner.getByRole("button", { name: "Camera" })).toHaveAttribute("aria-pressed", "false");
 
-    // Erin loses Connect, but a hostile server leaves her in the call's
+    // Erin may no longer join calls, but a hostile server leaves her in the call's
     // room, and her device never hears of the change. The call's group
     // drops her device, so from then on neither browser can decrypt the
     // other's audio.
@@ -2519,15 +2581,12 @@ test.describe.serial("a community from its setup link", () => {
     const connect = async (setting: "Deny" | "Default") => {
       await owner.getByRole("button", { name: "Edit Lounge" }).click();
       await owner.getByRole("button", { name: "Permissions", exact: true }).click();
-      const subjects = owner.getByRole("region", { name: "Permissions by role and member" });
       if (setting === "Deny") {
-        await subjects.getByRole("button", { name: "Add role…" }).click();
-        await subjects.getByLabel("Role to add").selectOption({ label: "Moderator" });
-        await subjects.getByRole("button", { name: "Add role", exact: true }).click();
-      } else {
-        await subjects.getByRole("button", { name: "Moderator" }).click();
+        await owner.getByLabel("Add a role or member").selectOption({ label: "Moderator" });
+        await owner.getByRole("button", { name: "Add", exact: true }).click();
       }
-      await subjects.getByRole("radiogroup", { name: "Join calls for Moderator" }).getByText(setting).click();
+      await owner.getByRole("button", { name: "Permissions of Moderator" }).click();
+      await owner.getByRole("radiogroup", { name: "Join calls for Moderator" }).getByText(setting).click();
       await owner.getByRole("button", { name: "Close" }).click();
     };
     await connect("Deny");
@@ -4813,10 +4872,9 @@ test("a community moves to a server keeping its copy, its members follow it, and
     await alice.getByRole("button", { name: "Create community" }).click();
     await expect(alice.getByRole("heading", { name: "Lantern club" })).toBeVisible({ timeout: 30_000 });
 
-    // Copies on the network, once the invite for anyone that would show
-    // them its code is revoked; then a new one, which a join proves.
+    // Copies on the network: the invite made at founding shows them no
+    // code, so none is in the way. Then a new one, which a join proves.
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
@@ -4967,7 +5025,6 @@ test("a member reads a community from its network's copy while its server is sto
     const alice = await browserFor();
     await found(alice, x, "Lantern club", "Alice");
     await expect(await settings(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
@@ -5072,8 +5129,11 @@ test("a member reads a community from its network's copy while its server is sto
     expect(Number(count(y, "SELECT count(*) FROM identities WHERE address LIKE 'm-%@member.invalid'"))).toBeGreaterThanOrEqual(2);
 
     // Alice's app still signs in at x, her home, for what it hosts there
-    // besides the community; refused that sign-in, it says so.
-    await whileSignInsAreRefused(x.port, async () => {
+    // besides the community; refused that sign-in, it says so. Her page
+    // takes the engine that can hold its sign-in only now, at the reload:
+    // with it from the start, the move above never landed.
+    await cuttable(alice);
+    await whileSignInsAreRefused(alice, x.port, async () => {
       await alice.reload();
       await expect(alice.getByRole("alert").filter({ hasText: `${x.domain} refused this device's sign-in` })).toContainText(
         "Slow down",
@@ -5175,7 +5235,6 @@ test("an admin's app fails a community over to its network's copy while its serv
     await found(alice, x, "Lantern club", "Alice");
     await alice.getByRole("button", { name: "Community settings" }).click();
     await expect(copies(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
-    await copies(alice).getByRole("button", { name: /^Revoke/ }).click();
     await copies(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
     await expect(copies(alice)).toContainText(`kept on: ${y.domain}`, { timeout: 30_000 });
     await alice.keyboard.press("Escape");
@@ -6503,27 +6562,33 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(ben.getByText(/Slow mode: you can send again in \d+ seconds\./)).toBeVisible();
     await expect(ben.getByRole("button", { name: "Send" })).toBeDisabled();
 
-    // Ben reports a message of Ada's that she edited; she sees the edit as
-    // she wrote it, and deleting it from the report deletes the message.
-    await send(ada, "buy my seeds");
-    const adaBox = ada.getByRole("textbox", { name: "Message #general" });
-    await expect(log(ada).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
-    await expect(ada.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    await adaBox.press("ArrowUp");
-    const editing = ada.getByRole("textbox", { name: "Edit your message" });
+    // Ada reports a message Ben edited; she sees the edit as he wrote it,
+    // and deleting it from the report deletes the message.
+    await ada.getByRole("button", { name: "Edit #general" }).click();
+    await ada.getByLabel("Slow mode").selectOption({ label: "Off" });
+    await ada.getByRole("button", { name: "Save" }).click();
+    await ada.getByRole("button", { name: "Close" }).click();
+    await expect(ben.getByText("Slow mode is on: one message every 1 minute.")).toHaveCount(0, { timeout: 30_000 });
+    await send(ben, "buy my seeds");
+    const benBox = ben.getByRole("textbox", { name: "Message #general" });
+    await expect(log(ben).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
+    // What the rule refused stays, as not sent.
+    await expect(ben.locator(".message.pending:not(.failed)")).toHaveCount(0, { timeout: 30_000 });
+    await benBox.press("ArrowUp");
+    const editing = ben.getByRole("textbox", { name: "Edit your message" });
     await expect(editing).toHaveValue("buy my seeds");
     await editing.fill("buy my seeds at seeds.example");
     await editing.press("Enter");
-    const said = log(ben).locator(".message", { hasText: "buy my seeds at seeds.example" });
+    const said = log(ada).locator(".message", { hasText: "buy my seeds at seeds.example" });
     await expect(said.getByText("(edited)")).toBeVisible({ timeout: 30_000 });
     await said.hover();
     await said.getByRole("button", { name: "Report message" }).click();
-    const dialog = ben.getByRole("dialog", { name: "Report message" });
+    const dialog = ada.getByRole("dialog", { name: "Report message" });
     await expect(dialog.getByText("Moderators will see this message and your reason, but not who reported it.")).toBeVisible();
     await dialog.getByLabel("Anything moderators should know (optional)").fill("posted in every channel");
-    await screen(ben, "report-dialog");
+    await screen(ada, "report-dialog");
     await dialog.getByRole("button", { name: "Send report" }).click();
-    await expect(ben.getByText("Reported to the moderators.")).toBeVisible({ timeout: 30_000 });
+    await expect(ada.getByText("Reported to the moderators.")).toBeVisible({ timeout: 30_000 });
 
     await expect(ada.getByRole("button", { name: "Reports (1)" })).toBeVisible({ timeout: 30_000 });
     await ada.getByRole("button", { name: "Reports (1)" }).click();
@@ -6979,7 +7044,7 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await page.getByRole("button", { name: "Community settings" }).click();
     await page.getByRole("button", { name: "Audit log", exact: true }).click();
     await expect(page.getByRole("list", { name: "Audit log" })).toContainText("added the bot");
-    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("created a webhook");
+    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("made the webhook");
     await context.close();
   } finally {
     bot?.stdin?.end();

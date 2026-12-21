@@ -326,7 +326,13 @@ fn valid_invite<'a>(c: &'a Community, code_hash: &[u8], now: u64) -> Result<&'a 
         .ok_or_else(|| refused(&EntryError::NotFound("invite")))?;
     let expired = invite.expires_at != 0 && now > invite.expires_at;
     let used_up = invite.max_uses != 0 && invite.uses >= invite.max_uses;
-    if invite.revoked || expired || used_up {
+    if invite.revoked || used_up || c.maker_banned(invite) {
+        return Err(ApiError::new(
+            ErrorCode::EntryRefused,
+            "This invite no longer works. Ask for a new one.",
+        ));
+    }
+    if expired {
         return Err(refused(&EntryError::Invalid(
             "the invite is no longer valid",
         )));
@@ -382,6 +388,10 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
         ),
         EntryError::NotAMember => ApiError::not_a_member(),
         EntryError::NotPermitted | EntryError::Hierarchy => ApiError::not_permitted(),
+        EntryError::OpensChannel => ApiError::new(
+            ErrorCode::NotPermitted,
+            "That would change who can see the channel, which needs the “Manage roles” permission.",
+        ),
         EntryError::Invalid("banned") => ApiError::banned(),
         EntryError::Invalid("the invite is no longer valid") => ApiError::new(
             ErrorCode::EntryRefused,
@@ -1520,6 +1530,31 @@ impl CommunityService {
             })
     }
 
+    /// The member whose document lists `device`, revoked or not.
+    pub async fn holder_of(&self, device: &[u8]) -> Option<PublicKey> {
+        let guard = self.state.read().await;
+        guard.as_ref()?.members.iter().find_map(|(id, m)| {
+            let d = m.identity.document();
+            let listed = d.devices.iter().map(|x| &x.device_key).chain(&d.revoked);
+            listed
+                .into_iter()
+                .any(|k| k.as_bytes().as_slice() == device)
+                .then_some(*id)
+        })
+    }
+
+    /// Every device member `identity` has or had, as its document lists
+    /// them.
+    pub async fn devices_ever(&self, identity: &PublicKey) -> Vec<Vec<u8>> {
+        let guard = self.state.read().await;
+        let Some(m) = guard.as_ref().and_then(|c| c.members.get(identity)) else {
+            return Vec::new();
+        };
+        let d = m.identity.document();
+        let listed = d.devices.iter().map(|x| &x.device_key).chain(&d.revoked);
+        listed.map(|k| k.to_vec()).collect()
+    }
+
     /// Whether `device` belongs to a member now.
     pub async fn is_member_device(&self, device: &PublicKey) -> bool {
         if self.held_device(device) {
@@ -2065,6 +2100,13 @@ impl CommunityService {
         // a relayed entry is checked too.
         if own || c.is_conversation() {
             c.check_new(signed)
+                .map_err(|e| Failure::from(refused(&e)))?;
+        }
+        if let (false, Some(voucher)) = (
+            own,
+            relay.and_then(|r| PublicKey::from_bytes(&r.attester).ok()),
+        ) {
+            c.check_vouched(signed, &voucher)
                 .map_err(|e| Failure::from(refused(&e)))?;
         }
         // Apply to a copy; the state moves only once the entry is stored.
@@ -2807,12 +2849,9 @@ impl CommunityService {
         let Some(ban) = newest_ban else { return Ok(()) };
         // A Join proving an invite's code names the invite by the code's
         // hash; an older Join shows the code itself.
-        let invite = if join.code_proof.is_empty() {
-            (!join.invite_code.is_empty()).then(|| community::invite_code_hash(&join.invite_code))
-        } else {
-            join.code_hash.as_slice().try_into().ok()
-        };
-        let invite_created = invite
+        let invite_created = community::invite_named(join)
+            .ok()
+            .flatten()
             .and_then(|hash| c.invites.get(&hash))
             .map(|i| i.created);
         match invite_created {

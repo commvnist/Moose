@@ -1143,7 +1143,11 @@ message ReportCopy {
 
 // Open reports holding a copy for this device, in channels where its
 // member holds Manage Messages now, newest first, at most 200.
-message GetReports {}
+// A member's own messages reported are never listed to them.
+message GetReports {
+  // Also those closed, up to 50, until 30 days after they were filed.
+  bool closed = 1;
+}
 
 message Reports {
   repeated Report reports = 1;
@@ -1163,10 +1167,14 @@ message Report {
   // the stored envelope, which the moderator's device opens itself to
   // check the report's copy. The listing stops before these pass 4 MiB.
   bytes envelope = 30;
+  // Once closed: when (Unix seconds), and by whom (their member key).
+  uint64 closed_at = 31;
+  bytes closed_by = 32;
 }
 
 // Closes a report for every moderator, by a member holding Manage
-// Messages in its channel. NOT_FOUND when it is already closed.
+// Messages in its channel, with a device that was given a copy, and who
+// didn't write the message. NOT_FOUND when it is already closed.
 message CloseReport {
   uint64 id = 1;
 }

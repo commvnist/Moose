@@ -1,15 +1,21 @@
-// Managing a community: channels and categories, roles, members, channel
-// permissions, invites, bans and the audit log. Every change goes to the
+// Managing a community: channels and categories, roles, members and
+// bans. Who sees a channel is in Access.tsx, invites are in
+// Invites.tsx, the audit log in Audit.tsx. Every change goes to the
 // worker as an action; the worker signs it and the community applies it
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
 
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
-import { full, time } from "./dates";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { time } from "./dates";
 import { Client } from "./client";
+import { Access } from "./Access";
+import { Audit } from "./Audit";
+import { CopyLink, Invites } from "./Invites";
+import { RolePlace } from "./RolePlace";
+import { RemoveDialog, TimeoutDialog } from "./Moderate";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
-import { P, permissionWords } from "./permissions";
+import { P, PERMISSIONS } from "./permissions";
 import { Add } from "./ui/Add";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
@@ -20,14 +26,12 @@ import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
 import type {
   Action,
-  AuditEntry,
   AutomodRule,
   BotCard,
   Category,
   Channel,
   CommunityCopies,
   Member,
-  Overwrite,
   Role,
   Screen,
   Verification,
@@ -47,8 +51,13 @@ export function can(permissions: number, bit: bigint): boolean {
   return (p & P.administrator) !== 0n || (p & bit) !== 0n;
 }
 
+/// The member who has, or once had, the key `id`.
+export function memberWith(community: Community, id: string | null): Member | undefined {
+  return id === null ? undefined : community.members.find((m) => m.id === id || m.earlier?.includes(id));
+}
+
 export function act(client: Client, action: Action) {
-  return client.request({ op: "act", action });
+  return client.request<boolean>({ op: "act", action });
 }
 
 /// A value shown before the change that sets it has come back: starts as
@@ -56,7 +65,7 @@ export function act(client: Client, action: Action) {
 /// edits each build on the one before instead of on what was last applied.
 /// A refused change (`failures` grows) drops what was shown back to
 /// `value`.
-function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
+export function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
   const seen = JSON.stringify([value, failures]);
   const [state, setState] = useState({ value, seen });
   if (state.seen !== seen) {
@@ -335,12 +344,6 @@ export function ChannelSettings({
   // so saving never puts back what someone else changed meanwhile.
   const [draft, setDraft] = useState<Partial<Pick<Channel, "name" | "topic" | "category" | "slowmode">>>({});
   const { name, topic, category, slowmode } = { ...channel, ...draft };
-  const everyone = community.roles.find((r) => r.everyone);
-  const everyoneOverwrite = channel.overwrites.find((o) => o.role === everyone?.id);
-  const [isPrivate, setShownPrivate] = useLocal(
-    everyoneOverwrite ? (BigInt(everyoneOverwrite.deny) & P.viewChannel) !== 0n : false,
-    screen.failures,
-  );
   // Its place among the channels of the category chosen: until one is
   // picked, where its position puts it.
   const siblings = byPosition(community.channels.filter((c) => c.category === category || c.id === channel.id));
@@ -373,28 +376,6 @@ export function ChannelSettings({
     }
     setDraft({});
     setChosen(null);
-  }
-
-  async function setPrivate(on: boolean) {
-    if (!everyone) return;
-    setShownPrivate(on);
-    const allow = BigInt(everyoneOverwrite?.allow ?? 0) & ~P.viewChannel;
-    const deny = on
-      ? BigInt(everyoneOverwrite?.deny ?? 0) | P.viewChannel
-      : BigInt(everyoneOverwrite?.deny ?? 0) & ~P.viewChannel;
-    // Whoever makes a channel private keeps seeing it, unless they could
-    // anyway.
-    if (on && !can(community.permissions, P.administrator)) {
-      const mine = channel.overwrites.find((o) => o.member === screen.view?.me);
-      await act(client, {
-        kind: "setOverwrite",
-        channel: channel.id,
-        member: screen.view!.me,
-        allow: Number(BigInt(mine?.allow ?? 0) | P.viewChannel),
-        deny: Number(BigInt(mine?.deny ?? 0) & ~P.viewChannel),
-      });
-    }
-    await act(client, { kind: "setOverwrite", channel: channel.id, role: everyone.id, allow: Number(allow), deny: Number(deny) });
   }
 
   const form = useId();
@@ -472,145 +453,13 @@ export function ChannelSettings({
       </div>
     </>
   );
-  const permissions = (
-    <>
-      {channel.synced && (
-        <p className="muted">
-          This channel follows its category's permissions. Changing them here gives it its own, starting from the category's.
-        </p>
-      )}
-      <label className="toggle">
-        <input type="checkbox" checked={isPrivate} onChange={(e) => void setPrivate(e.target.checked)} />
-        <span>
-          <strong>Private channel</strong>
-          <small className="muted">Only the roles and members you allow below can see it.</small>
-        </span>
-      </label>
-      <Told fresh notice={screen.notice} />
-      <Overwrites client={client} screen={screen} community={community} channel={channel} />
-    </>
-  );
   const sections: Section[] = [];
   if (can(community.permissions, P.manageChannels)) sections.push({ id: "overview", name: "Overview", body: overview });
-  if (can(community.permissions, P.manageRoles)) sections.push({ id: "permissions", name: "Permissions", body: permissions });
+  if (can(community.permissions, P.manageRoles)) sections.push({ id: "permissions", name: "Permissions", body: <Access {...{ client, screen, community, channel }} /> });
   return <SettingsSurface title={`${voice ? "" : "#"}${channel.name}`} sections={sections} onClose={onClose} />;
 }
 
-type Setting = "allow" | "inherit" | "deny";
-
-function Overwrites({ client, screen, community, channel }: { client: Client; screen: Screen; community: Community; channel: Channel }) {
-  const [subjects, setSubjects] = useLocal(channel.overwrites, screen.failures);
-  const [adding, setAdding] = useState("");
-  const names = community.permissionNames.filter((p) => p.channel).map((p) => ({ value: p.value, ...permissionWords(p) }));
-  const missing = community.roles.filter((r) => !subjects.some((o) => o.role === r.id));
-  const [open, setOpen] = useState<string | null>(null);
-
-  function subjectName(o: Overwrite): string {
-    if (o.role !== undefined) return roleName(community.roles.find((r) => r.id === o.role));
-    const m = community.members.find((x) => x.id === o.member);
-    return m ? m.nickname || m.name : "A former member";
-  }
-
-  function key(o: Overwrite) {
-    return o.role !== undefined ? `r${o.role}` : `m${o.member}`;
-  }
-
-  function set(o: Overwrite, bit: bigint, to: Setting) {
-    let allow = BigInt(o.allow) & ~bit;
-    let deny = BigInt(o.deny) & ~bit;
-    if (to === "allow") allow |= bit;
-    if (to === "deny") deny |= bit;
-    setSubjects(subjects.map((x) => (key(x) === key(o) ? { ...x, allow: Number(allow), deny: Number(deny) } : x)));
-    void act(client, {
-      kind: "setOverwrite",
-      channel: channel.id,
-      ...(o.role !== undefined ? { role: o.role } : { member: o.member }),
-      allow: Number(allow),
-      deny: Number(deny),
-    });
-  }
-
-  return (
-    <section className="overwrites" aria-label="Permissions by role and member">
-      <ul className="subjects">
-        {subjects.map((o) => (
-          <li key={key(o)}>
-            <button className="subject" aria-expanded={open === key(o)} onClick={() => setOpen(open === key(o) ? null : key(o))}>
-              {subjectName(o)}
-            </button>
-            {open === key(o) && (
-              <table className="tristate">
-                <tbody>
-                  {names.map(({ value, name, about }) => {
-                    const bit = BigInt(value);
-                    const current: Setting =
-                      (BigInt(o.allow) & bit) !== 0n ? "allow" : (BigInt(o.deny) & bit) !== 0n ? "deny" : "inherit";
-                    return (
-                      <tr key={value}>
-                        <th scope="row">
-                          {name}
-                          {about && <small className="muted">{about}</small>}
-                        </th>
-                        <td>
-                          <div role="radiogroup" aria-label={`${name} for ${subjectName(o)}`} className="segmented">
-                            {(["deny", "inherit", "allow"] as Setting[]).map((s) => (
-                              <label key={s} className={current === s ? `on ${s}` : s}>
-                                <input
-                                  type="radio"
-                                  name={`${key(o)}-${value}`}
-                                  checked={current === s}
-                                  onChange={() => set(o, bit, s)}
-                                />
-                                {s === "allow" ? "Allow" : s === "deny" ? "Deny" : "Default"}
-                              </label>
-                            ))}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </li>
-        ))}
-      </ul>
-      {missing.length > 0 && (
-        <Add what="Add role…" empty={subjects.length === 0 && "Everyone has their roles' permissions here."}>
-          {(close) => (
-            <form
-              className="stack"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const role = Number(adding) || missing[0].id;
-                setAdding("");
-                setOpen(`r${role}`);
-                // An overwrite that changes nothing isn't kept, so the role
-                // is listed here until one of its settings is chosen.
-                setSubjects([...subjects, { role, allow: 0, deny: 0 }]);
-                close();
-              }}
-            >
-              <label>
-                <span>Role to add</span>
-                <select value={adding || missing[0].id} onChange={(e) => setAdding(e.target.value)}>
-                  {missing.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {roleName(r)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <FormEnd action="Add role" onCancel={close} />
-            </form>
-          )}
-        </Add>
-      )}
-    </section>
-  );
-}
-
-function roleName(r: Role | undefined): string {
+export function roleName(r: Role | undefined): string {
   if (!r) return "A deleted role";
   return r.everyone ? "@everyone" : r.name;
 }
@@ -647,11 +496,12 @@ export function CommunitySettings({
   const sections: Section[] = [{ id: "overview", name: "Overview", body: <Overview {...part} onLeave={onLeave} /> }];
   const add = (bit: bigint, id: string, name: string, body: ReactNode) => can(p, bit) && sections.push({ id, name, body });
   add(P.manageServer, "moderation", "Moderation", <Moderation {...part} />);
+  if (can(p, P.createInvite) || can(p, P.manageServer)) sections.push({ id: "invites", name: "Invites", body: <Invites {...part} /> });
   add(P.manageRoles, "roles", "Roles", <Roles {...part} />);
   add(P.banMembers, "bans", "Bans", <Bans {...part} />);
   add(P.manageServer, "bots", "Bots", <Bots {...part} />);
   add(P.manageChannels, "webhooks", "Webhooks", <Webhooks {...part} />);
-  add(P.viewAuditLog, "audit", "Audit log", <Audit client={client} community={community} />);
+  add(P.viewAuditLog, "audit", "Audit log", <Audit {...part} />);
   return <SettingsSurface title="Community settings" sections={sections} onClose={onClose} />;
 }
 
@@ -1072,13 +922,7 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
   const [draft, setDraft] = useState<{ name?: string; color?: string }>({});
   const before = { name: role.name, color: colorOf(role.color) };
   const { name, color } = { ...before, ...draft };
-  const groups: [string, (bit: bigint) => boolean][] = [
-    ["General", (b) => b < 1n << 16n],
-    ["Text", (b) => b >= 1n << 16n && b < 1n << 32n],
-    ["Voice", (b) => b >= 1n << 32n],
-  ];
-  function toggle(value: number, on: boolean) {
-    const bit = BigInt(value);
+  function toggle(bit: bigint, on: boolean) {
     const next = Number(on ? BigInt(permissions) | bit : BigInt(permissions) & ~bit);
     setPermissions(next);
     void act(client, { kind: "editRole", role: role.id, permissions: next });
@@ -1137,30 +981,26 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
         </>
       )}
       {role.everyone && <p className="muted">What every member can do, whatever other roles they have.</p>}
+      <RolePlace client={client} screen={screen} community={community} role={role} />
       <Told fresh notice={screen.notice} />
       <p className="muted">A permission applies as soon as it is switched.</p>
-      {groups.map(([title, inGroup]) => (
-        <fieldset key={title} className="switches">
-          <legend>{title}</legend>
-          {community.permissionNames
-            .filter((p) => inGroup(BigInt(p.value)))
-            .map((p) => {
-              const { name, about } = permissionWords(p);
-              return (
-                <label key={p.value} className="toggle">
-                  <input
-                    type="checkbox"
-                    aria-label={name}
-                    checked={(BigInt(permissions) & BigInt(p.value)) !== 0n}
-                    onChange={(e) => toggle(p.value, e.target.checked)}
-                  />
-                  <span>
-                    {name}
-                    {about && <small className="muted">{about}</small>}
-                  </span>
-                </label>
-              );
-            })}
+      {(["General", "Text", "Voice"] as const).map((group) => (
+        <fieldset key={group} className="switches">
+          <legend>{group}</legend>
+          {PERMISSIONS.filter((p) => p.group === group).map((p) => (
+            <label key={p.name} className="toggle">
+              <input
+                type="checkbox"
+                aria-label={p.name}
+                checked={(BigInt(permissions) & p.bit) !== 0n}
+                onChange={(e) => toggle(p.bit, e.target.checked)}
+              />
+              <span>
+                {p.name}
+                <small className="muted line">{p.about}</small>
+              </span>
+            </label>
+          ))}
         </fieldset>
       ))}
       {!role.everyone && (
@@ -1189,6 +1029,8 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
 }
 
 function Bans({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
+  const [cleaning, setCleaning] = useState<{ id: string; name: string } | null>(null);
+  const named = (b: Community["bans"][number]) => b.name ?? b.id.slice(0, 8);
   return (
     <div className="stack">
       <Told fresh notice={screen.notice} />
@@ -1202,12 +1044,20 @@ function Bans({ client, screen, community }: { client: Client; screen: Screen; c
                 <strong>{b.name ?? "Someone"}</strong> <code className="muted" title={b.id}>{b.id.slice(0, 8)}</code>
                 {b.reason && <span className="muted"> — {b.reason}</span>}
               </span>
-              <button onClick={() => void act(client, { kind: "unban", member: b.id })} aria-label={`Unban ${b.name ?? b.id.slice(0, 8)}`}>
-                Unban
-              </button>
+              <span className="row">
+                <button onClick={() => setCleaning({ id: b.id, name: named(b) })} aria-label={`Clean up after ${named(b)}`}>
+                  Clean up…
+                </button>
+                <button onClick={() => void act(client, { kind: "unban", member: b.id })} aria-label={`Unban ${named(b)}`}>
+                  Unban
+                </button>
+              </span>
             </li>
           ))}
         </ul>
+      )}
+      {cleaning && (
+        <RemoveDialog client={client} screen={screen} community={community} member={cleaning} name={cleaning.name} onClose={() => setCleaning(null)} />
       )}
     </div>
   );
@@ -1425,12 +1275,17 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
           {community.webhooks.map((w) => {
             const url = urlOf(w);
             const bot = w.relayBot ? community.members.find((m) => m.id === w.relayBot) : undefined;
+            const maker = community.members.find((m) => m.id === w.maker);
             return (
               <li key={w.id} className="stack">
                 <div className="row spread">
                   <span>
                     <strong>{w.name}</strong> <span className="muted">in #{channelName(w.channel)}</span>
                     {bot && <span className="muted"> · encrypted by {bot.name}</span>}
+                    {maker && <span className="muted"> · made by {maker.nickname || maker.name}</span>}
+                    {community.bans.some((b) => b.id === w.maker) && (
+                      <span className="muted"> · stopped: its maker is banned. A new URL starts it again.</span>
+                    )}
                   </span>
                   <span className="row">
                     <button
@@ -1521,52 +1376,14 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
   );
 }
 
-function Audit({ client, community }: { client: Client; community: Community }) {
-  const [entries, setEntries] = useState<AuditEntry[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // Read again whenever the community changes while the log is open.
-  useEffect(() => {
-    client
-      .request<AuditEntry[]>({ op: "audit" })
-      .then(setEntries)
-      .catch((e: Error) => setError(e.message));
-  }, [client, community]);
-  const who = (id: string | undefined, name: string | null | undefined) => {
-    if (!id) return "";
-    const m = community.members.find((x) => x.id === id);
-    return m ? m.nickname || m.name : (name ?? `someone (${id.slice(0, 8)})`);
-  };
-  if (error) return <Notice kind="error">{error}</Notice>;
-  if (!entries) return <p className="muted">Loading…</p>;
-  return (
-    <ol className="audit plain" aria-label="Audit log">
-      {entries.map((e) => (
-        <li key={e.sequence}>
-          <strong>{who(e.author, e.authorName)}</strong> {e.kind}
-          {e.target && <strong> {who(e.target, e.targetName)}</strong>}
-          <time className="muted" dateTime={new Date(e.time * 1000).toISOString()} title={full(e.time)}>
-            {time(e.time)}
-          </time>
-        </li>
-      ))}
-    </ol>
-  );
-}
-
 // -- Members ------------------------------------------------------------------
-
-const TIMEOUTS: [string, number][] = [
-  ["5 minutes", 5 * 60],
-  ["1 hour", 3600],
-  ["1 day", 86400],
-  ["1 week", 7 * 86400],
-];
 
 export function MemberCard({
   client,
   screen,
   community,
   member,
+  onRemove,
   onClose,
   profile,
   first,
@@ -1576,6 +1393,9 @@ export function MemberCard({
   screen: Screen;
   community: Community;
   member: Member;
+  /// Opens what removes or bans them, in this one's place: it outlasts
+  /// their membership.
+  onRemove: () => void;
   onClose: () => void;
   /// Their picture and what their profile says, shown first.
   profile?: ReactNode;
@@ -1588,8 +1408,7 @@ export function MemberCard({
   const me = screen.view?.me;
   const self = member.id === me;
   const [nickname, setNickname] = useState(member.nickname);
-  const [reason, setReason] = useState("");
-  const [length, setLength] = useState(TIMEOUTS[0][1]);
+  const [open, setOpen] = useState<"timeout" | null>(null);
   const now = Math.floor(Date.now() / 1000);
   const timedOut = member.timeoutUntil > now;
   const assignable = community.roles.filter((r) => !r.everyone);
@@ -1687,199 +1506,33 @@ export function MemberCard({
             <h3 id="moderation-title" className="dialog-section">
               Moderation
             </h3>
-            {can(p, P.timeoutMembers) &&
-              (timedOut ? (
-                <Setting name="Time out" about="Until it ends, they can read but not send or speak.">
-                  <button onClick={() => void act(client, { kind: "timeout", member: member.id, until: 0 })}>End timeout</button>
-                </Setting>
-              ) : (
-                <div className="field-row">
-                  <label>
-                    <span>Timeout length</span>
-                    <select value={length} onChange={(e) => setLength(Number(e.target.value))}>
-                      {TIMEOUTS.map(([text, seconds]) => (
-                        <option key={seconds} value={seconds}>
-                          {text}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button
-                    onClick={async () => {
-                      const text = TIMEOUTS.find(([, s]) => s === length)?.[0] ?? "";
-                      const yes = await ask({
-                        title: `Time ${name} out for ${text}?`,
-                        about: "They can read but not send or speak.",
-                        act: "Time out",
-                      });
-                      if (!yes) return;
-                      void act(client, { kind: "timeout", member: member.id, until: Math.floor(Date.now() / 1000) + length });
-                    }}
-                  >
-                    Time out
+            {can(p, P.timeoutMembers) && (
+              <Setting name="Time out" about="Until it ends, they can read but not send or speak.">
+                {timedOut ? (
+                  <button type="button" onClick={() => void act(client, { kind: "timeout", member: member.id, until: 0 })}>
+                    End timeout
                   </button>
-                </div>
-              ))}
-            {can(p, P.kickMembers) && (
-              <Setting name="Remove from the community" about="They can come back with an invite.">
-                <button
-                  onClick={async () => {
-                    const yes = await ask({
-                      title: `Remove ${name} from ${community.name}?`,
-                      about: "They can come back with an invite.",
-                      act: "Remove",
-                    });
-                    if (!yes) return;
-                    await act(client, { kind: "kick", member: member.id });
-                    onClose();
-                  }}
-                >
-                  Remove
+                ) : (
+                  <button type="button" onClick={() => setOpen("timeout")}>
+                    Time out…
+                  </button>
+                )}
+              </Setting>
+            )}
+            {(can(p, P.kickMembers) || can(p, P.banMembers)) && (
+              <Setting
+                name={can(p, P.kickMembers) ? "Take them out" : "Keep them out"}
+                about={`${can(p, P.kickMembers) ? "Remove" : "Ban"}${can(p, P.kickMembers) && can(p, P.banMembers) ? " or ban" : ""} them, and choose what happens to their links and messages.`}
+              >
+                <button type="button" onClick={onRemove}>
+                  {can(p, P.kickMembers) ? "Remove…" : "Ban…"}
                 </button>
               </Setting>
             )}
-            {can(p, P.banMembers) && (
-              <form
-                className="field-row"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!(await ask({ title: `Ban ${name}?`, about: "They can't come back until unbanned.", act: "Ban" }))) return;
-                  await act(client, { kind: "ban", member: member.id, reason: reason.trim() || undefined });
-                  onClose();
-                }}
-              >
-                <label>
-                  <span>Ban reason</span>
-                  <input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Optional" maxLength={512} />
-                </label>
-                <button type="submit">
-                  Ban
-                </button>
-              </form>
-            )}
+            {open === "timeout" && <TimeoutDialog client={client} member={member} name={name} onClose={() => setOpen(null)} />}
           </section>
         )}
       </div>
     </Dialog>
-  );
-}
-
-// -- Invites ------------------------------------------------------------------
-
-const EXPIRY: [string, number][] = [
-  ["1 hour", 1],
-  ["1 day", 24],
-  ["7 days", 7 * 24],
-  ["Never", 0],
-];
-const USES: [string, number][] = [
-  ["No limit", 0],
-  ["1 use", 1],
-  ["5 uses", 5],
-  ["10 uses", 10],
-  ["25 uses", 25],
-  ["100 uses", 100],
-];
-
-/// `standing` is the link the community was founded with, which doesn't
-/// lapse; anyone may also make a link that lapses or allows a set number
-/// of joins.
-export function InviteDialog({
-  client,
-  screen,
-  standing,
-  onClose,
-}: {
-  client: Client;
-  screen: Screen;
-  standing: string | null;
-  onClose: () => void;
-}) {
-  const [hours, setHours] = useState(7 * 24);
-  const [uses, setUses] = useState(0);
-  // The link, and the failures counted when it was made: a later failure
-  // may be the server refusing it, so the link is no longer offered.
-  const [made, setMade] = useState<{ link: string; failures: number } | null>(null);
-  const shown = made && made.failures === screen.failures ? made.link : null;
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  async function make() {
-    setBusy(true);
-    setError(null);
-    try {
-      const link = await client.request<string>({ op: "createInvite", hours, maxUses: uses });
-      setMade({ link, failures: screen.failures });
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Dialog title="Invite people" onClose={onClose}>
-      <div className="stack">
-        {standing && (
-          <>
-            <p className="muted">Send this link to people you want in the community. It doesn't expire.</p>
-            <CopyLink link={standing} label="Community invite link" main={!shown} />
-          </>
-        )}
-        {standing && <h3 className="dialog-section">Make a link that expires</h3>}
-        <div className="field-pair">
-          <label>
-            <span>Expires after</span>
-            <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
-              {EXPIRY.map(([text, h]) => (
-                <option key={h} value={h}>
-                  {text}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span>Can be used</span>
-            <select value={uses} onChange={(e) => setUses(Number(e.target.value))}>
-              {USES.map(([text, n]) => (
-                <option key={n} value={n}>
-                  {text}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        {error && (
-          <Notice kind="error">{error}</Notice>
-        )}
-        <Told fresh notice={screen.notice} />
-        {shown && <CopyLink link={shown} label="Invite link" main />}
-        <FormEnd
-          action="Create link"
-          busy={busy && "Making a link…"}
-          quiet={!!(standing || shown)}
-          onAction={() => void make()}
-          onCancel={standing || shown ? undefined : onClose}
-        />
-      </div>
-    </Dialog>
-  );
-}
-
-/// `main` marks the link the dialog was opened for, so its button is the
-/// dialog's main one.
-function CopyLink({ link, label, main = false }: { link: string; label: string; main?: boolean }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="row">
-      <input readOnly value={link} aria-label={label} onFocus={(e) => e.target.select()} />
-      <button
-        className={main ? "primary" : undefined}
-        onClick={async () => {
-          await navigator.clipboard?.writeText(link).catch(() => undefined);
-          setCopied(true);
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </button>
-    </div>
   );
 }

@@ -37,6 +37,7 @@ use opaque_ke::{
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
+mod audit;
 mod inbox;
 mod manage;
 mod servers;
@@ -906,6 +907,20 @@ pub fn mark_server(
 pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
     let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(err);
     Ok(servers::merge(&parse(a)?, &parse(b)?).to_string())
+}
+
+/// A new invite code, base64url, that a join proves rather than reveals.
+#[wasm_bindgen]
+pub fn new_invite_code() -> String {
+    b64(&comvoip_core::community::new_invite_code())
+}
+
+/// The id [`Session::invites`] gives the invite of `code` (base64url).
+#[wasm_bindgen]
+pub fn invite_id(code: &str) -> Result<String, JsError> {
+    Ok(b64(&comvoip_core::community::invite_code_hash(&unb64(
+        code,
+    )?)))
 }
 
 /// An account list (JSON) keyed on `key` with entry `id` added
@@ -1910,11 +1925,9 @@ impl Session {
 
     /// Creates an invite that lapses after `hours` (0: never) and allows
     /// `max_uses` joins (0: any number); returns its secret code, which
-    /// the invite link carries after `#`. `keyed`: the invite carries a key
-    /// derived from its code, so a join proves the code rather than
-    /// revealing it to the servers keeping copies (apps before 0.3.0 reveal
-    /// the code, which the log refuses, so they can't join by such an
-    /// invite).
+    /// the invite link carries after `#`. A join proves the code rather
+    /// than revealing it, so nobody reading the log learns a link that
+    /// still works (apps before 0.3.0 can't join by it).
     /// Errs when the change is refused at once (the reason also comes as a
     /// `failed` event).
     pub fn create_invite(
@@ -1922,17 +1935,8 @@ impl Session {
         hours: f64,
         max_uses: f64,
         now_ms: f64,
-        keyed: bool,
     ) -> Result<String, JsError> {
-        // A keyed invite's code has the form its joiner proves rather than
-        // reveals.
-        let code = if keyed {
-            comvoip_core::community::new_invite_code()
-        } else {
-            let mut code = vec![0u8; 16];
-            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
-            code
-        };
+        let code = comvoip_core::community::new_invite_code();
         let expires_at = if hours > 0.0 {
             (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
         } else {
@@ -1943,13 +1947,9 @@ impl Session {
                 code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
                 expires_at,
                 max_uses: max_uses as u32,
-                code_key: if keyed {
-                    comvoip_core::community::invite_code_key(&code)
-                        .public()
-                        .to_vec()
-                } else {
-                    Vec::new()
-                },
+                code_key: comvoip_core::community::invite_code_key(&code)
+                    .public()
+                    .to_vec(),
                 ..Default::default()
             },
         );
@@ -1978,8 +1978,76 @@ impl Session {
         })
     }
 
-    /// The audit log, newest first, as JSON (see [`manage::audit`]); built
-    /// only when asked for, since it reads up to 200 entries.
+    /// The name the log last had for `identity` (hex), also once they left.
+    pub fn name_of(&self, identity: &str) -> Option<String> {
+        let id =
+            comvoip_core::keys::PublicKey::from_bytes(&manage::key_hex(identity).ok()?).ok()?;
+        match self.engine.member_profile(&id) {
+            Some(behind) => Some(behind.display_name.clone()),
+            None => self
+                .names()
+                .get(id.as_bytes().as_slice())
+                .map(|n| n.name.clone()),
+        }
+    }
+
+    /// Every key the holder of `identity` (hex) has had, the one they have
+    /// now first, all hex (see [`manage::keys_of`]).
+    pub fn keys_of(&self, identity: &str) -> Vec<String> {
+        let key = manage::key_hex(identity).ok();
+        let Some(key) = key.and_then(|k| PublicKey::from_bytes(&k).ok()) else {
+            return vec![identity.to_owned()];
+        };
+        let keys = manage::keys_of(self.engine.log(), key);
+        keys.iter().map(hex).collect()
+    }
+
+    /// How many changes the server hasn't answered for yet.
+    pub fn changes_waiting(&self) -> f64 {
+        self.engine.changes_waiting() as f64
+    }
+
+    /// The community's invites, newest first, as JSON (see
+    /// [`manage::invites`]); built only when asked for, since it reads the
+    /// whole log.
+    pub fn invites(&self, now_ms: f64) -> String {
+        let names = self.names();
+        let list = self
+            .engine
+            .community()
+            .map(|c| manage::invites(c, self.engine.log(), &names, (now_ms / 1000.0) as u64));
+        Value::from(list.unwrap_or_default()).to_string()
+    }
+
+    /// What someone with `role` and no other may do in each channel, as a
+    /// JSON list of `{channel, permissions}`.
+    pub fn view_as(&self, role: f64) -> String {
+        let seen: Vec<Value> = self.engine.community().map_or_else(Vec::new, |c| {
+            let may = |id| c.role_permissions(role as u64, id).0;
+            c.channels
+                .keys()
+                .map(|&id| json!({"channel": id, "permissions": may(id)}))
+                .collect()
+        });
+        Value::Array(seen).to_string()
+    }
+
+    /// The audit log in sentences, newest first, as JSON (see
+    /// [`audit::read`]): the newest `limit` entries, of one
+    /// `kind`, and done by or to `person` (hex) where those are given,
+    /// under whichever key they held at the time.
+    pub fn audit_log(&self, person: Option<String>, kind: Option<String>, limit: u32) -> String {
+        let person = person.map_or_else(Vec::new, |id| self.keys_of(&id));
+        let query = audit::Query {
+            person,
+            kind,
+            limit: limit as usize,
+        };
+        audit::read(self.engine.log(), self.engine.names_key().as_ref(), &query).to_string()
+    }
+
+    /// The newest 200 entries by kind, as JSON (see [`manage::audit`]), for
+    /// what the app itself looks up in the log.
     pub fn audit(&self) -> String {
         let names = self.names();
         Value::Array(manage::audit(self.engine.log(), &names)).to_string()
@@ -2130,10 +2198,10 @@ impl Session {
     /// callStarted: Unix ms the call was seen to begin, or null}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
     /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
-    /// permissions (this member's, across the community),
-    /// permissionNames}}`; `community` is null before the log loads.
+    /// permissions (this member's, across the community)}}`; `community` is
+    /// null before the log loads.
     /// `viewers` are the members who may view the channel. See [`manage`]
-    /// for roles, overwrites and permission names.
+    /// for roles and overwrites.
     pub fn view(&self, now_ms: f64) -> String {
         let me = self.engine.identity();
         // Names as members see them: sealed names opened with the names
@@ -2200,8 +2268,11 @@ impl Session {
                     } else {
                         document.display_name.clone()
                     };
+                    let mut earlier = m.identity.key_history();
+                    earlier.retain(|key| key != id);
                     json!({
                         "id": hex(id),
+                        "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
                         "identity": hex(&document.identity_key),
                         "memberKey": member_key,
                         "name": name,
@@ -2267,7 +2338,6 @@ impl Session {
                 // stand while servers keep copies of a community.
                 "revealingInvites": c.revealing_invites(now).len(),
                 "permissions": c.base_permissions(&me).0,
-                "permissionNames": manage::permission_names(),
                 "webhooks": manage::webhooks(c),
             })
         });
@@ -2546,6 +2616,8 @@ fn event_json(event: &Event) -> Value {
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
                 "edits": r.reported.as_ref().and_then(|m| m.edits).map(|(id, r)| json!({"id": id, "ref": b64(&r)})),
                 "problem": r.problem,
+                "closedAt": r.closed.as_ref().map(|c| c.0),
+                "closedBy": r.closed.as_ref().and_then(|c| c.1).map(|k| hex(&k)),
             })).collect::<Vec<_>>(),
         }),
         Event::Reported {

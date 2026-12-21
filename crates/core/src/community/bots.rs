@@ -395,6 +395,8 @@ pub struct Webhook {
     pub token_hash: [u8; 32],
     /// The bot that encrypts its posts, when one is named.
     pub relay_bot: Option<PublicKey>,
+    /// Who made its present URL, and so knows it.
+    pub maker: PublicKey,
 }
 
 impl Community {
@@ -503,6 +505,7 @@ impl Community {
                 name: c.name,
                 token_hash,
                 relay_bot,
+                maker: cx.author,
             },
         );
         Ok(Effect::None)
@@ -525,6 +528,7 @@ impl Community {
             return Err(EntryError::Invalid("the change changes nothing"));
         }
         webhook.token_hash = hash;
+        webhook.maker = cx.author;
         Ok(Effect::None)
     }
 
