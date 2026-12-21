@@ -269,28 +269,13 @@ fn stored_send_id(sender_device: &[u8], m: &pb::SendMessage) -> Option<Vec<u8>> 
     if m.send_id.is_empty() {
         None
     } else if sender_device.is_empty() {
-        Some(sealed_send_id(&m.send_id, &m.delete_tag))
+        let mut hash = Sha256::new_with_prefix(b"comvoip.v1 sealed-send-id");
+        hash.update(&m.send_id);
+        hash.update(&m.delete_tag);
+        Some(hash.finalize()[..16].to_vec())
     } else {
         Some(m.send_id.clone())
     }
-}
-
-/// A sealed row's send id for `send_id` posted with deletion tag `tag`.
-fn sealed_send_id(send_id: &[u8], tag: &[u8]) -> Vec<u8> {
-    let mut hash = Sha256::new_with_prefix(b"comvoip.v1 sealed-send-id");
-    hash.update(send_id);
-    hash.update(tag);
-    hash.finalize()[..16].to_vec()
-}
-
-/// The sealed row's send id that `m`'s send id has where it was posted
-/// with no tag, as a 0.6 app posts to this server: an app updated between
-/// two tries sends the second with one. Only a post of the send id itself
-/// makes this form, and the unique index keeps it to one row, so a reader
-/// can plant it only once the send id is out, when the sender's own row
-/// already holds it or a form the lookups try first.
-fn tagless_send_id(m: &pb::SendMessage) -> Option<Vec<u8>> {
-    (!m.send_id.is_empty()).then(|| sealed_send_id(&m.send_id, &[]))
 }
 
 /// The acceptance of a message stored with `m`'s send id and deletion tag in
@@ -298,29 +283,26 @@ fn tagless_send_id(m: &pb::SendMessage) -> Option<Vec<u8>> {
 /// the sender can make, keeps another reader, who knows the send id, from
 /// having the sender's text taken for one they stored and deleted. The first
 /// try may have come sealed and this one signed in, so both forms of the
-/// send id are looked for, and the form a 0.6 app's sealed post with no
-/// tag has ([`tagless_send_id`]).
+/// send id are looked for.
 async fn deleted_before(
     conn: &mut sqlx::PgConnection,
     space: i64,
     m: &pb::SendMessage,
 ) -> Result<Option<pb::MessageAccepted>, ServerError> {
-    let (Some(sealed), Some(tagless)) = (stored_send_id(&[], m), tagless_send_id(m)) else {
+    let Some(sealed) = stored_send_id(&[], m) else {
         return Ok(None);
     };
     let found: Option<(i64, i64)> = sqlx::query_as(
         "SELECT message, server_time FROM deleted_sends
          WHERE space = $1
-           AND mark IN (sha256(int8send($2) || $3 || $4), sha256(int8send($2) || $5 || $4),
-                        sha256(int8send($2) || $6))
-         ORDER BY mark = sha256(int8send($2) || $6) LIMIT 1",
+           AND mark IN (sha256(int8send($2) || $3 || $4), sha256(int8send($2) || $5 || $4))
+         LIMIT 1",
     )
     .bind(space)
     .bind(i(m.channel))
     .bind(m.send_id.as_slice())
     .bind(m.delete_tag.as_slice())
     .bind(sealed)
-    .bind(tagless)
     .fetch_optional(conn)
     .await?;
     Ok(found.map(|(id, server_time)| pb::MessageAccepted {
@@ -1883,33 +1865,32 @@ impl Delivery {
     /// by this device (empty where `m` is sealed) or by a sealed sender, if
     /// any: a message sent sealed, its answer lost, may come again signed.
     /// A sealed one is by the same sender, which the deletion tag shows
-    /// ([`stored_send_id`]), or was stored before there were tags: as it
-    /// was (0.6 servers), or hashed with no tag (0.6 apps posting here,
-    /// [`tagless_send_id`]); an app updated between two tries sends the
-    /// second with one. The sender's own signed row comes first, then the
-    /// tagged form, then those from before tags.
+    /// ([`stored_send_id`]), or was stored before there were tags: an app
+    /// updated between two tries sends the second with one. One a 0.6 app
+    /// posted here has no tag, and an app that took it over from 0.6 sends
+    /// it again with none, which finds that form and only that one: a
+    /// tagless row says nothing of who sent it, so a text with a tag never
+    /// takes one for its own. The sender's own signed row comes first.
     async fn sent_before(
         &self,
         community: &CommunityService,
         sender_device: &[u8],
         m: &pb::SendMessage,
     ) -> Result<Option<pb::MessageAccepted>, Failure> {
-        let (Some(sealed), Some(tagless)) = (stored_send_id(&[], m), tagless_send_id(m)) else {
+        let Some(sealed) = stored_send_id(&[], m) else {
             return Ok(None);
         };
         let row = sqlx::query(
             "SELECT id, server_time, deleted_hash IS NOT NULL FROM messages
              WHERE space = $1 AND ((sender_device = $2 AND send_id = $3)
-                 OR (sender_device = '' AND send_id IN ($3, $4, $5)))
-             ORDER BY CASE WHEN sender_device <> '' THEN 0 WHEN send_id = $4 THEN 1
-                           WHEN send_id = $3 THEN 2 ELSE 3 END
+                 OR (sender_device = '' AND send_id IN ($3, $4)))
+             ORDER BY CASE WHEN sender_device <> '' THEN 0 WHEN send_id = $4 THEN 1 ELSE 2 END
              LIMIT 1",
         )
         .bind(sp(community))
         .bind(sender_device)
         .bind(m.send_id.as_slice())
         .bind(sealed)
-        .bind(tagless)
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
