@@ -593,6 +593,8 @@ interface Conn extends Wakeful {
   /// When a connection last failed, and last signed in.
   failedAt: number;
   signedInAt: number;
+  /// When a frame last went out on this connection (`keepOpen`).
+  sentAt: number;
   /// Conversations hosted on this server, by key.
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
@@ -1289,6 +1291,7 @@ function afterOwn(c: Conn, session: Session) {
     () => {
       if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
         for (const frame of frames) ws.send(frame);
+        if (frames.length > 0) c.sentAt = Date.now();
         for (const request of sealed) void postSealed(c, session, request);
       }
     },
@@ -2875,6 +2878,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     inSince: 0,
     signedIn: false,
     failedAt: 0,
+    sentAt: 0,
     signedInAt: 0,
     spaces: new Map(),
     creating: [],
@@ -4738,6 +4742,7 @@ function spaceGave(c: Conn, s: Space, session: Session) {
     () => {
       if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
         for (const frame of frames) ws.send(frame);
+        if (frames.length > 0) c.sentAt = Date.now();
       }
     },
     (error) => unsaved(ws, error),
@@ -6727,6 +6732,27 @@ function failOver() {
 }
 
 setInterval(failOver, PLACEMENT_TICK_MS);
+
+/// How long a connection may send nothing before the app asks its server
+/// something only to keep it open: the server closes one silent for 120
+/// seconds (crates/server/src/config.rs, `idle_timeout`), and a browser
+/// can't send a WebSocket ping.
+const KEEP_OPEN_MS = 60_000;
+
+/// Keeps open each signed-in connection that has sent nothing for
+/// `KEEP_OPEN_MS`, while the page is hidden too: its server closes a silent
+/// one all the same.
+function keepOpen() {
+  const now = Date.now();
+  for (const c of allConns()) {
+    if (!c.signedIn || !c.session || c.socket?.readyState !== WebSocket.OPEN || now - Math.max(c.sentAt, c.signedInAt) < KEEP_OPEN_MS) continue;
+    c.sentAt = now;
+    apart(c.host, c.session, (session) => session.keep_open(now));
+    after(c);
+  }
+}
+
+setInterval(keepOpen, PLACEMENT_TICK_MS);
 
 /// Once `c` has stayed unreachable a while, reads each conversation it
 /// hosts from a copy of it, read-only (`readReplica`).

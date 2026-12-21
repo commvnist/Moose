@@ -723,6 +723,9 @@ enum Pending {
         since: u64,
     },
     LeaveReport,
+    /// Asked only so the connection isn't closed as idle; its answer
+    /// changes nothing.
+    KeepOpen,
     Head,
     Entries,
     Submit(Signed),
@@ -1939,6 +1942,16 @@ impl Engine {
         );
         self.pump();
         true
+    }
+
+    /// Asks the server for its head, answer unread, so a connection that has
+    /// sent nothing else in a while isn't closed as idle: the server closes
+    /// one silent for 120 seconds, and a browser can't send a WebSocket
+    /// ping.
+    pub fn keep_open(&mut self, now_ms: u64) {
+        self.set_time(now_ms);
+        self.request(Pending::KeepOpen, Request::GetHead(pb::GetHead::default()));
+        self.pump();
     }
 
     /// Whether this member, reading a copy, may report its hub out of
@@ -4386,6 +4399,7 @@ impl Engine {
                 self.sign_failover(since, g.reports);
             }
             (Pending::LeaveReport, Reply::Ok(_)) => {}
+            (Pending::KeepOpen, _) => {}
             (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
                 self.events.push(Event::SpaceCreated {
                     space: created.space,
@@ -4712,6 +4726,8 @@ impl Engine {
             // Left again with the next round; a failover elsewhere then
             // counts this member's report only if it was left before.
             Pending::LeaveReport => {}
+            // The next one is sent a minute later.
+            Pending::KeepOpen => {}
             // The home or the hub refused the relay: the app reaches the
             // hub another way.
             Pending::Auth if self.relaying => self.relay_ended(e.message),

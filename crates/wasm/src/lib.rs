@@ -1553,6 +1553,13 @@ impl Session {
         self.engine.tick(now_ms as u64);
     }
 
+    /// Asks the server something whose answer changes nothing, so the
+    /// connection isn't closed as idle: call it on a connection that has
+    /// sent nothing for a minute.
+    pub fn keep_open(&mut self, now_ms: f64) {
+        self.engine.keep_open(now_ms as u64);
+    }
+
     /// When to call [`Session::tick`] next (Unix ms), or undefined.
     pub fn next_wakeup(&self) -> Option<f64> {
         self.engine.next_wakeup().map(|t| t as f64)

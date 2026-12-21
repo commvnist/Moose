@@ -88,6 +88,11 @@ class Engine {
   next_wakeup(): number | undefined {
     return undefined;
   }
+  /// Counted, by space, where the worker can read it (`keptOpen`).
+  keep_open() {
+    const kept = ((globalThis as { keptOpen?: string[] }).keptOpen ??= []);
+    kept.push(this.space);
+  }
   send_content(channel: number, json: string) {
     const { text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json) as Partial<Text>;
     const made = { ref: sendId, sendId, text, channel };

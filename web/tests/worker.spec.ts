@@ -30,7 +30,7 @@ globalThis.WebSocket = class {
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, kept: () => history };
+globalThis.inside = { serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, keepOpen, kept: () => history };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -782,6 +782,30 @@ test("a move says while the new server can't be reached, and stops saying it onc
   await says(app, NEW, { space: "", events: [{ type: "signedIn", member: false }] });
   await expect.poll(waits).toEqual({});
   await says(app, NEW, { space: "", events: [{ type: "replicaRefused", from: HOME, space: "0", message: "No copy here." }] });
+});
+
+test("a connection that has sent nothing for a minute asks its server something, once a minute", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  // The worker's clock, moved on by `later` from the sign-in.
+  const at = (later: number) =>
+    app.worker.evaluate(
+      ([home, later]) => {
+        const g = globalThis as any;
+        g.from ??= g.inside.conns.get(home).signedInAt;
+        Date.now = () => g.from + later;
+        g.sockets.findLast((s: any) => s.host === home).readyState = 1;
+        g.inside.keepOpen();
+        return (g.keptOpen ?? []).length;
+      },
+      [HOME, later] as const,
+    );
+  expect(await at(59_000)).toBe(0);
+  expect(await at(60_000)).toBe(1);
+  // Not again until another minute has passed without a frame.
+  expect(await at(119_000)).toBe(1);
+  expect(await at(120_000)).toBe(2);
 });
 
 test("a community read from a copy goes back to its server, however often that couldn't be reached", async ({ context }) => {

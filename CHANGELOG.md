@@ -358,6 +358,7 @@ doesn't exist.
 
 ### Fixed
 
+- A quiet connection no longer drops and reconnects every two minutes.
 - A connection that drops and comes back within three seconds no longer
   flashes "You're offline" or "Connecting…". One lost for longer is
   shown after those three seconds, and one not yet made is shown at once,
