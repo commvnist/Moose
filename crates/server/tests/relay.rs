@@ -785,3 +785,79 @@ async fn few_requests_of_one_home_wait_to_join_a_call() {
     drop(waiting);
     assert_ne!(ask().await, ErrorCode::RateLimited);
 }
+
+/// A device removed from its member's identity gets no more of the
+/// conversation through the stream it has open; the member's other device
+/// keeps its own.
+#[tokio::test]
+async fn a_removed_devices_stream_ends_and_its_members_other_ones_go_on() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let space = chat.space;
+    let laptop = SigningKey::generate();
+    let first = chat.bob.document_at("bob@b.example", 1);
+    let both = moose_core::identity::next_document(&chat.bob.identity, &first, |c| {
+        let certificate =
+            issue_device_certificate(&chat.bob.identity, laptop.public(), "Laptop", 2);
+        moose_core::identity::add_device(c, &certificate);
+    })
+    .unwrap();
+    let to = Host::parse(A).unwrap();
+    let path = format!("/v1/peer/spaces/{space}/listen");
+    let open = async |device: &SigningKey| {
+        let open = pb::ClientFrame {
+            request_id: 1,
+            space,
+            request: Some(Request::OpenSpace(pb::OpenSpace::default())),
+        };
+        let body = pb::PeerRelay {
+            request: Some(hub_request(device, A, space, open, now())),
+            identity_document: Some(both.clone()),
+        }
+        .encode_to_vec();
+        let signature = peer::sign(&b.app, &to, "POST", &path, &body, now());
+        let limit = Duration::from_secs(10);
+        let posted = b.app.peers.post_streaming(
+            &to,
+            &path,
+            &signature,
+            body,
+            limit,
+            Duration::from_secs(60),
+        );
+        let response = posted.await.unwrap();
+        assert_eq!(response.status(), 200);
+        response
+    };
+    let mut removed = open(&chat.bob.device).await;
+    let mut kept = open(&laptop).await;
+    // Bob removes the first one from the laptop, signed in at the hub.
+    let without = moose_core::identity::next_document(&chat.bob.identity, &both, |c| {
+        moose_core::identity::revoke_device(c, &chat.bob.device.public());
+    })
+    .unwrap();
+    let bob = Person {
+        identity: SigningKey::generate(),
+        device: laptop,
+        recovery: RecoveryKey::generate(),
+    };
+    let (_at_a_bob, ready) = Client::login_with(a, &bob, without).await;
+    ready.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(_)) = removed.chunk().await {}
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the removed device's stream still open after 10 s"
+    );
+    // Past its Ready, the other's says nothing for a second.
+    loop {
+        match tokio::time::timeout(Duration::from_secs(1), kept.chunk()).await {
+            Err(_) => break,
+            Ok(Ok(Some(_))) => {}
+            Ok(_) => panic!("the other device's stream ended"),
+        }
+    }
+}

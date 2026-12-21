@@ -439,6 +439,9 @@ pub async fn listen(
     uri: axum::http::Uri,
     body: Body,
 ) -> Result<Response, Failure> {
+    // Before the device is checked, so a removal stored from then on ends
+    // the stream.
+    let revocations = app.events.revocations();
     let r = relayed(&app, addr, &headers, &uri, space, body).await?;
     if !matches!(r.frame.request, Some(Request::OpenSpace(_))) {
         return Err(Failure::bad_request(
@@ -473,7 +476,7 @@ pub async fn listen(
         _connected: connected,
         _opened: opened,
     };
-    tokio::spawn(stream.run(first, events, resets, returns, tx));
+    tokio::spawn(stream.run(first, events, resets, returns, revocations, tx));
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
             .await
@@ -634,9 +637,9 @@ struct Stream {
 impl Stream {
     /// Sends `first`, then the conversation's events for this device, until
     /// the reader goes, falls behind, a newer stream replaces it, its
-    /// member joins again from another device, `STREAM_LASTS` passes, or
-    /// the server stops; the relay ends with it
-    /// (`RelayEnded`), and its device catches up as after a dropped
+    /// member joins again from another device, the device is removed from
+    /// its member's identity, `STREAM_LASTS` passes, or the server stops;
+    /// the relay ends with it (`RelayEnded`), and its device catches up as after a dropped
     /// connection.
     async fn run(
         mut self,
@@ -644,6 +647,7 @@ impl Stream {
         mut events: tokio::sync::broadcast::Receiver<Arc<crate::Outgoing>>,
         mut resets: tokio::sync::watch::Receiver<u64>,
         mut returns: tokio::sync::broadcast::Receiver<Arc<crate::bus::Rejoined>>,
+        mut revocations: tokio::sync::broadcast::Receiver<Arc<crate::bus::Revoked>>,
         tx: mpsc::Sender<Bytes>,
     ) {
         let send = |bytes: Bytes| {
@@ -684,6 +688,11 @@ impl Stream {
                         &self.session.identity,
                         &self.session.device,
                     ) => {}
+                    _ => return,
+                },
+                // Missed removals end it too: one still listed opens it again.
+                revoked = revocations.recv() => match revoked {
+                    Ok(r) if !r.names(&self.session.identity, &self.session.device) => {}
                     _ => return,
                 },
                 _ = &mut self.place.replaced => return,

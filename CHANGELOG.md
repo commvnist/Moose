@@ -23,6 +23,10 @@ doesn't exist.
 - A conversation that moved to a server isn't written there before that
   server has taken over from the old one, and a new message never gets the
   number of an earlier one while a conversation is moving in.
+- A long conversation being loaded or copied no longer slows down the
+  others on its server.
+- A device removed from an account stops getting conversations through its
+  home server at once, not only on its own connection.
 
 ## [0.8.0] - 2026-12-21
 
