@@ -262,6 +262,21 @@ test("trying again a message that is no longer here says so", async ({ context }
   await expect(ask(one, { op: "sendAgain", key: "gone meanwhile" })).rejects.toThrow("no longer here to send");
 });
 
+test("a message tried again in two tabs at once is sent by one of them", async ({ context }) => {
+  await device(context);
+  const first = await tab(context);
+  await write(first, "once");
+  await says(first, HOME, { space: "7", refuse: "once" });
+  await save(first);
+  const [one, two] = [await tab(context), await tab(context)];
+  await first.page.close();
+  for (const each of [one, two]) await expect.poll(() => rows(each)).toEqual([["once", "not sent"]]);
+  const again = { op: "send", key: "once", channel: 1, text: "once" };
+  const answers = await Promise.allSettled([ask(one, again), ask(two, again)]);
+  expect(answers.map((a) => a.status).sort()).toEqual(["fulfilled", "rejected"]);
+  expect([...(await sends(one)), ...(await sends(two))]).toEqual(["once"]);
+});
+
 test("a device that keeps no messages keeps none of those it shows", async ({ context }) => {
   await device(context);
   const one = await tab(context, "/src/worker.ts?keeps-none");

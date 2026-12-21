@@ -560,3 +560,69 @@ test("neither way out of a device leaves the names its notifications show", asyn
     await page.close();
   }
 });
+
+test("a message that finds the browser's storage full is kept in place of the oldest tenth", async ({ tab }) => {
+  const kept = await (await tab()).evaluate(
+    async ([place, first, last]) => {
+      const history = await store.openHistory(() => {});
+      for (let id = 11; id <= 30; id++) history.keep(place, { ...first, id, serverTime: id });
+      await history.newest(place, 1);
+      const { put } = IDBObjectStore.prototype;
+      let refused = 0;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (this.name === "messages" && refused++ === 0) throw new DOMException("full", "QuotaExceededError");
+        return put.call(this, value, key);
+      };
+      history.keep(place, last);
+      return (await history.newest(place, 50)).messages.map((m: any) => m.id);
+    },
+    [place, message(11, "one of many"), message(31, "one of many")] as const,
+  );
+  expect(kept).toEqual(Array.from({ length: 19 }, (_, i) => i + 13));
+});
+
+test("an account forgotten leaves none of the messages waiting beside it", async ({ tab }) => {
+  const page = await tab();
+  const waiting = await page.evaluate(
+    async ([place, m, holdHistory]) => {
+      await store.save({ an: "account" }, []);
+      const history = await store.openHistory(() => {});
+      await history.newest(place, 1);
+      await new Function(`return (${holdHistory})()`)();
+      history.keep(place, m);
+      await store.onDisk();
+      const before = (await is.records("unkept")).length;
+      // The messages' own database stays held, so this doesn't end.
+      void store.forget();
+      return before;
+    },
+    [place, message(1, "waiting"), holdHistory.toString()] as const,
+  );
+  expect(waiting).toBe(1);
+  await expect.poll(() => page.evaluate(() => is.records("account").then((r: any) => r.length))).toBe(0);
+  expect(await page.evaluate(() => is.records("unkept").then((r: any) => r.length))).toBe(0);
+});
+
+test("a tab that opened before another set a lock writes nothing under the old key", async ({ tab }) => {
+  const [first, second] = [await tab(), await tab()];
+  await first.evaluate(
+    async ([place, m]) => {
+      const history = await store.openHistory(() => {});
+      history.keep(place, m);
+      await history.newest(place, 1);
+      await store.save({ home: "here.example" }, []);
+      Object.assign(globalThis, { messages: history });
+    },
+    [place, message(1, "before")] as const,
+  );
+  await second.evaluate(async () => {
+    const seen = { stale: false };
+    Object.assign(globalThis, { seen, messages: await store.openHistory(() => (seen.stale = true)) });
+  });
+  await first.evaluate(() => is.lock((globalThis as any).messages));
+  await second.evaluate(([place, m]) => (globalThis as any).messages.keep(place, m), [place, message(2, "after")] as const);
+  await expect.poll(() => second.evaluate(() => (globalThis as any).seen.stale), "the messages' key").toBe(true);
+  const saved = await second.evaluate(() => store.save({ home: "old" }, []).then(() => "saved", (e: Error) => e.constructor.name));
+  expect(saved, "the account's key").toBe("StaleKey");
+  expect(await second.evaluate(() => is.records("account").then((r: any) => r.map(([name]: any) => name)))).toEqual(["account@2"]);
+});
