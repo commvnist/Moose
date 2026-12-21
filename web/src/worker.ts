@@ -1729,7 +1729,8 @@ async function redeemTicket(where: string, event: { channel: number; via: string
     if (refusal?.code === "TICKET_NOT_SERVED" || refusal?.code === "UNAVAILABLE") return again(message);
     return end(message);
   }
-  const token = (await response.json()) as { livekit_url: string; token: string; room: string };
+  const token = (await response.json().catch(() => null)) as { livekit_url: string; token: string; room: string } | null;
+  if (!token) return again(`${event.via} gave no answer that could be read.`);
   callRetried.delete(key);
   postMessage({
     type: "call",
@@ -8438,7 +8439,8 @@ async function withoutDevices(token: string, gone: (device: string) => boolean):
 }
 
 async function signOutHere(anyway: boolean) {
-  if (!saved) return;
+  // Signed out already, but deleting what is kept failed: tried again.
+  if (!saved) return store?.forget();
   const { token } = saved;
   const own = public_key_of(keysOf(saved).deviceSeed);
   signingOut = true;

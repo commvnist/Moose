@@ -1169,3 +1169,21 @@ test("what can be large is read from the home however long it takes, and the res
   await expect.poll(() => limited("/v1/account/session")).toBe(true);
   await expect.poll(() => limited("/v1/account/vault")).toBe(false);
 });
+
+test("signing out again after its deletion failed deletes the account", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await one.worker.evaluate(() => {
+    const { delete: remove } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.delete = function () {
+      IDBObjectStore.prototype.delete = remove;
+      throw new DOMException("The disk is busy.", "UnknownError");
+    };
+  });
+  const out = { op: "signOutHere", anyway: true };
+  await expect(ask(one, out)).rejects.toThrow();
+  await ask(one, out);
+  await one.page.close();
+  const next = await loaded(context);
+  expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false });
+});
