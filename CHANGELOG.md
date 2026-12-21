@@ -27,6 +27,8 @@ doesn't exist.
   Servers need this version too, for the apps that aren't updated yet.
 - **A message is shown only from someone who was a member when it was
   sent.** What people who have left wrote while they were here stays.
+- **A bot in JavaScript whose program can't start can be closed:**
+  `close()` answers `null` then, where it never answered before.
 
 ### Changed
 
