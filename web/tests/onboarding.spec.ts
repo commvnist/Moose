@@ -6563,6 +6563,35 @@ test("a device left out while away keeps the one added meanwhile, and only Remov
   }
 });
 
+test("a server only named as the account's next home makes no device delete what it kept", async ({ browser }) => {
+  const { page, origin, sql, end } = await oneHome(browser, 89, "qw");
+  try {
+    await send(page, "kept here");
+    await expect(log(page).locator(".message:not(.pending)", { hasText: "kept here" })).toBeVisible({ timeout: 60_000 });
+    // The home says that the account went on to another server, which this
+    // device never followed, and that one says the device was removed.
+    sql(`INSERT INTO announced_moves SELECT identity_key, 'quinn@elsewhere.localhost', 99 FROM home_accounts
+         ON CONFLICT (identity_key) DO UPDATE SET address = excluded.address, version = excluded.version`);
+    await page.route(
+      (url) => url.hostname === "elsewhere.localhost",
+      (route) =>
+        route.request().url().includes("/word/")
+          ? route.fulfill({ json: { removed: true, moved_to: null, version: null }, headers: { "access-control-allow-origin": "*" } })
+          : route.fulfill({ status: 404, body: "" }),
+    );
+    const removed = page.getByRole("heading", { name: "This device was removed from your account." });
+    const asked = page.waitForResponse((r) => r.url().includes("/.well-known/moose/word/") && r.url().startsWith(origin), { timeout: 30_000 });
+    await page.reload();
+    expect(await (await asked).json()).toMatchObject({ removed: false, moved_to: "quinn@elsewhere.localhost" });
+    // Time for the other's word, were it asked.
+    await page.waitForTimeout(5_000);
+    await expect(removed).toHaveCount(0);
+    await expect(log(page).getByText("kept here")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await end();
+  }
+});
+
 test("new keys in a log delete nothing until a home has them from a signed-in device", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page: laptop, signIn, end } = await oneHome(browser, 87, "qo");

@@ -8109,6 +8109,8 @@ async function adopt(document: string, from: "heard" | "home" | "own" = "home") 
   // An app up to 0.6.2 changes it without this.
   if (next.recovery !== mine.recovery) void sealedAgain();
   if (moved) void tellHome();
+  // The new home may have had word of a removal before this device followed.
+  if (next.address !== mine.address && from !== "own") void lookForRemoval();
   if (out.length > 0) void lookAtSignedOut();
   // What was held may be newer still, or another change at this version.
   if (settled) await adopt(held, "heard");
@@ -8165,10 +8167,12 @@ async function accountWord(base: string, device: string): Promise<AccountWord | 
 }
 
 /// The account's homes to ask, as bases for a path: this device's ("") and
-/// those it moved on to, by `moved`, the word of this one, or by a move
-/// this device took on such a word or from the person. An app up to 0.6.2
-/// took one on a log's, and kept no `documentHere`.
-function homesOf(moved: string | null | undefined): string[] {
+/// those it moved on to by a move this device took on that one's word or
+/// from the person (an app up to 0.6.2 took one on a log's, and kept no
+/// `documentHere`); with `moved`, also the one that word names. That one is
+/// never asked what would make this device delete what it keeps: a server
+/// only named as the next home could be anybody's.
+function homesOf(moved?: string | null): string[] {
   if (!saved) return [];
   const { home, list } = saved;
   const own = saved.moveMine || saved.documentHere ? movedTo()?.address : null;
@@ -8186,9 +8190,10 @@ async function accountWords(device: string): Promise<AccountWord[]> {
   return [here, ...others].filter((w) => w !== null);
 }
 
-/// Whether the person removed `device`, as another one said.
+/// Whether the person removed `device`, as another one said to a home of
+/// this device's.
 async function wasRemoved(device: string): Promise<boolean> {
-  return (await accountWords(device)).some((w) => w.removed);
+  return (await Promise.all(homesOf().map((base) => accountWord(base, device)))).some((w) => w?.removed);
 }
 
 /// What shows the home that this device holds the key its sign-in names,
@@ -8588,14 +8593,9 @@ async function passwordChangeSeen(ids: number[]) {
 /// Answers whether the keys were changed.
 async function lookForKeyChange(): Promise<boolean> {
   if (!saved) return false;
-  const { document, deviceSeed } = keysOf(saved);
-  const old = info(document).identity;
-  const rotation = (base: string) => fetch(`${base}/.well-known/moose/rotation/${old}`, { cache: "no-store" }).catch(() => null);
-  // The home's statement is asked beside its word, not after it: an opening
-  // waits for this before it connects (`openAccount`).
-  const [here, atHome] = await Promise.all([accountWord("", public_key_of(deviceSeed)), rotation("")]);
-  for (const base of homesOf(here?.moved_to)) {
-    const response = base === "" ? atHome : await rotation(base);
+  const old = info(keysOf(saved).document).identity;
+  for (const base of homesOf()) {
+    const response = await fetch(`${base}/.well-known/moose/rotation/${old}`, { cache: "no-store" }).catch(() => null);
     // A 404 says nothing of this device's own change, if any: the home may
     // still be committing it. It stays kept; a later look, or the next
     // change, settles it.

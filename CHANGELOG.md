@@ -33,6 +33,8 @@ doesn't exist.
 - **A connection with many IPv6 networks gets no more tries than a few of
   them would** at signing in, linking devices, unlocking with remote wipe,
   call tickets, notifications and anonymous messages.
+- **Your device deletes its messages only on the word of a server your
+  account lives on,** not of one that is merely said to be its next home.
 
 ### Fixed
 
