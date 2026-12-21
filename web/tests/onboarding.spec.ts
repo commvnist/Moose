@@ -3,7 +3,7 @@
 // virtual authenticator.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
@@ -3894,6 +3894,11 @@ test.describe.serial("a community from its setup link", () => {
     const next = "assets/index-nextrelease.js";
     const renamed = new URL(next, dist);
     copyFileSync(new URL(script, dist), renamed);
+    // The emoji, fetched when the picker first opens, change name with the
+    // next release too, and the server has the old ones no more.
+    const emoji = /"(assets\/emojiData-[^"]+\.js)"/.exec(released)![1];
+    const nextEmoji = "assets/emojiData-nextrelease.js";
+    const heldEmoji = new URL(`${emoji}.held`, dist);
     try {
       const nextPage = async (route: import("@playwright/test").Route) => {
         const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
@@ -3963,13 +3968,28 @@ test.describe.serial("a community from its setup link", () => {
       expect(installed).toBe("redundant");
 
       await context.route(isPage, nextPage);
-      serveWorker(`${released.replace(`"${script}"`, `"${next}"`)}\n// installed once the page is the release's\n`);
+      copyFileSync(new URL(emoji, dist), new URL(nextEmoji, dist));
+      renameSync(new URL(emoji, dist), heldEmoji);
+      serveWorker(
+        `${released.replace(`"${script}"`, `"${next}"`).replace(`"${emoji}"`, `"${nextEmoji}"`)}\n// installed once the page is the release's\n`,
+      );
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await expect(page.getByText("A new version is ready.")).toBeVisible({ timeout: 30_000 });
+      // The tab not reloaded yet still opens the emoji under their old
+      // name, kept from its release. The route stands for a browser whose
+      // own cache no longer holds them: only the worker's cache may.
+      const oldEmoji = (url: URL) => url.pathname === `/${emoji}`;
+      await context.route(oldEmoji, (route) => route.fulfill({ status: 404, body: "" }));
+      await page.getByRole("button", { name: "Add emoji" }).click();
+      await expect(page.getByRole("button", { name: "thumbs up", exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      await page.keyboard.press("Escape");
+      await context.unroute(oldEmoji);
     } finally {
       // The release as built, byte for byte.
       serveWorker(builtWorker);
       rmSync(renamed, { force: true });
+      if (existsSync(heldEmoji)) renameSync(heldEmoji, new URL(emoji, dist));
+      rmSync(new URL(nextEmoji, dist), { force: true });
       await context.unroute(isPage);
     }
     // The reloaded tab runs the server's page under the server's release

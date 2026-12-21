@@ -6,6 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEve
 import { COMMON, emojiUrl, recent, used } from "./emoji";
 import type { EmojiGroup } from "./emojiData";
 import { useEmojiLibrary } from "./MessageParts";
+import { loadFailed } from "./offline";
 import type { CustomEmoji } from "./protocol";
 import { Popover } from "./ui/Popover";
 
@@ -30,7 +31,10 @@ let whole: Section[] | null = null;
 
 async function load(): Promise<Section[]> {
   if (whole) return whole;
-  const { GROUPS, COUNTRIES } = await import("./emojiData");
+  const { GROUPS, COUNTRIES } = await import("./emojiData").catch((e: unknown) => {
+    loadFailed();
+    throw e;
+  });
   const sections = GROUPS.map(({ name, icon, emoji }: EmojiGroup) => ({
     name,
     icon,

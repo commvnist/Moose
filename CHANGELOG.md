@@ -362,6 +362,10 @@ doesn't exist.
 
 ### Fixed
 
+- A tab left open across a new release can still start a call and open
+  the emoji picker: the app keeps the release before's files until the
+  release after next. Where one still can't be fetched, the tab offers
+  "A new version is ready" and its Reload button.
 - A quiet connection no longer drops and reconnects every two minutes.
 - A connection that drops and comes back within three seconds no longer
   flashes "You're offline" or "Connecting…". One lost for longer is

@@ -29,20 +29,36 @@ function letIn(registration: ServiceWorkerRegistration | undefined) {
   ask();
 }
 
+/// Called when this tab's release is no longer the current one.
+let updated: (() => void) | null = null;
+
+/// Calls `updated` when the worker in charge serves another release than
+/// this tab's.
+function compare() {
+  const worker = navigator.serviceWorker?.controller;
+  if (!worker || !updated) return;
+  // This page's own script, by the name the build gave it.
+  const mine = new URL(import.meta.url).pathname.slice(1);
+  const onUpdate = updated;
+  const channel = new MessageChannel();
+  channel.port1.onmessage = (event: MessageEvent<string[]>) => {
+    if (!event.data.includes(mine)) onUpdate();
+  };
+  worker.postMessage("assets", [channel.port2]);
+}
+
+/// For a part of the app fetched when first used (LiveKit, the emoji) that
+/// failed to load: when a newer release has taken over since this tab
+/// opened, the file is gone with its release, and the tab offers a reload.
+export function loadFailed() {
+  compare();
+}
+
 export function startOffline(onUpdate: () => void) {
   if (started || import.meta.env.VITE_COMVOIP_PACKAGED === "1" || !("serviceWorker" in navigator)) return;
   started = true;
-  // This page's own script, by the name the build gave it.
-  const mine = new URL(import.meta.url).pathname.slice(1);
-  navigator.serviceWorker.addEventListener("controllerchange", () => {
-    const worker = navigator.serviceWorker.controller;
-    if (!worker) return;
-    const channel = new MessageChannel();
-    channel.port1.onmessage = (event: MessageEvent<string[]>) => {
-      if (!event.data.includes(mine)) onUpdate();
-    };
-    worker.postMessage("assets", [channel.port2]);
-  });
+  updated = onUpdate;
+  navigator.serviceWorker.addEventListener("controllerchange", compare);
   const registered = navigator.serviceWorker.register("/sw.js", { scope: "/" });
   registered.catch((e: unknown) => console.warn("the app won't open offline: its service worker wasn't registered", e));
   void registered.then(letIn, () => undefined);
