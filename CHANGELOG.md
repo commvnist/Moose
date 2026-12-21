@@ -23,6 +23,11 @@ doesn't exist.
   one delete its messages, or move your account.** A newer one signs it
   out. If you lost your oldest device, change your keys: that leaves it
   behind for good.
+- **Changing your password signs out everyone who got in with the old one,
+  except on devices they added to your account.** Look under Settings ›
+  Devices first and remove any you don't know; if you find one, change your
+  keys too. Your own devices stay signed in once their app is updated; one
+  that isn't asks you to sign in again.
 
 ## [0.8.0] - 2026-12-21
 

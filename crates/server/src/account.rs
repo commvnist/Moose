@@ -1968,8 +1968,10 @@ pub async fn password_change_start(
 /// `POST /v1/account/password/change/finish`: puts a new password in place
 /// of the account's current one, which the request proves, with the vault
 /// key wrapped under it, both or neither. A session alone isn't enough, so
-/// whoever holds one can't take the account over. Every other session stays
-/// and is told, since whoever learned the password can do this too.
+/// whoever holds one can't take the account over. Every other session ends
+/// but those that showed they hold the key of a listed device: one that the
+/// old password alone made is what the change is to be rid of. Those that
+/// stay are told, since whoever learned the password can do this too.
 pub async fn password_change_finish(
     State(app): State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -2016,6 +2018,17 @@ pub async fn password_change_finish(
         .execute(&mut *tx)
         .await?;
         note_password_change(&mut tx, &name, &session).await?;
+        let listed = listed_devices(&mut tx, &name).await?;
+        sqlx::query(
+            "DELETE FROM account_sessions
+             WHERE name = $1 AND token_hash <> $2
+               AND NOT coalesce(proved_device = device_key AND device_key = ANY($3), false)",
+        )
+        .bind(&name)
+        .bind(&session)
+        .bind(listed)
+        .execute(&mut *tx)
+        .await?;
         let identity: Vec<u8> =
             sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
                 .bind(&name)

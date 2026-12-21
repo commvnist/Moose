@@ -4650,8 +4650,10 @@ async fn a_password_change_is_told_to_each_other_session_until_that_one_answers(
     let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
     let http = Http::new(&server);
     let invited = json!({ "invite_code": B64.encode(b"code") });
-    let ada = password_register(&http, "ada", "old", &Person::new(), invited).await;
+    let person = Person::new();
+    let ada = password_register(&http, "ada", "old", &person, invited).await;
     let hers = ada.body["token"].as_str().unwrap();
+    assert_eq!(prove(&http, hers, &person.device).await, 204);
     let thief = password_login(&http, "ada", "old").await;
     let thiefs = thief.body["token"].as_str().unwrap();
     let told = async |token: &str| {
@@ -4689,13 +4691,59 @@ async fn a_password_change_is_told_to_each_other_session_until_that_one_answers(
     assert!(told(hers).await.is_empty());
 }
 
+/// The new password is to be rid of whoever learned the old one: of the
+/// other sessions only those stay that showed the key of a listed device.
+#[tokio::test]
+async fn a_password_change_ends_the_other_sessions_that_showed_no_listed_device_s_key() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "old", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    let (phone, stranger) = (SigningKey::generate(), SigningKey::generate());
+    let sign_in = async |device: Option<&SigningKey>| {
+        let device = device.map(|d| B64.encode(d.public().to_vec()));
+        token_of(&password_login_naming(&http, "owner", "old", device).await)
+    };
+    let listing = document_listing(
+        &owner,
+        &format!("owner@{DOMAIN}"),
+        2,
+        &[phone.public()],
+        &owner.recovery,
+    );
+    assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
+    let phones = sign_in(Some(&phone)).await;
+    assert_eq!(prove(&http, &phones, &phone).await, 204);
+    let unlisted = sign_in(Some(&stranger)).await;
+    assert_eq!(prove(&http, &unlisted, &stranger).await, 204);
+    let (nameless, claimed) = (sign_in(None).await, sign_in(Some(&phone)).await);
+
+    let changed = password_change(&http, &laptop, "owner", "old", "new").await;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    let me = async |token: &str| http.get_as("/v1/account/me", token).await.status;
+    assert_eq!(me(&laptop).await, 200);
+    assert_eq!(me(&phones).await, 200);
+    for (ended, which) in [
+        (nameless, "names no device"),
+        (unlisted, "of a device not listed"),
+        (claimed, "names the phone without its key"),
+    ] {
+        assert_eq!(me(&ended).await, 401, "{which}");
+        let target = owner.device.public();
+        assert_eq!(remove_device(&http, &ended, &target).await, 401, "{which}");
+    }
+}
+
 #[tokio::test]
 async fn a_password_change_is_told_though_the_session_that_made_it_signs_out_meanwhile() {
     let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
     let http = Http::new(&server);
     let invited = json!({ "invite_code": B64.encode(b"code") });
-    let ada = password_register(&http, "ada", "first", &Person::new(), invited).await;
+    let person = Person::new();
+    let ada = password_register(&http, "ada", "first", &person, invited).await;
     let hers = ada.body["token"].as_str().unwrap();
+    assert_eq!(prove(&http, hers, &person.device).await, 204);
     let changed = password_change(&http, hers, "ada", "first", "old").await;
     assert_eq!(changed.status, 204, "{:?}", changed.body);
     let thief = password_login(&http, "ada", "old").await;
