@@ -14,6 +14,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/wasm.sh"
+      - "scripts/check.sh"
       - ".github/workflows/apps.yml"
   pull_request:
     paths:
@@ -24,6 +25,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/wasm.sh"
+      - "scripts/check.sh"
       - ".github/workflows/apps.yml"
 
 permissions:
@@ -62,18 +64,11 @@ jobs:
         with:
           node-version: 22
       - run: rustup toolchain install 1.97 --profile minimal --target wasm32-unknown-unknown && rustup default 1.97
-      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
       - run: sudo apt-get install -y postgresql-client xvfb
       # Ubuntu 24.04 keeps unprivileged user namespaces from programs
       # without an AppArmor profile, and Chromium's sandbox needs them.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: cargo build --locked -p moose-server
-      - run: npm ci --ignore-scripts && npm run build
-        working-directory: web
-      - run: npm ci --ignore-scripts && node node_modules/electron/install.js
-        working-directory: desktop
-      - run: npm run web && npx tsc -p . && xvfb-run -a npm test
-        working-directory: desktop
+      - run: sh scripts/check.sh desktop
 
   android:
     runs-on: ubuntu-24.04
@@ -103,13 +98,7 @@ jobs:
           distribution: temurin
           java-version: 21
       - run: rustup toolchain install 1.97 --profile minimal --target wasm32-unknown-unknown && rustup default 1.97
-      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
-      - run: npm ci --ignore-scripts
-        working-directory: web
-      - run: npm ci --ignore-scripts && npm run web && npx cap sync android
-        working-directory: android
-      - run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
-        working-directory: android/native
+      - run: sh scripts/check.sh android
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: moose-android-debug

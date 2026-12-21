@@ -84,10 +84,18 @@ and Caddy (for HTTPS).
 
 You need a Linux server with Docker (with the Compose plugin) and `curl`,
 and a domain name whose DNS record points at the server. Ports 80 and 443
-must be open, and TCP 7881 and UDP 7882 for calls. Then run:
+must be open, and TCP 7881 and UDP 7882 for calls.
+
+**No release is published yet:** there is no signed release, no server image
+to download, and no desktop or Android app to download. Build the server
+yourself, on the machine it will run on. That takes Git 2.29 or later, about
+10 GB of disk and half an hour or more:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org
+git clone https://github.com/commvnist/Moose
+cd Moose
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
 ```
 
 The script checks that `chat.example.org` reaches this machine and that the
@@ -96,18 +104,16 @@ HTTPS certificate, and prints a link. Open that link to become the server's
 owner. If something is missing (Docker, DNS, a free port), it says what and
 stops before starting anything.
 
-To update:
+To update, in the same folder:
 
 ```sh
-sudo moose update
+git pull
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never moose update
 ```
 
-(On a server installed with 0.6.2 or earlier, `moose` is there from its
-second update on; until then, `sudo sh /opt/moose/install.sh --update`.)
-
-The server runs the image `ghcr.io/commvnist/moose:latest` by default.
-To stay on one release instead, see
-[Pinning a release](docs/self-hosting.md#pinning-a-release).
+Give both settings each time: without them, `moose update` looks for a
+published version.
 
 The [hosting guide](docs/self-hosting.md) goes by task: what you need before
 you start, day to day, backups and a new machine, what to do when something
@@ -139,10 +145,8 @@ is wrong, and every setting.
   [android/README.md](android/README.md).
 
 The desktop and Android apps sign in with a password; passkeys are web
-only for now. No signed desktop or Android builds are published yet: build
-them from source as their READMEs describe. Each push that changes the apps
-builds a debug Android APK as the `moose-android-debug` artifact of the
-`apps` workflow.
+only for now. Neither is published yet: build them from source as their
+READMEs describe.
 
 ## Build and test from source
 
@@ -162,7 +166,20 @@ You need Rust 1.97 with `rustfmt`, `clippy` and the
 `wasm32-unknown-unknown` target, `wasm-bindgen-cli` at the version
 `Cargo.lock` pins (0.2.130), and Node 22 (Node 24 for the Android app).
 The browser and desktop tests also need `psql` (PostgreSQL's client).
-These are the commands CI runs ([.github/workflows](.github/workflows)).
+
+`scripts/check.sh` runs every check: the same ones CI runs
+([.github/workflows](.github/workflows)) and a release must pass. It starts
+the databases and fetches the call server with Docker. Name one to run it
+alone:
+
+```sh
+scripts/check.sh rust        # or web, desktop, android, install, advisories
+```
+
+`install` installs a server on the machine and removes it again, and stops
+if there is one already. `advisories` looks for known vulnerabilities in the
+dependencies ([deny.toml](deny.toml), `scripts/npm-audit.mjs`), for which it
+asks npm and downloads the RustSec database. The parts by hand:
 
 ### Rust workspace
 
@@ -231,7 +248,11 @@ sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
 
 `scripts/install-test.sh` installs a server on this machine as a
 self-hoster would, from this checkout, checks it, and removes it again. It
-needs root and free ports 80, 443, 7881 and UDP 7882.
+needs root and free ports 80, 443, 7881 and UDP 7882. **Run it on a machine
+that never had a Moose server:** it uses a real server's names and deletes
+what is under them at its end. Where it finds a server, or something left of
+one, it stops before changing anything, and says how to clear what an
+interrupted test left.
 
 ## Security model
 

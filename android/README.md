@@ -21,7 +21,7 @@ link to Moose from another app. A `moose://chat.example/invite#…`
 (or `…/claim#…`) link from a browser or another app opens the app at
 that link too
 (`Routes.linkFromAppLink`); over a page of the app, such as a call, it
-asks before leaving it. Once a link has done its job, the app opens that
+asks before leaving it, as it does for an invite link in a message. Once a link has done its job, the app opens that
 server at each start. Long-press the app icon for "Servers and invites"
 to open another link or switch to another server you have an account on.
 
@@ -48,8 +48,9 @@ npm run apk      # builds the web app, copies it in, and builds native/app/build
 ```
 
 Or open `native/` in Android Studio after `npm run web && npx cap sync android`.
-Every push that changes the app builds a debug APK in GitHub Actions
-(the `apps` workflow's `moose-android-debug` artifact).
+No APK is published yet. Each push and pull request that changes the
+app builds a debug one in GitHub Actions (the `apps` workflow's
+`moose-android-debug` artifact), which takes a GitHub account to download.
 
 `native/app/src/test` holds unit tests for which addresses run as the app
 (`./gradlew testDebugUnitTest`).

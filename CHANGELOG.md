@@ -8,17 +8,6 @@ doesn't exist.
 
 ## [Unreleased]
 
-### Security
-
-- **Moving your home asks first.** Before your account goes to another
-  server, the app names it and says what the people who run it could then
-  do. The new server's page names the address the account comes from, and
-  takes nothing until you say you started the move there.
-- **A device you remove or erase keeps nothing.** Signing out cleared
-  everything. Removing the device from another one, or erasing it at its
-  lock, left this browser's own settings, its subscription to
-  notifications or the names they show. All three now leave nothing.
-
 ### Fixed
 
 - **Calls work again in conversations hosted on another server** when your
@@ -45,6 +34,44 @@ doesn't exist.
 - "Mark as verified" can't be pressed after a scanned code that didn't
   match.
 - On Android, notifications show while the app is open in the background.
+- **The guides say what there is to download today, which is nothing yet:**
+  no signed release, server image or app is published. They now show how to
+  build the server and install and update it from that. What they and the
+  installer still held for servers from before 0.8.0 is gone, and
+  `moose restore` says in plain words that it can't read a backup from 0.7.0
+  or earlier.
+- **The server's parts run with fewer rights and a limit on memory.** The
+  database can be reached only by the server, and each part starts with
+  only the rights it needs. No part may take more than a fifth of the
+  machine's memory (`MOOSE_MEMORY_MB`, set at the next update). PostgreSQL,
+  Valkey, LiveKit and Caddy are now the exact images a version was tested
+  with, so they change only with an update of Moose.
+- **Deleted files no longer pile up in the nightly backups** until the
+  server's disk is full. The oldest backups now lose their files, and keep
+  the database, when files that members deleted take more than a quarter of
+  `MOOSE_MEDIA_MAX_GB` or the disk is nearly full. The newest backup and
+  the one `moose rollback` uses stay whole. `moose doctor` shows how much
+  room it is, and `moose restore` says when a backup has no files any more.
+- **On Android, an invite link in a message asks before it opens.** It used
+  to leave the page you were on, and end a call, at once.
+- **A link pasted into a message can't hold up the desktop app any more.**
+  Some pages took it a long time to read for a preview, and windows and
+  calls stood still meanwhile. Pages are now read quickly, apart from the
+  rest of the app, and a preview that takes too long is left out.
+- **The install test (`scripts/install-test.sh`) stops on a machine that
+  has a Moose server,** before it changes anything. It used to delete that
+  server's data when it cleaned up after itself.
+
+### Security
+
+- **Moving your home asks first.** Before your account goes to another
+  server, the app names it and says what the people who run it could then
+  do. The new server's page names the address the account comes from, and
+  takes nothing until you say you started the move there.
+- **A device you remove or erase keeps nothing.** Signing out cleared
+  everything. Removing the device from another one, or erasing it at its
+  lock, left this browser's own settings, its subscription to
+  notifications or the names they show. All three now leave nothing.
 
 ## [0.8.0] - 2026-12-21
 

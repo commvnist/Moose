@@ -5,8 +5,10 @@
 #   scripts/release.sh v0.4.0 [key]
 #
 # key is the private half of an SSH key listed in deploy/release-signers
-# (default ~/.ssh/moose-release). Needs git, docker with buildx, and
-# ssh-keygen. The files go to dist/release/<version>/:
+# (default ~/.ssh/moose-release). Needs git, docker with buildx,
+# ssh-keygen, and what scripts/check.sh needs: every check passes here, on
+# the commit released, before anything is signed. The files go to
+# dist/release/<version>/:
 #   moosed-linux-amd64   the server
 #   moose-web.tar.gz     the web app the server serves
 #   RELEASE                the version and the commit they were built from
@@ -31,17 +33,33 @@ grep -qF "$public" deploy/release-signers || {
     echo "The key at $key isn't listed in deploy/release-signers." >&2
     exit 1
 }
-if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-    echo "Commit or set aside the changes first: a release is built from a commit." >&2
+# Files git doesn't know count too: the checks would see them.
+same_as_commit() {
+    [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$commit" ] || {
+        echo "Commit or set aside the changes first: a release is built from a commit, and checked as it is there." >&2
+        exit 1
+    }
+}
+commit="$(git rev-parse HEAD)"
+same_as_commit
+git fetch -q origin main
+git merge-base --is-ancestor "$commit" FETCH_HEAD || {
+    echo "$commit isn't on main at origin. A release is a commit of main." >&2
     exit 1
-fi
-cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-[ "v$cargo_version" = "$version" ] || {
-    echo "Cargo.toml says $cargo_version, not ${version#v}." >&2
+}
+says() { # says <file> <the version in it>
+    [ "v$2" = "$version" ] || { echo "$1 says ${2:-no version}, not ${version#v}." >&2; exit 1; }
+}
+says Cargo.toml "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+for f in desktop/package.json sdk/bot/package.json; do says "$f" "$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$f")"; done
+says android/native/app/build.gradle "$(sed -n 's/^ *versionName "\(.*\)"$/\1/p' android/native/app/build.gradle)"
+grep -Eq "^## \[$(printf '%s' "${version#v}" | sed 's/\./\\./g')\] - [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md || {
+    echo "CHANGELOG.md has no section with a date for ${version#v}." >&2
     exit 1
 }
 
-commit="$(git rev-parse HEAD)"
+sh scripts/check.sh
+same_as_commit
 out="$root/dist/release/$version"
 rm -rf "$out"
 mkdir -p "$out"

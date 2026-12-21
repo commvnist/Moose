@@ -105,9 +105,8 @@ The icons in `build/` are made from the mark, `web/mark.svg`: after
 changing it, `npm run mark` in `web` makes them again with Playwright's
 Chromium.
 
-`package.json` names the app as it was first called. Electron names the
-folder with people's data, and the keychain entry, after that
-`productName`, so it must not change; what people read comes from
+Electron names the folder with people's data, and the keychain entry, after
+`productName` in `package.json`, so it must not change; what people read comes from
 `src/name.js` and `electron-builder.yml`.
 
 ## Tests

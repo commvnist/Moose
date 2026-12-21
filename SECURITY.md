@@ -20,12 +20,13 @@ rather not be named.
 
 ## What is supported
 
-Fixes go into `main` and the next release. Self-hosted servers get them
-with `install.sh --update` (see [docs/self-hosting.md](docs/self-hosting.md));
-releases and how to check their signatures are in
+Fixes go into `main`; only its newest state is supported. No release is
+published yet, neither signed files nor a server image nor apps. A
+self-hosted server gets a fix by building `main` again and updating to it
+([docs/self-hosting.md](docs/self-hosting.md#updating)), and an app by
+building it again. How releases will be signed is in
 [docs/releases.md](docs/releases.md).
 
-No signed desktop or Android builds are published yet; see the
-[README](README.md). The project's own review of its security, with the
+The project's own review of its security, with the
 issues it knows of and has not fixed, is in
 [docs/security](docs/security/).

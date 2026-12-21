@@ -1,9 +1,13 @@
 # Releases: checking and rebuilding them
 
-Each Moose release from v0.3.0 on is signed, and anyone can rebuild it
-from its source to the same bytes. That lets you check that a release's
-files are the published source code and nothing else, and that the server
-and web app in your image are the release's.
+**No signed release is published yet.** Until one is, build the server from
+source ([self-hosting.md](self-hosting.md#install)). This page says what a
+release will hold and how to check it.
+
+Each release is signed, and anyone can rebuild it from its source to the same
+bytes. That lets you check that a release's files are the published source
+code and nothing else, and that the server and web app in your image are the
+release's.
 
 ## What a release holds
 
@@ -35,7 +39,7 @@ and each file against `SHA256SUMS`, and says which commit the release was
 built from. To check the tag:
 
 ```sh
-git -c gpg.ssh.allowedSignersFile=deploy/release-signers tag -v v0.3.0
+git -c gpg.ssh.allowedSignersFile=deploy/release-signers tag -v vX.Y.Z
 ```
 
 Take `deploy/release-signers` from a copy you trust (say, the tag you
@@ -80,8 +84,9 @@ diff -r web-release web-image && echo "The same web app."
 ## Making a release (maintainers)
 
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
-   Android) and dates the changelog.
-2. On the machine holding the release key (`~/.ssh/moose-release`):
+   Android, `sdk/bot`) and dates the changelog's section. Push it.
+2. On the machine holding the release key (`~/.ssh/moose-release`), which
+   needs what `scripts/check.sh` needs and no Moose server on it:
 
    ```sh
    git switch --detach <release commit>
@@ -89,8 +94,10 @@ diff -r web-release web-image && echo "The same web app."
    git push origin vX.Y.Z
    ```
 
-   This builds the files into `dist/release/vX.Y.Z/`, signs `SHA256SUMS`
-   and makes the signed tag.
+   This stops unless the commit is on `main` at GitHub, the versions agree,
+   the changelog has a dated section for it, and every check passes
+   (`scripts/check.sh`). Then it builds the files into
+   `dist/release/vX.Y.Z/`, signs `SHA256SUMS` and makes the signed tag.
 3. Publish the five files on the tag's GitHub release, with the
    changelog's section as its notes.
 4. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`

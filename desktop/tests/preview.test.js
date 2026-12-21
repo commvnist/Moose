@@ -100,6 +100,23 @@ test("a page is described by Open Graph first, decoded and cut to the limits", (
   assert.equal(describePage('<meta property="og:image" content="http://192.168.0.1/x.png">', new URL("https://example.com/")).image, null);
 });
 
+// The app can do nothing else while it reads a page, so a page made to be
+// slow must take no longer than others. Unhurried, each takes a few
+// milliseconds; read badly, from ten seconds up.
+for (const [what, html] of /** @type {const} */ ([
+  ["tags that never end", "<meta".repeat(100_000)],
+  ["one endless attribute name", `<meta ${"a".repeat(500_000)}>`],
+  ["long attribute names in many tags", `<meta ${"a".repeat(8000)}>`.repeat(64)],
+  ["titles that never end", "<title>".repeat(70_000)],
+])) {
+  test(`a page of ${what} is read in no time`, () => {
+    const started = performance.now();
+    describePage(html, new URL("https://example.com/"));
+    const took = performance.now() - started;
+    assert.ok(took < 1000, `took ${Math.round(took)} ms`);
+  });
+}
+
 test("a redirect to a private address is not followed", async () => {
   /** @type {string[]} */
   const fetched = [];
