@@ -21,6 +21,31 @@ async fn a_database_holding_a_newer_release_s_migration_still_starts_this_one() 
 }
 
 #[tokio::test]
+async fn an_index_whose_build_was_cut_off_is_built_again() {
+    let pool = fresh_database().await;
+    // As a build cut off part way leaves it: the index invalid, and its
+    // migration not recorded as done.
+    sqlx::query(
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'messages_deleted'::regclass",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 191")
+        .execute(&pool)
+        .await
+        .unwrap();
+    comvoip_server::db::migrate(&pool).await.unwrap();
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = 'messages_deleted'::regclass",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(valid);
+}
+
+#[tokio::test]
 async fn a_server_that_is_set_up_keeps_its_name() {
     let pool = fresh_database().await;
     let host = |name: &str| comvoip_core::address::Host::parse(name).unwrap();

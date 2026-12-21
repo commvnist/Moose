@@ -51,10 +51,61 @@ pub async fn migrate_within(pool: &PgPool, within: Duration) -> Result<(), Migra
     // The lock goes with this connection, however this ends.
     let mut connection = pool.acquire().await?.detach();
     take_turn(&mut connection, within).await?;
-    // Takes the lock again, which the connection that has it may.
-    let done = migrator.run(&mut connection).await;
+    let done = match drop_unfinished_indexes(&mut connection, &migrator).await {
+        // Takes the lock again, which the connection that has it may.
+        Ok(()) => migrator.run(&mut connection).await,
+        Err(e) => Err(e),
+    };
     connection.close().await?;
     done
+}
+
+/// Drops each index a migration builds without blocking writes that is
+/// left invalid. Such a build, cut off part way, leaves its index behind
+/// invalid and its migration not recorded as done; the migration's
+/// `IF NOT EXISTS` would then keep the invalid index, which no query uses.
+/// Dropped, the migration builds it again. Only migrations build these
+/// indexes, and none does while this process holds the migrator's lock.
+async fn drop_unfinished_indexes(
+    connection: &mut PgConnection,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<(), MigrateError> {
+    let built: Vec<String> = migrator
+        .iter()
+        .flat_map(|m| built_without_blocking(m.sql.as_str()))
+        .collect();
+    let unfinished: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE NOT i.indisvalid AND c.relnamespace = current_schema()::regnamespace
+           AND c.relname = ANY($1)",
+    )
+    .bind(&built)
+    .fetch_all(&mut *connection)
+    .await?;
+    for name in unfinished {
+        tracing::warn!(
+            index = name,
+            "an index whose build was cut off is dropped and built again"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX CONCURRENTLY IF EXISTS \"{name}\""
+        )))
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The names of the indexes `sql` builds without blocking writes.
+fn built_without_blocking(sql: &str) -> Vec<String> {
+    sql.split("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect()
+        })
+        .collect()
 }
 
 /// Takes the migrator's own lock, which every release takes, for a moment
