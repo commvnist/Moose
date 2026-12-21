@@ -902,6 +902,12 @@ impl Community {
             if *voucher == author {
                 return Err(e);
             }
+            // A change of identity key naming a key in use here was taken
+            // only by a server from before that rule; the owner may give
+            // back a log holding one.
+            if matches!(change, Some(PbChange::RotateIdentity(_))) && self.acts_as_owner(voucher) {
+                return Ok(());
+            }
             self.check_standing(voucher, change)
         })
     }
@@ -912,13 +918,31 @@ impl Community {
     /// from before a rule replays entries that break it, so refusing one
     /// in the replay would part it from those that hold it.
     ///
-    /// Nobody comes in by the invite of someone banned, unless who decides
-    /// on bans vouches for it. Moving a channel between categories, or
-    /// setting it to follow its category, changes who can see it as setting
-    /// its overwrites does, and needs the same: Manage Roles, a place above
-    /// each role and member it touches, and what it changes held.
+    /// Nobody comes in by the invite of someone banned, unless who decides on
+    /// bans vouches for it. A change of identity key names no other member's
+    /// key, or a banned one, unless the owner vouches: the replay keeps one
+    /// signed by a replaced recovery key as a dispute, which would mark that
+    /// key disputed and take its holder's powers. Moving a channel between
+    /// categories, or setting it to follow its category, changes who can see it
+    /// as setting its overwrites does, and needs the same: Manage Roles, a
+    /// place above each role and member it touches, and what it changes held.
     fn check_standing(&self, who: &PublicKey, change: Option<&PbChange>) -> Result<(), EntryError> {
         match change {
+            Some(PbChange::RotateIdentity(c)) => {
+                let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
+                let named = pb::RotationStatement::decode(statement.body.as_slice())
+                    .map_err(|_| EntryError::Malformed)?;
+                let new = key(&named.new_identity_key)?;
+                let Ok(subject) = self.member_with_key(&key(&named.old_identity_key)?) else {
+                    return Ok(());
+                };
+                if new != subject
+                    && (self.members.contains_key(&new) || self.bans.contains_key(&new))
+                {
+                    return Err(EntryError::Invalid("the new key is already in use here"));
+                }
+                Ok(())
+            }
             Some(PbChange::Join(c)) => {
                 let banned = invite_named(c)?
                     .and_then(|hash| self.invites.get(&hash))

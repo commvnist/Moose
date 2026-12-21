@@ -3609,6 +3609,57 @@ fn nobody_new_comes_in_by_a_banned_persons_invite_though_a_log_that_holds_one_st
 }
 
 #[test]
+fn a_rotation_naming_a_member_or_ban_is_refused_though_old_logs_holding_one_replay() {
+    let (owner, alice, bob, carol) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    log.by(&owner, ban(&bob));
+    let next = RecoveryKey::generate();
+    log.by(
+        &alice,
+        PbChange::ChangeRecovery(pb::ChangeRecovery {
+            statement: Some(sign_recovery_change(
+                &alice.recovery,
+                alice.id(),
+                next.public(),
+                log.time,
+            )),
+        }),
+    );
+    // Signed with the recovery key Alice replaced, so it only disputes
+    // her identity, naming someone else's key as hers.
+    fn naming(log: &mut Log, alice: &Person, named: PublicKey) -> Signed {
+        let statement = sign_rotation(&alice.recovery, alice.id(), named, log.time);
+        log.next(&alice.key, rotate(statement, alice.document()))
+    }
+    let refused = Err(EntryError::Invalid("the new key is already in use here"));
+    for named in [owner.id(), carol.id(), bob.id()] {
+        let entry = naming(&mut log, &alice, named);
+        assert_eq!(log.state.check_new(&entry), refused);
+        // Given back for its author, or by a member, it is refused too;
+        // the owner may give back a log an older server took it into.
+        assert_eq!(log.state.check_vouched(&entry, &alice.id()), refused);
+        assert_eq!(log.state.check_vouched(&entry, &carol.id()), refused);
+        assert_eq!(log.state.check_vouched(&entry, &owner.id()), Ok(()));
+    }
+    // A key nobody here holds still disputes the identity.
+    let fresh = naming(&mut log, &alice, SigningKey::generate().public());
+    assert_eq!(log.state.check_new(&fresh), Ok(()));
+
+    // A server from before this rule took one naming the owner: every
+    // version replays that log to the same state.
+    let taken = naming(&mut log, &alice, owner.id());
+    let mut older = log.clone();
+    older.state.apply(&taken).unwrap();
+    older.entries.push(taken);
+    let replayed = Community::replay(&older.entries).unwrap();
+    assert_eq!(replayed.head_hash, older.state.head_hash);
+    assert_eq!(replayed.disputed, older.state.disputed);
+}
+
+#[test]
 fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_still_replay() {
     use pb::set_overwrite::Target;
     let (owner, mallory, keeper) = (Person::new(), Person::new(), Person::new());
