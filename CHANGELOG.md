@@ -315,6 +315,10 @@ doesn't exist.
 
 ### Fixed
 
+- A message sent right after choosing a file could go without the file;
+  it now waits for it, and never leaves without a file chosen for it. One
+  whose file failed or was removed just before it went is kept as not
+  sent, with its words, and says the file is gone.
 - Search finds your own messages that are still being sent, or weren't
   sent, marked so. Sent quickly one after another, the newest of them
   could be missing from search for a moment.

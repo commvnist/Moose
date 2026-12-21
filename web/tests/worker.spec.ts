@@ -459,6 +459,20 @@ test("a message its sender deletes while none can be kept is not there at the ne
   expect(await keeps(next)).toEqual(["", "said after"]);
 });
 
+test("a message whose file is gone isn't sent without it", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  // A file chosen for it failed, or was taken out in another tab, before
+  // the page knew.
+  const refused = await ask(app, { op: "send", key: "k1", channel: 1, text: "with the file", files: ["gone"] }).then(
+    () => null,
+    (e: Error) => e.message,
+  );
+  expect(refused).toContain("A file chosen for this message is gone");
+  // The page keeps the row it drew, marked not sent.
+  expect(await sends(app)).toEqual([]);
+});
+
 test("a request the browser's storage fails is answered in a plain sentence", async ({ context }) => {
   await device(context);
   const app = await tab(context);
