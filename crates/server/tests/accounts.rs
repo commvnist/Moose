@@ -4278,6 +4278,16 @@ async fn lock_open(http: &Http, id: u8, auth: u8) -> HttpReply {
 }
 
 #[tokio::test]
+async fn a_network_tries_to_open_shares_60_times_an_hour() {
+    let server = server().await;
+    let http = Http::new(&server);
+    for _ in 0..60 {
+        assert_eq!(lock_open(&http, 1, 7).await.status, 404);
+    }
+    assert_eq!(lock_open(&http, 1, 7).await.status, 429);
+}
+
+#[tokio::test]
 async fn a_device_s_share_opens_only_for_its_proofs_and_goes_after_ten_wrong_ones() {
     let server = server().await;
     let http = Http::new(&server);

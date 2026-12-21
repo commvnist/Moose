@@ -314,6 +314,25 @@ async fn at_level_all_every_message_wakes_but_one_that_shows_nothing() {
     assert_eq!(c.erin_browser.next().await["k"], "all");
 }
 
+/// What someone sends from one device wakes none of their others.
+#[tokio::test]
+async fn a_message_wakes_no_device_of_its_sender_s() {
+    let mut c = community(pb::WakeLevel::All).await;
+    let sent = pb::SendMessage {
+        channel: c.general,
+        epoch: c.epoch,
+        envelope: vec![1, 2, 3],
+        ..Default::default()
+    };
+    // As the gateway does once it stored one from another device of Erin's.
+    let from = c.erin.identity.public();
+    let app = &c.server.app;
+    moose_server::push::after_message(app, &app.community, Some(&from), &sent, 0).await;
+    c.erin_browser.none().await;
+    send(&mut c.at_bea, c.general, c.epoch, None).await;
+    assert_eq!(c.erin_browser.next().await["k"], "all");
+}
+
 #[tokio::test]
 async fn everyone_and_roles_wake_only_from_senders_entitled_to_them() {
     let mut c = community(pb::WakeLevel::Mentions).await;
