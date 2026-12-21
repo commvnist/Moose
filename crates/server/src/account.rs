@@ -1417,9 +1417,9 @@ const MAX_SESSIONS: i64 = 50;
 
 /// Makes a session for `name`, naming the device that signed in when the
 /// client said which. Past `MAX_SESSIONS` those of devices the account
-/// doesn't list end first, then those that would lapse first, which went
-/// unused longest: so someone who only knows the password signs none of the
-/// person's own devices out.
+/// doesn't list end first, then those that only named a listed one, then
+/// those that would lapse first, which went unused longest: so someone who
+/// only knows the password ends no session that showed its device's key.
 async fn new_session(
     conn: &mut sqlx::PgConnection,
     name: &str,
@@ -1446,6 +1446,7 @@ async fn new_session(
             "DELETE FROM account_sessions WHERE token_hash IN (
                  SELECT token_hash FROM account_sessions WHERE name = $1
                  ORDER BY token_hash = $3 DESC, coalesce(device_key = ANY($4), false) DESC,
+                          coalesce(proved_device = device_key, false) DESC,
                           expires_at DESC, created_at DESC OFFSET $2)",
         )
         .bind(name)

@@ -3528,6 +3528,32 @@ async fn a_device_listed_later_signs_an_earlier_one_out_and_erases_nothing_there
     );
 }
 
+/// Whoever learns the password can sign in without end, naming a key of the
+/// person's: that ends no session that showed it holds one.
+#[tokio::test]
+async fn sign_ins_that_only_name_a_device_end_no_session_that_showed_its_key() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+    let key = owner.device.public().to_vec();
+    sqlx::query(
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
+         SELECT sha256(n::text::bytea), 'owner', now() + interval '1 year', $1
+         FROM generate_series(1, 49) n",
+    )
+    .bind(&key)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let named = Some(B64.encode(&key));
+    token_of(&password_login_naming(&http, "owner", "pw", named).await);
+    assert_eq!(sessions_of(&server, "owner").await, 50);
+    assert_eq!(http.get_as("/v1/account/me", &laptop).await.status, 200);
+}
+
 /// Those an account had before the server kept the order they came in are
 /// equals, and before any device added since, by whatever document.
 #[tokio::test]
