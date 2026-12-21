@@ -1365,6 +1365,7 @@ async fn the_home_stores_its_identity_document_one_version_at_a_time() {
 
     // A move to another server is stored, so this server serves it to
     // whoever looks the account up here.
+    assert_eq!(prove(&http, &token, &owner.device).await, 204);
     let moved = document_listing(&owner, "owner@elsewhere.example", 4, &[], &owner.recovery);
     assert_eq!(put_identity(&http, &token, &moved).await.status, 204);
     let served = served_document(&http, "owner").await;
@@ -3276,13 +3277,17 @@ async fn prove_by(
         .status
 }
 
-async fn remove_device(http: &Http, token: &str, device: &PublicKey) -> u16 {
+async fn removal(http: &Http, token: &str, device: &PublicKey) -> HttpReply {
     let request = http
         .client
         .post(format!("{}/v1/account/remove-device", http.base))
         .bearer_auth(token)
         .json(&json!({ "device_key": B64.encode(device.to_vec()) }));
-    http.send(request).await.status
+    http.send(request).await
+}
+
+async fn remove_device(http: &Http, token: &str, device: &PublicKey) -> u16 {
+    removal(http, token, device).await.status
 }
 
 /// The version after `document` with these removals.
@@ -3356,7 +3361,7 @@ async fn only_the_removal_of_a_device_by_name_from_a_signed_in_one_tells_it_to_d
         400
     );
     assert!(!word(&http, &owner, &lost).await.removed);
-    assert_eq!(remove_device(&http, token, &lost).await, 204);
+    assert_eq!(remove_device(&http, token, &lost).await, 200);
     assert!(word(&http, &owner, &lost).await.removed);
     assert!(!word(&http, &owner, &phone).await.removed);
     let now = devices().await;
@@ -3436,8 +3441,253 @@ async fn only_a_listed_device_that_showed_its_key_removes_another() {
     // The person's laptop, once it showed its key, removes a lost phone.
     assert_eq!(remove_device(&http, &laptop, &phone.public()).await, 403);
     assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
-    assert_eq!(remove_device(&http, &laptop, &phone.public()).await, 204);
+    assert_eq!(remove_device(&http, &laptop, &phone.public()).await, 200);
     assert!(word(&http, &owner, &phone.public()).await.removed);
+}
+
+/// An account named owner, and devices signed in to it that showed their
+/// keys.
+struct Devices<'a> {
+    http: &'a Http,
+    owner: Person,
+}
+
+impl Devices<'_> {
+    /// Its document at `version`, listing the owner's own device and `more`.
+    fn listing(&self, version: u64, more: &[&SigningKey]) -> pb::Signed {
+        let more: Vec<_> = more.iter().map(|d| d.public()).collect();
+        let here = format!("owner@{DOMAIN}");
+        document_listing(&self.owner, &here, version, &more, &self.owner.recovery)
+    }
+
+    /// Signs `device` in with the password alone.
+    async fn sign_in(&self, device: &SigningKey) -> String {
+        let key = Some(B64.encode(device.public().to_vec()));
+        let token = token_of(&password_login_naming(self.http, "owner", "pw", key).await);
+        assert_eq!(prove(self.http, &token, device).await, 204);
+        token
+    }
+
+    /// Whether removing `target` tells it to delete what it kept, by the
+    /// answer and by the word it reads itself.
+    async fn removal_erases(&self, token: &str, target: &SigningKey) -> bool {
+        let reply = removal(self.http, token, &target.public()).await;
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        let told = word(self.http, &self.owner, &target.public()).await.removed;
+        assert_eq!(reply.body["erases"], told);
+        told
+    }
+
+    async fn put(&self, token: &str, document: &pb::Signed) {
+        let reply = put_identity(self.http, token, document).await;
+        assert_eq!(reply.status, 204, "{:?}", reply.body);
+    }
+
+    async fn moves(&self, token: &str) -> u16 {
+        let body = json!({ "address": "owner@elsewhere.example", "version": 50 });
+        let reply = self.http.put_as("/v1/account/move", token, body).await;
+        reply.status
+    }
+}
+
+/// Whoever learns the password can list a device of their own. It signs the
+/// person's devices out and has none of them delete anything, also once it
+/// took one off the account and listed it again; theirs may erase it.
+#[tokio::test]
+async fn a_device_listed_later_signs_an_earlier_one_out_and_erases_nothing_there() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+    let account = Devices { http: &http, owner };
+    let laptop_key = &account.owner.device;
+    let thief_key = SigningKey::generate();
+    let thief = account.sign_in(&thief_key).await;
+    account
+        .put(&thief, &account.listing(2, &[&thief_key]))
+        .await;
+
+    assert!(!account.removal_erases(&thief, laptop_key).await);
+    assert_eq!(http.get_as("/v1/account/me", &laptop).await.status, 401);
+    let theirs = document_of_only(&account.owner, 3, &thief_key);
+    account.put(&thief, &theirs).await;
+    account
+        .put(&thief, &account.listing(4, &[&thief_key]))
+        .await;
+    assert!(!account.removal_erases(&thief, laptop_key).await);
+
+    let laptop = account.sign_in(laptop_key).await;
+    assert!(account.removal_erases(&laptop, &thief_key).await);
+    // Told to delete, and still listed, it orders nothing.
+    let again = account.sign_in(&thief_key).await;
+    assert_eq!(
+        remove_device(&http, &again, &laptop_key.public()).await,
+        403
+    );
+}
+
+/// Those an account had before the server kept the order they came in are
+/// equals, and before any device added since, by whatever document.
+#[tokio::test]
+async fn devices_from_before_the_order_was_kept_erase_each_other_and_no_later_one_does() {
+    for phone_first in [true, false] {
+        let server = server().await;
+        let http = Http::new(&server);
+        let owner = Person::new();
+        let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+        let laptop = token_of(&made);
+        assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+        let account = Devices { http: &http, owner };
+        let laptop_key = &account.owner.device;
+        let (phone_key, tablet_key) = (SigningKey::generate(), SigningKey::generate());
+        account
+            .put(&laptop, &account.listing(2, &[&phone_key]))
+            .await;
+        sqlx::query("DELETE FROM listed_devices")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        // The next document comes by the gateway.
+        let listed = account.listing(3, &[&phone_key, &tablet_key]);
+        moose_server::identity::accept_document(
+            &server.pool,
+            &server.app.events,
+            &listed,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let phone = account.sign_in(&phone_key).await;
+        let tablet = account.sign_in(&tablet_key).await;
+        assert!(!account.removal_erases(&tablet, laptop_key).await);
+        assert!(!account.removal_erases(&tablet, &phone_key).await);
+        if phone_first {
+            let phone = account.sign_in(&phone_key).await;
+            assert!(account.removal_erases(&phone, laptop_key).await);
+        } else {
+            let laptop = account.sign_in(laptop_key).await;
+            assert!(account.removal_erases(&laptop, &phone_key).await);
+            assert_eq!(http.get_as("/v1/account/me", &phone).await.status, 401);
+        }
+    }
+}
+
+/// The first document stored after the update may come from the app itself.
+#[tokio::test]
+async fn a_device_added_first_after_the_order_was_kept_erases_none_from_before() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    sqlx::query("DELETE FROM listed_devices")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let account = Devices { http: &http, owner };
+    let added_key = SigningKey::generate();
+    let added = account.sign_in(&added_key).await;
+    account
+        .put(&added, &account.listing(2, &[&added_key]))
+        .await;
+    assert!(!account.removal_erases(&added, &account.owner.device).await);
+}
+
+/// The account's devices follow it to another server and take that one's
+/// word to delete what they keep, so it moves by the rule for that.
+#[tokio::test]
+async fn only_a_device_listed_before_the_others_moves_the_account_elsewhere() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    let account = Devices { http: &http, owner };
+    let laptop_key = &account.owner.device;
+    let password_only = token_of(&password_login_naming(&http, "owner", "pw", None).await);
+    assert_eq!(account.moves(&password_only).await, 403);
+    assert_eq!(account.moves(&laptop).await, 403);
+    assert_eq!(prove(&http, &laptop, laptop_key).await, 204);
+    assert_eq!(account.moves(&laptop).await, 204);
+
+    let newer_key = SigningKey::generate();
+    let newer = account.sign_in(&newer_key).await;
+    account
+        .put(&laptop, &account.listing(2, &[&newer_key]))
+        .await;
+    assert_eq!(account.moves(&newer).await, 403);
+    // Nor by a document with another address, by whichever way it comes.
+    let at = |address: &str, version| {
+        let recovery = &account.owner.recovery;
+        document_listing(
+            &account.owner,
+            address,
+            version,
+            &[newer_key.public()],
+            recovery,
+        )
+    };
+    let (here, there) = (format!("owner@{DOMAIN}"), "owner@elsewhere.example");
+    let served = async || served_document(&http, "owner").await.address.to_string();
+    let by_gateway = async |document: pb::Signed| {
+        let newer = Person {
+            identity: SigningKey::from_seed(&account.owner.identity.to_seed()),
+            device: SigningKey::from_seed(&newer_key.to_seed()),
+            recovery: RecoveryKey::parse(&account.owner.recovery.to_display()).unwrap(),
+        };
+        let (_, signed_in) = Client::login_with(&server, &newer, document).await;
+        signed_in.unwrap();
+    };
+    for token in [&newer, &password_only] {
+        let refused = put_identity(&http, token, &at(there, 3)).await;
+        assert_eq!(refused.status, 403, "{:?}", refused.body);
+    }
+    by_gateway(at(there, 3)).await;
+    assert_eq!(served().await, here);
+    // The laptop's document moves it, and the newer device brings it back.
+    account.put(&laptop, &at(there, 3)).await;
+    assert_eq!(served().await, there);
+    by_gateway(at(&here, 4)).await;
+    assert_eq!(served().await, here);
+
+    // The laptop taken off, it could be listed again after the move.
+    account
+        .put(&newer, &document_of_only(&account.owner, 5, &newer_key))
+        .await;
+    assert_eq!(account.moves(&newer).await, 403);
+
+    // Signed out from its own page, it holds up no move.
+    account
+        .put(&newer, &account.listing(6, &[&newer_key]))
+        .await;
+    let laptop = account.sign_in(laptop_key).await;
+    account
+        .put(&laptop, &document_of_only(&account.owner, 7, &newer_key))
+        .await;
+    assert_eq!(account.moves(&newer).await, 204);
+}
+
+/// The owner's document at `version` that lists `device` alone and revokes
+/// the owner's own.
+fn document_of_only(owner: &Person, version: u64, device: &SigningKey) -> pb::Signed {
+    sign_document(
+        &owner.identity,
+        &DocumentContent {
+            recovery: owner.recovery.public(),
+            address: Address::parse(&format!("owner@{DOMAIN}")).unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![issue_device_certificate(
+                &owner.identity,
+                device.public(),
+                "Phone",
+                2,
+            )],
+            revoked: vec![owner.device.public()],
+            version,
+        },
+    )
 }
 
 /// The account's devices take another address only on the word of one that
@@ -3478,6 +3728,7 @@ async fn only_a_signed_in_device_says_where_the_account_moved_or_stays() {
     assert_eq!(said().await, Some((here.clone(), 3)));
 
     assert_eq!(say(&B64.encode([7; 32]), 10).await, 401);
+    assert_eq!(prove(&http, token, &owner.device).await, 204);
     assert_eq!(say(token, 10).await, 204);
     gateway(at(there, 10)).await;
     assert_eq!(said().await, Some((there.into(), 10)));
