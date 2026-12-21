@@ -44,7 +44,7 @@ use crate::error::{ApiError, ServerError};
 use crate::gateway::{client_ip, now_seconds};
 use crate::identity::{LoginError, accept_document, holds_account};
 use crate::json::Json;
-use crate::limits::{Episodes, Limiter};
+use crate::limits::{Charge, ClientLimiter, Episodes, Limiter};
 use crate::spaces::Lookup;
 use crate::{App, Outgoing, community, db, random_bytes};
 
@@ -76,7 +76,7 @@ pub struct Accounts {
     webauthn: Webauthn,
     opaque: ServerSetup<Suite>,
     /// Sign-in and registration attempts per client network: 10 a minute.
-    by_network: Limiter<String>,
+    by_client: ClientLimiter,
     wrong: WrongPasswords,
     open: OpenSignUps,
 }
@@ -99,8 +99,8 @@ struct WrongPasswords {
 
 /// One attempt charged to each limit, given back unless kept.
 struct WrongPassword<'a> {
-    by_site: [crate::limits::Charge<'a, (String, String)>; 2],
-    by_name: crate::limits::Charge<'a, String>,
+    by_site: [Charge<'a, (String, String)>; 2],
+    by_name: Charge<'a, String>,
 }
 
 impl WrongPasswords {
@@ -168,7 +168,7 @@ impl Accounts {
         Ok(Self {
             webauthn,
             opaque,
-            by_network: Limiter::new(10.0 / 60.0, 20.0),
+            by_client: ClientLimiter::new(10.0 / 60.0, 20.0),
             wrong: WrongPasswords::new(),
             open: OpenSignUps::default(),
         })
@@ -660,8 +660,8 @@ async fn take_ceremony(
 fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, headers);
     app.accounts
-        .by_network
-        .take(&community::prefix(ip), Instant::now())
+        .by_client
+        .take(ip, Instant::now())
         .map_err(Failure::limited)
 }
 
@@ -1454,7 +1454,7 @@ async fn new_session(
         .bind(listed)
         .execute(&mut *conn)
         .await?;
-        static TOLD: std::sync::LazyLock<crate::limits::Episodes<String>> =
+        static TOLD: std::sync::LazyLock<Episodes<String>> =
             std::sync::LazyLock::new(Default::default);
         if TOLD.first(name.to_owned(), Instant::now()) {
             tracing::warn!(

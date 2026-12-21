@@ -52,7 +52,7 @@ use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::identity::Session;
 use crate::json::Json;
-use crate::limits::Limiter;
+use crate::limits::{ClientLimiter, Limiter};
 use crate::servers::body_within;
 use crate::{App, random_bytes};
 
@@ -167,7 +167,7 @@ pub struct Push {
     queue: mpsc::Sender<(String, Job)>,
     jobs: Mutex<Option<mpsc::Receiver<(String, Job)>>>,
     /// `POST /v1/push/wake` per sending network.
-    pub wake_limits: Limiter<String>,
+    pub wake_limits: ClientLimiter,
     /// When each device was last woken from each space here, and whether
     /// that wake was urgent.
     woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
@@ -255,7 +255,7 @@ impl Push {
             by_session: Limiter::new(PUSHES_PER_MINUTE / 60.0, PUSHES_PER_MINUTE),
             queue,
             jobs: Mutex::new(Some(jobs)),
-            wake_limits: Limiter::new(WAKE_PER_SECOND, WAKE_BURST),
+            wake_limits: ClientLimiter::new(WAKE_PER_SECOND, WAKE_BURST),
             woken: Mutex::new(HashMap::new()),
             outbound,
             outbound_jobs: Mutex::new(Some(outbound_jobs)),
@@ -614,10 +614,10 @@ pub async fn wake(
     headers: HeaderMap,
     Json(w): Json<Wakes>,
 ) -> Result<Json<WakesAnswer>, Failure> {
-    let network = crate::community::prefix(client_ip(app.config.behind_proxy, peer, &headers));
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
     app.push
         .wake_limits
-        .take(&network, Instant::now())
+        .take(ip, Instant::now())
         .map_err(Failure::limited)?;
     if w.wakes.len() > WAKES_PER_REQUEST {
         return Err(Failure::bad_request("Send at most 100 wakes at once."));

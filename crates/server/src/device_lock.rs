@@ -17,10 +17,10 @@ use moose_proto::v1::ErrorCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::App;
 use crate::account::{Failure, bearer_hash, decode_b64, lock_account, signed_in};
 use crate::gateway::client_ip;
 use crate::json::Json;
-use crate::{App, community};
 
 /// Wrong proofs a share takes before it is deleted.
 pub const MAX_FAILURES: i32 = 10;
@@ -174,7 +174,7 @@ pub async fn open(
 ) -> Result<Response, Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
     app.device_lock_limits
-        .take(&community::prefix(ip), Instant::now())
+        .take(ip, Instant::now())
         .map_err(Failure::limited)?;
     let id = bytes::<ID_BYTES>(&body.id)?;
     let hash = Sha256::digest(bytes::<SECRET_BYTES>(&body.auth)?).to_vec();

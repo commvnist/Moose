@@ -30,6 +30,9 @@ doesn't exist.
   that isn't asks you to sign in again.
 - **One network that keeps guessing your password can no longer keep you
   from signing in with it.** It gets 20 wrong tries an hour on a name.
+- **A connection with many IPv6 networks gets no more tries than a few of
+  them would** at signing in, linking devices, unlocking with remote wipe,
+  call tickets, notifications and anonymous messages.
 
 ### Fixed
 

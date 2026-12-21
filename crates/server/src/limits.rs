@@ -2,8 +2,11 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::community;
 
 /// Buckets a [`Limiter`]'s current generation holds before it turns early,
 /// within one refill time (a flood from as many networks). An early turn
@@ -218,6 +221,37 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
             limiter: self,
             key: Some(key.clone()),
         })
+    }
+}
+
+/// Requests per client address: per network (`community::prefix`, an IPv6
+/// /64), and per site (`community::site`, a /56) `NETWORKS_PER_SITE` times
+/// that. One home or office is commonly given a /56, so by the /64 alone it
+/// would have 256 times the limit.
+pub struct ClientLimiter {
+    by_network: Limiter<String>,
+    by_site: Limiter<String>,
+}
+
+/// Room for the few homes that some providers put in one /56.
+const NETWORKS_PER_SITE: f64 = 4.0;
+
+impl ClientLimiter {
+    /// `burst` requests at once from one network, refilled at `per_second`.
+    pub fn new(per_second: f64, burst: f64) -> Self {
+        Self {
+            by_network: Limiter::new(per_second, burst),
+            by_site: Limiter::new(per_second * NETWORKS_PER_SITE, burst * NETWORKS_PER_SITE),
+        }
+    }
+
+    /// Takes one request of `ip`'s network and its site at `now`, or of
+    /// neither, as [`Limiter::take`].
+    pub fn take(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        let site = self.by_site.charge(&community::site(ip), now)?;
+        self.by_network.take(&community::prefix(ip), now)?;
+        site.keep();
+        Ok(())
     }
 }
 
@@ -455,6 +489,28 @@ mod tests {
         assert!(!told.first("a", at(50)));
         assert!(!told.first("a", at(100)), "still the same spell");
         assert!(told.first("a", at(160)));
+    }
+
+    #[test]
+    fn a_site_s_many_networks_get_four_networks_worth_and_not_more() {
+        let limits = ClientLimiter::new(1.0, 10.0);
+        let now = Instant::now();
+        let from = |site: u16, network: u16| {
+            IpAddr::from([0x2001, 0xdb8, 0, site << 8 | network, 0, 0, 0, 1])
+        };
+        let mut taken = 0;
+        for network in 0..256 {
+            for _ in 0..11 {
+                taken += u32::from(limits.take(from(1, network), now).is_ok());
+            }
+        }
+        assert_eq!(taken, 40);
+        // Another site is its own, and what one network is refused takes
+        // nothing from its neighbours in the site.
+        let alone = (0..100).filter(|_| limits.take(from(2, 0), now).is_ok());
+        assert_eq!(alone.count(), 10);
+        let beside = (0..100).filter(|_| limits.take(from(2, 1), now).is_ok());
+        assert_eq!(beside.count(), 10);
     }
 
     #[test]
