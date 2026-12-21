@@ -179,7 +179,7 @@ names them, never members' home servers. A server keeping one sees the
 community's whole log (its name, channels, roles, members and their
 nicknames, and its invites, though never a code that still lets anyone join)
 and when messages are sent, as the community's own server does, but not what
-they say. In the app, it is **Keep copies** in the community's settings.
+they say. Apps don't offer this yet.
 
 A member with "Manage community" can also move the community to a server
 keeping its copy, which then hosts it; members' apps follow it there. Your
