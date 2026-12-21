@@ -57,6 +57,37 @@ class Engine {
   deletions_queued() {
     return "[]";
   }
+  audit() {
+    return "[]";
+  }
+  set_document() {}
+  set_sealed_sending() {}
+  set_profile_key() {}
+  set_member_profile() {}
+  sign_in_only() {}
+  disconnected() {}
+  open_space() {}
+  tick() {}
+  read_at() {}
+  ask_replica() {}
+  /// It knows no one, so no one mentions its person.
+  mentions_me() {
+    return false;
+  }
+  /// wasm-bindgen's release of the engine's memory.
+  free() {}
+  /// Automod holds back nothing.
+  held(): string | undefined {
+    return undefined;
+  }
+  /// Nothing it shows changes on its own, so its view waits for events.
+  view_pending() {
+    return false;
+  }
+  /// It wakes for nothing.
+  next_wakeup(): number | undefined {
+    return undefined;
+  }
   send_content(channel: number, json: string) {
     const { text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json) as Partial<Text>;
     const made = { ref: sendId, sendId, text, channel };
@@ -96,8 +127,9 @@ class Engine {
   }
 }
 
-/// The engine as the worker calls it: what `Engine` doesn't have does
-/// nothing, and one that broke answers no call.
+/// The engine as the worker calls it. A call `Engine` doesn't have fails
+/// where it is made, so a test meets the gap rather than what an answer of
+/// nothing breaks later; one that broke answers no call.
 function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
@@ -106,7 +138,8 @@ function session(space: string): Session {
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");
-        return typeof call === "function" ? (call as (...args: unknown[]) => unknown).apply(engine, args) : undefined;
+        if (typeof call !== "function") throw new Error(`the stand-in has no ${String(name)}`);
+        return (call as (...args: unknown[]) => unknown).apply(engine, args);
       };
     },
   }) as unknown as Session;
