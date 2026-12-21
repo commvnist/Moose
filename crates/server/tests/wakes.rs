@@ -564,3 +564,69 @@ async fn through_home(
         }
     }
 }
+
+/// A member's own home may answer a wake with anything, so little of it is
+/// read: this one would answer 256 MiB.
+#[tokio::test]
+async fn an_endless_answer_from_a_member_s_home_is_read_no_further_than_an_answer_goes() {
+    struct Ended(mpsc::UnboundedSender<usize>, usize);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.send(self.1);
+        }
+    }
+    let (ended, mut read) = mpsc::unbounded_channel();
+    let answering = axum::Router::new().fallback(move || {
+        let ended = Ended(ended.clone(), 0);
+        async move {
+            axum::body::Body::from_stream(futures_util::stream::unfold(ended, |mut e| async {
+                (e.1 < 256).then(|| {
+                    e.1 += 1;
+                    let spaces = axum::body::Bytes::from(vec![b' '; 1 << 20]);
+                    (Ok::<_, std::io::Error>(spaces), e)
+                })
+            }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, answering).await.unwrap() });
+    let (server, bea, mut at_bea) = founded_with(|c| {
+        c.group_mode = GroupMode::PerChannel;
+        let home = moose_core::address::Host::parse("home.example").unwrap();
+        c.peer_origins.insert(home, origin.parse().unwrap());
+    })
+    .await;
+    change(&mut at_bea, &bea, invite(b"welcome")).await;
+    let erin = Person::new();
+    let document = erin.document_at("erin@home.example", 1);
+    let (mut at_erin, _) = Client::login_with(&server, &erin, document.clone()).await;
+    let joined = Change::Join(pb::Join {
+        invite_code: b"welcome".to_vec(),
+        identity_document: Some(document),
+        ..Default::default()
+    });
+    change(&mut at_erin, &erin, joined).await;
+    let general = pb::CreateChannel {
+        name: "general".into(),
+        ..Default::default()
+    };
+    let general = change(&mut at_bea, &bea, Change::CreateChannel(general)).await;
+    let epoch = group(&mut at_bea, &bea, general).await;
+    set_wake(&mut at_erin, &[5; 40], pb::WakeLevel::All)
+        .await
+        .unwrap();
+    drop(at_erin);
+    until("Erin's connection closing", || {
+        let (app, device) = (server.app.clone(), erin.device.public());
+        async move { !app.events.is_connected(0, &device) }
+    })
+    .await;
+    send(&mut at_bea, general, epoch, None).await;
+    let sent = tokio::time::timeout(Duration::from_secs(10), read.recv())
+        .await
+        .expect("the answer ends within 10 seconds")
+        .unwrap();
+    // What the connection's own buffers take is sent, too.
+    assert!(sent < 64, "the server took {sent} MiB of an answer");
+}

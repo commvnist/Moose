@@ -749,7 +749,7 @@ pub struct Answer {
 }
 
 /// Sends `request` to `url`, failing past `max_bytes` of body.
-async fn body_within(
+pub(crate) async fn body_within(
     request: reqwest::RequestBuilder,
     url: &str,
     max_bytes: usize,

@@ -8,6 +8,12 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Security
+
+- **Another server's answer about notifications is read only as far as
+  such an answer goes,** so a server someone runs can't use up this one's
+  memory.
+
 ## [0.8.0] - 2026-12-21
 
 This release finishes the change of name: everything that still carried

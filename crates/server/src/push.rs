@@ -51,6 +51,7 @@ use crate::gateway::client_ip;
 use crate::identity::Session;
 use crate::json::Json;
 use crate::limits::Limiter;
+use crate::servers::body_within;
 use crate::{App, random_bytes};
 
 /// The shortest time between two pushes to one device.
@@ -84,6 +85,10 @@ pub const WAKE_ROWS_KEPT_DAYS: i32 = 30;
 const OWN_AT_ONCE: usize = 1000;
 /// One wake request to a home: connecting, the answer and its body.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most of a home's answer to wakes that is read: naming all 100 as
+/// gone takes under 400 bytes. A member chooses their home, so it may be
+/// any server.
+const WAKES_ANSWER_BYTES: usize = 4096;
 /// `SetWake` levels as stored.
 const LEVEL_MENTIONS: i16 = 1;
 const LEVEL_ALL: i16 = 2;
@@ -820,24 +825,19 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
             })
             .collect(),
     };
-    let answer = client
-        .post(&url)
-        .timeout(WAKE_TIMEOUT)
-        .json(&body)
-        .send()
-        .await;
-    let answer = match answer {
-        Ok(a) if a.status().is_success() => a.json::<WakesAnswer>().await,
+    let request = client.post(&url).timeout(WAKE_TIMEOUT).json(&body);
+    let answer = match body_within(request, &url, WAKES_ANSWER_BYTES).await {
+        Ok(a) if a.status.is_success() => a.body,
         Ok(a) => {
-            tracing::warn!(%home, status = %a.status(), "a home refused wakes; dropped");
+            tracing::warn!(%home, status = %a.status, "a home refused wakes; dropped");
             return;
         }
         Err(e) => {
-            tracing::warn!(%home, error = %e, "a home couldn't be reached with wakes; dropped");
+            tracing::warn!(%home, error = %e, "a home gave no answer to wakes that can be read; dropped");
             return;
         }
     };
-    match answer {
+    match serde_json::from_slice::<WakesAnswer>(&answer) {
         Ok(a) => forget_gone(app, batch, &a.gone).await,
         Err(e) => {
             tracing::warn!(%home, error = %e, "a home's answer to wakes didn't parse");
