@@ -135,6 +135,8 @@ struct Double {
     call_commits: usize,
     /// Reads of call commits the device sent to the server.
     call_syncs: usize,
+    /// Those are held back rather than sent, until the test sends them.
+    hold_call_syncs: bool,
     /// Entries the device submitted.
     submits: usize,
     /// Requests for this channel's commits never reach the server, so the
@@ -510,6 +512,10 @@ impl Peer {
                         .unwrap();
                     continue;
                 }
+                Some(Request::GetCommits(g)) if g.call && self.double.hold_call_syncs => {
+                    self.double.held.push(frame);
+                    continue;
+                }
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
                 Some(Request::ClaimCommit(_)) => {
                     self.double.leases_asked += 1;
@@ -687,6 +693,7 @@ impl Peer {
         self.double.hold_entries = false;
         self.double.hold_commits = false;
         self.double.hold_claims = false;
+        self.double.hold_call_syncs = false;
         for frame in std::mem::take(&mut self.double.held) {
             self.socket
                 .send(WsMessage::Binary(frame.into()))
@@ -11291,6 +11298,31 @@ async fn a_call_is_set_up_again_once_the_server_went_back() {
         let same = alongside(&mut b, a.keys_for(voice, &room)).await;
         assert_eq!(same, (epoch, keys));
     }
+}
+
+/// The server went back to before the call; the first device back has moved
+/// the call's new group to the step the other's old one stood at before the
+/// other asks for its commits.
+#[tokio::test]
+async fn a_device_whose_call_group_a_restored_server_replaced_at_its_step_joins_the_new_one() {
+    let (server, _owner, mut a, _bob, mut b, voice) = call_with_bob().await;
+    back_up(&server).await;
+    let before = both_in_call(&mut a, &mut b, voice).await;
+    let server = put_back(server, false).await;
+    let mut a = back(&server, a).await;
+    b.engine.disconnected();
+    let late = Double {
+        hold_call_syncs: true,
+        ..Double::default()
+    };
+    let mut b = Peer::connect_engine(&server, b.engine, late).await;
+    let room = [a.device_key(), b.device_key()];
+    let (epoch, keys) = alongside(&mut b, a.keys_for(voice, &room)).await;
+    assert_eq!(epoch, before);
+    b.release_held().await;
+    b.events.clear();
+    let same = alongside(&mut a, b.keys_for(voice, &room)).await;
+    assert_eq!(same, (epoch, keys));
 }
 
 /// Only texts are lost: nobody has anything to give back.

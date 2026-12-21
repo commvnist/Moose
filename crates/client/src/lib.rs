@@ -818,7 +818,9 @@ enum Pending {
     /// that may hold one for this device, newest first.
     CallWelcome {
         channel: Id,
-        rest: Vec<u64>,
+        /// The commit whose welcome was asked for.
+        by: pb::GroupCommit,
+        rest: Vec<pb::GroupCommit>,
     },
     CallClaim {
         channel: Id,

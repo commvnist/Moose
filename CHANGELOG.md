@@ -29,6 +29,8 @@ doesn't exist.
   sent.** What people who have left wrote while they were here stays.
 - **A bot in JavaScript whose program can't start can be closed:**
   `close()` answers `null` then, where it never answered before.
+- **A call goes on after its server is restored from a backup.** Some of
+  the people in it could stay silent to the others for minutes.
 
 ### Changed
 
