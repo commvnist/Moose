@@ -7,6 +7,9 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { snapshotOf, type Part } from "./fake/engine";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;
@@ -448,6 +451,29 @@ test("a message its sender deletes while none can be kept is not there at the ne
   await holder.close();
   const next = await tab(context);
   expect(await keeps(next)).toEqual(["", "said after"]);
+});
+
+test("a request the browser's storage fails is answered in a plain sentence", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const reply = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    // A write that throws inside a storage callback aborts its whole
+    // transaction, which answers in the browser's words.
+    IDBObjectStore.prototype.put = function () {
+      throw new Error("crashed while writing");
+    };
+    const posted: any[] = [];
+    const post = g.postMessage;
+    g.postMessage = (m: any) => posted.push(m);
+    try {
+      await g.onmessage({ data: { id: 1, request: { op: "keepEmoji", used: ["x"] } } });
+    } finally {
+      g.postMessage = post;
+    }
+    return posted.find((m) => m.id === 1)?.reply;
+  });
+  expect(reply).toEqual({ ok: false, message: "This browser couldn't do that just now. Try again, and reload the app if it goes on." });
 });
 
 test("a message received is shown once it is on the disk, not before", async ({ context }) => {

@@ -2,6 +2,9 @@
 
 import { test, expect } from "@playwright/test";
 import { end, Saver, type Disk, type QueuedText } from "../src/saver";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 /// A disk that writes when told to, so a test can stop between any two
 /// steps, and refuses while `full`.

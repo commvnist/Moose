@@ -2,6 +2,9 @@ import { expect, test } from "@playwright/test";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "../src/blocked";
 import { fold } from "../src/rich";
 import type { ChatMessage } from "../src/protocol";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const eve = { identity: "e1", name: "Eve", addedAt: 1 };
 

@@ -4,6 +4,9 @@
 import { test, expect } from "@playwright/test";
 import { DisconnectReason } from "@livekit/protocol";
 import { REJOIN_DELAYS_MS, RejoinTries, rejoins, STEADY_MS, waitToRejoin } from "../src/callReconnect";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 test("a dropped call is rejoined, one that someone ended on purpose is not", () => {
   const rejoined = (reason: DisconnectReason | undefined) => rejoins(reason, DisconnectReason);

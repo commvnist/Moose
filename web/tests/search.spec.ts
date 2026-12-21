@@ -2,6 +2,9 @@
 
 import { test, expect } from "@playwright/test";
 import { matches, terms, words } from "../src/search";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const cases: { text: string; query: string; found: boolean; why: string }[] = [
   { text: "Crêpes at Anna's on Friday", query: "CREPE", found: true, why: "case and accents fold, and a word's start matches" },

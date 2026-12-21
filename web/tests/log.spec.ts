@@ -8,6 +8,9 @@ import { createServer, type ViteDevServer } from "vite";
 import type { KeptUnsent, Saved } from "../src/store";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;

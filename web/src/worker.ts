@@ -10842,6 +10842,14 @@ async function serve(request: Request): Promise<unknown> {
   }
 }
 
+/// What people are told of a failure that has no sentence of the app's.
+/// The browser's own words for one of its parts failing (storage, say:
+/// "Uncaught exception in event handler.") tell them nothing.
+function plainly(error: unknown): string {
+  if (error instanceof DOMException) return "This browser couldn't do that just now. Try again, and reload the app if it goes on.";
+  return error instanceof Error ? error.message : String(error);
+}
+
 onmessage = async (event: MessageEvent<Envelope>) => {
   const { id, request } = event.data;
   let reply: ReplyEnvelope["reply"];
@@ -10852,7 +10860,7 @@ onmessage = async (event: MessageEvent<Envelope>) => {
       reply = { ok: false, message: error.message, code: error.code };
     } else {
       console.error("comvoip worker:", error);
-      reply = { ok: false, message: error instanceof Error ? error.message : String(error) };
+      reply = { ok: false, message: plainly(error) };
     }
   }
   // An answer never comes before the screen it speaks of.

@@ -4,6 +4,9 @@
 
 import { test, expect, type Page } from "@playwright/test";
 import type { CallEvent } from "../src/protocol";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const ME = "01".repeat(32);
 const ANA = "02".repeat(32);

@@ -4,6 +4,9 @@
 import { test, expect } from "@playwright/test";
 import { CallStore, type CallParticipant, type CallState } from "../src/callState";
 import { grid, largeOf, NARROWEST, type Picture } from "../src/calls/tiles";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 test("a change to one person is told once and leaves the others as they were", () => {
   const people = ["a", "b", "c"].map((device) => ({ device, speaking: false }) as CallParticipant);

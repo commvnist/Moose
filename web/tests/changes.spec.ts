@@ -4,6 +4,9 @@
 import { test, expect } from "@playwright/test";
 import { apply, Sent, type Change } from "../src/changes";
 import type { ChatMessage, Member, Screen } from "../src/protocol";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 function message(id: number, fields: Partial<ChatMessage> = {}): ChatMessage {
   return {

@@ -3,6 +3,9 @@
 
 import { test, expect, type Page } from "@playwright/test";
 import type { Channel, LockState, Member, Screen } from "../src/protocol";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const me = "01".repeat(32);
 
