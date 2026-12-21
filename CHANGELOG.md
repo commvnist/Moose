@@ -289,6 +289,9 @@ doesn't exist.
 
 ### Fixed
 
+- Search finds your own messages that are still being sent, or weren't
+  sent, marked so. Sent quickly one after another, the newest of them
+  could be missing from search for a moment.
 - The desktop app opened at login on Linux goes on doing so after an update
   that moves the program, once the new version has been opened.
 - A new version of the server reaches open apps at once. It could wait up

@@ -27,7 +27,8 @@ export function goToChannel(client: Client, screen: Screen | null, host: string,
 /// Shows the message a search found, in its community or conversation.
 export function goToMessage(client: Client, screen: Screen | null, hit: FoundMessage) {
   if (!hit.conversation) goToChannel(client, screen, hit.where, hit.channel);
-  wanted = { host: hit.where, channel: hit.channel, message: hit.id };
+  // One not sent yet has no id: it waits at the end of its channel.
+  wanted = { host: hit.where, channel: hit.channel, message: hit.pending ? undefined : hit.id };
   if (hit.conversation) void client.request({ op: "home", conversation: hit.where });
   for (const f of wanting) f();
 }

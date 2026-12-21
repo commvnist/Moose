@@ -1978,6 +1978,9 @@ export class History {
   private waiting: Keeping[] = [];
   /// All that is handed over and not written, in order.
   private unkept = new Map<Unwritten, number>();
+  /// What was handed and isn't in the search index yet, in order: written
+  /// or not, until its write's index update is done.
+  private unindexed = new Set<Unwritten>();
   /// Told when some of it was written, or couldn't be.
   private moved: (() => void)[] = [];
   /// Those of them that couldn't be written. What is handed over later
@@ -2045,9 +2048,40 @@ export class History {
   }
 
   /// The kept messages of `places` that hold every word of `query` and
-  /// that `shows`, as `SearchIndex.search` says.
-  search(places: SearchPlace[], query: string, limit: number, shows: (hit: SearchHit) => boolean): Promise<SearchResult> {
-    return this.index.search(places, query, limit, shows);
+  /// that `shows`, as `SearchIndex.search` says, with those handed here
+  /// and not yet in the index: one's own message leaves those on their
+  /// way (which the worker searches) as it is handed here, so it is
+  /// found all along.
+  async search(places: SearchPlace[], query: string, limit: number, shows: (hit: SearchHit) => boolean): Promise<SearchResult> {
+    // Taken first: one indexed while the index is read is in both, and
+    // found once.
+    const fresh = this.unindexedMatching(places, terms(query), shows);
+    const found = await this.index.search(places, query, limit, shows);
+    if (fresh.length === 0) return found;
+    const indexed = new Set(found.hits.map((h) => `${h.where}:${h.channel}:${h.id}`));
+    const hits = [...fresh.filter((h) => !indexed.has(`${h.where}:${h.channel}:${h.id}`)), ...found.hits];
+    hits.sort((a, b) => b.serverTime - a.serverTime || b.id - a.id);
+    return { ...found, hits: hits.slice(0, limit), capped: found.capped || hits.length > limit };
+  }
+
+  /// The messages handed here and not yet indexed, less those dropped or
+  /// emptied after, that `search` would find.
+  private unindexedMatching(places: SearchPlace[], wanted: string[], shows: (hit: SearchHit) => boolean): SearchHit[] {
+    if (wanted.length === 0 || this.unindexed.size === 0) return [];
+    const latest = new Map<string, { where: string; keep: KeptMessage | null }>();
+    for (const each of this.unindexed) {
+      const place = places.find((p) => p.where === each.place.where && p.root === each.place.root);
+      if (!place) continue;
+      const channel = "keep" in each ? each.keep.channel : each.channel;
+      if (!place.channels.includes(channel)) continue;
+      const id = "keep" in each ? each.keep.id : "drop" in each ? each.drop : each.empty;
+      latest.set(`${place.where}:${channel}:${id}`, { where: place.where, keep: "keep" in each ? each.keep : null });
+    }
+    return [...latest.values()].flatMap(({ where, keep }) => {
+      if (!keep || !matches(wanted, messageWords(keep))) return [];
+      const hit = hitOf(where, keep);
+      return shows(hit) ? [hit] : [];
+    });
   }
 
   /// The time of the oldest message kept in `places`.
@@ -2191,6 +2225,7 @@ export class History {
   hand(all: Unwritten[], kept = false) {
     for (const each of all) {
       this.unkept.set(each, weight(each));
+      this.unindexed.add(each);
       this.queue(each);
     }
     if (!kept && all.length > 0) this.handed(all);
@@ -2236,7 +2271,11 @@ export class History {
         this.failing(false);
       }
       if (this.unkept.size === 0) void this.follow();
-      await rest();
+      try {
+        await rest();
+      } finally {
+        for (const each of all) this.unindexed.delete(each);
+      }
     }).catch(() => undefined);
   }
 
@@ -2378,6 +2417,7 @@ export class History {
   /// Drops every message kept for `where`, under any root.
   forget(where: string) {
     for (const each of this.unkept.keys()) if (each.place.where === where) this.unkept.delete(each);
+    for (const each of this.unindexed) if (each.place.where === where) this.unindexed.delete(each);
     this.failed = this.failed.filter((each) => this.unkept.has(each));
     void this.run("forget messages", async () => {
       await this.follow();
@@ -2389,6 +2429,7 @@ export class History {
   /// Drops every message: another account's, before one made here.
   clear(): Promise<void> {
     this.unkept.clear();
+    this.unindexed.clear();
     this.failed = [];
     return this.run("forget every message", async () => {
       await this.follow();
@@ -2676,6 +2717,9 @@ export interface SearchHit {
   files: string[];
   /// The webhook it is a relayed post of, shown under that name.
   webhook?: number | null;
+  /// One's own message still on its way, or not sent, by its key
+  /// (`PendingMessage.key`): shown, and so found, though not kept yet.
+  pending?: { key: string; failed: boolean };
 }
 
 export interface SearchResult {
@@ -2739,6 +2783,21 @@ interface Progress {
 function messageWords(m: KeptMessage): string[] {
   if (m.edit || m.reaction) return [];
   return [...new Set([shownText(m), ...m.attachments.map((a) => a.name)].flatMap(words))];
+}
+
+/// `m`, kept of `where`, as search finds it.
+function hitOf(where: string, m: KeptMessage): SearchHit {
+  return {
+    where,
+    channel: m.channel,
+    id: m.id,
+    sender: m.sender,
+    serverTime: m.serverTime,
+    text: shownText(m),
+    title: m.title ?? "",
+    files: m.attachments.map((a) => a.name),
+    ...(m.webhook != null ? { webhook: m.webhook } : {}),
+  };
 }
 
 function shownText(m: KeptMessage): string {
@@ -2889,17 +2948,7 @@ class SearchIndex {
       const range = IDBKeyRange.bound([where, root, channel, start], [where, root, channel, c.next ?? Infinity], false, c.next !== null);
       for (const m of await openRows(this.key, await readAll<Row>(this.history, MESSAGES, range))) {
         if (!matches(wanted, messageWords(m))) continue;
-        const hit: SearchHit = {
-          where,
-          channel: m.channel,
-          id: m.id,
-          sender: m.sender,
-          serverTime: m.serverTime,
-          text: shownText(m),
-          title: m.title ?? "",
-          files: m.attachments.map((a) => a.name),
-          ...(m.webhook != null ? { webhook: m.webhook } : {}),
-        };
+        const hit = hitOf(where, m);
         if (shows(hit)) hits.push(hit);
       }
       hits.sort((a, b) => b.serverTime - a.serverTime || b.id - a.id);

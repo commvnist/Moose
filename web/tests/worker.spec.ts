@@ -516,6 +516,28 @@ test("a message received is shown though what follows it goes wrong", async ({ c
   await expect.poll(posted).toContain("arrived");
 });
 
+test("search finds one's own messages on their way, and kept ones after them", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "7", events: [message(1, "kettle that came")] });
+  await write(app, "kettle on its way");
+  await write(app, "nothing to find");
+  // The conversation's one channel, as the engine names it.
+  await app.worker.evaluate((room) => {
+    const { screen } = (globalThis as any).inside.sessionOf(room);
+    screen.view = { ...screen.view, community: { ...screen.view.community, channels: [{ id: 1, kind: "text", name: "", canView: true }] } };
+  }, ROOM);
+  expect(await rows(app)).toEqual([
+    ["kettle on its way", "on its way"],
+    ["nothing to find", "on its way"],
+  ]);
+  const found = (await ask(app, { op: "search", query: "kettle", everywhere: false, limit: 50 })) as { hits: { text: string; pending?: { failed: boolean } }[] };
+  expect(found.hits.map((h) => [h.text, h.pending ? (h.pending.failed ? "not sent" : "on its way") : "kept"])).toEqual([
+    ["kettle on its way", "on its way"],
+    ["kettle that came", "kept"],
+  ]);
+});
+
 test("the person is told once that drafts and messages not sent couldn't be opened", async ({ context }) => {
   await device(context);
   const before = await tab(context);
