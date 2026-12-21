@@ -30,7 +30,10 @@
 //! another has taken the copy over or landed it.
 //! A copy that no move follows within 10 minutes of being complete, or
 //! whose log moves elsewhere, is dropped, but never while a move may name
-//! it ([`give_up`]), unless its old hub can't be read for a week after.
+//! it ([`give_up`]), unless its old hub can't be read for
+//! `VOUCHED_KEPT_DAYS` after. One its own stored log says moved here is
+//! never dropped: once its old hub has been out of reach for 10 minutes, it
+//! is served with what it holds ([`land_held`]).
 //!
 //! What another server says of a conversation never touches what a space
 //! here holds of it, nor keeps out a copy from elsewhere: any member can
@@ -96,10 +99,22 @@ const POLL: Duration = Duration::from_secs(2);
 /// write the old hub let past its checks just before the move.
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
 /// How long a copy kept because its fate couldn't be settled waits before
-/// it is tried again. It is dropped once `MOVED_KEPT_DAYS` have passed
-/// since it was last answered for: its old hub has then deleted what it
-/// stored of the conversation besides the log.
+/// it is tried again.
 const KEPT_SECONDS: i32 = 3600;
+/// Days a copy this server answered for as complete is kept while its old
+/// hub can't be read, so that whether a move names it isn't known: it may be
+/// the only whole copy left.
+const VOUCHED_KEPT_DAYS: i32 = 90;
+/// The most such copies one account may have before no other conversation is
+/// copied for it: each may hold files up to a tenth of the media cap.
+const MAX_VOUCHED: i64 = 3;
+/// Such a copy, among the rows of `spaces` not landed (as the index
+/// `spaces_one_copy` leaves them out, migration 0250).
+macro_rules! vouched {
+    () => {
+        "(NOT replica AND copied_at IS NULL AND ready_at IS NOT NULL)"
+    };
+}
 /// A conversation moves at most once in this many days.
 const MOVE_EVERY_DAYS: i32 = 7;
 /// The longest log a conversation copied here may have.
@@ -826,14 +841,17 @@ async fn charge_to_member(
 async fn room_for_visitor(app: &App, from: &Host) -> Result<(), Failure> {
     // Not by who has a stored identity: those of new people are kept for a
     // few only (identity.rs), and the others' copies count all the same.
-    let mut copies: Vec<(Vec<u8>, i64, i64, i64)> = sqlx::query_as(
+    let mut copies: Vec<(Vec<u8>, i64, i64, i64)> = sqlx::query_as(concat!(
         "SELECT creator, count(*), count(*) FILTER (WHERE moved_from = $1),
-                count(*) FILTER (WHERE NOT landed AND NOT (replica AND copied_at IS NOT NULL))
+                count(*) FILTER (WHERE NOT landed AND NOT (replica AND copied_at IS NOT NULL)
+                                   AND NOT ",
+        vouched!(),
+        ")
          FROM spaces
          WHERE moved_from IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = creator)
          GROUP BY creator",
-    )
+    ))
     .bind(from.to_string())
     .fetch_all(&app.pool)
     .await
@@ -1116,6 +1134,22 @@ async fn begin(
                 "500 conversations were started or moved to this server for this account, the most it keeps."
             },
         ));
+    }
+    if !replica {
+        let vouched: i64 = sqlx::query_scalar(concat!(
+            "SELECT count(*) FROM spaces WHERE creator = $1 AND NOT landed AND ",
+            vouched!()
+        ))
+        .bind(account)
+        .fetch_one(&app.pool)
+        .await
+        .map_err(ServerError::from)?;
+        if vouched >= MAX_VOUCHED {
+            return Err(refused(
+                ErrorCode::RateLimited,
+                "3 conversations being moved to this server for this account wait for servers that can't be reached, the most this server keeps. Try again once one of those servers is back.",
+            ));
+        }
     }
     let Some(id) = insert(app, account, &source, root, state, entries).await? else {
         // Another request started it first.
@@ -1412,6 +1446,21 @@ pub(crate) enum Copying {
     Server(#[from] ServerError),
 }
 
+impl Copying {
+    /// Whether the old hub may answer if asked again.
+    fn passes(&self) -> bool {
+        matches!(self, Copying::Unreachable(_) | Copying::Later(_))
+    }
+
+    /// Whether what the old hub answered ended the copy.
+    fn is_the_hubs(&self) -> bool {
+        matches!(
+            self,
+            Copying::Refused(_) | Copying::Invalid(_) | Copying::Unreplayable(_)
+        )
+    }
+}
+
 /// How long a hub that refused with `e` wants to be left alone, if all it
 /// says is that too much was asked of it for now.
 pub(crate) fn later(e: &PullError) -> Option<Duration> {
@@ -1618,8 +1667,12 @@ async fn store_entry(
 /// it reads only its log, and then it is the conversation, closed to
 /// everyone until it lands, which reads what it lacks in turns of its own
 /// ([`Landings`]).
+///
+/// Once its stored log says that the conversation moved here, nothing its
+/// old hub answers, or doesn't, gives it up ([`land_held`]).
 async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut complete: bool) {
     let mut unreachable_since: Option<Instant> = None;
+    let mut named = false;
     loop {
         if place.is_none() && !complete {
             place = wait_for_place(&app, &source).await;
@@ -1629,12 +1682,14 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
             }
         }
         let source = source.again();
-        let refusal = match copy(&app, &source, &mut place, &mut complete).await {
+        let refusal = match copy(&app, &source, &mut place, &mut complete, &mut named).await {
             Ok(()) => return,
-            Err(e @ (Copying::Unreachable(_) | Copying::Later(_))) => {
+            Err(e) if e.passes() || (named && e.is_the_hubs()) => {
                 let visit = source.visit.as_ref().expect("set above");
                 let slow = visit.answered() && visit.over();
-                if slow {
+                // One that asks for time answers: only a hub that is gone
+                // has the conversation opened without its last word.
+                if slow || (named && matches!(e, Copying::Later(_))) {
                     unreachable_since = None;
                 }
                 let since = *unreachable_since.get_or_insert_with(Instant::now);
@@ -1656,6 +1711,16 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
                     }
                     continue;
                 }
+                if named {
+                    match land_held(&app, &source, &e).await {
+                        Ok(()) | Err(Copying::Stopped) => {}
+                        Err(Copying::Stuck) => keep(&app, &source, true).await,
+                        Err(e) => {
+                            tracing::error!(error = %e, space = source.id, "opening a conversation that moved here failed; it is tried again within 2 minutes");
+                        }
+                    }
+                    return;
+                }
                 tracing::warn!(error = %e, from = %source.from, space = source.id, "a conversation's hub stayed unreachable for 10 minutes; its copy here is given up");
                 None
             }
@@ -1673,10 +1738,10 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
             }
             Err(Copying::Stuck) => {
                 tracing::error!(from = %source.from, space = source.id, "a conversation whose move names this server sent more than twice this server's bounds for a copy; kept unserved, and tried again in an hour");
-                keep(&app, &source).await;
+                keep(&app, &source, true).await;
                 return;
             }
-            Err(Copying::Server(e)) => {
+            Err(e) => {
                 // Taken over by the next sweep once the lease lapses.
                 tracing::error!(error = %e, space = source.id, "copying a conversation here failed; it resumes within 2 minutes");
                 return;
@@ -1770,23 +1835,26 @@ async fn give_up(app: &Arc<App>, source: &Source, refusal: Option<&'static str>)
                 return Settled::Done;
             }
         }
-        let named = async {
+        let mut named = false;
+        let read = async {
             let mut copied = load(app, source.id).await?;
             // It was complete when answered for: no time bound applies.
             copied.complete = true;
-            pass_log(app, source, &mut copied).await?;
-            Ok::<_, Copying>(copied.state.hub.as_ref() == Some(&copied.here))
+            let read = pass_log(app, source, &mut copied).await;
+            named = copied.named();
+            read
         };
-        match named.await {
-            Ok(true) => {
+        match read.await {
+            Err(Copying::Stopped) => return Settled::Done,
+            // Stored, whatever its hub did after giving it.
+            _ if named => {
                 tracing::info!(from = %source.from, space = source.id, "a copy given up is named by its move after all; landing it");
                 return Settled::Land;
             }
-            Ok(false) => {}
-            Err(Copying::Stopped) => return Settled::Done,
+            Ok(()) => {}
             Err(e) => {
-                tracing::warn!(error = %e, from = %source.from, space = source.id, "whether a move names a copy given up couldn't be read; kept, and tried again in an hour");
-                keep(app, source).await;
+                tracing::warn!(error = %e, from = %source.from, space = source.id, "this server said that its copy of a conversation was complete, and its old server can't be read since: whether the conversation moved here isn't known. The copy is kept, unopened, for 90 days, and tried again in an hour");
+                keep(app, source, false).await;
                 return Settled::Done;
             }
         }
@@ -1799,24 +1867,25 @@ async fn give_up(app: &Arc<App>, source: &Source, refusal: Option<&'static str>)
 }
 
 /// Leaves a copy whose fate couldn't be settled to the sweep in an hour,
-/// its answer that it is complete withdrawn; or drops it once
-/// `MOVED_KEPT_DAYS` have passed since it was last answered for (since it
-/// was asked for, if never). Until then it is still its account's copy
-/// (`spaces_one_copy`), so the account can't park another beside it.
-async fn keep(app: &App, source: &Source) {
-    // Whether it is still within its week; no row if it is no longer
+/// its answer that it is complete withdrawn; or, unless the conversation's
+/// move `named` it, drops it once `VOUCHED_KEPT_DAYS` have passed since it
+/// was last answered for (since it was asked for, if never). Its account may
+/// have a few such copies (`MAX_VOUCHED`).
+async fn keep(app: &App, source: &Source, named: bool) {
+    // Whether it is still within its time; no row if it is no longer
     // this copier's.
     let kept: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
         "UPDATE spaces SET copied_at = NULL, progress_at = CASE
-                 WHEN coalesce(ready_at, created_at) > now() - make_interval(days => $4)
+                 WHEN $5 OR coalesce(ready_at, created_at) > now() - make_interval(days => $4)
                  THEN now() + make_interval(secs => $2) ELSE progress_at END
          WHERE id = $1 AND NOT landed AND copier = $3
-         RETURNING coalesce(ready_at, created_at) > now() - make_interval(days => $4)",
+         RETURNING $5 OR coalesce(ready_at, created_at) > now() - make_interval(days => $4)",
     )
     .bind(i(source.id))
     .bind(f64::from(KEPT_SECONDS - LEASE_SECONDS))
     .bind(source.copier.as_slice())
-    .bind(crate::community::MOVED_KEPT_DAYS)
+    .bind(VOUCHED_KEPT_DAYS)
+    .bind(named)
     .fetch_optional(&app.pool)
     .await;
     match kept {
@@ -1824,7 +1893,7 @@ async fn keep(app: &App, source: &Source) {
             tracing::info!(from = %source.from, space = source.id, "a copy to be kept was taken over or landed meanwhile; its copier here stops");
         }
         Ok(Some(false)) => {
-            tracing::warn!(from = %source.from, space = source.id, "a copy kept a week after it was last answered for is still unsettled; dropped");
+            tracing::warn!(from = %source.from, space = source.id, "a copy kept for 90 days after this server said that it was complete is still unsettled, its old server out of reach all that time; dropped");
             drop_copy(app, source).await;
         }
         Ok(Some(true)) => {}
@@ -1867,7 +1936,7 @@ pub(crate) struct Copied {
 
 impl Copied {
     /// Whether the conversation's move names this copy.
-    fn named(&self) -> bool {
+    pub(crate) fn named(&self) -> bool {
         self.state.hub.as_ref() == Some(&self.here)
     }
 
@@ -1915,17 +1984,33 @@ impl Copied {
 
 /// One copy, from what is stored here so far to the move landing: without a
 /// place, what was `complete` before takes no more than its log until then.
+/// `named` tells whether the log it stored says that the conversation moved
+/// here, however this ends.
 async fn copy(
     app: &Arc<App>,
     source: &Source,
     place: &mut Option<CopyPlace>,
     complete: &mut bool,
+    named: &mut bool,
 ) -> Result<(), Copying> {
     let mut copied = load(app, source.id).await?;
+    let ended = copy_on(app, source, &mut copied, place, complete).await;
+    *named = copied.named();
+    ended
+}
+
+/// [`copy`], from what `copied` holds.
+async fn copy_on(
+    app: &Arc<App>,
+    source: &Source,
+    copied: &mut Copied,
+    place: &mut Option<CopyPlace>,
+    complete: &mut bool,
+) -> Result<(), Copying> {
     if place.is_some() {
-        pass(app, source, &mut copied).await?;
+        pass(app, source, copied).await?;
         if !copied.named() {
-            fetch_lacked(app, source, &mut copied).await?;
+            fetch_lacked(app, source, copied).await?;
         }
         if source
             .visit
@@ -1937,7 +2022,7 @@ async fn copy(
     } else {
         // No bound of an incomplete copy applies to it.
         copied.complete = true;
-        pass_log(app, source, &mut copied).await?;
+        pass_log(app, source, copied).await?;
     }
     // Its hub's log, read to the end, may name another hub by now: that is
     // the one to follow, also where the old one stops for good after this.
@@ -1958,7 +2043,7 @@ async fn copy(
         .await?;
     }
     // Marked complete, unless its answer was withdrawn (`give_up`), which
-    // is never given again: a kept copy's week ([`keep`]) counts from its
+    // is never given again: a kept copy's time ([`keep`]) counts from its
     // last answer, and an old hub asking again can't extend it.
     let marked = sqlx::query(
         "UPDATE spaces SET copied_at = CASE WHEN ready_at IS NULL THEN coalesce(copied_at, now())
@@ -2013,16 +2098,16 @@ async fn copy(
         }
         let source = &source.again();
         if place.is_some() {
-            pass(app, source, &mut copied).await?;
+            pass(app, source, copied).await?;
         } else {
-            pass_log(app, source, &mut copied).await?;
+            pass_log(app, source, copied).await?;
         }
     }
     let last = match place {
         Some(_) => source.again(),
         None => source.landing(&app.pulls),
     };
-    let landed = finish(app, &last, &mut copied, 0).await;
+    let landed = finish(app, &last, copied, 0).await;
     if place.is_none() {
         let over = last.visit.as_ref().is_some_and(|v| v.over());
         if landed.is_ok() || over {
@@ -2051,6 +2136,20 @@ pub(crate) async fn finish(
         tracing::error!(from = %source.from, space = source.id, "a conversation moved here without some of its files; they are fetched hourly for as long as its old server keeps them, a week: make room for files now");
     }
     tracing::info!(from = %source.from, space = source.id, "a conversation moved here");
+    Ok(())
+}
+
+/// Serves copy `source.id`, whose stored log says that the conversation
+/// moved here, with what it holds: its old hub takes no more writes, and has
+/// been out of reach (`why`) for as long as a copier waits for one, so
+/// nobody could write anywhere until then.
+async fn land_held(app: &App, source: &Source, why: &Copying) -> Result<(), Copying> {
+    let copied = load(app, source.id).await?;
+    if copied.broken {
+        delete_entries_from(app, source, copied.state.head_sequence + 1).await?;
+    }
+    land(app, source, &copied.state).await?;
+    tracing::error!(error = %why, from = %source.from, space = source.id, "a conversation moved here, and its old server couldn't be read to the end for 10 minutes since: it is open here with what was copied. What was sent there shortly before it moved, and some files, may be missing");
     Ok(())
 }
 

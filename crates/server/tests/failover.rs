@@ -13,39 +13,12 @@ use common::*;
 use moose_core::address::Host;
 use moose_core::community::{FAILOVER_AFTER_SECONDS, open_entry, sign_reachability};
 use moose_server::servers::Answer;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 const A: &str = "a.example";
 const B: &str = "b.example";
 const C: &str = "c.example";
 const D: &str = "d.example";
-
-/// Forwards each connection `listener` takes to `target` while the link
-/// is up; once `cut`, refuses new connections and drops open ones.
-fn link(listener: TcpListener, target: SocketAddr, cut: &watch::Sender<bool>) {
-    let watching = cut.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut inbound, _)) = listener.accept().await else {
-                return;
-            };
-            let mut down = watching.subscribe();
-            if *down.borrow() {
-                continue;
-            }
-            tokio::spawn(async move {
-                let Ok(mut outbound) = TcpStream::connect(target).await else {
-                    return;
-                };
-                tokio::select! {
-                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
-                    _ = down.wait_for(|cut| *cut) => {}
-                }
-            });
-        }
-    });
-}
 
 /// Servers a, b and c, b and c reaching a only through a link the test
 /// cuts; each takes a failover once its replica's hub was out of reach
@@ -59,55 +32,6 @@ async fn three() -> (Vec<TestServer>, watch::Sender<bool>) {
 async fn three_linking(linked: &[&str]) -> (Vec<TestServer>, watch::Sender<bool>) {
     let links: Vec<(&str, &str)> = linked.iter().map(|from| (*from, A)).collect();
     servers_linking(&[A, B, C], &links).await
-}
-
-/// Servers `domains`, each `(from, to)` of `links` reaching `to` only
-/// through a link the test cuts (all at once); each takes a failover once
-/// its replica's hub was out of reach for a second.
-async fn servers_linking(
-    domains: &[&str],
-    links: &[(&str, &str)],
-) -> (Vec<TestServer>, watch::Sender<bool>) {
-    servers_linking_with(domains, links, |_, _, _| {}).await
-}
-
-/// As [`servers_linking`], each server further set by `more`, which may
-/// set the failover's wait back.
-async fn servers_linking_with(
-    domains: &[&str],
-    links: &[(&str, &str)],
-    more: impl Fn(usize, &[TestServer], &mut Config),
-) -> (Vec<TestServer>, watch::Sender<bool>) {
-    let mut fronts = Vec::new();
-    for _ in links {
-        fronts.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
-    }
-    let origins: Vec<webauthn_rs::prelude::Url> = fronts
-        .iter()
-        .map(|f| {
-            format!("http://{}", f.local_addr().unwrap())
-                .parse()
-                .unwrap()
-        })
-        .collect();
-    let all = servers_each(domains, |i, started, c| {
-        c.failover_after = Duration::from_secs(1);
-        more(i, started, c);
-        for ((from, to), origin) in links.iter().zip(&origins) {
-            if c.domain.to_string() == *from {
-                c.peer_origins
-                    .insert(Host::parse(to).unwrap(), origin.clone());
-            }
-        }
-    })
-    .await;
-    let (cut, _) = watch::channel(false);
-    for ((_, to), front) in links.iter().zip(fronts) {
-        let target = domains.iter().position(|d| d == to).unwrap();
-        link(front, all[target].addr, &cut);
-    }
-    until_networks_held(&all).await;
-    (all, cut)
 }
 
 /// Alice's conversation on a with Bob (homed at b) and Carol (homed at

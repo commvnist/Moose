@@ -16,6 +16,10 @@ doesn't exist.
 - A copy of a conversation hosted on another server no longer loses entries
   after a failed write or a wrong answer from that server. A copy that lost
   some before is read again from there.
+- A conversation that moved to a new server just before its old one went away
+  for good is opened by the new server with what it copied. A copy that may
+  be the only one left is kept for 90 days, not a week, and no longer stops
+  its member from moving other conversations.
 
 ## [0.8.0] - 2026-12-21
 

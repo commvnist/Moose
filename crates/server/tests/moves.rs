@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::kept::{bring, stored_file};
+use common::kept::{bring, servers_linking_with, stored_file};
 use common::*;
 use moose_core::address::Host;
 use moose_server::media::{CopiedFile, Noted};
@@ -698,13 +698,56 @@ async fn a_copy_whose_old_hub_never_gives_a_file_is_given_up() {
     }
 }
 
-/// A copy answered for as complete whose old hub then stops answering is
-/// kept, in case the move it let through names it, and is dropped once
-/// the old hub, which deletes its own copy a week after a move, has had a
-/// week since. Until then it is still its account's one copy, so the
-/// account can't park copies one after another against the media cap.
+/// A conversation whose old server goes away for good just after it moved
+/// is opened by the new one with what it holds: the old one's log, which
+/// takes no more writes, isn't needed for that.
 #[tokio::test]
-async fn a_copy_whose_old_hub_went_silent_holds_its_account_until_it_ends() {
+async fn a_conversation_opens_where_it_moved_though_its_old_server_is_gone() {
+    let (all, cut) = servers_linking_with(&[A, B], &[(B, A)], |_, _, c| {
+        c.move_wait = Duration::from_secs(3);
+        c.move_answer_window = Duration::from_secs(1);
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
+    chat.at_a_bob.submit(moved.clone()).await.unwrap();
+    let started = Instant::now();
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND hash = $2)",
+    )
+    .bind(id as i64)
+    .bind(entry_hash(&moved).as_slice())
+    .fetch_one(&b.pool)
+    .await
+    .unwrap()
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the move didn't reach the new server within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cut.send_replace(true);
+    landed(b, id).await;
+    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    open_once_landed(&mut at_b_bob, id).await;
+    let entry = at_b_bob
+        .entry(&chat.bob.identity, invite(b"after the move"))
+        .await;
+    at_b_bob.submit(entry).await.unwrap();
+}
+
+/// A copy answered for as complete whose old hub then stops answering is
+/// kept for months, in case the move it let through names it: it may be the
+/// only whole copy left. Its account can move other conversations here
+/// meanwhile, but not while a few such copies are kept for it, so it can't
+/// park one after another against the media cap.
+#[tokio::test]
+async fn a_copy_whose_old_hub_went_silent_is_kept_beside_its_accounts_others() {
     let mut all = servers_with(&[A, B, C], |c| {
         c.move_wait = Duration::from_secs(5);
         c.move_answer_window = Duration::from_secs(3);
@@ -740,27 +783,61 @@ async fn a_copy_whose_old_hub_went_silent_holds_its_account_until_it_ends() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    // Meanwhile no other conversation is copied for Bob.
-    let other = conversation_with(&c, chat.bob).await;
-    let refused = ask_move(&mut at_b_bob, C, other.space, &other.root)
+    // 8 days after it was last answered for it is tried again, and kept;
+    // another conversation moves here for the same account.
+    let days_on = async |days: i32| {
+        sqlx::query(
+            "UPDATE spaces SET ready_at = ready_at - make_interval(days => $2),
+               progress_at = now() - interval '2 hours' WHERE id = $1",
+        )
+        .bind(id as i64)
+        .bind(days)
+        .execute(&b.pool)
         .await
-        .unwrap_err();
-    assert_eq!(code(&refused), ErrorCode::RateLimited, "{refused:?}");
-    assert!(
-        refused.message.contains("for the same account"),
-        "{refused:?}"
-    );
+        .unwrap();
+        moose_server::moves::sweep(&b.app).await.unwrap();
+    };
+    days_on(8).await;
+    let tried =
+        "SELECT count(*) FROM spaces WHERE id = $1 AND progress_at > now() + interval '10 minutes'";
+    let started = Instant::now();
+    while sqlx::query_scalar::<_, i64>(tried)
+        .bind(id as i64)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+        == 0
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the copy wasn't tried again and kept within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
-    // A week after it was last answered for, the next try drops it.
+    // Two more kept so are as many as one account may have.
+    let other = conversation_with(&c, chat.bob).await;
     sqlx::query(
-        "UPDATE spaces SET ready_at = ready_at - interval '8 days',
-           progress_at = now() - interval '2 hours' WHERE id = $1",
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, ready_at, progress_at)
+         SELECT n, creator, kind, false, 'gone.example', n, now(), now() + interval '1 day'
+         FROM spaces, generate_series(1, 2) n WHERE id = $1",
     )
     .bind(id as i64)
     .execute(&b.pool)
     .await
     .unwrap();
-    moose_server::moves::sweep(&b.app).await.unwrap();
+    let refused = ask_move(&mut at_b_bob, C, other.space, &other.root)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited, "{refused:?}");
+    sqlx::query("DELETE FROM spaces WHERE moved_from = 'gone.example'")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    until_ready(&mut at_b_bob, C, other.space, &other.root).await;
+
+    // Three months on, the next try drops it.
+    days_on(83).await;
     let started = Instant::now();
     let left = "SELECT count(*) FROM spaces WHERE id = $1";
     while sqlx::query_scalar::<_, i64>(left)
@@ -776,12 +853,6 @@ async fn a_copy_whose_old_hub_went_silent_holds_its_account_until_it_ends() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-
-    // Once it is dropped, the other is copied.
-    let state = ask_move(&mut at_b_bob, C, other.space, &other.root)
-        .await
-        .unwrap();
-    assert_eq!(state.state, pb::move_state::State::Copying as i32);
 }
 
 /// A copy whose copier stopped (its process ended, or another copier took
