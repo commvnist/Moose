@@ -2260,14 +2260,8 @@ impl CommunityService {
             if signer != *device || owner == *was || owner == *is {
                 continue;
             }
-            let hex = |k: &PublicKey| -> String {
-                k.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
-            };
             tracing::warn!(
                 space = self.space,
-                member = hex(is),
-                device = hex(device),
-                belongs_to = hex(&owner),
                 given_back = given_back.is_some(),
                 "refused a change that lists another member's device, which would stop them reading. If members give it back after an older backup was restored, no later change they hold comes back either"
             );

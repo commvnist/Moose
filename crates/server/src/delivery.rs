@@ -1312,7 +1312,6 @@ impl Delivery {
             .map_err(|wait| {
                 if self.timed_out_refused.first(session.identity, now) {
                     tracing::warn!(
-                        person = URL_SAFE_NO_PAD.encode(session.identity.as_bytes()),
                         "a member who is timed out keeps storing messages nobody sees; more are refused for now"
                     );
                 }
