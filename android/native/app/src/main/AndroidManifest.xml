@@ -32,14 +32,13 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
-            <!-- moose://<server>/invite#… and …/claim#… links (comvoip://
-                 before), from a browser or another app, open the app there. -->
+            <!-- moose://<server>/invite#… and …/claim#… links, from a browser
+                 or another app, open the app there. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="moose" />
-                <data android:scheme="comvoip" />
             </intent-filter>
 
             <meta-data

@@ -56,15 +56,14 @@ public class RoutesTest {
     }
 
     @Test
-    public void aComvoipLinkOpensOnlyTheInviteOrSetupLinkItStandsFor() {
+    public void aMooseLinkOpensOnlyTheInviteOrSetupLinkItStandsFor() {
         assertEquals("https://chat.example/invite#AbC", Routes.linkFromAppLink("moose://chat.example/invite#AbC"));
-        assertEquals("https://chat.example/invite#AbC", Routes.linkFromAppLink("comvoip://chat.example/invite#AbC"));
-        assertEquals("https://chat.example:8443/claim#tok", Routes.linkFromAppLink("comvoip://chat.example:8443/claim#tok"));
+        assertEquals("https://chat.example:8443/claim#tok", Routes.linkFromAppLink("moose://chat.example:8443/claim#tok"));
         for (String text : new String[] {
-            "comvoip://chat.example/", "comvoip://chat.example/invite", "comvoip://chat.example/join#code",
-            "comvoip://chat.example/invite?x=1#AbC", "comvoip://user:pw@chat.example/invite#AbC",
-            "comvoip://evil.example%2fchat.example/invite#AbC", "comvoip:invite#AbC", "comvoip:///invite#AbC",
-            "comvoip://localhost/invite#AbC", "https://chat.example/invite#AbC", "", null,
+            "moose://chat.example/", "moose://chat.example/invite", "moose://chat.example/join#code",
+            "moose://chat.example/invite?x=1#AbC", "moose://user:pw@chat.example/invite#AbC",
+            "moose://evil.example%2fchat.example/invite#AbC", "moose:invite#AbC", "moose:///invite#AbC",
+            "moose://localhost/invite#AbC", "https://chat.example/invite#AbC", "", null,
         }) {
             assertNull(text, Routes.linkFromAppLink(text));
         }

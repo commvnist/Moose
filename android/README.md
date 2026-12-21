@@ -18,8 +18,8 @@ the network unchanged. Web links open in the browser.
 On first start the app shows a setup page (shared with the desktop app):
 paste an invite link or your server's setup link, or share an invite
 link to Moose from another app. A `moose://chat.example/invite#…`
-(or `…/claim#…`) link, or one with the older `comvoip://`, from a
-browser or another app, opens the app at that link too
+(or `…/claim#…`) link from a browser or another app opens the app at
+that link too
 (`Routes.linkFromAppLink`); over a page of the app, such as a call, it
 asks before leaving it. Once a link has done its job, the app opens that
 server at each start. Long-press the app icon for "Servers and invites"

@@ -14,12 +14,11 @@ files:
   # The tray's icons (build/ is left out unless named).
   - build/icons/32x32.png
   - build/tray/*.png
-# Invite and setup links as moose://<server>/invite#…, and comvoip:// as
-# before, registered with macOS and Linux here and by the app itself on
-# Windows (src/main.js).
+# Invite and setup links as moose://<server>/invite#…, registered with
+# macOS and Linux here and by the app itself on Windows (src/main.js).
 protocols:
   - name: Moose link
-    schemes: [moose, comvoip]
+    schemes: [moose]
 # Only this package's own code runs: no Node options or inspector from the
 # environment, no running as plain Node, and the app loaded only from its
 # archive, checked against a hash built into the program on Windows and

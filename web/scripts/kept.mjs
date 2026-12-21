@@ -65,15 +65,15 @@ const KEPT = {
   // The apps: another id is another app beside the first, without its data.
   "android/native/app/build.gradle": [`applicationId "${ID}"`],
   "android/capacitor.config.json": [`"appId": "${ID}"`],
-  "android/native/app/src/main/AndroidManifest.xml": [`android:scheme="${N}"`],
+  "android/native/app/src/main/AndroidManifest.xml": [`android:scheme="moose"`],
   // The servers saved in the Android app, and the links it opens.
   [`${JAVA}/Servers.java`]: [`getSharedPreferences("moose"`],
-  [`${JAVA}/Routes.java`]: [`"${N}".equalsIgnoreCase(`],
+  [`${JAVA}/Routes.java`]: [`"moose".equalsIgnoreCase(`],
   // The desktop app's: Electron names its data folder and its keychain
   // entry after `productName` here, and Linux its package after `name`.
   "desktop/package.json": [`"name": "${N}-desktop"`, `"productName": "${M}"`, `"desktopName": "${N}.desktop"`],
-  "desktop/electron-builder.yml": [`appId: ${ID}\n`, `executableName: ${M}\n`, `schemes: [moose, ${N}]`],
-  "desktop/src/main.js": [`"${ID}"`, `"electron.app.${M}"`, `"${N}.desktop"`, `scheme: "${N}"`],
+  "desktop/electron-builder.yml": [`appId: ${ID}\n`, `executableName: ${M}\n`, `schemes: [moose]`],
+  "desktop/src/main.js": [`"${ID}"`, `"electron.app.${M}"`, `"${N}.desktop"`, `scheme: "moose-app"`],
   // A server's own: another name starts an empty database, or none.
   "deploy/compose.yaml": [
     `name: ${N}\n`,

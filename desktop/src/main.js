@@ -38,7 +38,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const WINDOWS_ID = "io.github.commvnist.comvoip";
 /// What versions up to 0.6.0 were called among Windows' login programs.
 const OLD_LOGIN_NAME = "electron.app.ComVOIP";
-const SETUP_URL = "comvoip://setup/index.html";
+const SETUP_URL = "moose-app://setup/index.html";
 
 const TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -283,7 +283,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
   };
   ses.protocol.handle("https", handle);
   ses.protocol.handle("http", handle);
-  ses.protocol.handle("comvoip", (request) => {
+  ses.protocol.handle("moose-app", (request) => {
     const url = new URL(request.url);
     if (url.host === "picker") {
       const file = picker.get(url.pathname);
@@ -366,7 +366,7 @@ async function pickScreen(/** @type {BrowserWindow} */ owner, /** @type {boolean
     picker.close();
   });
   picker.once("ready-to-show", () => picker.show());
-  await picker.loadURL("comvoip://picker/index.html");
+  await picker.loadURL("moose-app://picker/index.html");
   await new Promise((done) => picker.once("closed", () => done(undefined)));
   return picked;
 }
@@ -511,7 +511,7 @@ function linkIn(/** @type {readonly string[]} */ argv) {
   return null;
 }
 
-protocol.registerSchemesAsPrivileged([{ scheme: "comvoip", privileges: { standard: true, secure: true } }]);
+protocol.registerSchemesAsPrivileged([{ scheme: "moose-app", privileges: { standard: true, secure: true } }]);
 app.enableSandbox();
 if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId(WINDOWS_ID);
 
@@ -673,7 +673,7 @@ if (!app.requestSingleInstanceLock()) {
       if (app.isPackaged) await refreshLogin();
       // Windows takes the scheme at run time; macOS and Linux from the
       // installed app's description (electron-builder.yml `protocols`).
-      if (process.platform === "win32" && app.isPackaged) for (const scheme of ["moose", "comvoip"]) app.setAsDefaultProtocolClient(scheme);
+      if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("moose");
       powerMonitor.on("shutdown", () => (quitting = true));
       if (TRAY) {
         // Windows shows it at 16 pixels times the screen's scale, for which
