@@ -1780,14 +1780,14 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
-[0.8.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.8.0
-[0.7.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.7.0
-[0.6.2]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.2
-[0.6.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.1
-[0.6.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.0
-[0.5.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.5.1
-[0.5.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.5.0
-[0.4.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.4.0
-[0.3.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.3.0
-[0.2.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.2.0
-[0.1.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.1.0
+[0.8.0]: https://github.com/commvnist/Moose/releases/tag/v0.8.0
+[0.7.0]: https://github.com/commvnist/Moose/releases/tag/v0.7.0
+[0.6.2]: https://github.com/commvnist/Moose/releases/tag/v0.6.2
+[0.6.1]: https://github.com/commvnist/Moose/releases/tag/v0.6.1
+[0.6.0]: https://github.com/commvnist/Moose/releases/tag/v0.6.0
+[0.5.1]: https://github.com/commvnist/Moose/releases/tag/v0.5.1
+[0.5.0]: https://github.com/commvnist/Moose/releases/tag/v0.5.0
+[0.4.0]: https://github.com/commvnist/Moose/releases/tag/v0.4.0
+[0.3.0]: https://github.com/commvnist/Moose/releases/tag/v0.3.0
+[0.2.0]: https://github.com/commvnist/Moose/releases/tag/v0.2.0
+[0.1.0]: https://github.com/commvnist/Moose/releases/tag/v0.1.0

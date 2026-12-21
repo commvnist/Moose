@@ -4,7 +4,7 @@
   "desktopName": "moose.desktop",
   "version": "0.8.0",
   "description": "Moose for Windows, macOS and Linux",
-  "homepage": "https://github.com/commvnist/ComVOIP",
+  "homepage": "https://github.com/commvnist/Moose",
   "license": "AGPL-3.0-or-later",
   "private": true,
   "type": "module",

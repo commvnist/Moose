@@ -4,7 +4,7 @@
 
 Report a vulnerability privately, through GitHub's private vulnerability
 reporting: open
-[a new security advisory](https://github.com/commvnist/ComVOIP/security/advisories/new)
+[a new security advisory](https://github.com/commvnist/Moose/security/advisories/new)
 (the repository's **Security** tab, **Report a vulnerability**). Only the
 maintainers see it. Please don't open a public issue, pull request or
 discussion for it.
