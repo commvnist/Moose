@@ -226,10 +226,10 @@ doesn't exist.
 
 - **What you read stays where it is,** whatever arrives, loads or changes
   size around it, and a message you press stays under the pointer until you
-  let go. A conversation of 100,000 messages scrolls as a short one does, and
-  the scroll bar stands for all of it.
-- **Your message shows as you press Enter,** with a clock if it takes more
-  than a second to reach the server.
+  let go. Long conversations scroll smoothly, and the scroll bar stands for
+  all of the conversation.
+- **Your message shows as you press Enter,** as before, and now with a clock
+  if it takes more than a second to reach the server.
 - **The messages are one stop of the Tab key.** The arrows go from one to
   the next, Enter goes into one, Escape back to the field. Messages are
   edited in place.
@@ -524,9 +524,10 @@ doesn't exist.
   is free again once someone has joined, and people whose account on the
   server came with an invite don't take one. Where many join at once, the app says so and tries
   again for up to three minutes.
-- **The app no longer gets slower each time it is opened.** Every opening
-  added keys to what a device saves with each message, and none were ever
-  removed. Devices that piled them up clear them when next opened.
+- **Sending no longer gets slower each time the app is opened.** Every
+  opening added keys to what a device saves with each message, and none
+  were ever removed. Devices that piled them up clear them when next
+  opened.
 - With the app open in two tabs, a message waiting for a connection could be
   lost when the other tab saved. It stays, and trying it again from either
   tab never sends it twice, also where it had arrived after all.
@@ -553,7 +554,8 @@ doesn't exist.
 ### Upgrade and operation notes
 
 - **Updating from 0.6: run the update twice.** The second run installs the
-  moose command and nightly backups.
+  moose command and nightly backups. The first update, made by 0.6's
+  script, can't go back by itself.
 - **Look at the server's log after updating.** If direct and group
   conversations already hold more than their part, their files are still
   taken for 30 days, and the log says each day how many are left. Raise
@@ -580,9 +582,6 @@ doesn't exist.
   to LiveKit. If a program of yours used LiveKit's API through your
   domain, it now gets 405: let it reach LiveKit inside the deployment.
 - These limits need no migration and no new setting.
-- **Update twice this time.** The first update is made by the script of the
-  version you have, which can't go back by itself yet. The second, with
-  nothing new to fetch, adds the `moose` command.
 - **After putting a backup back, wait a minute before you change members,
   channels or roles.** People's apps first give the server the changes it
   lost; one made too early can keep them from coming back. `moose restore`
@@ -601,6 +600,8 @@ doesn't exist.
   is served again until its report closes.
 - **Sending waits while 0190 runs**, about 10 seconds for every 5 million
   stored messages. The index 0192 builds doesn't hold sending up.
+- **The server asks its database a little more** per sign-in and per
+  message, for expiry, key packages and repeat checks.
 
 ## [0.6.2] - 2026-12-20
 
