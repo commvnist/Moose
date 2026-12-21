@@ -340,18 +340,18 @@ function staleThrows(error: unknown): never {
 
 /// Tells other tabs the lock was set or changed, so they reload at once
 /// rather than at their next write.
-const lockChannel = new BroadcastChannel("comvoip-lock");
+const lockChannel = new BroadcastChannel("moose-lock");
 lockChannel.onmessage = () => stale();
 
 /// This tab, to the others. It holds the lock of its name for as long as it
 /// runs, so they can tell whether what it was sending still goes.
 const TAB = crypto.randomUUID();
-const tabLock = (tab: string) => `comvoip-tab-${tab}`;
+const tabLock = (tab: string) => `moose-tab-${tab}`;
 void navigator.locks.request(tabLock(TAB), () => new Promise(() => {}));
 
 /// Tells the other tabs the key of a message that wasn't sent, once this one
 /// sends it again or removes it.
-const unsentChannel = new BroadcastChannel("comvoip-unsent");
+const unsentChannel = new BroadcastChannel("moose-unsent");
 unsentChannel.onmessage = ({ data: key }: MessageEvent<string>) => {
   if (!unsent.get(key)?.pending.failed) return;
   drop(key);
@@ -3555,7 +3555,7 @@ async function keepNow(): Promise<void> {
 /// so sending from one erases what another is writing there: told of it,
 /// that one keeps its own again.
 const typed = new Map<string, Draft>();
-const erasedChannel = new BroadcastChannel("comvoip-drafts");
+const erasedChannel = new BroadcastChannel("moose-drafts");
 erasedChannel.onmessage = ({ data: keys }: MessageEvent<string[]>) => {
   const mine = keys.flatMap((key) => (typed.has(key) ? [[key, typed.get(key)!] as const] : []));
   if (mine.length > 0) void keepDrafts(Object.fromEntries(mine));
@@ -4041,7 +4041,7 @@ async function nameToken(token: string, place: string, k: Keeper, conversation: 
 /// token, base64url, as a push names them) to the places they wake.
 function pushNames(): Promise<{ put(v: unknown): Promise<void> }> {
   return new Promise((resolve, reject) => {
-    const open = indexedDB.open("comvoip-push", 1);
+    const open = indexedDB.open("moose-push", 1);
     open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {

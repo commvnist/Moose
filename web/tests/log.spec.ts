@@ -473,7 +473,7 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
     const { Store } = (await import("/src/store.ts" as string)) as typeof import("../src/store");
     const raw = () =>
       new Promise<Record<string, unknown>>((done, fail) => {
-        const r = indexedDB.open("comvoip", 1);
+        const r = indexedDB.open("moose", 1);
         r.onerror = () => fail(r.error);
         r.onsuccess = () => {
           const s = r.result.transaction("kv").objectStore("kv");

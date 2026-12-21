@@ -332,7 +332,7 @@ const messagesKept = ({ page }: Tab): Promise<number> =>
   page.evaluate(
     () =>
       new Promise((resolve) => {
-        const asked = indexedDB.open("comvoip-history");
+        const asked = indexedDB.open("moose-history");
         asked.onsuccess = () => {
           const count = asked.result.transaction("messages").objectStore("messages").count();
           count.onsuccess = () => (asked.result.close(), resolve(count.result));
@@ -363,7 +363,7 @@ test("messages stay when no account is found, and go once another is made", asyn
 
 /// Holds the search index's lock in the tab's page, as a tab that hangs does.
 const hangSearch = ({ page }: Tab) =>
-  page.evaluate(() => new Promise<void>((held) => void navigator.locks.request("comvoip-search-index", () => (held(), new Promise(() => {})))));
+  page.evaluate(() => new Promise<void>((held) => void navigator.locks.request("moose-search-index", () => (held(), new Promise(() => {})))));
 
 test("signing in deletes another account's messages when they can't be emptied", async ({ context }) => {
   await keepMessage(context);
@@ -382,7 +382,7 @@ test("signing in goes on without kept messages when another account's can't be d
   await app.page.evaluate(
     () =>
       new Promise<void>((resolve) => {
-        const asked = indexedDB.open("comvoip-history");
+        const asked = indexedDB.open("moose-history");
         asked.onsuccess = () => {
           (globalThis as any).held = asked.result;
           resolve();
@@ -403,12 +403,12 @@ const forgetHeld = (page: Page) =>
   page.evaluate(
     () =>
       new Promise<void>((resolve) => {
-        const store = indexedDB.open("comvoip");
+        const store = indexedDB.open("moose");
         store.onsuccess = () => {
           const put = store.result.transaction("kv", "readwrite").objectStore("kv").put(true, "forgetting");
           put.onsuccess = () => {
             store.result.close();
-            const asked = indexedDB.open("comvoip-history");
+            const asked = indexedDB.open("moose-history");
             asked.onsuccess = () => {
               (globalThis as any).held = asked.result;
               resolve();
@@ -592,7 +592,7 @@ test("the person is told once that drafts and messages not sent couldn't be open
   await before.page.evaluate(
     () =>
       new Promise<void>((resolve) => {
-        const asked = indexedDB.open("comvoip");
+        const asked = indexedDB.open("moose");
         asked.onsuccess = () => {
           const records = asked.result.transaction("kv", "readwrite").objectStore("kv");
           const read = records.get("drafts");

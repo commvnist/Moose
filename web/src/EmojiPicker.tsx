@@ -77,7 +77,7 @@ function search(sections: Section[], query: string): Choice[] {
 
 const TONES = ["", "\u{1f3fb}", "\u{1f3fc}", "\u{1f3fd}", "\u{1f3fe}", "\u{1f3ff}"];
 const TONE_NAMES = ["Yellow", "Light", "Medium light", "Medium", "Medium dark", "Dark"];
-const TONE_KEY = "comvoip.emoji.tone";
+const TONE_KEY = "moose.emoji.tone";
 /// What a device can draw as one picture, where this browser can tell.
 const ONE = (() => {
   try {

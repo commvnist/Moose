@@ -273,7 +273,7 @@ function keepBehindIndex(page: Page, text: string): Promise<void> {
   return page.evaluate(
     async (text) => {
       const key = await new Promise<CryptoKey>((resolve, reject) => {
-        const opening = indexedDB.open("comvoip");
+        const opening = indexedDB.open("moose");
         opening.onerror = () => reject(opening.error);
         opening.onsuccess = () => {
           const request = opening.result.transaction("kv").objectStore("kv").get("key");
@@ -282,7 +282,7 @@ function keepBehindIndex(page: Page, text: string): Promise<void> {
         };
       });
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const opening = indexedDB.open("comvoip-history");
+        const opening = indexedDB.open("moose-history");
         opening.onsuccess = () => resolve(opening.result);
         opening.onerror = () => reject(opening.error);
       });
@@ -342,7 +342,7 @@ function indexedWords(page: Page): Promise<string[]> {
       });
     }
     const key = await new Promise<CryptoKey>((resolve, reject) => {
-        const opening = indexedDB.open("comvoip");
+        const opening = indexedDB.open("moose");
         opening.onerror = () => reject(opening.error);
         opening.onsuccess = () => {
           const request = opening.result.transaction("kv").objectStore("kv").get("key");
@@ -350,7 +350,7 @@ function indexedWords(page: Page): Promise<string[]> {
           request.onerror = () => reject(request.error);
         };
       });
-    const chunks = await all<{ k: unknown[]; iv: Uint8Array; data: ArrayBuffer }>("comvoip-search", "chunks");
+    const chunks = await all<{ k: unknown[]; iv: Uint8Array; data: ArrayBuffer }>("moose-search", "chunks");
     const found: string[] = [];
     for (const c of chunks) {
       const plain = await crypto.subtle.decrypt(
@@ -600,7 +600,7 @@ function kept(page: Page) {
   return page.evaluate(
     () =>
       new Promise<string[]>((done, fail) => {
-        const request = indexedDB.open("comvoip");
+        const request = indexedDB.open("moose");
         request.onerror = () => fail(request.error);
         request.onsuccess = () => {
           const db = request.result;
@@ -620,7 +620,7 @@ function writtenBytes(page: Page) {
   return page.evaluate(
     () =>
       new Promise<number>((done, fail) => {
-        const request = indexedDB.open("comvoip");
+        const request = indexedDB.open("moose");
         request.onerror = () => fail(request.error);
         request.onsuccess = () => {
           const db = request.result;
@@ -668,7 +668,7 @@ function keptMessages(page: Page, where?: string) {
   return page.evaluate(
     (where) =>
       new Promise<number>((done, fail) => {
-        const request = indexedDB.open("comvoip-history");
+        const request = indexedDB.open("moose-history");
         // Not there: nothing is kept, and none is made by looking.
         request.onupgradeneeded = () => request.transaction!.abort();
         request.onerror = () => (request.error?.name === "AbortError" ? done(0) : fail(request.error));
@@ -832,8 +832,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await expect(setup).toHaveCount(0);
     await owner.evaluate(() => {
-      const kept = JSON.parse(localStorage.getItem("comvoip.setup")!);
-      localStorage.setItem("comvoip.setup", JSON.stringify({ ...kept, until: Date.now() - 1 }));
+      const kept = JSON.parse(localStorage.getItem("moose.setup")!);
+      localStorage.setItem("moose.setup", JSON.stringify({ ...kept, until: Date.now() - 1 }));
     });
     await owner.reload();
     await setup.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
@@ -1596,7 +1596,7 @@ test.describe.serial("a community from its setup link", () => {
     const saved = () =>
       erin.evaluate(async () => {
         const db = await new Promise<IDBDatabase>((done) => {
-          const opening = indexedDB.open("comvoip");
+          const opening = indexedDB.open("moose");
           opening.onsuccess = () => done(opening.result);
         });
         const store = db.transaction(db.objectStoreNames[0]!).objectStore(db.objectStoreNames[0]!);
@@ -2006,7 +2006,7 @@ test.describe.serial("a community from its setup link", () => {
     bea.context().on("request", (r) => {
       if (r.method() === "DELETE" && r.url().includes("/v1/inbox/")) taken.push(r.url());
     });
-    await holdShut(bea, "comvoip", "kv");
+    await holdShut(bea, "moose", "kv");
     await group.getByRole("button", { name: "Start group" }).click();
     await invited;
     await bea.waitForTimeout(1500);
@@ -2245,7 +2245,7 @@ test.describe.serial("a community from its setup link", () => {
     await fresh.evaluate(
       () =>
         new Promise<void>((done, fail) => {
-          const request = indexedDB.deleteDatabase("comvoip");
+          const request = indexedDB.deleteDatabase("moose");
           request.onsuccess = () => done();
           request.onerror = () => fail(request.error);
           request.onblocked = () => fail(new Error("blocked"));
@@ -2888,7 +2888,7 @@ test.describe.serial("a community from its setup link", () => {
     // A message comes meanwhile, and the store of messages is busy until
     // the page ends: when the old keys' engines end, it is only beside the
     // account, and must still be there under the new keys.
-    await holdShut(bea, "comvoip-history", "messages");
+    await holdShut(bea, "moose-history", "messages");
     await gatewayOf(bea).evaluate(() => {
       const g = globalThis as unknown as { __beside: boolean };
       const { put } = IDBObjectStore.prototype;
@@ -3039,7 +3039,7 @@ test.describe.serial("a community from its setup link", () => {
     await bea.evaluate(
       () =>
         new Promise<void>((done, fail) => {
-          const request = indexedDB.deleteDatabase("comvoip");
+          const request = indexedDB.deleteDatabase("moose");
           request.onsuccess = () => done();
           request.onerror = () => fail(request.error);
           request.onblocked = () => fail(new Error("blocked"));
@@ -6310,7 +6310,7 @@ test("a removal no signed-in device made deletes nothing, and refusing it brings
 function keptAccount(page: Page, patch?: { set?: Record<string, unknown>; drop?: string[] }): Promise<Record<string, unknown>> {
   return page.evaluate(async (patch) => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const opening = indexedDB.open("comvoip");
+      const opening = indexedDB.open("moose");
       opening.onsuccess = () => resolve(opening.result);
       opening.onerror = () => reject(opening.error);
     });
@@ -6813,7 +6813,7 @@ test("a member searches the messages their device kept, finds files by name, nev
     await erin.evaluate(
       () =>
         new Promise<void>((resolve, reject) => {
-          const deleting = indexedDB.deleteDatabase("comvoip-search");
+          const deleting = indexedDB.deleteDatabase("moose-search");
           deleting.onsuccess = () => resolve();
           deleting.onerror = () => reject(deleting.error);
         }),
@@ -6855,13 +6855,13 @@ test("a member searches the messages their device kept, finds files by name, nev
   }
 });
 
-/// What `comvoip`'s store holds, by key: whether each value is a
+/// What `moose`'s store holds, by key: whether each value is a
 /// CryptoKey, and the lock record's fields.
 function storeShape(page: Page) {
   return page.evaluate(
     () =>
       new Promise<{ keys: string[]; cryptoKeys: string[]; lock: string[] | null }>((done, fail) => {
-        const request = indexedDB.open("comvoip");
+        const request = indexedDB.open("moose");
         request.onerror = () => fail(request.error);
         request.onsuccess = () => {
           const db = request.result;
@@ -7023,7 +7023,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     await page.evaluate(
       () =>
         new Promise<void>((done, fail) => {
-          const deleting = indexedDB.deleteDatabase("comvoip-history");
+          const deleting = indexedDB.deleteDatabase("moose-history");
           deleting.onsuccess = () => done();
           deleting.onerror = () => fail(deleting.error);
         }),
@@ -8143,7 +8143,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await owner.getByRole("button", { name: "general", exact: true }).click();
     const at = owner.url();
     // The store of messages is busy until the page ends, so none is written.
-    await holdShut(owner, "comvoip-history", "messages");
+    await holdShut(owner, "moose-history", "messages");
     // And what is written beside the account takes a second and a half.
     await gatewayOf(owner).evaluate(() => {
       const { put, get } = IDBObjectStore.prototype;

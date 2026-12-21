@@ -18,7 +18,7 @@ const MAX_PREVIEWS = 3;
 const MAX_IMAGE_BYTES = 16 * 1024;
 /// How long writing pauses before its links are fetched.
 const SETTLE_MS = 700;
-const KEY = "comvoip.previews";
+const KEY = "moose.previews";
 
 const listeners = new Set<() => void>();
 

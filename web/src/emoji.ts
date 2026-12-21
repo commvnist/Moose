@@ -35,7 +35,7 @@ export const MAX_EMOJI = 10;
 const SIDE = 64;
 
 const NAME = /^[A-Za-z0-9_]{2,32}$/;
-const KEY = "comvoip.emoji";
+const KEY = "moose.emoji";
 
 export function validName(name: string): boolean {
   return NAME.test(name);
@@ -61,7 +61,7 @@ export function library(): CustomEmoji[] {
 
 function save(list: CustomEmoji[]) {
   localStorage.setItem(KEY, JSON.stringify(list));
-  window.dispatchEvent(new Event("comvoip-emoji"));
+  window.dispatchEvent(new Event("moose-emoji"));
 }
 
 /// Adds `emoji`, replacing one of the same name.

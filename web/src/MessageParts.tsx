@@ -28,10 +28,10 @@ const subscribe = (changed: () => void) => {
     kept = library();
     changed();
   };
-  window.addEventListener("comvoip-emoji", on);
+  window.addEventListener("moose-emoji", on);
   window.addEventListener("storage", on);
   return () => {
-    window.removeEventListener("comvoip-emoji", on);
+    window.removeEventListener("moose-emoji", on);
     window.removeEventListener("storage", on);
   };
 };

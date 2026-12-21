@@ -120,7 +120,7 @@ Errors a person meets: "This conversation moved to bob.example." (informational)
 | `peers` | domain | server_key, card version, last_seen | `peer`: key changes only by a signed rotation | one per server met | 90 days unseen |
 | `space_roles` | (space, domain) | role (hub, replica, member_home), from log seq | derived only from log replay (`community`) | few per space | with the space |
 | `replication_cursors` | (space, stream) | last seq or id pulled | increases only (`peer`) | 4 per replicated space | with the space |
-| device: `history` (IndexedDB `comvoip-history`) | (space, log root, channel, message id) | the message as it opened (text, sender, times, files' keys), sealed with AES-GCM under the device's storage key; the server's time, in the clear, for dropping the oldest | device only, encrypted at rest | ~0.5 KB per message | on leaving the space, removing it from the list once replaced or gone, removing the device, or the device's storage limit (oldest first by server time, default 2 GB) |
+| device: `history` (IndexedDB `moose-history`) | (space, log root, channel, message id) | the message as it opened (text, sender, times, files' keys), sealed with AES-GCM under the device's storage key; the server's time, in the clear, for dropping the oldest | device only, encrypted at rest | ~0.5 KB per message | on leaving the space, removing it from the list once replaced or gone, removing the device, or the device's storage limit (oldest first by server time, default 2 GB) |
 
 Replicated spaces reuse the existing tables (`governance_log`, `groups`, `group_events`, `messages`, `blobs`) with the space's id, which record 0004 already put in their keys.
 

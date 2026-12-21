@@ -8,7 +8,7 @@ const SIZES = ["small", "normal", "large", "largest"] as const;
 export type Theme = (typeof THEMES)[number];
 export type TextSize = (typeof SIZES)[number];
 
-const store = localSettings<{ theme: Theme; text: TextSize }>("comvoip.appearance", (saved) => {
+const store = localSettings<{ theme: Theme; text: TextSize }>("moose.appearance", (saved) => {
   const s = (saved ?? {}) as { theme?: Theme; text?: TextSize };
   return {
     theme: THEMES.includes(s.theme!) ? s.theme! : "system",

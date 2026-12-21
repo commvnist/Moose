@@ -35,7 +35,7 @@ import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 
 /// Told when this device's lock settings change, so the idle lock reads
 /// them again.
-export const LOCK_CHANGED = "comvoip-lock-changed";
+export const LOCK_CHANGED = "moose-lock-changed";
 
 type Name = "profile" | "account" | "devices" | "appearance" | "notifications" | "voice" | "messages" | "blocked" | "emoji" | "shortcuts";
 

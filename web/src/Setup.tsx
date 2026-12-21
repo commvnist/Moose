@@ -25,7 +25,7 @@ const WORDS: Record<Step, { about: string; open: string }> = {
 
 /// What this device remembers of the card: until when it is put off, and
 /// the steps it has shown, so it can say how many there are.
-const KEPT = "comvoip.setup";
+const KEPT = "moose.setup";
 const LATER_MS = 7 * 24 * 60 * 60 * 1000;
 /// How long a community is new: one its owner keeps to themself isn't
 /// unfinished for ever.

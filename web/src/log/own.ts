@@ -27,7 +27,7 @@ const subscribe = (l: () => void) => {
 
 // Another tab, or this one's worker, tells the key of one not sent that it
 // sends again or has removed (worker.ts `claim`).
-new BroadcastChannel("comvoip-unsent").onmessage = ({ data: key }: MessageEvent<string>) => {
+new BroadcastChannel("moose-unsent").onmessage = ({ data: key }: MessageEvent<string>) => {
   if (ownOf(key)?.pending.failed) forget(key);
 };
 

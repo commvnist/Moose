@@ -17,17 +17,17 @@ import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
 
-const DB = "comvoip";
+const DB = "moose";
 const STORE = "kv";
 /// The messages kept, in a database of their own, so the account's
 /// database keeps the version every release of the app opens it at.
-const HISTORY_DB = "comvoip-history";
+const HISTORY_DB = "moose-history";
 /// How many bytes of sealed messages a device keeps before the oldest go.
 export const HISTORY_LIMIT = 2 * 1024 ** 3;
 /// The search index of the kept messages, in a database of its own: an
 /// app from before search still opens the messages' database at the
 /// version it knows.
-const SEARCH_DB = "comvoip-search";
+const SEARCH_DB = "moose-search";
 
 /// One server this account is on, as this browser keeps it.
 export interface SavedServer {
@@ -695,7 +695,7 @@ const FORGETTING = "forgetting";
 /// messages: another tab may never let go of them.
 const FORGET_WAIT_MS = 5000;
 /// One tab at a time changes the drafts, each only its own.
-const DRAFTS_LOCK = "comvoip-drafts";
+const DRAFTS_LOCK = "moose-drafts";
 
 /// A message on its way (`pending.failed` false) or not sent, kept until it
 /// arrives or is removed: the account has the first as well, but each tab
@@ -1406,7 +1406,7 @@ export class Store {
       console.error("comvoip: the messages kept aren't deleted yet; the next start goes on with it:", error);
     });
     // The places push notifications name (worker.ts, nameToken).
-    indexedDB.deleteDatabase("comvoip-push");
+    indexedDB.deleteDatabase("moose-push");
   }
 
   /// Deletes the messages of an account no longer here, where that didn't
@@ -2779,7 +2779,7 @@ const CHUNK = 256;
 /// Kept messages added to a new index per step while catching up.
 const CATCH_UP_BATCH = 500;
 /// Held, across this browser's tabs, while the index is read and changed.
-const SEARCH_LOCK = "comvoip-search-index";
+const SEARCH_LOCK = "moose-search-index";
 
 /// A chunk's key: its messages' place and channel, and the first id it
 /// covers. It covers every kept message of that channel from that id to

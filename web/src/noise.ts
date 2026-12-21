@@ -73,7 +73,7 @@ export class NoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProces
     this.context = context;
     await context.audioWorklet.addModule(workletUrl);
     if (this.context !== context) return;
-    const node = new AudioWorkletNode(context, "comvoip-denoise", {
+    const node = new AudioWorkletNode(context, "moose-denoise", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
       channelCount: 1,

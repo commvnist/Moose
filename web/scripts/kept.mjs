@@ -48,26 +48,26 @@ const KEPT = {
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
     .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs, and the notifications' names.
-    .concat(`"${N}-lock"`, `"${N}-push"`),
+    .concat(`"moose-lock"`, `"moose-push"`),
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
-  "web/src/store.ts": [`"${N}"`, `"${N}-history"`, `"${N}-search"`, `"${N}-push"`, `"${N}-search-index"`],
-  "web/src/voice.ts": [`"${N}.voice"`],
-  "web/src/sounds.ts": [`"${N}.sounds"`],
-  "web/src/emoji.ts": [`"${N}.emoji"`],
-  "web/src/previews.ts": [`"${N}.previews"`],
-  "web/src/callVolume.ts": [`"${N}.callVolumes"`],
-  "web/src/appearance.ts": [`"${N}.appearance"`],
-  "web/src/Setup.tsx": [`"${N}.setup"`],
-  "web/sw/sw.js": [`\`${N}-\${RELEASE}\``, `startsWith("${N}-")`, `"${N}-push"`],
+  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`],
+  "web/src/voice.ts": [`"moose.voice"`],
+  "web/src/sounds.ts": [`"moose.sounds"`],
+  "web/src/emoji.ts": [`"moose.emoji"`],
+  "web/src/previews.ts": [`"moose.previews"`],
+  "web/src/callVolume.ts": [`"moose.callVolumes"`],
+  "web/src/appearance.ts": [`"moose.appearance"`],
+  "web/src/Setup.tsx": [`"moose.setup"`],
+  "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],
   // The apps: another id is another app beside the first, without its data.
   "android/native/app/build.gradle": [`applicationId "${ID}"`],
   "android/capacitor.config.json": [`"appId": "${ID}"`],
   "android/native/app/src/main/AndroidManifest.xml": [`android:scheme="${N}"`],
   // The servers saved in the Android app, and the links it opens.
-  [`${JAVA}/Servers.java`]: [`getSharedPreferences("${N}"`],
+  [`${JAVA}/Servers.java`]: [`getSharedPreferences("moose"`],
   [`${JAVA}/Routes.java`]: [`"${N}".equalsIgnoreCase(`],
   // The desktop app's: Electron names its data folder and its keychain
   // entry after `productName` here, and Linux its package after `name`.

@@ -25,7 +25,7 @@ export interface SoundSettings {
 
 const DEFAULTS: SoundSettings = { effects: true, ring: true };
 
-const store = localSettings<SoundSettings>("comvoip.sounds", (saved) => {
+const store = localSettings<SoundSettings>("moose.sounds", (saved) => {
   const s = (saved ?? {}) as Partial<Record<keyof SoundSettings, unknown>>;
   return {
     effects: typeof s.effects === "boolean" ? s.effects : DEFAULTS.effects,
