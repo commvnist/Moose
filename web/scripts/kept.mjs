@@ -10,8 +10,8 @@ import { fileURLToPath } from "node:url";
 
 const N = ["com", "voip"].join("");
 const M = ["Com", "VOIP"].join("");
-const ID = `io.github.commvnist.${N}`;
-const JAVA = `android/native/app/src/main/java/io/github/commvnist/${N}`;
+const ID = "io.github.commvnist.moose";
+const JAVA = "android/native/app/src/main/java/io/github/commvnist/moose";
 const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 
 /// What is signed, hashed, derived from or bound into a cipher: exactly
@@ -71,9 +71,9 @@ const KEPT = {
   [`${JAVA}/Routes.java`]: [`"moose".equalsIgnoreCase(`],
   // The desktop app's: Electron names its data folder and its keychain
   // entry after `productName` here, and Linux its package after `name`.
-  "desktop/package.json": [`"name": "${N}-desktop"`, `"productName": "${M}"`, `"desktopName": "${N}.desktop"`],
-  "desktop/electron-builder.yml": [`appId: ${ID}\n`, `executableName: ${M}\n`, `schemes: [moose]`],
-  "desktop/src/main.js": [`"${ID}"`, `"electron.app.${M}"`, `"${N}.desktop"`, `scheme: "moose-app"`],
+  "desktop/package.json": [`"name": "moose-desktop"`, `"productName": "Moose"`, `"desktopName": "moose.desktop"`],
+  "desktop/electron-builder.yml": [`appId: ${ID}\n`, `executableName: Moose\n`, `schemes: [moose]`],
+  "desktop/src/main.js": [`"${ID}"`, `"moose.desktop"`, `scheme: "moose-app"`],
   // A server's own: another name starts an empty database, or none.
   "deploy/compose.yaml": [
     `name: moose\n`,

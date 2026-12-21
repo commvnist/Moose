@@ -29,4 +29,4 @@ export interface LinkPage {
   image: { type: string; bytes: Uint8Array } | null;
 }
 
-export const desktop: DesktopBridge | undefined = (globalThis as { comvoipDesktop?: DesktopBridge }).comvoipDesktop;
+export const desktop: DesktopBridge | undefined = (globalThis as { mooseDesktop?: DesktopBridge }).mooseDesktop;

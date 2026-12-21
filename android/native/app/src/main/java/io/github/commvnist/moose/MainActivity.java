@@ -1,4 +1,4 @@
-package io.github.commvnist.comvoip;
+package io.github.commvnist.moose;
 
 import android.app.AlertDialog;
 import android.content.Intent;
@@ -11,7 +11,7 @@ import java.util.List;
 
 public class MainActivity extends BridgeActivity {
     /** The launcher shortcut that shows the setup page and the saved servers. */
-    static final String ACTION_SERVERS = "io.github.commvnist.comvoip.SERVERS";
+    static final String ACTION_SERVERS = "io.github.commvnist.moose.SERVERS";
 
     private Servers servers;
     private AppWebViewClient client;
@@ -35,7 +35,7 @@ public class MainActivity extends BridgeActivity {
         // A save the page left unfinished (it reloaded, say) is given up.
         Saves saves = new Saves(new DownloadsStore(this));
         client.onPageStart(saves::abortAll);
-        bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "comvoipFiles");
+        bridge.getWebView().addJavascriptInterface(new FilesBridge(saves), "mooseFiles");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it; a restored activity reopens the
         // latest server rather than replaying the intent's shared link.

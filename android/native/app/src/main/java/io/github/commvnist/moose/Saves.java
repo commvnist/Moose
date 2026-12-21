@@ -1,4 +1,4 @@
-package io.github.commvnist.comvoip;
+package io.github.commvnist.moose;
 
 import java.io.IOException;
 import java.io.OutputStream;

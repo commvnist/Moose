@@ -35,9 +35,7 @@ import { makePreview, pinnedFetch } from "./preview.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 /// The app's id on Windows, the same as the installer's (electron-builder.yml
 /// `appId`): its notifications show the installed shortcut's name and icon.
-const WINDOWS_ID = "io.github.commvnist.comvoip";
-/// What versions up to 0.6.0 were called among Windows' login programs.
-const OLD_LOGIN_NAME = "electron.app.ComVOIP";
+const WINDOWS_ID = "io.github.commvnist.moose";
 const SETUP_URL = "moose-app://setup/index.html";
 
 const TYPES = {
@@ -169,21 +167,16 @@ function setCloseToTray(/** @type {boolean} */ on) {
 
 /// Where Linux looks for programs to start at login.
 const autostartPath = () =>
-  path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "autostart", "comvoip.desktop");
+  path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "autostart", "moose.desktop");
 
 /// An AppImage runs from a temporary mount; APPIMAGE names the file.
 const programPath = () => process.env.APPIMAGE || process.execPath;
 
-/// Brings the entry that opens the app at login up to date, if there is one:
-/// an update can leave it naming a program that has moved, or a former name.
+/// Brings Linux's entry that opens the app at login up to date, if there is
+/// one: an update can leave it naming a program that has moved.
 async function refreshLogin() {
   try {
-    if (process.platform === "win32") {
-      const old = app.getLoginItemSettings().launchItems.find((item) => item.name === OLD_LOGIN_NAME);
-      if (!old) return;
-      app.setLoginItemSettings({ openAtLogin: true, enabled: old.enabled, args: [LOGIN_ARG] });
-      app.setLoginItemSettings({ openAtLogin: false, name: OLD_LOGIN_NAME });
-    } else if (process.platform === "linux" && existsSync(autostartPath())) {
+    if (process.platform === "linux" && existsSync(autostartPath())) {
       const kept = await readFile(autostartPath(), "utf8");
       const entry = refreshedEntry(kept, programPath());
       if (entry && entry !== kept) await writeFile(autostartPath(), entry);
@@ -387,7 +380,7 @@ function releaseMuteKey() {
 /// The number on the app's icon: unread mentions and conversation messages,
 /// as the page counts them. Windows has no count on its taskbar icon; the
 /// tray's tooltip says it there.
-ipcMain.handle("comvoip:badge", (event, /** @type {unknown} */ count) => {
+ipcMain.handle("moose:badge", (event, /** @type {unknown} */ count) => {
   const origin = event.senderFrame?.origin;
   if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
   if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return false;
@@ -655,7 +648,7 @@ if (!app.requestSingleInstanceLock()) {
       await serveApp(session.defaultSession);
       // Previews are fetched by Node, apart from the app's session, so no
       // site sees the app's cookies or keeps any of its own.
-      ipcMain.handle("comvoip:preview", async (event, link) => {
+      ipcMain.handle("moose:preview", async (event, link) => {
         const from = event.senderFrame?.url;
         if (!from || !appOrigins.has(new URL(from).origin) || typeof link !== "string") return null;
         // Node connects directly: where the system sends any hop (the link,

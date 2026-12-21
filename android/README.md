@@ -9,7 +9,7 @@ its own files under the address of the server it talks to, so the page
 works exactly as on the website while its code comes from this package,
 never from a server. No signed builds are published yet (see the main
 README): that holds for an app you built from source, as below, or got
-from someone you trust to have done so; the `comvoip-android-debug` APK
+from someone you trust to have done so; the `moose-android-debug` APK
 that CI builds is a debug build, which anyone with the phone and a USB
 cable can read the app's data from. `AppWebViewClient` answers the app's pages
 and files on those servers; the API, other servers and the WebSocket go to
@@ -49,7 +49,7 @@ npm run apk      # builds the web app, copies it in, and builds native/app/build
 
 Or open `native/` in Android Studio after `npm run web && npx cap sync android`.
 Every push that changes the app builds a debug APK in GitHub Actions
-(the `apps` workflow's `comvoip-android-debug` artifact).
+(the `apps` workflow's `moose-android-debug` artifact).
 
 `native/app/src/test` holds unit tests for which addresses run as the app
 (`./gradlew testDebugUnitTest`).

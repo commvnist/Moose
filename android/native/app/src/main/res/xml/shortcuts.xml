@@ -6,8 +6,8 @@
         android:icon="@mipmap/ic_launcher"
         android:shortcutShortLabel="@string/shortcut_servers">
         <intent
-            android:action="io.github.commvnist.comvoip.SERVERS"
-            android:targetPackage="io.github.commvnist.comvoip"
-            android:targetClass="io.github.commvnist.comvoip.MainActivity" />
+            android:action="io.github.commvnist.moose.SERVERS"
+            android:targetPackage="io.github.commvnist.moose"
+            android:targetClass="io.github.commvnist.moose.MainActivity" />
     </shortcut>
 </shortcuts>

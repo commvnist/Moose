@@ -1,6 +1,6 @@
 # Installers for Windows (NSIS), macOS (DMG) and Linux (AppImage, deb).
 # `npm run dist` builds the app's files into web/ first.
-appId: io.github.commvnist.comvoip
+appId: io.github.commvnist.moose
 productName: Moose
 # Releases are uploaded by hand for now; nothing is published from a build.
 publish: null
@@ -33,9 +33,9 @@ electronFuses:
   grantFileProtocolExtraPrivileges: false
 win:
   target: nsis
-  # As it was first called, so pinned shortcuts, the login entry and Windows'
-  # own permissions still find the program after an update.
-  executableName: ComVOIP
+  # Pinned shortcuts, the login entry and Windows' own permissions find the
+  # program by this name, so it stays the same across updates.
+  executableName: Moose
 nsis:
   oneClick: true
   perMachine: false

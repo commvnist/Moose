@@ -1,10 +1,10 @@
-package io.github.commvnist.comvoip;
+package io.github.commvnist.moose;
 
 import android.webkit.JavascriptInterface;
 import java.io.IOException;
 
 /**
- * The page's way to save a file, as `comvoipFiles`: the WebView ignores
+ * The page's way to save a file, as `mooseFiles`: the WebView ignores
  * download links. It can only add new files to Downloads, named safely, so
  * it gives a page nothing to read; and the WebView shows only the app's
  * own pages (AppWebViewClient). Each call answers what it gives, or "!"

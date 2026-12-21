@@ -183,7 +183,7 @@ test.describe.serial("the desktop app", () => {
   test("the app's page sets and clears a mute key, and a key that types is refused", async () => {
     const { page } = owner;
     const set = (key: string | null) =>
-      page.evaluate((key) => (globalThis as unknown as { comvoipDesktop: { setMuteKey(k: string | null): Promise<boolean> } }).comvoipDesktop.setMuteKey(key), key);
+      page.evaluate((key) => (globalThis as unknown as { mooseDesktop: { setMuteKey(k: string | null): Promise<boolean> } }).mooseDesktop.setMuteKey(key), key);
     expect(await set("KeyM")).toBe(false);
     expect(await set("Ctrl+Shift+KeyM")).toBe(true);
     expect(await set(null)).toBe(true);
@@ -266,14 +266,14 @@ test.describe.serial("the desktop app", () => {
     // The page reaches the computer only through the preload's bridge
     // (the mute key, previews and the unread count on the app's icon),
     // whose preview call refuses links on this machine.
-    expect(await owner.page.evaluate(() => Object.keys((globalThis as { comvoipDesktop?: object }).comvoipDesktop ?? {}))).toEqual([
+    expect(await owner.page.evaluate(() => Object.keys((globalThis as { mooseDesktop?: object }).mooseDesktop ?? {}))).toEqual([
       "setMuteKey",
       "onMuteKey",
       "preview",
       "setBadge",
     ]);
     const local = await owner.page.evaluate(() =>
-      (globalThis as unknown as { comvoipDesktop: { preview(url: string): Promise<unknown> } }).comvoipDesktop.preview(location.href),
+      (globalThis as unknown as { mooseDesktop: { preview(url: string): Promise<unknown> } }).mooseDesktop.preview(location.href),
     );
     expect(local).toBeNull();
     // The site, stood in for in the main process's own HTTPS requests: the

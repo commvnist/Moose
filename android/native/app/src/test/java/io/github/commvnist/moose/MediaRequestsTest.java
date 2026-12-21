@@ -1,4 +1,4 @@
-package io.github.commvnist.comvoip;
+package io.github.commvnist.moose;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;

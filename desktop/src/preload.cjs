@@ -6,7 +6,7 @@
 // answers only the app's own pages.
 const { contextBridge, ipcRenderer } = require("electron");
 
-contextBridge.exposeInMainWorld("comvoipDesktop", {
+contextBridge.exposeInMainWorld("mooseDesktop", {
   /** @param {string | null} hotkey */
   setMuteKey: (hotkey) => ipcRenderer.invoke("mute-key", typeof hotkey === "string" ? hotkey : null),
   /** @param {() => void} listener */
@@ -16,7 +16,7 @@ contextBridge.exposeInMainWorld("comvoipDesktop", {
     return () => void ipcRenderer.off("mute-key-pressed", pressed);
   },
   /** @param {string} url */
-  preview: (url) => ipcRenderer.invoke("comvoip:preview", String(url)),
+  preview: (url) => ipcRenderer.invoke("moose:preview", String(url)),
   /** @param {number} count unread conversations; 0 clears the badge */
-  setBadge: (count) => ipcRenderer.invoke("comvoip:badge", Number(count)),
+  setBadge: (count) => ipcRenderer.invoke("moose:badge", Number(count)),
 });

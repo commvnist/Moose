@@ -8,10 +8,10 @@ def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
 android {
-    namespace = "io.github.commvnist.comvoip"
+    namespace = "io.github.commvnist.moose"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "io.github.commvnist.comvoip"
+        applicationId "io.github.commvnist.moose"
         minSdkVersion rootProject.ext.minSdkVersion
         versionCode 10
         versionName "0.7.0"

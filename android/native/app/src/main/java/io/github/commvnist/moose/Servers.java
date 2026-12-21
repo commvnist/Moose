@@ -1,4 +1,4 @@
-package io.github.commvnist.comvoip;
+package io.github.commvnist.moose;
 
 import android.content.Context;
 import android.content.SharedPreferences;
