@@ -179,11 +179,13 @@ impl Reports {
         };
         // A report never reaches who wrote the message. Of a message sent
         // sealed this server doesn't know who did: the reporter's app
-        // leaves them out, and an app from before it did may not.
-        let author = community.holder_of(&sender).await;
-        let authors: HashSet<&[u8]> = author
-            .and_then(|a| moderators.get(&a))
-            .into_iter()
+        // leaves them out, and an app from before it did may not. Of one
+        // sent signed in, whoever lists the device may be its author, so
+        // none of them gets it.
+        let holders = community.holders_of(&sender).await;
+        let authors: HashSet<&[u8]> = holders
+            .iter()
+            .filter_map(|a| moderators.get(a))
             .flatten()
             .map(|d| d.as_bytes().as_slice())
             .collect();
@@ -250,7 +252,7 @@ impl Reports {
             .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
-        let told = moderators.into_keys().filter(|m| Some(*m) != author);
+        let told = moderators.into_keys().filter(|m| !holders.contains(m));
         self.changed(community, told.collect());
         Ok(())
     }
