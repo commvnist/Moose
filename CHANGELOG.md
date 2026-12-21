@@ -315,6 +315,10 @@ doesn't exist.
 
 ### Fixed
 
+- A connection that drops and comes back within three seconds no longer
+  flashes "You're offline" or "Connecting…". One lost for longer is
+  shown after those three seconds, and one not yet made is shown at once,
+  as before.
 - Moving a conversation says when the server it is moving to can't be
   reached or doesn't answer, and that the app keeps trying. Before, it
   showed only "Moving…" for up to two minutes, then said it didn't move.

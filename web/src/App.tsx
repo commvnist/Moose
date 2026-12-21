@@ -1791,7 +1791,8 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const waiting = approves ? waitingIn(community).length : 0;
   const banners = (
     <>
-      <ConnectionBanner connection={screen.connection} />
+      {/* Each server its own: a lost connection is one that server had. */}
+      <ConnectionBanner key={screen.host} connection={screen.connection} />
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
       <AccountBanner screen={screen} />
     </>
@@ -2541,10 +2542,28 @@ function MoveConversation({
   );
 }
 
-/// On a device whose account moved to another server: it keeps nothing
-/// new here, and signing in at the new home goes on with the account.
+/// How long a connection that was up may be lost before that is shown: one
+/// made again within it isn't worth a line.
+const DROP_SHOWN_MS = 3_000;
+
+/// That the server isn't reached: at once while the app first reaches it,
+/// and after `DROP_SHOWN_MS` once a connection it had is lost.
 function ConnectionBanner({ connection }: { connection: Screen["connection"] }) {
-  if (connection === "online") return null;
+  const [last, setLast] = useState(connection);
+  const [held, setHeld] = useState(false);
+  if (connection !== last) {
+    setLast(connection);
+    // Each loss gets the whole wait, whatever it goes through meanwhile;
+    // being back ends it, so the next loss gets its own.
+    if (last === "online") setHeld(true);
+    else if (connection === "online") setHeld(false);
+  }
+  useEffect(() => {
+    if (!held) return;
+    const shown = setTimeout(() => setHeld(false), DROP_SHOWN_MS);
+    return () => clearTimeout(shown);
+  }, [held]);
+  if (connection === "online" || held) return null;
   return (
     <div className={`link-state ${connection}`} role="status">
       <p>{connection === "connecting" ? "Connecting…" : "You're offline. Messages go when you're back."}</p>
@@ -2552,6 +2571,8 @@ function ConnectionBanner({ connection }: { connection: Screen["connection"] }) 
   );
 }
 
+/// On a device whose account moved to another server: it keeps nothing
+/// new here, and signing in at the new home goes on with the account.
 function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
   return (
     <div className="banner" role="region" aria-label="Your account moved">
@@ -3642,7 +3663,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const banners = (
     <>
       {/* Without its messages yet, its page says so itself. */}
-      {open?.view?.community && <ConnectionBanner connection={open.connection} />}
+      {open?.view?.community && <ConnectionBanner key={open.key} connection={open.connection} />}
       {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
       <AccountBanner screen={screen} />
       {open && (open.gone || outOf(open)) && (

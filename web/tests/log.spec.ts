@@ -262,6 +262,32 @@ test("a message shows as Enter is pressed, and as sent only once the server has 
   await expect(row.locator(".sending")).toHaveCount(0);
 });
 
+test("a connection lost for a second isn't shown, and one lost for five is", async ({ page }) => {
+  await open(page);
+  // Whether the line was ever on screen, however briefly.
+  await page.evaluate(() => {
+    const seen = () => document.querySelector(".link-state") !== null;
+    new MutationObserver(() => ((globalThis as any).lineShown ||= seen())).observe(document.body, { childList: true, subtree: true });
+  });
+  const shown = () => page.evaluate(() => (globalThis as any).lineShown === true);
+  await tell(page, (fake) => fake.set({ connection: "offline" }));
+  await page.waitForTimeout(500);
+  await tell(page, (fake) => fake.set({ connection: "connecting" }));
+  await page.waitForTimeout(500);
+  await tell(page, (fake) => fake.set({ connection: "online" }));
+  // Past when the line would have come.
+  await page.waitForTimeout(3_500);
+  expect(await shown()).toBe(false);
+
+  const line = page.getByText("You're offline. Messages go when you're back.");
+  await tell(page, (fake) => fake.set({ connection: "offline" }));
+  await page.waitForTimeout(1_000);
+  expect(await shown()).toBe(false);
+  await expect(line).toBeVisible({ timeout: 4_000 });
+  await tell(page, (fake) => fake.set({ connection: "online" }));
+  await expect(line).toHaveCount(0);
+});
+
 test("a message that won't go keeps its words while looking elsewhere, and goes when tried again", async ({ page }) => {
   await open(page);
   await tell(page, (fake) => fake.refuse("The app is busy."));
