@@ -1,7 +1,7 @@
 //! Home accounts end to end: passkeys, passwords (OPAQUE), admission,
 //! sessions, the vault and identity documents, against a real PostgreSQL.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as for the gateway tests.
+//! Set MOOSE_TEST_DATABASE_URL as for the gateway tests.
 
 mod common;
 

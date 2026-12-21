@@ -1,5 +1,5 @@
 # HTTPS for the ComVOIP server. Caddy obtains and renews the certificate
-# for COMVOIP_DOMAIN itself. COMVOIP_TLS=internal uses Caddy's own CA
+# for MOOSE_DOMAIN itself. MOOSE_TLS=internal uses Caddy's own CA
 # instead, for tests without public DNS.
 
 # Caddy writes down each request it couldn't hand on, as whenever the
@@ -53,8 +53,8 @@
 	tls internal
 }
 
-{$COMVOIP_DOMAIN} {
-	import tls_{$COMVOIP_TLS:public}
+{$MOOSE_DOMAIN} {
+	import tls_{$MOOSE_TLS:public}
 	encode zstd gzip
 	header {
 		Strict-Transport-Security "max-age=31536000"
@@ -80,7 +80,7 @@
 		reverse_proxy livekit:7880
 	}
 	handle {
-		# Every server process (COMVOIP_PROCESSES in .env) answers under
+		# Every server process (MOOSE_PROCESSES in .env) answers under
 		# one name. A request that can't reach the one chosen, as while it
 		# restarts, is tried again for 5 seconds. A process that is gone
 		# may not answer at all, so each try waits 250 ms for a connection

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Starts LiveKit for the browser tests' calls, posting its webhooks to the
-# first test server. Needs COMVOIP_TEST_LIVEKIT: a livekit-server binary at
+# first test server. Needs MOOSE_TEST_LIVEKIT: a livekit-server binary at
 # the version deploy/compose.yaml names.
 set -eu
-: "${COMVOIP_TEST_LIVEKIT:?set it to a livekit-server binary}"
+: "${MOOSE_TEST_LIVEKIT:?set it to a livekit-server binary}"
 port="${E2E_LIVEKIT_PORT:-7880}"
 dir="$(mktemp -d)"
 cat > "$dir/livekit.yaml" <<YAML
@@ -20,4 +20,4 @@ webhook:
 logging:
   level: error
 YAML
-exec "$COMVOIP_TEST_LIVEKIT" --config "$dir/livekit.yaml" --bind 127.0.0.1
+exec "$MOOSE_TEST_LIVEKIT" --config "$dir/livekit.yaml" --bind 127.0.0.1

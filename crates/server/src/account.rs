@@ -666,7 +666,7 @@ impl OpenSignUps {
         if taken.is_err() && self.refused.first((), now) {
             tracing::warn!(
                 from = wide,
-                "open sign-ups come faster than this server takes them; more are asked to wait. Invites still work; if nobody expects this many, turn off COMVOIP_OPEN_SIGNUP"
+                "open sign-ups come faster than this server takes them; more are asked to wait. Invites still work; if nobody expects this many, turn off MOOSE_OPEN_SIGNUP"
             );
         }
         taken
@@ -822,7 +822,7 @@ fn shown_member_key(
 /// The communities other than its own whose hub this server is: it shows
 /// their invites, and makes accounts and takes home moves by their invites
 /// and members as for its own, unless its operator turned that off
-/// (`COMVOIP_ACCOUNTS_FOR_HOSTED`, [`admits_for_hosted`]). A conversation
+/// (`MOOSE_ACCOUNTS_FOR_HOSTED`, [`admits_for_hosted`]). A conversation
 /// hosted here, or a copy kept for another hub, admits no one.
 async fn hosted_communities(app: &App) -> Result<Vec<Arc<CommunityService>>, ServerError> {
     let ids: Vec<i64> =

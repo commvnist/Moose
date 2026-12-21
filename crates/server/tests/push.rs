@@ -1,6 +1,6 @@
 //! Content-free push from the home, end to end: subscriptions, wake
 //! tokens and wakes from servers, against a real PostgreSQL
-//! (COMVOIP_TEST_DATABASE_URL) and a stand-in push service on 127.0.0.1
+//! (MOOSE_TEST_DATABASE_URL) and a stand-in push service on 127.0.0.1
 //! that decrypts what it receives with the subscription's own keys.
 
 mod common;

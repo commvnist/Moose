@@ -15,5 +15,5 @@ if ! docker inspect "$valkey" >/dev/null 2>&1; then
   docker run -d --rm --name "$valkey" -p 127.0.0.1:56379:6379 valkey/valkey:9-alpine >/dev/null
   until docker exec "$valkey" valkey-cli ping >/dev/null 2>&1; do sleep 1; done
 fi
-echo "export COMVOIP_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres"
-echo "export COMVOIP_TEST_VALKEY_URL=redis://127.0.0.1:56379"
+echo "export MOOSE_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:55432/postgres"
+echo "export MOOSE_TEST_VALKEY_URL=redis://127.0.0.1:56379"

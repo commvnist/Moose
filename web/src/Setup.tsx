@@ -236,7 +236,7 @@ function CallCheck({ host, voice, onClose }: { host: string; voice: { id: number
               <p>
                 The call server answers, but the call itself can't get through. Allow TCP port 7881 and UDP port 7882 to
                 this machine in its firewall, and check that the server knows this machine's public address:{" "}
-                <code>sudo moose set</code> shows it as COMVOIP_PUBLIC_IP. Then try again.
+                <code>sudo moose set</code> shows it as MOOSE_PUBLIC_IP. Then try again.
               </p>
             ) : (
               <p>

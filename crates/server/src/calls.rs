@@ -8,7 +8,7 @@
 //! keys never reach the server: clients derive them from the call's own MLS
 //! group.
 //!
-//! With `COMVOIP_FEDERATED_CALLS` on, a call of this server's spaces may
+//! With `MOOSE_FEDERATED_CALLS` on, a call of this server's spaces may
 //! instead run on another server's LiveKit, the one the first device to
 //! join named (`call_servers`). Its devices then get a ticket this server
 //! signs, which that server checks against this one's card before giving a
@@ -153,7 +153,7 @@ pub enum Admission {
 /// The call service: present only when LiveKit is set up.
 pub struct Calls {
     livekit: Option<LiveKit>,
-    /// Calls may be held on other servers (`COMVOIP_FEDERATED_CALLS`).
+    /// Calls may be held on other servers (`MOOSE_FEDERATED_CALLS`).
     federated: bool,
     /// Who a crashed LiveKit still lists.
     pub crashed: crate::crashed_calls::Crashed,

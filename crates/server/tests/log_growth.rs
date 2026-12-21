@@ -1,7 +1,7 @@
 //! How fast members may grow a log that is never pruned: by person, by
 //! everyone who manages nothing together, and by the length of each field;
 //! against a real server on a real PostgreSQL
-//! (COMVOIP_TEST_DATABASE_URL). Most entries go to the log's service
+//! (MOOSE_TEST_DATABASE_URL). Most entries go to the log's service
 //! itself, past the 20 requests a second of a connection, by a clock the
 //! test holds.
 

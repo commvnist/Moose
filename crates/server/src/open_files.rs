@@ -76,7 +76,7 @@ pub async fn watch() {
             tracing::warn!(
                 open,
                 limit,
-                "nearly out of open files, and then nobody else can connect: raise the service's nofile limit, or run more server processes (COMVOIP_PROCESSES)"
+                "nearly out of open files, and then nobody else can connect: raise the service's nofile limit, or run more server processes (MOOSE_PROCESSES)"
             );
         }
         warned = short;

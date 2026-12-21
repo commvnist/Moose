@@ -1,6 +1,6 @@
 //! `comvoipd`: the server. `comvoipd claim-link` prints a fresh link that
 //! finishes setting the server up; `comvoipd network-invite` prints the
-//! invite to the server network this server keeps (`COMVOIP_NETWORK_SERVERS`);
+//! invite to the server network this server keeps (`MOOSE_NETWORK_SERVERS`);
 //! `comvoipd check-config` says whether the settings can work, changing
 //! nothing (the installer asks before it applies them);
 //! `comvoipd status` says how the server stands (`moose doctor` asks);
@@ -22,7 +22,7 @@ commands:
   help            show this
   version         print the version
 
-Settings are read from COMVOIP_* environment variables: see docs/self-hosting.md.";
+Settings are read from MOOSE_* environment variables: see docs/self-hosting.md.";
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -166,7 +166,7 @@ async fn network_invite(config: &Config) -> std::process::ExitCode {
         }
         Ok(None) => {
             eprintln!(
-                "comvoipd: this server keeps no network; list the servers to invite in COMVOIP_NETWORK_SERVERS first"
+                "comvoipd: this server keeps no network; list the servers to invite in MOOSE_NETWORK_SERVERS first"
             );
             std::process::ExitCode::from(3)
         }

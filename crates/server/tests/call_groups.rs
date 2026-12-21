@@ -2,7 +2,7 @@
 //! ordered by the server from devices that may join the call, kept apart
 //! from channel groups, and ended with the call.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says. LiveKit's room
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says. LiveKit's room
 //! service is a stand-in here; tests/calls.rs runs the real one.
 
 mod common;

@@ -1,7 +1,7 @@
 //! The schema: a server goes on starting on a database a newer release
 //! migrated, which is its way back.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says.
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says.
 
 mod common;
 
@@ -65,7 +65,7 @@ async fn a_server_that_is_set_up_keeps_its_name() {
     keep("chat.example").await.unwrap();
     let refused = keep("new.example").await.unwrap_err().to_string();
     assert!(
-        refused.contains("set COMVOIP_DOMAIN back to chat.example"),
+        refused.contains("set MOOSE_DOMAIN back to chat.example"),
         "{refused}"
     );
     keep("chat.example").await.unwrap();
@@ -210,7 +210,7 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
 }
 
 /// Two processes that start on one database at the same moment, as after an
-/// install with `COMVOIP_PROCESSES`, both start: while one waits for the
+/// install with `MOOSE_PROCESSES`, both start: while one waits for the
 /// other's migrations it holds nothing that an index built there waits for.
 #[tokio::test]
 async fn processes_starting_at_once_on_an_empty_database_all_start() {

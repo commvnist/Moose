@@ -57,7 +57,7 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 # Attachments' files; a volume mounted here takes this owner.
 RUN install -d -o 10001 -g 10001 /var/lib/comvoip/media
 USER 10001:10001
-ENV COMVOIP_LISTEN=0.0.0.0:8080
+ENV MOOSE_LISTEN=0.0.0.0:8080
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=6s --start-period=20s --retries=3 \
     CMD ["/usr/local/bin/comvoipd", "healthcheck"]

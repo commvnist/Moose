@@ -16,7 +16,7 @@ calls a server in its network vouches for, and only for calls another server
 vouches for with its server key; the call's encryption keys still come from
 its callers alone. To keep every call of your server on your own call
 service and run none for other servers, run
-`sudo moose set COMVOIP_FEDERATED_CALLS=false`.
+`sudo moose set MOOSE_FEDERATED_CALLS=false`.
 
 ## Conversations that move
 
@@ -28,11 +28,11 @@ hosted on your server can move away the same way, and your server keeps what
 it stored of it for a week after it moved. Your server takes a conversation
 only when one of its members has an account on your server, one conversation
 at a time for each such account, and at most a tenth of
-`COMVOIP_MEDIA_MAX_GB` for each conversation, messages and files together.
+`MOOSE_MEDIA_MAX_GB` for each conversation, messages and files together.
 It answers other servers only about conversations whose members it is home
 to, or that a member asked it to copy for another server, and a conversation
 moves at most once a week. To keep conversations where they were started,
-run `sudo moose set COMVOIP_HUB_MOVES=false`.
+run `sudo moose set MOOSE_HUB_MOVES=false`.
 
 ## Copies of conversations
 
@@ -40,14 +40,14 @@ Your server also keeps a copy of each conversation hosted elsewhere that one
 of its accounts is in, still encrypted, kept up to date within seconds, so
 its members still read the conversation's history when the server hosting it
 is down or gone. Each copy is held to the same tenth of
-`COMVOIP_MEDIA_MAX_GB`, at most 500 for each account, and its files count
-towards `COMVOIP_MEDIA_MAX_GB`. A copy is deleted once no member of the
+`MOOSE_MEDIA_MAX_GB`, at most 500 for each account, and its files count
+towards `MOOSE_MEDIA_MAX_GB`. A copy is deleted once no member of the
 conversation has an account on your server, or once any member turns copies
 on members' servers off for that conversation; your server can't make other
 servers delete theirs. Copies let your server see who is in those
 conversations and when messages are sent, as the hosting server does, but
 not what they say. To keep no copies, run
-`sudo moose set COMVOIP_REPLICAS=false`: the copies your server holds are
+`sudo moose set MOOSE_REPLICAS=false`: the copies your server holds are
 then deleted.
 
 ## When a server is gone
@@ -89,7 +89,7 @@ either. If your server's own community is taken over elsewhere while your
 server was cut off, it gives way the same way once back: it keeps its
 accounts, sign-in and conversations, as after a move. To take no
 conversations or communities over, run
-`sudo moose set COMVOIP_FAILOVER=false`; your server still settles
+`sudo moose set MOOSE_FAILOVER=false`; your server still settles
 takeovers made elsewhere, and members can still move conversations by hand.
 
 ## Passing traffic on
@@ -108,7 +108,7 @@ each of those servers at once, in each server process (past that, their apps
 connect directly). Files and calls still go to the hosting server directly.
 To have apps connect to every conversation's server themselves, and to take
 no traffic passed on by other servers, run
-`sudo moose set COMVOIP_RELAY=false`.
+`sudo moose set MOOSE_RELAY=false`.
 
 ## Choosing the nearest server
 
@@ -122,7 +122,7 @@ Your server can also host conversations for people who aren't at home on it
 but all belong to its community, so that members who share your community
 can talk through your server when it is the nearest for all of them. This
 costs your server bandwidth and storage for people it isn't home to, so it
-is off unless you run `sudo moose set COMVOIP_HOST_FOR_MEMBERS=true`. Each
+is off unless you run `sudo moose set MOOSE_HOST_FOR_MEMBERS=true`. Each
 such conversation counts against the member who asked for it as one of the
 500 conversations an account may keep, one copy at a time, within the same
 size bounds. Once your community moves to another server, your server hosts
@@ -136,7 +136,7 @@ One server keeps the network's list. Its operator lists the other servers,
 with commas between:
 
 ```sh
-sudo moose set COMVOIP_NETWORK_SERVERS=friend.example.net,other.example.com
+sudo moose set MOOSE_NETWORK_SERVERS=friend.example.net,other.example.com
 ```
 
 then prints the network's invite and sends it to the other operators:
@@ -148,7 +148,7 @@ cd /opt/comvoip && sudo docker compose exec comvoipd comvoipd network-invite
 Each other operator runs this, which asks for the invite:
 
 ```sh
-sudo moose set COMVOIP_NETWORK
+sudo moose set MOOSE_NETWORK
 ```
 
 A server is in the network while the keeping server lists it and its own
@@ -167,11 +167,11 @@ network"), and those servers then delete their copies. They see who is in
 those conversations and when messages are sent, as the hosting server does,
 but not what they say.
 
-To leave a network, run `sudo moose set COMVOIP_NETWORK=` (or, on the
-keeping server, set `COMVOIP_NETWORK_SERVERS` without that server): the
+To leave a network, run `sudo moose set MOOSE_NETWORK=` (or, on the
+keeping server, set `MOOSE_NETWORK_SERVERS` without that server): the
 copies kept for the network are deleted within about 70 minutes. Your server
 can't make other servers delete theirs. A server keeps no copies for its
-network while `COMVOIP_REPLICAS=false`.
+network while `MOOSE_REPLICAS=false`.
 
 The servers of a network also keep copies of each other's communities once
 the community's log names them: a member with the "Manage community" permission
@@ -192,7 +192,7 @@ there, as for its own community. To make accounts only for your own
 community:
 
 ```sh
-sudo moose set COMVOIP_ACCOUNTS_FOR_HOSTED=false
+sudo moose set MOOSE_ACCOUNTS_FOR_HOSTED=false
 ```
 
 People invited to a community that moved to your server then make their

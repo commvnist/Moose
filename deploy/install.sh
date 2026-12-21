@@ -11,17 +11,17 @@
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
 #
 # Settings for the script itself, all optional:
-#   COMVOIP_DIR     where the server's files live (default /opt/comvoip)
-#   COMVOIP_IMAGE   the server image (default ghcr.io/commvnist/comvoip:latest);
+#   MOOSE_DIR     where the server's files live (default /opt/comvoip)
+#   MOOSE_IMAGE   the server image (default ghcr.io/commvnist/comvoip:latest);
 #                   kept in .env
-#   COMVOIP_SOURCE  where the files of STACK below and this script come from:
+#   MOOSE_SOURCE  where the files of STACK below and this script come from:
 #                   a URL or a folder (default this repository's deploy
 #                   folder on GitHub)
-#   COMVOIP_TLS     public (default) or internal, Caddy's own CA, for tests;
+#   MOOSE_TLS     public (default) or internal, Caddy's own CA, for tests;
 #                   kept in .env
-#   COMVOIP_PULL    never: use images already on this machine, built or
+#   MOOSE_PULL    never: use images already on this machine, built or
 #                   loaded here
-#   COMVOIP_PUBLIC_IP  the address clients send call media to (default the
+#   MOOSE_PUBLIC_IP  the address clients send call media to (default the
 #                   address the domain points at); kept in .env
 # The server's own settings are in .env: `moose set` lists and changes them.
 #
@@ -38,8 +38,8 @@
 
 set -eu
 
-DIR="${COMVOIP_DIR:-/opt/comvoip}"
-SOURCE="${COMVOIP_SOURCE:-https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy}"
+DIR="${MOOSE_DIR:-/opt/comvoip}"
+SOURCE="${MOOSE_SOURCE:-https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy}"
 NEXT="$DIR/next"
 GOOD="$DIR/good"
 LOG="$DIR/last.log"
@@ -57,7 +57,7 @@ STACK="compose.yaml Caddyfile livekit.yaml"
 # What this script needs besides: itself, and what a restore runs.
 TOOLS="install.sh after-restore.sql"
 # With these two they make a version. .held is there after a rollback: its
-# date, and the COMVOIP_IMAGE line to go back to following.
+# date, and the MOOSE_IMAGE line to go back to following.
 STATE="$STACK .env .held"
 SKIP_DNS_CHECK=""
 # Files of STACK and TOOLS this run put in a folder that lacked them.
@@ -157,7 +157,7 @@ lock() { # lock [<seconds to wait>]
 begin() { # begin [<seconds to wait for another run>]
     need_tools
     # A script this one handed over to holds its lock already.
-    if [ -z "${COMVOIP_HANDED_OVER:-}" ]; then
+    if [ -z "${MOOSE_HANDED_OVER:-}" ]; then
         lock "$@"
         (umask 077; : > "$LOG")
     fi
@@ -201,23 +201,23 @@ random_hex() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 # The settings an owner may change: name, value when not set, what it does.
 settings_list() {
     cat <<'EOF'
-COMVOIP_OPEN_SIGNUP|false|Whether anyone may make an account here without an invite
-COMVOIP_BOTS|false|Whether admins may add bots and webhooks
-COMVOIP_MAX_FILE_MB|100|The largest file a member may attach, in MB
-COMVOIP_MEDIA_MAX_GB|20|All members' files together, in GB
-COMVOIP_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
-COMVOIP_PROCESSES|1|How many server processes share the load
-COMVOIP_PUBLIC_IP||The address apps send calls to: this machine's public one
-COMVOIP_HUB_MOVES|true|Whether conversations may move between this server and others
-COMVOIP_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
-COMVOIP_RELAY|true|Whether members' traffic to those conversations goes through this server
-COMVOIP_FAILOVER|true|Whether a conversation may go on here when its own server is gone
-COMVOIP_HOST_FOR_MEMBERS|false|Whether conversations between members without an account here may move here
-COMVOIP_ACCOUNTS_FOR_HOSTED|true|Whether people invited to a community that moved here may make an account
-COMVOIP_FEDERATED_CALLS|true|Whether calls may use another server's call service, and others this one's
-COMVOIP_NETWORK_SERVERS||The other servers of a network this server keeps, with commas between
-COMVOIP_NETWORK||The invite of a network this server joined
-COMVOIP_GROUP_MODE|shared|How channels are encrypted: shared, or per-channel if sharing must be off
+MOOSE_OPEN_SIGNUP|false|Whether anyone may make an account here without an invite
+MOOSE_BOTS|false|Whether admins may add bots and webhooks
+MOOSE_MAX_FILE_MB|100|The largest file a member may attach, in MB
+MOOSE_MEDIA_MAX_GB|20|All members' files together, in GB
+MOOSE_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
+MOOSE_PROCESSES|1|How many server processes share the load
+MOOSE_PUBLIC_IP||The address apps send calls to: this machine's public one
+MOOSE_HUB_MOVES|true|Whether conversations may move between this server and others
+MOOSE_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
+MOOSE_RELAY|true|Whether members' traffic to those conversations goes through this server
+MOOSE_FAILOVER|true|Whether a conversation may go on here when its own server is gone
+MOOSE_HOST_FOR_MEMBERS|false|Whether conversations between members without an account here may move here
+MOOSE_ACCOUNTS_FOR_HOSTED|true|Whether people invited to a community that moved here may make an account
+MOOSE_FEDERATED_CALLS|true|Whether calls may use another server's call service, and others this one's
+MOOSE_NETWORK_SERVERS||The other servers of a network this server keeps, with commas between
+MOOSE_NETWORK||The invite of a network this server joined
+MOOSE_GROUP_MODE|shared|How channels are encrypted: shared, or per-channel if sharing must be off
 EOF
 }
 
@@ -228,7 +228,7 @@ ensure_env() { # ensure_env <domain> <file>
     env="$2"
     # Kept once found, unless given again.
     ip=""
-    if [ -n "${COMVOIP_PUBLIC_IP:-}" ] || [ -z "$(setting COMVOIP_PUBLIC_IP "$env")" ]; then
+    if [ -n "${MOOSE_PUBLIC_IP:-}" ] || [ -z "$(setting MOOSE_PUBLIC_IP "$env")" ]; then
         ip="$(public_ip "$1")" || exit 1
     fi
     has() { grep -q "^$1=" "$env"; }
@@ -237,16 +237,16 @@ ensure_env() { # ensure_env <domain> <file>
         touch "$env"
         {
             # A value given again replaces the one kept.
-            sed -e '' ${ip:+-e '/^COMVOIP_PUBLIC_IP=/d'} ${COMVOIP_IMAGE:+-e '/^COMVOIP_IMAGE=/d'} "$env"
+            sed -e '' ${ip:+-e '/^MOOSE_PUBLIC_IP=/d'} ${MOOSE_IMAGE:+-e '/^MOOSE_IMAGE=/d'} "$env"
             # A file edited without a final newline would join the next line.
             [ -z "$(tail -c1 "$env")" ] || echo
-            has COMVOIP_DOMAIN || printf 'COMVOIP_DOMAIN=%s\n' "$1"
+            has MOOSE_DOMAIN || printf 'MOOSE_DOMAIN=%s\n' "$1"
             has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
-            has COMVOIP_TLS || printf 'COMVOIP_TLS=%s\n' "$TLS"
+            has MOOSE_TLS || printf 'MOOSE_TLS=%s\n' "$TLS"
             has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
-            has COMVOIP_MEDIA_MAX_GB || printf 'COMVOIP_MEDIA_MAX_GB=%s\n' "$(media_cap)"
-            [ -z "${COMVOIP_IMAGE:-}" ] || printf 'COMVOIP_IMAGE=%s\n' "$COMVOIP_IMAGE"
-            [ -z "$ip" ] || printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip"
+            has MOOSE_MEDIA_MAX_GB || printf 'MOOSE_MEDIA_MAX_GB=%s\n' "$(media_cap)"
+            [ -z "${MOOSE_IMAGE:-}" ] || printf 'MOOSE_IMAGE=%s\n' "$MOOSE_IMAGE"
+            [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
         } > "$env.new"
         grep -q '^# Settings' "$env.new" || {
             printf '\n# Settings. Change one with: sudo %s set NAME=value\n' "$MOOSE"
@@ -278,8 +278,8 @@ free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4
 # nothing, and nothing else would say so.
 name_unknown_settings() { # name_unknown_settings <the folder .env is in>
     local known name plain meant k
-    known="$(grep -ho '\${COMVOIP_[A-Z_]*' "$1"/*.yaml | cut -c 3- | sort -u)"
-    sed -n 's/^\(COMVOIP_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
+    known="$(grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3- | sort -u)"
+    sed -n 's/^\(MOOSE_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
         ! printf '%s\n' "$known" | grep -qx "$name" || continue
         plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
         meant="$(printf '%s\n' "$known" | while read -r k; do
@@ -319,20 +319,20 @@ resolve() { # resolve <domain>: its address, IPv4 if it has one
     printf '%s' "$a"
 }
 
-# Where clients send call media: COMVOIP_PUBLIC_IP, else the address the
+# Where clients send call media: MOOSE_PUBLIC_IP, else the address the
 # domain points at. A loopback or private address (a hosts file naming this
 # machine, say) would reach no one outside.
 public_ip() {
     local ip why
-    ip="${COMVOIP_PUBLIC_IP:-}"
-    why="COMVOIP_PUBLIC_IP is $ip"
+    ip="${MOOSE_PUBLIC_IP:-}"
+    why="MOOSE_PUBLIC_IP is $ip"
     if [ -z "$ip" ]; then
         ip="$(resolve "$1")"
         [ -n "$ip" ] || fail "$1 doesn't resolve. Point an A record for $1 at this machine, then run this again. $SAFE"
         why="$1 resolves to $ip here (this machine's hosts file may name it)"
     fi
     [ "$TLS" = internal ] || ! is_private "$ip" \
-        || fail "$why, which callers outside can't reach. Run this again with COMVOIP_PUBLIC_IP set to this machine's public address: sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh … $SAFE"
+        || fail "$why, which callers outside can't reach. Run this again with MOOSE_PUBLIC_IP set to this machine's public address: sudo MOOSE_PUBLIC_IP=203.0.113.7 sh … $SAFE"
     printf '%s' "$ip"
 }
 
@@ -417,7 +417,7 @@ check_dns() {
     if [ -z "$SKIP_DNS_CHECK" ] && [ "$(curl -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null || :)" != "$token" ]; then
         warn "Calls will be sent to $ip, and that didn't reach this machine on port 7881."
         say "   If $domain goes through a proxy (such as Cloudflare's), calls won't work: run"
-        say "   this again with COMVOIP_PUBLIC_IP set to this machine's own public address."
+        say "   this again with MOOSE_PUBLIC_IP set to this machine's own public address."
         say "   Otherwise check that a firewall allows TCP 7881 and UDP 7882."
     fi
     docker rm -f comvoip-dns-check >/dev/null 2>&1 || :
@@ -495,7 +495,7 @@ fetch() { # fetch <name> <folder>
 
 pull() { # pull <compose|compose_next> [--policy missing]
     local how said
-    [ "${COMVOIP_PULL:-}" != never ] || return 0
+    [ "${MOOSE_PULL:-}" != never ] || return 0
     how="$1"
     shift
     said="$("$how" pull --quiet "$@" 2>&1)" && return 0
@@ -687,7 +687,7 @@ recover() {
     doing "Putting back $good, as a change was cut off half way"
     no_interrupt
     read_tls
-    go_back "$(setting COMVOIP_DOMAIN "$GOOD/.env")"
+    go_back "$(setting MOOSE_DOMAIN "$GOOD/.env")"
     let_interrupt
     [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. Why: $(why_not)"
     ok "Back on $good, as a change was cut off half way ($cut)"
@@ -971,7 +971,7 @@ joined() {
     printf '%s' "$out"
 }
 
-command_line() { printf '%s\n' "COMVOIP_DIR='$DIR' exec sh '$DIR/install.sh' \"\$@\""; }
+command_line() { printf '%s\n' "MOOSE_DIR='$DIR' exec sh '$DIR/install.sh' \"\$@\""; }
 
 is_our_command() { [ -f "$1" ] && grep -qxF "$(command_line)" "$1"; }
 
@@ -996,7 +996,7 @@ refuse_second_server() {
         fail "This machine already has a server${name:+, for $name}, in $theirs. Two servers on one machine aren't supported: use another machine for the second. $SAFE"
     fi
     docker volume inspect comvoip_postgres >/dev/null 2>&1 || return 0
-    fail "This machine still holds a server's data (the Docker volume comvoip_postgres), but its settings aren't in $DIR. If its folder is elsewhere, run this with COMVOIP_DIR set to it. If you have a backup, copy its .env to $DIR/.env and run this again. To delete that data for good instead: sudo docker volume rm comvoip_postgres comvoip_media. $SAFE"
+    fail "This machine still holds a server's data (the Docker volume comvoip_postgres), but its settings aren't in $DIR. If its folder is elsewhere, run this with MOOSE_DIR set to it. If you have a backup, copy its .env to $DIR/.env and run this again. To delete that data for good instead: sudo docker volume rm comvoip_postgres comvoip_media. $SAFE"
 }
 
 # A server whose database is gone would start as a new, empty one, and
@@ -1031,21 +1031,21 @@ last_backup_text() {
 running_domain() {
     local c
     c="$(container comvoipd)"
-    [ -z "$c" ] || docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^COMVOIP_DOMAIN=//p'
+    [ -z "$c" ] || docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^MOOSE_DOMAIN=//p'
 }
 
 # A server's name is in its members' accounts and links.
 keep_domain() { # keep_domain <the domain .env names>
     local runs
     runs="$(running_domain)"
-    [ -z "$runs" ] || [ "$runs" = "$1" ] || fail "This server is $runs, and its name can't change: members' accounts and invite links carry it. Put COMVOIP_DOMAIN=$runs back in $DIR/.env and keep that name pointing here. (A server no one has set up yet can start over: sudo $MOOSE uninstall --delete-data, then install.) $SAFE"
+    [ -z "$runs" ] || [ "$runs" = "$1" ] || fail "This server is $runs, and its name can't change: members' accounts and invite links carry it. Put MOOSE_DOMAIN=$runs back in $DIR/.env and keep that name pointing here. (A server no one has set up yet can start over: sudo $MOOSE uninstall --delete-data, then install.) $SAFE"
 }
 
-read_tls() { TLS="${COMVOIP_TLS:-$(setting COMVOIP_TLS)}"; TLS="${TLS:-public}"; }
+read_tls() { TLS="${MOOSE_TLS:-$(setting MOOSE_TLS)}"; TLS="${TLS:-public}"; }
 
 # From .env alone from here on: Compose would take these over it.
 forget_environment() {
-    unset COMVOIP_IMAGE COMVOIP_TLS COMVOIP_PUBLIC_IP COMVOIP_DOMAIN COMVOIP_PROCESSES COMPOSE_FILE COMPOSE_PROJECT_NAME
+    unset MOOSE_IMAGE MOOSE_TLS MOOSE_PUBLIC_IP MOOSE_DOMAIN MOOSE_PROCESSES COMPOSE_FILE COMPOSE_PROJECT_NAME
 }
 
 install() { # install <domain>
@@ -1081,7 +1081,7 @@ install() { # install <domain>
 # makes a new setup link.
 finish_install() { # finish_install <domain>
     local installed
-    installed="$(setting COMVOIP_DOMAIN)"
+    installed="$(setting MOOSE_DOMAIN)"
     [ "$installed" = "$1" ] || fail "This machine already has a server, for $installed. Two servers on one machine aren't supported, and a server's name can't change: use another machine for $1. $SAFE"
     keep_domain "$1"
     need_database
@@ -1151,7 +1151,7 @@ differs() {
         [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$c")" = "${line#*=}" ] || return 0
         [ "$(docker inspect -f '{{.Image}}' "$c")" = "$(image_id "$(docker inspect -f '{{.Config.Image}}' "$c")")" ] || return 0
     done
-    n="$(setting COMVOIP_PROCESSES "$NEXT/.env")"
+    n="$(setting MOOSE_PROCESSES "$NEXT/.env")"
     [ "$(containers comvoipd | wc -l)" = "${n:-1}" ] || return 0
     return 1
 }
@@ -1192,16 +1192,16 @@ update() { # update [--newest]
     untouched
     need_server
     read_tls
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
     [ -d "$GOOD" ] || save_good
-    if [ -z "${COMVOIP_HANDED_OVER:-}" ]; then
+    if [ -z "${MOOSE_HANDED_OVER:-}" ]; then
         prepare_next
         if [ "${1:-}" = --newest ] && [ -f "$DIR/.held" ]; then
-            # The rollback's COMVOIP_IMAGE names one version for good; this
+            # The rollback's MOOSE_IMAGE names one version for good; this
             # puts back what was there before it.
-            sed -i '/^COMVOIP_IMAGE=/d' "$NEXT/.env"
+            sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
             sed -n '2{/./p;}' "$DIR/.held" >> "$NEXT/.env"
             : > "$NEXT/.newest"
         fi
@@ -1210,9 +1210,9 @@ update() { # update [--newest]
             for f in $STACK install.sh; do fetch "$f" "$NEXT"; done
             # The new version's own script knows best what it needs. One
             # from before 0.7.0 couldn't go on from here, so this one stays.
-            grep -q COMVOIP_HANDED_OVER "$NEXT/install.sh" || rm -f "${NEXT:?}/install.sh"
+            grep -q MOOSE_HANDED_OVER "$NEXT/install.sh" || rm -f "${NEXT:?}/install.sh"
             if [ -f "$NEXT/install.sh" ] && ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
-                COMVOIP_HANDED_OVER=1 COMVOIP_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
+                MOOSE_HANDED_OVER=1 MOOSE_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
             fi
         fi
     fi
@@ -1274,10 +1274,10 @@ prepare_version() { # prepare_version <backup>
     esac
     prepare_next
     for f in $STACK; do [ ! -f "$DIR/backups/$1/$f" ] || cp -p "$DIR/backups/$1/$f" "$NEXT/$f"; done
-    followed="$(sed -n '/^COMVOIP_IMAGE=/p' "$DIR/.env" | tail -n 1)"
+    followed="$(sed -n '/^MOOSE_IMAGE=/p' "$DIR/.env" | tail -n 1)"
     [ ! -f "$DIR/.held" ] || followed="$(sed -n 2p "$DIR/.held")"
-    sed -i '/^COMVOIP_IMAGE=/d' "$NEXT/.env"
-    printf 'COMVOIP_IMAGE=%s\n' "$image" >> "$NEXT/.env"
+    sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
+    printf 'MOOSE_IMAGE=%s\n' "$image" >> "$NEXT/.env"
     { date -u '+%-d %b %Y'; printf '%s\n' "$followed"; } > "$NEXT/.held"
     forget_environment
     image_id "$image" >/dev/null || { doing "Downloading the earlier version"; pull compose_next; }
@@ -1312,7 +1312,7 @@ rollback() { # rollback [<backup>] [--with-data] [--yes]
     untouched
     need_server
     read_tls
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
     [ -d "$GOOD" ] || save_good
@@ -1374,7 +1374,7 @@ After=docker.service
 
 [Service]
 Type=oneshot
-Environment=COMVOIP_DIR=$DIR
+Environment=MOOSE_DIR=$DIR
 ExecStart=/bin/sh $DIR/install.sh backup --nightly
 EOF
             cat > "$TIMER" <<EOF
@@ -1399,7 +1399,7 @@ EOF
         ! is_our_nightly "$CRON" || return 0
         if [ ! -e "$CRON" ]; then
             printf '%s\n' "# Backs up the server each night. Empty this file to turn that off." \
-                "30 3 * * * root COMVOIP_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1" > "$CRON"
+                "30 3 * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1" > "$CRON"
             ok "It is backed up each night, to $DIR/backups"
             return
         fi
@@ -1440,8 +1440,8 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check]
     doing "Checking the backup"
     check_backup "$folder"
     ok "The backup is whole: $(backup_time "$folder")"
-    domain="$(setting COMVOIP_DOMAIN "$folder/.env")"
-    installed="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN "$folder/.env")"
+    installed="$(setting MOOSE_DOMAIN)"
     [ -z "$installed" ] || [ "$domain" = "$installed" ] || fail "This backup is of $domain, and the server here is $installed. $SAFE"
     [ -z "$installed" ] || keep_domain "$domain"
     if [ ! -f "$DIR/.env" ] || is_half_restored || ! has_volume; then
@@ -1602,7 +1602,7 @@ restore_new() { # restore_new <folder>
     # and they may be newer than the backup's.
     from="$1/.env"
     [ ! -f "$DIR/.env" ] || from="$DIR/.env"
-    TLS="${COMVOIP_TLS:-$(setting COMVOIP_TLS "$from")}"
+    TLS="${MOOSE_TLS:-$(setting MOOSE_TLS "$from")}"
     TLS="${TLS:-public}"
     SAFE="Nothing was changed."
     if ! is_half_restored; then
@@ -1614,7 +1614,7 @@ restore_new() { # restore_new <folder>
         [ -n "$(container caddy)" ] || check_dns "$domain"
     fi
     for f in $STACK; do
-        if [ -z "$(setting COMVOIP_IMAGE "$from")" ]; then
+        if [ -z "$(setting MOOSE_IMAGE "$from")" ]; then
             fetch "$f" "$DIR"
         elif [ ! -f "$DIR/$f" ]; then
             cp "$1/$f" "$DIR/$f" || fail "The backup has no $f. $SAFE"
@@ -1627,10 +1627,10 @@ restore_new() { # restore_new <folder>
     SAFE="Nothing is lost: the backup is untouched. Run the same command again to finish."
     echo new > "$DIR/.restoring"
     rm -rf "${GOOD:?}" "${DIR:?}/.changing"
-    was="$(setting COMVOIP_PUBLIC_IP "$from")"
-    (umask 077; sed '/^COMVOIP_PUBLIC_IP=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
+    was="$(setting MOOSE_PUBLIC_IP "$from")"
+    (umask 077; sed '/^MOOSE_PUBLIC_IP=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
     ensure_env "$domain" "$DIR/.env"
-    now="$(setting COMVOIP_PUBLIC_IP)"
+    now="$(setting MOOSE_PUBLIC_IP)"
     [ -z "$was" ] || [ "$was" = "$now" ] || ok "Calls go to $now from now on, not to $was"
     forget_environment
     doing "Downloading the server"
@@ -1661,11 +1661,11 @@ change_settings() {
     need_tools
     need_server
     if [ "$#" = 0 ]; then
-        say "Settings of $(setting COMVOIP_DOMAIN). Change one with: sudo $MOOSE set NAME=value"
+        say "Settings of $(setting MOOSE_DOMAIN). Change one with: sudo $MOOSE set NAME=value"
         settings_list | while IFS='|' read -r name value what; do
             now="$(setting "$name")"
             # An invite lets in whoever holds it, so it isn't shown.
-            if [ "$name" = COMVOIP_NETWORK ] && [ -n "$now" ]; then now="(set)"; fi
+            if [ "$name" = MOOSE_NETWORK ] && [ -n "$now" ]; then now="(set)"; fi
             say ""
             say "  $name=${now:-$value}$([ -n "$now" ] || printf '   (not set)')"
             say "      $what"
@@ -1675,7 +1675,7 @@ change_settings() {
     begin
     untouched
     read_tls
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
     [ -d "$GOOD" ] || save_good
@@ -1683,10 +1683,10 @@ change_settings() {
     changed=""
     for pair in "$@"; do
         name="${pair%%=*}" value="${pair#*=}"
-        case "$name" in COMVOIP_*) ;; *) name="COMVOIP_$name" ;; esac
+        case "$name" in MOOSE_*) ;; *) name="MOOSE_$name" ;; esac
         settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo $MOOSE set. $SAFE"
         case "$pair" in
-            COMVOIP_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set COMVOIP_NETWORK, which asks for it. $SAFE" ;;
+            MOOSE_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NETWORK, which asks for it. $SAFE" ;;
             *=*) ;;
             *) value="$(ask "The value for $name:")" || fail "'$pair' has no value. Use: sudo $MOOSE set $name=value. $SAFE" ;;
         esac
@@ -1763,7 +1763,7 @@ start() {
     begin
     need_server
     read_tls
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     need_database
     SAFE="Messages and files are untouched. What's wrong: sudo $MOOSE doctor"
     doing "Starting the server"
@@ -1783,7 +1783,7 @@ doctor() {
     need_server
     read_tls
     WRONG=0 ASIDE=0
-    say "How $(setting COMVOIP_DOMAIN) is doing:"
+    say "How $(setting MOOSE_DOMAIN) is doing:"
     say ""
     flock -n "$DIR/.lock" true || attention "An update, backup or change is running now, so some of this may be about to change"
     if is_half_restored; then
@@ -1794,7 +1794,7 @@ doctor() {
     look_at_parts
     look_at_server
     look_at_restored
-    look_at_https "$(setting COMVOIP_DOMAIN)"
+    look_at_https "$(setting MOOSE_DOMAIN)"
     look_at_disk
     look_at_memory
     look_at_clock
@@ -2035,7 +2035,7 @@ uninstall() { # uninstall [--delete-data]
     local domain typed v f
     begin
     need_server
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     if [ "${1:-}" = --delete-data ]; then
         say "This deletes the server $domain for good: every account, message and file, its"
         say "settings, and the backups in $DIR/backups. It can't be undone."

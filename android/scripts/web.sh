@@ -8,4 +8,4 @@ mkdir -p "$here/www"
 cp "$here/../desktop/src/setup/"* "$here/www/"
 cd "$here/../web"
 npm run wasm
-VITE_COMVOIP_PACKAGED=1 npx --no-install vite build --outDir "$here/www/app" --emptyOutDir
+VITE_MOOSE_PACKAGED=1 npx --no-install vite build --outDir "$here/www/app" --emptyOutDir

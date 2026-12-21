@@ -897,9 +897,9 @@ function tabs(): ServerTab[] {
 /// Whether the app writes what apps before 0.3.0 refuse in a community:
 /// invites that a join proves rather than reveals, a community's copies on
 /// its server's network, and moving or failing one over (off unless built
-/// with `VITE_COMVOIP_COMMUNITY_COPIES=1`; design 0002, "Older apps").
+/// with `VITE_MOOSE_COMMUNITY_COPIES=1`; design 0002, "Older apps").
 /// Apps read them either way.
-const COMMUNITY_COPIES = import.meta.env.VITE_COMVOIP_COMMUNITY_COPIES === "1";
+const COMMUNITY_COPIES = import.meta.env.VITE_MOOSE_COMMUNITY_COPIES === "1";
 const MANAGE_SERVER = 1n << 1n;
 /// Whether each server's card says it keeps and serves copies of
 /// communities, by host, and when it was read; asked once at a time.
@@ -1587,8 +1587,8 @@ function callEvent(where: string, event: EngineEvent): boolean {
 
 /// Whether a conversation's call may run on a server nearer its callers
 /// than its host (on unless the app is built with
-/// `VITE_COMVOIP_CALL_CHOICE=0`).
-const CHOOSE_CALL_SERVER = import.meta.env.VITE_COMVOIP_CALL_CHOICE !== "0";
+/// `VITE_MOOSE_CALL_CHOICE=0`).
+const CHOOSE_CALL_SERVER = import.meta.env.VITE_MOOSE_CALL_CHOICE !== "0";
 /// Round trips timed per server; the median counts.
 const PROBES = 5;
 /// The whole of a server's card and probes, and a ticket's redeem.
@@ -2258,10 +2258,10 @@ function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessag
 // -- Messages kept on this device ----------------------------------------------
 
 /// Whether this device keeps the messages it receives, so it shows them
-/// with no server reachable: the app flag `VITE_COMVOIP_LOCAL_HISTORY`,
+/// with no server reachable: the app flag `VITE_MOOSE_LOCAL_HISTORY`,
 /// on unless built with "0". Off, what was kept is erased when the app
 /// starts.
-const KEEP_HISTORY = import.meta.env.VITE_COMVOIP_LOCAL_HISTORY !== "0";
+const KEEP_HISTORY = import.meta.env.VITE_MOOSE_LOCAL_HISTORY !== "0";
 /// Kept messages shown per channel when a session starts: as many as the
 /// engine's first page of history, so a community of many channels opens
 /// holding no more than it did.
@@ -2939,8 +2939,8 @@ function open(host: string): Conn {
 
 /// Community texts go sealed, paid with anonymous tokens, where the server
 /// takes them (decision record 0006; off in a build with
-/// `VITE_COMVOIP_SEALED=0`).
-const SEALED_SENDING = import.meta.env.VITE_COMVOIP_SEALED !== "0";
+/// `VITE_MOOSE_SEALED=0`).
+const SEALED_SENDING = import.meta.env.VITE_MOOSE_SEALED !== "0";
 
 function start(c: Conn, session: Session, fromSnapshot = false) {
   c.session = session;
@@ -6258,9 +6258,9 @@ function within<T, U = null>(promise: Promise<T>, ms: number, otherwise: U = nul
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 /// Whether the app offers to move conversations (on unless the app is
-/// built with `VITE_COMVOIP_HUB_MOVES=0`). A move another member makes is
+/// built with `VITE_MOOSE_HUB_MOVES=0`). A move another member makes is
 /// followed either way.
-const OFFER_MOVES = import.meta.env.VITE_COMVOIP_HUB_MOVES !== "0";
+const OFFER_MOVES = import.meta.env.VITE_MOOSE_HUB_MOVES !== "0";
 
 /// The servers conversation `s` may move to by hand: its members' homes,
 /// but the one it is on.
@@ -6450,12 +6450,12 @@ async function moveConversation(key: string, to: string, placement = false) {
 // -- Placing conversations by their members' round trips --------------------------
 
 /// Whether the app moves a conversation to the server nearest its members
-/// by itself (on unless the app is built with `VITE_COMVOIP_PLACEMENT=0`):
+/// by itself (on unless the app is built with `VITE_MOOSE_PLACEMENT=0`):
 /// it shares this device's round trips with the conversation's members,
 /// and the device whose turn it is moves the conversation once placement
 /// (comvoip-core `placement`) names a server. Off, it does neither; moves
 /// others' apps make are followed either way.
-const PLACE_CONVERSATIONS = import.meta.env.VITE_COMVOIP_PLACEMENT !== "0";
+const PLACE_CONVERSATIONS = import.meta.env.VITE_MOOSE_PLACEMENT !== "0";
 /// How often the app looks whether a conversation is due a measurement or
 /// a move: often, so a device back from sleep measures within seconds.
 /// Each look that isn't due costs no request.
@@ -6679,11 +6679,11 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
 /// Whether the app fails a conversation over to the copy it reads (this
 /// account's home's, or one a server keeps for the hub's network, which
 /// it reads only with this on) when its server has been out of reach for
-/// 15 minutes (on unless the app is built with `VITE_COMVOIP_FAILOVER=0`).
+/// 15 minutes (on unless the app is built with `VITE_MOOSE_FAILOVER=0`).
 /// A community, read from a copy a server keeps for its network, fails
-/// over the same way, but only with `VITE_COMVOIP_COMMUNITY_COPIES=1` as
+/// over the same way, but only with `VITE_MOOSE_COMMUNITY_COPIES=1` as
 /// well, and only by a member who may manage its server.
-const FAILOVER = import.meta.env.VITE_COMVOIP_FAILOVER !== "0";
+const FAILOVER = import.meta.env.VITE_MOOSE_FAILOVER !== "0";
 /// How long a conversation's server stays out of reach before the app
 /// fails it over to the copy it reads, as that copy's server itself
 /// waits.
@@ -7002,9 +7002,9 @@ function backToHub(hub: Conn) {
 
 /// Whether the app reaches conversations hosted elsewhere through this
 /// account's home where it keeps their replicas (on unless the app is
-/// built with `VITE_COMVOIP_RELAY=0`), so the device keeps one connection,
+/// built with `VITE_MOOSE_RELAY=0`), so the device keeps one connection,
 /// to its home, for all of them. Off, it connects to each hub itself.
-const RELAY = import.meta.env.VITE_COMVOIP_RELAY !== "0";
+const RELAY = import.meta.env.VITE_MOOSE_RELAY !== "0";
 /// How long after relaying a conversation failed it is tried again.
 const RELAY_AGAIN_MS = 10 * 60 * 1000;
 

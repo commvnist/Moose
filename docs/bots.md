@@ -6,7 +6,7 @@ Both keep the community end-to-end encrypted: a bot is a member with keys
 of its own, kept on the machine that runs it, and a webhook's posts are
 encrypted by a member's app or a bot before anyone reads them in the app.
 
-Your server's operator turns both on with `COMVOIP_BOTS=true`
+Your server's operator turns both on with `MOOSE_BOTS=true`
 ([self-hosting.md](self-hosting.md#bots-and-webhooks)); until then the
 settings below are refused.
 

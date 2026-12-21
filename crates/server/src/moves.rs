@@ -9,7 +9,7 @@
 //! serving them (`spaces.landed` false). The copy is that account's: one
 //! at a time, bounded in size and, until its move, in time. Where no
 //! member has an account here, a server whose operator hosts
-//! conversations for its community's members (`COMVOIP_HOST_FOR_MEMBERS`)
+//! conversations for its community's members (`MOOSE_HOST_FOR_MEMBERS`)
 //! copies one all of whose members belong to its community, charged to
 //! the asker's identity as an account's would be; it reads it from the hub
 //! by the `CopyGrant` the asker signed, which the hub also asks for before

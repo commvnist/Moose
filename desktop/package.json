@@ -10,7 +10,7 @@
   "type": "module",
   "main": "src/main.js",
   "scripts": {
-    "web": "cd ../web && npm run wasm && VITE_COMVOIP_PACKAGED=1 npx --no-install vite build --outDir ../desktop/web --emptyOutDir",
+    "web": "cd ../web && npm run wasm && VITE_MOOSE_PACKAGED=1 npx --no-install vite build --outDir ../desktop/web --emptyOutDir",
     "start": "electron .",
     "check": "tsc -p .",
     "test": "node --test tests/*.test.js && playwright test --trace off",

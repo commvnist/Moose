@@ -1981,7 +1981,7 @@ impl CommunityService {
         relay: Option<&pb::Relay>,
         packages: Option<&pb::PublishKeyPackages>,
         // The author's address while bans extend to networks
-        // (`COMVOIP_NETWORK_BANS`), else `None`: nothing is recorded or
+        // (`MOOSE_NETWORK_BANS`), else `None`: nothing is recorded or
         // checked by network.
         ip: Option<IpAddr>,
         now: u64,
@@ -2972,7 +2972,7 @@ impl CommunityService {
 
     /// Deletes every member's network prefix and every ban's extension to
     /// networks, in every space: what a server keeps while bans don't
-    /// extend to networks (`COMVOIP_NETWORK_BANS` off).
+    /// extend to networks (`MOOSE_NETWORK_BANS` off).
     pub async fn forget_networks(pool: &PgPool) -> Result<(), ServerError> {
         let mut tx = pool.begin().await?;
         sqlx::query("DELETE FROM ban_prefixes")

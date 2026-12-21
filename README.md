@@ -186,7 +186,7 @@ eval "$(scripts/test-db.sh)"
 image="livekit/livekit-server:$(sed -n 's|^ *image: livekit/livekit-server:||p' deploy/compose.yaml)"
 docker pull -q "$image"
 id="$(docker create "$image")" && docker cp "$id:/livekit-server" /tmp/livekit-server && docker rm "$id"
-export COMVOIP_TEST_LIVEKIT=/tmp/livekit-server
+export MOOSE_TEST_LIVEKIT=/tmp/livekit-server
 cargo test --workspace --locked
 ```
 
@@ -199,7 +199,7 @@ cd web
 npm ci --ignore-scripts
 npx playwright install --with-deps chromium
 npm run build
-COMVOIP_TEST_DATABASE_URL=postgres://… COMVOIP_TEST_LIVEKIT=/tmp/livekit-server npm test
+MOOSE_TEST_DATABASE_URL=postgres://… MOOSE_TEST_LIVEKIT=/tmp/livekit-server npm test
 ```
 
 See [web/README.md](web/README.md) for what the browser tests start and

@@ -28,9 +28,9 @@ jobs:
           --health-cmd "valkey-cli ping"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-      COMVOIP_TEST_VALKEY_URL: redis://localhost:6379
-      COMVOIP_TEST_LIVEKIT: /tmp/livekit-server
+      MOOSE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      MOOSE_TEST_VALKEY_URL: redis://localhost:6379
+      MOOSE_TEST_LIVEKIT: /tmp/livekit-server
     steps:
       # actions/checkout can't fetch a repository of SHA-256 objects.
       - name: Check out
@@ -72,8 +72,8 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-      COMVOIP_TEST_LIVEKIT: /tmp/livekit-server
+      MOOSE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      MOOSE_TEST_LIVEKIT: /tmp/livekit-server
     defaults:
       run:
         working-directory: web

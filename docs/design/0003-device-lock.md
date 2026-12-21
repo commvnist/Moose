@@ -173,7 +173,7 @@ The other threads changing `store.ts`, `worker.ts` and `App.tsx` (profiles, meta
 |---|---|
 | a lock that leaves a CryptoKey or plain-key data (R1) | browser test reads IndexedDB after locking: no `CryptoKey` value in `kv`, no `key`, `account`, `signing-in` |
 | wrong PIN opens, right PIN fails (R2) | browser test: PIN lock, reload, wrong then right PIN, account and a kept message shown |
-| re-keying loses data (R5) | browser test: kept messages, lock on, reopen; resuming re-keying shown by a test that stops the page after step 2 through a test-only pause (`VITE_COMVOIP_TEST_HOOKS`) |
+| re-keying loses data (R5) | browser test: kept messages, lock on, reopen; resuming re-keying shown by a test that stops the page after step 2 through a test-only pause (`VITE_MOOSE_TEST_HOOKS`) |
 | stale tab writes (R10) | browser test: two pages, lock on in one, the other reloads to the unlock screen |
 | passkey lock (R3) | browser test with the virtual authenticator, which gives PRF output, as the sign-up tests use |
 | share released to a removed device, past 10 tries, after a key change (R4) | server integration tests in `crates/server/tests/accounts.rs` |

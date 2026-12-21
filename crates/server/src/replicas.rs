@@ -20,7 +20,7 @@
 //! for the network, until the log stops naming this server or the hub is
 //! no longer a network peer (asked hourly, and whenever the log moves).
 //! Either way it goes once this server stops keeping replicas
-//! (`COMVOIP_REPLICAS`).
+//! (`MOOSE_REPLICAS`).
 //!
 //! A hub that refuses or doesn't answer is tried again with a growing
 //! wait, or the one it names where too much was asked of it, up to 5

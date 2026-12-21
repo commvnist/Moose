@@ -53,7 +53,7 @@ test.beforeAll(async () => {
     configFile: false,
     logLevel: "error",
     cacheDir: path("../node_modules/.vite-worker"),
-    define: { "import.meta.env.VITE_COMVOIP_COMMUNITY_COPIES": '"1"' },
+    define: { "import.meta.env.VITE_MOOSE_COMMUNITY_COPIES": '"1"' },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     plugins: [
       {

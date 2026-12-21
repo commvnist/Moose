@@ -1,11 +1,11 @@
 //! Server networks: servers whose operators agreed to keep copies of each
 //! other's conversations.
 //!
-//! One server keeps a network's list (`COMVOIP_NETWORK_SERVERS`): the
+//! One server keeps a network's list (`MOOSE_NETWORK_SERVERS`): the
 //! network's id is that server's key, and the list (`Network`), signed
 //! with it, names it and the servers its operator listed; it is signed
 //! again only when they change (stored in `network_lists`). Another server
-//! joins by the network's invite (`COMVOIP_NETWORK`,
+//! joins by the network's invite (`MOOSE_NETWORK`,
 //! `moose-network:{id}#{keeper}`), which its operator pastes: it reads
 //! the list from the keeper at start and every 10 minutes, keeps the
 //! newest the id's key signed (`network_lists`, so a restart while the

@@ -1,6 +1,6 @@
 //! Attachments: sealed files the apps upload over HTTPS and attach to
 //! messages. The server never holds a file's key; it stores the sealed bytes
-//! under `COMVOIP_MEDIA_DIR`, named by the blob id, and serves them to
+//! under `MOOSE_MEDIA_DIR`, named by the blob id, and serves them to
 //! whoever holds the read secret, while the message naming them is stored.
 //!
 //! Every blob counts against the server-wide media cap (`media_usage`) from
@@ -222,7 +222,7 @@ impl Media {
         if let Err(e) = written {
             let owner = owner_of(&dir);
             return Err(ServerError::Config(format!(
-                "files can't be written to COMVOIP_MEDIA_DIR ({}, {owner}): {e}; \
+                "files can't be written to MOOSE_MEDIA_DIR ({}, {owner}): {e}; \
                  make it writable by the user comvoipd runs as",
                 dir.display()
             )));
@@ -304,7 +304,7 @@ impl Media {
                 tracing::warn!(
                     used,
                     cap = self.cap,
-                    "files fill four fifths of the media cap; once it is full no file is taken. Raise COMVOIP_MEDIA_MAX_GB if the disk has room"
+                    "files fill four fifths of the media cap; once it is full no file is taken. Raise MOOSE_MEDIA_MAX_GB if the disk has room"
                 );
             }
         } else if filled < QUIET_AGAIN {
@@ -1211,7 +1211,7 @@ pub fn limits(max_file_mb: u64, cap_gb: u64) -> Result<(u64, u64), ServerError> 
     // does; a padded file the cap can't hold is refused as out of space.
     if sealed_len(max_file) > cap {
         return Err(ServerError::Config(format!(
-            "COMVOIP_MAX_FILE_MB ({max_file_mb}) is larger than COMVOIP_MEDIA_MAX_GB ({cap_gb}) allows; \
+            "MOOSE_MAX_FILE_MB ({max_file_mb}) is larger than MOOSE_MEDIA_MAX_GB ({cap_gb}) allows; \
              lower the first or raise the second"
         )));
     }

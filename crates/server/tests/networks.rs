@@ -4,7 +4,7 @@
 //! network; a server outside the network (not on the keeper's list, or not
 //! naming the network on its card) is told nothing and, named, reads
 //! nothing; against real servers on real PostgreSQL
-//! (COMVOIP_TEST_DATABASE_URL).
+//! (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 

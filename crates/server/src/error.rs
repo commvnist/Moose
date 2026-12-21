@@ -89,7 +89,7 @@ pub enum ServerError {
     Database(#[from] sqlx::Error),
     #[error("stored data is corrupt: {0}")]
     Corrupt(String),
-    #[error("Valkey at COMVOIP_VALKEY_URL: {0}")]
+    #[error("Valkey at MOOSE_VALKEY_URL: {0}")]
     Valkey(String),
     /// Attachments' files on disk.
     #[error("file storage: {0}")]

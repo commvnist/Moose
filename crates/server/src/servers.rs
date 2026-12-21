@@ -336,7 +336,7 @@ pub struct Card {
 pub struct Peers {
     /// For `https://{domain}`, at public addresses only.
     public: reqwest::Client,
-    /// For the origins `COMVOIP_PEER_ORIGINS` names, as given.
+    /// For the origins `MOOSE_PEER_ORIGINS` names, as given.
     listed: reqwest::Client,
     origins: BTreeMap<Host, Url>,
     cards: Mutex<HashMap<Host, (Card, Instant)>>,
@@ -623,7 +623,7 @@ impl Peers {
     /// `GET path` at `domain` with the `Moose-Peer` header `signature`
     /// (and the `Moose-Grant` header `grant`, when given), under the
     /// same fetch rules as cards: HTTPS to a public address (or the origin
-    /// `COMVOIP_PEER_ORIGINS` names), no redirects. The whole
+    /// `MOOSE_PEER_ORIGINS` names), no redirects. The whole
     /// call (connecting, the answer and its body) has `timeout`; a body
     /// past `max_bytes` fails it.
     pub async fn get(

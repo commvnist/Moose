@@ -4,7 +4,7 @@
 //! takes, dooms and replaces no file of a space hosted or kept here, and
 //! keeps out neither a copy from elsewhere nor its files; a conversation
 //! that moved passes its files to a copy from where it moved; against real servers on real PostgreSQL
-//! (COMVOIP_TEST_DATABASE_URL).
+//! (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 

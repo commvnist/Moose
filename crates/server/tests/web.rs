@@ -1,7 +1,7 @@
 //! The web app's files: served at its pages, with headers that keep the
 //! page's code to the server's own files.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as for the gateway tests.
+//! Set MOOSE_TEST_DATABASE_URL as for the gateway tests.
 
 mod common;
 

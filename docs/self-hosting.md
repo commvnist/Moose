@@ -66,7 +66,7 @@ Wi-Fi.
 
 **Calls go to the address the name points at** when you install. If the
 machine has another public address, or its address changes, set it:
-`sudo moose set COMVOIP_PUBLIC_IP=203.0.113.7`.
+`sudo moose set MOOSE_PUBLIC_IP=203.0.113.7`.
 
 ## Day to day
 
@@ -97,15 +97,15 @@ guide says `sudo moose`.
 
 Some settings people look for (all are [below](#every-setting)):
 
-- **Let anyone sign up:** `sudo moose set COMVOIP_OPEN_SIGNUP=yes`. By
+- **Let anyone sign up:** `sudo moose set MOOSE_OPEN_SIGNUP=yes`. By
   default an account here takes an invite. Accounts made without one join no
   community: they can add friends, talk with them and join communities by
   invite. Each network can make at most 3 accounts an hour this way, per
   server process. Nothing else checks that a person is signing up, and no
   tool removes accounts in bulk, so turn it on only where you share the
   address with people you know.
-- **Bigger files:** `sudo moose set COMVOIP_MAX_FILE_MB=200`.
-- **More room for files:** `sudo moose set COMVOIP_MEDIA_MAX_GB=50`. The
+- **Bigger files:** `sudo moose set MOOSE_MAX_FILE_MB=200`.
+- **More room for files:** `sudo moose set MOOSE_MEDIA_MAX_GB=50`. The
   installer allows half of the disk space that is free when it installs, so
   files never fill the disk the database needs. At the limit, members are
   told the server is out of space for files, and text keeps working.
@@ -296,7 +296,7 @@ can show it to someone who helps.
 |---|---|---|
 | The page doesn't open, or the browser warns about it | The name, port 80 or 443, or the certificate | `doctor` says which. After a DNS change, wait a few minutes. |
 | "Back in a moment" | The server is starting, or stopped | If it stays for more than 2 minutes: `doctor`. |
-| Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `COMVOIP_PUBLIC_IP` with `sudo moose set`. |
+| Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/comvoip/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
@@ -324,23 +324,23 @@ backup is made. They are kept in `/opt/comvoip/.env`.
 
 | Setting | If not set | What it does |
 |---|---|---|
-| `COMVOIP_OPEN_SIGNUP` | `false` | Whether anyone may make an account here without an invite |
-| `COMVOIP_BOTS` | `false` | Whether admins may add bots and webhooks |
-| `COMVOIP_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
-| `COMVOIP_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
-| `COMVOIP_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
-| `COMVOIP_PROCESSES` | `1` | How many server processes share the load |
-| `COMVOIP_PUBLIC_IP` | where the name points | The address apps send calls to: this machine's public one |
-| `COMVOIP_HUB_MOVES` | `true` | Whether conversations may move between this server and others |
-| `COMVOIP_REPLICAS` | `true` | Whether this server keeps copies of its members' conversations on other servers |
-| `COMVOIP_RELAY` | `true` | Whether members' traffic to those conversations goes through this server |
-| `COMVOIP_FAILOVER` | `true` | Whether a conversation may go on here when its own server is gone |
-| `COMVOIP_HOST_FOR_MEMBERS` | `false` | Whether conversations between members without an account here may move here |
-| `COMVOIP_ACCOUNTS_FOR_HOSTED` | `true` | Whether people invited to a community that moved here may make an account |
-| `COMVOIP_FEDERATED_CALLS` | `true` | Whether calls may use another server's call service, and others this one's |
-| `COMVOIP_NETWORK_SERVERS` |  | The other servers of a network this server keeps, with commas between |
-| `COMVOIP_NETWORK` |  | The invite of a network this server joined |
-| `COMVOIP_GROUP_MODE` | `shared` | How channels are encrypted: shared, or per-channel if sharing must be off |
+| `MOOSE_OPEN_SIGNUP` | `false` | Whether anyone may make an account here without an invite |
+| `MOOSE_BOTS` | `false` | Whether admins may add bots and webhooks |
+| `MOOSE_MAX_FILE_MB` | `100` | The largest file a member may attach, in MB |
+| `MOOSE_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
+| `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
+| `MOOSE_PROCESSES` | `1` | How many server processes share the load |
+| `MOOSE_PUBLIC_IP` | where the name points | The address apps send calls to: this machine's public one |
+| `MOOSE_HUB_MOVES` | `true` | Whether conversations may move between this server and others |
+| `MOOSE_REPLICAS` | `true` | Whether this server keeps copies of its members' conversations on other servers |
+| `MOOSE_RELAY` | `true` | Whether members' traffic to those conversations goes through this server |
+| `MOOSE_FAILOVER` | `true` | Whether a conversation may go on here when its own server is gone |
+| `MOOSE_HOST_FOR_MEMBERS` | `false` | Whether conversations between members without an account here may move here |
+| `MOOSE_ACCOUNTS_FOR_HOSTED` | `true` | Whether people invited to a community that moved here may make an account |
+| `MOOSE_FEDERATED_CALLS` | `true` | Whether calls may use another server's call service, and others this one's |
+| `MOOSE_NETWORK_SERVERS` |  | The other servers of a network this server keeps, with commas between |
+| `MOOSE_NETWORK` |  | The invite of a network this server joined |
+| `MOOSE_GROUP_MODE` | `shared` | How channels are encrypted: shared, or per-channel if sharing must be off |
 
 On and off are `yes` and `no`. The ones about other servers are explained
 in [Your server and other servers](other-servers.md).
@@ -388,22 +388,22 @@ below fail until it has both. It is published once
 the repository's tags.
 
 A release's image expects the `compose.yaml` of the same release, so pin
-both: `COMVOIP_IMAGE` names the image, and `COMVOIP_SOURCE` the release's
+both: `MOOSE_IMAGE` names the image, and `MOOSE_SOURCE` the release's
 `deploy` folder to take the stack's files from. To install a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy/install.sh | sudo MOOSE_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy sh -s chat.example.org
 ```
 
-The installer keeps `COMVOIP_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
-`COMVOIP_SOURCE`, so give that on every update. To pin a server that is
+The installer keeps `MOOSE_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
+`MOOSE_SOURCE`, so give that on every update. To pin a server that is
 already installed, or to move to a later release, give both:
 
 ```sh
-sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy moose update
+sudo MOOSE_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy moose update
 ```
 
-To follow `main` again, delete the `COMVOIP_IMAGE` line from
+To follow `main` again, delete the `MOOSE_IMAGE` line from
 `/opt/comvoip/.env` and run `sudo moose update`. Read
 [CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
 A server updated past 0.1.0 can't move back to 0.1.0: its database no
@@ -424,7 +424,7 @@ and as long as you keep the copies you make.
 
 A ban holds the banned person's identity. To also hold, for 30 days, the
 network they last connected from, so that joining from it needs an invite
-made after the ban, run `sudo moose set COMVOIP_NETWORK_BANS=yes`. The
+made after the ban, run `sudo moose set MOOSE_NETWORK_BANS=yes`. The
 server then keeps each member's last network address for 30 days. Carrier
 networks share addresses between many people, so this can catch others too.
 Turning it off again deletes every address it kept, the next time the server
@@ -467,7 +467,7 @@ services:
   livekit:
     environment:
       LIVEKIT_TURN_ENABLED: "true"
-      LIVEKIT_TURN_DOMAIN: ${COMVOIP_DOMAIN}
+      LIVEKIT_TURN_DOMAIN: ${MOOSE_DOMAIN}
       LIVEKIT_TURN_UDP_PORT: "3478"
     ports:
       - "3478:3478/udp"
@@ -565,7 +565,7 @@ newcomers for a day.
 ### More capacity
 
 To spread the load over several server processes, run
-`sudo moose set COMVOIP_PROCESSES=2` (or more). They share events through
+`sudo moose set MOOSE_PROCESSES=2` (or more). They share events through
 Valkey, and updates keep the count.
 
 If you start the processes yourself, stop those of the old version before
@@ -587,7 +587,7 @@ second.
 
 Channels whose readers are the same people share one encryption group, so
 someone joining is added once rather than once per channel. Should that ever
-need turning off, run `sudo moose set COMVOIP_GROUP_MODE=per-channel`;
+need turning off, run `sudo moose set MOOSE_GROUP_MODE=per-channel`;
 apps then give each channel a group of its own again.
 
 ### Bots and webhooks
@@ -595,7 +595,7 @@ apps then give each channel a group of its own again.
 A community's admins can add bots (members with keys of their own, run by
 whoever set them up with `comvoip-bot`) and incoming webhooks; see
 [bots.md](bots.md). Servers take neither until you turn them on:
-`sudo moose set COMVOIP_BOTS=yes`.
+`sudo moose set MOOSE_BOTS=yes`.
 
 Turn them on only once your members' desktop and Android apps are on a
 release whose changelog lists bots and webhooks (the first release after

@@ -2,7 +2,7 @@
 //! the setup link, joining it by invite, a person's second device, and
 //! encrypted text in channels whose readers change.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says.
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says.
 
 mod common;
 
@@ -8080,7 +8080,7 @@ async fn a_server_with_bots_off_refuses_adding_one() {
         .until(|e| matches!(e, Event::Failed { .. }))
         .await;
     assert!(
-        format!("{failed:?}").contains("sudo moose set COMVOIP_BOTS=yes"),
+        format!("{failed:?}").contains("sudo moose set MOOSE_BOTS=yes"),
         "{failed:?}"
     );
     assert!(
@@ -8211,7 +8211,7 @@ async fn a_server_with_bots_off_takes_no_webhooks() {
         .until(|e| matches!(e, Event::Failed { .. }))
         .await;
     assert!(
-        format!("{failed:?}").contains("sudo moose set COMVOIP_BOTS=yes"),
+        format!("{failed:?}").contains("sudo moose set MOOSE_BOTS=yes"),
         "{failed:?}"
     );
     // Every hook path is unknown, whatever it names.

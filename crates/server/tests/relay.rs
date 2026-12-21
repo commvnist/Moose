@@ -2,7 +2,7 @@
 //! through its home, which keeps a replica of it, and the hub takes from
 //! a home only what the member's device signed for it, once, recently,
 //! and only for the home's own members; against real servers on real
-//! PostgreSQL (COMVOIP_TEST_DATABASE_URL).
+//! PostgreSQL (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 

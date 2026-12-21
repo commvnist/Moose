@@ -125,7 +125,7 @@ enum WakeLevel {
 - in a conversation: every message;
 - in the community: level ALL: every message; MENTIONS: when the device's identity is in `identities`, holds a role in `roles` that is mentionable or the sender has Mention @everyone in the channel, or `everyone` is set and the sender has Mention @everyone there (as Discord). Identities and roles that aren't the channel's readers are ignored. `@here` wakes no one (it names who is online).
 
-An older server answers `SetWake` with an error; the app then counts that server as giving no wakes until its next connection, and doesn't retry. "No connection to this process" is per process: with several processes (`COMVOIP_PROCESSES`), a device connected to another one may be woken too; its push notification and the app's own carry the same tag, so the device shows one.
+An older server answers `SetWake` with an error; the app then counts that server as giving no wakes until its next connection, and doesn't retry. "No connection to this process" is per process: with several processes (`MOOSE_PROCESSES`), a device connected to another one may be woken too; its push notification and the app's own carry the same tag, so the device shows one.
 
 A device's wake is coalesced per space to one each 30 s (a mention after an "all" wake still goes). Wakes go out from a queue of at most 10,000, 16 requests at once, batched per home; past the queue's size wakes are dropped and counted in a log line. A wake row unused and unrenewed for 30 days is deleted; a device renews it on every connection. The app asks once for each place: when it signs in there, or, where the log doesn't list the device yet, as soon as it does (a conversation begun or joined while the app runs, a device linked later). It asks again when the level changes, and, at a server a conversation or community has just moved to, for about two minutes while that server refuses it because the move hasn't landed.
 
@@ -141,7 +141,7 @@ Removing a device or ending its session (sign-out, key change, removal) deletes 
 ### Dependencies
 
 - Push services: one HTTPS POST per push, 5 s timeout, no redirects, public addresses only (the resolver `servers.rs` uses for cards), no retry. When a push service is down, the device gets no push and catches up when opened.
-- Member homes: one HTTPS POST per batch, 5 s timeout, no redirects, public addresses only (or `COMVOIP_PEER_ORIGINS` in tests), no retry.
+- Member homes: one HTTPS POST per batch, 5 s timeout, no redirects, public addresses only (or `MOOSE_PEER_ORIGINS` in tests), no retry.
 - Crates: `p256` 0.13 (ECDH, ECDSA), `hkdf` 0.12, `aes-gcm` 0.10, already in `Cargo.lock` (p256 and aes-gcm through OpenMLS's RustCrypto backend and hpke-rs, hkdf through opaque-ke and comvoip-core), now named by the server: no new crate enters the build. A Web Push crate (`web-push`) was weighed and lost: it brings its own HTTP client and `ece` with OpenSSL, crates the tree doesn't have, for about 150 lines of encryption RFC 8291's own example checks.
 
 ## Risks and threat model

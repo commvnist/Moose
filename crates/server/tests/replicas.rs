@@ -2,7 +2,7 @@
 //! elsewhere, follows its hub within seconds, serves its history to
 //! members read-only, also once the hub has stopped, answers no other
 //! server about it, and deletes it once its log turns copies off; against
-//! real servers on real PostgreSQL (COMVOIP_TEST_DATABASE_URL).
+//! real servers on real PostgreSQL (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 

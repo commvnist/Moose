@@ -28,7 +28,7 @@ to open another link or switch to another server you have an account on.
 The app signs in with a password (OPAQUE: the server never learns it).
 Passkeys in an Android app need each server to publish a Digital Asset
 Links file naming the app and the server to accept the app's origin, so
-the packaged build (`VITE_COMVOIP_PACKAGED=1`) doesn't offer them yet.
+the packaged build (`VITE_MOOSE_PACKAGED=1`) doesn't offer them yet.
 
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.

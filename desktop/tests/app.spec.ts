@@ -56,8 +56,8 @@ function setupLink(db = DB, domain = "localhost", origin = ORIGIN): string {
   const out = execFileSync("../target/debug/comvoipd", ["claim-link"], {
     env: {
       ...process.env,
-      COMVOIP_DATABASE_URL: `${process.env.COMVOIP_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`,
-      COMVOIP_DOMAIN: domain,
+      MOOSE_DATABASE_URL: `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`,
+      MOOSE_DOMAIN: domain,
     },
   }).toString();
   const token = out.match(/claim#(\S+)/)?.[1];

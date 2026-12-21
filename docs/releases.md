@@ -60,7 +60,7 @@ To check a running server against a release, compare the files inside
 its image:
 
 ```sh
-id=$(docker create "$COMVOIP_IMAGE")
+id=$(docker create "$MOOSE_IMAGE")
 docker cp "$id:/usr/local/bin/comvoipd" - | tar -xO | sha256sum
 docker rm "$id"
 ```
@@ -71,7 +71,7 @@ the web app the image serves against the release's:
 ```sh
 mkdir web-release web-image
 tar -xzf comvoip-web.tar.gz -C web-release
-id=$(docker create "$COMVOIP_IMAGE")
+id=$(docker create "$MOOSE_IMAGE")
 docker cp "$id:/usr/share/comvoip/web/." web-image
 docker rm "$id"
 diff -r web-release web-image && echo "The same web app."

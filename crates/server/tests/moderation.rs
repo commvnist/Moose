@@ -1,7 +1,7 @@
 //! Moderation on the server: slow mode, the verification wait counted
 //! from when this server stored a join, and reports to moderators.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says.
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says.
 
 mod common;
 

@@ -1,6 +1,6 @@
 //! The gateway end to end, against a real PostgreSQL.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL to a server URL whose user may create
+//! Set MOOSE_TEST_DATABASE_URL to a server URL whose user may create
 //! databases (`eval "$(scripts/test-db.sh)"` starts one). Each test makes
 //! its own `comvoip_test_*` database and leaves it in place; drop those
 //! databases when done.
@@ -634,7 +634,7 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
         .execute(&server.pool)
         .await
         .unwrap();
-    let admin = PgPool::connect(&std::env::var("COMVOIP_TEST_DATABASE_URL").unwrap())
+    let admin = PgPool::connect(&std::env::var("MOOSE_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
     let cut = {
@@ -672,7 +672,7 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
     .unwrap();
     let pool = comvoip_server::db::connect(&format!(
         "{}/{database}",
-        std::env::var("COMVOIP_TEST_DATABASE_URL")
+        std::env::var("MOOSE_TEST_DATABASE_URL")
             .unwrap()
             .rsplit_once('/')
             .unwrap()

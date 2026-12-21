@@ -66,8 +66,8 @@ pub async fn fresh_database() -> PgPool {
 
 /// The URL of a new database without a schema.
 pub async fn empty_database() -> String {
-    let admin_url = std::env::var("COMVOIP_TEST_DATABASE_URL")
-        .expect("set COMVOIP_TEST_DATABASE_URL to a PostgreSQL URL that may create databases (scripts/test-db.sh)");
+    let admin_url = std::env::var("MOOSE_TEST_DATABASE_URL")
+        .expect("set MOOSE_TEST_DATABASE_URL to a PostgreSQL URL that may create databases (scripts/test-db.sh)");
     let admin = PgPool::connect(&admin_url)
         .await
         .expect("connect to the test database server");
@@ -81,7 +81,7 @@ pub async fn empty_database() -> String {
         .unwrap();
     match admin_url.rsplit_once('/') {
         Some((base, _)) => format!("{base}/{name}"),
-        None => panic!("COMVOIP_TEST_DATABASE_URL needs a database path"),
+        None => panic!("MOOSE_TEST_DATABASE_URL needs a database path"),
     }
 }
 
@@ -136,9 +136,9 @@ impl TestServer {
         mut go: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         let mut config = Config::from_lookup(|name| match name {
-            "COMVOIP_DOMAIN" => Some(DOMAIN.into()),
-            "COMVOIP_DATABASE_URL" => Some("unused".into()),
-            "COMVOIP_LISTEN" => Some("127.0.0.1:0".into()),
+            "MOOSE_DOMAIN" => Some(DOMAIN.into()),
+            "MOOSE_DATABASE_URL" => Some("unused".into()),
+            "MOOSE_LISTEN" => Some("127.0.0.1:0".into()),
             _ => None,
         })
         .unwrap();
@@ -174,8 +174,8 @@ impl TestServer {
     /// or says why it refused to.
     pub async fn try_start(configure: impl FnOnce(&mut Config)) -> Result<(), String> {
         let mut config = Config::from_lookup(|name| match name {
-            "COMVOIP_DOMAIN" => Some(DOMAIN.into()),
-            "COMVOIP_DATABASE_URL" => Some("unused".into()),
+            "MOOSE_DOMAIN" => Some(DOMAIN.into()),
+            "MOOSE_DATABASE_URL" => Some("unused".into()),
             _ => None,
         })
         .unwrap();

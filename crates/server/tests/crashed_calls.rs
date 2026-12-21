@@ -2,8 +2,8 @@
 //! rooms in Valkey as a deployed one does: who it no longer carries leaves
 //! the call shown, and whoever it carries never does.
 //!
-//! Set COMVOIP_TEST_LIVEKIT to a `livekit-server` binary (1.13) and
-//! COMVOIP_TEST_VALKEY_URL to a Valkey, whose database 9 the test empties
+//! Set MOOSE_TEST_LIVEKIT to a `livekit-server` binary (1.13) and
+//! MOOSE_TEST_VALKEY_URL to a Valkey, whose database 9 the test empties
 //! and fills. One test, since LiveKits that share a Valkey share their
 //! rooms.
 
@@ -29,8 +29,8 @@ struct LiveKit {
 
 impl LiveKit {
     fn run(config: &std::path::Path) -> Child {
-        let binary = std::env::var("COMVOIP_TEST_LIVEKIT")
-            .expect("set COMVOIP_TEST_LIVEKIT to a livekit-server 1.13 binary");
+        let binary = std::env::var("MOOSE_TEST_LIVEKIT")
+            .expect("set MOOSE_TEST_LIVEKIT to a livekit-server 1.13 binary");
         Command::new(binary)
             .args(["--config", config.to_str().unwrap(), "--bind", "127.0.0.1"])
             .stdout(Stdio::null())
@@ -40,8 +40,8 @@ impl LiveKit {
     }
 
     async fn start(port: u16) -> Self {
-        let valkey = std::env::var("COMVOIP_TEST_VALKEY_URL")
-            .expect("set COMVOIP_TEST_VALKEY_URL to a Valkey the test may use");
+        let valkey = std::env::var("MOOSE_TEST_VALKEY_URL")
+            .expect("set MOOSE_TEST_VALKEY_URL to a Valkey the test may use");
         let client = redis::Client::open(format!("{}/9", valkey.trim_end_matches('/'))).unwrap();
         let mut database = client.get_multiplexed_async_connection().await.unwrap();
         let _: () = redis::cmd("FLUSHDB")

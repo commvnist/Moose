@@ -665,9 +665,9 @@ pub fn router(app: Arc<App>) -> Router {
 const BODY_IDLE: Duration = Duration::from_secs(30);
 
 /// What other servers may ask of this one: only relayed requests while
-/// both hub moves and replicas are off (`COMVOIP_HUB_MOVES`,
-/// `COMVOIP_REPLICAS`), and those only while relaying is on
-/// (`COMVOIP_RELAY`), so the other paths are unknown here; whether a copy
+/// both hub moves and replicas are off (`MOOSE_HUB_MOVES`,
+/// `MOOSE_REPLICAS`), and those only while relaying is on
+/// (`MOOSE_RELAY`), so the other paths are unknown here; whether a copy
 /// is ready for a move only while moves are on.
 fn peer_routes(config: &Config) -> Router<Arc<App>> {
     let relayed = if config.relay {

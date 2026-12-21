@@ -302,7 +302,7 @@ pub async fn keep_domain(
         if *stored != domain.to_string() {
             return Err(ServerError::Config(format!(
                 "this server is {stored}, and a server's name can't change, since accounts and \
-                 invite links carry it; set COMVOIP_DOMAIN back to {stored}"
+                 invite links carry it; set MOOSE_DOMAIN back to {stored}"
             )));
         }
         return Ok(());

@@ -1,8 +1,8 @@
 //! Two server processes serving one community through Valkey, against a
 //! real PostgreSQL and Valkey.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as for the other tests, and
-//! COMVOIP_TEST_VALKEY_URL to a Valkey (or Redis) the tests may publish
+//! Set MOOSE_TEST_DATABASE_URL as for the other tests, and
+//! MOOSE_TEST_VALKEY_URL to a Valkey (or Redis) the tests may publish
 //! on, such as `redis://127.0.0.1:6379`. Every key a test writes starts
 //! with its own database's name.
 
@@ -11,8 +11,8 @@ mod common;
 use common::*;
 
 fn valkey_url() -> String {
-    std::env::var("COMVOIP_TEST_VALKEY_URL")
-        .expect("set COMVOIP_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379")
+    std::env::var("MOOSE_TEST_VALKEY_URL")
+        .expect("set MOOSE_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379")
 }
 
 async fn shared(pool: PgPool) -> TestServer {

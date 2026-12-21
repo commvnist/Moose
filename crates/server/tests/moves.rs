@@ -1,7 +1,7 @@
 //! Moving a conversation to a member's home server: copied server to
 //! server as stored, served there once a member's signed move lands, and
 //! written no more at the old hub; against real servers on real
-//! PostgreSQL (COMVOIP_TEST_DATABASE_URL).
+//! PostgreSQL (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 

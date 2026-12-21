@@ -1,6 +1,6 @@
 //! Home inboxes end to end: posting signed items, the recipient reading
 //! and clearing them, contacts, settings and limits, against a real
-//! PostgreSQL (COMVOIP_TEST_DATABASE_URL, as for the gateway tests).
+//! PostgreSQL (MOOSE_TEST_DATABASE_URL, as for the gateway tests).
 
 mod common;
 
@@ -831,8 +831,8 @@ async fn any_page_may_ask_to_post_to_an_inbox() {
 
 #[tokio::test]
 async fn an_item_posted_through_one_process_tells_its_recipient_on_another() {
-    let url = std::env::var("COMVOIP_TEST_VALKEY_URL")
-        .expect("set COMVOIP_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379");
+    let url = std::env::var("MOOSE_TEST_VALKEY_URL")
+        .expect("set MOOSE_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379");
     let pool = fresh_database().await;
     let a = TestServer::start_configured(pool.clone(), |c| c.valkey_url = Some(url.clone())).await;
     let b = TestServer::start_configured(pool, |c| c.valkey_url = Some(url.clone())).await;

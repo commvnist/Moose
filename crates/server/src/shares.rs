@@ -305,7 +305,7 @@ impl Shares {
                 tracing::warn!(
                     used = held.all,
                     of = self.part(holder.member()),
-                    "files outside the community are refused: the media cap (COMVOIP_MEDIA_MAX_GB) has no room left for them beside what is kept for the community and its members"
+                    "files outside the community are refused: the media cap (MOOSE_MEDIA_MAX_GB) has no room left for them beside what is kept for the community and its members"
                 );
             } else {
                 tracing::warn!(
@@ -313,7 +313,7 @@ impl Shares {
                     holds = held.own,
                     used = held.all,
                     of = self.part(holder.member()),
-                    "files outside the community are refused for one holder, who has their share of what is left; raise COMVOIP_MEDIA_MAX_GB for more room"
+                    "files outside the community are refused for one holder, who has their share of what is left; raise MOOSE_MEDIA_MAX_GB for more room"
                 );
             }
         }
@@ -459,7 +459,7 @@ impl Shares {
                 used = all,
                 of,
                 days_left = left.as_secs().div_ceil(86_400),
-                "files in conversations fill more of the media cap than they may from this version on: three quarters, and nine sixteenths before those of people outside the community and copies from other servers are refused. They are still taken for the days left, and refused after that until they fit: raise COMVOIP_MEDIA_MAX_GB if the disk has room"
+                "files in conversations fill more of the media cap than they may from this version on: three quarters, and nine sixteenths before those of people outside the community and copies from other servers are refused. They are still taken for the days left, and refused after that until they fit: raise MOOSE_MEDIA_MAX_GB if the disk has room"
             );
         }
         Ok(())

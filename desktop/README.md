@@ -81,7 +81,7 @@ website's, so a copied folder opens nothing without it.
 ### Passkeys
 
 The app signs in with a password (OPAQUE: the server never learns it). It
-is built with `VITE_COMVOIP_PACKAGED=1`, which keeps the web app from
+is built with `VITE_MOOSE_PACKAGED=1`, which keeps the web app from
 offering passkeys. On macOS, system passkeys need each server's domain
 named in the signed app (Apple's associated domains), which a self-hosted
 server can't be; on Linux Electron has no passkey support; on Windows,
@@ -114,7 +114,7 @@ folder with people's data, and the keychain entry, after that
 
 ```sh
 cargo build -p comvoip-server
-COMVOIP_TEST_DATABASE_URL=postgres://… npm test
+MOOSE_TEST_DATABASE_URL=postgres://… npm test
 ```
 
 `npm test` checks which addresses run as the app, then drives the app with

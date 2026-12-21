@@ -1,5 +1,5 @@
 //! Conversations hosted beside the community: spaces, end to end against
-//! a real PostgreSQL (COMVOIP_TEST_DATABASE_URL, as for the gateway tests).
+//! a real PostgreSQL (MOOSE_TEST_DATABASE_URL, as for the gateway tests).
 
 mod common;
 

@@ -1,7 +1,7 @@
 //! Failover: a conversation whose hub is cut off fails over to a member's
 //! home that keeps a replica, and once the link is back the split settles
 //! by the shared rule at every server holding a copy; three real servers
-//! on real PostgreSQL (COMVOIP_TEST_DATABASE_URL), the hub reached through
+//! on real PostgreSQL (MOOSE_TEST_DATABASE_URL), the hub reached through
 //! a link the test cuts.
 
 mod common;

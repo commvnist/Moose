@@ -815,7 +815,7 @@ pub(crate) async fn opened_ready(
 }
 
 /// Whether an entry adds or widens a bot or makes or renews a webhook,
-/// which a server takes only with `COMVOIP_BOTS` on; removing either is
+/// which a server takes only with `MOOSE_BOTS` on; removing either is
 /// always taken.
 fn adds_bots(entry: &pb::Signed) -> bool {
     use comvoip_proto::v1::community_entry::Change;
@@ -835,7 +835,7 @@ fn adds_bots(entry: &pb::Signed) -> bool {
 fn bots_off() -> ApiError {
     ApiError::new(
         ErrorCode::NotPermitted,
-        "This server doesn't take bots or webhooks. Its owner can turn them on with: sudo moose set COMVOIP_BOTS=yes",
+        "This server doesn't take bots or webhooks. Its owner can turn them on with: sudo moose set MOOSE_BOTS=yes",
     )
 }
 

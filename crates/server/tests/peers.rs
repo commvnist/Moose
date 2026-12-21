@@ -1,6 +1,6 @@
 //! Requests between servers: signed with each sender's server key and
 //! answered only about spaces whose log names the sender, against real
-//! servers on real PostgreSQL (COMVOIP_TEST_DATABASE_URL).
+//! servers on real PostgreSQL (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 

@@ -2,7 +2,7 @@
 //! call and who hears of it, webhooks it signs, and devices taken out of a
 //! call when the log takes away their right.
 //!
-//! Set COMVOIP_TEST_LIVEKIT to a `livekit-server` binary (1.13); each test
+//! Set MOOSE_TEST_LIVEKIT to a `livekit-server` binary (1.13); each test
 //! starts its own on free local ports. A test participant connects only
 //! LiveKit's signalling WebSocket, which is enough for LiveKit to list it.
 
@@ -75,8 +75,8 @@ impl LiveKit {
     /// Starts LiveKit on `port`, posting webhooks to `server`, logging at
     /// the level the deployment uses.
     async fn start(port: u16, server: SocketAddr) -> Self {
-        let binary = std::env::var("COMVOIP_TEST_LIVEKIT").expect(
-            "set COMVOIP_TEST_LIVEKIT to a livekit-server 1.13 binary (from the livekit/livekit-server image)",
+        let binary = std::env::var("MOOSE_TEST_LIVEKIT").expect(
+            "set MOOSE_TEST_LIVEKIT to a livekit-server 1.13 binary (from the livekit/livekit-server image)",
         );
         let deployed = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/livekit.yaml"),

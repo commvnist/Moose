@@ -1,7 +1,7 @@
 //! Channel delivery end to end: real MLS groups from the shared core,
 //! ordered and forwarded by the server, against a real PostgreSQL.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says.
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says.
 
 mod common;
 
@@ -2354,7 +2354,7 @@ async fn the_server_refuses_to_start_with_a_file_limit_over_the_cap_or_an_unwrit
     })
     .await
     .unwrap_err();
-    assert!(over.contains("COMVOIP_MAX_FILE_MB (2000)"), "{over}");
+    assert!(over.contains("MOOSE_MAX_FILE_MB (2000)"), "{over}");
     // A limit that fits the cap unpadded starts, as it did before padding.
     TestServer::try_start(|c| {
         c.max_file_mb = 999;
@@ -2366,7 +2366,7 @@ async fn the_server_refuses_to_start_with_a_file_limit_over_the_cap_or_an_unwrit
         .await
         .unwrap_err();
     assert!(
-        missing.contains("COMVOIP_MEDIA_DIR (/nonexistent/media"),
+        missing.contains("MOOSE_MEDIA_DIR (/nonexistent/media"),
         "{missing}"
     );
 }

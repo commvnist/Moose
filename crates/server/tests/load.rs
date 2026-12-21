@@ -10,11 +10,11 @@
 //!
 //! The server runs in this process, so the clients' work shares its CPU:
 //! the figure is an upper bound for the server alone on the same host.
-//! COMVOIP_LOAD_DEVICES (default 1000), COMVOIP_LOAD_SENDERS (10),
-//! COMVOIP_LOAD_RATE (messages a second, all senders together; 10) and
-//! COMVOIP_LOAD_SECONDS (60) change the load. 10 messages a second is a
+//! MOOSE_LOAD_DEVICES (default 1000), MOOSE_LOAD_SENDERS (10),
+//! MOOSE_LOAD_RATE (messages a second, all senders together; 10) and
+//! MOOSE_LOAD_SECONDS (60) change the load. 10 messages a second is a
 //! busy channel in a 1,000-member community; 100 a second also passes on
-//! the reference host. Set COMVOIP_TEST_DATABASE_URL
+//! the reference host. Set MOOSE_TEST_DATABASE_URL
 //! as tests/gateway.rs says.
 
 mod common;
@@ -66,10 +66,10 @@ fn quantile(values: &[u64], share: f64) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a load test: run it on purpose, in release"]
 async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms() {
-    let devices = setting("COMVOIP_LOAD_DEVICES", 1000) as usize;
-    let senders = setting("COMVOIP_LOAD_SENDERS", 10) as usize;
-    let rate = setting("COMVOIP_LOAD_RATE", 10);
-    let seconds = setting("COMVOIP_LOAD_SECONDS", 60);
+    let devices = setting("MOOSE_LOAD_DEVICES", 1000) as usize;
+    let senders = setting("MOOSE_LOAD_SENDERS", 10) as usize;
+    let rate = setting("MOOSE_LOAD_RATE", 10);
+    let seconds = setting("MOOSE_LOAD_SECONDS", 60);
     assert!(senders <= devices && rate > 0);
 
     // Setup: a community with one channel, and `devices` members who each

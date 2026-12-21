@@ -9,7 +9,7 @@ decision-makers: Nick (project owner)
 ## Status and changes
 
 - 2026-12-15: drafted; status proposed until the plan's review and the branch review pass. The owner asked for the build ("Want me to start building this after the current work?" answered "If you can do it in parallel with other agents. Then do so", 2026-12-15).
-- 2026-12-16: accepted; both reviews passed, the build merged to main (pull request #21) and ships in 0.3.0 with `COMVOIP_BOTS` off by default.
+- 2026-12-16: accepted; both reviews passed, the build merged to main (pull request #21) and ships in 0.3.0 with `MOOSE_BOTS` off by default.
 
 ## Context and Problem Statement
 
@@ -53,7 +53,7 @@ Option 1 for bots; webhooks are log objects whose posts a bot or a member's app 
 6. **Posts are queued in plaintext until encrypted.** The sender gives plaintext; the server keeps it at most 24 hours, deletes it in the same transaction that stores the encrypted message, and hands each post to one relayer at a time (a 60-second claim). The relayer is the named bot, else any member's app that may send in the channel. The message carries a `webhook` marker; apps label it with the webhook's name and show who relayed it.
 7. **Commands are sealed to the bot.** A `/name args` typed where a bot that lists `name` can read is sent as an MLS message whose text holds only a `Command` sealed to the bot's command key, binding the channel and the sender inside the box. Other members see that a command was used for that bot, not which or its arguments.
 8. **Outgoing events are the bot's.** The SDK delivers decrypted messages to the bot's code; its runner can forward each to a URL the owner sets, signed with HMAC-SHA256, from the owner's machine.
-9. **Staged behind a switch.** Servers refuse `AddBot`, `EditBot`, `CreateWebhook` and `RotateWebhook` and the hook endpoint unless the operator sets `COMVOIP_BOTS=true` (default `false` in the first release), so apps that cannot replay them are not stopped by a community adding a bot. `RemoveBot` and `DeleteWebhook` stay accepted, so bots and webhooks added while it was on can always be removed. A later release turns it on by default.
+9. **Staged behind a switch.** Servers refuse `AddBot`, `EditBot`, `CreateWebhook` and `RotateWebhook` and the hook endpoint unless the operator sets `MOOSE_BOTS=true` (default `false` in the first release), so apps that cannot replay them are not stopped by a community adding a bot. `RemoveBot` and `DeleteWebhook` stay accepted, so bots and webhooks added while it was on can always be removed. A later release turns it on by default.
 10. **Limits:** the server rate-limits each bot's sends and each webhook's posts, and caps each webhook's queue. The audit view lists every bot and webhook entry with its author and time, from the signed log.
 
 ### Consequences
