@@ -21,6 +21,10 @@ doesn't exist.
 - **The rule against links reads the address a link really opens.**
 - **A moderator's sign of activity counts only up to now,** in the warning
   about missing moderators and the pause that follows it.
+- **An app no longer takes a server's honest refusal for hiding changes.**
+  Where a server refused a change by its own rules or settings, the app
+  could warn that the server may be hiding changes, and stop sending.
+  Servers need this version too, for the apps that aren't updated yet.
 
 ## [0.8.0] - 2026-12-21
 

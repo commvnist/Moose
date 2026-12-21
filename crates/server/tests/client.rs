@@ -625,9 +625,12 @@ impl Peer {
                             .is_none_or(|n| self.double.relays <= n)
                     {
                         let code = self.double.relay_code.unwrap_or(ErrorCode::NotPermitted);
-                        self.engine
-                            .receive(&refuse(code).encode_to_vec(), self.clock())
-                            .unwrap();
+                        let now = self.clock();
+                        let engine = match decoded.space {
+                            0 => &mut self.engine,
+                            space => self.in_space(space),
+                        };
+                        engine.receive(&refuse(code).encode_to_vec(), now).unwrap();
                         continue;
                     }
                 }
@@ -2705,6 +2708,61 @@ async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending(
     bob_peer.send(general, "and here").await;
 }
 
+/// Entries that replay, but which an honest server refuses by rules of its
+/// own, or as the member who passes them on can't vouch for them.
+#[tokio::test]
+async fn a_member_passing_on_what_only_the_server_refuses_stops_no_one() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let kick_bob = Change::Kick(pb::Kick {
+        member: bob_peer.engine.identity().to_vec(),
+        ..Default::default()
+    });
+    let hook = create_webhook(general, b"token");
+    // An older server refuses the webhook for good, not for now.
+    for (case, change, older) in [
+        ("bots are off", hook.clone(), false),
+        ("bots are off, on an older server", hook, true),
+        ("removes who passes it on", kick_bob, false),
+    ] {
+        println!("{case}");
+        bob_peer.double.refuse_relays = older;
+        bob_peer.double.relays = 0;
+        let c = bob_peer.engine.community().unwrap();
+        let (at, before) = (c.head_sequence + 1, Some(c.head_hash));
+        let entry = sign_entry(&owner.identity, at, before, now_ms() / 1000, change);
+        meddler.pass_on(&mut bob_peer, general, entry).await;
+        assert!(bob_peer.double.relays >= 1, "never offered it");
+        let settled = |e: &Event| {
+            matches!(
+                e,
+                Event::Notice(Notice::InvalidState { .. } | Notice::HidingChanges)
+            )
+        };
+        let told = bob_peer.until(settled).await;
+        assert!(
+            matches!(told, Event::Notice(Notice::InvalidState { .. })),
+            "{told:?}"
+        );
+        bob_peer.send(general, case).await;
+    }
+
+    // A server that refuses someone else's removal is still caught.
+    let kick = Change::Kick(pb::Kick {
+        member: meddler.id.to_vec(),
+        ..Default::default()
+    });
+    bob_peer.double.refuse_relays = true;
+    bob_peer.double.relays = 0;
+    let c = bob_peer.engine.community().unwrap();
+    let (at, before) = (c.head_sequence + 1, Some(c.head_hash));
+    let kick = sign_entry(&owner.identity, at, before, now_ms() / 1000, kick);
+    meddler.pass_on(&mut bob_peer, general, kick).await;
+    let hiding = |e: &Event| *e == Event::Notice(Notice::HidingChanges);
+    bob_peer.until(hiding).await;
+}
+
 #[tokio::test]
 async fn a_failed_fetch_still_asks_the_sender() {
     let (_server, _bob, mut owner_peer, mut bob_peer, general) = hidden_from_bob().await;
@@ -4029,6 +4087,48 @@ impl Meddler {
         assert!(self.group.is_some(), "never added");
     }
 
+    /// Names `entry` in a text, and hands it over until `to`'s app gives it
+    /// to the server.
+    async fn pass_on(&mut self, to: &mut Peer, channel: u64, entry: Signed) {
+        self.follow(channel).await;
+        let group = self.group.as_mut().unwrap();
+        group.carry(channel, group.start(), group.start(), vec![]);
+        let text = pb::content::Kind::Text(pb::Text {
+            body: "see this".into(),
+            ..Default::default()
+        });
+        let delivery = pb::content::Kind::EntriesDelivery(pb::EntriesDelivery {
+            entries: vec![entry.clone()],
+        });
+        self.say(channel, text, Some(entry)).await;
+        for _ in 0..40 {
+            to.run_for(Duration::from_millis(500)).await;
+            if to.double.relays > 0 {
+                return;
+            }
+            self.say(channel, delivery.clone(), None).await;
+        }
+        panic!("never given back");
+    }
+
+    async fn say(&mut self, channel: u64, kind: pb::content::Kind, head: Option<Signed>) {
+        let group = self.group.as_ref().unwrap();
+        let control = !matches!(kind, pb::content::Kind::Text(_));
+        let content = pb::Content { kind: Some(kind) };
+        let sealed = self
+            .device
+            .seal_in(group, channel, content, head, now_ms() / 1000);
+        let send = pb::SendMessage {
+            channel,
+            epoch: group.epoch(),
+            envelope: sealed.unwrap(),
+            send_id: Person::new().id().to_vec()[..16].to_vec(),
+            control,
+            ..Default::default()
+        };
+        self.raw.request(Request::SendMessage(send)).await.unwrap();
+    }
+
     async fn claim(&mut self, device: PublicKey) -> Vec<u8> {
         let ask = pb::ClaimKeyPackage {
             device_key: device.to_vec(),
@@ -5348,6 +5448,93 @@ async fn a_conversation_reopened_right_after_its_founding_still_invites_its_peop
         "{:?}",
         owner_peer.space_events
     );
+}
+
+/// Bob names `change`, which the server refuses, in the group: the owner
+/// goes on sending. An `older` server answers for good where this one says
+/// to wait.
+async fn passed_on_in_a_group(older: bool, change: impl Fn(&Community, u64) -> Change) {
+    let bob = Person::new();
+    let (server, owner, mut owner_peer, _, mut bob_peer, space, chat) =
+        group_conversation_with(&bob).await;
+    owner_peer.double.refuse_relays = older;
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    admin.open_space(space).await.unwrap();
+    let everyone = moose_core::community::EVERYONE;
+    let held = owner_peer.in_space(space).community().unwrap().roles[&everyone].permissions;
+    let naming = Change::EditRole(pb::EditRole {
+        role: everyone,
+        permissions: Some((held | moose_core::permissions::Permissions::MANAGE_SERVER).0),
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, naming).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+
+    let c = bob_peer.in_space(space).community().unwrap().clone();
+    let odd = sign_entry(
+        &bob.identity,
+        c.head_sequence + 1,
+        Some(c.head_hash),
+        now_ms() / 1000,
+        change(&c, space),
+    );
+    let event = pb::event::Event::EntryAppended(odd);
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        space,
+    };
+    let now = bob_peer.clock();
+    let bobs = bob_peer.in_space(space);
+    bobs.receive(&frame.encode_to_vec(), now).unwrap();
+    bobs.send_text(chat, "hello", now);
+    let settled = |e: &Event| {
+        matches!(
+            e,
+            Event::Notice(Notice::InvalidState { .. } | Notice::HidingChanges)
+        )
+    };
+    let told = alongside(&mut bob_peer, owner_peer.until_in(space, settled)).await;
+    assert!(
+        matches!(told, Event::Notice(Notice::InvalidState { .. })),
+        "{told:?}"
+    );
+    let now = owner_peer.clock();
+    owner_peer
+        .in_space(space)
+        .send_text(chat, "still here", now);
+    alongside(&mut owner_peer, bob_peer.text_in(space, chat, "still here")).await;
+}
+
+/// Everyone in a group may name it, by a permission that in a community
+/// also covers how long messages are kept.
+#[tokio::test]
+async fn a_group_member_passing_on_a_setting_the_server_refuses_stops_no_one() {
+    let setting = |_: &Community, _| {
+        Change::SetCommunity(pb::SetCommunity {
+            retention_days: Some(1),
+            ..Default::default()
+        })
+    };
+    passed_on_in_a_group(false, setting).await;
+}
+
+/// Everyone in a group may move it, and its server decides where to.
+#[tokio::test]
+async fn a_group_member_passing_on_a_move_the_server_refuses_stops_no_one() {
+    let stay = |c: &Community, space| {
+        Change::HubMove(pb::HubMove {
+            space,
+            to_domain: DOMAIN.into(),
+            reason: pb::MoveReason::Manual as i32,
+            base_sequence: c.head_sequence,
+            reachability: vec![],
+        })
+    };
+    for older in [false, true] {
+        passed_on_in_a_group(older, stay).await;
+    }
 }
 
 // -- Calls ----------------------------------------------------------------------

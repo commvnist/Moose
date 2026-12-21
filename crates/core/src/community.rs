@@ -994,6 +994,20 @@ impl Community {
         })
     }
 
+    /// Checks an entry another member made and `voucher` passes on, as a
+    /// server judges it before it takes it. Limits on moderation settings
+    /// bind entries made now; one passed on was taken by its rules when
+    /// made, and replay skips what breaks them. Replay takes a
+    /// conversation's settings, though, and an author may vouch for a
+    /// backdated entry of their own, so there [`Community::check_new`]
+    /// applies too.
+    pub fn check_relayed(&self, signed: &Signed, voucher: &PublicKey) -> Result<(), EntryError> {
+        if self.is_conversation() {
+            self.check_new(signed)?;
+        }
+        self.check_vouched(signed, voucher)
+    }
+
     /// Whether `who` may let people in as `change` does, by rules the
     /// replay doesn't know. They bind an entry where it is made (by the
     /// server taking it, and the app before signing it): an app or server
@@ -2583,6 +2597,21 @@ fn verify_head(
             .map_err(|_| EntryError::Malformed)?,
         created_at: a.created_at,
     })
+}
+
+/// Whether an entry adds or widens a bot or makes or renews a webhook,
+/// which a server takes only with `MOOSE_BOTS` on; removing either is
+/// always taken.
+pub fn adds_bots(entry: &pb::CommunityEntry) -> bool {
+    matches!(
+        entry.change,
+        Some(
+            PbChange::AddBot(_)
+                | PbChange::EditBot(_)
+                | PbChange::CreateWebhook(_)
+                | PbChange::RotateWebhook(_)
+        )
+    )
 }
 
 /// Two entries signed by one author over the same predecessor prove that

@@ -197,17 +197,21 @@ impl MemberChain {
     /// Applies each of `part`'s entries that comes next in the chain and
     /// is not past the heard head; an entry that does not decode, is out
     /// of place or is past the head is skipped, and the part stops at the
-    /// first that does not replay.
+    /// first that does not replay, or that its author wasn't entitled to by
+    /// the rules for entries passed on. A server takes such an entry where
+    /// a member with the power vouches for it; a client vouches for what
+    /// others name without asking its member, so it never does for these.
     pub fn extend<'e>(&mut self, heard: &Heard, part: impl IntoIterator<Item = &'e Signed>) {
         for entry in part {
-            let Ok((opened, _)) = crate::community::open_entry(entry) else {
+            let Ok((opened, author)) = crate::community::open_entry(entry) else {
                 continue;
             };
             if opened.sequence != self.filled.head_sequence + 1 || opened.sequence > heard.sequence
             {
                 continue;
             }
-            if self.filled.apply(entry).is_err() {
+            let refused = self.filled.check_relayed(entry, &author).is_err();
+            if refused || self.filled.apply(entry).is_err() {
                 break;
             }
             self.entries.push(entry.clone());

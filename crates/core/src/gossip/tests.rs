@@ -324,6 +324,37 @@ fn a_member_chain_that_stops_short_of_the_heard_head_appends_none_of_it() {
     assert!(caught.appended.is_empty() && caught.resubmit.is_empty());
 }
 
+/// Every server refuses such an entry when another member passes it on, so
+/// the client neither gives it back nor takes the refusal for a hidden
+/// change.
+#[test]
+fn a_member_passing_on_what_every_server_refuses_is_not_followed() {
+    let (owner, bob, mut log) = moderators();
+    let alice = Person::new();
+    log.admit(&owner, &alice);
+    let until = log.time + 1000;
+    log.by(
+        &owner,
+        Change::Timeout(pb::Timeout {
+            member: bob.id().to_vec(),
+            until,
+            ..Default::default()
+        }),
+    );
+    let kick = log.next(
+        &bob,
+        Change::Kick(pb::Kick {
+            member: alice.id().to_vec(),
+            ..Default::default()
+        }),
+    );
+    let heard = Heard::gossiped(&kick).unwrap();
+    let from_member = std::slice::from_ref(&kick);
+    let caught = catch_up(&log.state, &heard, &[], from_member);
+    assert_eq!(caught.outcome, Outcome::Unreached);
+    assert!(caught.resubmit.is_empty());
+}
+
 // -- Attestation clocks -----------------------------------------------------------
 
 #[test]

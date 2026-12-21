@@ -36,10 +36,10 @@ use crate::log_allowance::{LogAllowance, Over, Whose};
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
 const BAN_PREFIX_DAYS: i32 = 30;
-/// How long an entry given back that lists another member's device is
-/// refused unread, and how many of those are kept.
-const REFUSED_LISTING_SECONDS: u64 = 60;
-const REFUSED_LISTINGS: usize = 1024;
+/// How long an entry given back that this server refuses by rules of its
+/// own is refused unread, and how many of those are kept.
+const PUT_OFF_SECONDS: u64 = 60;
+const PUT_OFF: usize = 1024;
 /// Days a conversation that moved away keeps what it stored here.
 pub const MOVED_KEPT_DAYS: i32 = 7;
 const CLAIM_TOKEN: &str = "claim_token_sha256";
@@ -272,10 +272,10 @@ pub struct CommunityService {
     /// What each person may still write to this log. Changed only under
     /// the state's write lock.
     allowance: std::sync::Mutex<LogAllowance>,
-    /// Entries given back that [`Self::check_listing`] refused, by their
-    /// hash, each with the time it is next looked at: every app that holds
-    /// one offers it each second.
-    refused_listings: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
+    /// Entries given back that [`Self::check_listing`] or [`Self::put_off`]
+    /// refused, by their hash, each with the time it is next looked at:
+    /// every app that holds one offers it each second.
+    refused_lately: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
 }
 
 /// The access a hub holds members to while the losing side of a failover's
@@ -487,7 +487,7 @@ impl CommunityService {
             lost_side: std::sync::RwLock::new(lost_side),
             stored_at: Default::default(),
             allowance: std::sync::Mutex::new(allowance),
-            refused_listings: Default::default(),
+            refused_lately: Default::default(),
             held: std::sync::RwLock::new(held),
         })
     }
@@ -2021,7 +2021,11 @@ impl CommunityService {
                 .map_err(|e| Failure::from(refused(&e)))?;
         }
         if self.held_out(&signer) {
-            return Err(ApiError::not_a_member().into());
+            return Err(match relay {
+                Some(_) => self.put_off(signed, now).await,
+                None => ApiError::not_a_member(),
+            }
+            .into());
         }
         let hash = community::entry_hash(signed);
         let accepted = pb::EntryAccepted {
@@ -2099,22 +2103,15 @@ impl CommunityService {
         if let (true, Some(Change::Join(join)), Some(ip)) = (own, &entry.change, ip) {
             self.check_ban_prefix(c, join, ip).await?;
         }
-        // Limits on moderation settings bind entries made now; a relayed
-        // entry was taken by its rules when made, and replay skips what
-        // breaks them. Replay takes a conversation's settings, though, and
-        // an author may vouch for a backdated entry of their own, so there
-        // a relayed entry is checked too.
-        if own || c.is_conversation() {
+        let by_rules = if own {
             c.check_new(signed)
-                .map_err(|e| Failure::from(refused(&e)))?;
-        }
-        if let (false, Some(voucher)) = (
-            own,
-            relay.and_then(|r| PublicKey::from_bytes(&r.attester).ok()),
-        ) {
-            c.check_vouched(signed, &voucher)
-                .map_err(|e| Failure::from(refused(&e)))?;
-        }
+        } else if let Some(voucher) = relay.and_then(|r| PublicKey::from_bytes(&r.attester).ok()) {
+            c.check_relayed(signed, &voucher)
+        } else {
+            // Vouched for by nobody: refused below.
+            Ok(())
+        };
+        by_rules.map_err(|e| Failure::from(refused(&e)))?;
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
@@ -2193,11 +2190,41 @@ impl CommunityService {
         }
     }
 
-    /// Whether [`Self::check_listing`] refused the entry with `hash` within
-    /// the last [`REFUSED_LISTING_SECONDS`].
-    fn refused_lately(&self, hash: &[u8; 32], now: u64) -> bool {
-        let refused = self.refused_listings.lock().expect("listings lock");
+    /// Whether the entry with `hash`, given back, was refused by a rule of
+    /// this server's own within the last [`PUT_OFF_SECONDS`].
+    pub fn refused_lately(&self, hash: &[u8; 32], now: u64) -> bool {
+        let refused = self.refused_lately.lock().expect("refused lock");
         refused.get(hash).is_some_and(|until| *until > now)
+    }
+
+    fn remember_refused(&self, hash: [u8; 32], now: u64) {
+        let mut refused = self.refused_lately.lock().expect("refused lock");
+        refused.retain(|_, until| *until > now);
+        if refused.len() < PUT_OFF {
+            refused.entry(hash).or_insert(now + PUT_OFF_SECONDS);
+        }
+    }
+
+    /// The refusal of `signed`, an entry given back that replays but breaks
+    /// a rule of this server's own (its settings, where and how often a
+    /// conversation moves, who it holds out), which no app can know. Any
+    /// member can have others' apps give such an entry back, and apps of
+    /// 0.8.0 take any other refusal for a server hiding changes, and stop
+    /// sending; told to slow down they carry on. Once the log holds another
+    /// entry in its place, they are told so, and follow the log.
+    pub async fn put_off(&self, signed: &Signed, now: u64) -> ApiError {
+        let Ok((entry, _)) = community::open_entry(signed) else {
+            return ApiError::malformed();
+        };
+        let head = self.inspect(|c| c.head_sequence).await;
+        if let Some(head) = head.filter(|head| entry.sequence <= *head) {
+            return refused(&EntryError::WrongSequence { expected: head + 1 });
+        }
+        self.remember_refused(community::entry_hash(signed), now);
+        ApiError::new(
+            ErrorCode::RateLimited,
+            "This server doesn't take this change. Try again later.",
+        )
     }
 
     /// Refuses an entry with `effect`, taking `c` to `next`, that lists
@@ -2278,11 +2305,7 @@ impl CommunityService {
                 )
                 .into());
             };
-            let mut refused = self.refused_listings.lock().expect("listings lock");
-            refused.retain(|_, until| *until > now);
-            if refused.len() < REFUSED_LISTINGS {
-                refused.insert(hash, now + REFUSED_LISTING_SECONDS);
-            }
+            self.remember_refused(hash, now);
             return Err(listing_waits().into());
         }
         Ok(())

@@ -22,6 +22,7 @@ use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::random_bytes;
 use crate::spaces::Lookup;
 use moose_core::address::Host;
+use moose_core::community::{adds_bots, entry_hash, open_entry};
 use moose_core::keys::PublicKey;
 use moose_core::wait;
 
@@ -814,24 +815,6 @@ pub(crate) async fn opened_ready(
     }
 }
 
-/// Whether an entry adds or widens a bot or makes or renews a webhook,
-/// which a server takes only with `MOOSE_BOTS` on; removing either is
-/// always taken.
-fn adds_bots(entry: &pb::Signed) -> bool {
-    use moose_proto::v1::community_entry::Change;
-    moose_proto::v1::CommunityEntry::decode(entry.body.as_slice()).is_ok_and(|e| {
-        matches!(
-            e.change,
-            Some(
-                Change::AddBot(_)
-                    | Change::EditBot(_)
-                    | Change::CreateWebhook(_)
-                    | Change::RotateWebhook(_)
-            )
-        )
-    })
-}
-
 fn bots_off() -> ApiError {
     ApiError::new(
         ErrorCode::NotPermitted,
@@ -1598,20 +1581,34 @@ async fn handle(
             let Some(entry) = s.entry else {
                 return to.error(id, &ApiError::malformed(), "no entry");
             };
+            // A change given back that this server's own rules refuse waits
+            // (CommunityService::put_off).
+            let given_back = s.relay.is_some();
+            let refuse = async |f: Failure| match f {
+                Failure::Refused(why) if given_back => {
+                    let waits = community.put_off(&entry, now_seconds()).await;
+                    to.error(id, &waits, &why.message)
+                }
+                f => to.failure(id, f),
+            };
+            if given_back && community.refused_lately(&entry_hash(&entry), now_seconds()) {
+                let waits = community.put_off(&entry, now_seconds()).await;
+                return to.error(id, &waits, "refused lately");
+            }
             if community.space() != 0 && crate::failover::failover_move(&entry).is_some() {
                 // Taken at a replica of a conversation whose hub is out
                 // of reach, not at its hub.
                 return match crate::failover::take(app, community, &session.identity, &entry).await
                 {
                     Ok(accepted) => to.reply(id, Reply::EntryAccepted(accepted)),
-                    Err(f) => to.failure(id, f),
+                    Err(f) => refuse(f).await,
                 };
             }
-            if !app.config.bots && adds_bots(&entry) {
-                return to.error(id, &bots_off(), "bots off");
+            if !app.config.bots && open_entry(&entry).is_ok_and(|(e, _)| adds_bots(&e)) {
+                return refuse(bots_off().into()).await;
             }
             if let Err(f) = crate::moves::check_ready(app, community, &entry).await {
-                return to.failure(id, f);
+                return refuse(f).await;
             }
             let was_member = community.is_member(&session.identity).await;
             let result = community

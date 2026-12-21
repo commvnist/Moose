@@ -342,6 +342,35 @@ async fn a_banned_persons_invite_lets_nobody_in_even_dated_back_and_vouched_for(
     );
 }
 
+/// Apps of 0.8.0 take any other refusal of a change given back for a server
+/// hiding changes, and stop sending.
+#[tokio::test]
+async fn a_change_given_back_that_this_servers_settings_refuse_is_put_off_until_the_log_goes_on() {
+    let (_server, owner, mut client) = founded().await;
+    let founding = client.entries().await.unwrap().remove(0);
+    let root = entry_hash(&founding).to_vec();
+    let hook = Change::CreateWebhook(pb::CreateWebhook {
+        channel: 1,
+        name: "CI".into(),
+        token_hash: vec![7; 32],
+        relay_bot: vec![],
+    });
+    let entry = client.entry(&owner.identity, hook).await;
+    let sequence = client.head().await.sequence + 1;
+    let relay = vouch(&owner, &root, sequence, &entry_hash(&entry));
+    for _ in 0..2 {
+        let err = client.relay(entry.clone(), relay.clone()).await;
+        assert_eq!(code(&err.unwrap_err()), ErrorCode::RateLimited);
+    }
+    let err = client.submit(entry.clone()).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+
+    let next = client.entry(&owner.identity, invite(b"next")).await;
+    client.submit(next).await.unwrap();
+    let err = client.relay(entry, relay).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleHead);
+}
+
 #[tokio::test]
 async fn a_member_attests_only_a_head_this_server_holds() {
     let (server, owner, mut owner_client) = founded().await;

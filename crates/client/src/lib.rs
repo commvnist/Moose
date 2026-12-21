@@ -4116,7 +4116,8 @@ impl Engine {
                 match r.result {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
-                            && !matches!(pending, Pending::Auth) =>
+                            && !matches!(pending, Pending::Auth)
+                            && !self.refusal_stands(&request) =>
                     {
                         // Sent again once the server's allowance refills; an
                         // upload in parts waits longer each time no place is
