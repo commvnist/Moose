@@ -103,7 +103,7 @@ export function SearchDialog({
             const place = everywhere && hit.place !== hit.name && hit.place;
             const from = [hit.channelName && `#${hit.channelName}`, place].filter(Boolean).join(" · ");
             return (
-              <li key={`${hit.where}:${hit.channel}:${hit.id}`}>
+              <li key={hit.pending ? hit.pending.key : `${hit.where}:${hit.channel}:${hit.id}`}>
                 <button type="button" className="search-hit" onClick={() => onPick(hit)}>
                   <span className="meta">
                     <strong>{hit.relayed ?? hit.name}</strong>
@@ -112,6 +112,7 @@ export function SearchDialog({
                     <time className="muted" dateTime={new Date(hit.serverTime * 1000).toISOString()}>
                       {time(hit.serverTime)}
                     </time>
+                    {hit.pending && <small className="muted">{hit.pending.failed ? "Not sent" : "Sending…"}</small>}
                   </span>
                   {hit.text && <Marked text={hit.text} terms={marked} />}
                   {hit.files.map((name, i) => (
@@ -149,12 +150,12 @@ function status(result: SearchReply | null | undefined, everywhere: boolean): st
   const where = everywhere ? "in all your places" : "here";
   // Never ends a sentence: in some languages a time of day ends in a dot.
   const reach = since !== null && `${where} since ${time(since)}, as far back as this device keeps messages.`;
+  const found = capped ? `The newest ${hits.length} matches` : hits.length === 1 ? "1 match" : `${hits.length} matches`;
   return [
-    !reach
-      ? `This device keeps no messages ${where} yet.`
-      : hits.length === 0
-        ? `Nothing found ${reach}`
-        : `${capped ? `The newest ${hits.length} matches` : hits.length === 1 ? "1 match" : `${hits.length} matches`} ${reach}`,
+    hits.length === 0
+      ? reach ? `Nothing found ${reach}` : `This device keeps no messages ${where} yet.`
+      : // Only one's own messages still on their way, before any is kept.
+        reach ? `${found} ${reach}` : `${found} ${where}, among your messages still being sent.`,
     capped && hits.length >= MANY && "Add words to narrow it down.",
     partial && "Older messages are still being added to search, so some may be missing.",
     others && "Another of your devices may keep older ones.",

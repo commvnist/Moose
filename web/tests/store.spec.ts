@@ -411,6 +411,39 @@ const holdHistory = () =>
     };
   });
 
+test("search finds a message as soon as it is kept, before it is written, and once", async ({ tab }) => {
+  const page = await tab();
+  const found = await page.evaluate(
+    async ([place, held, held2, gone, holdHistory]) => {
+      await store.save({ an: "account" }, []);
+      const history = await store.openHistory(() => {});
+      await history.newest(place, 1);
+      const texts = async (query: string) =>
+        (await history.search([{ ...place, channels: [1] }], query, 50, () => true)).hits.map((h: { text: string }) => h.text);
+      // Kept and searched for at once, then each moment until it is in
+      // the index too.
+      const seen: string[][] = [];
+      history.keep(place, held);
+      for (let i = 0; i < 200; i++) seen.push(await texts("kettle"));
+      // Written nowhere while the history is held: found all the same,
+      // and not once dropped. (Nothing indexed holds the word, so the
+      // held history isn't read.)
+      await new Function(`return (${holdHistory})()`)();
+      history.keep(place, held2);
+      history.keep(place, gone);
+      const whileHeld = await texts("teapot");
+      history.drop(place, gone.channel, gone.id);
+      return { seen: [...new Set(seen.map((s) => JSON.stringify(s)))], whileHeld, dropped: await texts("teapot") };
+    },
+    [place, message(1, "kettle one"), message(2, "teapot two"), message(3, "teapot three"), holdHistory.toString()] as const,
+  );
+  expect(found).toEqual({
+    seen: [JSON.stringify(["kettle one"])],
+    whileHeld: ["teapot three", "teapot two"],
+    dropped: ["teapot two"],
+  });
+});
+
 test("a deletion written beside the account after its message takes it at the next start", async ({ tab }) => {
   const first = await tab();
   await first.evaluate(

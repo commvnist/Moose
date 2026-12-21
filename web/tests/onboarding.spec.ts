@@ -7077,6 +7077,25 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect(jump).toHaveCount(0);
   });
 
+  test("search finds every message one just sent, whether the server has it yet or not", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    const box = owner.getByRole("textbox", { name: "Message #general" });
+    // Sent faster than the server takes them, so most still wait their
+    // turn when search opens.
+    for (let i = 0; i < 45; i++) {
+      await box.fill(`kettle number ${i}`);
+      await box.press("Enter");
+    }
+    await expect(general(owner).getByText("kettle number 44", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "Search messages" }).click();
+    const search = owner.getByRole("dialog", { name: "Search Reading room" });
+    await search.getByRole("searchbox", { name: "Search messages" }).fill("kettle");
+    const status = search.getByRole("status");
+    await expect(status).not.toHaveText(/Searching…|Finds messages/, { timeout: 30_000 });
+    await expect(status).toHaveText(/^45 matches/, { timeout: 1 });
+    await search.getByRole("button", { name: "Close" }).click();
+  });
+
   test("a draft stays with its channel, and the keyboard moves between channels", async () => {
     await owner.getByRole("button", { name: "Create channel", exact: true }).click();
     await owner.getByLabel("Channel name").fill("notes");

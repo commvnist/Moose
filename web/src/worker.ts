@@ -176,6 +176,7 @@ import {
   type BlockedEntry,
 } from "./store";
 import { legible } from "./legible";
+import { matches, terms, words } from "./search";
 import { end, Saver, type Keep } from "./saver";
 import { passwordProblem } from "./password";
 import { noAnswer, refusalOf } from "./refusal";
@@ -2693,8 +2694,27 @@ function searchable(where: string, conversation: boolean) {
   const queued = JSON.parse(sessionIn(k)?.deletions_queued() || "[]") as [number, number][];
   const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));
   const entry = conversation ? saved?.conversations.find((e) => e.conversation === where) : undefined;
+  const channels = shown.map((c) => c.id);
   return {
-    place: { ...place, channels: shown.map((c) => c.id) },
+    place: { ...place, channels },
+    /// One's own messages on screen here that the server hasn't taken
+    /// yet, by the same words as kept ones (store.ts `messageWords`),
+    /// newest first.
+    pending: (wanted: string[]): SearchHit[] =>
+      k.screen.pending
+        .filter((p) => channels.includes(p.channel) && matches(wanted, [plain(p.text), ...p.files.map((f) => f.name)].flatMap(words)))
+        .map((p) => ({
+          where,
+          channel: p.channel,
+          id: 0,
+          sender: view?.me ?? "",
+          serverTime: p.at,
+          text: p.text,
+          title: p.title ?? "",
+          files: p.files.map((f) => f.name),
+          pending: { key: p.key, failed: p.failed },
+        }))
+        .reverse(),
     shows: (h: SearchHit) =>
       !deleting.has(`${h.channel}:${h.id}`) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
     named: (h: SearchHit): FoundMessage => {
@@ -2731,9 +2751,15 @@ async function search(where: string, conversation: boolean, everywhere: boolean,
     history.search(places, query, limit, (h) => !blocked().has(h.sender) && parts.get(h.where)!.shows(h)),
     history.oldest(places),
   ]);
+  // One's own messages still on their way are shown, so they are found
+  // too, ahead of what is kept.
+  const wanted = terms(query);
+  const own = [...parts.values()].flatMap((p) => p.pending(wanted));
+  const hits = [...own, ...result.hits];
   return {
     ...result,
-    hits: result.hits.map((h) => parts.get(h.where)!.named(h)),
+    hits: hits.slice(0, limit).map((h) => parts.get(h.where)!.named(h)),
+    capped: result.capped || hits.length > limit,
     since,
     others: devices(saved).some((d) => !d.current),
   };
