@@ -82,7 +82,20 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
       }
       if (!supported || Notification.permission !== "granted") return;
       if (document.visibilityState === "visible" && document.hasFocus()) return;
-      const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/icon-192.png" });
+      const look = { body: n.body, tag: n.tag, icon: "/icon-192.png" };
+      let shown: Notification;
+      try {
+        shown = new Notification(n.title, look);
+      } catch {
+        // Android's browsers let only the service worker show one, which
+        // also takes the click (sw/sw.js, notificationclick).
+        const shows = navigator.serviceWorker?.getRegistration("/");
+        const data = { place: n.place, conversation: n.conversation };
+        void shows?.then((r) => r?.showNotification(n.title, { ...look, data })).catch((e: unknown) => console.warn("moose: a notification wasn't shown:", e));
+        const close = () => void shows?.then((r) => r?.getNotifications({ tag: n.tag })).then((all) => all?.forEach((each) => each.close()));
+        shownHere.set(n.place, { message: n.message, close });
+        return;
+      }
       shownHere.set(n.place, { message: n.message, close: () => shown.close() });
       shown.onclick = () => {
         shown.close();

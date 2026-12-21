@@ -44,6 +44,7 @@ doesn't exist.
   it is opened, with what to do, instead of after the form is filled in.
 - "Mark as verified" can't be pressed after a scanned code that didn't
   match.
+- On Android, notifications show while the app is open in the background.
 
 ## [0.8.0] - 2026-12-21
 
