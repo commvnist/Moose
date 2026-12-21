@@ -50,7 +50,7 @@ with other services (single sign-on).
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org
 ```
 
 It checks that the name reaches this machine, starts the server with HTTPS,
@@ -280,7 +280,7 @@ made before 0.7.0: say `restored yes` then.
 4. On the new machine, with Docker installed:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s restore /root/20261219T101500Z
+curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s restore /root/20261219T101500Z
 ```
 
 People's apps carry on by themselves once DNS points at the new machine. The
@@ -392,7 +392,7 @@ both: `MOOSE_IMAGE` names the image, and `MOOSE_SOURCE` the release's
 `deploy` folder to take the stack's files from. To install a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.8.0/deploy/install.sh | sudo MOOSE_IMAGE=ghcr.io/commvnist/moose:v0.8.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.8.0/deploy sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/v0.8.0/deploy/install.sh | sudo MOOSE_IMAGE=ghcr.io/commvnist/moose:v0.8.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/Moose/v0.8.0/deploy sh -s chat.example.org
 ```
 
 The installer keeps `MOOSE_IMAGE` in `/opt/moose/.env`; it doesn't keep
@@ -400,7 +400,7 @@ The installer keeps `MOOSE_IMAGE` in `/opt/moose/.env`; it doesn't keep
 already installed, or to move to a later release, give both:
 
 ```sh
-sudo MOOSE_IMAGE=ghcr.io/commvnist/moose:v0.8.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.8.0/deploy moose update
+sudo MOOSE_IMAGE=ghcr.io/commvnist/moose:v0.8.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/Moose/v0.8.0/deploy moose update
 ```
 
 To follow `main` again, delete the `MOOSE_IMAGE` line from

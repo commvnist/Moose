@@ -87,7 +87,7 @@ and a domain name whose DNS record points at the server. Ports 80 and 443
 must be open, and TCP 7881 and UDP 7882 for calls. Then run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org
 ```
 
 The script checks that `chat.example.org` reaches this machine and that the
@@ -149,8 +149,8 @@ builds a debug Android APK as the `moose-android-debug` artifact of the
 The repository uses SHA-256 object names; Git 2.29 or later clones it:
 
 ```sh
-git clone https://github.com/commvnist/ComVOIP
-cd ComVOIP
+git clone https://github.com/commvnist/Moose
+cd Moose
 ```
 
 The names inside the protocol, and those of what is stored and signed,

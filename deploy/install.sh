@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs a Moose server, and looks after one.
 #
-#   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
+#   curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org
 #
 # That leaves this script in /opt/moose and the command `moose`, which
 # runs it: `sudo moose update`, say. `sudo sh /opt/moose/install.sh
@@ -39,7 +39,7 @@
 set -eu
 
 DIR="${MOOSE_DIR:-/opt/moose}"
-SOURCE="${MOOSE_SOURCE:-https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy}"
+SOURCE="${MOOSE_SOURCE:-https://raw.githubusercontent.com/commvnist/Moose/main/deploy}"
 NEXT="$DIR/next"
 GOOD="$DIR/good"
 LOG="$DIR/last.log"

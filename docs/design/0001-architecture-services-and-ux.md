@@ -53,7 +53,7 @@ Key examples (start, action, result). ⚠ marks the edge most likely to go wrong
 - **R12.** An invite set to expire in 24 hours fails after that with "This invite has expired. Ask for a new one."
 - **R13.** A banned member's devices leave every channel group; rejoining with the same identity fails with "You're banned from this server."
 - **R15.** Erin has never used Moose. She opens `https://b.example/invite#AbC123`, types "Erin", chooses a password (or picks a passkey instead), and is in "#general". `b.example` becomes her home server. ⚠ She picked a passkey but her browser's passkeys can't unlock a vault: she is asked for a password instead, still on the same screen.
-- **R16.** On a fresh VPS with Docker and DNS for `chat.example.org`, the self-hoster runs `curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org`. It prints `https://chat.example.org/claim#<token>`; opening it makes them the owner. ⚠ DNS not pointing at the host yet: the script says so and stops before starting anything.
+- **R16.** On a fresh VPS with Docker and DNS for `chat.example.org`, the self-hoster runs `curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org`. It prints `https://chat.example.org/claim#<token>`; opening it makes them the owner. ⚠ DNS not pointing at the host yet: the script says so and stops before starting anything.
 
 Quality targets:
 
