@@ -2,27 +2,36 @@
 # Installs ComVOIP on this machine as a self-hoster would, from this
 # checkout, and removes it again. Needs root (Docker, /etc/hosts) and
 # free ports 80, 443, 7881 and UDP 7882.
+#
+# With COMVOIP_TEST_OLD_INSTALL (an earlier release's install.sh, with its
+# compose.yaml, Caddyfile and livekit.yaml beside it) and
+# COMVOIP_TEST_OLD_IMAGE (that release's image), it also installs that
+# release and updates it to this checkout with the earlier script.
 set -eu
 cd "$(dirname "$0")/.."
 DOMAIN=chat.comvoip.test
 WORK="$(mktemp -d)"
 cleanup() {
-    for stack in none away stack new; do
+    for stack in none away stack new old; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
     # Also when a test left .env without a setting compose.yaml requires.
     docker compose -p comvoip down -v >/dev/null 2>&1 || true
     docker rm -f comvoip-dns-check comvoip-port-check comvoip-test-port >/dev/null 2>&1 || true
     docker images -q comvoip-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
-    docker rmi comvoip:test-next comvoip:test-broken comvoip-good:latest >/dev/null 2>&1 || true
-    ! grep -qs "$WORK/" /usr/local/bin/moose || rm -f /usr/local/bin/moose
+    docker rmi comvoip:test-next comvoip:test-broken comvoip:test-old comvoip-good:latest >/dev/null 2>&1 || true
     sed -i "/ $DOMAIN\$/d; / away.comvoip.test\$/d" /etc/hosts
+    forget_moose
+    rm -rf "$WORK"
+}
+# The moose command and nightly backups a server of this test set up.
+forget_moose() {
+    ! grep -qs "$WORK/" /usr/local/bin/moose || rm -f /usr/local/bin/moose
     for f in /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service; do
         grep -qs "$WORK/" "$f" || continue
         [ ! -d /run/systemd/system ] || systemctl disable --now moose-backup.timer >/dev/null 2>&1 || true
         rm -f /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service /etc/systemd/system/moose-backup.timer
     done
-    rm -rf "$WORK"
 }
 trap cleanup EXIT
 check() { if (eval "$2"); then echo "ok   $1"; else echo "FAIL $1"; exit 1; fi; }
@@ -358,4 +367,28 @@ if COMVOIP_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1;
     echo "FAIL an install over another server's data accepted"; exit 1
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
+
+# A server of an earlier release, updated by that release's own script,
+# which fetches this one's files and image but doesn't run its script.
+OLD_INSTALL="${COMVOIP_TEST_OLD_INSTALL:-}" OLD_IMAGE="${COMVOIP_TEST_OLD_IMAGE:-}"
+if [ -n "$OLD_INSTALL" ] && [ -n "$OLD_IMAGE" ]; then
+    (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1) || true
+    docker compose -p comvoip down -v >/dev/null 2>&1 || true
+    forget_moose
+    running() { docker inspect -f '{{.Image}}' "$(cd "$WORK/old" && docker compose ps -q comvoipd | head -n 1)"; }
+    # That script keeps the image it was first given, as an earlier
+    # release's .env does, so the tag is moved on in its place.
+    docker tag "$OLD_IMAGE" comvoip:test-old
+    COMVOIP_IMAGE=comvoip:test-old COMVOIP_SOURCE="$(cd "$(dirname "$OLD_INSTALL")" && pwd)" COMVOIP_DIR="$WORK/old" \
+        sh "$OLD_INSTALL" "$DOMAIN" > "$WORK/outo1" 2>&1 || { cat "$WORK/outo1"; exit 1; }
+    check "the earlier release serves over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null && [ \"\$(running)\" = \"\$(docker inspect -f '{{.Id}}' '$OLD_IMAGE')\" ]"
+    docker tag "$IMAGE" comvoip:test-old
+    COMVOIP_IMAGE=comvoip:test-old COMVOIP_DIR="$WORK/old" sh "$WORK/old/install.sh" --update > "$WORK/outo2" 2>&1 || { cat "$WORK/outo2"; exit 1; }
+    check "its update runs this image over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null && [ \"\$(running)\" = \"\$(docker inspect -f '{{.Id}}' '$IMAGE')\" ]"
+    check "it keeps this install.sh for the next update" "cmp -s '$WORK/old/install.sh' deploy/install.sh"
+    check "it has no moose yet" "[ ! -e /usr/local/bin/moose ] && [ ! -e '$WORK/old/moose' ]"
+    COMVOIP_DIR="$WORK/old" sh "$WORK/old/install.sh" --update > "$WORK/outo3" 2>&1 || { cat "$WORK/outo3"; exit 1; }
+    check "the update after installs moose and nightly backups" "grep -qs '$WORK/old/' /usr/local/bin/moose && { grep -qs '$WORK/old/' /etc/cron.d/moose-backup || grep -qs '$WORK/old/' /etc/systemd/system/moose-backup.service; }"
+    check "and says so" "grep -q 'Set up the moose command, nightly backups and' '$WORK/outo3' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+fi
 echo "install test passed"

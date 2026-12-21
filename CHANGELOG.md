@@ -356,6 +356,9 @@ doesn't exist.
   device can see it.
 - **If someone may have seen your recovery key, change your keys too,** after
   making a new one: the old one opens older copies of what your server keeps.
+- **A message sent before 0.7, or from a 0.6 app, can now be deleted by its
+  sender only from the device that sent it,** and not after changing keys.
+  Moderators can still remove it.
 
 ### Fixed
 
@@ -537,6 +540,8 @@ doesn't exist.
 
 ### Upgrade and operation notes
 
+- **Updating from 0.6: run the update twice.** The second run installs the
+  moose command and nightly backups.
 - **Look at the server's log after updating.** If direct and group
   conversations already hold more than their part, their files are still
   taken for 30 days, and the log says each day how many are left. Raise

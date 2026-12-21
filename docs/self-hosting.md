@@ -133,6 +133,10 @@ HTTPS stops working, it goes back by itself to the version that ran, and
 says why. Then nothing was lost. An update that would leave less than 1 GB
 free stops with nothing changed.
 
+Updating from 0.6: run the update twice, with
+`sudo sh /opt/comvoip/install.sh --update`. The second run installs the
+moose command and nightly backups.
+
 If a new version runs but misbehaves:
 
 ```sh

@@ -961,6 +961,16 @@ EOF
     cp -p "$OWN_COMMAND" "$COMMAND.new.$$" && mv -f "$COMMAND.new.$$" "$COMMAND"
 }
 
+# "a", "a and b", "a, b and c".
+joined() {
+    local out=""
+    while [ $# -gt 0 ]; do
+        if [ $# = 1 ]; then out="$out${out:+ and }$1"; else out="$out${out:+, }$1"; fi
+        shift
+    done
+    printf '%s' "$out"
+}
+
 command_line() { printf '%s\n' "COMVOIP_DIR='$DIR' exec sh '$DIR/install.sh' \"\$@\""; }
 
 is_our_command() { [ -f "$1" ] && grep -qxF "$(command_line)" "$1"; }
@@ -1177,7 +1187,7 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
 is_held() { [ -f "$DIR/.held" ] && [ ! -f "$NEXT/.newest" ]; }
 
 update() { # update [--newest]
-    local domain f label was new done_text
+    local domain f label was new done_text had_command had_nightly had_guide set_up
     begin
     untouched
     need_server
@@ -1220,6 +1230,11 @@ update() { # update [--newest]
         ok "Newest version: $new"
     fi
     name_unknown_settings "$NEXT"
+    # A server updated by a script from before 0.7.0 gets these on the
+    # update after.
+    had_command=""; [ ! -e "$OWN_COMMAND" ] || had_command=1
+    had_nightly=""; ! { is_our_nightly "$TIMER" || is_our_nightly "$CRON"; } || had_nightly=1
+    had_guide=""; ! grep -q '^# Settings' "$DIR/.env" || had_guide=1
     if differs; then
         apply_next "$domain" "The update to $new"
         done_text="Updated: $was → $new"
@@ -1229,7 +1244,7 @@ update() { # update [--newest]
         mv -f "$NEXT/.env" "$DIR/.env"
         https_now "$domain"
         save_good
-        done_text="Already on $new. Nothing changed."
+        done_text=""
     fi
     say_https "$domain"
     for f in $TOOLS; do [ ! -f "$NEXT/$f" ] || mv -f "$NEXT/$f" "$DIR/$f"; done
@@ -1237,6 +1252,14 @@ update() { # update [--newest]
     drop_old_backups
     add_command
     back_up_nightly
+    if [ -z "$done_text" ]; then
+        set_up=""
+        [ -n "$had_command" ] || [ ! -e "$OWN_COMMAND" ] || set_up="the $MOOSE command"
+        [ -n "$had_nightly" ] || ! { is_our_nightly "$TIMER" || is_our_nightly "$CRON"; } || set_up="$set_up|nightly backups"
+        [ -n "$had_guide" ] || ! grep -q '^# Settings' "$DIR/.env" || set_up="$set_up|the list of settings in $DIR/.env"
+        done_text="Already on $new. Nothing changed."
+        [ -z "$set_up" ] || done_text="Already on $new. Set up $(IFS='|'; joined ${set_up#|})."
+    fi
     say ""
     say "$done_text"
     [ "$was" = "$new" ] || say "If something is wrong with it, go back with: sudo $MOOSE rollback"
