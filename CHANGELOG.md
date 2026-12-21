@@ -59,6 +59,12 @@ again and install the new apps.
   namespace `moose-release` and the principal `releases@moose`, and
   `scripts/release.sh` looks for its key in `~/.ssh/moose-release`.
 
+### Fixed
+
+- **Opening the app is quicker again,** by one round trip to your server:
+  it asked two things one after the other before connecting, and now asks
+  them together.
+
 ### Removed
 
 - **Links with the old scheme**, and the step that moved the desktop app's

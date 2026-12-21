@@ -8552,9 +8552,12 @@ async function lookForKeyChange(): Promise<boolean> {
   if (!saved) return false;
   const { document, deviceSeed } = keysOf(saved);
   const old = info(document).identity;
-  const here = await accountWord("", public_key_of(deviceSeed));
+  const rotation = (base: string) => fetch(`${base}/.well-known/moose/rotation/${old}`, { cache: "no-store" }).catch(() => null);
+  // The home's statement is asked beside its word, not after it: an opening
+  // waits for this before it connects (`openAccount`).
+  const [here, atHome] = await Promise.all([accountWord("", public_key_of(deviceSeed)), rotation("")]);
   for (const base of homesOf(here?.moved_to)) {
-    const response = await fetch(`${base}/.well-known/moose/rotation/${old}`, { cache: "no-store" }).catch(() => null);
+    const response = base === "" ? atHome : await rotation(base);
     // A 404 says nothing of this device's own change, if any: the home may
     // still be committing it. It stays kept; a later look, or the next
     // change, settles it.
