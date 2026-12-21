@@ -1,12 +1,91 @@
 # Changelog
 
-Notable changes to Moose, formerly ComVOIP, newest first. Versions follow
+Notable changes to Moose, newest first. Versions follow
 [Semantic Versioning](https://semver.org/). A published release has the tag
-`v<version>` and the server image `ghcr.io/commvnist/comvoip:v<version>`.
+`v<version>` and the server image `ghcr.io/commvnist/moose:v<version>`.
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
 ## [Unreleased]
+
+## [0.8.0] - 2026-12-21
+
+This release finishes the change of name: everything that still carried
+the old name now says Moose, down to the keys, the protocol and the names
+of what is stored. Nothing made by 0.7.0 or earlier carries over, and
+0.8.0 doesn't talk to them. Install the server anew, make your account
+again and install the new apps.
+
+### Changed
+
+- **Breaking: accounts, messages and devices from 0.7.0 and earlier don't
+  carry over.** Make your account again on a server installed with 0.8.0,
+  and link your other devices to it again. Everything the apps sign,
+  derive keys from or seal is now bound to the name Moose, so what was made
+  before can't be read or checked. Safety numbers and verification codes
+  are new too: compare them again with the people you checked.
+- **Breaking: 0.8.0 doesn't talk to 0.7.0 and earlier.** Servers, apps and
+  bots of 0.8.0 only work with others of 0.8.0 or later. The addresses
+  servers publish (`/.well-known/moose/…`), the headers servers sign their
+  requests with (`Moose-Peer`, `Moose-Grant`), network invites
+  (`moose-network:…`) and the header webhooks are signed with
+  (`X-Moose-Signature`) all changed. A program that checks webhooks reads
+  `X-Moose-Signature` now.
+- **Breaking: the browser keeps nothing of 0.7.0.** The app opens empty in
+  a browser that ran 0.7.0, and its settings (sounds, voice, appearance and
+  the rest) start from their defaults. To free the space the old data takes,
+  clear the site's data in the browser.
+- **Breaking: the Android app is a new app,** `io.github.commvnist.moose`.
+  It installs beside the old one and doesn't take its servers. Uninstall the
+  old app.
+- **Breaking: the desktop app is a new app,** called Moose everywhere, with
+  its own data. On Windows, uninstall the old app by hand (and delete its
+  folder in `%APPDATA%` if you like), then install Moose.
+- **Breaking: links open the apps as `moose://` only.** A link with the old
+  scheme no longer opens them; use its `https://` form.
+- **Breaking: a server's settings are named `MOOSE_…`** (`MOOSE_DOMAIN`,
+  `MOOSE_IMAGE`, `MOOSE_SOURCE`, `MOOSE_PULL` and the rest), and the web
+  app's build settings `VITE_MOOSE_…`. Settings under the old prefix aren't
+  read.
+- **Breaking: a server lives in `/opt/moose`,** as the Compose project
+  `moose`, with the volumes `moose_postgres`, `moose_media`,
+  `moose_caddy_data` and `moose_caddy_config`, and a database and role
+  named `moose`. The server program is `moosed` and its image
+  `ghcr.io/commvnist/moose`.
+- **Breaking: the bot program is `moose-bot`,** with its keys in
+  `./moose-bot`, and the JavaScript package `@moose/bot`. Set your bot up
+  again with `moose-bot init`, and add it again by its new card.
+- **Releases are signed under the name Moose:** `SHA256SUMS` with the
+  namespace `moose-release` and the principal `releases@moose`, and
+  `scripts/release.sh` looks for its key in `~/.ssh/moose-release`.
+
+### Removed
+
+- **Links with the old scheme**, and the step that moved the desktop app's
+  login entry on Windows from the name it had up to 0.6.0.
+
+### Upgrade and operation notes
+
+- **There is no update from 0.7.0.** `sudo moose update` on a 0.7.0 server
+  keeps its own script, finds that 0.8.0 can't run with its settings, and
+  stops before changing anything: 0.7.0 runs on. To move a server to 0.8.0:
+  1. Make a backup and copy it off the machine: `sudo moose backup`, then
+     copy the server's folder in `/opt`, with its `backups` folder,
+     elsewhere. It is your way back: 0.7.0's hosting guide puts it back, in
+     "Moving to a new machine".
+  2. Take the old server down: stop its nightly backup
+     (`moose-backup.timer`, or `/etc/cron.d/moose-backup`), run
+     `docker compose down --volumes --remove-orphans` in its folder, remove
+     its images (the server's, and those its backups and updates kept) and
+     `/usr/local/bin/moose`, then delete its folder. This deletes the
+     server's data on the machine: only the copy from step 1 keeps it.
+  3. Install 0.8.0 as on a new machine ("Install a server" in the README).
+     Caddy asks for a new HTTPS certificate.
+  4. Claim the server with the link the installer prints, and tell your
+     members to make their accounts again.
+- **A backup made by 0.7.0 can't be put back on 0.8.0.**
+- **If a crontab line copies backups elsewhere,** point it at
+  `/opt/moose/backups`.
 
 ## [0.7.0] - 2026-12-21
 
@@ -1691,6 +1770,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.8.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.8.0
 [0.7.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.7.0
 [0.6.2]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.2
 [0.6.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.1
