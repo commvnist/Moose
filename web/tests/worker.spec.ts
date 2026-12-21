@@ -739,6 +739,51 @@ test("a move still reaches the new server when the old one is signed in to again
   await expect.poll(moved).toEqual([NEW, "5"]);
 });
 
+test("a move says while the new server can't be reached, and stops saying it once moved", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const NEW = "there.example";
+  await app.worker.evaluate(
+    ([home, to]) => {
+      const { inside } = globalThis as any;
+      // What the page is told of moves that wait.
+      const post = globalThis.postMessage;
+      globalThis.postMessage = (m: any, ...rest: any[]) => {
+        if (m?.type === "screen" && m.change?.set && "moveWaits" in m.change.set) (globalThis as any).waits = m.change.set.moveWaits;
+        return (post as any).call(globalThis, m, ...rest);
+      };
+      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const community = { ...lists, name: "Book club", permissions: "2", replicaServers: [to], revealingInvites: 0 };
+      const view = { member: true, community, me: "me", hiding: false };
+      const c = inside.conns.get(home);
+      const own: Record<string, unknown> = {
+        view: () => JSON.stringify(view),
+        root_hash: () => "root",
+        move_hub: (...asked: unknown[]) => ((globalThis as any).moved = asked.slice(0, 2)),
+      };
+      c.session = new Proxy(c.session, { get: (s, name) => own[name as string] ?? s[name] });
+      c.screen.view = view;
+      for (const host of [home, to]) inside.communityCards.set(host, { at: Date.now(), copies: true });
+      void inside.serve({ op: "moveCommunity", to });
+    },
+    [HOME, NEW] as const,
+  );
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const waits = () => app.worker.evaluate(() => (globalThis as any).waits ?? null);
+  // Nothing is said while the new server is still being reached.
+  expect(await waits()).toEqual(null);
+  await app.worker.evaluate(
+    (to) => (globalThis as any).sockets.findLast((s: any) => s.host === to).onclose({ code: 1006, reason: "" }),
+    NEW,
+  );
+  await expect.poll(waits).toEqual({ [NEW]: `${NEW} can't be reached right now. Trying again…` });
+  // Reached again after its wait, nothing is said, and the move goes on.
+  await expect.poll(() => connections(app, NEW)).toBe(2);
+  await says(app, NEW, { space: "", events: [{ type: "signedIn", member: false }] });
+  await expect.poll(waits).toEqual({});
+  await says(app, NEW, { space: "", events: [{ type: "replicaRefused", from: HOME, space: "0", message: "No copy here." }] });
+});
+
 test("a community read from a copy goes back to its server, however often that couldn't be reached", async ({ context }) => {
   const COPY = "copy.example";
   const times = { addedAt: 1, sealedRecovery: "" };

@@ -546,7 +546,7 @@ function Overview({
           <Setting name="Members" about={String(community.members.length)} />
         </>
       )}
-      {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} />}
+      {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} waits={screen.moveWaits} />}
       {onLeave && (
         <div className="apart">
           <Setting name="Leave community" about="The messages your devices kept of it are deleted.">
@@ -568,12 +568,15 @@ function Copies({
   place,
   name,
   copies,
+  waits,
 }: {
   client: Client;
   /// The community's key and name.
   place: string;
   name: string;
   copies: CommunityCopies;
+  /// Why moves under way wait, by the server each goes to.
+  waits: Record<string, string>;
 }) {
   const host = copies.hub;
   const move = useMove(place);
@@ -632,6 +635,7 @@ function Copies({
         what="community"
         servers={copies.moveTo}
         disabled={asked}
+        waits={waits}
         row={(to, button) => (
           <Setting name={`Move to ${to}`} about={`Everyone's app follows it there. ${host} keeps its history, but takes no more messages.`}>
             {button}

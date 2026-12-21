@@ -524,6 +524,7 @@ function emptyScreen(host: string): Screen {
     notice: null,
     halted: null,
     joinWaits: null,
+    moveWaits: {},
     banner: null,
     failures: 0,
     reports: null,
@@ -984,6 +985,7 @@ async function moveCommunity(to: string) {
   const deadline = Date.now() + MOVE_TIMEOUT_MS;
   const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
   let why = unreached(to);
+  const started = Date.now();
   target.movesHere++;
   try {
     for (let signed = 0; ; signed++) {
@@ -992,9 +994,12 @@ async function moveCommunity(to: string) {
       while (copy === null) {
         if (Date.now() > deadline) throw notMoved("community", why);
         if (!target.signedIn || !target.session) {
+          // Said once a try to reach it failed, not while it is first reached.
+          if (target.failedAt >= started) moveWaitsFor(to, unreached(to));
           await later(500);
           continue;
         }
+        moveWaitsFor(to, null);
         const from = serverName(hub.host);
         const a = await within(
           new Promise<ReplicaAnswer>((done) => {
@@ -1006,6 +1011,7 @@ async function moveCommunity(to: string) {
         );
         if (a === null) {
           why = `${to} didn't answer in time.`;
+          moveWaitsFor(to, why);
           target.keeping = target.keeping.filter((k) => k.from !== from || k.space !== hub.space);
           continue;
         }
@@ -1042,6 +1048,7 @@ async function moveCommunity(to: string) {
       await later(1000);
     }
   } finally {
+    moveWaitsFor(to, null);
     target.movesHere--;
     closeIfIdle(target);
   }
@@ -1121,6 +1128,7 @@ function pushNow() {
       })),
     },
     copies: communityCopies(c),
+    moveWaits: Object.fromEntries(moveWaits),
   });
   if (changed) postMessage({ type: "screen", change: changed } satisfies Push);
 }
@@ -6181,6 +6189,18 @@ const MOVE_TIMEOUT_MS = 120_000;
 const ASK_TIMEOUT_MS = 15_000;
 /// What keeps a move from being made while `to` can't be signed in to.
 const unreached = (to: string) => `${to} can't be reached right now.`;
+/// Why each move under way waits, by the server it goes to, as the page
+/// shows it (`Screen.moveWaits`).
+const moveWaits = new Map<string, string>();
+/// Says why the move to `to` waits while it is tried again; null, that
+/// nothing holds it up.
+function moveWaitsFor(to: string, why: string | null) {
+  const said = why === null ? undefined : `${why} Trying again…`;
+  if (moveWaits.get(to) === said) return;
+  if (said === undefined) moveWaits.delete(to);
+  else moveWaits.set(to, said);
+  push();
+}
 /// That a move wasn't made, and why: a server's words without its promise
 /// that the app goes on trying, as it has stopped.
 const notMoved = (what: "community" | "conversation", why: string) =>
@@ -6307,6 +6327,7 @@ async function moveConversation(key: string, to: string, placement = false) {
   const deadline = Date.now() + MOVE_TIMEOUT_MS;
   const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
   let why = unreached(to);
+  const started = Date.now();
   target.movesHere++;
   try {
     for (let signed = 0; ; signed++) {
@@ -6315,9 +6336,12 @@ async function moveConversation(key: string, to: string, placement = false) {
       while (copy === null) {
         if (Date.now() > deadline) throw notMoved("conversation", why);
         if (!target.signedIn || !target.session) {
+          // Said once a try to reach it failed, not while it is first reached.
+          if (target.failedAt >= started) moveWaitsFor(to, unreached(to));
           await later(500);
           continue;
         }
+        moveWaitsFor(to, null);
         // An answer lost with a dropped connection is asked for again.
         let answered: ((answer: MoveAnswer) => void) | null = null;
         const answer = await within(
@@ -6331,6 +6355,7 @@ async function moveConversation(key: string, to: string, placement = false) {
         );
         if (answer === null) {
           why = `${to} didn't answer in time.`;
+          moveWaitsFor(to, why);
           target.moving = target.moving.filter((waiting) => waiting !== answered);
           continue;
         }
@@ -6371,6 +6396,7 @@ async function moveConversation(key: string, to: string, placement = false) {
       await later(1000);
     }
   } finally {
+    moveWaitsFor(to, null);
     target.movesHere--;
     closeIfIdle(target);
   }

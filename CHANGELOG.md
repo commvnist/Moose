@@ -315,6 +315,9 @@ doesn't exist.
 
 ### Fixed
 
+- Moving a conversation says when the server it is moving to can't be
+  reached or doesn't answer, and that the app keeps trying. Before, it
+  showed only "Moving…" for up to two minutes, then said it didn't move.
 - A message sent right after choosing a file could go without the file;
   it now waits for it, and never leaves without a file chosen for it. One
   whose file failed or was removed just before it went is kept as not

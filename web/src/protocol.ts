@@ -1031,6 +1031,9 @@ export interface Screen {
   halted: string | null;
   /// Why the join under way here isn't through yet, while it is tried again.
   joinWaits: string | null;
+  /// Why each move under way isn't through yet, by the server it goes to,
+  /// while it is tried again.
+  moveWaits: Record<string, string>;
   /// A standing warning about the server, shown until it clears.
   banner: string | null;
   /// How many failures were reported, so screens showing a change before

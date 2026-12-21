@@ -2418,7 +2418,7 @@ function GoneBanner({
 /// homes keep copies of it (`copies`, null where none could; `keptAtHome`
 /// once this account's does), and the servers of its server's network
 /// (`network`) besides, those named (`named`) keeping them: any member
-/// turns either on or off for all.
+/// turns either on or off for all. `waits` says why a move waits.
 function MoveConversation({
   conversation,
   name,
@@ -2428,6 +2428,7 @@ function MoveConversation({
   keptAtHome,
   network,
   named,
+  waits,
 }: {
   conversation: string;
   name: string;
@@ -2437,6 +2438,8 @@ function MoveConversation({
   keptAtHome: boolean;
   network: string[];
   named: string[];
+  /// Why moves under way wait, by the server each goes to.
+  waits: Record<string, string>;
 }) {
   const moving = useMove(conversation);
   const [asked, setOpen] = useState(false);
@@ -2467,6 +2470,7 @@ function MoveConversation({
       what="conversation"
       servers={moveTo}
       disabled={copying}
+      waits={waits}
       run={(to) => client.request({ op: "moveConversation", key: conversation, to }).then(() => setOpen(false))}
     />
   );
@@ -3670,6 +3674,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             keptAtHome={open.keptAtHome}
             network={open.network}
             named={open.view?.community?.replicaServers ?? []}
+            waits={screen.moveWaits}
           />
         )}
     </>

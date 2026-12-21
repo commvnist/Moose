@@ -55,14 +55,16 @@ export function useMove(place: string) {
 }
 
 /// A button for each server `place`, named `name`, may move to, and how
-/// the last move of it stands. Given `row`, it makes each server's row
-/// around its button, which says only "Move".
+/// the last move of it stands, with why it waits (`waits`, by the server it
+/// goes to). Given `row`, it makes each server's row around its button,
+/// which says only "Move".
 export function MoveTo({
   place,
   name,
   what,
   servers,
   disabled,
+  waits,
   row,
   run,
 }: {
@@ -71,6 +73,7 @@ export function MoveTo({
   what: "community" | "conversation";
   servers: string[];
   disabled: boolean;
+  waits: Record<string, string>;
   row?: (to: string, button: ReactNode) => ReactNode;
   run: (to: string) => Promise<unknown>;
 }) {
@@ -100,9 +103,12 @@ export function MoveTo({
   }
   if (now) {
     return (
-      <Notice kind="info">
-        Moving {name} to {now.to}… This can take up to two minutes.
-      </Notice>
+      <>
+        <Notice kind="info">
+          Moving {name} to {now.to}… This can take up to two minutes.
+        </Notice>
+        {waits[now.to] && <Notice kind="info">{waits[now.to]}</Notice>}
+      </>
     );
   }
   return servers.map((to) => {
