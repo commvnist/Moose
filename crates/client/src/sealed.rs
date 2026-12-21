@@ -665,6 +665,12 @@ impl Engine {
         self.sealing.signed_only.clear();
     }
 
+    /// Signed in on a new connection: posts that failed before say nothing
+    /// of the server now, so a text's next failure waits as its first did.
+    pub(crate) fn sealing_reached(&mut self) {
+        self.sealing.tries.clear();
+    }
+
     /// A sealed message was accepted: its retries are forgotten.
     pub(crate) fn sealed_accepted(&mut self, send_id: &[u8]) {
         self.sealing.tries.remove(send_id);

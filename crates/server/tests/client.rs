@@ -9601,6 +9601,49 @@ async fn a_server_without_sealed_sending_is_asked_again_on_the_next_connection()
 }
 
 #[tokio::test]
+async fn a_sealed_text_that_failed_while_away_waits_no_longer_once_reconnected() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.send(general, "first").await;
+    // Its posts fail three times, as while the network is down.
+    owner_peer.double.unposted = 3;
+    owner_peer
+        .engine
+        .send_text(general, "while away", owner_peer.clock());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while owner_peer.double.unposted > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the posts weren't tried"
+        );
+        owner_peer.flush().await;
+        owner_peer.step(deadline).await;
+    }
+    owner_peer.socket.close(None).await.unwrap();
+    owner_peer.engine.disconnected();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    owner_peer.socket = socket;
+    // Back, its first post fails once more: it is tried again soon, as a
+    // first failure is.
+    owner_peer.double.unposted = 1;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while owner_peer.double.unposted > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "it wasn't tried again"
+        );
+        owner_peer.step(deadline).await;
+        owner_peer.flush().await;
+    }
+    let wait = owner_peer.engine.next_wakeup().unwrap() - owner_peer.clock();
+    assert!(wait <= 4_000, "waits {wait} ms");
+    owner_peer.text(general, "while away").await;
+    assert_eq!(sealed_texts(&server).await, 2);
+}
+
+#[tokio::test]
 async fn a_text_waiting_for_tokens_is_saved_before_anything_is_sent_for_it() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.engine.set_sealed_sending(true);
