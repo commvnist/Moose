@@ -1,5 +1,7 @@
-# Checks every pushed change. On main, also publishes the server image as
-# latest; on a version tag (v0.1.0, say), as that version.
+# Checks every pushed change, by scripts/check.sh, which a release runs too
+# and anyone can run at home; the apps' checks are in apps.yml. On main, also
+# publishes the server image as latest; on a version tag (v0.1.0, say), as
+# that version.
 name: ci
 
 on:
@@ -30,7 +32,6 @@ jobs:
     env:
       MOOSE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       MOOSE_TEST_VALKEY_URL: redis://localhost:6379
-      MOOSE_TEST_LIVEKIT: /tmp/livekit-server
     steps:
       # actions/checkout can't fetch a repository of SHA-256 objects.
       - name: Check out
@@ -47,18 +48,7 @@ jobs:
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           git checkout -q FETCH_HEAD
       - run: rustup toolchain install 1.97 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown && rustup default 1.97
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-      # The call tests run the LiveKit server the deployment uses.
-      - name: LiveKit server for the call tests
-        run: |
-          image="livekit/livekit-server:$(sed -n 's|^ *image: livekit/livekit-server:||p' deploy/compose.yaml)"
-          docker pull -q "$image"
-          id="$(docker create "$image")"
-          docker cp "$id:/livekit-server" /tmp/livekit-server
-          docker rm "$id"
-      - run: cargo test --workspace --locked
+      - run: sh scripts/check.sh rust
 
   web:
     runs-on: ubuntu-24.04
@@ -73,10 +63,6 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       MOOSE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-      MOOSE_TEST_LIVEKIT: /tmp/livekit-server
-    defaults:
-      run:
-        working-directory: web
     steps:
       # actions/checkout can't fetch a repository of SHA-256 objects.
       - name: Check out
@@ -96,26 +82,8 @@ jobs:
         with:
           node-version: 22
       - run: rustup toolchain install 1.97 --profile minimal --target wasm32-unknown-unknown && rustup default 1.97
-      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
       - run: sudo apt-get install -y postgresql-client
-      - run: npm ci --ignore-scripts
-      - name: Bot package tests
-        working-directory: sdk/bot
-        run: npm test
-      - run: npx playwright install --with-deps chromium
-      # The browser tests' calls go through the LiveKit server the
-      # deployment uses.
-      - name: LiveKit server for the call tests
-        working-directory: .
-        run: |
-          image="livekit/livekit-server:$(sed -n 's|^ *image: livekit/livekit-server:||p' deploy/compose.yaml)"
-          docker pull -q "$image"
-          id="$(docker create "$image")"
-          docker cp "$id:/livekit-server" /tmp/livekit-server
-          docker rm "$id"
-      - run: cargo build --locked -p moose-server -p moose-bot
-      - run: npm run build
-      - run: npm test
+      - run: sh scripts/check.sh web
 
   install:
     runs-on: ubuntu-24.04
@@ -135,14 +103,36 @@ jobs:
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           git checkout -q FETCH_HEAD
       - run: rustup toolchain install 1.97 --profile minimal && rustup default 1.97
-      - run: cargo build --release --locked -p moose-server
-      - run: sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
+      - run: sh scripts/check.sh install
+
+  advisories:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout can't fetch a repository of SHA-256 objects.
+      - name: Check out
+        # The header goes to git through its environment, never its
+        # command line, where other processes could read the token.
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: rustup toolchain install 1.97 --profile minimal && rustup default 1.97
+      - run: sh scripts/check.sh advisories
 
   image:
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [check, web, install]
+    needs: [check, web, install, advisories]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

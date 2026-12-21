@@ -162,7 +162,20 @@ You need Rust 1.97 with `rustfmt`, `clippy` and the
 `wasm32-unknown-unknown` target, `wasm-bindgen-cli` at the version
 `Cargo.lock` pins (0.2.130), and Node 22 (Node 24 for the Android app).
 The browser and desktop tests also need `psql` (PostgreSQL's client).
-These are the commands CI runs ([.github/workflows](.github/workflows)).
+
+`scripts/check.sh` runs every check: the same ones CI runs
+([.github/workflows](.github/workflows)) and a release must pass. It starts
+the databases and fetches the call server with Docker. Name one to run it
+alone:
+
+```sh
+scripts/check.sh rust        # or web, desktop, android, install, advisories
+```
+
+`install` installs a server on the machine and removes it again, and stops
+if there is one already. `advisories` looks for known vulnerabilities in the
+dependencies ([deny.toml](deny.toml), `scripts/npm-audit.mjs`), for which it
+asks npm and downloads the RustSec database. The parts by hand:
 
 ### Rust workspace
 
