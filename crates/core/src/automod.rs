@@ -335,9 +335,13 @@ fn links(lower: &str) -> impl Iterator<Item = &str> {
     starts.into_iter().filter_map(move |start| {
         let rest = &lower[start..];
         let end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | ':'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
             .unwrap_or(rest.len());
-        let host = rest[..end].trim_end_matches('.');
+        // A name and password may stand before the host, up to the last @.
+        let authority = rest[..end].trim_end_matches('@');
+        let from = authority.rfind('@').map_or(0, |at| at + 1);
+        let host = authority[from..].split(':').next().unwrap_or_default();
+        let host = host.trim_end_matches('.');
         (!host.is_empty()).then_some(host)
     })
 }
@@ -417,6 +421,8 @@ mod tests {
             ("https://rust-lang.org:443/x", false),
             ("file.txt and node.js", false),
             ("https://evil.example\\.rust-lang.org", true),
+            ("https://rust-lang.org:x@evil.example/", true),
+            ("https://me:x@rust-lang.org:443/", false),
         ];
         for (text, expected) in cases {
             assert_eq!(

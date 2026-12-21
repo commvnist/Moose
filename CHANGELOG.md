@@ -18,6 +18,7 @@ doesn't exist.
 - **A time-out holds until it ends,** whether or not the person stays.
   Someone timed out can't make invites, and a moderator who is timed out
   can't moderate meanwhile. The owner still can.
+- **The rule against links reads the address a link really opens.**
 
 ## [0.8.0] - 2026-12-21
 
