@@ -134,11 +134,13 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
   const close = () => setOpen(null);
   return (
     <>
-      <Setting name="Your address" about={home.address}>
+      <Setting
+        name="Your address"
+        about={`Friends add you with ${home.address}. Its server keeps your sign-in and your saved lists.`}
+      >
         <CopyButton copying={copying} ariaLabel="Copy your address" icon={<CopyIcon size={16} />} />
       </Setting>
       {copying.failure}
-      <p className="muted">Friends add you with it. Its server keeps your sign-in and your saved lists.</p>
       <Setting name="Password" about="What you sign in with on a new device.">
         <button type="button" aria-label="Change password…" onClick={() => setOpen("password")}>
           Change…
