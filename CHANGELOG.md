@@ -8,6 +8,15 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- A server starts even when the stored history of one conversation can't be
+  read. That conversation is answered as unavailable, the log names it, and
+  `moosed status` says when entries are missing. Nothing of it is deleted.
+- A copy of a conversation hosted on another server no longer loses entries
+  after a failed write or a wrong answer from that server. A copy that lost
+  some before is read again from there.
+
 ## [0.8.0] - 2026-12-21
 
 This release finishes the change of name: everything that still carried

@@ -176,7 +176,7 @@ impl Followed {
     }
 
     fn log_behind(&self, head: &pb::PeerHead) -> bool {
-        head.log_head > self.copied.state.head_sequence
+        self.copied.broken || head.log_head > self.copied.state.head_sequence
     }
 
     fn messages_behind(&self, head: &pb::PeerHead) -> bool {
@@ -689,6 +689,7 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     }
     let head = f.copied.state.head_sequence;
     let messages = f.copied.messages_after;
+    let broken = f.copied.broken;
     let pulled = async {
         // Only what the hub said moved, so following a quiet conversation
         // costs the hub one question shared with its others.
@@ -773,14 +774,26 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             tracing::error!(error = %e, space = id, "a replica couldn't be stored; trying again in a second");
         }
     }
+    if broken && !f.copied.broken {
+        tracing::info!(
+            space = id,
+            "a replica's log is whole again; it is served again"
+        );
+        app.spaces.mended(id);
+    }
     if f.copied.messages_after != messages {
         f.marks.push_back((now, f.copied.messages_after));
+    }
+    // Judged only once whole: until then its state stops where the damage is,
+    // and says nothing of who joined after that.
+    if f.copied.broken {
+        return Some(f);
     }
     // Entries taken before a later pull failed count too: the one that
     // stopped the log naming this server is the last its hub sends here.
     // At each recount, whether it is still kept is asked again as well:
     // this server, or its hub, may have left the network.
-    if f.copied.state.head_sequence != head || recount || (read && f.elsewhere()) {
+    if f.copied.state.head_sequence != head || broken || recount || (read && f.elsewhere()) {
         return settle(app, landing, f).await;
     }
     Some(f)

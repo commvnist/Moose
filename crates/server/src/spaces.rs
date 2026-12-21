@@ -4,7 +4,7 @@
 //! registry holds every other space, copies of other servers' communities
 //! kept for the network among them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use moose_core::address::Host;
@@ -39,6 +39,12 @@ pub struct Spaces {
     /// This server's domain.
     here: Host,
     map: RwLock<HashMap<u64, Arc<CommunityService>>>,
+    /// Those whose stored log doesn't replay, answered as unavailable
+    /// without reading it again but once an hour ([`Self::sweep`]): nothing
+    /// stored for them is deleted. A copy of a conversation hosted elsewhere
+    /// is served again once its follower read its log from its hub again
+    /// ([`Self::mended`]).
+    set_aside: std::sync::Mutex<HashSet<u64>>,
 }
 
 /// A stored space as `Spaces` loads it: its id, creator, kind, and for a
@@ -105,20 +111,54 @@ fn kind_of(stored: i16) -> Option<pb::SpaceKind> {
 }
 
 impl Spaces {
-    /// Replays every stored space, but those still being moved here.
+    /// Replays every stored space, but those still being moved here. One
+    /// that doesn't replay is set aside: the others are served without it.
     pub async fn load(pool: PgPool, events: Arc<Events>, here: Host) -> Result<Self, ServerError> {
-        let mut map = HashMap::new();
-        for row in rows(&pool, SERVED, None).await? {
-            let space = row.0 as u64;
-            let service = load_one(&pool, &events, &here, row).await?;
-            map.insert(space, Arc::new(service));
-        }
-        Ok(Self {
+        let spaces = Self {
             pool,
             events,
             here,
-            map: RwLock::new(map),
-        })
+            map: RwLock::default(),
+            set_aside: std::sync::Mutex::default(),
+        };
+        for row in rows(&spaces.pool, SERVED, None).await? {
+            let space = row.0 as u64;
+            match spaces.replay(row).await {
+                Ok(service) => {
+                    spaces.map.write().await.insert(space, service);
+                }
+                Err(ServerError::SetAside(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(spaces)
+    }
+
+    /// Replays the stored space `row`, or sets it aside.
+    async fn replay(&self, row: Row) -> Result<Arc<CommunityService>, ServerError> {
+        let space = row.0 as u64;
+        match load_one(&self.pool, &self.events, &self.here, row).await {
+            Ok(service) => Ok(Arc::new(service)),
+            Err(ServerError::Corrupt(why)) => {
+                tracing::error!(
+                    space,
+                    why,
+                    "a conversation's stored log can't be read, so nobody can open it here; nothing of it was deleted. The other conversations work. A backup from before the damage has it whole"
+                );
+                self.set_aside.lock().expect("set aside lock").insert(space);
+                Err(ServerError::SetAside(space))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Serves again a copy that was set aside, its log read from its hub
+    /// again.
+    pub fn mended(&self, space: u64) {
+        self.set_aside
+            .lock()
+            .expect("set aside lock")
+            .remove(&space);
     }
 
     /// The space, if it exists: one another process made is loaded from
@@ -167,6 +207,14 @@ impl Spaces {
             // One deleted stays until the catch-up purges and drops it.
             return Ok(Some(service.clone()).filter(|s| !s.is_deleted()));
         }
+        if self
+            .set_aside
+            .lock()
+            .expect("set aside lock")
+            .contains(&space)
+        {
+            return Err(ServerError::SetAside(space));
+        }
         if !from_database {
             return Ok(None);
         }
@@ -182,7 +230,7 @@ impl Spaces {
         let Some(row) = rows(&self.pool, SERVED, Some(space as i64)).await?.pop() else {
             return Ok(None);
         };
-        let service = Arc::new(load_one(&self.pool, &self.events, &self.here, row).await?);
+        let service = self.replay(row).await?;
         map.insert(space, service.clone());
         Ok(Some(service))
     }
@@ -200,6 +248,7 @@ impl Spaces {
 
     /// Stops serving a replica whose copy was deleted.
     pub async fn forget(&self, space: u64) {
+        self.mended(space);
         if let Some(service) = self.map.write().await.remove(&space) {
             service.forget().await;
         }
@@ -390,6 +439,14 @@ impl Spaces {
     /// made more than a day ago and never founded, with everything stored
     /// for it.
     pub async fn sweep(&self) -> Result<(), ServerError> {
+        let aside = self.set_aside.lock().expect("set aside lock").clone();
+        for space in aside {
+            // Repaired since, or read from its hub again by another process.
+            self.mended(space);
+            if let Err(e) = self.find(space, true).await {
+                tracing::warn!(error = %e, space, "a conversation is still set aside; trying again in an hour");
+            }
+        }
         if self.events.is_shared() {
             // Spaces other processes made since this one started, which
             // no client here opened, are judged here too: the process that

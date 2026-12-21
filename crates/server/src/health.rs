@@ -139,6 +139,7 @@ pub async fn status(config: &Config) -> bool {
         );
     };
     part("database", counts(config).await);
+    part("conversations", conversations(config).await);
     part(
         "valkey",
         match &config.valkey_url {
@@ -168,24 +169,50 @@ pub async fn status(config: &Config) -> bool {
 }
 
 async fn counts(config: &Config) -> Result<String, String> {
+    let (accounts, messages, bytes): (i64, i64, i64) = read(
+        config,
+        "SELECT (SELECT count(*) FROM home_accounts), \
+                (SELECT count(*) FROM messages), \
+                pg_database_size(current_database())",
+    )
+    .await?;
+    Ok(format!(
+        "ok, {accounts} accounts, {messages} messages, {} MB",
+        bytes / 1_048_576
+    ))
+}
+
+/// Whether entries are missing from a stored log, which keeps its
+/// conversation closed (spaces.rs).
+async fn conversations(config: &Config) -> Result<String, String> {
+    let (broken,): (i64,) = read(
+        config,
+        "SELECT count(*) FROM (SELECT 1 FROM governance_log \
+             GROUP BY space HAVING count(*) <> max(sequence) + 1) broken",
+    )
+    .await?;
+    match broken {
+        0 => Ok("ok".into()),
+        n => Err(format!(
+            "{n} can't be opened, since entries of their history are missing; the server's log names them at its start"
+        )),
+    }
+}
+
+/// The one row `query` reads.
+async fn read<T>(config: &Config, query: &'static str) -> Result<T, String>
+where
+    T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
+{
     use sqlx::Connection;
     let read = async {
         // Without `db::connect`, which waits for a database and changes its
         // tables.
         let mut db = sqlx::PgConnection::connect(&config.database_url).await?;
-        sqlx::query_as::<_, (i64, i64, i64)>(
-            "SELECT (SELECT count(*) FROM home_accounts), \
-                    (SELECT count(*) FROM messages), \
-                    pg_database_size(current_database())",
-        )
-        .fetch_one(&mut db)
-        .await
+        sqlx::query_as(query).fetch_one(&mut db).await
     };
     match tokio::time::timeout(Duration::from_secs(10), read).await {
-        Ok(Ok((accounts, messages, bytes))) => Ok(format!(
-            "ok, {accounts} accounts, {messages} messages, {} MB",
-            bytes / 1_048_576
-        )),
+        Ok(Ok(row)) => Ok(row),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("no answer within 10 seconds".into()),
     }

@@ -1114,6 +1114,10 @@ async fn run(
                             tx.send(to.error(request.request_id, &not_open(), "no such space")).await.map_err(|_| "send failed")?;
                             continue;
                         }
+                        Err(e @ crate::error::ServerError::SetAside(_)) => {
+                            tx.send(to.error(request.request_id, &ApiError::set_aside(), &e.to_string())).await.map_err(|_| "send failed")?;
+                            continue;
+                        }
                         Err(e) => {
                             tx.send(to.error(request.request_id, &ApiError::internal(), &e.to_string())).await.map_err(|_| "send failed")?;
                             continue;

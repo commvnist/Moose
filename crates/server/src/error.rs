@@ -57,6 +57,14 @@ impl ApiError {
         )
     }
 
+    /// A conversation set aside here (`ServerError::SetAside`).
+    pub fn set_aside() -> Self {
+        Self::new(
+            ErrorCode::Unavailable,
+            "This server can't read this conversation's history right now. Ask the server's owner to look at its log.",
+        )
+    }
+
     /// The error as sent, with a fresh reference that is logged beside the
     /// cause.
     pub fn to_proto(&self, cause: &str) -> pb::Error {
@@ -89,6 +97,9 @@ pub enum ServerError {
     Database(#[from] sqlx::Error),
     #[error("stored data is corrupt: {0}")]
     Corrupt(String),
+    /// A conversation whose stored log doesn't replay (spaces.rs).
+    #[error("space {0} is set aside, since its stored log doesn't replay")]
+    SetAside(u64),
     #[error("Valkey at MOOSE_VALKEY_URL: {0}")]
     Valkey(String),
     /// Attachments' files on disk.

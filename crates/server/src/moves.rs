@@ -1564,24 +1564,49 @@ async fn holding<T>(
     }
 }
 
-/// Stores one entry of the copy, as it came, and what it removes.
+/// Stores one entry of the copy, as it came: only after the one before it,
+/// so a log stored here never has a gap. One stored already, its commit's
+/// answer lost, is left as it is; another entry in its place is refused.
 async fn store_entry(
     tx: &mut sqlx::PgConnection,
     id: u64,
     sequence: u64,
     signed: &Signed,
 ) -> Result<(), ServerError> {
-    sqlx::query(
-        "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($1, $2, $3, $4)
+    let entry = signed.encode_to_vec();
+    let stored = sqlx::query(
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT $1, $2, $3, $4 WHERE $2 = 0
+            OR EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND sequence = $2 - 1)
          ON CONFLICT (space, sequence) DO NOTHING",
     )
     .bind(i(id))
     .bind(i(sequence))
     .bind(community::entry_hash(signed).as_slice())
-    .bind(signed.encode_to_vec())
+    .bind(&entry)
     .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if stored > 0 {
+        return Ok(());
+    }
+    let same: Option<bool> = sqlx::query_scalar(
+        "SELECT entry = $3 FROM governance_log WHERE space = $1 AND sequence = $2",
+    )
+    .bind(i(id))
+    .bind(i(sequence))
+    .bind(&entry)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(())
+    match same {
+        Some(true) => Ok(()),
+        Some(false) => Err(ServerError::Corrupt(format!(
+            "copied space {id}: another entry {sequence} is stored already"
+        ))),
+        None => Err(ServerError::Corrupt(format!(
+            "copied space {id}: entry {sequence} came, but the one before it isn't stored"
+        ))),
+    }
 }
 
 /// Copies space `source.id` until its move lands or the copy is dropped, in
@@ -1809,14 +1834,23 @@ async fn keep(app: &App, source: &Source) {
     }
 }
 
-/// What a copy holds so far.
+/// How much a copy holds.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    /// Bytes stored: log entries, commits, messages and files.
+    bytes: u64,
+    messages: u64,
+}
+
+/// What a copy holds so far, as stored: what a transaction adds counts here
+/// only once it is committed, so after one that failed the next pass asks
+/// for the same again.
+#[derive(Clone)]
 pub(crate) struct Copied {
     pub state: Community,
     pub messages_after: u64,
     pub commits_after: HashMap<u64, u64>,
-    /// Bytes stored: log entries, commits, messages and files.
-    bytes: u64,
-    messages: u64,
+    held: Held,
     /// When the copy was asked for, and whether it was ever complete.
     started: std::time::SystemTime,
     complete: bool,
@@ -1825,6 +1859,10 @@ pub(crate) struct Copied {
     pub here: Hub,
     /// Whether it may lack files of messages it holds ([`fetch_missing`]).
     pub lacks: bool,
+    /// Whether the log stored for it, a replica, goes on past `state` with
+    /// entries that don't replay (one between them is missing, say): read
+    /// from its hub again from there on ([`pass_log`]).
+    pub broken: bool,
 }
 
 impl Copied {
@@ -1833,17 +1871,26 @@ impl Copied {
         self.state.hub.as_ref() == Some(&self.here)
     }
 
-    /// Counts what was just stored, refusing past the bounds: those of a
+    /// `held` with `bytes` and `messages` more, for the caller to keep in
+    /// `self.held` once they are stored. Refused past the bounds: those of a
     /// copy, or twice them once its move names this server, so writes
     /// made while the copy waited for its move still land and a hub
     /// sending without end still stops.
-    fn charge(&mut self, max_bytes: u64, bytes: u64, messages: u64) -> Result<(), Copying> {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.messages = self.messages.saturating_add(messages);
+    fn charge(
+        &self,
+        held: Held,
+        max_bytes: u64,
+        bytes: u64,
+        messages: u64,
+    ) -> Result<Held, Copying> {
+        let held = Held {
+            bytes: held.bytes.saturating_add(bytes),
+            messages: held.messages.saturating_add(messages),
+        };
         let named = self.named();
         let factor = if named { 2 } else { 1 };
-        if self.bytes > max_bytes.saturating_mul(factor)
-            || self.messages > MAX_MESSAGES * factor
+        if held.bytes > max_bytes.saturating_mul(factor)
+            || held.messages > MAX_MESSAGES * factor
             || self.state.head_sequence >= MAX_ENTRIES * factor
         {
             return Err(if named {
@@ -1852,7 +1899,7 @@ impl Copied {
                 Copying::TooLarge(TOO_LARGE)
             });
         }
-        Ok(())
+        Ok(held)
     }
 
     /// Refuses a copy still incomplete `COPY_WITHIN` after it was asked
@@ -2037,6 +2084,20 @@ pub(crate) async fn fetch_lacked(
 /// doesn't decode or replay, since every entry was checked before it was
 /// stored.
 async fn replay(app: &App, id: u64, through: i64) -> Result<Option<Community>, ServerError> {
+    match replay_prefix(app, id, through).await? {
+        Some((_, Some(broken))) => Err(broken),
+        Some((state, None)) => Ok(Some(state)),
+        None => Ok(None),
+    }
+}
+
+/// As [`replay`], as far as the log replays, and why it does no further. A
+/// long log takes seconds: on a thread of its own, not one that serves.
+async fn replay_prefix(
+    app: &App,
+    id: u64,
+    through: i64,
+) -> Result<Option<(Community, Option<ServerError>)>, ServerError> {
     let rows: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT entry FROM governance_log WHERE space = $1 AND sequence <= $2 ORDER BY sequence",
     )
@@ -2044,25 +2105,49 @@ async fn replay(app: &App, id: u64, through: i64) -> Result<Option<Community>, S
     .bind(through)
     .fetch_all(&app.pool)
     .await?;
-    let corrupt = |e: String| ServerError::Corrupt(format!("copied space {id}: {e}"));
-    let mut entries = rows
-        .iter()
-        .map(|b| Signed::decode(b.as_slice()).map_err(|e| corrupt(e.to_string())));
-    let Some(first) = entries.next() else {
-        return Ok(None);
-    };
-    let (mut state, _) = Community::found(&first?).map_err(|e| corrupt(e.to_string()))?;
-    for entry in entries {
-        state.apply(&entry?).map_err(|e| corrupt(e.to_string()))?;
-    }
-    Ok(Some(state))
+    let replayed = tokio::task::spawn_blocking(move || {
+        let corrupt = |e: String| ServerError::Corrupt(format!("copied space {id}: {e}"));
+        let mut entries = rows
+            .iter()
+            .map(|b| Signed::decode(b.as_slice()).map_err(|e| corrupt(e.to_string())));
+        let Some(first) = entries.next() else {
+            return Ok(None);
+        };
+        let (mut state, _) = Community::found(&first?).map_err(|e| corrupt(e.to_string()))?;
+        for entry in entries {
+            let applied = entry.and_then(|entry| {
+                let after = state.head_sequence;
+                let applied = state.apply(&entry).map(drop);
+                applied.map_err(|e| corrupt(format!("after entry {after}: {e}")))
+            });
+            if let Err(e) = applied {
+                return Ok(Some((state, Some(e))));
+            }
+        }
+        Ok(Some((state, None)))
+    });
+    replayed
+        .await
+        .map_err(|e| ServerError::Corrupt(format!("replaying space {id} stopped: {e}")))?
 }
 
-/// Replays what a copy stored so far.
+/// Replays what a copy stored so far: of a replica whose log is broken, as
+/// far as it replays, since its hub holds the rest.
 pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
-    let Some(state) = replay(app, id, i64::MAX).await? else {
+    let Some((state, broken)) = replay_prefix(app, id, i64::MAX).await? else {
         return Err(Copying::Refused("the copy holds no log".into()));
     };
+    if let Some(e) = broken.as_ref() {
+        let replica: Option<bool> =
+            sqlx::query_scalar("SELECT replica AND NOT landed FROM spaces WHERE id = $1")
+                .bind(i(id))
+                .fetch_optional(&app.pool)
+                .await?;
+        if replica != Some(true) {
+            return Err(Copying::Server(broken.expect("just seen")));
+        }
+        tracing::warn!(error = %e, space = id, "the log of a conversation's copy here is broken; it is read from its hub again from there on");
+    }
     let messages_after: Option<i64> =
         sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = $1")
             .bind(i(id))
@@ -2095,8 +2180,10 @@ pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
         state,
         messages_after: messages_after.map_or(0, u),
         commits_after: commits.into_iter().map(|(g, e)| (u(g), u(e))).collect(),
-        bytes: u(bytes),
-        messages: u(messages),
+        held: Held {
+            bytes: u(bytes),
+            messages: u(messages),
+        },
         started: std::time::UNIX_EPOCH + Duration::from_secs(u(started)),
         complete,
         here: Hub {
@@ -2104,6 +2191,7 @@ pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
             space: id,
         },
         lacks,
+        broken: broken.is_some(),
     })
 }
 
@@ -2167,19 +2255,30 @@ pub(crate) async fn pass_log(
         );
         let page: pb::PeerLog = pull_held(app, source, copied, &path).await?;
         if page.entries.is_empty() {
+            if copied.broken {
+                // Whole again, up to where its hub's ends.
+                delete_entries_from(app, source, copied.state.head_sequence + 1).await?;
+                copied.broken = false;
+            }
             store_attestations(app, source, &copied.state, &page.attestations).await?;
             return Ok(());
         }
+        // Taken in once the page is stored: a page refused half way, or a
+        // write that failed, leaves the copy where it was.
+        let mut next = copied.clone();
         let mut tx = begin_write(app, source).await?;
         for signed in &page.entries {
-            let applied = copied.state.apply(signed).map_err(|e| {
+            let applied = next.state.apply(signed).map_err(|e| {
                 Copying::Refused(format!(
                     "entry {} doesn't replay: {e}",
-                    copied.state.head_sequence + 1
+                    next.state.head_sequence + 1
                 ))
             })?;
+            if copied.broken {
+                replace_other(&mut tx, id, applied.sequence, signed).await?;
+            }
             store_entry(&mut tx, id, applied.sequence, signed).await?;
-            copied.charge(max_bytes, signed.encoded_len() as u64, 0)?;
+            next.held = next.charge(next.held, max_bytes, signed.encoded_len() as u64, 0)?;
             if let Effect::MessageDeleted {
                 channel,
                 message_id,
@@ -2196,7 +2295,41 @@ pub(crate) async fn pass_log(
             }
         }
         tx.commit().await?;
+        *copied = next;
     }
+}
+
+/// Makes room for entry `signed` of a replica's broken log, where another
+/// is stored in its place: that one and all after it go.
+async fn replace_other(
+    tx: &mut sqlx::PgConnection,
+    id: u64,
+    sequence: u64,
+    signed: &Signed,
+) -> Result<(), ServerError> {
+    sqlx::query(
+        "DELETE FROM governance_log WHERE space = $1 AND sequence >= $2
+           AND EXISTS (SELECT 1 FROM governance_log
+                       WHERE space = $1 AND sequence = $2 AND entry <> $3)",
+    )
+    .bind(i(id))
+    .bind(i(sequence))
+    .bind(signed.encode_to_vec())
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Deletes the entries of `source`'s copy from `sequence` on.
+async fn delete_entries_from(app: &App, source: &Source, sequence: u64) -> Result<(), Copying> {
+    let mut tx = begin_write(app, source).await?;
+    sqlx::query("DELETE FROM governance_log WHERE space = $1 AND sequence >= $2")
+        .bind(i(source.id))
+        .bind(i(sequence))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Takes everything the old hub stored since the last pass: the log, the
@@ -2303,8 +2436,9 @@ pub(crate) async fn pass_groups(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    copied.charge(max_bytes, written * ROW_BYTES, 0)?;
+    let held = copied.charge(copied.held, max_bytes, written * ROW_BYTES, 0)?;
     tx.commit().await?;
+    copied.held = held;
     copied
         .commits_after
         .retain(|g, _| groups.groups.iter().any(|x| x.name == *g));
@@ -2332,6 +2466,7 @@ pub(crate) async fn pass_groups(
                 }
                 break;
             };
+            let mut held = copied.held;
             let mut tx = begin_write(app, source).await?;
             for c in &page.commits {
                 let stored = sqlx::query(
@@ -2352,10 +2487,11 @@ pub(crate) async fn pass_groups(
                 .rows_affected();
                 if stored > 0 {
                     let bytes = c.commit.len() + c.welcome.len() + c.tree.len();
-                    copied.charge(max_bytes, bytes as u64 + ROW_BYTES, 0)?;
+                    held = copied.charge(held, max_bytes, bytes as u64 + ROW_BYTES, 0)?;
                 }
             }
             tx.commit().await?;
+            copied.held = held;
             copied.commits_after.insert(g.name, last);
         }
     }
@@ -2400,6 +2536,7 @@ async fn store_messages(
     page: &pb::PeerMessages,
 ) -> Result<(), Copying> {
     let max_bytes = app.config.move_max_bytes;
+    let mut held = copied.held;
     let mut tx = begin_write(app, source).await?;
     let ordered = page.messages.windows(2).all(|w| w[0].id < w[1].id)
         && page.messages.first().is_some_and(|m| m.id > after)
@@ -2468,11 +2605,11 @@ async fn store_messages(
             .await
             .map_err(|e| Copying::Refused(format!("a deletion couldn't be copied: {e:?}")))?;
         }
-        copied.charge(max_bytes, m.envelope.len() as u64 * stored, stored)?;
+        held = copied.charge(held, max_bytes, m.envelope.len() as u64 * stored, stored)?;
     }
     for blob in &page.blobs {
         match app.media.note_missing(&mut tx, source.id, blob).await? {
-            Noted::Missing => copied.charge(max_bytes, blob.size, 0)?,
+            Noted::Missing => held = copied.charge(held, max_bytes, blob.size, 0)?,
             Noted::Known => {}
             Noted::Busy => {
                 return Err(Copying::Unreachable(
@@ -2482,6 +2619,7 @@ async fn store_messages(
         }
     }
     tx.commit().await?;
+    copied.held = held;
     if page.blobs.is_empty() {
         return Ok(());
     }
