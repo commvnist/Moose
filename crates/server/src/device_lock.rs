@@ -1,8 +1,8 @@
 //! Remote wipe for locked devices (docs/design/0003-device-lock.md): the
 //! home keeps a share each locked device needs to open what it stores,
-//! and gives it only for one of the device's unlock proofs, while the
-//! device is on the account, and for at most ten wrong proofs since the
-//! share was stored.
+//! and gives it only for one of the device's unlock proofs, for at most
+//! ten wrong proofs since the share was stored, and until a device that may
+//! erase this one removes it (`crate::account::remove_device`).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -80,7 +80,8 @@ fn gone() -> Failure {
 
 /// Stores the asking device's share `id` (the same id again is the same
 /// row, its failure count back at 0), deleting every other share of the
-/// device except `keep`.
+/// device except `keep`: only for a session that showed it holds the
+/// device's key, as the device can't open what it keeps without its share.
 pub async fn put(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -101,11 +102,13 @@ pub async fn put(
     let mut tx = app.pool.begin().await?;
     // The account's lock serialises every change of its devices' shares.
     lock_account(&mut tx, &name, &headers).await?;
-    let device: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
-            .bind(bearer_hash(&headers)?)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (device, proved): (Option<Vec<u8>>, bool) = sqlx::query_as(
+        "SELECT device_key, coalesce(proved_device = device_key, false)
+         FROM account_sessions WHERE token_hash = $1",
+    )
+    .bind(bearer_hash(&headers)?)
+    .fetch_one(&mut *tx)
+    .await?;
     let Some(device) = device else {
         // Its own code, since the device's answer (sign in again) differs
         // from a malformed request's.
@@ -115,7 +118,7 @@ pub async fn put(
             "Sign in again on this device to use remote wipe.",
         ));
     };
-    sqlx::query(
+    let others = sqlx::query(
         "DELETE FROM device_locks
          WHERE name = $1 AND device_key = $2 AND id <> $3 AND id IS DISTINCT FROM $4",
     )
@@ -125,6 +128,13 @@ pub async fn put(
     .bind(&keep)
     .execute(&mut *tx)
     .await?;
+    if others.rows_affected() > 0 && !proved {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "This device has another lock on your server. Update the app and open it again, or sign in again on this device.",
+        ));
+    }
     let stored = sqlx::query(
         "INSERT INTO device_locks (id, name, device_key, share, auth_hashes)
          VALUES ($1, $2, $3, $4, $5)

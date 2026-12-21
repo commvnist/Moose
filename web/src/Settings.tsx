@@ -681,7 +681,7 @@ function DeviceLock() {
         <p className="muted">
           {state.remote
             ? "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check."
-            : "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once this device is removed from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached."}
+            : "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once a device you've had as long, or longer, removes this one from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached."}
         </p>
       )}
       {mode === "passkey" && (
@@ -781,8 +781,8 @@ function DeviceLock() {
             </p>
             {state.remote && (
               <p className="muted">
-                Remote wipe is on: your home server keeps a share this device needs to unlock, which goes when this device
-                is removed from your account.
+                Remote wipe is on: your home server keeps a share this device needs to unlock, which goes when a
+                device you've had as long as this one, or longer, removes it from your account.
               </p>
             )}
             <label>
@@ -824,7 +824,7 @@ function DeviceLock() {
               </Setting>
             )}
             {(state.remote || state.remoteOffered) && (
-              <Setting name="Remote wipe" about="Once this device is removed from your account, it can't be unlocked.">
+              <Setting name="Remote wipe" about="Once a device you've had as long as this one, or longer, removes it from your account, it can't be unlocked.">
                 <button type="button" aria-label={state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"} onClick={() => setMode("remote")}>
                   {state.remote ? "Turn off…" : "Turn on…"}
                 </button>

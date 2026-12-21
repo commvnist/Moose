@@ -467,6 +467,8 @@ function homeLock(): Remote {
       return { share: new Uint8Array(unb64(body.share)), failures: body.failures };
     },
     async put(id, share, auths, keep) {
+      // It may drop a share left from before, which takes the proof.
+      await proveSession();
       const response = await authed(signedIn(), "PUT", "/v1/account/device-lock", {
         id,
         share: b64(share),

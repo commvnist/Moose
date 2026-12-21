@@ -3528,6 +3528,45 @@ async fn a_device_listed_later_signs_an_earlier_one_out_and_erases_nothing_there
     );
 }
 
+/// Without its share a device with remote wipe on can't open what it keeps,
+/// so the share goes only by the rule for erasing.
+#[tokio::test]
+async fn a_later_device_leaves_an_earlier_one_its_remote_wipe_share() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    let account = Devices { http: &http, owner };
+    let laptop_key = &account.owner.device;
+    let lock = async |token: &str, id| {
+        let body = lock_put(id, &[7], None);
+        http.put_as("/v1/account/device-lock", token, body)
+            .await
+            .status
+    };
+    assert_eq!(lock(&laptop, 1).await, 204);
+    let thief_key = SigningKey::generate();
+    let thief = account.sign_in(&thief_key).await;
+    account
+        .put(&thief, &account.listing(2, &[&thief_key]))
+        .await;
+    assert!(!account.removal_erases(&thief, laptop_key).await);
+    assert_eq!(lock_open(&http, 1, 7).await.status, 200, "by the removal");
+    let theirs = document_of_only(&account.owner, 3, &thief_key);
+    account.put(&thief, &theirs).await;
+    assert_eq!(lock_open(&http, 1, 7).await.status, 200, "by the document");
+    // The share alone doesn't have the laptop count as signed in.
+    let reply = http.get_as("/v1/account/devices", &thief).await;
+    let known: moose_server::account::AccountDevices = serde_json::from_value(reply.body).unwrap();
+    assert_eq!(known.signed_in, [B64.encode(thief_key.public().to_vec())]);
+    // The laptop's key named, and not held.
+    let named = Some(B64.encode(laptop_key.public().to_vec()));
+    let claimed = token_of(&password_login_naming(&http, "owner", "pw", named).await);
+    assert_eq!(lock(&claimed, 2).await, 403);
+    assert_eq!(lock_open(&http, 1, 7).await.status, 200, "by another lock");
+}
+
 /// Whoever learns the password can sign in without end, naming a key of the
 /// person's: that ends no session that showed it holds one.
 #[tokio::test]
@@ -4386,7 +4425,8 @@ async fn a_device_s_shares_go_with_the_device_and_with_a_key_change_except_the_a
     );
     let address = format!("owner@{DOMAIN}");
     let phone = SigningKey::generate().public();
-    let tablet = SigningKey::generate().public();
+    let tablet_key = SigningKey::generate();
+    let tablet = tablet_key.public();
     let named = |device: &PublicKey| {
         let device = Some(B64.encode(device.as_bytes()));
         let http = &http;
@@ -4394,6 +4434,7 @@ async fn a_device_s_shares_go_with_the_device_and_with_a_key_change_except_the_a
     };
     let phone_token = named(&phone).await;
     let tablet_token = named(&tablet).await;
+    assert_eq!(prove(&http, &tablet_token, &tablet_key).await, 204);
     let put = |token: &str, body: Value| {
         let (http, token) = (&http, token.to_string());
         async move {
@@ -4445,7 +4486,8 @@ async fn a_device_s_shares_go_with_the_device_and_with_a_key_change_except_the_a
     assert_eq!(deleted.status, 204);
     assert_eq!(lock_open(&http, 4, 4).await.status, 404);
 
-    // Removing the phone deletes its share; the others' stay.
+    // Removing the phone deletes its share, as it was listed no earlier than
+    // the tablet; the others' stay.
     let listing = document_listing(&owner, &address, 2, &[phone, tablet], &owner.recovery);
     assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
     let without_phone = moose_core::identity::next_document(&owner.identity, &listing, |c| {

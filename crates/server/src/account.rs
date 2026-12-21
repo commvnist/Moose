@@ -2569,7 +2569,8 @@ pub struct DeviceRemoved {
 /// `POST /v1/account/remove-device`: the person removes a device, as
 /// another one says that is on the account and showed it holds its key.
 /// The device is signed out, and deletes what it kept if it was listed no
-/// earlier than the one asking (`erasable`). It does so on this word alone:
+/// earlier than the one asking (`erasable`); else it also keeps its
+/// remote-wipe share, without which it couldn't open that. It deletes on this word alone:
 /// a document that leaves it out, whoever stored it, only signs it out. The
 /// account's document changes separately, and may leave the device out
 /// already. A server up to 0.8.0 answers 204, and has every one delete.
@@ -2616,17 +2617,18 @@ pub async fn remove_device(
         .execute(&mut *tx)
         .await?;
     }
-    // Its sign-in ends, and its remote-wipe share goes.
-    for ends in [
-        "DELETE FROM account_sessions WHERE name = $1 AND device_key = $2",
-        "DELETE FROM device_locks WHERE name = $1 AND device_key = $2",
-    ] {
-        sqlx::query(ends)
+    if erases {
+        sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key = $2")
             .bind(&name)
             .bind(device.to_vec())
             .execute(&mut *tx)
             .await?;
     }
+    sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND device_key = $2")
+        .bind(&name)
+        .bind(device.to_vec())
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     let identity =
         PublicKey::from_bytes(&identity).map_err(|e| ServerError::Corrupt(e.to_string()))?;
@@ -2638,8 +2640,9 @@ pub async fn remove_device(
 #[derive(Deserialize, Serialize, Debug)]
 pub struct AccountDevices {
     /// Those that came in by a passkey, a password or a link, and whose
-    /// sign-in holds or that keep a remote-wipe share here. The identity
-    /// key alone makes a device neither, though it can list any.
+    /// sign-in holds or that keep a remote-wipe share here and weren't
+    /// signed out. The identity key alone makes a device neither, though it
+    /// can list any.
     pub signed_in: Vec<String>,
     /// Those the person removed.
     pub removed: Vec<String>,
@@ -2664,7 +2667,10 @@ pub async fn devices(
         "SELECT device_key FROM account_sessions
          WHERE name = $1 AND device_key IS NOT NULL AND expires_at > now()
            AND created_at > now() - make_interval(days => $2)
-         UNION SELECT device_key FROM device_locks WHERE name = $1",
+         UNION SELECT l.device_key FROM device_locks l JOIN home_accounts a USING (name)
+         WHERE l.name = $1 AND NOT EXISTS (
+             SELECT 1 FROM signed_out_devices s
+             WHERE s.identity_key = a.identity_key AND s.device_key = l.device_key)",
     )
     .bind(&name)
     .bind(SESSION_MAX_DAYS)
@@ -3163,12 +3169,18 @@ pub async fn identity_put(
         .execute(&mut *tx)
         .await?;
         // A removed device's shares go, so neither it nor a copy of what
-        // it stores opens again where remote wipe was on.
-        sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key = ANY($2)")
-            .bind(&name)
-            .bind(&revoked)
-            .execute(&mut *tx)
-            .await?;
+        // it stores opens again where remote wipe was on: only for one the
+        // asking device may have delete that, and for itself.
+        if let Some(asking) = &asking {
+            let identity = document.identity_key.as_bytes().as_slice();
+            let mut shut = erasable(&mut tx, identity, asking, &revoked).await?;
+            shut.extend(revoked.iter().filter(|d| *d == asking).cloned());
+            sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key = ANY($2)")
+                .bind(&name)
+                .bind(&shut)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     tx.commit().await?;
     app.events.devices_revoked(
