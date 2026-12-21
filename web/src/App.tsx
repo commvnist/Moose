@@ -6354,7 +6354,7 @@ function Friends({
                 </span>
                 <button
                   className="small"
-                  aria-label={`Erase ${d.label || "Unnamed device"}`}
+                  aria-label={`Erase it: ${d.label || "Unnamed device"}`}
                   onClick={() => {
                     const name = d.label || "Unnamed device";
                     if (
