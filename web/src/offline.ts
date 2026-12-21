@@ -7,7 +7,10 @@ let started = false;
 /// Has a new worker that still waits ask again to be let in. It asks once
 /// as it installs, but Chromium forgets that when a request reaches the
 /// worker before it in the same moment, and the new one would wait minutes.
-function letIn(registration: ServiceWorkerRegistration) {
+function letIn(registration: ServiceWorkerRegistration | undefined) {
+  // A browser that registers no workers, as one driven for tests may,
+  // answers nothing.
+  if (!registration) return;
   let next = 0;
   const ask = () => {
     if (!registration.waiting) return;
@@ -48,7 +51,7 @@ export function startOffline(onUpdate: () => void) {
   // tab shown again while still registering looks too.
   const look = () =>
     void registered
-      .then((registration) => registration.update())
+      .then((registration: ServiceWorkerRegistration | undefined) => registration?.update())
       .catch((e: unknown) => console.warn("couldn't look for a new release", e));
   setInterval(look, 60 * 60_000);
   addEventListener("online", look);
