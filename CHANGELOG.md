@@ -29,6 +29,10 @@ doesn't exist.
   home server at once, not only on its own connection.
 - A device whose change to a conversation's encryption was refused lets the
   other devices go first, so messages wait less for a change that works.
+- One conversation, call or server that fails no longer stops the server's
+  regular clean-up of the others, its failover notices or its network copies,
+  and the log says when a network server's conversations reach the 500 copies
+  kept for one server.
 
 ## [0.8.0] - 2026-12-21
 

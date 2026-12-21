@@ -32,6 +32,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use futures_util::StreamExt as _;
 use moose_core::address::Host;
 use moose_core::keys::{PublicKey, Purpose};
 use moose_proto::Message as _;
@@ -42,6 +43,7 @@ use crate::account::Failure;
 use crate::config::{Config, NetworkConfig};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
+use crate::limits::Episodes;
 use crate::servers::Answer;
 use crate::{App, community, moves, peer};
 
@@ -50,6 +52,11 @@ const READ_EVERY: Duration = Duration::from_secs(600);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A list's largest size: 1,000 servers' domains fit well within it.
 const LIST_MAX_BYTES: usize = 256 * 1024;
+/// Peers asked at once which conversations to copy, so a slow one doesn't
+/// hold up the copies from the rest.
+const PEERS_AT_ONCE: usize = 4;
+/// How long one peer's conversations are begun to be copied in one round.
+const FROM_ONE_FOR: Duration = Duration::from_secs(60);
 /// Conversations in one answer to a peer asking which to copy.
 const REPLICAS_PAGE: i64 = 1000;
 const INVITE_SCHEME: &str = "moose-network:";
@@ -370,6 +377,7 @@ pub async fn follow(app: Arc<App>) {
         return;
     }
     let mut read_at: Option<Instant> = None;
+    let full = Episodes::default();
     let mut tick = tokio::time::interval(app.config.network_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -383,16 +391,20 @@ pub async fn follow(app: Arc<App>) {
             }
         }
         if app.config.replicas {
-            for peer in app.network.peers(&app).await {
-                copy_from(&app, &peer).await;
-            }
+            futures_util::stream::iter(app.network.peers(&app).await)
+                .for_each_concurrent(PEERS_AT_ONCE, async |peer| {
+                    copy_from(&app, &peer, &full).await;
+                })
+                .await;
         }
     }
 }
 
 /// Starts copying each conversation `peer` lists for this server that
-/// isn't held here yet.
-async fn copy_from(app: &Arc<App>, peer: &Host) {
+/// isn't held here yet. A peer at the limit of copies is warned of once
+/// (`full`).
+async fn copy_from(app: &Arc<App>, peer: &Host, full: &Episodes<Host>) {
+    let began = Instant::now();
     let listed = peer::pull::<pb::PeerReplicas>(
         app,
         peer,
@@ -442,17 +454,19 @@ async fn copy_from(app: &Arc<App>, peer: &Host) {
             return;
         }
     };
+    let mut lacked = listed;
+    lacked.retain(|r| !held.contains(&r.space) && !following.contains(&r.root_hash));
     // Each copy started reads the conversation's whole log first: none is
     // tried while every copy place is taken, nor past the 500 copies a
     // peer may have kept here (counting those kept for members too).
     if held.len() >= crate::spaces::MAX_SPACES_PER_CREATOR as usize {
+        if !lacked.is_empty() && full.first(peer.clone(), Instant::now()) {
+            tracing::warn!(peer = %peer, lacked = lacked.len(), "this server holds 500 copies of a network peer's conversations, the most it keeps for one: the rest have no copy here");
+        }
         return;
     }
-    for r in listed
-        .iter()
-        .filter(|r| !held.contains(&r.space) && !following.contains(&r.root_hash))
-    {
-        if app.copies.available_permits() == 0 {
+    for r in lacked {
+        if app.copies.available_permits() == 0 || began.elapsed() > FROM_ONE_FOR {
             return;
         }
         let Ok(root) = <[u8; 32]>::try_from(r.root_hash.as_slice()) else {

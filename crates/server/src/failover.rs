@@ -57,6 +57,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use futures_util::StreamExt as _;
 use moose_core::address::Host;
 use moose_core::community::{self, Community, Side};
 use moose_core::keys::PublicKey;
@@ -79,6 +80,13 @@ const MOST_BACKOFF_SECONDS: f64 = 300.0;
 /// them at once.
 const CLAIM_SECONDS: f64 = 60.0;
 const TELL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Notices sent at once, and those one round takes: as many as are sent
+/// within the hold on them where no server answers.
+const TELL_AT_ONCE: usize = 8;
+const TELL_ROUND: i64 = 32;
+const _: () = assert!(
+    TELL_ROUND as u64 / TELL_AT_ONCE as u64 * TELL_TIMEOUT.as_secs() < CLAIM_SECONDS as u64
+);
 /// The largest answer: the receiver's side of the split.
 const ANSWER_BYTES: usize = 4 << 20;
 /// The most entries of a log read to settle a split; past it a copy is
@@ -1523,7 +1531,7 @@ pub async fn tell(app: Arc<App>) {
 }
 
 /// Sends the notices due now, each taken for a minute so no other process
-/// sends it meanwhile.
+/// sends it meanwhile. One that fails holds up none of the others.
 async fn tell_due(app: &App) -> Result<(), ServerError> {
     sqlx::query(
         "DELETE FROM failover_notices WHERE created_at < now() - make_interval(days => $1)",
@@ -1535,41 +1543,53 @@ async fn tell_due(app: &App) -> Result<(), ServerError> {
         "UPDATE failover_notices SET next_at = now() + make_interval(secs => $1)
          WHERE (space, domain) IN (
              SELECT space, domain FROM failover_notices WHERE next_at <= now()
-             ORDER BY next_at LIMIT 100 FOR UPDATE SKIP LOCKED)
+             ORDER BY next_at LIMIT $2 FOR UPDATE SKIP LOCKED)
          RETURNING space, domain, tries",
     )
     .bind(CLAIM_SECONDS)
+    .bind(TELL_ROUND)
     .fetch_all(&app.pool)
     .await?;
-    for (space, domain, tries) in due {
-        let done = match Host::parse(&domain) {
-            Ok(to) => tell_one(app, space as u64, &to).await,
-            Err(_) => Ok(true),
-        };
-        let done = done.unwrap_or_else(|e| {
-            if tries == 0 {
-                tracing::info!(error = %e, space, to = domain, "a server wasn't told of a failover yet; telling it again later");
+    futures_util::stream::iter(due)
+        .for_each_concurrent(TELL_AT_ONCE, async |(space, domain, tries)| {
+            if let Err(e) = tell_noted(app, space, &domain, tries).await {
+                tracing::warn!(error = %e, space, to = domain, "noting whether a server was told of a failover failed; telling it again in a minute");
             }
-            false
-        });
-        if done {
-            sqlx::query("DELETE FROM failover_notices WHERE space = $1 AND domain = $2")
-                .bind(space)
-                .bind(&domain)
-                .execute(&app.pool)
-                .await?;
-        } else {
-            let wait = 2f64.powi(tries.clamp(0, 9) + 1).min(MOST_BACKOFF_SECONDS);
-            sqlx::query(
-                "UPDATE failover_notices SET tries = tries + 1, next_at = now() + make_interval(secs => $3)
-                 WHERE space = $1 AND domain = $2",
-            )
+        })
+        .await;
+    Ok(())
+}
+
+/// Sends the notice of the failover of conversation `space` to `domain`,
+/// told `tries` times before, and notes how that went.
+async fn tell_noted(app: &App, space: i64, domain: &str, tries: i32) -> Result<(), sqlx::Error> {
+    let done = match Host::parse(domain) {
+        Ok(to) => tell_one(app, space as u64, &to).await,
+        Err(_) => Ok(true),
+    };
+    let done = done.unwrap_or_else(|e| {
+        if tries == 0 {
+            tracing::info!(error = %e, space, to = domain, "a server wasn't told of a failover yet; telling it again later");
+        }
+        false
+    });
+    if done {
+        sqlx::query("DELETE FROM failover_notices WHERE space = $1 AND domain = $2")
             .bind(space)
-            .bind(&domain)
-            .bind(wait)
+            .bind(domain)
             .execute(&app.pool)
             .await?;
-        }
+    } else {
+        let wait = 2f64.powi(tries.clamp(0, 9) + 1).min(MOST_BACKOFF_SECONDS);
+        sqlx::query(
+            "UPDATE failover_notices SET tries = tries + 1, next_at = now() + make_interval(secs => $3)
+             WHERE space = $1 AND domain = $2",
+        )
+        .bind(space)
+        .bind(domain)
+        .bind(wait)
+        .execute(&app.pool)
+        .await?;
     }
     Ok(())
 }

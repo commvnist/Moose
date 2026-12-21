@@ -467,7 +467,8 @@ impl Spaces {
 
     /// Deletes every space whose members have all left, and every space
     /// made more than a day ago and never founded, with everything stored
-    /// for it.
+    /// for it. One that fails is left to the next sweep, and holds up none of
+    /// the others.
     pub async fn sweep(&self) -> Result<(), ServerError> {
         let aside = self.set_aside.lock().expect("set aside lock").clone();
         for space in aside {
@@ -498,21 +499,21 @@ impl Spaces {
         .bind(UNFOUNDED_HOURS)
         .fetch_all(&self.pool)
         .await?;
-        let mut map = self.map.write().await;
-        let mut gone = Vec::new();
-        for service in map.values() {
-            service.purge_if_moved_long_ago().await?;
-        }
-        for (&space, service) in map.iter() {
-            if service
-                .delete_if_unused(stale.contains(&(space as i64)))
-                .await?
-            {
-                gone.push(space);
+        for service in self.all().await {
+            let space = service.space();
+            if let Err(e) = service.purge_if_moved_long_ago().await {
+                tracing::warn!(error = %e, space, "deleting what is left of a conversation that moved away failed; retrying in an hour");
             }
-        }
-        for space in gone {
-            map.remove(&space);
+            let unfounded = stale.contains(&(space as i64));
+            match service.delete_if_unused(unfounded).await {
+                Ok(true) => {
+                    self.map.write().await.remove(&space);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, space, "deleting an emptied conversation failed; retrying in an hour");
+                }
+            }
         }
         Ok(())
     }

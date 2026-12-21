@@ -512,3 +512,45 @@ async fn a_conversation_being_loaded_holds_up_no_other() {
     held_back.rollback().await.unwrap();
     assert!(loading.await.unwrap());
 }
+
+/// A conversation that can't be deleted holds up no other the sweep deletes.
+#[tokio::test]
+async fn one_conversation_the_sweep_fails_on_holds_up_no_other() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let mut unfounded = Vec::new();
+    for _ in 0..5 {
+        unfounded.push(a.create_space(pb::SpaceKind::Group).await.unwrap() as i64);
+    }
+    let last = unfounded.pop().unwrap();
+    sqlx::query("UPDATE spaces SET created_at = now() - interval '2 days'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    // The others are refused: the sweep takes them in no set order.
+    sqlx::query("ALTER TABLE spaces ADD COLUMN kept BOOLEAN")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spaces SET kept = id = ANY($1)")
+        .bind(&unfounded)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE DELETE ON spaces
+         FOR EACH ROW WHEN (OLD.kept) EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&server.pool).await.unwrap();
+    }
+    server.app.spaces.sweep().await.unwrap();
+    let mut left: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    left.sort();
+    unfounded.sort();
+    assert_eq!(left, unfounded, "{last} is deleted");
+}

@@ -1894,3 +1894,42 @@ async fn a_failover_notice_from_a_server_the_log_never_named_reads_no_log() {
         .unwrap();
     assert_eq!(tell_from(c, A, notice).await, 404);
 }
+
+/// A notice that can't be noted as sent holds up none of the others due.
+#[tokio::test]
+async fn one_failover_notice_that_fails_holds_up_no_other() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    for sql in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE DELETE ON failover_notices
+         FOR EACH ROW WHEN (OLD.domain LIKE 'stuck%') EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&a.pool).await.unwrap();
+    }
+    // Nothing is left to tell of a conversation that didn't fail over, so
+    // each is only deleted. The one that can be is stored last, as a round
+    // takes them in the order they are stored.
+    sqlx::query(
+        "INSERT INTO failover_notices (space, domain, next_at)
+         SELECT $1, d, now() - interval '1 hour' * n
+         FROM unnest(ARRAY['stuck1.example', 'stuck2.example', 'stuck3.example', 'due.example'])
+              WITH ORDINALITY AS t (d, n)",
+    )
+    .bind(chat.space as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    until("the notice that can be noted", || async {
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT domain FROM failover_notices WHERE domain NOT LIKE 'stuck%'",
+        )
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+        left.is_empty()
+    })
+    .await;
+}
