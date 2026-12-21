@@ -15,39 +15,12 @@ use moose_core::community::{
     FAILOVER_AFTER_SECONDS, entry_hash, open_entry, sign_reachability, sign_vouch,
 };
 use moose_server::servers::Answer;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 const A: &str = "a.example";
 const B: &str = "b.example";
 const C: &str = "c.example";
 const D: &str = "d.example";
-
-/// Forwards each connection `listener` takes to `target` while the link
-/// is up; once `cut`, refuses new connections and drops open ones.
-fn link(listener: TcpListener, target: SocketAddr, cut: &watch::Sender<bool>) {
-    let watching = cut.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut inbound, _)) = listener.accept().await else {
-                return;
-            };
-            let mut down = watching.subscribe();
-            if *down.borrow() {
-                continue;
-            }
-            tokio::spawn(async move {
-                let Ok(mut outbound) = TcpStream::connect(target).await else {
-                    return;
-                };
-                tokio::select! {
-                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
-                    _ = down.wait_for(|cut| *cut) => {}
-                }
-            });
-        }
-    });
-}
 
 /// Servers a, b and c, b and c reaching a only through a link the test
 /// cuts; each takes a failover once its replica's hub was out of reach
@@ -61,55 +34,6 @@ async fn three() -> (Vec<TestServer>, watch::Sender<bool>) {
 async fn three_linking(linked: &[&str]) -> (Vec<TestServer>, watch::Sender<bool>) {
     let links: Vec<(&str, &str)> = linked.iter().map(|from| (*from, A)).collect();
     servers_linking(&[A, B, C], &links).await
-}
-
-/// Servers `domains`, each `(from, to)` of `links` reaching `to` only
-/// through a link the test cuts (all at once); each takes a failover once
-/// its replica's hub was out of reach for a second.
-async fn servers_linking(
-    domains: &[&str],
-    links: &[(&str, &str)],
-) -> (Vec<TestServer>, watch::Sender<bool>) {
-    servers_linking_with(domains, links, |_, _, _| {}).await
-}
-
-/// As [`servers_linking`], each server further set by `more`, which may
-/// set the failover's wait back.
-async fn servers_linking_with(
-    domains: &[&str],
-    links: &[(&str, &str)],
-    more: impl Fn(usize, &[TestServer], &mut Config),
-) -> (Vec<TestServer>, watch::Sender<bool>) {
-    let mut fronts = Vec::new();
-    for _ in links {
-        fronts.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
-    }
-    let origins: Vec<webauthn_rs::prelude::Url> = fronts
-        .iter()
-        .map(|f| {
-            format!("http://{}", f.local_addr().unwrap())
-                .parse()
-                .unwrap()
-        })
-        .collect();
-    let all = servers_each(domains, |i, started, c| {
-        c.failover_after = Duration::from_secs(1);
-        more(i, started, c);
-        for ((from, to), origin) in links.iter().zip(&origins) {
-            if c.domain.to_string() == *from {
-                c.peer_origins
-                    .insert(Host::parse(to).unwrap(), origin.clone());
-            }
-        }
-    })
-    .await;
-    let (cut, _) = watch::channel(false);
-    for ((_, to), front) in links.iter().zip(fronts) {
-        let target = domains.iter().position(|d| d == to).unwrap();
-        link(front, all[target].addr, &cut);
-    }
-    until_networks_held(&all).await;
-    (all, cut)
 }
 
 /// Alice's conversation on a with Bob (homed at b) and Carol (homed at
@@ -1087,17 +1011,21 @@ async fn a_home_answers_whether_it_reaches_a_hub_only_to_another_members_home() 
 /// home b.example's space `space`: signed by a member, carrying only his
 /// own report, and taken by no server.
 fn bobs_failover_on(log: &[Signed], base: usize, bob: &Person, space: u64) -> Signed {
+    failover_at(log, base, bob, space, now())
+}
+
+/// As [`bobs_failover_on`], signed by any member, at `at`.
+fn failover_at(log: &[Signed], base: usize, signer: &Person, space: u64, at: u64) -> Signed {
     let state = Community::replay(&log[..=base]).unwrap();
-    let at = now();
     let report = sign_reachability(
-        &bob.identity,
+        &signer.identity,
         &state,
         &Host::parse(A).unwrap(),
         at - FAILOVER_AFTER_SECONDS,
         at,
     );
     sign_entry(
-        &bob.identity,
+        &signer.identity,
         base as u64 + 1,
         Some(entry_hash(&log[base])),
         at,
@@ -1111,14 +1039,14 @@ fn bobs_failover_on(log: &[Signed], base: usize, bob: &Person, space: u64) -> Si
     )
 }
 
-/// b.example, a member's home, posts a failover notice to `to` as its
-/// own: the status `to` answers.
-async fn tell_as_b(b: &TestServer, to: &str, notice: pb::PeerFailover) -> u16 {
+/// `from` posts a failover notice to `to` as its own: the status `to`
+/// answers.
+async fn tell_from(from: &TestServer, to: &str, notice: pb::PeerFailover) -> u16 {
     let path = "/v1/peer/failover";
     let body = notice.encode_to_vec();
     let to = Host::parse(to).unwrap();
-    let signature = moose_server::peer::sign(&b.app, &to, "POST", path, &body, now());
-    let (status, _) = b
+    let signature = moose_server::peer::sign(&from.app, &to, "POST", path, &body, now());
+    let (status, _) = from
         .app
         .peers
         .post(
@@ -1144,7 +1072,7 @@ async fn a_replica_reaching_its_hub_is_not_deleted_by_another_homes_notice() {
     let mut split = split_conversation(&all).await;
     let log = split.chat.at_a_alice.entries().await.unwrap();
     let entry = bobs_failover_on(&log, log.len() - 2, &split.chat.bob, 4242);
-    let status = tell_as_b(
+    let status = tell_from(
         b,
         C,
         pb::PeerFailover {
@@ -1181,7 +1109,7 @@ async fn a_replica_follows_only_the_hub_a_sides_entries_name() {
         now(),
         invite(b"anything"),
     );
-    let status = tell_as_b(
+    let status = tell_from(
         b,
         C,
         pb::PeerFailover {
@@ -1241,10 +1169,10 @@ async fn a_hub_its_failovers_server_kept_reaching_does_not_give_way() {
         messages_after: 0,
         refused: None,
     };
-    assert_eq!(tell_as_b(b, A, notice(Some(passed_on))).await, 409);
+    assert_eq!(tell_from(b, A, notice(Some(passed_on))).await, 409);
     // Its own failover is answered refused, b's follower having asked a
     // about the conversation all along.
-    assert_eq!(tell_as_b(b, A, notice(None)).await, 200);
+    assert_eq!(tell_from(b, A, notice(None)).await, 200);
     assert_eq!(superseded_by(a, split.chat.space).await, None);
     assert_eq!(log_head(a, split.chat.space).await as usize, log.len() - 1);
     let next = split
@@ -1900,7 +1828,7 @@ async fn a_founding_server_refuses_a_failover_whose_server_kept_reaching_it() {
         messages_through: 0,
         superseded: None,
     };
-    assert_eq!(tell_as_b(b, A, notice).await, 200);
+    assert_eq!(tell_from(b, A, notice).await, 200);
     assert!(founding_superseded_by(a).await.is_none());
     assert_eq!(log_head(a, 0).await, head);
     let next = at_a_owner
@@ -1950,4 +1878,123 @@ async fn a_replica_that_took_over_lacking_a_file_has_it_from_the_old_hub_once_ba
     assert!(!tell_until_answered(b, at_b, A).await);
     moose_server::moves::fetch_lacking(&b.app).await.unwrap();
     assert_eq!(holds_file(b).await, Some((at_b, Some(100))));
+}
+
+/// A failover notice from a server the conversation's log never named is
+/// refused before the log is read: it is made unreadable here, so reading it
+/// would fail.
+#[tokio::test]
+async fn a_failover_notice_from_a_server_the_log_never_named_reads_no_log() {
+    let all = servers(&[A, B, C]).await;
+    let (a, c) = (&all[0], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let head = chat.at_a_alice.head().await;
+    let failover = sign_entry(
+        &chat.bob.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now(),
+        Change::HubMove(pb::HubMove {
+            space: 9,
+            to_domain: C.into(),
+            reason: pb::MoveReason::Failover as i32,
+            base_sequence: head.sequence,
+            reachability: vec![],
+        }),
+    );
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: chat.space,
+        space: 9,
+        entry: Some(failover),
+        messages_through: 0,
+        superseded: None,
+    };
+    sqlx::query("UPDATE governance_log SET entry = '\\x00' WHERE space = $1 AND sequence = 1")
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(tell_from(c, A, notice).await, 404);
+}
+
+/// Nor is a failover taken from a server the log names only since the entry
+/// the failover builds on.
+#[tokio::test]
+async fn a_failover_from_a_server_named_only_since_its_split_is_refused() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let log = chat.at_a_alice.entries().await.unwrap();
+    // Entry 1 made the channel; Bob, at home at b, joined later.
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: chat.space,
+        space: 4242,
+        entry: Some(failover_at(&log, 1, &chat.alice, 4242, now())),
+        messages_through: 0,
+        superseded: None,
+    };
+    assert_eq!(tell_from(b, A, notice).await, 404);
+}
+
+/// A notice that can't be noted as sent holds up none of the others due.
+#[tokio::test]
+async fn one_failover_notice_that_fails_holds_up_no_other() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    for sql in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE DELETE ON failover_notices
+         FOR EACH ROW WHEN (OLD.domain LIKE 'stuck%') EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&a.pool).await.unwrap();
+    }
+    // Nothing is left to tell of a conversation that didn't fail over, so
+    // each is only deleted. The one that can be is stored last, as a round
+    // takes them in the order they are stored.
+    sqlx::query(
+        "INSERT INTO failover_notices (space, domain, next_at)
+         SELECT $1, d, now() - interval '1 hour' * n
+         FROM unnest(ARRAY['stuck1.example', 'stuck2.example', 'stuck3.example', 'due.example'])
+              WITH ORDINALITY AS t (d, n)",
+    )
+    .bind(chat.space as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    until("the notice that can be noted", || async {
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT domain FROM failover_notices WHERE domain NOT LIKE 'stuck%'",
+        )
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+        left.is_empty()
+    })
+    .await;
+}
+
+/// A hub takes no failover dated past what a device's clock may be ahead:
+/// contact and writes since would count as before it.
+#[tokio::test]
+async fn a_hub_takes_no_failover_signed_in_its_future() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let log = chat.at_a_alice.entries().await.unwrap();
+    let head = log.len() - 1;
+    let failover = failover_at(&log, head, &chat.bob, 4242, now() + 600);
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: chat.space,
+        space: 4242,
+        entry: Some(failover),
+        messages_through: 0,
+        superseded: None,
+    };
+    tell_from(b, A, notice).await;
+    assert_eq!(log_head(a, chat.space).await as usize, head);
 }

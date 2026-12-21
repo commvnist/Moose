@@ -660,15 +660,18 @@ impl Delivery {
     ) -> Result<pb::CommitAccepted, Failure> {
         let result = self.order_commit(community, session, c, now).await;
         if result.is_err() && !c.call {
-            // A refused commit ends its sender's lease on the change, so the
-            // next device need not wait the lease out.
+            // A refused commit ends its sender's lease on the change now, so
+            // the next device need not wait the lease out. It has had its
+            // turn: it waits as one whose lease lapsed does (`claim_commit`).
             if let Some(group) = named_group(community, c.channel, c.group)
                 && let Err(e) = sqlx::query(
-                    "DELETE FROM commit_leases WHERE space = $1 AND group_name = $2 AND device_key = $3",
+                    "UPDATE commit_leases SET expires_at = least(expires_at, $4)
+                     WHERE space = $1 AND group_name = $2 AND device_key = $3",
                 )
                 .bind(sp(community))
                 .bind(i(group))
                 .bind(session.device.as_bytes().as_slice())
+                .bind(i(now))
                 .execute(&self.pool)
                 .await
             {
@@ -2164,9 +2167,11 @@ impl Delivery {
         .bind(sp(community))
         .execute(&self.pool)
         .await?;
+        // Once its holder may take it again too.
+        let lapsed = crate::gateway::now_seconds().saturating_sub(COMMIT_LEASE_SECONDS);
         sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND expires_at < $2")
             .bind(sp(community))
-            .bind(i(crate::gateway::now_seconds()))
+            .bind(i(lapsed))
             .execute(&self.pool)
             .await?;
         sqlx::query(

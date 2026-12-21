@@ -463,3 +463,94 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
     let entry = b.entry(&bob.identity, rename).await;
     b.submit(entry).await.unwrap();
 }
+
+/// A conversation whose log is being read holds up no other: its log is held
+/// back here, as a very long one is by its length.
+#[tokio::test]
+async fn a_conversation_being_loaded_holds_up_no_other() {
+    let (server, .., space) = group_with_bob().await;
+    let unloaded = space ^ 1;
+    for copy in [
+        "INSERT INTO spaces (id, creator, kind) SELECT $2, creator, kind FROM spaces WHERE id = $1",
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT $2, sequence, hash, entry FROM governance_log WHERE space = $1",
+    ] {
+        sqlx::query(copy)
+            .bind(space as i64)
+            .bind(unloaded as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    }
+    let mut held_back = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE governance_log IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held_back)
+        .await
+        .unwrap();
+    let app = server.app.clone();
+    let loading = tokio::spawn(async move { app.spaces.lookup(unloaded).await.is_ok() });
+    let within = std::time::Duration::from_secs(10);
+    let waits = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+         WHERE datname = current_database() AND wait_event_type = 'Lock'
+           AND query LIKE '%FROM governance_log%')";
+    tokio::time::timeout(within, async {
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the conversation starts loading");
+    let other = tokio::time::timeout(within, server.app.spaces.get(space)).await;
+    assert!(
+        other.is_ok(),
+        "another conversation waited for the one being loaded"
+    );
+    held_back.rollback().await.unwrap();
+    assert!(loading.await.unwrap());
+}
+
+/// A conversation that can't be deleted holds up no other the sweep deletes.
+#[tokio::test]
+async fn one_conversation_the_sweep_fails_on_holds_up_no_other() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let mut unfounded = Vec::new();
+    for _ in 0..5 {
+        unfounded.push(a.create_space(pb::SpaceKind::Group).await.unwrap() as i64);
+    }
+    let last = unfounded.pop().unwrap();
+    sqlx::query("UPDATE spaces SET created_at = now() - interval '2 days'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    // The others are refused: the sweep takes them in no set order.
+    sqlx::query("ALTER TABLE spaces ADD COLUMN kept BOOLEAN")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spaces SET kept = id = ANY($1)")
+        .bind(&unfounded)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE DELETE ON spaces
+         FOR EACH ROW WHEN (OLD.kept) EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&server.pool).await.unwrap();
+    }
+    server.app.spaces.sweep().await.unwrap();
+    let mut left: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    left.sort();
+    unfounded.sort();
+    assert_eq!(left, unfounded, "{last} is deleted");
+}

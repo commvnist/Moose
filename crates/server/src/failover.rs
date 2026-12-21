@@ -57,6 +57,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use futures_util::StreamExt as _;
 use moose_core::address::Host;
 use moose_core::community::{self, Community, Side};
 use moose_core::keys::PublicKey;
@@ -79,6 +80,13 @@ const MOST_BACKOFF_SECONDS: f64 = 300.0;
 /// them at once.
 const CLAIM_SECONDS: f64 = 60.0;
 const TELL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Notices sent at once, and those one round takes: as many as are sent
+/// within the hold on them where no server answers.
+const TELL_AT_ONCE: usize = 8;
+const TELL_ROUND: i64 = 32;
+const _: () = assert!(
+    TELL_ROUND as u64 / TELL_AT_ONCE as u64 * TELL_TIMEOUT.as_secs() < CLAIM_SECONDS as u64
+);
 /// The largest answer: the receiver's side of the split.
 const ANSWER_BYTES: usize = 4 << 20;
 /// The most entries of a log read to settle a split; past it a copy is
@@ -238,6 +246,14 @@ fn member_homes(state: &Community) -> impl Iterator<Item = Host> + '_ {
 /// servers keeping copies.
 fn names(state: &Community, host: &Host) -> bool {
     crate::community::names_member_home(state, host) || state.replica_servers.contains(host)
+}
+
+fn not_named_in_log() -> Failure {
+    ApiError::new(
+        ErrorCode::PeerNotNamed,
+        "a copy whose log doesn't name the peer",
+    )
+    .into()
 }
 
 /// How long each other member's home is given to answer whether it
@@ -578,7 +594,7 @@ pub async fn gather(
 }
 
 /// Notes, at a conversation's hub, that `peer` asked about each of
-/// `spaces` now (one statement for a new span, one to extend a span last
+/// `spaces`, or relayed a member's request for it, now (one statement for a new span, one to extend a span last
 /// extended over 10 seconds ago), space 0 among them. Not noted, a
 /// failure is logged and the request served: a missing span only lets an
 /// old hub take a failover that it would otherwise refuse.
@@ -710,16 +726,19 @@ async fn split_of(service: &CommunityService, entry: &Signed) -> Result<Option<S
         )
         .into());
     }
-    let at_fork = Community::replay(&entries[..=base as usize]).map_err(|(i, e)| {
-        ServerError::Corrupt(format!(
-            "space {}: stored entry {i} doesn't replay: {e}",
-            service.space()
-        ))
-    })?;
-    Ok(Some(Split {
-        at_fork,
-        ours: entries[base as usize + 1..].to_vec(),
-    }))
+    let space = service.space();
+    let mut entries = entries;
+    let ours = entries.split_off(base as usize + 1);
+    // A long log takes seconds: on a thread of its own, not one that serves.
+    let at_fork = tokio::task::spawn_blocking(move || Community::replay(&entries))
+        .await
+        .map_err(|e| ServerError::Corrupt(format!("replaying space {space} stopped: {e}")))?
+        .map_err(|(i, e)| {
+            ServerError::Corrupt(format!(
+                "space {space}: stored entry {i} doesn't replay: {e}"
+            ))
+        })?;
+    Ok(Some(Split { at_fork, ours }))
 }
 
 /// Stores `side` as superseding the copy `service`, and tells its members
@@ -927,6 +946,20 @@ async fn settle(
             "A conversation's hub gives way only to the server its failover moved it to.",
         ));
     }
+    // Before the log is read whole, which anyone with a server could ask for
+    // again and again: a server it never named there is refused by what is
+    // held of it.
+    let base = community::open_entry(first).map_err(|_| ApiError::malformed())?;
+    let base = base.0.sequence.saturating_sub(1);
+    if !service
+        .inspect(|state| names(state, peer))
+        .await
+        .unwrap_or(false)
+        && service.stopped_naming_home(peer, base).is_none()
+        && service.stopped_naming_keeper(peer, base).is_none()
+    {
+        return Err(not_named_in_log());
+    }
     let split = split_of(service, first).await?;
     // Only a server the log names as a member's home or among those
     // keeping copies, where the failover split from this copy (its side
@@ -937,11 +970,7 @@ async fn settle(
         (None, None) => false,
     };
     if !named {
-        return Err(ApiError::new(
-            ErrorCode::PeerNotNamed,
-            "a copy whose log doesn't name the peer",
-        )
-        .into());
+        return Err(not_named_in_log());
     }
     let Some(split) = split else {
         // The copy hasn't reached the entry the side built on: a replica
@@ -1108,11 +1137,7 @@ async fn settle_refused(
         return Ok(settled);
     };
     if !names(&state, peer) {
-        return Err(ApiError::new(
-            ErrorCode::PeerNotNamed,
-            "a copy whose log doesn't name the peer",
-        )
-        .into());
+        return Err(not_named_in_log());
     }
     if !replica {
         return Ok(settled);
@@ -1506,7 +1531,7 @@ pub async fn tell(app: Arc<App>) {
 }
 
 /// Sends the notices due now, each taken for a minute so no other process
-/// sends it meanwhile.
+/// sends it meanwhile. One that fails holds up none of the others.
 async fn tell_due(app: &App) -> Result<(), ServerError> {
     sqlx::query(
         "DELETE FROM failover_notices WHERE created_at < now() - make_interval(days => $1)",
@@ -1518,41 +1543,53 @@ async fn tell_due(app: &App) -> Result<(), ServerError> {
         "UPDATE failover_notices SET next_at = now() + make_interval(secs => $1)
          WHERE (space, domain) IN (
              SELECT space, domain FROM failover_notices WHERE next_at <= now()
-             ORDER BY next_at LIMIT 100 FOR UPDATE SKIP LOCKED)
+             ORDER BY next_at LIMIT $2 FOR UPDATE SKIP LOCKED)
          RETURNING space, domain, tries",
     )
     .bind(CLAIM_SECONDS)
+    .bind(TELL_ROUND)
     .fetch_all(&app.pool)
     .await?;
-    for (space, domain, tries) in due {
-        let done = match Host::parse(&domain) {
-            Ok(to) => tell_one(app, space as u64, &to).await,
-            Err(_) => Ok(true),
-        };
-        let done = done.unwrap_or_else(|e| {
-            if tries == 0 {
-                tracing::info!(error = %e, space, to = domain, "a server wasn't told of a failover yet; telling it again later");
+    futures_util::stream::iter(due)
+        .for_each_concurrent(TELL_AT_ONCE, async |(space, domain, tries)| {
+            if let Err(e) = tell_noted(app, space, &domain, tries).await {
+                tracing::warn!(error = %e, space, to = domain, "noting whether a server was told of a failover failed; telling it again in a minute");
             }
-            false
-        });
-        if done {
-            sqlx::query("DELETE FROM failover_notices WHERE space = $1 AND domain = $2")
-                .bind(space)
-                .bind(&domain)
-                .execute(&app.pool)
-                .await?;
-        } else {
-            let wait = 2f64.powi(tries.clamp(0, 9) + 1).min(MOST_BACKOFF_SECONDS);
-            sqlx::query(
-                "UPDATE failover_notices SET tries = tries + 1, next_at = now() + make_interval(secs => $3)
-                 WHERE space = $1 AND domain = $2",
-            )
+        })
+        .await;
+    Ok(())
+}
+
+/// Sends the notice of the failover of conversation `space` to `domain`,
+/// told `tries` times before, and notes how that went.
+async fn tell_noted(app: &App, space: i64, domain: &str, tries: i32) -> Result<(), sqlx::Error> {
+    let done = match Host::parse(domain) {
+        Ok(to) => tell_one(app, space as u64, &to).await,
+        Err(_) => Ok(true),
+    };
+    let done = done.unwrap_or_else(|e| {
+        if tries == 0 {
+            tracing::info!(error = %e, space, to = domain, "a server wasn't told of a failover yet; telling it again later");
+        }
+        false
+    });
+    if done {
+        sqlx::query("DELETE FROM failover_notices WHERE space = $1 AND domain = $2")
             .bind(space)
-            .bind(&domain)
-            .bind(wait)
+            .bind(domain)
             .execute(&app.pool)
             .await?;
-        }
+    } else {
+        let wait = 2f64.powi(tries.clamp(0, 9) + 1).min(MOST_BACKOFF_SECONDS);
+        sqlx::query(
+            "UPDATE failover_notices SET tries = tries + 1, next_at = now() + make_interval(secs => $3)
+             WHERE space = $1 AND domain = $2",
+        )
+        .bind(space)
+        .bind(domain)
+        .bind(wait)
+        .execute(&app.pool)
+        .await?;
     }
     Ok(())
 }

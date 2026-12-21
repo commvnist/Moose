@@ -1902,12 +1902,15 @@ look_at_server() {
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
     if is_held; then attention "It runs $value and stays on it, since a rollback" "For the newest version: sudo $MOOSE update --newest"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
-    for name in database valkey calls; do
+    for name in database conversations valkey calls; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
         case "$name/$value" in
             database/ok*) ok "The database answers: ${value#ok, }" ;;
             # One that doesn't run has its line already.
             database/*) ! is_healthy "$(container postgres)" || wrong "The database doesn't answer: ${value:-$(printf '%s\n' "$said" | last_line)}" "See sudo $MOOSE logs postgres. If the disk is full, free some space first." ;;
+            conversations/failed*)
+                # Without a database, that has its line already.
+                case "$said" in *'database: ok'*) wrong "Conversations: ${value#failed: }" "See: sudo $MOOSE logs moosed" ;; esac ;;
             calls/ok) ok "The call server answers" ;;
             calls/off) attention "Calls aren't set up" "To add them: sudo $MOOSE update" ;;
             calls/*) ! is_healthy "$(container livekit)" || wrong "Calls don't work, messages do: $value" "See: sudo $MOOSE logs livekit" ;;

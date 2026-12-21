@@ -247,6 +247,11 @@ pub struct CommunityService {
     /// Set, under the state's write lock, once the sweep deleted this
     /// space; a request that still holds the service finds it gone.
     deleted: std::sync::atomic::AtomicBool,
+    /// Whether this server serves this space as its hub, or keeps a copy
+    /// for another: one whose log names this server already isn't written
+    /// until it holds the last of what its old hub stored, and message ids
+    /// given here come after its own (`moves::land`).
+    landed: std::sync::atomic::AtomicBool,
     /// Held shared by each write outside the log (key packages, commits,
     /// messages) from its access check to its insert, and exclusively by
     /// the sweep's delete, so no such write lands in a deleted space.
@@ -448,15 +453,16 @@ impl CommunityService {
         founded_at: Option<Hub>,
     ) -> Result<Self, ServerError> {
         let (state, views, allowance) = replay(&pool, space, events.group_mode()).await?;
-        let (superseded, lost_side): (Option<Vec<u8>>, Option<Vec<u8>>) = match space {
+        type Stored = (Option<Vec<u8>>, Option<Vec<u8>>, bool);
+        let (superseded, lost_side, landed): Stored = match space {
             // A failover's server never takes the old hub's side as
             // space 0, so it holds no lost side.
-            0 => (founding_superseded(&pool).await?, None),
-            _ => sqlx::query_as("SELECT superseded, lost_side FROM spaces WHERE id = $1")
+            0 => (founding_superseded(&pool).await?, None, true),
+            _ => sqlx::query_as("SELECT superseded, lost_side, landed FROM spaces WHERE id = $1")
                 .bind(space as i64)
                 .fetch_optional(&pool)
                 .await?
-                .unwrap_or((None, None)),
+                .unwrap_or((None, None, true)),
         };
         let superseded = superseded
             .map(|b| pb::Superseded::decode(b.as_slice()))
@@ -482,6 +488,7 @@ impl CommunityService {
             events,
             deleted: std::sync::atomic::AtomicBool::new(false),
             purged: std::sync::atomic::AtomicBool::new(false),
+            landed: std::sync::atomic::AtomicBool::new(landed),
             writes: RwLock::new(()),
             superseded: std::sync::RwLock::new(superseded),
             lost_side: std::sync::RwLock::new(lost_side),
@@ -537,11 +544,19 @@ impl CommunityService {
             .and_then(|c| self.moved_in(c))
     }
 
-    /// The refusal of a write here, once this space moved away.
+    /// The refusal of a write here, once this space moved away, or while it
+    /// is still moving here.
     pub async fn moved_refusal(&self) -> Option<ApiError> {
         let guard = self.state.read().await;
-        let c = guard.as_ref()?;
-        self.moved_in(c).map(|hub| moved_from(c, &hub))
+        self.not_written_here(guard.as_ref()?)
+    }
+
+    fn not_written_here(&self, c: &Community) -> Option<ApiError> {
+        if let Some(hub) = self.moved_in(c) {
+            return Some(moved_from(c, &hub));
+        }
+        let landed = self.landed.load(std::sync::atomic::Ordering::Relaxed);
+        (!landed).then(ApiError::landing)
     }
 
     fn moved_in(&self, c: &Community) -> Option<Hub> {
@@ -968,24 +983,33 @@ impl CommunityService {
                 .and_then(|b| pb::Superseded::decode(b.as_slice()).ok());
             self.adopt_superseded(side);
         }
-        let (stored, exists): (Option<i64>, bool) = sqlx::query_as(
+        let (stored, landed): (Option<i64>, Option<bool>) = sqlx::query_as(
             "SELECT (SELECT max(sequence) FROM governance_log WHERE space = $1),
-                    $1 = 0 OR EXISTS (SELECT 1 FROM spaces WHERE id = $1)",
+                    $1 = 0 OR (SELECT landed FROM spaces WHERE id = $1)",
         )
         .bind(self.sql_space())
         .fetch_one(&self.pool)
         .await?;
-        self.sync_to(stored.map(|s| s as u64), exists).await
+        self.sync_to(stored.map(|s| s as u64), landed).await
     }
 
     /// As [`Self::sync`], given the stored head and whether the space
-    /// still exists, as read for many spaces at once.
-    pub async fn sync_to(&self, stored: Option<u64>, exists: bool) -> Result<(), ServerError> {
-        if !exists {
+    /// landed (`None` if it no longer exists), as read for many spaces at
+    /// once.
+    pub async fn sync_to(
+        &self,
+        stored: Option<u64>,
+        landed: Option<bool>,
+    ) -> Result<(), ServerError> {
+        let Some(landed) = landed else {
             let _guard = self.write_state().await;
             self.deleted
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
+        };
+        if landed {
+            self.landed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let head = self.state.read().await.as_ref().map(|c| c.head_sequence);
         if stored == head {
@@ -2047,9 +2071,9 @@ impl CommunityService {
             self.sync_locked(&mut guard).await?;
         }
         if let Some(c) = guard.as_ref()
-            && let Some(hub) = self.moved_in(c)
+            && let Some(refusal) = self.not_written_here(c)
         {
-            return Err(moved_from(c, &hub).into());
+            return Err(refusal.into());
         }
         let voucher = (!own).then_some(*author);
         let Some(c) = guard.as_mut() else {
@@ -2400,6 +2424,8 @@ impl CommunityService {
                 .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
+        self.landed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.count(c, signed, None, &applied.effect, now_seconds());
         let event = Outgoing::to_members(
             self.space,
@@ -3095,6 +3121,17 @@ async fn replay(
     .bind(space as i64)
     .fetch_all(pool)
     .await?;
+    // A long log takes seconds: on a thread of its own, not one that serves.
+    tokio::task::spawn_blocking(move || replay_rows(&rows, mode))
+        .await
+        .map_err(|e| ServerError::Corrupt(format!("replaying space {space} stopped: {e}")))?
+}
+
+/// Replays `rows`, a log's entries and when each was stored.
+fn replay_rows(
+    rows: &[(Vec<u8>, i64)],
+    mode: GroupMode,
+) -> Result<(Option<Community>, Views, LogAllowance), ServerError> {
     let mut views = Views::new(mode);
     let mut allowance = LogAllowance::default();
     let Some(((first, _), rest)) = rows.split_first() else {

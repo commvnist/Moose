@@ -200,9 +200,13 @@ impl Failure {
 
 impl From<ServerError> for Failure {
     fn from(e: ServerError) -> Self {
+        let (status, error) = match e {
+            ServerError::SetAside(_) => (StatusCode::SERVICE_UNAVAILABLE, ApiError::set_aside()),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal()),
+        };
         Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            error: ApiError::internal(),
+            status,
+            error,
             cause: e.to_string(),
             retry_after: None,
         }

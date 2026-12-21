@@ -95,6 +95,31 @@ doesn't exist.
   `close()` answers `null` then, where it never answered before.
 - **A call goes on after its server is restored from a backup.** Some of
   the people in it could stay silent to the others for minutes.
+- A server starts even when the stored history of one conversation can't be
+  read. That conversation is answered as unavailable, the log names it, and
+  `moosed status` says when entries are missing. Nothing of it is deleted.
+- A copy of a conversation hosted on another server no longer loses entries
+  after a failed write or a wrong answer from that server. A copy that lost
+  some before is read again from there.
+- A conversation that moved to a new server just before its old one went away
+  for good is opened by the new server with what it copied. A copy that may
+  be the only one left is kept for 90 days, not a week, and no longer stops
+  its member from moving other conversations.
+- A conversation that moved to a server isn't written there before that
+  server has taken over from the old one, and a new message never gets the
+  number of an earlier one while a conversation is moving in.
+- A long conversation being loaded or copied no longer slows down the
+  others on its server.
+- A device removed from an account stops getting conversations through its
+  home server at once, not only on its own connection.
+- A device whose change to a conversation's encryption was refused lets the
+  other devices go first, so messages wait less for a change that works.
+- One conversation, call or server that fails no longer stops the server's
+  regular clean-up of the others, its failover notices or its network copies,
+  and the log says when a network server's conversations reach the 500 copies
+  kept for one server.
+- A server a conversation left while it was out of reach tells more reliably
+  whether it was still reached meanwhile, before it lets the new one take over.
 
 ### Security
 
