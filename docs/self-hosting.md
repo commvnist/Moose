@@ -101,8 +101,9 @@ Some settings people look for (all are [below](#every-setting)):
   default an account here takes an invite. Accounts made without one join no
   community: they can add friends, talk with them and join communities by
   invite. Each network can make at most 3 accounts an hour this way, per
-  server process. Nothing else checks that a person is signing up, so turn it
-  on only if you're ready to remove accounts made in bulk.
+  server process. Nothing else checks that a person is signing up, and no
+  tool removes accounts in bulk, so turn it on only where you share the
+  address with people you know.
 - **Bigger files:** `sudo moose set COMVOIP_MAX_FILE_MB=200`.
 - **More room for files:** `sudo moose set COMVOIP_MEDIA_MAX_GB=50`. The
   installer allows half of the disk space that is free when it installs, so

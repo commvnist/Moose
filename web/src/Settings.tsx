@@ -29,6 +29,7 @@ import { Notice, say } from "./ui/Notice";
 import { CheckRecoveryKey, RecoverySetting } from "./recovery";
 import { SaveRecoveryKey } from "./Setup";
 import { ChangePassword, SignOut } from "./SignIn";
+import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
 
@@ -129,23 +130,14 @@ export function useRun() {
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [open, setOpen] = useState<"save" | "check" | "recovery" | "keys" | "move" | "password" | "out" | null>(null);
-  const [copied, setCopied] = useState(false);
+  const copying = useCopy(home.address, "address");
   const close = () => setOpen(null);
   return (
     <>
       <Setting name="Your address" about={home.address}>
-        <button
-          type="button"
-          aria-label="Copy your address"
-          onClick={async () => {
-            await navigator.clipboard?.writeText(home.address).catch(() => undefined);
-            setCopied(true);
-          }}
-        >
-          <CopyIcon size={16} />
-          {copied ? "Copied" : "Copy"}
-        </button>
+        <CopyButton copying={copying} ariaLabel="Copy your address" icon={<CopyIcon size={16} />} />
       </Setting>
+      {copying.failure}
       <p className="muted">Friends add you with it. Its server keeps your sign-in and your saved lists.</p>
       <Setting name="Password" about="What you sign in with on a new device.">
         <button type="button" aria-label="Change password…" onClick={() => setOpen("password")}>

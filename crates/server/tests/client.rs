@@ -8076,7 +8076,10 @@ async fn a_server_with_bots_off_refuses_adding_one() {
     let failed = owner_peer
         .until(|e| matches!(e, Event::Failed { .. }))
         .await;
-    assert!(format!("{failed:?}").contains("COMVOIP_BOTS"), "{failed:?}");
+    assert!(
+        format!("{failed:?}").contains("sudo moose set COMVOIP_BOTS=yes"),
+        "{failed:?}"
+    );
     assert!(
         !owner_peer
             .engine
@@ -8204,7 +8207,10 @@ async fn a_server_with_bots_off_takes_no_webhooks() {
     let failed = owner_peer
         .until(|e| matches!(e, Event::Failed { .. }))
         .await;
-    assert!(format!("{failed:?}").contains("COMVOIP_BOTS"), "{failed:?}");
+    assert!(
+        format!("{failed:?}").contains("sudo moose set COMVOIP_BOTS=yes"),
+        "{failed:?}"
+    );
     // Every hook path is unknown, whatever it names.
     assert_eq!(post_hook(&server, 1, b"t", r#"{"content":"x"}"#).await, 404);
 }

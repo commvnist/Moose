@@ -31,6 +31,7 @@ import { takeBack } from "./Deleting";
 import { Avatar } from "./ui/Avatar";
 import { ask } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
+import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { MoveTo, useMove } from "./ui/MoveTo";
@@ -544,7 +545,7 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
   const [account, setAccount] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const copying = useCopy(shown?.link ?? "", "link");
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
@@ -643,15 +644,9 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
           />
           <div className="copy-row">
             <input readOnly value={shown.link} aria-label="Link to open on your signed-in device" onFocus={(e) => e.target.select()} />
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(shown.link).then(() => setCopied(true));
-              }}
-            >
-              {copied ? "Copied" : "Copy"}
-            </button>
+            <CopyButton copying={copying} />
           </div>
+          {copying.failure}
           <p className="muted" role="status">
             Waiting for your other device…
           </p>
@@ -1045,7 +1040,8 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         <Logo />
         <h1>This invite doesn't work</h1>
         <p className="muted">{previewError}</p>
-        <p className="muted">Ask whoever sent it for a new link.</p>
+        {/* Said once: the server's reason may already say whom to ask. */}
+        {!/\bask\b/i.test(previewError) && <p className="muted">Ask whoever sent it for a new link.</p>}
       </Centered>
     );
   }
@@ -2819,7 +2815,7 @@ function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose
           The name {name(renamed.from)} is taken on your server now, so your address is <strong>{renamed.to}</strong>.
           Sign in with the name {name(renamed.to)} from now on, also on your other devices.
         </p>
-        <FormEnd action="OK" onAction={onClose} />
+        <FormEnd action="Done" onAction={onClose} />
       </Dialog>
     );
   }

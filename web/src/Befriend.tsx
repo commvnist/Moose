@@ -60,7 +60,6 @@ export function FriendSetting({ member, name, home, onClose }: { member: Member;
         <Setting name="Private messages" about="Friends can write to each other. They have to accept first.">
           <button
             type="button"
-            className="primary"
             disabled={busy}
             onClick={() => run({ op: "addFriend", address: member.address, identity: member.identity })}
           >
