@@ -1394,6 +1394,8 @@ pub struct Engine {
     voice_known: bool,
     /// Who is online was asked on this connection.
     presence_asked: bool,
+    /// The server answered that on this connection: `online` is known.
+    presence_known: bool,
     moderation: moderation::Moderation,
     /// Sealed sending: tokens and requests posted with no session.
     sealing: sealed::Sealing,
@@ -1545,6 +1547,7 @@ impl Engine {
             call_started: BTreeMap::new(),
             voice_known: false,
             presence_asked: false,
+            presence_known: false,
             moderation: Default::default(),
             sealing: Default::default(),
             log: Vec::new(),
@@ -3083,6 +3086,7 @@ impl Engine {
         self.voice.clear();
         self.voice_known = false;
         self.presence_asked = false;
+        self.presence_known = false;
         self.moderation.disconnected();
         self.sealing_disconnected();
         self.submitting = false;
@@ -4439,6 +4443,8 @@ impl Engine {
                     .iter()
                     .filter_map(|k| PublicKey::from_bytes(k).ok())
                     .collect();
+                self.presence_known = true;
+                self.online_changed();
                 self.events.push(Event::CommunityChanged);
             }
             (Pending::Voice, Reply::Voice(v)) => {
@@ -6245,6 +6251,7 @@ impl Engine {
                         self.online.remove(&who)
                     };
                     if changed {
+                        self.online_changed();
                         self.events.push(Event::CommunityChanged);
                     }
                 }
@@ -6478,6 +6485,8 @@ impl Engine {
             if page.epoch == 0 {
                 return self.start_group(slot);
             }
+            let out = &mut self.slots.entry(slot).or_default().outside;
+            out.group_head = Some(page.head_sequence);
             if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
                 match self.claim_restart(slot, page.epoch) {
                     Turn::Now => return self.restart_group(slot, page.epoch),

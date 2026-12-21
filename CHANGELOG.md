@@ -8,6 +8,14 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Joining while everyone else is away takes seconds.** People who join
+  when nobody who could let them in is online can read and write after a
+  few seconds, also in large communities. A new device of someone who is
+  already a member still waits up to a minute, and in a community of more
+  than 64 devices until someone else is online.
+
 ## [0.8.0] - 2026-12-21
 
 This release finishes the change of name: everything that still carried

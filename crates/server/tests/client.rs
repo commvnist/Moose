@@ -4216,11 +4216,59 @@ async fn a_device_a_member_took_out_is_back_within_seconds_and_is_heard() {
     }
 }
 
+/// Also where more devices may read than a group may have for a device that
+/// waited in vain for someone online to start it again.
 #[tokio::test]
-async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() {
+async fn people_who_join_while_every_earlier_member_is_away_read_each_other_within_seconds() {
+    for absent in [0, 4] {
+        println!("absent members: {absent}");
+        let (server, _owner, owner_peer, general) = set_up().await;
+        absent_members(&server, absent).await;
+        drop(owner_peer);
+        let (bob, carol) = (Person::new(), Person::new());
+        let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+        let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+        let joined = std::time::Instant::now();
+        futures_util::future::join(bob_peer.ready(general), carol_peer.ready(general)).await;
+        let waited = joined.elapsed();
+        assert!(waited < Duration::from_secs(9), "{waited:?}");
+        bob_peer.send(general, "from bob").await;
+        alongside(&mut bob_peer, carol_peer.text(general, "from bob")).await;
+        carol_peer.send(general, "from carol").await;
+        alongside(&mut carol_peer, bob_peer.text(general, "from carol")).await;
+        let commits = bob_peer.double.commits + carol_peer.double.commits;
+        assert_eq!(commits, 1, "one of them starts the group for both");
+    }
+}
+
+/// The owner's app is connected but slow to act.
+#[tokio::test]
+async fn people_who_join_while_an_earlier_member_is_online_wait_for_them_to_add_them() {
+    let (server, owner, owner_peer, general) = set_up().await;
+    let (slow, _) = Client::login(&server, &owner).await;
+    let state = owner_peer.engine.snapshot();
+    drop(owner_peer);
+    let (bob, carol) = (Person::new(), Person::new());
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    let wait = Duration::from_secs(8);
+    futures_util::future::join(bob_peer.run_for(wait), carol_peer.run_for(wait)).await;
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    let both = futures_util::future::join(bob_peer.ready(general), carol_peer.ready(general));
+    alongside(&mut owner_peer, both).await;
+    assert!(owner_peer.double.commits > 0);
+    let commits = bob_peer.double.commits + carol_peer.double.commits;
+    assert_eq!(commits, 0, "nobody starts the group again");
+    drop(slow);
+}
+
+/// The owner's app is connected but frozen: it has its turn first.
+#[tokio::test]
+async fn a_device_nobody_adds_starts_the_group_the_others_go_on_in() {
     for shared in [true, false] {
         println!("shared: {shared}");
-        let (server, _owner, mut owner_peer, general) = match shared {
+        let (server, owner, mut owner_peer, general) = match shared {
             true => set_up().await,
             false => set_up_per_channel().await,
         };
@@ -4231,6 +4279,7 @@ async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() 
         owner_peer.socket.close(None).await.unwrap();
         owner_peer.engine.disconnected();
         drop(bob_peer);
+        let (frozen, _) = Client::login(&server, &owner).await;
 
         // Bob's app state is gone; the group still lists his device.
         let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
@@ -4246,6 +4295,7 @@ async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() 
             told_of_place(&bob_peer, general),
             (vec![Place::Out, Place::In], vec![])
         );
+        drop(frozen);
 
         let engine = owner_peer.engine;
         let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
@@ -4256,14 +4306,16 @@ async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() 
     }
 }
 
-/// Bob is alone and opens the app for 20 s at a time, as on a phone.
+/// Bob opens the app for 20 s at a time, as on a phone, while the owner's is
+/// connected but frozen.
 #[tokio::test]
-async fn a_device_alone_gets_back_in_though_its_app_is_never_open_for_long() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
+async fn a_device_nobody_adds_gets_back_in_though_its_app_is_never_open_for_long() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
     drop((owner_peer, bob_peer));
+    let _frozen = Client::login(&server, &owner).await;
 
     // His app state is gone.
     let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
