@@ -1035,6 +1035,37 @@ test.describe.serial("a community from its setup link", () => {
     await card.getByRole("button", { name: "Download" }).click();
     await expect(card.getByText("This file couldn't be opened.")).toBeVisible();
 
+    // A file still being read when Enter is pressed goes with the words:
+    // the picture's size is held back, so the worker hasn't heard of it.
+    await owner.evaluate(() => {
+      const g = globalThis as { releasePictures?: () => void };
+      const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src")!;
+      const held: [HTMLImageElement, string][] = [];
+      Object.defineProperty(HTMLImageElement.prototype, "src", {
+        configurable: true,
+        get: src.get,
+        set(this: HTMLImageElement, url: string) {
+          if (url.startsWith("blob:")) held.push([this, url]);
+          else src.set!.call(this, url);
+        },
+      });
+      g.releasePictures = () => {
+        Object.defineProperty(HTMLImageElement.prototype, "src", src);
+        for (const [img, url] of held.splice(0)) img.src = url;
+      };
+    });
+    chooser = owner.waitForEvent("filechooser");
+    await owner.getByRole("button", { name: "Attach files" }).click();
+    await (await chooser).setFiles({ name: "late.png", mimeType: "image/png", buffer: png });
+    await box.fill("with the late picture");
+    await box.press("Enter");
+    await expect(owner.getByRole("button", { name: "Sending after upload…" })).toBeDisabled();
+    await expect(box).toHaveValue("with the late picture");
+    await owner.evaluate(() => (globalThis as { releasePictures?: () => void }).releasePictures!());
+    await expect(chips).toHaveCount(0, { timeout: 30_000 });
+    const late = log(erin).getByRole("article").filter({ hasText: "with the late picture" });
+    await expect(late.getByRole("button", { name: "Open late.png" })).toBeVisible({ timeout: 30_000 });
+
   });
 
   test("members reply to, react to and edit messages, formatted and with their own emoji, all sealed", async () => {

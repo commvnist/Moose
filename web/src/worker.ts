@@ -10145,8 +10145,9 @@ async function serve(request: Request): Promise<unknown> {
     case "send": {
       const text = request.text.trim();
       const where = request.conversation ?? active;
-      const files = (request.files ?? []).map((id) => uploads.get(id)).filter((u) => u !== undefined);
-      if (!text && files.length === 0) return null;
+      const asked = request.files ?? [];
+      const files = asked.map((id) => uploads.get(id)).filter((u) => u !== undefined);
+      if (!text && asked.length === 0) return null;
       const pending: PendingMessage = {
         key: request.key,
         channel: request.channel,
@@ -10172,6 +10173,9 @@ async function serve(request: Request): Promise<unknown> {
         if (request.conversation && (request.thread || request.title)) {
           throw new Problem("Conversations have no threads or forum posts.");
         }
+        // A file chosen for it that is gone (failed, or removed in another
+        // tab) never lets the rest go without it.
+        if (files.length < asked.length) throw new Problem("A file chosen for this message is gone. Attach it again, or send without it.");
         if (files.some((u) => u.where !== where || u.channel !== request.channel)) {
           throw new Problem("Those files belong to another conversation.");
         }
