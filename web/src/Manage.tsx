@@ -5,7 +5,7 @@
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
 
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import { time } from "./dates";
 import { Client } from "./client";
 import { Access } from "./Access";
@@ -613,7 +613,19 @@ function Copies({
             copies.revealing === 1 ? "invite link for anyone made before: it" : `${copies.revealing} invite links for anyone made before: they`
           } would show those servers a code that lets anyone join.`}
         >
-          <button type="button" disabled={busy} onClick={() => run({ op: "revokeRevealingInvites" })}>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              const one = copies.revealing === 1;
+              const yes = await ask({
+                title: one ? "Revoke the invite link for anyone?" : `Revoke ${copies.revealing} invite links for anyone?`,
+                about: `Nobody can join by ${one ? "it" : "them"} any more. People who joined by ${one ? "it" : "them"} stay.`,
+                act: "Revoke",
+              });
+              if (yes) run({ op: "revokeRevealingInvites" });
+            }}
+          >
             Revoke {copies.revealing === 1 ? "it" : "them"}
           </button>
         </Setting>
@@ -1106,6 +1118,26 @@ function grantsOf(channels: number[]) {
   return channels.map((channel) => ({ channel, permissions: BOT_GRANT }));
 }
 
+/// A form that adds to a list stays open until what it sent is there
+/// (`count` grows), so a refusal (`failures` grows) leaves it as it was,
+/// with what was typed in it, under the server's reason.
+function useSent(count: number, failures: number) {
+  const [sent, setSent] = useState<{ count: number; failures: number; done: () => void } | null>(null);
+  useEffect(() => {
+    if (!sent) return;
+    if (failures > sent.failures) setSent(null);
+    else if (count > sent.count) {
+      setSent(null);
+      sent.done();
+    }
+  }, [sent, count, failures]);
+  return {
+    waiting: sent !== null,
+    sent: (done: () => void) => setSent({ count, failures, done }),
+    failed: () => setSent(null),
+  };
+}
+
 function Bots({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const bots = community.members.filter((m) => m.bot);
   const [code, setCode] = useState("");
@@ -1114,6 +1146,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
   const [channels, setChannels] = useState<number[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [editChannels, setEditChannels] = useState<number[]>([]);
+  const adding = useSent(bots.length, screen.failures);
   const name = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
   return (
     <div className="stack">
@@ -1186,11 +1219,17 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
                   .catch((err: Error) => setProblem(err.message));
                 return;
               }
-              void act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) });
-              setCode("");
-              setCard(null);
-              setChannels([]);
-              close();
+              if (adding.waiting) return;
+              adding.sent(() => {
+                setCode("");
+                setCard(null);
+                setChannels([]);
+                close();
+              });
+              act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) }).catch((err: Error) => {
+                adding.failed();
+                setProblem(err.message);
+              });
             }}
           >
             <h4 className="dialog-section">Add bot</h4>
@@ -1221,6 +1260,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
         <FormEnd
           action={card ? `Add ${card.name}` : "Read card"}
           disabled={!code.trim() || (card !== null && channels.length === 0)}
+          busy={adding.waiting && "Adding…"}
           onCancel={close}
         />
       </form>
@@ -1263,8 +1303,9 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
     const token = newToken();
     const hash = await tokenHash(token);
     setTokens((t) => [...t, { hash, token }]);
-    void act(client, action(token));
+    await act(client, action(token));
   };
+  const creating = useSent(community.webhooks.length, screen.failures);
   const channelName = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
   return (
     <div className="stack">
@@ -1332,16 +1373,18 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
             onSubmit={(e) => {
               e.preventDefault();
               const trimmed = name.trim();
-              if (!trimmed || !channel) return;
-              void issue((token) => ({
+              if (!trimmed || !channel || creating.waiting) return;
+              creating.sent(() => {
+                setName("");
+                close();
+              });
+              issue((token) => ({
                 kind: "createWebhook",
                 channel,
                 name: trimmed,
                 token,
                 ...(relay ? { relayBot: relay } : {}),
-              }));
-              setName("");
-              close();
+              })).catch(creating.failed);
             }}
           >
             <h4 className="dialog-section">New webhook</h4>
@@ -1372,7 +1415,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
                 </select>
               </label>
         )}
-        <FormEnd action="Create webhook" disabled={!name.trim() || !channel} onCancel={close} />
+        <FormEnd action="Create webhook" disabled={!name.trim() || !channel} busy={creating.waiting && "Creating…"} onCancel={close} />
       </form>
         )}
       </Add>

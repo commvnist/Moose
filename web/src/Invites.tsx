@@ -9,6 +9,7 @@ import { act, can, type Community } from "./Manage";
 import { P } from "./permissions";
 import { listed } from "./Moderate";
 import { ask } from "./ui/ask";
+import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, Told } from "./ui/Notice";
@@ -225,19 +226,14 @@ export function InviteDialog({
 /// `main` marks the link the dialog was opened for, so its button is the
 /// dialog's main one.
 export function CopyLink({ link, label, main = false }: { link: string; label: string; main?: boolean }) {
-  const [copied, setCopied] = useState(false);
+  const copying = useCopy(link, "link");
   return (
-    <div className="row">
-      <input readOnly value={link} aria-label={label} onFocus={(e) => e.target.select()} />
-      <button
-        className={main ? "primary" : undefined}
-        onClick={async () => {
-          await navigator.clipboard?.writeText(link).catch(() => undefined);
-          setCopied(true);
-        }}
-      >
-        {copied ? "Copied" : "Copy"}
-      </button>
-    </div>
+    <>
+      <div className="row">
+        <input readOnly value={link} aria-label={label} onFocus={(e) => e.target.select()} />
+        <CopyButton copying={copying} className={main ? "primary" : undefined} />
+      </div>
+      {copying.failure}
+    </>
   );
 }

@@ -366,6 +366,14 @@ doesn't exist.
   the emoji picker: the app keeps the release before's files until the
   release after next. Where one still can't be fetched, the tab offers
   "A new version is ready" and its Reload button.
+- A Copy button says "Copied" only when the browser took the text. When
+  the browser doesn't allow copying, the button stays as it was and the
+  app says to select the link, address or key and copy it by hand.
+- Adding a bot or a webhook on a server that doesn't take them keeps the
+  form open with what was typed in it, and says how the server's owner
+  turns them on: `sudo moose set COMVOIP_BOTS=yes`.
+- The call test's advice and the server's setup notes name `sudo moose`
+  commands instead of Docker and the .env file.
 - A quiet connection no longer drops and reconnects every two minutes.
 - A connection that drops and comes back within three seconds no longer
   flashes "You're offline" or "Connecting…". One lost for longer is

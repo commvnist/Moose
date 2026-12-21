@@ -7,6 +7,7 @@ import { date } from "./dates";
 import { CopyIcon } from "./icons";
 import type { Screen } from "./protocol";
 import { client } from "./session";
+import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
@@ -104,7 +105,7 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
 
 /// The recovery key, to be kept elsewhere; this device forgets it then.
 export function SaveRecoveryKey({ recovery, until, onClose }: { recovery: string; until: number; onClose: () => void }) {
-  const [copied, setCopied] = useState(false);
+  const copying = useCopy(recovery, "key");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const saved = async () => {
@@ -127,19 +128,8 @@ export function SaveRecoveryKey({ recovery, until, onClose }: { recovery: string
           {date(Math.floor(until / 1000))}, and nobody can give your account another one after that.
         </p>
         <code className="recovery-key">{recovery}</code>
-        <button
-          type="button"
-          className="aside"
-          onClick={() =>
-            void navigator.clipboard?.writeText(recovery).then(
-              () => setCopied(true),
-              () => setError("The browser didn't allow copying. Select the key above and copy it."),
-            )
-          }
-        >
-          <CopyIcon size={16} />
-          {copied ? "Copied" : "Copy key"}
-        </button>
+        <CopyButton copying={copying} className="aside" icon={<CopyIcon size={16} />} label="Copy key" />
+        {copying.failure}
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd action="I've saved it" busy={busy && "Saving…"} onAction={() => void saved()} cancel="Later" onCancel={onClose} />
       </div>
@@ -245,13 +235,14 @@ function CallCheck({ host, voice, onClose }: { host: string; voice: { id: number
             {signalled ? (
               <p>
                 The call server answers, but the call itself can't get through. Allow TCP port 7881 and UDP port 7882 to
-                this machine in its firewall, and check that COMVOIP_PUBLIC_IP in the server's .env file is this
-                machine's public address. Then try again.
+                this machine in its firewall, and check that the server knows this machine's public address:{" "}
+                <code>sudo moose set</code> shows it as COMVOIP_PUBLIC_IP. Then try again.
               </p>
             ) : (
               <p>
-                The call server doesn't answer. Check that its call service is running (docker compose ps on the server)
-                and that nothing in front of the server blocks its /livekit address. Then try again.
+                The call server doesn't answer. On the server, <code>sudo moose doctor</code> says whether it runs, and{" "}
+                <code>sudo moose logs calls</code> shows why not. Check too that nothing in front of the server blocks its
+                /livekit address. Then try again.
               </p>
             )}
             {why && <p className="muted">{why}</p>}

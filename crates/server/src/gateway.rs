@@ -835,7 +835,7 @@ fn adds_bots(entry: &pb::Signed) -> bool {
 fn bots_off() -> ApiError {
     ApiError::new(
         ErrorCode::NotPermitted,
-        "This server doesn't take bots or webhooks yet. Its operator can turn them on with COMVOIP_BOTS=true.",
+        "This server doesn't take bots or webhooks. Its owner can turn them on with: sudo moose set COMVOIP_BOTS=yes",
     )
 }
 

@@ -873,6 +873,15 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Invite people" }).click();
     invite = await owner.getByLabel("Community invite link").inputValue();
     await screen(owner, "1a-invite");
+    // A browser that doesn't allow copying: the button doesn't say it
+    // copied, and the link is there to copy by hand.
+    await owner.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new DOMException("Write permission denied.", "NotAllowedError"));
+    });
+    const inviting = owner.getByRole("dialog");
+    await inviting.getByRole("button", { name: "Copy", exact: true }).first().click();
+    await expect(inviting.getByRole("alert")).toHaveText("The browser didn't allow copying. Select the link above and copy it.");
+    await expect(inviting.getByRole("button", { name: "Copied" })).toHaveCount(0);
     // The link names the community's root, so no server can pass off
     // another community as this one.
     expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#[\\w-]+\\.[\\w-]{43}\\.[\\w-]{43}$`));
@@ -1258,7 +1267,9 @@ test.describe.serial("a community from its setup link", () => {
     const { page } = await person(browser);
     await page.goto(`${ORIGIN}/invite#AAAAAAAAAAAAAAAAAAAAAA`);
     await expect(page.getByRole("heading", { name: "This invite doesn't work" })).toBeVisible();
-    await expect(page.getByText("Ask whoever sent it for a new link.")).toBeVisible();
+    // The server's reason says what to do, once.
+    await expect(page.getByText("This invite doesn't exist. Check the link, or ask for a new one.")).toBeVisible();
+    await expect(page.getByText("Ask whoever sent it for a new link.")).toHaveCount(0);
     await screen(page, "4a-wrong-invite");
   });
 
@@ -8245,7 +8256,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
     const told = reader.getByRole("dialog", { name: "Your account has a new name" });
     const address = await told.locator("strong").innerText();
     expect(address).toMatch(new RegExp(`^${name}\\d{4}@s\\.localhost$`));
-    await told.getByRole("button", { name: "OK" }).click();
+    await told.getByRole("button", { name: "Done" }).click();
     await expect(reader.locator("footer.me")).toContainText(address);
     expect(sql(`SELECT name FROM home_accounts WHERE identity_key = decode('${identity}', 'hex')`).trim()).toBe(address.split("@")[0]);
   });

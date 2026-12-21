@@ -43,7 +43,7 @@ export function KeyChangeNotice({ client, change }: { client: Client; change: Ke
       kind="warning"
       action={
         <button type="button" onClick={() => void client.request({ op: "keyChangeSeen", identity: change.identity })}>
-          {change.hold ? "Continue" : "OK"}
+          {change.hold ? "Continue" : "Done"}
         </button>
       }
     >
