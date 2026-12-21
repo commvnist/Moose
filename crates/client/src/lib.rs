@@ -933,6 +933,10 @@ struct Queued {
     /// It shows nothing, so the server wakes no one for it. Not kept over a
     /// restart.
     quiet: bool,
+    /// An older app queued it, and may have sent it with no deletion tag:
+    /// it goes with none, as that app's try did, and so finds that try and
+    /// no other. Known again after a restart from `queued_at`.
+    untagged: bool,
 }
 
 impl Queued {
@@ -953,6 +957,7 @@ impl Queued {
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
+            untagged: false,
         }
     }
 
@@ -983,6 +988,7 @@ impl Queued {
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
+            untagged: false,
         }
     }
 
@@ -1059,8 +1065,9 @@ impl Queued {
     /// As [`Queued::saved`] kept it; one saved before `content` was kept
     /// is a text of its body and files. One an older app queued (it kept
     /// no `queued_at`, nor whether it was tried) may have gone signed in or
-    /// sealed with no tag, its answer lost: it goes signed in, which finds
-    /// either first try, where a sealed one finds no signed row.
+    /// sealed with no tag, its answer lost: it goes signed in with no tag,
+    /// which finds either first try, where a sealed one finds no signed
+    /// row and a tagged one no untagged row.
     fn restored(q: pb::QueuedText, send_id: [u8; 16]) -> Self {
         let older = q.queued_at == 0;
         let thread = match <[u8; 32]>::try_from(q.thread_hash.as_slice()) {
@@ -1094,6 +1101,7 @@ impl Queued {
                 .filter_map(|d| Some((d.id, d.message_ref.as_slice().try_into().ok()?)))
                 .collect(),
             quiet: false,
+            untagged: older,
         }
     }
 }
@@ -7441,8 +7449,10 @@ impl Engine {
         };
         let (delete_tag, deletes) = match next {
             // Nothing deletes a deletion; a relayed post isn't the relaying
-            // member's own.
-            Outgoing::Text(text) if text.deletes.is_empty() && text.relay.is_none() => {
+            // member's own; one an older app queued goes as it went.
+            Outgoing::Text(text)
+                if text.deletes.is_empty() && text.relay.is_none() && !text.untagged =>
+            {
                 let me = &self.keys.identity;
                 let own = comvoip_core::encryption::message_ref(&me.public(), &text.send_id);
                 let secret = deletion::secret(me, &own);
