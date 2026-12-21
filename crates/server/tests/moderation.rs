@@ -1078,3 +1078,31 @@ async fn a_moderator_given_no_copy_of_a_report_cant_close_it() {
     let err = alice_client.ok(close).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
 }
+
+#[tokio::test]
+async fn a_member_who_lists_anothers_device_as_revoked_deletes_none_of_their_messages() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, alice, mut alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    // Untagged, as every message stored before 0.7 is.
+    let old = owner_client
+        .place(channel, epoch, Default::default())
+        .await
+        .unwrap()
+        .id;
+    let update = alice_client
+        .entry(
+            &alice.identity,
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(alice.document(2, vec![owner.device.public()])),
+            }),
+        )
+        .await;
+    alice_client.submit(update).await.unwrap();
+    let err = alice_client
+        .delete(channel, epoch, old, [9; 32])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert!(ids(&server).await.contains(&old));
+}

@@ -210,20 +210,22 @@ pub(crate) async fn delete_own(
                     Own::Sealed if !device.is_empty() => {
                         return Err(crate::sealed::signed_in_only().into());
                     }
-                    Own::Devices(devices) if !device.is_empty() && !devices.contains(&device) => {
+                    Own::Devices { listed, .. }
+                        if !device.is_empty() && !listed.contains(&device) =>
+                    {
                         return Err(not_yours().into());
                     }
                     _ => {}
                 }
             }
             Some((device, None, _)) => match own {
-                Own::Devices(devices) if devices.contains(&device) => {}
+                Own::Devices { this, .. } if device == this => {}
                 // Sent sealed by an app that gave no tag: nobody can show
                 // it to be theirs.
                 _ if device.is_empty() => continue,
                 Own::Copy => continue,
                 Own::Sealed => return Err(crate::sealed::signed_in_only().into()),
-                Own::Devices(_) => return Err(not_yours().into()),
+                Own::Devices { .. } => return Err(not_yours().into()),
             },
         }
         gone.ids.push(d.id);
@@ -340,8 +342,14 @@ pub(crate) struct Gone {
 /// Whose messages a deletion may name beside those its secrets show.
 #[derive(Clone, Copy)]
 pub(crate) enum Own<'a> {
-    /// Signed in: messages these devices sent.
-    Devices(&'a [Vec<u8>]),
+    /// Signed in: messages these devices sent, where a tag shows them to
+    /// be the sender's; one sent with no tag only from `this`, the device
+    /// signed in. Any member can list another's device in their own
+    /// document, so a listing proves nothing a tag doesn't.
+    Devices {
+        listed: &'a [Vec<u8>],
+        this: &'a [u8],
+    },
     /// Sent sealed, by nobody the server knows.
     Sealed,
     /// Read from the hub a copy is made of, whose word deletes nothing:
@@ -1754,7 +1762,10 @@ impl Delivery {
                 Sender::Sealed(_) => Vec::new(),
             };
             let own = match sender {
-                Sender::Signed(_) => Own::Devices(&devices),
+                Sender::Signed(session) => Own::Devices {
+                    listed: &devices,
+                    this: session.device.as_bytes(),
+                },
                 Sender::Sealed(_) => Own::Sealed,
             };
             let gone = delete_own(&mut tx, sp(community), i(m.channel), &m.deletes, own).await?;

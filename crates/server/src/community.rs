@@ -1530,17 +1530,24 @@ impl CommunityService {
             })
     }
 
-    /// The member whose document lists `device`, revoked or not.
-    pub async fn holder_of(&self, device: &[u8]) -> Option<PublicKey> {
+    /// Every member whose document lists `device`, revoked or not. Any
+    /// member can list another's device in their own document, so more
+    /// than one may: the one who holds it is among them, but none of them
+    /// is shown to be it.
+    pub async fn holders_of(&self, device: &[u8]) -> Vec<PublicKey> {
         let guard = self.state.read().await;
-        guard.as_ref()?.members.iter().find_map(|(id, m)| {
-            let d = m.identity.document();
-            let listed = d.devices.iter().map(|x| &x.device_key).chain(&d.revoked);
-            listed
-                .into_iter()
-                .any(|k| k.as_bytes().as_slice() == device)
-                .then_some(*id)
-        })
+        let Some(c) = guard.as_ref() else {
+            return Vec::new();
+        };
+        c.members
+            .iter()
+            .filter(|(_, m)| {
+                let d = m.identity.document();
+                let mut listed = d.devices.iter().map(|x| &x.device_key).chain(&d.revoked);
+                listed.any(|k| k.as_bytes().as_slice() == device)
+            })
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Every device member `identity` has or had, as its document lists
