@@ -394,6 +394,7 @@ async fn relayed(
         return Err(unsigned("a relayed request taken before"));
     }
     app.homes.note(&peer, community::site(ip), Instant::now());
+    crate::failover::note_contact(app, &[space as i64], &peer).await;
     Ok(Relayed {
         service,
         server: peer,

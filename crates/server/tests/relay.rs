@@ -868,3 +868,54 @@ async fn a_removed_devices_stream_ends_and_its_members_other_ones_go_on() {
         }
     }
 }
+
+/// A hub notes that a member's home reached it however it did, so that home
+/// can't say later that it couldn't; but not when it asks for groups or
+/// files, as a server that took a failover rightly does.
+#[tokio::test]
+async fn a_hub_notes_a_homes_contact_on_each_request_a_failed_over_copy_never_makes() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let space = chat.space;
+    let noted = async || -> bool {
+        let noted = sqlx::query("DELETE FROM peer_contact WHERE space = $1 AND domain = $2")
+            .bind(space as i64)
+            .bind(B)
+            .execute(&a.pool)
+            .await
+            .unwrap();
+        noted.rows_affected() > 0
+    };
+    for (rest, expected) in [
+        ("log", true),
+        ("events?group=1", true),
+        ("messages", true),
+        ("message-ids", true),
+        ("groups", false),
+        ("blobs/00", false),
+    ] {
+        let path = format!("/v1/peer/spaces/{space}/{rest}");
+        let within = Duration::from_secs(10);
+        let _ = peer::pull_bytes(
+            &b.app,
+            &Host::parse(A).unwrap(),
+            &path,
+            None,
+            within,
+            1 << 20,
+        )
+        .await;
+        assert_eq!(noted().await, expected, "{rest}");
+    }
+    let head = pb::ClientFrame {
+        request_id: 1,
+        space,
+        request: Some(Request::GetHead(pb::GetHead::default())),
+    };
+    let request = hub_request(&chat.bob.device, A, space, head, now());
+    let document = chat.bob.document_at("bob@b.example", 1);
+    let (status, _) = post_relayed(b, space, "submit", request, document).await;
+    assert_eq!(status, 200);
+    assert!(noted().await, "a relayed request");
+}

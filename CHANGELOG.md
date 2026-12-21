@@ -33,6 +33,8 @@ doesn't exist.
   regular clean-up of the others, its failover notices or its network copies,
   and the log says when a network server's conversations reach the 500 copies
   kept for one server.
+- A server a conversation left while it was out of reach tells more reliably
+  whether it was still reached meanwhile, before it lets the new one take over.
 
 ## [0.8.0] - 2026-12-21
 

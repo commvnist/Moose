@@ -594,7 +594,7 @@ pub async fn gather(
 }
 
 /// Notes, at a conversation's hub, that `peer` asked about each of
-/// `spaces` now (one statement for a new span, one to extend a span last
+/// `spaces`, or relayed a member's request for it, now (one statement for a new span, one to extend a span last
 /// extended over 10 seconds ago), space 0 among them. Not noted, a
 /// failure is logged and the request served: a missing span only lets an
 /// old hub take a failover that it would otherwise refuse.
