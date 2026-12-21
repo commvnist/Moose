@@ -3,8 +3,9 @@
 // connection the test drives.
 
 import { test, expect, type Page } from "@playwright/test";
-import type { CallEvent } from "../src/protocol";
+import type { CallEvent, Channel, Member, Screen, View } from "../src/protocol";
 import { watchConsole } from "./console";
+import { baseScreen } from "./fake/screen";
 
 watchConsole();
 
@@ -13,41 +14,40 @@ const ANA = "02".repeat(32);
 const PLACE = "here.example/1";
 const CHANNEL = 1;
 
-const member = (id: string, name: string) => ({
+const member = (id: string, name: string): Member => ({
   id, identity: id, memberKey: false, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [],
   timeoutUntil: 0, online: true, joinedAt: 0, unverified: false, bot: null,
 });
 
-const channel = {
+const channel: Channel = {
   id: CHANNEL, name: "chat", topic: "", kind: "text", forum: false, category: null, position: 1, canView: true, canSend: true,
   canMentionEveryone: false, canAttach: true, canManageMessages: false, canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true,
   slowmode: 0, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null,
 };
 
-const community = {
-  name: "", root: "", channels: [channel], categories: [], members: [member(ME, "Ben"), member(ANA, "Ana")], roles: [], bans: [], invited: [],
+const community: View["community"] = {
+  name: "", root: "", namesKey: null, channels: [channel], categories: [], members: [member(ME, "Ben"), member(ANA, "Ana")], roles: [], bans: [], invited: [],
   replicasOnHomes: false, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: false, revealingInvites: 0,
   permissions: 0, webhooks: [],
 };
 
-const view = { me: ME, member: true, removed: false, reading: false, community };
+const view: View = { me: ME, member: true, removed: false, reading: false, community };
 
 // As the worker sends it; only what these screens read.
-const screen = {
+const screen: Screen = {
+  ...baseScreen(),
   host: "here.example",
-  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true }],
-  connection: "online", view, messages: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1], earlier: [], spans: {}, reports: [],
-  inviteLink: null, callCheck: false, recovery: null, recoveryUntil: 0, vaultLocked: "unknown", renamed: null, stuckIn: [], warning: null, notice: null, halted: null, banner: null, failures: 0,
-  blocked: { keys: [], people: [] }, places: {},
-  atHome: true, contacts: { verified: [], changed: [] }, notify: null, copies: null,
+  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
+  view, ready: [1], atHome: true,
   home: {
     friends: [], requests: [], asked: [], dmsAtHome: false, devices: [], address: "ben@here.example", displayName: "Ben", moved: null, notice: null,
-    heardMove: null, heardKeys: false, signedOut: [],
-    conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null }],
+    passwordChanged: null, heardMove: null, heardKeys: false, signedOut: [],
+    conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true }],
     conversation: {
       key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], earlier: [], spans: {},
       notice: null, banner: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],
       homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null,
+      blocked: null,
     },
   },
 };

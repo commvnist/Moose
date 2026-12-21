@@ -4,6 +4,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { Channel, LockState, Member, Screen } from "../src/protocol";
 import { watchConsole } from "./console";
+import { baseScreen } from "./fake/screen";
 
 watchConsole();
 
@@ -52,31 +53,28 @@ const member: Member = {
 };
 
 // As the worker sends it; only what these screens read.
-const screen = {
+const screen: Screen = {
+  ...baseScreen(),
   host: "here.example",
-  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true }],
-  connection: "online",
+  servers: [{ host: "here.example", name: "Book club", connection: "online", unread: false, mentions: 0, home: true, member: true, out: null, confirmed: true, heard: true }],
   view: {
     me,
     member: true,
     removed: false,
     reading: false,
     community: {
-      name: "Book club", root: "", channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
+      name: "Book club", root: "", namesKey: null, channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
       bans: [], invited: [], replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
       revealingInvites: 0, permissions: 1, webhooks: [],
     },
   },
-  messages: {}, former: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1, 2], earlier: [], spans: {}, reports: [],
-  inviteLink: null, callCheck: false, recovery: null, recoveryUntil: 0, vaultLocked: "unknown", renamed: null, stuckIn: [], warning: null, notice: null, halted: null, banner: null, failures: 0,
-  blocked: { keys: [], people: [] }, places: {},
-  atHome: false, contacts: { verified: [], changed: [] }, notify: null, copies: null,
+  ready: [1, 2],
   home: {
     friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [],
     address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
-    heardMove: null, heardKeys: false, signedOut: [],
+    passwordChanged: null, heardMove: null, heardKeys: false, signedOut: [],
   },
-} as unknown as Screen;
+};
 
 const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
 
