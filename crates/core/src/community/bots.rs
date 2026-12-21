@@ -351,13 +351,13 @@ impl Community {
         if !self.is_bot(&bot) {
             return Err(EntryError::NotFound("bot"));
         }
-        Ok(self.drop_member(bot, false))
+        Ok(self.drop_member(bot, false, cx.time))
     }
 
     /// Takes a member out, remembering a bot's identity so it cannot join
     /// as a person.
-    pub(super) fn drop_member(&mut self, member: PublicKey, banned: bool) -> Effect {
-        if let Some(m) = self.remove_member(&member)
+    pub(super) fn drop_member(&mut self, member: PublicKey, banned: bool, time: u64) -> Effect {
+        if let Some(m) = self.remove_member(&member, time)
             && m.bot.is_some()
         {
             self.removed_bots.insert(member);

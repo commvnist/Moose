@@ -25,6 +25,8 @@ doesn't exist.
   Where a server refused a change by its own rules or settings, the app
   could warn that the server may be hiding changes, and stop sending.
   Servers need this version too, for the apps that aren't updated yet.
+- **A message is shown only from someone who was a member when it was
+  sent.** What people who have left wrote while they were here stays.
 
 ## [0.8.0] - 2026-12-21
 

@@ -7771,9 +7771,17 @@ impl Engine {
                 return self.ask_keyring(channel, false, Some(m.epoch), from);
             }
             // The server accepted it at the group's epoch then; a commit
-            // ordered after it has since moved this device on.
+            // ordered after it has since moved this device on. Whoever is
+            // gone sends nothing new.
             Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {
-                Ok(o) if sent_by_listed_device(self.community.as_ref(), &o) => Ok(o),
+                Ok(o)
+                    if self.community.as_ref().is_some_and(|c| {
+                        c.is_member(&o.identity)
+                            && c.sender_known(&o.identity, &o.device, m.server_time)
+                    }) =>
+                {
+                    Ok(o)
+                }
                 _ => Err(false),
             },
             Err(_) => Err(false),
@@ -8033,7 +8041,7 @@ impl Engine {
                 // for one to come.
                 if let Ok(o) = group.open(&m.envelope)
                     && o.channel == channel
-                    && sent_by_listed_device(community, &o)
+                    && sent_by_member(community, &o, m.server_time)
                 {
                     match &o.content.kind {
                         Some(pb::content::Kind::KeyringRequest(_)) => {
@@ -8066,7 +8074,7 @@ impl Engine {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel => continue,
-                Ok(o) if !sent_by_listed_device(community, &o) => continue,
+                Ok(o) if !sent_by_member(community, &o, m.server_time) => continue,
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
                     if group
@@ -8278,15 +8286,12 @@ impl Engine {
     }
 }
 
-/// Whether `opened` came from a device its sender's document, as the log
-/// holds it, lists unrevoked: what a stored message opened without the
-/// group's member list must show, so a device its owner revoked (lost or
-/// stolen) speaks for them no more. A sender no longer a member is taken
-/// as the message says: the log keeps no document of theirs.
-fn sent_by_listed_device(community: Option<&Community>, opened: &Opened) -> bool {
-    community
-        .and_then(|c| c.members.get(&opened.identity))
-        .is_none_or(|m| m.identity.document().device(&opened.device).is_ok())
+/// Whether the log shows who sent `opened`, which the server dates `at`, as
+/// a member then: what a stored message opened without the group's member
+/// list must show, since whoever holds the group's keys can seal one in any
+/// name.
+fn sent_by_member(community: Option<&Community>, opened: &Opened, at: u64) -> bool {
+    community.is_some_and(|c| c.sender_known(&opened.identity, &opened.device, at))
 }
 
 /// Whether message `id` of `channel`, whose signed body is `body`, is

@@ -52,6 +52,8 @@ const MAX_MEMBERS: usize = 10_000;
 pub const MAX_SLOWMODE_SECONDS: u32 = 6 * 3600;
 /// How long a member waits after joining under [`Verification::Wait`].
 pub const VERIFICATION_WAIT_SECONDS: u64 = 600;
+/// How far (seconds) an entry's own date may lie from the server's.
+const CLOCKS_DIFFER_SECONDS: u64 = 300;
 /// The most servers a conversation's log names to keep copies of it.
 pub const MAX_REPLICA_SERVERS: usize = 16;
 /// How long a member must have been unable to reach the hub, by their
@@ -170,6 +172,19 @@ pub struct Channel {
     pub overwrites: BTreeMap<Subject, Overwrite>,
     /// At most one text per member in this many seconds; 0: no limit.
     pub slowmode_seconds: u32,
+}
+
+/// What stays of a member who is gone.
+#[derive(Clone, Debug)]
+pub struct Gone {
+    /// When they went.
+    pub until: u64,
+    /// When the time-out they had ends: they don't join again before
+    /// ([`Community::check_new`]), unless a ban was lifted since.
+    pub timeout_until: u64,
+    /// The unrevoked devices their document listed: what they sent stays
+    /// theirs.
+    pub devices: BTreeSet<PublicKey>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,10 +325,9 @@ pub struct Community {
     pub removed_bots: BTreeSet<PublicKey>,
     /// Every key that has been a member's here, a member's now included.
     pub been_members: BTreeSet<PublicKey>,
-    /// When the time-out ends of each person who went with one running:
-    /// they don't join again before ([`Community::check_new`]), unless a
-    /// ban was lifted since.
-    pub gone_timed_out: BTreeMap<PublicKey, u64>,
+    /// Every key that was a member's and is no longer: its holder went, or
+    /// changed to another key.
+    pub gone: BTreeMap<PublicKey, Gone>,
     /// Incoming webhooks, by the sequence of the entry that created each.
     pub webhooks: BTreeMap<Id, Webhook>,
     /// The hub the latest `HubMove` named; `None` while the space is on
@@ -589,7 +603,7 @@ impl Community {
             retired: BTreeSet::new(),
             removed_bots: BTreeSet::new(),
             been_members: BTreeSet::from([author]),
-            gone_timed_out: BTreeMap::new(),
+            gone: BTreeMap::new(),
             webhooks: BTreeMap::new(),
             hub: None,
             hub_moved_at: None,
@@ -920,7 +934,11 @@ impl Community {
         change: Option<&PbChange>,
     ) -> Result<(), EntryError> {
         if let Some(PbChange::Join(_)) = change {
-            return if self.gone_timed_out.get(author) > Some(&time) {
+            return if self
+                .gone
+                .get(author)
+                .is_some_and(|g| g.timeout_until > time)
+            {
                 Err(EntryError::Invalid(
                     "a person timed out here joins again once the time-out ends",
                 ))
@@ -1839,7 +1857,7 @@ impl Community {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
                 self.been_members.insert(author);
-                self.gone_timed_out.remove(&author);
+                self.gone.remove(&author);
                 self.members.insert(
                     author,
                     Member {
@@ -1861,7 +1879,7 @@ impl Community {
                 if author == self.owner && !self.is_conversation() {
                     return Err(EntryError::Invalid("the owner cannot leave"));
                 }
-                let effect = self.drop_member(author, false);
+                let effect = self.drop_member(author, false, cx.time);
                 if author == self.owner {
                     self.pass_ownership();
                 }
@@ -1875,7 +1893,7 @@ impl Community {
                 self.require(&author, Permissions::KICK_MEMBERS)?;
                 self.require_member(&member)?;
                 self.require_above(&author, &member)?;
-                Ok(self.drop_member(member, false))
+                Ok(self.drop_member(member, false, cx.time))
             }
             PbChange::Ban(c) => {
                 let member = key(&c.member)?;
@@ -1889,7 +1907,7 @@ impl Community {
                 } else if member == self.owner {
                     return Err(EntryError::Hierarchy);
                 }
-                let effect = self.drop_member(member, true);
+                let effect = self.drop_member(member, true, cx.time);
                 self.bans.insert(member, c.reason);
                 if c.sealed_reason.is_empty() {
                     self.sealed_ban_reasons.remove(&member);
@@ -1905,7 +1923,9 @@ impl Community {
                     .remove(&member)
                     .ok_or(EntryError::NotFound("ban"))?;
                 self.sealed_ban_reasons.remove(&member);
-                self.gone_timed_out.remove(&member);
+                if let Some(gone) = self.gone.get_mut(&member) {
+                    gone.timeout_until = 0;
+                }
                 Ok(Effect::None)
             }
             PbChange::Timeout(c) => {
@@ -1987,14 +2007,14 @@ impl Community {
                             return Err(EntryError::Invalid("the new key is already in use here"));
                         }
                         known.offer_document(document)?;
-                        self.rekey(old, new, known);
+                        self.rekey(old, new, known, cx.time);
                         Ok(Effect::IdentityRotated { old, new })
                     }
                     identity::Change::Disputed => {
                         // The conflicting key is the other holder's.
                         self.disputed
                             .insert(key(&named.new_identity_key)?, cx.sequence);
-                        Ok(self.remove_disputed(subject, known, cx.sequence))
+                        Ok(self.remove_disputed(subject, known, cx))
                     }
                     _ => Err(EntryError::Invalid("the rotation changes nothing")),
                 }
@@ -2014,9 +2034,7 @@ impl Community {
                             .identity = known;
                         Ok(Effect::None)
                     }
-                    identity::Change::Disputed => {
-                        Ok(self.remove_disputed(subject, known, cx.sequence))
-                    }
+                    identity::Change::Disputed => Ok(self.remove_disputed(subject, known, cx)),
                     _ => Err(EntryError::Invalid("the recovery change changes nothing")),
                 }
             }
@@ -2116,7 +2134,7 @@ impl Community {
             PbChange::LostBranch(c) => {
                 // Any member: what it carries only narrows access.
                 self.require_member(&author)?;
-                self.carry_lost(&c.entries)?;
+                self.carry_lost(&c.entries, cx.time)?;
                 Ok(Effect::AccessChanged)
             }
             PbChange::ReplicaSet(c) => {
@@ -2270,7 +2288,7 @@ impl Community {
     /// left off (the failover's base at first), hold no move, and narrow
     /// what they narrow here. On error nothing changes: an entry that
     /// fails after others narrowed leaves none of their narrowing.
-    fn carry_lost(&mut self, entries: &[Signed]) -> Result<(), EntryError> {
+    fn carry_lost(&mut self, entries: &[Signed], time: u64) -> Result<(), EntryError> {
         let base = self.failover_base.as_ref().ok_or(EntryError::Invalid(
             "only a log a failover split carries a lost branch",
         ))?;
@@ -2289,7 +2307,7 @@ impl Community {
             }
             let before = lost.clone();
             lost.apply(entry)?;
-            narrowed.narrow(&before, &lost);
+            narrowed.narrow(&before, &lost, time);
         }
         narrowed.lost = Some(Box::new(lost));
         *self = narrowed;
@@ -2318,7 +2336,7 @@ impl Community {
             return Ok(None);
         }
         let mut held = self.clone();
-        held.carry_lost(&rest)?;
+        held.carry_lost(&rest, self.head_time)?;
         Ok(Some(held))
     }
 
@@ -2327,7 +2345,7 @@ impl Community {
     /// taken from roles, overwrites and members, removed devices. Widening
     /// is never taken, and a member or role this branch no longer has is
     /// left alone.
-    fn narrow(&mut self, before: &Community, after: &Community) {
+    fn narrow(&mut self, before: &Community, after: &Community, time: u64) {
         for (key, was) in &before.members {
             let Some(now) = after.members.get(key) else {
                 if after.retired.contains(key) {
@@ -2343,7 +2361,7 @@ impl Community {
                         self.sealed_ban_reasons.insert(*key, sealed.clone());
                     }
                 }
-                if self.remove_member(key).is_some() && *key == self.owner {
+                if self.remove_member(key, time).is_some() && *key == self.owner {
                     self.pass_ownership();
                 }
                 continue;
@@ -2403,13 +2421,34 @@ impl Community {
         }
     }
 
-    /// Takes `who` out of the members, noting a time-out that still runs.
-    fn remove_member(&mut self, who: &PublicKey) -> Option<Member> {
-        let gone = self.members.remove(who)?;
-        if gone.timeout_until > self.head_time {
-            self.gone_timed_out.insert(*who, gone.timeout_until);
+    /// Takes `who` out of the members at `time`, noting what outlasts it.
+    fn remove_member(&mut self, who: &PublicKey, time: u64) -> Option<Member> {
+        let member = self.members.remove(who)?;
+        let document = member.identity.document();
+        let listed = document.devices.iter().map(|d| d.device_key);
+        self.gone.insert(
+            *who,
+            Gone {
+                until: time,
+                timeout_until: member.timeout_until,
+                devices: listed.filter(|d| document.device(d).is_ok()).collect(),
+            },
+        );
+        Some(member)
+    }
+
+    /// Whether the log shows `device` as `identity`'s when a message the
+    /// server dates `at` was sent: a member's document lists it unrevoked,
+    /// so a device its owner revoked (lost or stolen) speaks for them no
+    /// more, or that of someone gone did, and they went no earlier than
+    /// `at`, give or take what clocks may differ by.
+    pub fn sender_known(&self, identity: &PublicKey, device: &PublicKey, at: u64) -> bool {
+        if let Some(member) = self.members.get(identity) {
+            return member.identity.document().device(device).is_ok();
         }
-        Some(gone)
+        self.gone.get(identity).is_some_and(|gone| {
+            gone.devices.contains(device) && at <= gone.until.saturating_add(CLOCKS_DIFFER_SECONDS)
+        })
     }
 
     /// Ownership of a conversation its owner left passes to the member who
@@ -2438,9 +2477,9 @@ impl Community {
     /// Moves a member, their roles, overwrites, ownership and the invites
     /// they created from an old identity key to a new one, and retires the
     /// old key.
-    fn rekey(&mut self, old: PublicKey, new: PublicKey, known: KnownIdentity) {
+    fn rekey(&mut self, old: PublicKey, new: PublicKey, known: KnownIdentity, time: u64) {
         self.retired.insert(old);
-        if let Some(mut member) = self.members.remove(&old) {
+        if let Some(mut member) = self.remove_member(&old, time) {
             member.identity = known;
             self.been_members.insert(new);
             self.members.insert(new, member);
@@ -2488,14 +2527,9 @@ impl Community {
     /// community still has one, but loses its roles and every owner power
     /// ([`Community::acts_as_owner`]); clients show the dispute from the
     /// stored identity.
-    fn remove_disputed(
-        &mut self,
-        member: PublicKey,
-        known: KnownIdentity,
-        sequence: u64,
-    ) -> Effect {
+    fn remove_disputed(&mut self, member: PublicKey, known: KnownIdentity, cx: &Context) -> Effect {
         for key in known.key_history() {
-            self.disputed.insert(key, sequence);
+            self.disputed.insert(key, cx.sequence);
         }
         if member == self.owner {
             let m = self
@@ -2505,7 +2539,7 @@ impl Community {
             m.roles.clear();
             m.identity = known;
         } else {
-            self.remove_member(&member);
+            self.remove_member(&member, cx.time);
         }
         Effect::IdentityDisputed(member)
     }

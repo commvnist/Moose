@@ -5450,6 +5450,89 @@ async fn a_conversation_reopened_right_after_its_founding_still_invites_its_peop
     );
 }
 
+/// The channel's keys alone show nobody's text: its sender was a member at
+/// the time.
+#[tokio::test]
+async fn a_text_is_shown_only_from_someone_who_was_a_member_then() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let group = meddler.group.as_mut().unwrap();
+    group.carry(general, group.start(), group.start(), vec![]);
+    let group = &*group;
+    let now = now_ms() / 1000;
+    let seal = |device: &moose_core::encryption::Device, body: &str| {
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: body.into(),
+                ..Default::default()
+            })),
+        };
+        device.seal(group, content, None, now).unwrap()
+    };
+    let mut raw = meddler.raw;
+    let mut texts = Vec::new();
+    let nobody = device(&Person::new());
+    for (device, body) in [
+        (&meddler.device, "from a member"),
+        (&meddler.device, "dated after the kick"),
+        (&nobody, "from nobody"),
+    ] {
+        let send = pb::SendMessage {
+            channel: general,
+            epoch: group.epoch(),
+            envelope: seal(device, body),
+            send_id: vec![texts.len() as u8; 16],
+            ..Default::default()
+        };
+        let sent = raw.request(Request::SendMessage(send)).await.unwrap();
+        let Reply::MessageAccepted(sent) = sent else {
+            panic!("{sent:?}");
+        };
+        texts.push(sent.id);
+    }
+    let kick = Change::Kick(pb::Kick {
+        member: meddler.id.to_vec(),
+        ..Default::default()
+    });
+    let mut admin = Client::login(&server, &owner).await.0;
+    let kick = admin.entry(&owner.identity, kick).await;
+    admin.submit(kick).await.unwrap();
+    sqlx::query("UPDATE messages SET server_time = server_time + 3600 WHERE id = $1")
+        .bind(texts[1] as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    owner_peer.send(general, "kicked").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "kicked")).await;
+
+    let late = pb::event::Event::Message(pb::StoredMessage {
+        id: 900_000,
+        channel: general,
+        epoch: group.epoch() + 1,
+        envelope: seal(&meddler.device, "written after the kick"),
+        server_time: now,
+        ..Default::default()
+    });
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event { event: Some(late) })),
+        space: 0,
+    };
+    let clock = bob_peer.clock();
+    bob_peer
+        .engine
+        .receive(&frame.encode_to_vec(), clock)
+        .unwrap();
+    bob_peer.run_for(Duration::from_millis(300)).await;
+    assert!(!bob_peer.heard("written after the kick"));
+
+    // Who joins later reads the history.
+    let mut carol_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, carol_peer.text(general, "from a member")).await;
+    alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(1))).await;
+    assert!(!carol_peer.heard("from nobody"));
+    assert!(!carol_peer.heard("dated after the kick"));
+}
+
 /// Bob names `change`, which the server refuses, in the group: the owner
 /// goes on sending. An `older` server answers for good where this one says
 /// to wait.
