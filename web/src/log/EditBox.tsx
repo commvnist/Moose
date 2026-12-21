@@ -6,12 +6,15 @@ import { useMentions } from "../mentions";
 import { useLinkPreviews } from "../previews";
 import type { LinkPreview } from "../protocol";
 import { FormEnd } from "../ui/FormEnd";
+import { Notice, say } from "../ui/Notice";
 import { useMentionOptions } from "./writing";
 import { MentionPicker } from "./MentionPicker";
 
-export function EditBox({ shown, onSave, onCancel }: { shown: Shown; onSave: (text: string, previews: LinkPreview[]) => void; onCancel: () => void }) {
+export function EditBox({ shown, onSave, onCancel }: { shown: Shown; onSave: (text: string, previews: LinkPreview[]) => Promise<void>; onCancel: () => void }) {
   const options = useMentionOptions();
   const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
   const mentions = useMentions(draft, setDraft, options);
   const previewsFor = useLinkPreviews(draft);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -28,7 +31,20 @@ export function EditBox({ shown, onSave, onCancel }: { shown: Shown; onSave: (te
   }, [draft]);
   const save = () => {
     const text = draft.trim();
-    if (text) onSave(mentions.sent(text), previewsFor(text));
+    if (!text || saving) return;
+    setSaving(true);
+    setProblem(null);
+    onSave(mentions.sent(text), previewsFor(text))
+      // Closed meanwhile, another message may be the one edited now.
+      .then(() => {
+        if (box.current) onCancel();
+      })
+      .catch((e: unknown) => {
+        const why = e instanceof Error ? e.message : String(e);
+        if (box.current) setProblem(why);
+        else say(why);
+      })
+      .finally(() => setSaving(false));
   };
   return (
     <form
@@ -66,9 +82,10 @@ export function EditBox({ shown, onSave, onCancel }: { shown: Shown; onSave: (te
         aria-controls={mentions.open ? "edit-mentions" : undefined}
         aria-activedescendant={mentions.open ? `edit-mention-${mentions.index}` : undefined}
       />
+      {problem && <Notice kind="error">{problem}</Notice>}
       <div className="row-end">
         <span className="muted edit-keys">Enter saves, Esc cancels</span>
-        <FormEnd action="Save" disabled={!draft.trim()} onCancel={onCancel} />
+        <FormEnd action="Save" disabled={!draft.trim() || saving} onCancel={onCancel} />
       </div>
     </form>
   );

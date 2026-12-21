@@ -306,6 +306,102 @@ test("a message that won't go keeps its words while looking elsewhere, and goes 
   await expect(row).toHaveCount(1);
 });
 
+test("an edit, a command, a report, a reaction and a pin that fail say why, and keep the words", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => {
+    const { view } = structuredClone(fake.screen);
+    const bot = { commands: [{ name: "roll", description: "" }], grants: [], reads: [1] };
+    view!.community!.members = view!.community!.members.map((m, i) => (i === 1 ? { ...m, bot } : m));
+    fake.set({ view });
+    fake.arrive({ sender: view!.me, text: "a typo hree" });
+    fake.arrive({ text: "something rude" });
+    fake.refuse("The app is busy.");
+  });
+  const why = page.getByText("The app is busy.");
+  const field = page.getByRole("textbox", { name: "Message #general" });
+
+  await page.locator("[data-message]", { hasText: "a typo hree" }).focus();
+  await page.keyboard.press("e");
+  const editing = page.getByRole("textbox", { name: "Edit your message" });
+  await editing.fill("a typo here");
+  await editing.press("Enter");
+  await expect(page.locator(".edit-box").getByText("The app is busy.")).toBeVisible();
+  await expect(editing).toHaveValue("a typo here");
+  await editing.press("Escape");
+
+  await field.fill("/roll 2d6 for the door");
+  await field.press("Enter");
+  await expect(why).toBeVisible();
+  await expect(field).toHaveValue("/roll 2d6 for the door");
+  await tell(page, (fake) => fake.refuse(""));
+  await field.press("Enter");
+  await expect(field).toHaveValue("");
+  await expect(why).toHaveCount(0);
+  await tell(page, (fake) => fake.refuse("The app is busy."));
+
+  const rude = page.locator("[data-message]", { hasText: "something rude" });
+  await rude.hover();
+  await rude.getByRole("button", { name: "Report message" }).click();
+  const dialog = page.getByRole("dialog", { name: "Report message" });
+  await dialog.getByRole("textbox").fill("it goes on every day");
+  await dialog.getByRole("button", { name: "Send report" }).click();
+  await expect(dialog.getByText("The app is busy.")).toBeVisible();
+  await expect(dialog.getByRole("textbox")).toHaveValue("it goes on every day");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+
+  const said = page.locator(".sayings").getByText("The app is busy.");
+  for (const name of [/^Pin/, "Add reaction"]) {
+    await expect(said).toHaveCount(0, { timeout: 10_000 });
+    await rude.hover();
+    await rude.getByRole("button", { name }).click();
+    if (name === "Add reaction") await page.getByRole("button", { name: "👍" }).first().click();
+    await expect(said).toBeVisible();
+  }
+});
+
+test("an edit or a report taken once another is being written leaves that one's words alone", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => {
+    for (const text of ["one", "two"]) fake.arrive({ sender: fake.screen.view!.me, text: `number ${text}` });
+    fake.hold();
+  });
+  const editing = page.getByRole("textbox", { name: "Edit your message" });
+  const edit = async (text: string) => {
+    await page.locator("[data-message]", { hasText: text }).focus();
+    await page.keyboard.press("e");
+    await expect(editing).toHaveValue(text);
+  };
+  await edit("number one");
+  await editing.fill("the first");
+  await editing.press("Enter");
+  await edit("number two");
+  await editing.fill("the second");
+  await tell(page, (fake) => fake.release());
+  await settled(page);
+  await expect(editing).toHaveValue("the second");
+  await editing.press("Escape");
+
+  await tell(page, (fake) => {
+    for (const text of ["three", "four"]) fake.arrive({ text: `number ${text}` });
+    fake.hold();
+  });
+  const dialog = page.getByRole("dialog", { name: "Report message" });
+  const report = async (text: string) => {
+    const row = page.locator("[data-message]", { hasText: text });
+    await row.hover();
+    await row.getByRole("button", { name: "Report message" }).click();
+    await dialog.getByRole("textbox").fill(`about ${text}`);
+  };
+  await report("number three");
+  await dialog.getByRole("button", { name: "Send report" }).click();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await report("number four");
+  await tell(page, (fake) => fake.release());
+  await settled(page);
+  await expect(dialog.getByRole("textbox")).toHaveValue("about number four");
+});
+
 test("a press on a message ends on what it began on while a newer one comes, and the list follows after", async ({ page }) => {
   await open(page);
   await tell(page, (fake) => fake.arrive({ reaction: { target: 100000, emoji: "🎉", remove: false }, targetRef: "ref100000" }));

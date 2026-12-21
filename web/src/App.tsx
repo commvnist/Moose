@@ -106,7 +106,7 @@ import { MentionOptions } from "./log/writing";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
-import { useNotifications, useOpenedFor } from "./notify";
+import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
 import type {
@@ -127,6 +127,7 @@ import type {
   Former,
   Member,
   PendingMessage,
+  Request,
   Role,
   Screen,
   ServerTab,
@@ -214,6 +215,7 @@ export function App() {
   useEffect(() => {
     const stop = client.onScreen(setScreen);
     const stopRemoved = client.onRemoved((keysChanged) => {
+      void clearBrowser();
       setRemoved({ keysChanged });
       setAccount(false);
       setScreen(null);
@@ -731,7 +733,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
               type="button"
               className="danger"
               disabled={busy}
-              onClick={() => void run(() => client.request({ op: "eraseDevice" }).then(() => location.reload()))}
+              onClick={() => void run(() => client.request({ op: "eraseDevice" }).then(clearBrowser).then(() => location.reload()))}
             >
               {busy ? "Erasing…" : "Erase and sign in again"}
             </button>
@@ -956,6 +958,8 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           : { move: true };
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  // Whether the setup link still works; null until the server said.
+  const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
   const [displayName, setDisplayName] = useState("");
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
@@ -978,12 +982,25 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         })
         .catch((e: Error) => setPreviewError(e.message));
     }
+    if (route.page === "claim") {
+      client
+        .request<boolean>({ op: "setupLinkWorks", token: route.token })
+        .then(setLinkWorks, () => setLinkWorks(true));
+    }
     void passkeysLikely().then(setPasskeyOffered);
   }, [route]);
 
   const name = displayName.trim();
   const community = communityName.trim();
   const ready = moving !== null || (name.length > 0 && (!founding || community.length > 0));
+
+  /// Whether `error` says that the setup link was used or replaced since
+  /// it was checked; the page then says so.
+  function linkSpent(error: unknown): boolean {
+    const spent = founding && error instanceof WorkerError && error.code === "NOT_PERMITTED";
+    if (spent) setLinkWorks(false);
+    return spent;
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -1001,6 +1018,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         await client.request({ op: "passwordRegister", displayName: name, admission, password, ...extra });
         onDone();
       } catch (e) {
+        if (linkSpent(e)) return;
         setStage({ step: "password", reason: "" });
         setError((e as Error).message);
       }
@@ -1020,6 +1038,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
       await client.request({ op: "passkeyFinish", ...made });
       onDone();
     } catch (e) {
+      if (linkSpent(e)) return;
       if (e instanceof NoPrf) {
         setUsePassword(true);
         setPasskeyOffered(false);
@@ -1042,6 +1061,29 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         <p className="muted">{previewError}</p>
         {/* Said once: the server's reason may already say whom to ask. */}
         {!/\bask\b/i.test(previewError) && <p className="muted">Ask whoever sent it for a new link.</p>}
+      </Centered>
+    );
+  }
+
+  if (linkWorks === null) {
+    return (
+      <Centered>
+        <p className="muted">Checking the setup link…</p>
+      </Centered>
+    );
+  }
+  if (!linkWorks) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>This setup link doesn't work</h1>
+        <p className="muted">
+          It was used already, a newer one replaced it, or it wasn't copied whole. Whoever runs this server gets a new
+          one by running the install command again, as long as the server isn't set up.
+        </p>
+        <button className="primary" onClick={() => location.assign("/")}>
+          Go to {location.hostname}
+        </button>
       </Centered>
     );
   }
@@ -1177,8 +1219,11 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
 
 /// The page a move opens at the new home: it asks the account's page that
 /// opened it for the identity, whose workers then talk directly, and makes
-/// the account here.
+/// the account here. Any page can open this one and offer an identity it
+/// knows, so nothing is taken before the person says that they came from
+/// there.
 function MoveHere({ onDone }: { onDone: () => void }) {
+  const [offer, setOffer] = useState<{ origin: string; port: MessagePort } | null>(null);
   const [account, setAccount] = useState<{ address: string; from: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   // One route for the form, whose effects run once per route.
@@ -1192,10 +1237,7 @@ function MoveHere({ onDone }: { onDone: () => void }) {
     const listener = (event: MessageEvent<{ type?: string }>) => {
       if (event.source !== opener || event.data?.type !== "moose-move" || !event.ports[0]) return;
       window.removeEventListener("message", listener);
-      const port = event.ports[0];
-      client
-        .request<{ address: string; from: string }>({ op: "moveTake", port, from: event.origin }, [port])
-        .then(setAccount, (e: Error) => setError(e.message));
+      setOffer({ origin: event.origin, port: event.ports[0] });
     };
     window.addEventListener("message", listener);
     // Says only that this page is ready; the identity comes on a channel
@@ -1209,6 +1251,33 @@ function MoveHere({ onDone }: { onDone: () => void }) {
         <Logo />
         <h1>This move can't go on</h1>
         <p className="muted">{error}</p>
+      </Centered>
+    );
+  }
+  function take({ origin, port }: NonNullable<typeof offer>) {
+    setOffer(null);
+    client
+      .request<{ address: string; from: string }>({ op: "moveTake", port, from: origin }, [port])
+      .then(setAccount, (e: Error) => setError(e.message));
+  }
+  function refuse({ port }: NonNullable<typeof offer>) {
+    port.close();
+    setOffer(null);
+    setError("You stopped it, and nothing was taken. You can close this window.");
+  }
+  if (offer) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>Did you just start this move?</h1>
+        <p>
+          <strong>{offer.origin}</strong> offers an account to move to {location.hostname}.
+        </p>
+        <p className="muted">
+          Go on only if that is the address of your own server and you chose "Make this my home" there. Otherwise the account
+          isn't yours, and someone else could read all you write with it.
+        </p>
+        <FormEnd action="Move it here" onAction={() => take(offer)} cancel="Stop" onCancel={() => refuse(offer)} />
       </Centered>
     );
   }
@@ -2865,6 +2934,12 @@ function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose
 /// render, and the memoized message list keeps its rows.
 const NO_WEBHOOKS: Webhook[] = [];
 
+/// Makes a request of the person's that holds no words of theirs, and says
+/// so where it fails.
+function tell(request: Request) {
+  client.request(request).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
+}
+
 function Conversation({
   channel,
   screen,
@@ -3077,7 +3152,7 @@ function Conversation({
   const files = screen.uploads.filter((u) => u.channel === channel.id);
 
   function setPins(next: ThreadRef[]) {
-    void client.request({ op: "setPins", channel: channel.id, pins: next });
+    tell({ op: "setPins", channel: channel.id, pins: next });
   }
 
   function unpin(id: number) {
@@ -3248,7 +3323,7 @@ function Conversation({
 
   function react(m: Shown, emoji: string, custom: CustomEmoji | undefined, remove: boolean) {
     if (!m.message.ref) return;
-    void client.request({
+    tell({
       op: "react",
       ...place,
       target: m.message.id,
@@ -3260,24 +3335,24 @@ function Conversation({
     });
   }
 
-  function saveEdit(m: Shown, text: string, previews: LinkPreview[]) {
+  /// Its editor stays open, with the words, until the edit is taken.
+  async function saveEdit(m: Shown, text: string, previews: LinkPreview[]) {
     const ref = m.message.ref;
-    setEditing(null);
-    composer.current?.focus();
-    if (!ref || text === m.text) return;
-    // Emoji the message already carried stay usable in its new text.
-    const custom = library();
-    const usable = [...m.emoji.filter((e) => !custom.some((c) => c.name === e.name)), ...custom];
-    void client.request({
-      op: "edit",
-      ...place,
-      target: m.message.id,
-      targetRef: ref,
-      text,
-      emoji: named(text, usable),
-      previews,
-      ...(m.message.thread ? { thread: m.message.thread } : {}),
-    });
+    if (ref && text !== m.text) {
+      // Emoji the message already carried stay usable in its new text.
+      const custom = library();
+      const usable = [...m.emoji.filter((e) => !custom.some((c) => c.name === e.name)), ...custom];
+      await client.request({
+        op: "edit",
+        ...place,
+        target: m.message.id,
+        targetRef: ref,
+        text,
+        emoji: named(text, usable),
+        previews,
+        ...(m.message.thread ? { thread: m.message.thread } : {}),
+      });
+    }
   }
 
   function editLast(): boolean {
@@ -3622,7 +3697,7 @@ function Conversation({
           onCommand={(c, args) => {
             list.current?.toEnd();
             play("messageOut");
-            void client.request({ op: "command", channel: channel.id, bot: c.bot, name: c.name, args });
+            return client.request({ op: "command", channel: channel.id, bot: c.bot, name: c.name, args });
           }}
           onEditLast={editLast}
         />

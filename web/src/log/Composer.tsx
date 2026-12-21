@@ -30,7 +30,7 @@ import {
 } from "../protocol";
 import type { Shown } from "../rich";
 import { client } from "../session";
-import { Notice } from "../ui/Notice";
+import { Notice, say } from "../ui/Notice";
 import { MentionPicker } from "./MentionPicker";
 import { useMentionOptions } from "./writing";
 
@@ -110,7 +110,8 @@ export function Composer({
   label: string;
   nameOf: (m: Answered) => string;
   onSend: (written: Written) => void;
-  onCommand: (command: Command, args: string) => void;
+  /// Rejects where the command didn't go.
+  onCommand: (command: Command, args: string) => Promise<unknown>;
   /// Edits the newest of one's own; false where there is none.
   onEditLast: () => boolean;
 }) {
@@ -186,7 +187,19 @@ export function Composer({
       files.length === 0 && !forum && root === null && !replying && /^\/([a-z0-9_-]{1,32})(?:\s+([\s\S]*))?$/i.exec(text);
     const command = slash && commands.find((c) => c.name === slash[1].toLowerCase());
     if (slash && command) {
-      onCommand(command, (slash[2] ?? "").trim());
+      onCommand(command, (slash[2] ?? "").trim()).catch((e: unknown) => {
+        const why = e instanceof Error ? e.message : String(e);
+        // Back in the field, before what was typed since; or in the draft,
+        // where another channel is shown by now.
+        const before = (now: string | undefined) => [text, now].filter(Boolean).join("\n");
+        if (box.current) {
+          setDraft(before);
+          setProblem(why);
+        } else {
+          keepDraft(keptAt, { ...keptDraft(keptAt), text: before(keptDraft(keptAt)?.text) });
+          say(why);
+        }
+      });
       return;
     }
     sentDraft(keptAt);

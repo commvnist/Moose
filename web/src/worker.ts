@@ -158,6 +158,7 @@ import {
   StaleKey,
   Store,
   WrongUnlock,
+  changePushNames,
   edits,
   socialDefaults,
   upgrade,
@@ -246,16 +247,18 @@ async function api<T>(
   unreachable = "Can't reach the server. Check your connection and try again.",
 ): Promise<T> {
   let response: Response;
+  let text: string;
   try {
     response = await fetch(path, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+      ...limitOf(path),
     });
+    text = await response.text();
   } catch {
     throw new Problem(unreachable);
   }
-  const text = await response.text();
   let parsed: unknown = null;
   try {
     parsed = text ? JSON.parse(text) : null;
@@ -1156,11 +1159,18 @@ function setConnection(c: Conn, connection: Connection) {
   push();
 }
 
+/// Set from the start until the account's homes have said whether its keys
+/// were changed, or didn't in time: until then no connection opens, and no
+/// inbox item or server list is sent.
+let keysUnsettled = false;
+
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
   c.turnedAway = false;
   setConnection(c, "connecting");
+  // Connected by `settleKeys`.
+  if (keysUnsettled) return;
   const ws = new WebSocket(socketUrl(c.host));
   ws.binaryType = "arraybuffer";
   ws.onmessage = (event) => {
@@ -1719,7 +1729,8 @@ async function redeemTicket(where: string, event: { channel: number; via: string
     if (refusal?.code === "TICKET_NOT_SERVED" || refusal?.code === "UNAVAILABLE") return again(message);
     return end(message);
   }
-  const token = (await response.json()) as { livekit_url: string; token: string; room: string };
+  const token = (await response.json().catch(() => null)) as { livekit_url: string; token: string; room: string } | null;
+  if (!token) return again(`${event.via} gave no answer that could be read.`);
   callRetried.delete(key);
   postMessage({
     type: "call",
@@ -1855,7 +1866,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           void syncInbox();
           void readVault();
           void readNotices();
-          void startDms();
+          void startDms().catch((error: unknown) => console.warn("moose: direct conversations not started yet:", error));
         }
         changed = true;
         break;
@@ -4005,6 +4016,8 @@ async function wake(place: string, k: Keeper, conversation: boolean) {
       notify.tokens[place] ??= made.token;
       void persist();
     }
+    // The account went meanwhile, and what names its places with it.
+    if (!saved) return;
     const token = notify.tokens[place];
     await nameToken(token, place, k, conversation);
     if (!asks || k.session !== session || k.wakeAsked !== level) return;
@@ -4034,28 +4047,7 @@ async function nameToken(token: string, place: string, k: Keeper, conversation: 
   const id = b64(unb64(token).slice(0, 8));
   // While a mute lasts, the service worker shows its pushes without a sound.
   const until = placesNow().get(place)?.until ?? null;
-  await pushNames().then((db) => db.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
-}
-
-/// The service worker's table of token ids (the first 8 bytes of a
-/// token, base64url, as a push names them) to the places they wake.
-function pushNames(): Promise<{ put(v: unknown): Promise<void> }> {
-  return new Promise((resolve, reject) => {
-    const open = indexedDB.open("moose-push", 1);
-    open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
-      const db = open.result;
-      const run = (f: (s: IDBObjectStore) => IDBRequest) =>
-        new Promise<void>((done, fail) => {
-          const tx = db.transaction("names", "readwrite");
-          f(tx.objectStore("names"));
-          tx.oncomplete = () => done();
-          tx.onerror = () => fail(tx.error);
-        });
-      resolve({ put: (v) => run((s) => s.put(v)) });
-    };
-  });
+  await changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
 }
 
 /// Places whose server refused this device's latest wake (an older
@@ -4426,7 +4418,7 @@ function uploadsFor(where: string): UploadChip[] {
 function sessionOf(where: string): {
   session: Session;
   host: string;
-  screen: { pending: PendingMessage[]; notice: string | null };
+  screen: { pending: PendingMessage[]; notice: string | null; failures: number };
   flush(): void;
 } | null {
   if (where.includes("/")) {
@@ -5711,6 +5703,17 @@ function confirmedVersion(who: { identity: string; address: string }): number | 
 
 /// How long a home is given to answer a lookup or take an item.
 const HOME_TIMEOUT_MS = 10_000;
+/// How long a request of the account's may take, its answer included.
+const ACCOUNT_TIMEOUT_MS = 30_000;
+/// Those that can carry megabytes: the vault, read or sent with changed
+/// keys or a new account, which a move fills, and an inbox. They take as
+/// long as the connection needs.
+const LARGE = /^\/v1\/(inbox$|account\/(vault|rotate\/finish$|(passkey|password)\/register\/finish$))/;
+
+/// What limits the time a request to `path` takes.
+function limitOf(path: string): { signal?: AbortSignal } {
+  return LARGE.test(path) ? {} : { signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS) };
+}
 
 /// Lets `identity` send this account answers and invites: for good as a
 /// friend, else for a while as someone asked.
@@ -6159,7 +6162,7 @@ let startingDms: Promise<void> = Promise.resolve();
 /// Starts the direct conversations this side is to host and hasn't yet:
 /// after befriending, and again each time the home server is reached.
 function startDms(): Promise<void> {
-  startingDms = startingDms.then(async () => {
+  const done = startingDms.then(async () => {
     if (!saved || movedTo()) return;
     await settleMove();
     for (const identity of [...saved.dmsToStart]) {
@@ -6181,7 +6184,10 @@ function startDms(): Promise<void> {
       await persist();
     }
   });
-  return startingDms;
+  // One that fails, as a save does while the storage is full, holds up none
+  // after it; whoever asked for it hears of it.
+  startingDms = done.catch(() => undefined);
+  return done;
 }
 
 /// On a move's new home's device, once signed in there: lets every friend
@@ -7152,9 +7158,9 @@ function networkOf(host: string): string[] {
 /// every server named.
 function setNetworkCopies(key: string, on: boolean) {
   const s = findSpace(key);
-  if (!s?.session || s.reading) throw new Problem("Open the conversation first.");
+  if (!s?.session || readOnly(s)) throw new Problem("Open the conversation first.");
   const named = s.screen.view?.community?.replicaServers ?? [];
-  const add = on ? networkOf(s.host).filter((d) => !named.includes(d)).slice(0, 16 - named.length) : [];
+  const add = on ? networkOf(hubOf(s).host).filter((d) => !named.includes(d)).slice(0, 16 - named.length) : [];
   const remove = on ? [] : named;
   if (add.length === 0 && remove.length === 0) {
     throw new Problem(on ? "No other server is in a network with this one now." : "No copies are kept on other servers.");
@@ -7450,7 +7456,7 @@ function flushOutbox(): Promise<void> {
 }
 
 async function flushOnce() {
-  if (!saved) return;
+  if (!saved || keysUnsettled) return;
   if (outboxTimer) clearTimeout(outboxTimer);
   outboxTimer = null;
   // Items to one person go in the order they were queued: an invite
@@ -7595,7 +7601,7 @@ function syncList(): Promise<void> {
 
 /// Resolves true once this device and the vault hold the same list.
 async function syncOnce(): Promise<boolean | void> {
-  if (!saved || movedTo()) return;
+  if (!saved || keysUnsettled || movedTo()) return;
   if (!saved.vaultKey || !saved.token) {
     await warnSignedOut();
     return;
@@ -7878,7 +7884,10 @@ function viewOf(session: Session): View {
 /// can't be read.
 async function homeDocument(name: string): Promise<string | null> {
   try {
-    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+    });
     if (!response.ok) return null;
     return b64(new Uint8Array(await response.arrayBuffer()));
   } catch {
@@ -7894,7 +7903,10 @@ async function accountHere(name = saved && homeName(saved)): Promise<boolean | n
   if (!saved || !name) return null;
   const { identity } = info(keysOf(saved).document);
   try {
-    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+    });
     if (response.status === 404) return false;
     if (!response.ok) return null;
     return info(b64(new Uint8Array(await response.arrayBuffer()))).identity === identity;
@@ -8155,7 +8167,10 @@ async function accountWord(base: string, device: string): Promise<AccountWord | 
   if (!saved) return null;
   const { identity } = info(keysOf(saved).document);
   try {
-    const response = await fetch(`${base}/.well-known/moose/word/${identity}/${device}`, { cache: "no-store" });
+    const response = await fetch(`${base}/.well-known/moose/word/${identity}/${device}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+    });
     return response.ok ? await response.json() : null;
   } catch {
     return null;
@@ -8424,7 +8439,8 @@ async function withoutDevices(token: string, gone: (device: string) => boolean):
 }
 
 async function signOutHere(anyway: boolean) {
-  if (!saved) return;
+  // Signed out already, but deleting what is kept failed: tried again.
+  if (!saved) return store?.forget();
   const { token } = saved;
   const own = public_key_of(keysOf(saved).deviceSeed);
   signingOut = true;
@@ -8552,17 +8568,28 @@ async function lookForKeyChange(): Promise<boolean> {
   if (!saved) return false;
   const { document, deviceSeed } = keysOf(saved);
   const old = info(document).identity;
-  const rotation = (base: string) => fetch(`${base}/.well-known/moose/rotation/${old}`, { cache: "no-store" }).catch(() => null);
+  /// The statement the home at `base` has; null where it has none, or
+  /// doesn't say.
+  const rotation = async (base: string) => {
+    try {
+      const response = await fetch(`${base}/.well-known/moose/rotation/${old}`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+      });
+      return response.ok ? b64(new Uint8Array(await response.arrayBuffer())) : null;
+    } catch {
+      return null;
+    }
+  };
   // The home's statement is asked beside its word, not after it: an opening
   // waits for this before it connects (`openAccount`).
   const [here, atHome] = await Promise.all([accountWord("", public_key_of(deviceSeed)), rotation("")]);
   for (const base of homesOf(here?.moved_to)) {
-    const response = base === "" ? atHome : await rotation(base);
+    const statement = base === "" ? atHome : await rotation(base);
     // A 404 says nothing of this device's own change, if any: the home may
     // still be committing it. It stays kept; a later look, or the next
     // change, settles it.
-    if (!response?.ok) continue;
-    const statement = b64(new Uint8Array(await response.arrayBuffer()));
+    if (statement === null) continue;
     if (await keysChangedTo(old, statement, true)) return true;
   }
   return false;
@@ -8907,6 +8934,8 @@ async function authed(token: string, method: string, path: string, body?: unknow
         ...(body ? { "content-type": raw ? "application/octet-stream" : "application/json" } : {}),
       },
       body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
+      // Pictures take as long as the connection needs.
+      ...(raw ? {} : limitOf(path)),
     });
   } catch {
     throw new Problem("Can't reach your server. Check your connection and try again.");
@@ -10068,6 +10097,26 @@ async function signupOpen(): Promise<boolean> {
   }
 }
 
+/// Whether the setup link with `token` still works, asked by starting an
+/// account with it and leaving it there: a start uses nothing up, and the
+/// server forgets it after some minutes. True where the server doesn't say.
+async function setupLinkWorks(token: string): Promise<boolean> {
+  // Never used after: it only has to be of the right form.
+  const registration = new PasswordRegistration("setup");
+  try {
+    await api("/v1/account/password/register/start", {
+      name: "setup",
+      request: registration.request,
+      ...admissionBody({ claimToken: token }, "setup"),
+    });
+    return true;
+  } catch (error) {
+    return !(error instanceof Problem && error.code === "NOT_PERMITTED");
+  } finally {
+    registration.free();
+  }
+}
+
 // -- Moving home -------------------------------------------------------------
 
 /// On the new home's page: what the account's page handed over, and the
@@ -10270,8 +10319,9 @@ function openHome() {
   else if (saved) connFor(saved.home);
 }
 
-/// Opens the account this device keeps, once its store is open, and
-/// connects to its servers.
+/// How long an opening waits for the account's homes before it shows what
+/// this device keeps.
+const KEYS_WAIT_MS = 2_500;
 /// How long a start without an account waits for the kept messages.
 const HISTORY_WAIT_MS = 5000;
 
@@ -10309,6 +10359,19 @@ function rememberPlace(step: string, place: Spot) {
   });
 }
 
+/// Looks whether the account's keys were changed, on another device or by
+/// this one's own change whose answer was lost, and only then lets this
+/// device connect. Answers whether they were.
+async function settleKeys(): Promise<boolean> {
+  keysUnsettled = true;
+  const moved = await lookForKeyChange();
+  keysUnsettled = false;
+  for (const c of allConns()) if (!c.socket) connect(c);
+  return moved;
+}
+
+/// Opens the account this device keeps, once its store is open, and
+/// connects to its servers.
 async function openAccount(step?: string): Promise<Opened> {
   const store = globalStore();
   const [raw, desk] = await Promise.all([
@@ -10376,9 +10439,10 @@ async function openAccount(step?: string): Promise<Opened> {
   }
   store.onAside = () => void lookForAside();
   await lookForAside();
-  // The keys were changed, on another device or by this one's own
-  // change whose answer was lost: settle that before connecting.
-  const moved = await lookForKeyChange();
+  // A home that doesn't answer soon isn't waited for: what this device
+  // keeps shows, and connects once that is settled.
+  const settled = settleKeys();
+  const moved = await within(settled, KEYS_WAIT_MS);
   if (!saved) return { account: false };
   if (!moved) {
     for (const host of Object.keys(saved.servers)) open(host);
@@ -10386,6 +10450,19 @@ async function openAccount(step?: string): Promise<Opened> {
     for (const key of Object.keys(saved.spaces)) openSpace(key);
   }
   opened = true;
+  if (moved !== null) atWork();
+  else
+    settled.then(atWork, (error: unknown) => {
+      console.error("moose: couldn't settle whether the account's keys were changed:", error);
+      homeNotice = "This device couldn't check your account's keys, so it isn't connected. Reload the app.";
+      push();
+    });
+  return { account: true, ...(kept ? { kept } : {}) };
+}
+
+/// Begins what the app does for the account at its home, once open.
+function atWork() {
+  if (!saved) return;
   // The server list at once, as it says when it can't be saved.
   void syncList();
   void readVault();
@@ -10410,7 +10487,6 @@ async function openAccount(step?: string): Promise<Opened> {
   void ownProfileKey(false)
     .then(() => push())
     .catch((e: unknown) => console.warn("moose: profile key not read:", e));
-  return { account: true, ...(kept ? { kept } : {}) };
 }
 
 // -- Requests from the page ---------------------------------------------------
@@ -10499,6 +10575,20 @@ function handsOn(c: Conn): Hands {
   };
 }
 
+/// Has the engine shown on `screen` send what `send` gives it, and throws
+/// its refusal, so the page keeps the words. What the server refuses later
+/// shows as its notice.
+function orRefused(screen: { notice: string | null; failures: number }, send: () => void) {
+  screen.notice = null;
+  const before = screen.failures;
+  send();
+  if (screen.failures === before) return;
+  const why = screen.notice;
+  screen.notice = null;
+  push();
+  throw new Problem(why ?? "That couldn't be sent. Try again.");
+}
+
 async function serve(request: Request): Promise<unknown> {
   if (!BEFORE_ENGINE.has(request.op)) await ready;
   switch (request.op) {
@@ -10508,29 +10598,27 @@ async function serve(request: Request): Promise<unknown> {
       // Measured before the session is read, since measuring takes round
       // trips.
       const via = request.op === "joinCall" ? await chooseCallServer(request.where, request.channel) : "";
-      const c = conns.get(request.where);
-      const s = c ? null : findSpace(request.where);
-      const session = c ? engineOf(c) : s?.session;
-      if (!session) throw new Problem("Not connected yet. Try again in a moment.");
-      if (request.op === "joinCall") session.join_call(request.channel, via, Date.now());
-      else if (request.op === "callRoom") session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
-      else session.leave_call(request.channel, Date.now());
-      if (c) flush(c);
-      else if (s) afterSpace(spaceConn(hostOf(request.where))!, s);
+      const at = sessionOf(request.where);
+      if (!at) throw new Problem("Not connected yet. Try again in a moment.");
+      if (request.op === "joinCall") at.session.join_call(request.channel, via, Date.now());
+      else if (request.op === "callRoom") at.session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
+      else at.session.leave_call(request.channel, Date.now());
+      at.flush();
       return null;
     }
     case "callNote": {
       const s = findSpace(request.where);
-      if (!s?.session) throw new Problem("Not connected yet. Try again in a moment.");
+      const c = s && connOf(s);
+      if (!s?.session || !c) throw new Problem("Not connected yet. Try again in a moment.");
       // As for any message: nothing goes to someone whose keys changed
       // until that is acknowledged.
       if (keyChangeIn(request.where)?.hold) return null;
       // A decline is for the call that rings now: one sent once the
       // connection is back could end another.
-      if (request.note === "declined" && connOf(s)?.screen.connection !== "online") return null;
+      if (request.note === "declined" && c.screen.connection !== "online") return null;
       const text = NOTE_WORDS[request.note][0];
       s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note }), Date.now());
-      afterSpace(spaceConn(hostOf(request.where))!, s);
+      afterSpace(c, s);
       push();
       return null;
     }
@@ -10899,9 +10987,10 @@ async function serve(request: Request): Promise<unknown> {
               previews: request.previews ?? [],
             };
       const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
-      target.screen.notice = null;
-      target.session.send_content(request.channel, JSON.stringify({ ...message, thread }), Date.now());
-      target.flush();
+      orRefused(target.screen, () => {
+        target.session.send_content(request.channel, JSON.stringify({ ...message, thread }), Date.now());
+        target.flush();
+      });
       push();
       return null;
     }
@@ -10939,9 +11028,10 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "command": {
       const c = shown();
-      c.screen.notice = null;
-      c.session!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
-      after(c);
+      orRefused(c.screen, () => {
+        c.session!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
+        after(c);
+      });
       push();
       return null;
     }
@@ -11331,9 +11421,10 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "report": {
       const c = shown();
-      c.screen.notice = null;
-      c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
-      after(c);
+      orRefused(c.screen, () => {
+        c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
+        after(c);
+      });
       push();
       return null;
     }
@@ -11623,6 +11714,8 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "signupOpen":
       return await signupOpen();
+    case "setupLinkWorks":
+      return await setupLinkWorks(request.token);
     case "followMove": {
       if (!saved) return null;
       const heard = saved.heardMove;
@@ -11666,6 +11759,7 @@ async function serve(request: Request): Promise<unknown> {
 /// The browser's own words for one of its parts failing (storage, say:
 /// "Uncaught exception in event handler.") tell them nothing.
 function plainly(error: unknown): string {
+  if (error instanceof DOMException && error.name === "TimeoutError") return "Can't reach your server. Check your connection and try again.";
   if (error instanceof DOMException) return "This browser couldn't do that just now. Try again, and reload the app if it goes on.";
   return error instanceof Error ? error.message : String(error);
 }

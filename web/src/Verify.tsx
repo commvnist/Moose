@@ -81,7 +81,7 @@ export function VerifyDialog({
 }) {
   const [shown, setShown] = useState<{ number: string; qr: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<string | null>(null);
+  const [result, setResult] = useState<keyof typeof RESULTS | null>(null);
   const [scanning, setScanning] = useState(false);
   const verified = contacts.verified.includes(identity);
   const canScan = detectorClass() !== null && navigator.mediaDevices !== undefined;
@@ -105,7 +105,7 @@ export function VerifyDialog({
     setScanning(false);
     await act(async () => {
       const found = await client.request<keyof typeof RESULTS>({ op: "checkContactCode", identity, code });
-      setResult(RESULTS[found](name));
+      setResult(found);
     });
   }
 
@@ -138,7 +138,7 @@ export function VerifyDialog({
               setScanning(false);
               setError(m);
             }} />}
-        {result && <p role="status">{result}</p>}
+        {result && <p role="status">{RESULTS[result](name)}</p>}
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
@@ -173,7 +173,7 @@ export function VerifyDialog({
         ) : (
           <FormEnd
             action="Mark as verified"
-            disabled={!shown}
+            disabled={!shown || result === "differs"}
             onAction={() => void act(() => client.request({ op: "setVerified", identity, verified: true }))}
             onCancel={onClose}
           />

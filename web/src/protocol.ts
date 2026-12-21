@@ -213,6 +213,8 @@ export type Request =
   | { op: "checkRecovery"; recovery: string }
   /// Whether this server takes accounts without an invite.
   | { op: "signupOpen" }
+  /// Whether the setup link with `token` may still set this server up.
+  | { op: "setupLinkWorks"; token: string }
   /// Saves this account's profile (shared, sealed, with whoever reads its
   /// messages) and its display name (in its public identity document).
   | {

@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
-import { unsubscribe } from "./notify";
+import { clearBrowser } from "./notify";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import type { HomeScreen, Screen } from "./protocol";
@@ -33,9 +33,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
       setBusy(false);
       return;
     }
-    await unsubscribe().catch(() => {});
-    // This browser's own choices too: they name people and places.
-    localStorage.clear();
+    await clearBrowser();
     location.replace("/");
   }
   return (

@@ -182,7 +182,8 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
   );
 }
 
-/// Starts a move to the server at `host` from this page: opens its page,
+/// Starts a move to the server at `host` from this page, once the person
+/// agreed to what that server gets: opens its page,
 /// and once that page says it is ready, hands this worker one end of a
 /// channel and that page the other, for the identity to cross. Returns
 /// false when the browser blocked the window.
@@ -213,8 +214,15 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   // The identity goes only to a server whose community this account is
   // known to be in: that server checks membership only once it holds it.
   const others = servers.filter((s) => s.host !== location.host && s.member);
-  function moveTo(host: string) {
+  async function moveTo(host: string) {
     setError(null);
+    const there = serverName(host);
+    const yes = await ask({
+      title: `Make ${there} your home?`,
+      about: `Your account's key goes to ${there}. The people who run it could then act as you: write in your name, and read what you can read. Only changing your keys, in Settings › Account, takes that back.`,
+      act: "Hand over my account",
+    });
+    if (!yes) return;
     if (!startMove(host)) {
       setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
       return;
@@ -258,7 +266,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
                     <strong>{s.name ?? serverName(s.host)}</strong>
                     <small className="muted">{serverName(s.host)}</small>
                   </span>
-                  <button type="button" onClick={() => moveTo(s.host)}>
+                  <button type="button" onClick={() => void moveTo(s.host)}>
                     Make this my home
                   </button>
                 </li>

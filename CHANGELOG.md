@@ -8,6 +8,44 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Security
+
+- **Moving your home asks first.** Before your account goes to another
+  server, the app names it and says what the people who run it could then
+  do. The new server's page names the address the account comes from, and
+  takes nothing until you say you started the move there.
+- **A device you remove or erase keeps nothing.** Signing out cleared
+  everything. Removing the device from another one, or erasing it at its
+  lock, left this browser's own settings, its subscription to
+  notifications or the names they show. All three now leave nothing.
+
+### Fixed
+
+- **Calls work again in conversations hosted on another server** when your
+  own server passes them on, which it does for most. Joining stayed on
+  "Connecting…", and leaving and missed calls weren't told either.
+- A call the server doesn't answer ends after 30 seconds and says so,
+  instead of staying on "Connecting…".
+- Copies on the servers in a network can be turned on and off again for a
+  conversation your own server passes on.
+- New friends get their conversation again after this device's storage was
+  full for a moment. Until now none started until the app was reloaded.
+- **Your messages open when your server takes connections but doesn't
+  answer.** The app stayed on "Loading…" until the browser gave up. It now
+  waits a moment, shows what this device keeps, and connects as soon as it
+  knows that your account's keys are still the same.
+- **What you wrote stays when it can't be handed over.** An edit, a bot's
+  command or a report that failed at once was gone without a word. The app
+  now says why and keeps the text to send again. A reaction or a pin that
+  fails is said too.
+- An error in one part of the app no longer makes everything else under
+  way fail with "The app couldn't start".
+- A setup link that was used, replaced or copied wrong is said as soon as
+  it is opened, with what to do, instead of after the form is filled in.
+- "Mark as verified" can't be pressed after a scanned code that didn't
+  match.
+- On Android, notifications show while the app is open in the background.
+
 ## [0.8.0] - 2026-12-21
 
 This release finishes the change of name: everything that still carried

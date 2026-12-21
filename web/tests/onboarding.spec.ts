@@ -47,6 +47,20 @@ async function agree(page: Page) {
   await page.getByRole("alertdialog").locator(".actions > button").last().click();
 }
 
+/// Chooses the one server offered in the dialog "Move home", agrees to it
+/// there and on the page it opens, and answers that page.
+async function moveHome(dialog: Locator): Promise<Page> {
+  const page = dialog.page();
+  await dialog.getByRole("button", { name: "Make this my home" }).click();
+  const [moving] = await Promise.all([
+    page.context().waitForEvent("page"),
+    page.getByRole("alertdialog").getByRole("button", { name: "Hand over my account" }).click(),
+  ]);
+  await expect(moving.getByText(new URL(page.url()).origin)).toBeVisible({ timeout: 30_000 });
+  await moving.getByRole("button", { name: "Move it here" }).click();
+  return moving;
+}
+
 /// Opens the page's own settings at `section`.
 async function settingsOf(page: Page, section: string): Promise<Locator> {
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
@@ -1276,12 +1290,8 @@ test.describe.serial("a community from its setup link", () => {
   test("a used setup link is refused", async ({ browser }) => {
     const { page } = await person(browser);
     await page.goto(`${ORIGIN}/claim#not-the-token`);
-    await page.getByLabel("Community name").fill("Mine now");
-    await page.getByLabel("What should people call you?").fill("Mallory");
-    await page.getByRole("button", { name: "Use a passkey instead" }).click();
-    await page.getByRole("button", { name: "Create community" }).click();
-    await expect(page.getByRole("alert")).toBeVisible();
-    await expect(page.getByRole("heading", { name: "Book club" })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "This setup link doesn't work" })).toBeVisible();
+    await expect(page.getByLabel("Community name")).toHaveCount(0);
     await screen(page, "4b-used-setup-link");
   });
 
@@ -3188,10 +3198,7 @@ test.describe.serial("a community from its setup link", () => {
       await expect(await settingsOf(ana, "Account")).toContainText("ana@c.localhost");
       await ana.getByRole("button", { name: "Move home…" }).click();
       const dialog = ana.getByRole("dialog", { name: "Move home" });
-      const [moving] = await Promise.all([
-        context.waitForEvent("page"),
-        dialog.getByRole("button", { name: "Make this my home" }).click(),
-      ]);
+      const moving = await moveHome(dialog);
       await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
       await expect(moving.getByText("ana@c.localhost moves here from c.localhost")).toBeVisible();
       await screen(moving, "20-move-here");
@@ -3304,10 +3311,7 @@ test.describe.serial("a community from its setup link", () => {
       await settingsOf(eve, "Account");
       await eve.getByRole("button", { name: "Move home…" }).click();
       const dialog = eve.getByRole("dialog", { name: "Move home" });
-      const [moving] = await Promise.all([
-        context.waitForEvent("page"),
-        dialog.getByRole("button", { name: "Make this my home" }).click(),
-      ]);
+      const moving = await moveHome(dialog);
       await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
       await moving.getByLabel("Choose a password").fill("correct horse battery staple");
       await moving.getByRole("button", { name: "Move here" }).click();
@@ -3547,10 +3551,7 @@ test.describe.serial("a community from its setup link", () => {
       await settingsOf(uma, "Account");
       await uma.getByRole("button", { name: "Move home…" }).click();
       const dialog = uma.getByRole("dialog", { name: "Move home" });
-      const [moving] = await Promise.all([
-        context.waitForEvent("page"),
-        dialog.getByRole("button", { name: "Make this my home" }).click(),
-      ]);
+      const moving = await moveHome(dialog);
       await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
       await moving.getByLabel("Choose a password").fill("correct horse battery staple");
       await moving.getByRole("button", { name: "Move here" }).click();
@@ -6008,10 +6009,7 @@ async function startedMove(
     await expect(page.getByRole("dialog", { name: "Move home" }).getByRole("status")).toHaveCount(ended ? 1 : 0, { timeout: 30_000 });
     if (ended && !long) await screen(page, "48-move-untold");
     if (long) await phones(page, page.getByRole("dialog", { name: "Move home" }), "50-phone-move-home");
-    const [moving] = await Promise.all([
-      page.context().waitForEvent("page"),
-      page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).click(),
-    ]);
+    const moving = await moveHome(page.getByRole("dialog", { name: "Move home" }));
     await expect(moving.getByRole("heading", { name: `Make ${y.domain} your home` })).toBeVisible({ timeout: 30_000 });
     await moving.getByLabel("Choose a password").fill("correct horse battery staple");
     /// The address the first server serves for Quinn.

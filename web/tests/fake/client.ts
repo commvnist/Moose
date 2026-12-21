@@ -338,6 +338,8 @@ export class WorkerError extends Error {
 
 async function serve(r: Request): Promise<unknown> {
   const of = "channel" in r && typeof r.channel === "number" ? r.channel : 1;
+  if (refused && ["edit", "command", "report", "react", "setPins"].includes(r.op)) throw new WorkerError(refused);
+  if (held && (r.op === "edit" || r.op === "report")) await new Promise<void>((done) => held!.push(done));
   switch (r.op) {
     case "init":
       setTimeout(push);
@@ -461,6 +463,7 @@ const fake = {
   warned: [] as string[],
   arrive,
   stored,
+  screen,
   /// Changes the screen as the worker would.
   set(part: Partial<Screen>) {
     Object.assign(screen, part);
@@ -477,7 +480,7 @@ const fake = {
     reading(1).forget(id);
     push();
   },
-  /// Holds every send from here on until `release`, as a busy worker does.
+  /// Holds every send, edit and report from here on until `release`, as a busy worker does.
   hold: () => (held = []),
   release() {
     const all = held ?? [];
@@ -486,7 +489,7 @@ const fake = {
   },
   /// Whether the server refuses what is sent from here on.
   fail: (is: boolean) => void (failing = is),
-  /// Why the worker takes nothing to send from here on; "" to take it again.
+  /// Why the worker takes nothing the person sends from here on; "" to take it again.
   refuse: (why: string) => void (refused = why),
   held: () => screen.messages[1].length,
 };

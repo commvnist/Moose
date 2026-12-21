@@ -42,8 +42,8 @@ const KEPT = {
   "crates/proto/src/lib.rs": [`moose.v1`],
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
     .map((path) => `/.well-known/moose/${path}`)
-    // Between two tabs, and the notifications' names.
-    .concat(`"moose-lock"`, `"moose-push"`),
+    // Between two tabs.
+    .concat(`"moose-lock"`),
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
