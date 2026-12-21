@@ -47,10 +47,14 @@ self.addEventListener("activate", (event) => {
       // files under their own names (LiveKit as a call starts, the emoji
       // as the picker opens), and the server has them no more: its cache
       // stays until the release after next, or now when no tab is open.
-      // Caches are listed oldest first.
+      // Only a cache whose install finished holds the page (put last), so
+      // one left empty by a failed install never takes the place of the
+      // release a tab runs. Caches are listed oldest first.
       const before = (await caches.keys()).filter((name) => name.startsWith("comvoip-") && name !== CACHE);
+      const whole = [];
+      for (const name of before) if (await (await caches.open(name)).match(PAGE)) whole.push(name);
       const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-      const kept = open.length > 0 ? before.at(-1) : undefined;
+      const kept = open.length > 0 ? whole.at(-1) : undefined;
       for (const name of before) if (name !== kept) await caches.delete(name);
       await self.clients.claim();
     })(),
