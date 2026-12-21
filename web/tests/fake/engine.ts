@@ -79,6 +79,10 @@ class Engine {
     this.out.push(bytes({ leaves: this.space }));
   }
   ask_replica() {}
+  set_replica_servers(add: string[], remove: string[]) {
+    this.out.push(bytes({ names: add, drops: remove }));
+    return true;
+  }
   /// It knows no one, so no one mentions its person.
   mentions_me() {
     return false;

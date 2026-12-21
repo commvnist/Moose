@@ -15,6 +15,8 @@ doesn't exist.
   "Connecting…", and leaving and missed calls weren't told either.
 - A call the server doesn't answer ends after 30 seconds and says so,
   instead of staying on "Connecting…".
+- Copies on the servers in a network can be turned on and off again for a
+  conversation your own server passes on.
 
 ## [0.8.0] - 2026-12-21
 

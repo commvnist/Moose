@@ -1068,3 +1068,14 @@ test("a call in a conversation relayed through the home goes over the home's con
   await ask(app, { op: "leaveCall", where: FAR, channel: 1 });
   await expect.poll(sent).toEqual(['{"joins":"7"}', '{"leaves":"7"}']);
 });
+
+test("a conversation relayed through the home can name the servers in a network with its own", async ({ context }) => {
+  const { app, sent } = await relayed(context);
+  await app.worker.evaluate(() => {
+    globalThis.fetch = (url) =>
+      Promise.resolve(String(url).endsWith("//far.example/v1/network") ? Response.json({ servers: ["peer.example"] }) : new Response(null, { status: 404 }));
+  });
+  // The first ask reads that server's list; one after it has it.
+  await expect(async () => void (await ask(app, { op: "setNetworkCopies", key: FAR, on: true }))).toPass({ timeout: 10_000 });
+  expect(await sent()).toContain('{"names":["peer.example"],"drops":[]}');
+});

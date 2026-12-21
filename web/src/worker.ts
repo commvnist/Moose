@@ -7152,9 +7152,9 @@ function networkOf(host: string): string[] {
 /// every server named.
 function setNetworkCopies(key: string, on: boolean) {
   const s = findSpace(key);
-  if (!s?.session || s.reading) throw new Problem("Open the conversation first.");
+  if (!s?.session || readOnly(s)) throw new Problem("Open the conversation first.");
   const named = s.screen.view?.community?.replicaServers ?? [];
-  const add = on ? networkOf(s.host).filter((d) => !named.includes(d)).slice(0, 16 - named.length) : [];
+  const add = on ? networkOf(hubOf(s).host).filter((d) => !named.includes(d)).slice(0, 16 - named.length) : [];
   const remove = on ? [] : named;
   if (add.length === 0 && remove.length === 0) {
     throw new Problem(on ? "No other server is in a network with this one now." : "No copies are kept on other servers.");
