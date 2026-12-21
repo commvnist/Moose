@@ -8477,9 +8477,9 @@ async fn forward_receiver() -> (String, mpsc::UnboundedReceiver<(String, String)
 
 /// The next of `incoming` that `pick` accepts; fails after 20 s.
 async fn heard(
-    incoming: &mut mpsc::UnboundedReceiver<comvoip_bot::Handing>,
-    mut pick: impl FnMut(&comvoip_bot::Incoming) -> bool,
-) -> comvoip_bot::Incoming {
+    incoming: &mut mpsc::UnboundedReceiver<moose_bot::Handing>,
+    mut pick: impl FnMut(&moose_bot::Incoming) -> bool,
+) -> moose_bot::Incoming {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let event = incoming.recv().await.expect("the bot runs").done();
@@ -8494,11 +8494,11 @@ async fn heard(
 
 #[tokio::test]
 async fn the_bot_runner_answers_a_command_and_forwards_it_signed() {
-    use comvoip_bot::{Config, Incoming, Outgoing, State};
+    use moose_bot::{Config, Incoming, Outgoing, State};
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let dir = std::env::temp_dir().join(format!(
-        "comvoip-bot-{}",
+        "moose-bot-{}",
         moose_server::random_bytes::<8>()
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -8526,7 +8526,7 @@ async fn the_bot_runner_answers_a_command_and_forwards_it_signed() {
     let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
     let runner = {
         let dir = dir.clone();
-        tokio::spawn(async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await })
+        tokio::spawn(async move { moose_bot::run(&dir, config, incoming_tx, outgoing_rx).await })
     };
     heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
     let may = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
@@ -8618,7 +8618,7 @@ async fn the_bot_runner_answers_a_command_and_forwards_it_signed() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.join(comvoip_bot::STATE_FILE))
+        let mode = std::fs::metadata(dir.join(moose_bot::STATE_FILE))
             .unwrap()
             .permissions()
             .mode();
@@ -8629,11 +8629,11 @@ async fn the_bot_runner_answers_a_command_and_forwards_it_signed() {
 
 #[tokio::test]
 async fn a_bot_killed_at_any_moment_reads_on_after_a_restart() {
-    use comvoip_bot::{Config, Incoming, State};
+    use moose_bot::{Config, Incoming, State};
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let dir = std::env::temp_dir().join(format!(
-        "comvoip-bot-{}",
+        "moose-bot-{}",
         moose_server::random_bytes::<8>()
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -8657,7 +8657,7 @@ async fn a_bot_killed_at_any_moment_reads_on_after_a_restart() {
         let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
         let task =
             tokio::spawn(
-                async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await },
+                async move { moose_bot::run(&dir, config, incoming_tx, outgoing_rx).await },
             );
         (task, incoming, outgoing)
     };
@@ -8709,15 +8709,15 @@ async fn a_bot_killed_at_any_moment_reads_on_after_a_restart() {
 }
 
 /// A bot set up in a folder of its own, with the card an admin adds it by.
-fn fresh_bot() -> (std::path::PathBuf, comvoip_bot::State, Signed) {
+fn fresh_bot() -> (std::path::PathBuf, moose_bot::State, Signed) {
     let dir = std::env::temp_dir().join(format!(
-        "comvoip-bot-{}",
+        "moose-bot-{}",
         moose_server::random_bytes::<8>()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     ));
-    let state = comvoip_bot::State::init(&dir, "Weather").unwrap();
+    let state = moose_bot::State::init(&dir, "Weather").unwrap();
     let card = {
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -8747,7 +8747,7 @@ async fn bot_reads(
     assert!(owner.engine.change(add, owner.clock()));
     let entry = format!("\"{channel}\":");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !std::fs::read_to_string(dir.join(comvoip_bot::HANDED_FILE))
+    while !std::fs::read_to_string(dir.join(moose_bot::HANDED_FILE))
         .is_ok_and(|text| text.contains(&entry))
     {
         assert!(
@@ -8760,15 +8760,15 @@ async fn bot_reads(
 
 /// Returns once the bot in `dir` has on record that it handed `message`
 /// on.
-async fn noted(dir: &std::path::Path, message: &comvoip_bot::Incoming) {
-    let comvoip_bot::Incoming::Message { channel, id, .. } = message else {
+async fn noted(dir: &std::path::Path, message: &moose_bot::Incoming) {
+    let moose_bot::Incoming::Message { channel, id, .. } = message else {
         panic!("not a message: {message:?}");
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         // Written a moment after the message is handed on, also the first
         // time.
-        let record = std::fs::read_to_string(dir.join(comvoip_bot::HANDED_FILE));
+        let record = std::fs::read_to_string(dir.join(moose_bot::HANDED_FILE));
         let record: serde_json::Value = record
             .ok()
             .and_then(|r| serde_json::from_str(&r).ok())
@@ -8828,11 +8828,11 @@ fn bot_runner(
     server: &TestServer,
     dir: &std::path::Path,
 ) -> (
-    tokio::task::JoinHandle<Result<(), comvoip_bot::BotError>>,
-    mpsc::UnboundedReceiver<comvoip_bot::Handing>,
-    mpsc::UnboundedSender<comvoip_bot::Outgoing>,
+    tokio::task::JoinHandle<Result<(), moose_bot::BotError>>,
+    mpsc::UnboundedReceiver<moose_bot::Handing>,
+    mpsc::UnboundedSender<moose_bot::Outgoing>,
 ) {
-    let config = comvoip_bot::Config {
+    let config = moose_bot::Config {
         server: DOMAIN.into(),
         gateway: Some(format!("ws://{}/v1/gateway", server.addr)),
         forward: None,
@@ -8841,7 +8841,7 @@ fn bot_runner(
     let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
     let dir = dir.to_owned();
     let task =
-        tokio::spawn(async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await });
+        tokio::spawn(async move { moose_bot::run(&dir, config, incoming_tx, outgoing_rx).await });
     (task, incoming, outgoing)
 }
 
@@ -8856,7 +8856,7 @@ async fn stored(server: &TestServer, peer: &mut Peer, channel: u64, text: &str) 
 
 #[tokio::test]
 async fn a_bot_hands_on_nothing_said_before_it_could_read_a_channel() {
-    use comvoip_bot::Incoming;
+    use moose_bot::Incoming;
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     for text in ["a", "b", "c"] {
@@ -8901,7 +8901,7 @@ async fn a_bot_hands_on_nothing_said_before_it_could_read_a_channel() {
 
 #[tokio::test]
 async fn a_restarted_bot_hands_on_what_was_said_while_it_was_stopped_though_more_follows_at_once() {
-    use comvoip_bot::Incoming;
+    use moose_bot::Incoming;
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (dir, _state, card) = fresh_bot();
@@ -8948,7 +8948,7 @@ async fn a_restarted_bot_hands_on_what_was_said_while_it_was_stopped_though_more
 
 #[tokio::test]
 async fn a_bot_killed_before_it_read_what_it_missed_hands_it_on_at_the_next_start() {
-    use comvoip_bot::{Config, Incoming};
+    use moose_bot::{Config, Incoming};
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (dir, _state, card) = fresh_bot();
@@ -8970,7 +8970,7 @@ async fn a_bot_killed_before_it_read_what_it_missed_hands_it_on_at_the_next_star
     let (_outgoing, outgoing_rx) = mpsc::unbounded_channel();
     let task = {
         let dir = dir.clone();
-        tokio::spawn(async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await })
+        tokio::spawn(async move { moose_bot::run(&dir, config, incoming_tx, outgoing_rx).await })
     };
     heard(&mut incoming, |e| {
         matches!(e, Incoming::Ready { member: true })
@@ -9009,7 +9009,7 @@ async fn a_bot_killed_before_it_read_what_it_missed_hands_it_on_at_the_next_star
 
 #[tokio::test]
 async fn a_bot_killed_before_its_reader_is_done_with_a_message_hands_it_on_again() {
-    use comvoip_bot::Incoming;
+    use moose_bot::Incoming;
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (dir, _state, card) = fresh_bot();
@@ -9067,7 +9067,7 @@ async fn a_bot_killed_before_its_reader_is_done_with_a_message_hands_it_on_again
 
 #[tokio::test]
 async fn a_bot_killed_while_a_message_is_forwarded_forwards_it_at_the_next_start() {
-    use comvoip_bot::{Config, Incoming};
+    use moose_bot::{Config, Incoming};
     use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (dir, _state, card) = fresh_bot();
@@ -9082,7 +9082,7 @@ async fn a_bot_killed_while_a_message_is_forwarded_forwards_it_at_the_next_start
         let dir = dir.clone();
         let task =
             tokio::spawn(
-                async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await },
+                async move { moose_bot::run(&dir, config, incoming_tx, outgoing_rx).await },
             );
         (task, incoming, outgoing)
     };
@@ -9118,7 +9118,7 @@ async fn a_bot_killed_while_a_message_is_forwarded_forwards_it_at_the_next_start
 
 #[tokio::test]
 async fn a_bot_stopped_before_it_handed_on_anything_hands_on_what_was_said_meanwhile() {
-    use comvoip_bot::Incoming;
+    use moose_bot::Incoming;
     use moose_core::permissions::Permissions as P;
     // With history, its first read opens "a" to "c"; without, it opens
     // nothing. Either way that read only marks where the bot starts.

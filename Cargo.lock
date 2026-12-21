@@ -604,25 +604,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "comvoip-bot"
-version = "0.7.0"
-dependencies = [
- "base64 0.22.1",
- "futures-util",
- "hmac 0.12.1",
- "moose-client",
- "moose-core",
- "moose-proto",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2769,6 +2750,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "moose-bot"
+version = "0.7.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "hmac 0.12.1",
+ "moose-client",
+ "moose-core",
+ "moose-proto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "moose-client"
 version = "0.7.0"
 dependencies = [
@@ -2817,12 +2817,12 @@ dependencies = [
  "aes-gcm 0.10.3",
  "axum",
  "base64 0.22.1",
- "comvoip-bot",
  "futures-util",
  "getrandom 0.2.17",
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "http-body",
+ "moose-bot",
  "moose-client",
  "moose-core",
  "moose-proto",

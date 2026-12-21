@@ -1,24 +1,24 @@
-# @comvoip/bot
+# @moose/bot
 
 Write a Moose bot in JavaScript or TypeScript. The package runs the
-`comvoip-bot` program, which holds the bot's keys and does all the
+`moose-bot` program, which holds the bot's keys and does all the
 encryption, and passes messages to and from it as events. It has no
 dependencies.
 
 Build the program from this repository (`cargo build --release -p
-comvoip-bot`, then put `target/release/comvoip-bot` on your PATH), and set
+moose-bot`, then put `target/release/moose-bot` on your PATH), and set
 the bot up once:
 
 ```sh
-comvoip-bot init --name Weather
-comvoip-bot card --command "weather: Today's forecast"
+moose-bot init --name Weather
+moose-bot card --command "weather: Today's forecast"
 ```
 
 An admin pastes the printed code in Community settings > Bots and picks the
 channels the bot may read. Then:
 
 ```js
-import { Bot } from "@comvoip/bot";
+import { Bot } from "@moose/bot";
 
 const bot = new Bot({ server: "chat.example.com" });
 bot.on("command", (c) => {

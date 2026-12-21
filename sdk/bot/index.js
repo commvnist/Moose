@@ -1,4 +1,4 @@
-// Runs `comvoip-bot run --json` and turns its JSON lines into events.
+// Runs `moose-bot run --json` and turns its JSON lines into events.
 // The program holds the bot's keys and does all the encryption; this
 // package only passes messages to and from it.
 import { spawn } from "node:child_process";
@@ -9,7 +9,7 @@ export class Bot extends EventEmitter {
   #child;
   #exited;
 
-  constructor({ server, state = "comvoip-bot", command = "comvoip-bot", args = [] }) {
+  constructor({ server, state = "moose-bot", command = "moose-bot", args = [] }) {
     super();
     if (!server) throw new TypeError("server is required");
     this.#child = spawn(command, ["run", "--json", "--server", server, "--state", state, ...args], {
@@ -27,7 +27,7 @@ export class Bot extends EventEmitter {
       try {
         event = JSON.parse(line);
       } catch {
-        this.emit("warning", { type: "error", message: `comvoip-bot printed a line that isn't JSON: ${line}` });
+        this.emit("warning", { type: "error", message: `moose-bot printed a line that isn't JSON: ${line}` });
         return;
       }
       if (typeof event?.type !== "string") return;
@@ -45,7 +45,7 @@ export class Bot extends EventEmitter {
     this.send(command.channel, text);
   }
 
-  // Ending its input makes comvoip-bot save its state and exit.
+  // Ending its input makes moose-bot save its state and exit.
   close() {
     this.#child.stdin.end();
     return this.#exited;

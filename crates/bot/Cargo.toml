@@ -1,6 +1,6 @@
 [package]
-name = "comvoip-bot"
-description = "Runs a ComVOIP bot: its own encrypted member of a community, with a CLI that speaks JSON lines"
+name = "moose-bot"
+description = "Runs a Moose bot: its own encrypted member of a community, with a CLI that speaks JSON lines"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "comvoip-bot"
+name = "moose-bot"
 path = "src/main.rs"
 
 [dependencies]

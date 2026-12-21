@@ -1,4 +1,4 @@
-//! A ComVOIP bot: a member of one community with keys of its own, kept in
+//! A Moose bot: a member of one community with keys of its own, kept in
 //! a state folder on its owner's machine. An admin adds it by its card
 //! (printed by [`State::card`]) and grants it channels; it reads and sends
 //! only there, end to end encrypted like any member.
@@ -6,7 +6,7 @@
 //! [`run`] keeps the bot connected, hands each message and each command
 //! sealed to it to the caller as an [`Incoming`], sends each [`Outgoing`]
 //! the caller gives, and, with a forward URL, posts each one as signed
-//! JSON. The `comvoip-bot` CLI wraps it, speaking JSON lines.
+//! JSON. The `moose-bot` CLI wraps it, speaking JSON lines.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ const LAST_RECEIPTS: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum BotError {
-    #[error("no bot in {0}: run `comvoip-bot init --name <name>` first")]
+    #[error("no bot in {0}: run `moose-bot init --name <name>` first")]
     NoState(PathBuf),
     #[error("a bot is already set up in {0}")]
     Exists(PathBuf),
@@ -918,7 +918,7 @@ mod tests {
 
     #[test]
     fn a_bot_goes_on_from_the_newest_id_an_earlier_version_kept() {
-        let dir = std::env::temp_dir().join(format!("comvoip-bot-kept-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moose-bot-kept-{}", std::process::id()));
         State::init(&dir, "Weather").unwrap();
         std::fs::write(dir.join(NEWEST_HANDED_FILE), r#"{"7":41}"#).unwrap();
         let handed = State::load(&dir).unwrap().handed;
@@ -928,7 +928,7 @@ mod tests {
 
     #[test]
     fn a_bot_is_named_within_what_a_community_takes() {
-        let dir = std::env::temp_dir().join(format!("comvoip-bot-name-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moose-bot-name-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for refused in ["", &"w".repeat(MAX_BOT_NAME + 1), "Weather\n"] {
             assert!(

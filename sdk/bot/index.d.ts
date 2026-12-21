@@ -3,11 +3,11 @@ import { EventEmitter } from "node:events";
 export interface BotOptions {
   /** The community server's domain, with `:port` if not 443. */
   server: string;
-  /** The bot's state folder, made by `comvoip-bot init` (default ./comvoip-bot). */
+  /** The bot's state folder, made by `moose-bot init` (default ./moose-bot). */
   state?: string;
-  /** The comvoip-bot program (default `comvoip-bot` on the PATH). */
+  /** The moose-bot program (default `moose-bot` on the PATH). */
   command?: string;
-  /** Extra arguments for `comvoip-bot run`, such as ["--forward", url]. */
+  /** Extra arguments for `moose-bot run`, such as ["--forward", url]. */
   args?: string[];
 }
 

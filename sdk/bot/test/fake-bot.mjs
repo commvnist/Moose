@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Stands in for comvoip-bot: prints a ready line, a command and a bad
+// Stands in for moose-bot: prints a ready line, a command and a bad
 // line, echoes each send it reads as a message, and exits at end of input.
 import { createInterface } from "node:readline";
 const print = (o) => process.stdout.write(JSON.stringify(o) + "\n");

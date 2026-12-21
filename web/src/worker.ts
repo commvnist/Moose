@@ -10950,7 +10950,7 @@ async function serve(request: Request): Promise<unknown> {
         // knows what to change.
         const over = e instanceof Error && /^over the limit: (.*)$/.exec(e.message);
         if (over) throw new Problem(`That bot card is over a limit (${over[1]}). Its owner can make the bot again within it.`);
-        throw new Problem("That isn't a bot card. Copy the whole code `comvoip-bot card` printed.");
+        throw new Problem("That isn't a bot card. Copy the whole code `moose-bot card` printed.");
       }
     case "keepEmoji":
       if (!saved) return null;

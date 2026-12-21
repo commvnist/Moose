@@ -7849,8 +7849,8 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
   const db = `${DB}_w`;
   freshDatabase(db);
   const server = await startServer(db, domain, port, { MOOSE_BOTS: "true" });
-  const state = mkdtempSync(`${tmpdir()}/comvoip-bot-`);
-  const program = "../target/debug/comvoip-bot";
+  const state = mkdtempSync(`${tmpdir()}/moose-bot-`);
+  const program = "../target/debug/moose-bot";
   let bot: ChildProcess | null = null;
   try {
     const { context, page } = await person(browser);

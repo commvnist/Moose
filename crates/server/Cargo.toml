@@ -45,6 +45,6 @@ rustix.workspace = true
 
 [dev-dependencies]
 moose-client.workspace = true
-comvoip-bot.workspace = true
+moose-bot.workspace = true
 tokio-tungstenite.workspace = true
 webauthn-authenticator-rs.workspace = true

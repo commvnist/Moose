@@ -593,7 +593,7 @@ apps then give each channel a group of its own again.
 ### Bots and webhooks
 
 A community's admins can add bots (members with keys of their own, run by
-whoever set them up with `comvoip-bot`) and incoming webhooks; see
+whoever set them up with `moose-bot`) and incoming webhooks; see
 [bots.md](bots.md). Servers take neither until you turn them on:
 `sudo moose set MOOSE_BOTS=yes`.
 

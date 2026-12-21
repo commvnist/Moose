@@ -113,7 +113,7 @@ jobs:
           id="$(docker create "$image")"
           docker cp "$id:/livekit-server" /tmp/livekit-server
           docker rm "$id"
-      - run: cargo build --locked -p moose-server -p comvoip-bot
+      - run: cargo build --locked -p moose-server -p moose-bot
       - run: npm run build
       - run: npm test
 

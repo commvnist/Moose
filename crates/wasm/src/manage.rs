@@ -346,7 +346,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
     })
 }
 
-/// A bot card given as its code (base64url), as `comvoip-bot card` prints.
+/// A bot card given as its code (base64url), as `moose-bot card` prints.
 fn card(action: &Value) -> Result<Signed, JsError> {
     let bytes = crate::unb64(text(action, "card")?.trim()).map_err(|_| bad("card"))?;
     Signed::decode(bytes.as_slice()).map_err(|_| bad("card"))

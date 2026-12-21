@@ -1152,7 +1152,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
   return (
     <div className="stack">
       <p className="muted">
-        A bot is a member with keys of its own, run by whoever set it up with <code>comvoip-bot</code>. It reads and
+        A bot is a member with keys of its own, run by whoever set it up with <code>moose-bot</code>. It reads and
         sends only in the channels picked here, and members see it marked as a bot.
       </p>
       <Told fresh notice={screen.notice} />
@@ -1244,7 +1244,7 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
                   setCard(null);
                 }}
                 rows={3}
-                placeholder="The code `comvoip-bot card` printed"
+                placeholder="The code `moose-bot card` printed"
               />
             </label>
             {problem && (
