@@ -25,6 +25,7 @@ import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats
 import type { Client } from "./client";
 import { LevelMeter } from "./micLevel";
 import { NoiseFilter } from "./noise";
+import { loadFailed } from "./offline";
 import type { CallEvent } from "./protocol";
 import { AUDIO_BITRATE, onVoiceSettings, TALK_RELEASE_MS, voiceSettings, type ScreenQuality, type VoiceSettings } from "./voice";
 
@@ -135,6 +136,7 @@ function loadLiveKit(): Promise<LiveKit> {
   livekit ??= import("livekit-client").catch((e: unknown) => {
     // Fetched again by the next call.
     livekit = null;
+    loadFailed();
     throw e;
   });
   return livekit;

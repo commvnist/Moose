@@ -5,8 +5,9 @@
 // cache when the network fails, answers with a server error or takes over
 // 0.8 seconds, so an open with the server up runs its current release.
 // Files under /assets/ carry a hash in their names, so a cached copy is
-// always right. Only page loads and this release's own files are answered
-// here; everything else passes by.
+// always right. Only page loads and files under /assets/ (this release's,
+// and the release before's for a tab still running it) are answered here;
+// everything else passes by.
 //
 // A browser lets the next release's worker in only once this one has
 // nothing left to do, for up to five minutes. So nothing here may wait on
@@ -42,9 +43,15 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      for (const name of await caches.keys()) {
-        if (name.startsWith("comvoip-") && name !== CACHE) await caches.delete(name);
-      }
+      // A tab still open on the release before asks for that release's
+      // files under their own names (LiveKit as a call starts, the emoji
+      // as the picker opens), and the server has them no more: its cache
+      // stays until the release after next, or now when no tab is open.
+      // Caches are listed oldest first.
+      const before = (await caches.keys()).filter((name) => name.startsWith("comvoip-") && name !== CACHE);
+      const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      const kept = open.length > 0 ? before.at(-1) : undefined;
+      for (const name of before) if (name !== kept) await caches.delete(name);
       await self.clients.claim();
     })(),
   );
@@ -67,6 +74,8 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(page(event));
   } else if (ASSETS.includes(url.pathname.slice(1)) || PICTURES.includes(url.pathname)) {
     event.respondWith(asset(request));
+  } else if (url.pathname.startsWith("/assets/")) {
+    event.respondWith(earlier(request));
   }
 });
 
@@ -125,6 +134,13 @@ async function page(event) {
 
 async function asset(request) {
   const kept = await caches.match(request, { cacheName: CACHE });
+  return kept ?? fetch(request);
+}
+
+/// A file of the release before, for a tab still running it: from that
+/// release's kept cache, else the network.
+async function earlier(request) {
+  const kept = await caches.match(request);
   return kept ?? fetch(request);
 }
 
