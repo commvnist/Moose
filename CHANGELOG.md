@@ -27,6 +27,8 @@ doesn't exist.
   others on its server.
 - A device removed from an account stops getting conversations through its
   home server at once, not only on its own connection.
+- A device whose change to a conversation's encryption was refused lets the
+  other devices go first, so messages wait less for a change that works.
 
 ## [0.8.0] - 2026-12-21
 

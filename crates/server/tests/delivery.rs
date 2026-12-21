@@ -3242,21 +3242,26 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::AlreadyDone);
-    // A refusal of the holder's commit ends it too.
-    let refused = bob_client
-        .commit(pb::SubmitCommit {
-            group: 0,
-            channel,
-            epoch: 2,
-            commit: b"not a commit".to_vec(),
-            welcome: vec![],
-            head_sequence: head_now,
-            call: false,
-            tree: vec![],
-        })
-        .await
-        .unwrap_err();
+    // A refusal of the holder's commit ends it too: with no one else asking,
+    // the holder may take it again one lease later, not at once, and anyone
+    // else may meanwhile.
+    let refusal = pb::SubmitCommit {
+        channel,
+        epoch: 2,
+        commit: b"not a commit".to_vec(),
+        head_sequence: head_now,
+        ..Default::default()
+    };
+    let refused = bob_client.commit(refusal.clone()).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::Malformed);
+    let err = claim(&mut bob_client, channel, head_now).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+    sqlx::query("UPDATE commit_leases SET expires_at = expires_at - 60")
+        .execute(&server.app.pool)
+        .await
+        .unwrap();
+    assert!(claim(&mut bob_client, channel, head_now).await.is_ok());
+    bob_client.commit(refusal).await.unwrap_err();
     assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
     // A lapsed claim is anyone's but its holder's, who waits one more
     // lease while others take their turn.
