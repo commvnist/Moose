@@ -88,11 +88,11 @@ again, and says whether your data is safe and what to type next. Only one
 change runs at a time.
 
 A server installed with 0.6.2 or earlier gets the command `moose` on its
-second update. Until then, `sudo sh /opt/comvoip/install.sh --update` does
+second update. Until then, `sudo sh /opt/moose/install.sh --update` does
 the same.
 
 Another program is called `moose` too. If the machine has it, the installer
-leaves it alone and says so: use `sudo /opt/comvoip/moose` then wherever this
+leaves it alone and says so: use `sudo /opt/moose/moose` then wherever this
 guide says `sudo moose`.
 
 Some settings people look for (all are [below](#every-setting)):
@@ -135,7 +135,7 @@ says why. Then nothing was lost. An update that would leave less than 1 GB
 free stops with nothing changed.
 
 Updating from 0.6: run the update twice, with
-`sudo sh /opt/comvoip/install.sh --update`. The second run installs the
+`sudo sh /opt/moose/install.sh --update`. The second run installs the
 moose command and nightly backups.
 
 If a new version runs but misbehaves:
@@ -161,7 +161,7 @@ The rollback counts them and asks first.
 ## Backups
 
 Your server backs itself up each night at about 3:30, and before each
-update. Each backup is a folder in `/opt/comvoip/backups`, readable only by
+update. Each backup is a folder in `/opt/moose/backups`, readable only by
 root and named by its time (UTC). It holds the database, members' files,
 `.env` with the server's secrets, and which version ran. It is read back
 once it is written. Files that didn't change are stored once, however many
@@ -175,7 +175,7 @@ goes, so do they. Copy them elsewhere too, with a line like this in
 `sudo crontab -e`, for a machine you can reach by SSH as root does:
 
 ```sh
-30 5 * * * rsync -aH /opt/comvoip/backups/ backup@nas.example.net:comvoip-backups/ && touch /opt/comvoip/backups/.copied
+30 5 * * * rsync -aH /opt/moose/backups/ backup@nas.example.net:moose-backups/ && touch /opt/moose/backups/.copied
 ```
 
 `moose doctor` reads the mark it leaves at the end, and says so when
@@ -274,7 +274,7 @@ made before 0.7.0: say `restored yes` then.
 
 1. On the old machine: `sudo moose backup`, then `sudo moose uninstall`,
    which stops the server and keeps its data.
-2. Copy the newest folder in `/opt/comvoip/backups` to the new machine, with
+2. Copy the newest folder in `/opt/moose/backups` to the new machine, with
    everything in it (`rsync -aH`).
 3. Point your domain's DNS record at the new machine.
 4. On the new machine, with Docker installed:
@@ -297,7 +297,7 @@ can show it to someone who helps.
 | The page doesn't open, or the browser warns about it | The name, port 80 or 443, or the certificate | `doctor` says which. After a DNS change, wait a few minutes. |
 | "Back in a moment" | The server is starting, or stopped | If it stays for more than 2 minutes: `doctor`. |
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
-| Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/comvoip/backups` can go. |
+| Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
 | You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. |
@@ -306,7 +306,7 @@ can show it to someone who helps.
 `https` for the other parts, and `-f` to go on reading as it writes. Lines
 with `ERROR` matter; `WARN` ones are worth a look if they repeat. Times are
 in UTC. What Docker said during the last change is in
-`/opt/comvoip/last.log`.
+`/opt/moose/last.log`.
 
 ## Taking the server down
 
@@ -320,7 +320,7 @@ asks you to type the server's name first.
 `sudo moose set` shows each with its value. `sudo moose set NAME=value`
 checks the value and starts the server with it. If it doesn't start, it goes
 back to the value before. A setting changes no messages or files, so no
-backup is made. They are kept in `/opt/comvoip/.env`.
+backup is made. They are kept in `/opt/moose/.env`.
 
 | Setting | If not set | What it does |
 |---|---|---|
@@ -349,11 +349,11 @@ in [Your server and other servers](other-servers.md).
 
 ### Where things are
 
-Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
+Everything is in `/opt/moose`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
 `.env` with the settings, the database's password and the call server's key,
 and `backups`. Only root can read the last two. The data is in Docker
-volumes: `comvoip_postgres` holds the database, `comvoip_media` the files
-members attach, and `comvoip_caddy_data` the HTTPS certificates. Messages and
+volumes: `moose_postgres` holds the database, `moose_media` the files
+members attach, and `moose_caddy_data` the HTTPS certificates. Messages and
 files are end-to-end encrypted: the server can't read them.
 
 An update replaces `compose.yaml`, `Caddyfile` and `livekit.yaml`. To add
@@ -395,7 +395,7 @@ both: `MOOSE_IMAGE` names the image, and `MOOSE_SOURCE` the release's
 curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy/install.sh | sudo MOOSE_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.7.0/deploy sh -s chat.example.org
 ```
 
-The installer keeps `MOOSE_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
+The installer keeps `MOOSE_IMAGE` in `/opt/moose/.env`; it doesn't keep
 `MOOSE_SOURCE`, so give that on every update. To pin a server that is
 already installed, or to move to a later release, give both:
 
@@ -404,7 +404,7 @@ sudo MOOSE_IMAGE=ghcr.io/commvnist/comvoip:v0.7.0 MOOSE_SOURCE=https://raw.githu
 ```
 
 To follow `main` again, delete the `MOOSE_IMAGE` line from
-`/opt/comvoip/.env` and run `sudo moose update`. Read
+`/opt/moose/.env` and run `sudo moose update`. Read
 [CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
 A server updated past 0.1.0 can't move back to 0.1.0: its database no
 longer has a key 0.1.0 needs to store members' key requests.
@@ -460,7 +460,7 @@ text keeps working.
 
 LiveKit has a TURN server built in that can carry calls over more ports,
 off by default. To turn it on for UDP port 3478, which some networks
-allow when they block 7882, write `/opt/comvoip/compose.turn.yaml`:
+allow when they block 7882, write `/opt/moose/compose.turn.yaml`:
 
 ```yaml
 services:
@@ -473,7 +473,7 @@ services:
       - "3478:3478/udp"
 ```
 
-then add this line to `/opt/comvoip/.env`, open UDP 3478 in any
+then add this line to `/opt/moose/.env`, open UDP 3478 in any
 firewall in front of the machine, and run `sudo moose update`:
 
 ```sh

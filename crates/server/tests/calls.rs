@@ -21,7 +21,7 @@ use comvoip_server::config::LiveKitConfig;
 use serde_json::{Value, json};
 use sha2::Digest;
 
-const KEY: &str = "comvoip";
+const KEY: &str = "moose";
 const SECRET: &str = "a-test-secret-of-at-least-32-chars";
 
 /// A local port no other test of this run takes, free now for TCP and

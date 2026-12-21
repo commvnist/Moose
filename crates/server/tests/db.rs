@@ -180,9 +180,9 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     // processes then start together.
     let before = minutes();
     sqlx::raw_sql(concat!(
-        "SET comvoip.went_back = 'yes';",
+        "SET moose.went_back = 'yes';",
         include_str!("../../../deploy/after-restore.sql"),
-        "RESET comvoip.went_back;"
+        "RESET moose.went_back;"
     ))
     .execute(&pool)
     .await

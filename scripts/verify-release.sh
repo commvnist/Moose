@@ -16,7 +16,7 @@ dir="$(cd "${1:?usage: scripts/verify-release.sh [--rebuild] <dir>}" && pwd)"
 cd "$(dirname "$0")/.."
 signers="$(pwd)/deploy/release-signers"
 
-ssh-keygen -Y verify -f "$signers" -I releases@comvoip -n comvoip-release \
+ssh-keygen -Y verify -f "$signers" -I releases@moose -n moose-release \
     -s "$dir/SHA256SUMS.sig" < "$dir/SHA256SUMS"
 (cd "$dir" && sha256sum --strict -c SHA256SUMS)
 for f in RELEASE comvoipd-linux-amd64 comvoip-web.tar.gz; do

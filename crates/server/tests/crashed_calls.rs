@@ -18,7 +18,7 @@ use comvoip_server::config::LiveKitConfig;
 use comvoip_server::crashed_calls::ROUNDS;
 use serde_json::{Value, json};
 
-const KEY: &str = "comvoip";
+const KEY: &str = "moose";
 const SECRET: &str = "a-test-secret-of-at-least-32-chars";
 
 struct LiveKit {

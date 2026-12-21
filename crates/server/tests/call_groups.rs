@@ -367,7 +367,7 @@ fn stand_in(port: u16) -> LiveKitConfig {
     LiveKitConfig {
         public_url: format!("ws://127.0.0.1:{port}"),
         api_url: format!("http://127.0.0.1:{port}"),
-        api_key: "comvoip".into(),
+        api_key: "moose".into(),
         api_secret: "a-test-secret-of-at-least-32-chars".into(),
     }
 }

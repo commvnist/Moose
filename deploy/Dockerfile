@@ -55,7 +55,7 @@ RUN tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeri
 # certificates; it runs as an unprivileged user with no home or shell.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 # Attachments' files; a volume mounted here takes this owner.
-RUN install -d -o 10001 -g 10001 /var/lib/comvoip/media
+RUN install -d -o 10001 -g 10001 /var/lib/moose/media
 USER 10001:10001
 ENV MOOSE_LISTEN=0.0.0.0:8080
 EXPOSE 8080
@@ -70,7 +70,7 @@ FROM runtime AS prebuilt
 COPY --chmod=0755 target/release/comvoipd /usr/local/bin/comvoipd
 
 FROM runtime AS release
-COPY --from=web /src/web/dist /usr/share/comvoip/web
+COPY --from=web /src/web/dist /usr/share/moose/web
 COPY --from=build --chmod=0755 /comvoipd /usr/local/bin/comvoipd
 
 # A release's files, for `docker build --target artifacts --output

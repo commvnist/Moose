@@ -76,12 +76,12 @@ const KEPT = {
   "desktop/src/main.js": [`"${ID}"`, `"electron.app.${M}"`, `"${N}.desktop"`, `scheme: "moose-app"`],
   // A server's own: another name starts an empty database, or none.
   "deploy/compose.yaml": [
-    `name: ${N}\n`,
-    `POSTGRES_USER: ${N}`,
-    `POSTGRES_DB: ${N}`,
+    `name: moose\n`,
+    `POSTGRES_USER: moose`,
+    `POSTGRES_DB: moose`,
     `\n  ${N}d:\n`,
-    `@postgres:5432/${N}`,
-    `media:/var/lib/${N}/media`,
+    `@postgres:5432/moose`,
+    `media:/var/lib/moose/media`,
   ],
 };
 

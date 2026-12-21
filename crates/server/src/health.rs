@@ -200,7 +200,7 @@ mod tests {
         let said = |percent: u8| {
             let df = format!(
                 "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
-                 /dev/sda1 100 {percent} 2048 {percent}% /var/lib/comvoip\n"
+                 /dev/sda1 100 {percent} 2048 {percent}% /var/lib/moose\n"
             );
             Disk::parse(&df).expect("df's answer")
         };

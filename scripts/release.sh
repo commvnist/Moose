@@ -5,7 +5,7 @@
 #   scripts/release.sh v0.4.0 [key]
 #
 # key is the private half of an SSH key listed in deploy/release-signers
-# (default ~/.ssh/comvoip-release). Needs git, docker with buildx, and
+# (default ~/.ssh/moose-release). Needs git, docker with buildx, and
 # ssh-keygen. The files go to dist/release/<version>/:
 #   comvoipd-linux-amd64   the server
 #   comvoip-web.tar.gz     the web app the server serves
@@ -16,7 +16,7 @@
 # to the same bytes with its --rebuild.
 set -eu
 version="${1:?usage: scripts/release.sh <version, e.g. v0.4.0> [key]}"
-key="${2:-$HOME/.ssh/comvoip-release}"
+key="${2:-$HOME/.ssh/moose-release}"
 cd "$(dirname "$0")/.."
 root="$(pwd)"
 
@@ -48,7 +48,7 @@ mkdir -p "$out"
 sh scripts/release-build.sh "$commit" "$out"
 printf 'ComVOIP %s\ncommit %s\n' "$version" "$commit" > "$out/RELEASE"
 (cd "$out" && sha256sum RELEASE comvoipd-linux-amd64 comvoip-web.tar.gz > SHA256SUMS)
-ssh-keygen -Y sign -q -f "$key" -n comvoip-release "$out/SHA256SUMS"
+ssh-keygen -Y sign -q -f "$key" -n moose-release "$out/SHA256SUMS"
 
 # The tag, signed by the same key; `git tag -v` checks it against
 # deploy/release-signers (see docs/releases.md).

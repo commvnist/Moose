@@ -37,7 +37,7 @@ pub struct Config {
     /// `https://{domain}`.
     pub web_origin: Url,
     /// The built web app, served at every path the API doesn't use.
-    /// Defaults to `/usr/share/comvoip/web`, where the image puts it; a
+    /// Defaults to `/usr/share/moose/web`, where the image puts it; a
     /// missing folder serves no app.
     pub web_dir: std::path::PathBuf,
     /// Valkey, through which several processes serve one community
@@ -133,7 +133,7 @@ pub struct Config {
     /// tests, whose stand-in push service listens on 127.0.0.1, set it.
     pub push_any_endpoint: bool,
     /// Where attachments' sealed bytes are kept. Defaults to
-    /// `/var/lib/comvoip/media`, where the image makes it.
+    /// `/var/lib/moose/media`, where the image makes it.
     pub media_dir: std::path::PathBuf,
     /// The largest file, in megabytes of 1,000,000 bytes, before sealing
     /// (`MOOSE_MAX_FILE_MB`, default 100).
@@ -235,7 +235,7 @@ impl Config {
             ));
         }
         let web_dir = lookup("MOOSE_WEB_DIR")
-            .unwrap_or_else(|| "/usr/share/comvoip/web".into())
+            .unwrap_or_else(|| "/usr/share/moose/web".into())
             .into();
         let valkey_url = lookup("MOOSE_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
@@ -253,7 +253,7 @@ impl Config {
         let network = network(&lookup, &domain)?;
         let media_dir = lookup("MOOSE_MEDIA_DIR")
             .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| "/var/lib/comvoip/media".into())
+            .unwrap_or_else(|| "/var/lib/moose/media".into())
             .into();
         let max_file_mb = positive(&lookup, "MOOSE_MAX_FILE_MB", 100)?;
         let media_max_gb = positive(&lookup, "MOOSE_MEDIA_MAX_GB", 20)?;
@@ -499,7 +499,7 @@ mod tests {
         assert!(config.peer_origins.is_empty());
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.media_max_gb, 20);
-        assert_eq!(config.media_dir.to_str(), Some("/var/lib/comvoip/media"));
+        assert_eq!(config.media_dir.to_str(), Some("/var/lib/moose/media"));
         assert_eq!(
             config.group_mode,
             comvoip_core::encryption::GroupMode::Shared

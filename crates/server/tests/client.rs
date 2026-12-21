@@ -5257,7 +5257,7 @@ async fn set_up_with_calls() -> (TestServer, Person, Peer, u64) {
         config.livekit = Some(comvoip_server::config::LiveKitConfig {
             public_url: "ws://127.0.0.1:9".into(),
             api_url: "http://127.0.0.1:9".into(),
-            api_key: "comvoip".into(),
+            api_key: "moose".into(),
             api_secret: "a-test-secret-of-at-least-32-chars".into(),
         });
     })
@@ -10740,11 +10740,11 @@ async fn put_back(server: TestServer, went_back: bool) -> TestServer {
            END LOOP; END $$",
         "SET session_replication_role = DEFAULT",
         match went_back {
-            true => "SET comvoip.went_back = 'yes'",
-            false => "SET comvoip.went_back = ''",
+            true => "SET moose.went_back = 'yes'",
+            false => "SET moose.went_back = ''",
         },
         include_str!("../../../deploy/after-restore.sql"),
-        "RESET comvoip.went_back",
+        "RESET moose.went_back",
     ] {
         sqlx::raw_sql(sql).execute(&mut *db).await.unwrap();
     }

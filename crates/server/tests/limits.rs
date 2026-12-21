@@ -1405,7 +1405,7 @@ async fn a_call_ticket_has_another_server_asked_only_for_who_showed_who_they_are
         c.livekit = Some(LiveKitConfig {
             public_url: "ws://livekit.invalid".into(),
             api_url: "http://127.0.0.1:9".into(),
-            api_key: "comvoip".into(),
+            api_key: "moose".into(),
             api_secret: "a-test-secret-of-at-least-32-chars".into(),
         });
     })

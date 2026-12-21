@@ -72,7 +72,7 @@ the web app the image serves against the release's:
 mkdir web-release web-image
 tar -xzf comvoip-web.tar.gz -C web-release
 id=$(docker create "$MOOSE_IMAGE")
-docker cp "$id:/usr/share/comvoip/web/." web-image
+docker cp "$id:/usr/share/moose/web/." web-image
 docker rm "$id"
 diff -r web-release web-image && echo "The same web app."
 ```
@@ -81,7 +81,7 @@ diff -r web-release web-image && echo "The same web app."
 
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
    Android) and dates the changelog.
-2. On the machine holding the release key (`~/.ssh/comvoip-release`):
+2. On the machine holding the release key (`~/.ssh/moose-release`):
 
    ```sh
    git switch --detach <release commit>

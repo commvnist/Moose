@@ -4197,7 +4197,7 @@ async function liveKitRooms(port: number): Promise<Record<string, number>> {
   const call = async (method: string, body: object, grant: object) => {
     const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
     const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${part({ alg: "HS256", typ: "JWT" })}.${part({ iss: "comvoip", nbf: now - 10, exp: now + 60, video: grant })}`;
+    const unsigned = `${part({ alg: "HS256", typ: "JWT" })}.${part({ iss: "moose", nbf: now - 10, exp: now + 60, video: grant })}`;
     const signature = createHmac("sha256", "e2e-livekit-secret-of-at-least-32-characters").update(unsigned).digest("base64url");
     const reply = await fetch(`http://127.0.0.1:${port}/twirp/livekit.RoomService/${method}`, {
       method: "POST",
@@ -4238,7 +4238,7 @@ test("a conversation's call runs on the server nearest its callers, which admits
     MOOSE_FEDERATED_CALLS: "true",
     MOOSE_LIVEKIT_URL: `ws://127.0.0.1:${livekit}`,
     MOOSE_LIVEKIT_API_URL: `http://127.0.0.1:${livekit}`,
-    MOOSE_LIVEKIT_API_KEY: "comvoip",
+    MOOSE_LIVEKIT_API_KEY: "moose",
     MOOSE_LIVEKIT_API_SECRET: "e2e-livekit-secret-of-at-least-32-characters",
   });
   freshDatabase(dbH);

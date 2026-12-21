@@ -13,9 +13,9 @@ rtc:
   udp_port: $((port + 2))
   use_external_ip: false
 keys:
-  comvoip: e2e-livekit-secret-of-at-least-32-characters
+  moose: e2e-livekit-secret-of-at-least-32-characters
 webhook:
-  api_key: comvoip
+  api_key: moose
   urls: [http://127.0.0.1:${E2E_PORT:-8091}/v1/livekit/webhook]
 logging:
   level: error

@@ -4,7 +4,7 @@
 #
 # More server processes, to spread the load, are configuration only: run
 # moose set MOOSE_PROCESSES=2. Updates keep the count.
-name: comvoip
+name: moose
 
 # Every container's log is kept by Docker's local driver and bounded, so
 # logs never fill the disk the database writes to (Docker's default driver
@@ -21,13 +21,13 @@ services:
     restart: unless-stopped
     logging: *logging
     environment:
-      POSTGRES_USER: comvoip
-      POSTGRES_DB: comvoip
+      POSTGRES_USER: moose
+      POSTGRES_DB: moose
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run install.sh, which sets it}
     volumes:
       - postgres:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "comvoip", "-d", "comvoip"]
+      test: ["CMD", "pg_isready", "-U", "moose", "-d", "moose"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -57,14 +57,14 @@ services:
         condition: service_healthy
     environment:
       MOOSE_DOMAIN: ${MOOSE_DOMAIN:?run install.sh, which sets it}
-      MOOSE_DATABASE_URL: postgres://comvoip:${POSTGRES_PASSWORD}@postgres:5432/comvoip
+      MOOSE_DATABASE_URL: postgres://moose:${POSTGRES_PASSWORD}@postgres:5432/moose
       MOOSE_VALKEY_URL: redis://valkey:6379
       MOOSE_BEHIND_PROXY: "true"
       # Where clients reach LiveKit, and the key the server signs call
       # tokens with.
       MOOSE_LIVEKIT_URL: wss://${MOOSE_DOMAIN}/livekit
       MOOSE_LIVEKIT_API_URL: http://livekit:7880
-      MOOSE_LIVEKIT_API_KEY: comvoip
+      MOOSE_LIVEKIT_API_KEY: moose
       MOOSE_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}
       # Whether calls may run on a nearer server, and this one's call
       # service for others' calls.
@@ -107,7 +107,7 @@ services:
       MOOSE_GROUP_MODE: ${MOOSE_GROUP_MODE:-shared}
       RUST_LOG: info,sqlx=warn
     volumes:
-      - media:/var/lib/comvoip/media
+      - media:/var/lib/moose/media
 
   livekit:
     image: livekit/livekit-server:v1.13.11
@@ -117,7 +117,7 @@ services:
         condition: service_healthy
     command: ["--config", "/etc/livekit.yaml"]
     environment:
-      LIVEKIT_KEYS: "comvoip: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}"
+      LIVEKIT_KEYS: "moose: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}"
       # The address clients send call media to.
       NODE_IP: ${MOOSE_PUBLIC_IP:?run sudo moose update, which sets it}
     ports:
@@ -139,7 +139,7 @@ services:
     # An install.sh before 0.6.1 starts Caddy again, with the Caddyfile an
     # update brings, only if this service changed too: this label did.
     labels:
-      comvoip.log: filtered
+      moose.log: filtered
     depends_on:
       - comvoipd
       - livekit

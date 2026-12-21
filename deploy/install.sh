@@ -3,15 +3,15 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
 #
-# That leaves this script in /opt/comvoip and the command `moose`, which
-# runs it: `sudo moose update`, say. `sudo sh /opt/comvoip/install.sh
+# That leaves this script in /opt/moose and the command `moose`, which
+# runs it: `sudo moose update`, say. `sudo sh /opt/moose/install.sh
 # --update` does the same. Without arguments it lists its commands.
 #
 # Needs Docker with Compose, DNS for the domain pointing at this machine,
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
 #
 # Settings for the script itself, all optional:
-#   MOOSE_DIR     where the server's files live (default /opt/comvoip)
+#   MOOSE_DIR     where the server's files live (default /opt/moose)
 #   MOOSE_IMAGE   the server image (default ghcr.io/commvnist/comvoip:latest);
 #                   kept in .env
 #   MOOSE_SOURCE  where the files of STACK below and this script come from:
@@ -38,7 +38,7 @@
 
 set -eu
 
-DIR="${MOOSE_DIR:-/opt/comvoip}"
+DIR="${MOOSE_DIR:-/opt/moose}"
 SOURCE="${MOOSE_SOURCE:-https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy}"
 NEXT="$DIR/next"
 GOOD="$DIR/good"
@@ -105,7 +105,7 @@ compose_next() {
 # A service's containers, running or not, whatever .env and compose.yaml say.
 containers() {
     local label
-    docker ps -aq --filter label=com.docker.compose.project=comvoip \
+    docker ps -aq --filter label=com.docker.compose.project=moose \
         --filter "label=com.docker.compose.service=$1" \
         --filter label=com.docker.compose.oneoff=False
 }
@@ -176,7 +176,7 @@ tidy_up() {
     local f
     forget_loaded
     rm -rf "${NEXT:?}" "${DIR:?}/backups/"*.part
-    docker rm -f comvoip-dns-check comvoip-port-check >/dev/null 2>&1 || :
+    docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
         for f in $MADE last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
@@ -371,10 +371,10 @@ ports_fail() { # ports_fail <what Docker said> <tcp|udp>:<port>...
 # update that adds calls to a server installed without them does.
 check_call_ports() {
     local err
-    docker rm -f comvoip-port-check >/dev/null 2>&1 || :
-    err="$(docker run -d --rm --name comvoip-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
+    docker rm -f moose-port-check >/dev/null 2>&1 || :
+    err="$(docker run -d --rm --name moose-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
         caddy respond --listen :80 ok 2>&1 >/dev/null)" || ports_fail "$err" tcp:7881 udp:7882
-    docker rm -f comvoip-port-check >/dev/null 2>&1 || :
+    docker rm -f moose-port-check >/dev/null 2>&1 || :
 }
 
 # The domain must resolve, and reach this machine on port 80, before
@@ -390,10 +390,10 @@ check_dns() {
         || fail "Couldn't download Caddy from Docker Hub. Docker said: $(printf '%s\n' "$err" | last_line) $SAFE"
     token="$(random_hex)"
     # A responder left by an interrupted run would hold the ports.
-    docker rm -f comvoip-dns-check >/dev/null 2>&1 || :
+    docker rm -f moose-dns-check >/dev/null 2>&1 || :
     # Holding every port also shows they're free. 7881 answers too, so the
     # call address can be tried below.
-    err="$(docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 \
+    err="$(docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 \
         -p 7881:80 -p 7882:7882/udp caddy:2 \
         caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:7881 udp:7882
     seen=""
@@ -420,7 +420,7 @@ check_dns() {
         say "   this again with MOOSE_PUBLIC_IP set to this machine's own public address."
         say "   Otherwise check that a firewall allows TCP 7881 and UDP 7882."
     fi
-    docker rm -f comvoip-dns-check >/dev/null 2>&1 || :
+    docker rm -f moose-dns-check >/dev/null 2>&1 || :
 }
 
 # Why the domain may not reach this machine, by the likeliest case.
@@ -601,7 +601,7 @@ save_good() {
     version_of "$id" > "$GOOD.part/version"
     ! is_healthy "$c" || date -u +%FT%TZ > "$GOOD.part/ran"
     # A name of its own, so cleaning up old images doesn't take it.
-    docker tag "$id" comvoip-good:latest 2>> "$LOG" || :
+    docker tag "$id" moose-good:latest 2>> "$LOG" || :
     rm -rf "${GOOD:?}.old"
     [ ! -d "$GOOD" ] || mv "$GOOD" "$GOOD.old"
     mv "$GOOD.part" "$GOOD"
@@ -627,7 +627,7 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
     fi
     if [ -z "$WHY" ]; then
         save_good
-        if [ -f "$DIR/.restoring" ]; then drop_database comvoip_before || :; rm -f "${DIR:?}/.restoring"; fi
+        if [ -f "$DIR/.restoring" ]; then drop_database moose_before || :; rm -f "${DIR:?}/.restoring"; fi
         rm -f "${DIR:?}/.changing" "${DIR:?}/.env.failed"
         return 0
     fi
@@ -648,7 +648,7 @@ go_back() { # go_back <domain>
     if [ "$(image_id "$want")" != "$(cat "$GOOD/image")" ]; then
         case "$want" in
             *@*) ;; # names one version for good
-            *) docker tag comvoip-good:latest "$want" >> "$LOG" 2>&1 || : ;;
+            *) docker tag moose-good:latest "$want" >> "$LOG" 2>&1 || : ;;
         esac
     fi
     BACK=no
@@ -719,7 +719,7 @@ ensure_postgres() {
     ! is_healthy "$c" || return 0
     docker start "$c" >> "$LOG" 2>&1 || return 1
     i=0
-    until docker exec "$c" pg_isready -q -U comvoip -d comvoip 2>/dev/null; do
+    until docker exec "$c" pg_isready -q -U moose -d moose 2>/dev/null; do
         [ "$i" -lt 60 ] || return 1
         i=$((i + 1))
         sleep 1
@@ -727,17 +727,17 @@ ensure_postgres() {
 }
 
 postgres() { docker exec -i "$(container postgres)" "$@"; }
-query() { postgres psql -U comvoip -d "${2:-comvoip}" -v ON_ERROR_STOP=1 -Atqc "$1" 2>> "$LOG"; } # query <SQL> [<database>]
+query() { postgres psql -U moose -d "${2:-moose}" -v ON_ERROR_STOP=1 -Atqc "$1" 2>> "$LOG"; } # query <SQL> [<database>]
 
 # Where members' files are on this machine.
-files_folder() { docker volume inspect -f '{{.Mountpoint}}' comvoip_media 2>/dev/null; }
+files_folder() { docker volume inspect -f '{{.Mountpoint}}' moose_media 2>/dev/null; }
 
 # Copies members' files into a backup: after the database, so each file it
 # names that is still there is in it.
 copy_files() { # copy_files <the backup's folder>
     local from last b need f free
     from="$(files_folder)"
-    [ -d "$from" ] || fail "Members' files (the Docker volume comvoip_media) aren't on this machine's disk, so they couldn't be backed up. $SAFE"
+    [ -d "$from" ] || fail "Members' files (the Docker volume moose_media) aren't on this machine's disk, so they couldn't be backed up. $SAFE"
     last="$(for b in $(backups); do [ ! -d "$DIR/backups/$b/files" ] || echo "$DIR/backups/$b/files"; done | tail -n 1)"
     if cp -al "$from" "$1/files" 2>/dev/null; then :; else
         # Another disk: what the last backup has is linked, the rest copied.
@@ -774,13 +774,13 @@ take_backup() {
         [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$part/$f" || fail "Couldn't copy $f into the backup. $SAFE"
     done
     ensure_postgres || fail "The database doesn't run, so it couldn't be backed up. $(why_not) $SAFE"
-    need="$(query "SELECT pg_database_size('comvoip') / 1024")" \
+    need="$(query "SELECT pg_database_size('moose') / 1024")" \
         || fail "The database didn't answer, so it couldn't be backed up. $(last_line < "$LOG") $SAFE"
     free="$(free_kb "$part")"
     # It must leave 1 GB free, for the database.
     [ "${free:-0}" -gt $((need + 1048576)) ] \
         || fail "The disk is nearly full: a backup needs up to $((need / 1024)) MB and must leave 1 GB free, and $DIR/backups has $((${free:-0} / 1024)) MB. Free some space, then run this again (older backups in $DIR/backups can go). $SAFE"
-    postgres pg_dump -U comvoip -d comvoip --format=custom > "$part/postgres.dump" 2>> "$LOG" \
+    postgres pg_dump -U moose -d moose --format=custom > "$part/postgres.dump" 2>> "$LOG" \
         || fail "Couldn't back up the database. $(last_line < "$LOG") $SAFE"
     # Reads all of it, so a copy cut short or damaged is found now.
     postgres pg_restore -f /dev/null < "$part/postgres.dump" 2>> "$LOG" \
@@ -807,7 +807,7 @@ keep_image() { # keep_image <the backup's folder>
     # by a tag that keeps it.
     digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null | grep / | sed -n 1p)"
     if [ -z "$digest" ]; then
-        digest="comvoip-backup:$BACKUP"
+        digest="moose-backup:$BACKUP"
         docker tag "$id" "$digest" >> "$LOG" 2>&1 || return 0
     fi
     printf '%s\n' "$digest" > "$1/image"
@@ -842,14 +842,14 @@ drop_old_backups() {
         [ "$(printf '%s' "$b" | tr -d TZ)" -lt "$a_day_ago" ] || wanted=1
         [ -z "$wanted" ] || continue
         rm -rf "${DIR:?}/backups/${b:?}"
-        docker rmi "comvoip-backup:$b" >/dev/null 2>&1 || :
+        docker rmi "moose-backup:$b" >/dev/null 2>&1 || :
     done
 }
 
 # ---- Putting a database back ----
 #
-# It is loaded as comvoip_restore while comvoip is in use. The swap renames
-# comvoip to comvoip_before, which stays until the restored one runs.
+# It is loaded as moose_restore while moose is in use. The swap renames
+# moose to moose_before, which stays until the restored one runs.
 
 count_database() { query "SELECT count(*) FROM pg_database WHERE datname = '$1'" postgres; } # 1 if there is one, else 0
 drop_database() { query "DROP DATABASE IF EXISTS $1 WITH (FORCE)" postgres; }
@@ -858,7 +858,7 @@ drop_database() { query "DROP DATABASE IF EXISTS $1 WITH (FORCE)" postgres; }
 # one may be.
 forget_loaded() {
     [ -f "$DIR/.loading" ] || return 0
-    ! drop_database comvoip_restore 2>/dev/null || rm -f "${DIR:?}/.loading"
+    ! drop_database moose_restore 2>/dev/null || rm -f "${DIR:?}/.loading"
 }
 
 load_database() { # load_database <postgres.dump>
@@ -866,17 +866,17 @@ load_database() { # load_database <postgres.dump>
     # The server's own database must not run out of room meanwhile. A dump
     # is packed: unpacked it's a few times its size.
     need=$(($(du -k "$1" | cut -f 1) * 5))
-    size="$(query "SELECT pg_database_size('comvoip') / 1024" 2>/dev/null)" && [ "$size" -le "$need" ] || need="${size:-$need}"
-    free="$(free_kb "$(docker volume inspect -f '{{.Mountpoint}}' comvoip_postgres 2>/dev/null)")"
+    size="$(query "SELECT pg_database_size('moose') / 1024" 2>/dev/null)" && [ "$size" -le "$need" ] || need="${size:-$need}"
+    free="$(free_kb "$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres 2>/dev/null)")"
     [ -z "$free" ] || [ "$free" -gt $((need + 1048576)) ] \
         || fail "The disk is nearly full: loading the backup needs about $((need / 1024)) MB and must leave 1 GB free, and there's $((free / 1024)) MB. Free some space, then run this again. $SAFE"
     # The last message number in use here, which may be past the backup's.
     numbered="$(query "SELECT coalesce(max(last_value), 0) FROM pg_sequences WHERE sequencename = 'messages_id_seq'")" \
         || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
     : > "$DIR/.loading"
-    drop_database comvoip_restore && query "CREATE DATABASE comvoip_restore" postgres \
-        && postgres pg_restore -U comvoip -d comvoip_restore --no-owner --exit-on-error < "$1" 2>> "$LOG" \
-        && postgres psql -U comvoip -d comvoip_restore -v ON_ERROR_STOP=1 -q -c "SET comvoip.backup_made = '$(made_at "$(dirname "$1")")'" -c "SET comvoip.numbered = '$numbered'" -c "SET comvoip.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
+    drop_database moose_restore && query "CREATE DATABASE moose_restore" postgres \
+        && postgres pg_restore -U moose -d moose_restore --no-owner --exit-on-error < "$1" 2>> "$LOG" \
+        && postgres psql -U moose -d moose_restore -v ON_ERROR_STOP=1 -q -c "SET moose.backup_made = '$(made_at "$(dirname "$1")")'" -c "SET moose.numbered = '$numbered'" -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
     said="$(grep -i 'error:' "$LOG" | last_line)"
     fail "The backup's database couldn't be loaded: ${said:-$(last_line < "$LOG")}. $SAFE"
 }
@@ -895,10 +895,10 @@ swap_back() {
     [ -f "$DIR/.restoring" ] || return 0
     stop_server
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || return 1
-    waits="$(count_database comvoip_before)" || return 1
+    waits="$(count_database moose_before)" || return 1
     if [ "$waits" = 1 ]; then
-        drop_database comvoip_restore && rename_databases comvoip comvoip_restore comvoip_before comvoip || return 1
-        drop_database comvoip_restore || :
+        drop_database moose_restore && rename_databases moose moose_restore moose_before moose || return 1
+        drop_database moose_restore || :
     fi
     rm -f "${DIR:?}/.restoring"
 }
@@ -910,7 +910,7 @@ stop_server() { containers comvoipd | xargs -r docker stop -t 30 >> "$LOG" 2>&1 
 put_files_back() { # put_files_back <the backup's folder>
     local to
     to="$(files_folder)"
-    [ -d "$to" ] || fail "Members' files have no folder on this machine's disk (the Docker volume comvoip_media). $SAFE"
+    [ -d "$to" ] || fail "Members' files have no folder on this machine's disk (the Docker volume moose_media). $SAFE"
     if [ -d "$1/files" ]; then
         cp -aln "$1/files/." "$to/" 2>/dev/null || cp -an "$1/files/." "$to/" 2>> "$LOG" || return 1
     elif [ -f "$1/media.tar" ]; then
@@ -935,10 +935,10 @@ check_backup() { # check_backup <its folder>
 # that came while as many went.
 missing_from_backup() { # missing_from_backup <table> <column>
     local d
-    for d in comvoip comvoip_restore; do
+    for d in moose moose_restore; do
         query "SELECT $2 FROM $1" "$d" > "$NEXT/.rows" && LC_ALL=C sort "$NEXT/.rows" > "$NEXT/.$d" || { echo unknown; return; }
     done
-    LC_ALL=C comm -23 "$NEXT/.comvoip" "$NEXT/.comvoip_restore" | wc -l
+    LC_ALL=C comm -23 "$NEXT/.moose" "$NEXT/.moose_restore" | wc -l
 }
 
 # ---- Commands ----
@@ -995,8 +995,8 @@ refuse_second_server() {
         name="$(running_domain)"
         fail "This machine already has a server${name:+, for $name}, in $theirs. Two servers on one machine aren't supported: use another machine for the second. $SAFE"
     fi
-    docker volume inspect comvoip_postgres >/dev/null 2>&1 || return 0
-    fail "This machine still holds a server's data (the Docker volume comvoip_postgres), but its settings aren't in $DIR. If its folder is elsewhere, run this with MOOSE_DIR set to it. If you have a backup, copy its .env to $DIR/.env and run this again. To delete that data for good instead: sudo docker volume rm comvoip_postgres comvoip_media. $SAFE"
+    docker volume inspect moose_postgres >/dev/null 2>&1 || return 0
+    fail "This machine still holds a server's data (the Docker volume moose_postgres), but its settings aren't in $DIR. If its folder is elsewhere, run this with MOOSE_DIR set to it. If you have a backup, copy its .env to $DIR/.env and run this again. To delete that data for good instead: sudo docker volume rm moose_postgres moose_media. $SAFE"
 }
 
 # A server whose database is gone would start as a new, empty one, and
@@ -1005,13 +1005,13 @@ need_database() {
     ! is_half_restored || fail "A restore on this machine didn't finish, so there's no server to run yet. Run the same restore command again. Nothing was changed."
     # Without either, this is an install that stopped before it had one.
     [ -d "$GOOD" ] || [ -n "$(backups)" ] || return 0
-    has_volume || fail "This server's database (the Docker volume comvoip_postgres) is gone, and without it the server would start empty.$(last_backup_text) Nothing was changed."
+    has_volume || fail "This server's database (the Docker volume moose_postgres) is gone, and without it the server would start empty.$(last_backup_text) Nothing was changed."
 }
 
 has_volume() {
     local all
     all="$(docker volume ls -q 2>> "$LOG")" || fail "Docker didn't answer: $(last_line < "$LOG") Nothing was changed."
-    printf '%s\n' "$all" | grep -qx comvoip_postgres
+    printf '%s\n' "$all" | grep -qx moose_postgres
 }
 
 # Whether a restore on a new machine stopped before everything was in place.
@@ -1218,7 +1218,7 @@ update() { # update [--newest]
     fi
     [ ! -f "$NEXT/install.sh" ] || for f in $TOOLS; do fetch "$f" "$NEXT"; done
     # A server installed before calls holds nothing on their ports yet.
-    docker ps --filter label=com.docker.compose.project=comvoip --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
+    docker ps --filter label=com.docker.compose.project=moose --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
     pull compose_next
@@ -1483,8 +1483,8 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     https_now "$domain"
     before="$HTTPS" BACKUP=""
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || fail "The database doesn't start. $(why_not) $SAFE"
-    waits="$(count_database comvoip_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
-    [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as comvoip_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U comvoip --force comvoip_before. $SAFE"
+    waits="$(count_database moose_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
+    [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as moose_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U moose --force moose_before. $SAFE"
     check_settings
     doing "Loading the backup beside the database in use"
     load_database "$1/postgres.dump"
@@ -1509,7 +1509,7 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     ok "What there was is in $DIR/backups/$BACKUP"
     doing "Starting the server with the backup"
     WHY=""
-    rename_databases comvoip comvoip_before comvoip_restore comvoip || WHY="the databases couldn't be swapped: $(last_line < "$LOG")"
+    rename_databases moose moose_before moose_restore moose || WHY="the databases couldn't be swapped: $(last_line < "$LOG")"
     [ -n "$WHY" ] || put_files_back "$1" || WHY="members' files couldn't be put back: $(last_line < "$LOG")"
     if [ -n "$WHY" ]; then go_back "$domain"; else switch "$domain" "$before" && return 0; fi
     [ "$BACK" = yes ] || fail "The restore didn't work, and what ran before doesn't start again, so the server is DOWN. What there was is in $DIR/backups/$BACKUP. Why: $WHY. Now: $(why_not)"
@@ -1643,7 +1643,7 @@ restore_new() { # restore_new <folder>
     doing "Loading the backup"
     AFTER_RESTORE="$DIR/after-restore.sql"
     load_database "$1/postgres.dump"
-    { drop_database comvoip_before && rename_databases comvoip comvoip_before comvoip_restore comvoip && drop_database comvoip_before; } \
+    { drop_database moose_before && rename_databases moose moose_before moose_restore moose && drop_database moose_before; } \
         || fail "The database couldn't be put in place. $(last_line < "$LOG") $SAFE"
     put_files_back "$1" || fail "Members' files couldn't be put back. $(last_line < "$LOG") $SAFE"
     # The server is this one now. Restoring again would drop what people
@@ -1744,7 +1744,7 @@ Nothing was changed." ;;
     no_interrupt
     doing "Telling the server that its database went back"
     stop_server
-    postgres psql -U comvoip -d comvoip -v ON_ERROR_STOP=1 -q -c "SET comvoip.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 \
+    postgres psql -U moose -d moose -v ON_ERROR_STOP=1 -q -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 \
         || said="$(last_line < "$LOG")"
     SAFE="Messages and files are untouched. Run the same command again to finish."
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
@@ -1989,7 +1989,7 @@ look_at_copies() {
 say_how_to_copy() {
     say "Copy them to another machine each night: run sudo crontab -e and add this line,"
     say "with a machine of yours that root here can reach by SSH:"
-    say "30 5 * * * rsync -aH $DIR/backups/ backup@nas.example.net:comvoip-backups/ && touch $DIR/backups/.copied"
+    say "30 5 * * * rsync -aH $DIR/backups/ backup@nas.example.net:moose-backups/ && touch $DIR/backups/.copied"
 }
 
 look_at_settings() {
@@ -2050,11 +2050,11 @@ uninstall() { # uninstall [--delete-data]
     no_more_nightly
     ok "The server is stopped and no longer starts by itself"
     if [ "${1:-}" = --delete-data ]; then
-        for v in comvoip_postgres comvoip_media comvoip_caddy_data comvoip_caddy_config; do
+        for v in moose_postgres moose_media moose_caddy_data moose_caddy_config; do
             docker volume inspect "$v" >/dev/null 2>&1 || continue
             docker volume rm "$v" >> "$LOG" 2>&1 || fail "Docker didn't delete the volume $v. $(last_line < "$LOG") $SAFE"
         done
-        docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^comvoip-backup:' -e '^comvoip-good:' \
+        docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
         for f in backups backup.log good .changing .restoring .held .loading .env.failed .env; do rm -rf "${DIR:?}/${f:?}"; done
@@ -2062,8 +2062,8 @@ uninstall() { # uninstall [--delete-data]
         return
     fi
     say ""
-    say "Its data is still here: $DIR and Docker's volumes comvoip_postgres and"
-    say "comvoip_media. To run it again: sudo sh $DIR/install.sh $domain"
+    say "Its data is still here: $DIR and Docker's volumes moose_postgres and"
+    say "moose_media. To run it again: sudo sh $DIR/install.sh $domain"
     say "To delete everything for good: sudo sh $DIR/install.sh --uninstall --delete-data"
 }
 

@@ -458,7 +458,7 @@ fn holds_calls(c: &mut Config) {
     c.livekit = Some(comvoip_server::config::LiveKitConfig {
         public_url: format!("ws://{}.livekit.invalid", c.domain),
         api_url: "http://127.0.0.1:9".into(),
-        api_key: "comvoip".into(),
+        api_key: "moose".into(),
         api_secret: "a-test-secret-of-at-least-32-chars".into(),
     });
 }

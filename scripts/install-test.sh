@@ -9,18 +9,18 @@
 # release and updates it to this checkout with the earlier script.
 set -eu
 cd "$(dirname "$0")/.."
-DOMAIN=chat.comvoip.test
+DOMAIN=chat.moose.test
 WORK="$(mktemp -d)"
 cleanup() {
     for stack in none away stack new old; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
     # Also when a test left .env without a setting compose.yaml requires.
-    docker compose -p comvoip down -v >/dev/null 2>&1 || true
-    docker rm -f comvoip-dns-check comvoip-port-check comvoip-test-port >/dev/null 2>&1 || true
-    docker images -q comvoip-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
-    docker rmi comvoip:test-next comvoip:test-broken comvoip:test-old comvoip-good:latest >/dev/null 2>&1 || true
-    sed -i "/ $DOMAIN\$/d; / away.comvoip.test\$/d" /etc/hosts
+    docker compose -p moose down -v >/dev/null 2>&1 || true
+    docker rm -f moose-dns-check moose-port-check moose-test-port >/dev/null 2>&1 || true
+    docker images -q moose-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
+    docker rmi comvoip:test-next comvoip:test-broken comvoip:test-old moose-good:latest >/dev/null 2>&1 || true
+    sed -i "/ $DOMAIN\$/d; / away.moose.test\$/d" /etc/hosts
     forget_moose
     rm -rf "$WORK"
 }
@@ -48,38 +48,38 @@ fi
 export MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$PWD/deploy" MOOSE_TLS=internal MOOSE_PULL=never
 
 # A domain that doesn't resolve: told so, and nothing starts.
-if MOOSE_DIR="$WORK/none" sh deploy/install.sh nowhere.comvoip.invalid > "$WORK/out1" 2>&1; then
+if MOOSE_DIR="$WORK/none" sh deploy/install.sh nowhere.moose.invalid > "$WORK/out1" 2>&1; then
     echo "FAIL unresolved domain accepted"; exit 1
 fi
 check "unresolved domain is explained" "grep -q \"doesn't resolve yet\" '$WORK/out1'"
-check "nothing started for it" "[ -z \"\$(docker ps -q --filter name=comvoip)\" ] && [ ! -e '$WORK/none/.env' ]"
+check "nothing started for it" "[ -z \"\$(docker ps -q --filter name=moose)\" ] && [ ! -e '$WORK/none/.env' ]"
 
 # A domain that resolves elsewhere: told so, and nothing is left running.
-echo "192.0.2.1 away.comvoip.test" >> /etc/hosts
-if MOOSE_DIR="$WORK/away" sh deploy/install.sh away.comvoip.test > "$WORK/out0" 2>&1; then
+echo "192.0.2.1 away.moose.test" >> /etc/hosts
+if MOOSE_DIR="$WORK/away" sh deploy/install.sh away.moose.test > "$WORK/out0" 2>&1; then
     echo "FAIL a domain pointing elsewhere accepted"; exit 1
 fi
-sed -i '/ away.comvoip.test$/d' /etc/hosts
+sed -i '/ away.moose.test$/d' /etc/hosts
 check "a domain pointing elsewhere is explained" "grep -q \"doesn't reach this machine\" '$WORK/out0'"
-check "nothing left running for it" "[ -z \"\$(docker ps -q --filter name=comvoip)\" ] && [ ! -e '$WORK/away/.env' ]"
+check "nothing left running for it" "[ -z \"\$(docker ps -q --filter name=moose)\" ] && [ ! -e '$WORK/away/.env' ]"
 
 echo "127.0.0.1 $DOMAIN" >> /etc/hosts
 
 # Port 443 already taken: told so, and nothing is left running.
-docker run -d --rm --name comvoip-test-port -p 443:80 caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 443:80 caddy:2 caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outp" 2>&1; then
     echo "FAIL a taken port accepted"; exit 1
 fi
-docker rm -f comvoip-test-port >/dev/null
-check "a taken port is explained" "grep -q 'already uses port 443 (the Docker container comvoip-test-port)' '$WORK/outp'"
-check "nothing started for it either" "[ -z \"\$(docker ps -q --filter name=comvoip)\" ] && [ ! -e '$WORK/none/.env' ]"
+docker rm -f moose-test-port >/dev/null
+check "a taken port is explained" "grep -q 'already uses port 443 (the Docker container moose-test-port)' '$WORK/outp'"
+check "nothing started for it either" "[ -z \"\$(docker ps -q --filter name=moose)\" ] && [ ! -e '$WORK/none/.env' ]"
 
 # The call port (UDP 7882) taken: told so too.
-docker run -d --rm --name comvoip-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outu" 2>&1; then
     echo "FAIL a taken call port accepted"; exit 1
 fi
-docker rm -f comvoip-test-port >/dev/null
+docker rm -f moose-test-port >/dev/null
 check "a taken call port is explained" "grep -q 'already uses UDP port 7882 (the' '$WORK/outu' && [ ! -e '$WORK/none/.env' ]"
 
 # A public install whose domain resolves to a loopback address here (as a
@@ -88,10 +88,10 @@ if MOOSE_DIR="$WORK/none" MOOSE_TLS=public sh deploy/install.sh "$DOMAIN" > "$WO
     echo "FAIL a loopback call address accepted"; exit 1
 fi
 check "a loopback call address is explained" "grep -q \"callers outside can't reach\" '$WORK/outl' && grep -q MOOSE_PUBLIC_IP '$WORK/outl'"
-check "nothing left for it" "[ -z \"\$(docker ps -q --filter name=comvoip)\" ] && [ ! -e '$WORK/none/.env' ]"
+check "nothing left for it" "[ -z \"\$(docker ps -q --filter name=moose)\" ] && [ ! -e '$WORK/none/.env' ]"
 
 # A responder left running by an interrupted install doesn't block the next.
-docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 caddy:2 caddy respond --listen :80 stale >/dev/null
+docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 caddy:2 caddy respond --listen :80 stale >/dev/null
 
 # A resolving domain: installed, served over HTTPS, and a claim link shown.
 MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out2" 2>&1 || { cat "$WORK/out2"; exit 1; }
@@ -108,7 +108,7 @@ check "the server is told where calls are" "(cd '$WORK/stack' && docker compose 
 check "a media cap is set from the disk" "grep -Eq '^MOOSE_MEDIA_MAX_GB=[1-9][0-9]*\$' '$WORK/stack/.env'"
 # comvoipd starts only once it has written a probe file there, so the
 # healthz check above also shows the volume is writable.
-check "the media volume belongs to the server's user" "[ \"\$(cd '$WORK/stack' && docker compose exec -T comvoipd stat -c %u /var/lib/comvoip/media)\" = 10001 ]"
+check "the media volume belongs to the server's user" "[ \"\$(cd '$WORK/stack' && docker compose exec -T comvoipd stat -c %u /var/lib/moose/media)\" = 10001 ]"
 first="$(grep -Eo 'claim#[a-z2-9]+' "$WORK/out2")"
 
 # With the server and LiveKit away, Caddy logs each request it couldn't
@@ -137,11 +137,11 @@ MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out3b" 2>&1 || {
 check "a rerun after a stop shows a link" "grep -Eq 'https://$DOMAIN/claim#[a-z2-9]{32}\$' '$WORK/out3b'"
 
 # Another domain into the same folder is refused.
-if MOOSE_DIR="$WORK/stack" sh deploy/install.sh other.comvoip.test > "$WORK/out4" 2>&1; then
+if MOOSE_DIR="$WORK/stack" sh deploy/install.sh other.moose.test > "$WORK/out4" 2>&1; then
     echo "FAIL second domain accepted"; exit 1
 fi
 check "a second domain is refused" "grep -q 'already has a server, for $DOMAIN' '$WORK/out4'"
-if MOOSE_DIR="$WORK/none" sh deploy/install.sh other.comvoip.test > "$WORK/out4b" 2>&1; then
+if MOOSE_DIR="$WORK/none" sh deploy/install.sh other.moose.test > "$WORK/out4b" 2>&1; then
     echo "FAIL a second server accepted"; exit 1
 fi
 check "a second server on the machine is refused" "grep -q 'already has a server, for $DOMAIN' '$WORK/out4b' && [ ! -e '$WORK/none' ]"
@@ -170,11 +170,11 @@ check "websocket through either" "for i in 1 2 3 4; do curl -sk -o /dev/null -w 
 # An update to a server whose call ports are taken (as one installed
 # before calls may find them) says so before changing anything.
 (cd "$WORK/stack" && docker compose stop livekit >/dev/null 2>&1)
-docker run -d --rm --name comvoip-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/outq" 2>&1; then
     echo "FAIL an update onto taken call ports reported success"; exit 1
 fi
-docker rm -f comvoip-test-port >/dev/null
+docker rm -f moose-test-port >/dev/null
 check "taken call ports stop an update" "grep -q 'already uses UDP port 7882 (the' '$WORK/outq'"
 check "healthz after the refused update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
@@ -280,7 +280,7 @@ MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$WORK/src" MOOSE_DIR="$WORK/stack" sh "$WORK/
 check "a change cut off half way is taken back" "grep -q 'cut off half way' '$WORK/out6g' && grep -qx '# changed' '$WORK/stack/Caddyfile' && [ ! -e '$WORK/stack/.changing' ]"
 
 # An update to another image (the test image, relabelled), and back.
-printf 'FROM %s\nLABEL comvoip.test=next\n' "$IMAGE" | docker build --quiet -t comvoip:test-next - >/dev/null
+printf 'FROM %s\nLABEL moose.test=next\n' "$IMAGE" | docker build --quiet -t comvoip:test-next - >/dev/null
 MOOSE_IMAGE=comvoip:test-next MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6b" 2>&1 || { cat "$WORK/out6b"; exit 1; }
 check "an update brings the new image" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' comvoip:test-next)\" ]"
 check "caddy runs with that update's Caddyfile, which is the first again" "! changed_caddyfile"
@@ -299,9 +299,9 @@ check "update --newest follows new versions again" "[ \"\$(runs)\" = \"\$(docker
 
 # A backup put back: what it held is there, what came after is gone, and
 # what there was is kept first. One that was damaged is refused.
-query() { docker exec "$(cd "$WORK/stack" && docker compose ps -q postgres)" psql -U comvoip -d comvoip -Atqc "$1"; }
+query() { docker exec "$(cd "$WORK/stack" && docker compose ps -q postgres)" psql -U moose -d moose -Atqc "$1"; }
 note() { query "INSERT INTO server_settings VALUES ('note', '$1') ON CONFLICT (name) DO UPDATE SET value = excluded.value"; }
-echo sealed > "$WORK/file" && docker cp -q "$WORK/file" "$(cd "$WORK/stack" && docker compose ps -q comvoipd | head -n 1):/var/lib/comvoip/media/kept"
+echo sealed > "$WORK/file" && docker cp -q "$WORK/file" "$(cd "$WORK/stack" && docker compose ps -q comvoipd | head -n 1):/var/lib/moose/media/kept"
 note before
 sleep 1 # a backup's name is its second
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" backup > "$WORK/outb" 2>&1 || { cat "$WORK/outb"; exit 1; }
@@ -309,7 +309,7 @@ backup="$(newest)"
 check "a backup holds the database, files and secrets" "[ -s '$backup/postgres.dump' ] && [ -s '$backup/files/kept' ] && [ \"\$(stat -c %a '$backup/.env')\" = 600 ]"
 check "a backup runs each night" "[ -e /etc/cron.d/moose-backup ] || [ -e /etc/systemd/system/moose-backup.timer ]"
 note after
-(cd "$WORK/stack" && docker compose exec -T -u root comvoipd rm /var/lib/comvoip/media/kept)
+(cd "$WORK/stack" && docker compose exec -T -u root comvoipd rm /var/lib/moose/media/kept)
 ids="$(query "SELECT last_value FROM messages_id_seq")"
 cp -a "$backup" "$WORK/damaged" && echo x >> "$WORK/damaged/postgres.dump"
 if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$WORK/damaged" --yes > "$WORK/outb2" 2>&1; then
@@ -318,7 +318,7 @@ fi
 check "a damaged backup is refused" "grep -q 'is damaged' '$WORK/outb2' && [ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = after ]"
 sleep 1
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$(basename "$backup")" --yes > "$WORK/outb3" 2>&1 || { cat "$WORK/outb3"; exit 1; }
-check "a restore brings the database and files back" "[ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ] && (cd '$WORK/stack' && docker compose exec -T comvoipd cat /var/lib/comvoip/media/kept) | grep -qx sealed"
+check "a restore brings the database and files back" "[ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ] && (cd '$WORK/stack' && docker compose exec -T comvoipd cat /var/lib/moose/media/kept) | grep -qx sealed"
 check "a restore moves the encryption groups' steps on" "[ \"\$(query \"SELECT convert_from(value, 'UTF8')::json->>'steps_moved' FROM server_settings WHERE name = 'restored'\")\" = true ]"
 check "a restore moves message numbers on" "[ \"\$(query 'SELECT last_value FROM messages_id_seq')\" -gt $((ids + 16000000)) ]"
 # Put in place by hand, as when it moves to another machine: only asked about.
@@ -343,18 +343,18 @@ check "healthz after a restore" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 cp -a "$backup" "$WORK/copy"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update > "$WORK/outb4" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
-check "a server whose database is gone doesn't start empty" "grep -q 'would start empty' '$WORK/outb4' && ! docker volume inspect comvoip_postgres >/dev/null 2>&1"
+check "a server whose database is gone doesn't start empty" "grep -q 'would start empty' '$WORK/outb4' && ! docker volume inspect moose_postgres >/dev/null 2>&1"
 # A folder from before good/ was kept, as 0.6.0 leaves it.
 rm -rf "$WORK/stack/good"
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$DOMAIN" > "$WORK/outb4b" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
-check "nor does one that only its backups tell of" "grep -q 'would start empty' '$WORK/outb4b' && ! docker volume inspect comvoip_postgres >/dev/null 2>&1"
+check "nor does one that only its backups tell of" "grep -q 'would start empty' '$WORK/outb4b' && ! docker volume inspect moose_postgres >/dev/null 2>&1"
 # A restored server that doesn't start leaves the backup's data in place.
 if MOOSE_IMAGE=comvoip:test-broken MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5a" 2>&1; then
     echo "FAIL a restored server that doesn't start reported success"; exit 1
 fi
-check "a restored server that doesn't start says how to go on" "grep -q 'To go on from here' '$WORK/outb5a' && [ \"\$(docker exec comvoip-postgres-1 psql -U comvoip -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ]"
+check "a restored server that doesn't start says how to go on" "grep -q 'To go on from here' '$WORK/outb5a' && [ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ]"
 MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" > "$WORK/outb5" 2>&1 || { cat "$WORK/outb5"; exit 1; }
-check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T comvoipd cat /var/lib/comvoip/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T comvoipd cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 rm -rf "$WORK/stack" && mv "$WORK/new" "$WORK/stack"
 
 # Uninstalling keeps the data unless told otherwise at a terminal.
@@ -362,7 +362,7 @@ if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" uninstall --delete-data >
     echo "FAIL data deleted without an answer"; exit 1
 fi
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" uninstall > "$WORK/out9b" 2>&1 || { cat "$WORK/out9b"; exit 1; }
-check "uninstall stops the server and keeps its data" "[ -z \"\$(docker ps -aq --filter label=com.docker.compose.project=comvoip)\" ] && docker volume inspect comvoip_postgres comvoip_media >/dev/null && [ -s '$WORK/stack/.env' ]"
+check "uninstall stops the server and keeps its data" "[ -z \"\$(docker ps -aq --filter label=com.docker.compose.project=moose)\" ] && docker volume inspect moose_postgres moose_media >/dev/null && [ -s '$WORK/stack/.env' ]"
 if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; then
     echo "FAIL an install over another server's data accepted"; exit 1
 fi
@@ -373,7 +373,7 @@ check "an install over another server's data is refused" "grep -q \"still holds 
 OLD_INSTALL="${MOOSE_TEST_OLD_INSTALL:-}" OLD_IMAGE="${MOOSE_TEST_OLD_IMAGE:-}"
 if [ -n "$OLD_INSTALL" ] && [ -n "$OLD_IMAGE" ]; then
     (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1) || true
-    docker compose -p comvoip down -v >/dev/null 2>&1 || true
+    docker compose -p moose down -v >/dev/null 2>&1 || true
     forget_moose
     running() { docker inspect -f '{{.Image}}' "$(cd "$WORK/old" && docker compose ps -q comvoipd | head -n 1)"; }
     # That script keeps the image it was first given, as an earlier
