@@ -77,8 +77,12 @@ again and install the new apps.
   stops before changing anything: 0.7.0 runs on. To move a server to 0.8.0:
   1. Make a backup and copy it off the machine: `sudo moose backup`, then
      copy the server's folder in `/opt`, with its `backups` folder,
-     elsewhere. It is your way back: 0.7.0's hosting guide puts it back, in
-     "Moving to a new machine".
+     elsewhere. It is your way back: put the folder back where it was
+     and run, as root, the `install.sh` it holds with `restore latest`,
+     with its source setting (0.7.0's hosting guide, "Pinning a
+     release") naming that same folder. The `curl` command in 0.7.0's
+     guide fetches the newest script, which can't put a 0.7.0 backup
+     back.
   2. Take the old server down: stop its nightly backup
      (`moose-backup.timer`, or `/etc/cron.d/moose-backup`), run
      `docker compose down --volumes --remove-orphans` in its folder, remove
