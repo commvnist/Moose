@@ -119,13 +119,18 @@ async function device(context: BrowserContext, followed = false, more: Record<st
 
 /// The worker of the app opened in a tab of its own.
 async function tab(context: BrowserContext, script = "/src/worker.ts"): Promise<{ page: Page; worker: Worker }> {
+  const app = await loaded(context, script);
+  await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
+  return app;
+}
+/// The same before the page has asked anything of it.
+async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promise<{ page: Page; worker: Worker }> {
   const page = await context.newPage();
   await page.goto(origin);
   const started = page.waitForEvent("worker");
   await page.evaluate((url) => void new Worker(url, { type: "module" }), script);
   const worker = await started;
   await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
-  await worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
   return { page, worker };
 }
 type Tab = Awaited<ReturnType<typeof tab>>;
@@ -1096,4 +1101,46 @@ test("a save that fails once doesn't stop later direct conversations from starti
     }, full);
   expect((await start(true))[0], "whoever asked hears of it").toBe("QuotaExceededError");
   expect(await start(false)).toEqual(["done", []]);
+});
+
+test("kept messages open while the home takes requests and answers none, and nothing connects before they end", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "7", events: [message(1, "kept")] });
+  await save(one);
+  await one.page.close();
+  const next = await loaded(context);
+  // The home accepts each request; its time is up when the test says so.
+  await next.worker.evaluate(() => {
+    const limits: AbortController[] = ((globalThis as any).limits = []);
+    AbortSignal.timeout = () => {
+      const limit = new AbortController();
+      limits.push(limit);
+      return limit.signal;
+    };
+    globalThis.fetch = (_, options) =>
+      new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(new DOMException("too long", "TimeoutError"))));
+    void (globalThis as any).inside.serve({ op: "init" }).then(() => ((globalThis as any).shown = true));
+  });
+  await expect.poll(() => next.worker.evaluate(() => (globalThis as any).shown), { timeout: 10_000 }).toBe(true);
+  await expect.poll(() => shows(next)).toEqual(["kept"]);
+  expect(await connections(next, HOME)).toBe(0);
+  await next.worker.evaluate(() => (globalThis as any).limits.forEach((l: AbortController) => l.abort()));
+  await expect.poll(() => connections(next, HOME)).toBe(1);
+});
+
+test("what can be large is read from the home however long it takes, and the rest within a limit", async ({ context }) => {
+  await device(context, false, { token: "a session", vaultKey: "a key" });
+  const app = await loaded(context);
+  await app.worker.evaluate(() => {
+    const limited: Record<string, boolean> = ((globalThis as any).limited = {});
+    globalThis.fetch = async (path, options) => {
+      limited[String(path)] = !!options?.signal;
+      throw new TypeError("offline");
+    };
+    return (globalThis as any).inside.serve({ op: "init" });
+  });
+  const limited = (path: string) => app.worker.evaluate((p) => (globalThis as any).limited[p], path);
+  await expect.poll(() => limited("/v1/account/session")).toBe(true);
+  await expect.poll(() => limited("/v1/account/vault")).toBe(false);
 });

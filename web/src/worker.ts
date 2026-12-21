@@ -246,16 +246,18 @@ async function api<T>(
   unreachable = "Can't reach the server. Check your connection and try again.",
 ): Promise<T> {
   let response: Response;
+  let text: string;
   try {
     response = await fetch(path, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+      ...limitOf(path),
     });
+    text = await response.text();
   } catch {
     throw new Problem(unreachable);
   }
-  const text = await response.text();
   let parsed: unknown = null;
   try {
     parsed = text ? JSON.parse(text) : null;
@@ -1156,11 +1158,18 @@ function setConnection(c: Conn, connection: Connection) {
   push();
 }
 
+/// Set from the start until the account's homes have said whether its keys
+/// were changed, or didn't in time: until then no connection opens, and no
+/// inbox item or server list is sent.
+let keysUnsettled = false;
+
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
   c.turnedAway = false;
   setConnection(c, "connecting");
+  // Connected by `settleKeys`.
+  if (keysUnsettled) return;
   const ws = new WebSocket(socketUrl(c.host));
   ws.binaryType = "arraybuffer";
   ws.onmessage = (event) => {
@@ -5711,6 +5720,17 @@ function confirmedVersion(who: { identity: string; address: string }): number | 
 
 /// How long a home is given to answer a lookup or take an item.
 const HOME_TIMEOUT_MS = 10_000;
+/// How long a request of the account's may take, its answer included.
+const ACCOUNT_TIMEOUT_MS = 30_000;
+/// Those that can carry megabytes: the vault, read or sent with changed
+/// keys or a new account, which a move fills, and an inbox. They take as
+/// long as the connection needs.
+const LARGE = /^\/v1\/(inbox$|account\/(vault|rotate\/finish$|(passkey|password)\/register\/finish$))/;
+
+/// What limits the time a request to `path` takes.
+function limitOf(path: string): { signal?: AbortSignal } {
+  return LARGE.test(path) ? {} : { signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS) };
+}
 
 /// Lets `identity` send this account answers and invites: for good as a
 /// friend, else for a while as someone asked.
@@ -7453,7 +7473,7 @@ function flushOutbox(): Promise<void> {
 }
 
 async function flushOnce() {
-  if (!saved) return;
+  if (!saved || keysUnsettled) return;
   if (outboxTimer) clearTimeout(outboxTimer);
   outboxTimer = null;
   // Items to one person go in the order they were queued: an invite
@@ -7598,7 +7618,7 @@ function syncList(): Promise<void> {
 
 /// Resolves true once this device and the vault hold the same list.
 async function syncOnce(): Promise<boolean | void> {
-  if (!saved || movedTo()) return;
+  if (!saved || keysUnsettled || movedTo()) return;
   if (!saved.vaultKey || !saved.token) {
     await warnSignedOut();
     return;
@@ -7881,7 +7901,10 @@ function viewOf(session: Session): View {
 /// can't be read.
 async function homeDocument(name: string): Promise<string | null> {
   try {
-    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+    });
     if (!response.ok) return null;
     return b64(new Uint8Array(await response.arrayBuffer()));
   } catch {
@@ -7897,7 +7920,10 @@ async function accountHere(name = saved && homeName(saved)): Promise<boolean | n
   if (!saved || !name) return null;
   const { identity } = info(keysOf(saved).document);
   try {
-    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+    });
     if (response.status === 404) return false;
     if (!response.ok) return null;
     return info(b64(new Uint8Array(await response.arrayBuffer()))).identity === identity;
@@ -8158,7 +8184,10 @@ async function accountWord(base: string, device: string): Promise<AccountWord | 
   if (!saved) return null;
   const { identity } = info(keysOf(saved).document);
   try {
-    const response = await fetch(`${base}/.well-known/moose/word/${identity}/${device}`, { cache: "no-store" });
+    const response = await fetch(`${base}/.well-known/moose/word/${identity}/${device}`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+    });
     return response.ok ? await response.json() : null;
   } catch {
     return null;
@@ -8555,17 +8584,28 @@ async function lookForKeyChange(): Promise<boolean> {
   if (!saved) return false;
   const { document, deviceSeed } = keysOf(saved);
   const old = info(document).identity;
-  const rotation = (base: string) => fetch(`${base}/.well-known/moose/rotation/${old}`, { cache: "no-store" }).catch(() => null);
+  /// The statement the home at `base` has; null where it has none, or
+  /// doesn't say.
+  const rotation = async (base: string) => {
+    try {
+      const response = await fetch(`${base}/.well-known/moose/rotation/${old}`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+      });
+      return response.ok ? b64(new Uint8Array(await response.arrayBuffer())) : null;
+    } catch {
+      return null;
+    }
+  };
   // The home's statement is asked beside its word, not after it: an opening
   // waits for this before it connects (`openAccount`).
   const [here, atHome] = await Promise.all([accountWord("", public_key_of(deviceSeed)), rotation("")]);
   for (const base of homesOf(here?.moved_to)) {
-    const response = base === "" ? atHome : await rotation(base);
+    const statement = base === "" ? atHome : await rotation(base);
     // A 404 says nothing of this device's own change, if any: the home may
     // still be committing it. It stays kept; a later look, or the next
     // change, settles it.
-    if (!response?.ok) continue;
-    const statement = b64(new Uint8Array(await response.arrayBuffer()));
+    if (statement === null) continue;
     if (await keysChangedTo(old, statement, true)) return true;
   }
   return false;
@@ -8910,6 +8950,8 @@ async function authed(token: string, method: string, path: string, body?: unknow
         ...(body ? { "content-type": raw ? "application/octet-stream" : "application/json" } : {}),
       },
       body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
+      // Pictures take as long as the connection needs.
+      ...(raw ? {} : limitOf(path)),
     });
   } catch {
     throw new Problem("Can't reach your server. Check your connection and try again.");
@@ -10273,8 +10315,9 @@ function openHome() {
   else if (saved) connFor(saved.home);
 }
 
-/// Opens the account this device keeps, once its store is open, and
-/// connects to its servers.
+/// How long an opening waits for the account's homes before it shows what
+/// this device keeps.
+const KEYS_WAIT_MS = 2_500;
 /// How long a start without an account waits for the kept messages.
 const HISTORY_WAIT_MS = 5000;
 
@@ -10312,6 +10355,19 @@ function rememberPlace(step: string, place: Spot) {
   });
 }
 
+/// Looks whether the account's keys were changed, on another device or by
+/// this one's own change whose answer was lost, and only then lets this
+/// device connect. Answers whether they were.
+async function settleKeys(): Promise<boolean> {
+  keysUnsettled = true;
+  const moved = await lookForKeyChange();
+  keysUnsettled = false;
+  for (const c of allConns()) if (!c.socket) connect(c);
+  return moved;
+}
+
+/// Opens the account this device keeps, once its store is open, and
+/// connects to its servers.
 async function openAccount(step?: string): Promise<Opened> {
   const store = globalStore();
   const [raw, desk] = await Promise.all([
@@ -10379,9 +10435,10 @@ async function openAccount(step?: string): Promise<Opened> {
   }
   store.onAside = () => void lookForAside();
   await lookForAside();
-  // The keys were changed, on another device or by this one's own
-  // change whose answer was lost: settle that before connecting.
-  const moved = await lookForKeyChange();
+  // A home that doesn't answer soon isn't waited for: what this device
+  // keeps shows, and connects once that is settled.
+  const settled = settleKeys();
+  const moved = await within(settled, KEYS_WAIT_MS);
   if (!saved) return { account: false };
   if (!moved) {
     for (const host of Object.keys(saved.servers)) open(host);
@@ -10389,6 +10446,19 @@ async function openAccount(step?: string): Promise<Opened> {
     for (const key of Object.keys(saved.spaces)) openSpace(key);
   }
   opened = true;
+  if (moved !== null) atWork();
+  else
+    settled.then(atWork, (error: unknown) => {
+      console.error("moose: couldn't settle whether the account's keys were changed:", error);
+      homeNotice = "This device couldn't check your account's keys, so it isn't connected. Reload the app.";
+      push();
+    });
+  return { account: true, ...(kept ? { kept } : {}) };
+}
+
+/// Begins what the app does for the account at its home, once open.
+function atWork() {
+  if (!saved) return;
   // The server list at once, as it says when it can't be saved.
   void syncList();
   void readVault();
@@ -10413,7 +10483,6 @@ async function openAccount(step?: string): Promise<Opened> {
   void ownProfileKey(false)
     .then(() => push())
     .catch((e: unknown) => console.warn("moose: profile key not read:", e));
-  return { account: true, ...(kept ? { kept } : {}) };
 }
 
 // -- Requests from the page ---------------------------------------------------
@@ -11667,6 +11736,7 @@ async function serve(request: Request): Promise<unknown> {
 /// The browser's own words for one of its parts failing (storage, say:
 /// "Uncaught exception in event handler.") tell them nothing.
 function plainly(error: unknown): string {
+  if (error instanceof DOMException && error.name === "TimeoutError") return "Can't reach your server. Check your connection and try again.";
   if (error instanceof DOMException) return "This browser couldn't do that just now. Try again, and reload the app if it goes on.";
   return error instanceof Error ? error.message : String(error);
 }
