@@ -226,3 +226,50 @@ test("a page that offers an account to move here is named, and nothing is taken 
   await expect(here.getByText("ada@old.example moves here")).toBeVisible();
   expect(await taken()).toEqual([["moveTake", "http://old.example"]]);
 });
+
+test("a device signed out, removed or erased leaves no setting and no push subscription in its browser", async ({ page }) => {
+  let ended = 0;
+  await page.exposeFunction("pushEnded", () => void ended++);
+  await page.addInitScript(() => {
+    const subscription = { unsubscribe: () => (globalThis as any).pushEnded() };
+    navigator.serviceWorker.getRegistration = async () =>
+      ({ pushManager: { getSubscription: async () => subscription } }) as unknown as ServiceWorkerRegistration;
+  });
+  const keep = () => page.evaluate(() => localStorage.setItem("moose.callVolumes", '{"ana":0.5}'));
+  const gone = async (way: string) => {
+    await expect.poll(() => ended, `${way}: the subscription`).toBe(1);
+    // Read again where the page loads itself meanwhile.
+    const kept = () => page.evaluate(() => localStorage.getItem("moose.callVolumes")).catch(() => "loading");
+    await expect.poll(kept, `${way}: the settings`).toBeNull();
+    ended = 0;
+  };
+
+  await open(page);
+  await keep();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
+  await page.getByRole("button", { name: "Sign out of this device…" }).first().click();
+  await page.getByRole("dialog", { name: "Sign out of this device?" }).getByRole("button", { name: "Sign out", exact: true }).click();
+  await gone("signed out");
+
+  await open(page);
+  await keep();
+  await page.workers()[0].evaluate(() => postMessage({ type: "removed", keysChanged: false }));
+  await expect(page.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible();
+  await gone("removed");
+
+  await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `const answers = { init: { locked: { pin: { digits: true } } }, hasAccount: true };
+        onmessage = ({ data: { id, request } }) => postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });`,
+    }),
+  );
+  await page.goto("/");
+  await keep();
+  await page.getByRole("button", { name: "Forgot your PIN?" }).click();
+  await page.getByLabel("Your name here").fill("ada");
+  await page.getByRole("button", { name: "Look for my account" }).click();
+  await page.getByRole("button", { name: "Erase and sign in again" }).click();
+  await gone("erased");
+});

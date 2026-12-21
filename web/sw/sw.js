@@ -206,9 +206,12 @@ function placeOf(id) {
     open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
     open.onerror = () => resolve(null);
     open.onsuccess = () => {
-      const read = open.result.transaction("names").objectStore("names").get(id);
+      const names = open.result.transaction("names");
+      const read = names.objectStore("names").get(id);
       read.onsuccess = () => resolve(read.result ?? null);
       read.onerror = () => resolve(null);
+      // Left open, it would keep an erased device's names from going.
+      names.oncomplete = names.onabort = () => open.result.close();
     };
   });
 }

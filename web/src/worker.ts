@@ -158,6 +158,7 @@ import {
   StaleKey,
   Store,
   WrongUnlock,
+  changePushNames,
   edits,
   socialDefaults,
   upgrade,
@@ -4014,6 +4015,8 @@ async function wake(place: string, k: Keeper, conversation: boolean) {
       notify.tokens[place] ??= made.token;
       void persist();
     }
+    // The account went meanwhile, and what names its places with it.
+    if (!saved) return;
     const token = notify.tokens[place];
     await nameToken(token, place, k, conversation);
     if (!asks || k.session !== session || k.wakeAsked !== level) return;
@@ -4043,28 +4046,7 @@ async function nameToken(token: string, place: string, k: Keeper, conversation: 
   const id = b64(unb64(token).slice(0, 8));
   // While a mute lasts, the service worker shows its pushes without a sound.
   const until = placesNow().get(place)?.until ?? null;
-  await pushNames().then((db) => db.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
-}
-
-/// The service worker's table of token ids (the first 8 bytes of a
-/// token, base64url, as a push names them) to the places they wake.
-function pushNames(): Promise<{ put(v: unknown): Promise<void> }> {
-  return new Promise((resolve, reject) => {
-    const open = indexedDB.open("moose-push", 1);
-    open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
-      const db = open.result;
-      const run = (f: (s: IDBObjectStore) => IDBRequest) =>
-        new Promise<void>((done, fail) => {
-          const tx = db.transaction("names", "readwrite");
-          f(tx.objectStore("names"));
-          tx.oncomplete = () => done();
-          tx.onerror = () => fail(tx.error);
-        });
-      resolve({ put: (v) => run((s) => s.put(v)) });
-    };
-  });
+  await changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
 }
 
 /// Places whose server refused this device's latest wake (an older

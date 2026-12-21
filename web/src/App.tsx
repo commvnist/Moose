@@ -106,7 +106,7 @@ import { MentionOptions } from "./log/writing";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
-import { useNotifications, useOpenedFor } from "./notify";
+import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
 import type {
@@ -215,6 +215,7 @@ export function App() {
   useEffect(() => {
     const stop = client.onScreen(setScreen);
     const stopRemoved = client.onRemoved((keysChanged) => {
+      void clearBrowser();
       setRemoved({ keysChanged });
       setAccount(false);
       setScreen(null);
@@ -732,7 +733,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
               type="button"
               className="danger"
               disabled={busy}
-              onClick={() => void run(() => client.request({ op: "eraseDevice" }).then(() => location.reload()))}
+              onClick={() => void run(() => client.request({ op: "eraseDevice" }).then(clearBrowser).then(() => location.reload()))}
             >
               {busy ? "Erasing…" : "Erase and sign in again"}
             </button>

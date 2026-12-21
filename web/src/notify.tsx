@@ -137,6 +137,18 @@ async function subscribe(client: Client) {
   }
 }
 
+/// Deletes what the page itself keeps in this browser, once this device is
+/// signed out, removed or erased: its settings, which name people and
+/// places, and the push subscription. The worker deletes the rest.
+export async function clearBrowser() {
+  try {
+    localStorage.clear();
+    await unsubscribe();
+  } catch (error) {
+    console.error("moose: not everything this browser kept was cleared:", error);
+  }
+}
+
 /// Ends this browser's push subscription.
 export async function unsubscribe() {
   const registration = await navigator.serviceWorker?.getRegistration("/");

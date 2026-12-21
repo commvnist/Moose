@@ -533,3 +533,30 @@ test("what waits beside the account with no save of it keeps the newest within i
   expect(shown).toEqual([4, 5, 6, 7, 8, 9]);
   expect(errors.filter((e) => e.includes("wait beside the account"))).toHaveLength(1);
 });
+
+test("neither way out of a device leaves the names its notifications show", async ({ tab }) => {
+  for (const way of ["forget", "erase"]) {
+    const page = await tab();
+    const left = await page.evaluate(async (way) => {
+      const { Store } = await import("/src/store.ts" as string);
+      // As the service worker of an earlier release leaves it: open.
+      const held = await new Promise<IDBDatabase>((resolve) => {
+        const asked = indexedDB.open("moose-push", 1);
+        asked.onupgradeneeded = () =>
+          asked.result.createObjectStore("names", { keyPath: "id" }).put({ id: "token", name: "Ana" });
+        asked.onsuccess = () => resolve(asked.result);
+      });
+      await (way === "forget" ? store.forget() : Store.erase());
+      const names = await new Promise((resolve) => {
+        const asked = held.transaction("names").objectStore("names").getAll();
+        asked.onsuccess = () => resolve(asked.result);
+      });
+      held.close();
+      return names;
+    }, way);
+    expect(left, way).toEqual([]);
+    const databases = () => page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name));
+    await expect.poll(databases, way).not.toContain("moose-push");
+    await page.close();
+  }
+});
