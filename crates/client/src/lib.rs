@@ -150,9 +150,10 @@ const MAX_EARLY: usize = 500;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
-/// Why nothing is sent in a restricted channel after a week without a
-/// moderator's attestation.
-const PAUSED: &str = "Sending is paused here until a moderator is online.";
+/// Why nothing is sent in a restricted channel after a week without the
+/// owner's attestation or two other moderators'.
+const PAUSED: &str =
+    "Sending is paused here until the owner or two other moderators have been online.";
 /// What a person is told before a deletion goes signed in.
 const TELLS_SERVER: &str = "Deleting it now tells the server that you wrote it, which it may not know. Delete it again if that's all right.";
 /// What a person is told when a server's community isn't the one their
@@ -516,9 +517,9 @@ pub enum Notice {
     /// the server's is followed.
     Equivocated { identity: PublicKey },
     /// How far moderators' attestations let the log be trusted, when it
-    /// changes: Warn is "This server hasn't shown recent activity from a
-    /// moderator"; Paused also pauses sending in channels @everyone can't
-    /// view.
+    /// changes: Warn is "This server hasn't shown recent activity from the
+    /// owner or two other moderators"; Paused also pauses sending in channels
+    /// @everyone can't view.
     Trust(Trust),
 }
 

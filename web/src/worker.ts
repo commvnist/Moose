@@ -2079,8 +2079,8 @@ function notice(
         event.trust === "fine"
           ? null
           : event.trust === "warn"
-            ? "This server hasn't shown recent activity from a moderator."
-            : "This server hasn't shown activity from a moderator for a week, so sending is paused in private channels until one is online.";
+            ? "This server hasn't shown recent activity from the owner or two other moderators."
+            : "This server hasn't shown activity from the owner or two other moderators for a week, so sending is paused in private channels until they have been online.";
       break;
     case "equivocated": {
       const who = screen.view?.community?.members.find((x) => x.id === event.identity);

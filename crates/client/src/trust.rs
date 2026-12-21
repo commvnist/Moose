@@ -3,8 +3,8 @@
 //! Each member signs, at most hourly while online, an attestation of the
 //! log head it holds; the server keeps each member's latest. A server that
 //! hides a kick from some members must also hide every moderator's
-//! attestation from them, so a member that hears from no moderator for a
-//! day is warned, and after a week sending pauses in channels @everyone
+//! attestation from them, so a member that hears from neither the owner nor
+//! two other moderators for a day is warned, and after a week sending pauses in channels @everyone
 //! can't view, where a hidden kick would let a removed member read.
 
 use std::collections::BTreeMap;
@@ -213,7 +213,7 @@ impl Engine {
         };
         let joined = c.members.get(&self.identity())?.joined_at;
         let heard = self.attestations.heard();
-        let last = moderator_last_seen(c, &self.log, &heard, self.now);
+        let last = moderator_last_seen(c, &self.log, &heard, &self.identity(), self.now);
         Some(gossip::trust(c.kind, self.now, last, joined))
     }
 
@@ -279,7 +279,7 @@ impl Engine {
         }
         let joined = c.members.get(&self.identity())?.joined_at;
         let heard = self.attestations.heard();
-        let since = moderator_last_seen(c, &self.log, &heard, self.now)
+        let since = moderator_last_seen(c, &self.log, &heard, &self.identity(), self.now)
             .unwrap_or(joined)
             .max(joined);
         let change = [WARN_AFTER_SECONDS, PAUSE_AFTER_SECONDS]

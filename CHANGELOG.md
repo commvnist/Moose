@@ -28,6 +28,16 @@ doesn't exist.
 - **A message is shown only from someone who was a member when it was
   sent.** What people who have left wrote while they were here stays.
 
+### Changed
+
+- **Private channels stay open on the word of the owner or two moderators.**
+  Apps warn after a day, and pause sending in private channels after a
+  week, without a sign of the owner or of two other moderators. One
+  moderator was enough before. A moderator's own app doesn't count its
+  own sign: with the owner away for a week, each of only two moderators
+  pauses in private channels. Where fewer than three moderators are
+  active, the owner needs to open the app at least once a week.
+
 ## [0.8.0] - 2026-12-21
 
 This release finishes the change of name: everything that still carried
