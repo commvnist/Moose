@@ -17,8 +17,10 @@
 //! that isn't connected to this process, to that device's home: batched
 //! per home, 100 to a request.
 //!
-//! A device is pushed at most once each 30 seconds; a mention or direct
-//! message after a wake for "all messages" still goes. Pushes are sent
+//! A device is pushed at most once each 30 seconds for one place (a wake
+//! token, or this server's own inbox) and 20 times a minute in all; a
+//! mention or direct message after a wake for "all messages" still goes.
+//! Pushes are sent
 //! from a queue off the request path, accounts in turn and the slow ones
 //! apart ([`crate::turns`]), as wakes are to homes; a full queue drops
 //! them, logged, since a wake is only a hint: the device catches up when
@@ -54,8 +56,12 @@ use crate::limits::Limiter;
 use crate::servers::body_within;
 use crate::{App, random_bytes};
 
-/// The shortest time between two pushes to one device.
+/// The shortest time between two pushes to one device for one place: a
+/// server it gave a wake token, or this one's own. By place, so that none
+/// can keep the others' from going.
 pub const PUSH_EVERY: Duration = Duration::from_secs(30);
+/// The pushes one device gets a minute from all its places, and at once.
+const PUSHES_PER_MINUTE: f64 = 20.0;
 /// One push's whole request: connecting, the answer and its body.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest subscription endpoint taken.
@@ -137,6 +143,10 @@ struct Job {
 /// A stored subscription: its endpoint, browser key and auth secret.
 type StoredSubscription = (String, Vec<u8>, Vec<u8>);
 
+/// A session, by its token's hash, and a place it is pushed for: a wake
+/// token's id, or empty for this server.
+type SessionPlace = (Vec<u8>, Vec<u8>);
+
 /// The home's push sender.
 pub struct Push {
     key: p256::ecdsa::SigningKey,
@@ -148,8 +158,11 @@ pub struct Push {
     /// `Config::push_any_endpoint` (tests).
     client: reqwest::Client,
     any_endpoint: bool,
-    /// When each session was last pushed, and whether that push was urgent.
-    recent: Mutex<HashMap<Vec<u8>, (Instant, bool)>>,
+    /// When each session was last pushed for each place, and whether that
+    /// push was urgent.
+    recent: Mutex<HashMap<SessionPlace, (Instant, bool)>>,
+    /// Each session's pushes, `PUSHES_PER_MINUTE`.
+    by_session: Limiter<Vec<u8>>,
     /// Pushes waiting, each with its account.
     queue: mpsc::Sender<(String, Job)>,
     jobs: Mutex<Option<mpsc::Receiver<(String, Job)>>>,
@@ -239,6 +252,7 @@ impl Push {
             client,
             any_endpoint: config.push_any_endpoint,
             recent: Mutex::new(HashMap::new()),
+            by_session: Limiter::new(PUSHES_PER_MINUTE / 60.0, PUSHES_PER_MINUTE),
             queue,
             jobs: Mutex::new(Some(jobs)),
             wake_limits: Limiter::new(WAKE_PER_SECOND, WAKE_BURST),
@@ -248,14 +262,23 @@ impl Push {
         })
     }
 
-    /// Queues a push to `account`'s `session`'s subscription, unless one went within
-    /// the last 30 seconds (an urgent one after a non-urgent one still
-    /// goes). Never waits.
+    /// Queues a push to `account`'s `session`'s subscription, unless one for
+    /// the same place went within the last 30 seconds (an urgent one after a
+    /// non-urgent one still goes) or the session had its pushes for now.
+    /// Never waits.
     fn wake(&self, account: &str, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
         // One about the account always goes: a message sent just before
         // must not be able to hold it back.
-        if kind != Kind::Account && !fresh(&self.recent, &session, kind) {
-            return;
+        if kind != Kind::Account {
+            // Charged first, so that one it refuses isn't kept as sent.
+            let Ok(charge) = self.by_session.charge(&session, Instant::now()) else {
+                return;
+            };
+            let place = token_id.clone().unwrap_or_default();
+            if !fresh(&self.recent, &(session.clone(), place), kind) {
+                return;
+            }
+            charge.keep();
         }
         let job = Job {
             session,

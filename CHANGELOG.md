@@ -31,6 +31,12 @@ doesn't exist.
 - **One network that keeps guessing your password can no longer keep you
   from signing in with it.** It gets 20 wrong tries an hour on a name.
 
+### Fixed
+
+- **A direct message notifies you though another community did a moment
+  before.** One notification held back those of every other place for 30
+  seconds; now each place waits for its own only.
+
 ## [0.8.0] - 2026-12-21
 
 This release finishes the change of name: everything that still carried

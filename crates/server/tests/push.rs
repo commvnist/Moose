@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -356,6 +357,51 @@ async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
         )
         .await;
     assert_eq!(answer, json!({ "gone": [0] }));
+}
+
+/// One place's wakes keep none of another's from going, and all of them
+/// together push a device 20 times a minute at most.
+#[tokio::test]
+async fn each_place_pushes_on_its_own_and_all_together_20_times_a_minute() {
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let token = session(&server, &Person::new(), "erin").await;
+    let (endpoint, mut pushes) = push_service(201).await;
+    let browser = Browser::new();
+    http.call(
+        reqwest::Method::PUT,
+        "/v1/push/subscription",
+        Some(&token),
+        Some(browser.subscription(&endpoint)),
+    )
+    .await;
+    let mut places = Vec::new();
+    for _ in 0..21 {
+        let (status, made) = http
+            .call(reqwest::Method::POST, "/v1/push/tokens", Some(&token), None)
+            .await;
+        assert_eq!(status, 200);
+        places.push(made);
+    }
+    // Each twice: one dropped as too soon takes none of the 20.
+    let wakes: Vec<Value> = places
+        .iter()
+        .flat_map(|p| [p, p])
+        .map(|p| json!({ "token": p["token"], "kind": "message" }))
+        .collect();
+    let body = json!({ "wakes": wakes });
+    http.call(reqwest::Method::POST, "/v1/push/wake", None, Some(body))
+        .await;
+    // They arrive in any order.
+    let ids = |of: &[Value], key: &str| -> BTreeSet<String> {
+        of.iter().map(|v| v[key].as_str().unwrap().into()).collect()
+    };
+    let mut pushed = Vec::new();
+    for _ in 0..20 {
+        pushed.push(payload(&browser.open(&next(&mut pushes).await.body)));
+    }
+    assert_eq!(ids(&pushed, "t"), ids(&places[..20], "id"));
+    none(&mut pushes).await;
 }
 
 /// A message just before must not hold it back, and the session that made
