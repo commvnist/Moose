@@ -159,7 +159,9 @@ impl Engine {
     }
 
     /// Whether `key` is this member's identity key, or one the log replaced
-    /// by it.
+    /// by it. A rotation into a key the community holds as disputed replaced
+    /// nobody's: the log keeps one that only disputed an identity, and it
+    /// may name this member's key.
     fn is_or_was_mine(&self, mut key: PublicKey) -> bool {
         let me = self.identity();
         for entry in &self.log {
@@ -172,6 +174,10 @@ impl Engine {
                     .and_then(|s| pb::RotationStatement::decode(s.body.as_slice()).ok())
                 && named.old_identity_key == key.to_vec()
                 && let Ok(new) = PublicKey::from_bytes(&named.new_identity_key)
+                && !self
+                    .community
+                    .as_ref()
+                    .is_some_and(|c| c.disputed.contains_key(&new))
             {
                 key = new;
             }
@@ -616,5 +622,61 @@ mod tests {
             e.log = vec![entry(0, Change::Leave(pb::Leave {})), entry(1, change)];
             assert_eq!(e.contested_since(0), listed, "{:?}", e.log[1]);
         }
+    }
+
+    #[test]
+    fn a_rotation_that_only_disputed_an_identity_makes_nobody_else_this_member() {
+        let mut e = engine();
+        let (me, device) = (e.identity(), e.device.device_key());
+        let other = SigningKey::generate();
+        let theirs = sign_document(
+            &other,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("other@home.example").unwrap(),
+                display_name: "Other".into(),
+                devices: vec![issue_device_certificate(&other, device, "Theirs", 1)],
+                revoked: vec![],
+                version: 1,
+            },
+        );
+        // A rotation from the other member's key naming this member's.
+        let statement = pb::RotationStatement {
+            old_identity_key: other.public().to_vec(),
+            new_identity_key: me.to_vec(),
+            ..Default::default()
+        };
+        let rotation = Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(Signed {
+                body: statement.encode_to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
+        e.log = vec![
+            entry(0, rotation),
+            entry(
+                1,
+                Change::UpdateIdentity(pb::UpdateIdentity {
+                    document: Some(theirs),
+                }),
+            ),
+        ];
+        let found = Change::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(e.keys.document.clone()),
+            kind: pb::SpaceKind::Community.into(),
+            ..Default::default()
+        });
+        let mine = SigningKey::from_seed(&e.keys.identity.to_seed());
+        let (mut community, _) = Community::found(&sign_entry(&mine, 0, None, 1, found)).unwrap();
+        // Applied, the rotation made the other member's document this one's.
+        e.community = Some(community.clone());
+        assert!(!e.contested_since(0));
+        // Kept only as a dispute, it made nobody this member.
+        community.disputed.insert(me, 0);
+        e.community = Some(community);
+        assert!(e.contested_since(0));
     }
 }
