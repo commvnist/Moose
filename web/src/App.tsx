@@ -3094,7 +3094,7 @@ function Conversation({
         });
         actions.discard(key);
       } else if (mine) hand(mine);
-      else void client.request({ op: "sendAgain", key, conversation });
+      else void client.request({ op: "sendAgain", key, conversation }).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
     },
     discard: (key) => {
       forget(key);

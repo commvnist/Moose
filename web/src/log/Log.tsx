@@ -120,6 +120,9 @@ export function Log({
     to: -1,
     direction: -1,
     touching: false,
+    /// A press on the list, held: rows stay where they are under it until
+    /// it ends, so that it ends on what it began on.
+    pressed: false,
     resting: 0,
     frame: 0,
     /// When rows were last drawn for the screen's sake.
@@ -186,7 +189,7 @@ export function Log({
       return;
     }
     const view = at.height || 800;
-    if (at.following && !at.goal) {
+    if (at.following && !at.goal && !at.pressed) {
       const total = layout.total();
       at.top = Math.max(0, total + FOOT - view);
     }
@@ -261,10 +264,12 @@ export function Log({
       // first row, is the scroll position moved, by as much as the rows.
       const above = layout.missing().above;
       const wrong = above < 0 || (missing.above === 0 && at.from === 0 && above > 0.5);
-      if (at.following || wrong) {
+      // Under a press the rows stay where they are, as off the end.
+      const following = at.following && !at.pressed;
+      if (following || wrong) {
         const by = layout.drift();
         layout.shift(by);
-        if (!at.following && by !== 0) {
+        if (!following && by !== 0) {
           at.top += by;
           pending = true;
         }
@@ -279,7 +284,10 @@ export function Log({
       const view = at.height;
       const goal = at.goal;
       const row = goal && at.tops.get(goal.key);
-      if (goal && row != null) {
+      if (at.pressed) {
+        // Following the newest row, or a row asked for, waits for the
+        // press to end.
+      } else if (goal && row != null) {
         const height = layout.height(layout.indexOf(goal.key));
         const now = el.scrollTop;
         const under = goal.key === keys.at(-1) ? FOOT : MARGIN;
@@ -471,6 +479,15 @@ export function Log({
       latest.current.place();
       if (!latest.current.covered()) flushSync(draw);
     });
+    const press = (e: PointerEvent) => {
+      if (e.pointerType !== "touch" && e.button === 0) at.pressed = true;
+    };
+    const release = () => {
+      if (!at.pressed) return;
+      at.pressed = false;
+      // After the click this press makes, which lands where it began.
+      setTimeout(() => latest.current.place());
+    };
     const touch = (e: TouchEvent) => {
       at.touching = e.touches.length > 0;
       if (!at.touching) rest();
@@ -483,6 +500,19 @@ export function Log({
     const after = printing(false);
     el.addEventListener("scroll", onScroll, { passive: true });
     el.addEventListener("scrollend", ended);
+    // Ended where no pointerup comes: let go outside the window, a dialog
+    // or another tab in between, the pointer taken elsewhere.
+    const moved = (e: PointerEvent) => {
+      if (e.buttons === 0) release();
+    };
+    const hidden = () => {
+      if (document.visibilityState === "hidden") release();
+    };
+    el.addEventListener("pointerdown", press, true);
+    for (const t of ["pointerup", "pointercancel", "lostpointercapture"] as const) addEventListener(t, release, true);
+    addEventListener("pointermove", moved, true);
+    addEventListener("blur", release);
+    document.addEventListener("visibilitychange", hidden);
     for (const t of ["touchstart", "touchend", "touchcancel"] as const) el.addEventListener(t, touch, { passive: true });
     addEventListener("beforeprint", before);
     addEventListener("afterprint", after);
@@ -491,6 +521,11 @@ export function Log({
     return () => {
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("scrollend", ended);
+      el.removeEventListener("pointerdown", press, true);
+      for (const t of ["pointerup", "pointercancel", "lostpointercapture"] as const) removeEventListener(t, release, true);
+      removeEventListener("pointermove", moved, true);
+      removeEventListener("blur", release);
+      document.removeEventListener("visibilitychange", hidden);
       for (const t of ["touchstart", "touchend", "touchcancel"] as const) el.removeEventListener(t, touch);
       removeEventListener("beforeprint", before);
       removeEventListener("afterprint", after);

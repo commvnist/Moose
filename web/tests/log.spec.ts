@@ -279,6 +279,36 @@ test("a message that won't go keeps its words while looking elsewhere, and goes 
   await expect(row).toHaveCount(1);
 });
 
+test("a press on a message ends on what it began on while a newer one comes, and the list follows after", async ({ page }) => {
+  await open(page);
+  await tell(page, (fake) => fake.arrive({ reaction: { target: 100000, emoji: "🎉", remove: false }, targetRef: "ref100000" }));
+  const chip = page.locator('[data-message="100000"] .reaction');
+  await expect(chip).toBeInViewport({ ratio: 1 });
+  await settled(page);
+  const box = (await chip.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await tell(page, (fake) => fake.arrive({ text: "came during the press" }));
+  await expect(page.locator(".message", { hasText: "came during the press" })).toHaveCount(1);
+  await settled(page);
+  await page.mouse.up();
+  // Pressed, it is now this person's reaction too.
+  await expect(chip).toContainText("2");
+  await expect(page.locator(".message", { hasText: "came during the press" })).toBeInViewport({ ratio: 1 });
+});
+
+test("a press that ends where the page doesn't hear it leaves the list following the newest", async ({ page }) => {
+  await open(page);
+  const last = page.getByRole("log", { name: "Messages in general" }).locator(".message").last();
+  const box = (await last.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  // Let go in another window: this one only loses focus.
+  await page.evaluate(() => dispatchEvent(new Event("blur")));
+  await tell(page, (fake) => fake.arrive({ text: "came after the press" }));
+  await expect(page.locator(".message", { hasText: "came after the press" })).toBeInViewport({ ratio: 1 });
+});
+
 test("the messages are one stop of the Tab key, and the arrows go from one to the next", async ({ page }) => {
   await open(page);
   const log = page.getByRole("log", { name: "Messages in general" });

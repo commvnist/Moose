@@ -5046,6 +5046,7 @@ impl Engine {
             self.offered_lost_branch(side);
         }
         self.signed_in = true;
+        self.sealing_reached();
         self.compare_heads(ready.head.as_ref());
         self.packages_held = (ready.last_resort_held, ready.key_packages_held);
         // Sent on the last connection, they may have been stored.
