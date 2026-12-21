@@ -24,7 +24,7 @@ globalThis.WebSocket = class {
   static OPEN = 1;
   readyState = 0;
   constructor(url) { this.host = new URL(url).host; sockets.push(this); }
-  send() {}
+  send(frame) { (this.sent ??= []).push(new TextDecoder().decode(frame)); }
   close() { this.closed = true; }
 };
 `;
@@ -1046,4 +1046,25 @@ test("a community whose server is back before a copy is found goes on there", as
   // The next time it is away, a copy is looked for as at first.
   await lost();
   await expect.poll(() => connections(app, COPY), { timeout: 15_000 }).toBe(2);
+});
+
+/// A conversation another server hosts, which the home relays.
+const FAR = "far.example/7";
+/// The app with `FAR` open, relayed, and what it sends its home from then on.
+async function relayed(context: BrowserContext) {
+  await device(context, false, {
+    spaces: { [FAR]: { snapshot: snapshotOf("7"), intent: null, invites: [], replica: { host: HOME, space: "5" } } },
+  });
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: false }] });
+  await app.worker.evaluate(() => (globalThis as any).sockets.forEach((s: any) => (s.readyState = 1)));
+  const sent = () => app.worker.evaluate((home) => (globalThis as any).sockets.findLast((s: any) => s.host === home).sent ?? [], HOME);
+  return { app, sent };
+}
+
+test("a call in a conversation relayed through the home goes over the home's connection", async ({ context }) => {
+  const { app, sent } = await relayed(context);
+  await ask(app, { op: "joinCall", where: FAR, channel: 1 });
+  await ask(app, { op: "leaveCall", where: FAR, channel: 1 });
+  await expect.poll(sent).toEqual(['{"joins":"7"}', '{"leaves":"7"}']);
 });

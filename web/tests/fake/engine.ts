@@ -32,6 +32,8 @@ class Engine {
   fresh: Uint8Array[] = [];
   keep = "nothing";
   broken = false;
+  /// What it is to send the server, besides texts.
+  out: Uint8Array[] = [];
 
   constructor(readonly space: string) {}
 
@@ -69,6 +71,13 @@ class Engine {
   open_space() {}
   tick() {}
   read_at() {}
+  relay_through() {}
+  join_call() {
+    this.out.push(bytes({ joins: this.space }));
+  }
+  leave_call() {
+    this.out.push(bytes({ leaves: this.space }));
+  }
   ask_replica() {}
   /// It knows no one, so no one mentions its person.
   mentions_me() {
@@ -118,7 +127,7 @@ class Engine {
     this.keep = "soon";
   }
   take() {
-    const taken = { frames: [], sealed: [], events: JSON.stringify(this.events), keep: this.keep, queued: this.fresh, logMoved: false };
+    const taken = { frames: this.out.splice(0), sealed: [], events: JSON.stringify(this.events), keep: this.keep, queued: this.fresh, logMoved: false };
     [this.events, this.fresh, this.keep] = [[], [], "nothing"];
     return taken;
   }

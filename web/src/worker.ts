@@ -10508,29 +10508,27 @@ async function serve(request: Request): Promise<unknown> {
       // Measured before the session is read, since measuring takes round
       // trips.
       const via = request.op === "joinCall" ? await chooseCallServer(request.where, request.channel) : "";
-      const c = conns.get(request.where);
-      const s = c ? null : findSpace(request.where);
-      const session = c ? engineOf(c) : s?.session;
-      if (!session) throw new Problem("Not connected yet. Try again in a moment.");
-      if (request.op === "joinCall") session.join_call(request.channel, via, Date.now());
-      else if (request.op === "callRoom") session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
-      else session.leave_call(request.channel, Date.now());
-      if (c) flush(c);
-      else if (s) afterSpace(spaceConn(hostOf(request.where))!, s);
+      const at = sessionOf(request.where);
+      if (!at) throw new Problem("Not connected yet. Try again in a moment.");
+      if (request.op === "joinCall") at.session.join_call(request.channel, via, Date.now());
+      else if (request.op === "callRoom") at.session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
+      else at.session.leave_call(request.channel, Date.now());
+      at.flush();
       return null;
     }
     case "callNote": {
       const s = findSpace(request.where);
-      if (!s?.session) throw new Problem("Not connected yet. Try again in a moment.");
+      const c = s && connOf(s);
+      if (!s?.session || !c) throw new Problem("Not connected yet. Try again in a moment.");
       // As for any message: nothing goes to someone whose keys changed
       // until that is acknowledged.
       if (keyChangeIn(request.where)?.hold) return null;
       // A decline is for the call that rings now: one sent once the
       // connection is back could end another.
-      if (request.note === "declined" && connOf(s)?.screen.connection !== "online") return null;
+      if (request.note === "declined" && c.screen.connection !== "online") return null;
       const text = NOTE_WORDS[request.note][0];
       s.session.send_content(request.channel, JSON.stringify({ kind: "text", text, attachments: [], emoji: [], previews: [], call: request.note }), Date.now());
-      afterSpace(spaceConn(hostOf(request.where))!, s);
+      afterSpace(c, s);
       push();
       return null;
     }

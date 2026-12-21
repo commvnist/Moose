@@ -108,6 +108,10 @@ export const RING_MS = 60_000;
 const ANSWER_MS = 15_000;
 /// How often the caller looks again whether someone on their way in is in.
 const ARRIVE_MS = 1_000;
+/// How long the server has to answer a join with a way into the call:
+/// longer than choosing a call server and asking a second one take. From
+/// there LiveKit keeps limits of its own.
+const JOIN_ANSWER_MS = 30_000;
 
 /// From when `token` is valid (Unix ms): a minute before the server made
 /// it, by the server's clock, which this device's may not agree with.
@@ -122,6 +126,7 @@ function validFrom(token: string): number {
 
 /// Why a call ended that the app couldn't keep or get back.
 const LOST = "The connection to the call server was lost.";
+const UNANSWERED = "The server didn't answer. Check your connection, then try again.";
 const UNREACHED = "The call server can't be reached. Check your connection, then try again.";
 
 type LiveKit = typeof import("livekit-client");
@@ -262,6 +267,8 @@ interface Live {
   /// for it.
   ringsUntil: number;
   ringTimer: ReturnType<typeof setTimeout> | null;
+  /// Ends a join the server hasn't answered in time.
+  answerTimer: ReturnType<typeof setTimeout> | null;
   /// About when this device first joined, by the server's clock (Unix ms):
   /// a decline sent before is another call's.
   since: number | null;
@@ -491,6 +498,7 @@ export class Calls {
       noticeTimer: null,
       ringsUntil: rejoin?.ringsUntil ?? Infinity,
       ringTimer: null,
+      answerTimer: null,
       since: rejoin?.since ?? null,
       met: new Set(),
     };
@@ -506,6 +514,9 @@ export class Calls {
         return;
       }
     }
+    live.answerTimer = setTimeout(() => {
+      if (this.live === live) void this.failed(live, UNANSWERED);
+    }, JOIN_ANSWER_MS);
     try {
       await this.client.request({ op: "joinCall", where, channel });
     } catch (e) {
@@ -926,6 +937,7 @@ export class Calls {
     if (live.releaseTimer) clearTimeout(live.releaseTimer);
     if (live.noticeTimer) clearTimeout(live.noticeTimer);
     if (live.ringTimer) clearTimeout(live.ringTimer);
+    if (live.answerTimer) clearTimeout(live.answerTimer);
     for (const { playback } of live.meters.values()) playback.stop();
     for (const { element } of live.screenSounds.values()) element.remove();
     this.stopOwnLevel(live);
@@ -938,6 +950,7 @@ export class Calls {
     if (!live || live.state.where !== where || live.state.channel !== event.channel) return;
     switch (event.type) {
       case "callToken":
+        if (live.answerTimer) clearTimeout(live.answerTimer);
         await this.connect(live, event.url, event.token);
         break;
       case "callKeys":

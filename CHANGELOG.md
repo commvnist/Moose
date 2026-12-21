@@ -8,6 +8,14 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Calls work again in conversations hosted on another server** when your
+  own server passes them on, which it does for most. Joining stayed on
+  "Connecting…", and leaving and missed calls weren't told either.
+- A call the server doesn't answer ends after 30 seconds and says so,
+  instead of staying on "Connecting…".
+
 ## [0.8.0] - 2026-12-21
 
 This release finishes the change of name: everything that still carried

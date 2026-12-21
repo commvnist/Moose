@@ -317,3 +317,12 @@ test("joining again says who is heard, and calls those who have left", async ({ 
   await page.clock.runFor(80_000);
   await expect(app.bar).toContainText("Ana didn't answer");
 });
+
+test("a join the server never answers ends and says so", async ({ page }) => {
+  const app = await open(page);
+  await app.call();
+  await expect.poll(async () => (await app.asked("joinCall")).length).toBe(1);
+  await page.clock.runFor(30_000);
+  await expect(app.bar).toContainText("The server didn't answer.");
+  expect(await app.asked("leaveCall")).toHaveLength(1);
+});
