@@ -8,10 +8,10 @@ import { autostartEntry, refreshedEntry } from "../src/login.js";
 const exec = (/** @type {string} */ program) => autostartEntry(program)?.match(/^Exec=(.*)$/m)?.[1];
 
 test("the app's path is quoted so the session runs exactly that program", () => {
-  assert.equal(exec("/opt/ComVOIP/comvoip"), '"/opt/ComVOIP/comvoip" --hidden');
-  assert.equal(exec("/home/a/My Apps/ComVOIP.AppImage"), '"/home/a/My Apps/ComVOIP.AppImage" --hidden');
+  assert.equal(exec("/opt/Moose/moose"), '"/opt/Moose/moose" --hidden');
+  assert.equal(exec("/home/a/My Apps/Moose.AppImage"), '"/home/a/My Apps/Moose.AppImage" --hidden');
   // `"` `$` and `\` are escaped, then `\` doubled; `%` is doubled.
-  assert.equal(exec('/home/a/x"$y\\z%u/ComVOIP'), '"/home/a/x\\\\"\\\\$y\\\\\\\\z%%u/ComVOIP" --hidden');
+  assert.equal(exec('/home/a/x"$y\\z%u/Moose'), '"/home/a/x\\\\"\\\\$y\\\\\\\\z%%u/Moose" --hidden');
 });
 
 test("a path an entry can't hold gives no entry", () => {

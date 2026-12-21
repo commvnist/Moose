@@ -1,6 +1,6 @@
 [package]
 name = "moose-client"
-description = "The ComVOIP client engine: one community connection's protocol, run by the web app's worker and by tests"
+description = "The Moose client engine: one community connection's protocol, run by the web app's worker and by tests"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

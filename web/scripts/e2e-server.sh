@@ -6,7 +6,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 : "${MOOSE_TEST_DATABASE_URL:?set it to a PostgreSQL URL the tests may create databases on}"
-db="${E2E_DB:-comvoip_e2e}"
+db="${E2E_DB:-moose_e2e}"
 psql -q "$MOOSE_TEST_DATABASE_URL" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db"
 base="${MOOSE_TEST_DATABASE_URL%/*}"
 export MOOSE_DATABASE_URL="$base/$db"
@@ -16,9 +16,9 @@ export MOOSE_WEB_ORIGIN="http://$MOOSE_DOMAIN:${E2E_PORT:-8091}"
 # The built app and files, each in a fresh folder per server: a test that
 # changes the app's files on disk, as a release does, changes only its own
 # server's copy, never web/dist that other runs serve.
-export MOOSE_WEB_DIR="${TMPDIR:-/tmp}/comvoip_e2e_web_$db"
+export MOOSE_WEB_DIR="${TMPDIR:-/tmp}/moose_e2e_web_$db"
 rm -rf "$MOOSE_WEB_DIR" && cp -R web/dist "$MOOSE_WEB_DIR"
-export MOOSE_MEDIA_DIR="${TMPDIR:-/tmp}/comvoip_e2e_media_$db"
+export MOOSE_MEDIA_DIR="${TMPDIR:-/tmp}/moose_e2e_media_$db"
 rm -rf "$MOOSE_MEDIA_DIR" && mkdir -p "$MOOSE_MEDIA_DIR"
 if [ -n "${E2E_LIVEKIT_PORT:-}" ]; then
   # Calls through the LiveKit that scripts/e2e-livekit.sh starts.

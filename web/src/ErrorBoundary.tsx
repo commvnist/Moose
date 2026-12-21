@@ -20,7 +20,7 @@ export class ErrorBoundary extends Component<
   }
 
   override componentDidCatch(error: unknown, info: ErrorInfo) {
-    console.error(`comvoip: ${this.props.what} couldn't be shown:`, error, info.componentStack);
+    console.error(`moose: ${this.props.what} couldn't be shown:`, error, info.componentStack);
   }
 
   override render() {

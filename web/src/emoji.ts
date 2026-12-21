@@ -23,7 +23,7 @@ export const recent = () => last;
 
 export function used(emoji: string) {
   last = [emoji, ...last.filter((e) => e !== emoji)].slice(0, LAST);
-  client.request({ op: "keepEmoji", used: last }).catch((e: unknown) => console.error("comvoip: the emoji used weren't kept:", e));
+  client.request({ op: "keepEmoji", used: last }).catch((e: unknown) => console.error("moose: the emoji used weren't kept:", e));
 }
 
 /// The largest image a custom emoji may have, in bytes

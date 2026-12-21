@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs ComVOIP on this machine as a self-hoster would, from this
+# Installs Moose on this machine as a self-hoster would, from this
 # checkout, and removes it again. Needs root (Docker, /etc/hosts) and
 # free ports 80, 443, 7881 and UDP 7882.
 #

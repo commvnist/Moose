@@ -51,7 +51,7 @@ pub struct TestServer {
 /// folder.
 pub fn media_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "comvoip_media_{:016x}",
+        "moose_media_{:016x}",
         u64::from_le_bytes(moose_server::random_bytes())
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -72,7 +72,7 @@ pub async fn empty_database() -> String {
         .await
         .expect("connect to the test database server");
     let name = format!(
-        "comvoip_test_{:016x}",
+        "moose_test_{:016x}",
         u64::from_le_bytes(moose_server::random_bytes())
     );
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))

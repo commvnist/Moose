@@ -1,4 +1,4 @@
-//! moosed: the ComVOIP server.
+//! moosed: the Moose server.
 //!
 //! Every server runs the same binary. It hosts one community, whose signed
 //! log it checks with the shared core before storing, the conversations

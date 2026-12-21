@@ -577,7 +577,7 @@ mod tests {
             ("MOOSE_DATABASE_URL", "postgres://x"),
             ("MOOSE_LIVEKIT_URL", "wss://a.example/livekit"),
             ("MOOSE_LIVEKIT_API_URL", "http://livekit:7880/"),
-            ("MOOSE_LIVEKIT_API_KEY", "comvoip"),
+            ("MOOSE_LIVEKIT_API_KEY", "moose"),
             (
                 "MOOSE_LIVEKIT_API_SECRET",
                 "0123456789abcdef0123456789abcdef",

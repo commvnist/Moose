@@ -1,4 +1,4 @@
-# The ComVOIP stack: the server, its database, Valkey (which the server's
+# The Moose stack: the server, its database, Valkey (which the server's
 # processes and LiveKit share), LiveKit for calls, and Caddy for HTTPS.
 # install.sh writes .env beside this file; see it for the settings.
 #

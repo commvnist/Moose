@@ -88,7 +88,7 @@ impl LiveKit {
             .expect("deploy/livekit.yaml sets a log level")
             .trim()
             .to_string();
-        let dir = std::env::temp_dir().join(format!("comvoip-livekit-{port}"));
+        let dir = std::env::temp_dir().join(format!("moose-livekit-{port}"));
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("livekit.yaml");
         std::fs::write(

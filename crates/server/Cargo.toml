@@ -1,6 +1,6 @@
 [package]
 name = "moose-server"
-description = "moosed: the ComVOIP server (gateway, identities, community log)"
+description = "moosed: the Moose server (gateway, identities, community log)"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

@@ -18,7 +18,7 @@ watchConsole();
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
-const DB = process.env.E2E_DB ?? "comvoip_e2e";
+const DB = process.env.E2E_DB ?? "moose_e2e";
 
 /// A browser profile with a platform passkey authenticator, with or
 /// without the PRF extension.
@@ -699,7 +699,7 @@ function freshDatabase(db: string) {
 
 /// A folder for the files of the server on `db`, kept across its restarts.
 function mediaDir(db: string): string {
-  const dir = `${tmpdir()}/comvoip_e2e_media_${db}`;
+  const dir = `${tmpdir()}/moose_e2e_media_${db}`;
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -3861,7 +3861,7 @@ test.describe.serial("a community from its setup link", () => {
     // reaches the opens that fall back to the kept page.
     await context.route(isPage, async (route) => {
       const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
-      const html = (await response.text()).replace("<head>", '<head><meta name="comvoip-test-page" content="changed">');
+      const html = (await response.text()).replace("<head>", '<head><meta name="moose-test-page" content="changed">');
       await route.fulfill({ response, body: html });
     });
     await page.reload();
@@ -3872,7 +3872,7 @@ test.describe.serial("a community from its setup link", () => {
       .poll(
         async () => {
           await page.reload();
-          return await page.locator('meta[name="comvoip-test-page"]').count();
+          return await page.locator('meta[name="moose-test-page"]').count();
         },
         { timeout: 15_000 },
       )
@@ -3888,7 +3888,7 @@ test.describe.serial("a community from its setup link", () => {
     // files change on disk as a release changes them: a new name for the
     // page's script. They are this server's own copy of the app
     // (scripts/e2e-server.sh), which no other run serves.
-    const dist = pathToFileURL(`${tmpdir()}/comvoip_e2e_web_${DB}_b/`);
+    const dist = pathToFileURL(`${tmpdir()}/moose_e2e_web_${DB}_b/`);
     const workerFile = new URL("sw.js", dist);
     const builtWorker = readFileSync(workerFile);
     const released = builtWorker.toString("utf8");
@@ -3915,13 +3915,13 @@ test.describe.serial("a community from its setup link", () => {
         const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
         const html = (await response.text())
           .replace(`/${script}`, `/${next}`)
-          .replace("<head>", '<head><meta name="comvoip-test-release" content="next">');
+          .replace("<head>", '<head><meta name="moose-test-release" content="next">');
         await route.fulfill({ response, body: html });
       };
       await context.route(isPage, nextPage);
       await page.reload();
       await expect(club).toBeVisible({ timeout: 30_000 });
-      await expect(page.locator('meta[name="comvoip-test-release"]')).toHaveCount(1);
+      await expect(page.locator('meta[name="moose-test-release"]')).toHaveCount(1);
       // Its worker isn't in place yet, so with no network the page kept is
       // the one this release's worker installed with, whose files it keeps.
       // (The route goes first: its answers would reach the page offline.)
@@ -3929,7 +3929,7 @@ test.describe.serial("a community from its setup link", () => {
       await context.setOffline(true);
       await page.reload();
       await expect(club).toBeVisible({ timeout: 30_000 });
-      await expect(page.locator('meta[name="comvoip-test-release"]')).toHaveCount(0);
+      await expect(page.locator('meta[name="moose-test-release"]')).toHaveCount(0);
       await context.setOffline(false);
       await page.reload();
       await expect(club).toBeVisible({ timeout: 30_000 });
@@ -4872,7 +4872,7 @@ test("a community moves to a server keeping its copy, its members follow it, and
 }) => {
   test.setTimeout(300_000);
   // The app as built to write a community's copies and moves.
-  const dist = `${tmpdir()}/comvoip_e2e_dist_community_copies`;
+  const dist = `${tmpdir()}/moose_e2e_dist_community_copies`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
     env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
     stdio: "ignore",
@@ -5026,7 +5026,7 @@ test("a member reads a community from its network's copy while its server is sto
   // The app as built to write a community's copies and moves, for its
   // founder; its members' homes serve the app as released, which reads
   // copies and follows moves.
-  const dist = `${tmpdir()}/comvoip_e2e_dist_community_reads`;
+  const dist = `${tmpdir()}/moose_e2e_dist_community_reads`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
     env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
     stdio: "ignore",
@@ -5243,7 +5243,7 @@ test("an admin's app fails a community over to its network's copy while its serv
 }) => {
   test.setTimeout(420_000);
   // Every app as built to write a community's copies and failovers.
-  const dist = `${tmpdir()}/comvoip_e2e_dist_community_failover`;
+  const dist = `${tmpdir()}/moose_e2e_dist_community_failover`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
     env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
     stdio: "ignore",

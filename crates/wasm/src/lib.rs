@@ -1,4 +1,4 @@
-//! The ComVOIP core and client engine as a WebAssembly module, for the web
+//! The Moose core and client engine as a WebAssembly module, for the web
 //! app's worker.
 //!
 //! Build: `cargo build -p moose-wasm --release --target

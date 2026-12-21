@@ -1,4 +1,4 @@
-# HTTPS for the ComVOIP server. Caddy obtains and renews the certificate
+# HTTPS for the Moose server. Caddy obtains and renews the certificate
 # for MOOSE_DOMAIN itself. MOOSE_TLS=internal uses Caddy's own CA
 # instead, for tests without public DNS.
 

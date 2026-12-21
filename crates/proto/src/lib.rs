@@ -1,4 +1,4 @@
-//! Generated Protocol Buffers types for ComVOIP's `moose.v1` package.
+//! Generated Protocol Buffers types for Moose's `moose.v1` package.
 
 pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/moose.v1.rs"));

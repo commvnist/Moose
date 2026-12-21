@@ -1,4 +1,4 @@
-//! The ComVOIP client engine: one device's connection to one community
+//! The Moose client engine: one device's connection to one community
 //! server, without any I/O of its own.
 //!
 //! The caller opens a WebSocket to `wss://{server}/v1/gateway`, passes each

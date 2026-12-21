@@ -1,15 +1,10 @@
-// Pins the strings that carry the product's first name for good. The name
-// people read may change; these may not, because something outlives them:
-// signatures already made, keys derived from them, data under them, or an
-// older version at the other end. Part of `npm run check`.
-//
-// The old name is put together here from two halves, so a search-and-replace
-// over the repository changes the sources and leaves this list as it is.
+// Pins the strings that may not change by accident, because something
+// outlives them: signatures already made, keys derived from them, data
+// under them, or another version at the other end. Changing one is a
+// breaking change, made here on purpose. Part of `npm run check`.
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const N = ["com", "voip"].join("");
-const M = ["Com", "VOIP"].join("");
 const ID = "io.github.commvnist.moose";
 const JAVA = "android/native/app/src/main/java/io/github/commvnist/moose";
 const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));

@@ -1,6 +1,6 @@
 [package]
 name = "moose-core"
-description = "ComVOIP shared core: identity, community log, permissions and encryption, used by the server and every client"
+description = "Moose shared core: identity, community log, permissions and encryption, used by the server and every client"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

@@ -10,7 +10,7 @@ import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
-const DB = process.env.E2E_DB ?? "comvoip_desktop";
+const DB = process.env.E2E_DB ?? "moose_desktop";
 /// The entry script of the app's own build; the server's website build has another.
 const PACKAGED_ENTRY = readFileSync(path.resolve(import.meta.dirname, "../web/index.html"), "utf8").match(
   /<script type="module"[^>]* src="([^"]+)"/,
@@ -88,7 +88,7 @@ async function send(page: Page, text: string) {
 }
 
 test.describe.serial("the desktop app", () => {
-  const ownerHome = mkdtempSync(path.join(tmpdir(), "comvoip-owner-"));
+  const ownerHome = mkdtempSync(path.join(tmpdir(), "moose-owner-"));
   let owner: { app: ElectronApplication; page: Page };
   let erin: { app: ElectronApplication; page: Page };
   let invite: string;
@@ -202,7 +202,7 @@ test.describe.serial("the desktop app", () => {
   });
 
   test("a second person joins from the invite link and they chat", async () => {
-    erin = await launch(mkdtempSync(path.join(tmpdir(), "comvoip-erin-")));
+    erin = await launch(mkdtempSync(path.join(tmpdir(), "moose-erin-")));
     const { page } = erin;
     await page.getByLabel("Invite or setup link").fill(invite);
     await page.getByRole("button", { name: "Continue" }).click();
@@ -242,7 +242,7 @@ test.describe.serial("the desktop app", () => {
     await expect(owner.page.getByText("Ready")).toBeVisible({ timeout: 30_000 });
     await send(owner.page, "minutes attached");
 
-    const target = path.join(mkdtempSync(path.join(tmpdir(), "comvoip-save-")), "picked.pdf");
+    const target = path.join(mkdtempSync(path.join(tmpdir(), "moose-save-")), "picked.pdf");
     // The save dialog answers with the place the person picked, and says
     // what it offered.
     await erin.app.evaluate(({ dialog }, picked) => {

@@ -49,7 +49,7 @@ impl LiveKit {
             .await
             .unwrap();
         let valkey = valkey.trim_start_matches("redis://").trim_end_matches('/');
-        let config = std::env::temp_dir().join(format!("comvoip-crashed-{port}.yaml"));
+        let config = std::env::temp_dir().join(format!("moose-crashed-{port}.yaml"));
         std::fs::write(
             &config,
             format!(

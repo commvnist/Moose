@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# The ComVOIP server image. Build from the repository root:
+# The Moose server image. Build from the repository root:
 #   docker build -f deploy/Dockerfile -t moose .
 # Behind a TLS-intercepting proxy, pass its CA bundle:
 #   docker build --secret id=cacert,src=/path/to/ca.pem -f deploy/Dockerfile .

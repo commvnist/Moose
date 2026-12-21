@@ -66,7 +66,7 @@ export default defineConfig({
       timeout: 60_000,
     },
     {
-      command: `E2E_DOMAIN=${DOMAIN_B} E2E_PORT=${PORT_B} E2E_DB=\${E2E_DB:-comvoip_e2e}_b sh scripts/e2e-server.sh`,
+      command: `E2E_DOMAIN=${DOMAIN_B} E2E_PORT=${PORT_B} E2E_DB=\${E2E_DB:-moose_e2e}_b sh scripts/e2e-server.sh`,
       url: `http://127.0.0.1:${PORT_B}/healthz`,
       reuseExistingServer: false,
       stdout: "pipe",

@@ -50,7 +50,7 @@ export class VaultSync<Item extends string> {
   sync(item: Item, read?: VaultItem | null): Promise<boolean> {
     const done = this.idle.then(async () => {
       const synced = await this.once(item, read).catch((error: unknown) => {
-        console.warn(`comvoip: ${item} didn't sync:`, error);
+        console.warn(`moose: ${item} didn't sync:`, error);
         return false;
       });
       // What changed here may be missing there, whatever its version says.

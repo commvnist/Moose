@@ -2,7 +2,7 @@
 //!
 //! Set MOOSE_TEST_DATABASE_URL to a server URL whose user may create
 //! databases (`eval "$(scripts/test-db.sh)"` starts one). Each test makes
-//! its own `comvoip_test_*` database and leaves it in place; drop those
+//! its own `moose_test_*` database and leaves it in place; drop those
 //! databases when done.
 
 mod common;

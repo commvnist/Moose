@@ -15,7 +15,7 @@ export default defineConfig({
   reporter: "list",
   webServer: [
     {
-      command: `E2E_PORT=${PORT} E2E_DB=\${E2E_DB:-comvoip_desktop} sh ../web/scripts/e2e-server.sh`,
+      command: `E2E_PORT=${PORT} E2E_DB=\${E2E_DB:-moose_desktop} sh ../web/scripts/e2e-server.sh`,
       url: `http://localhost:${PORT}/healthz`,
       reuseExistingServer: false,
       stdout: "pipe",
@@ -23,7 +23,7 @@ export default defineConfig({
       timeout: 60_000,
     },
     {
-      command: `E2E_DOMAIN=${DOMAIN_B} E2E_PORT=${PORT_B} E2E_DB=\${E2E_DB:-comvoip_desktop}_b sh ../web/scripts/e2e-server.sh`,
+      command: `E2E_DOMAIN=${DOMAIN_B} E2E_PORT=${PORT_B} E2E_DB=\${E2E_DB:-moose_desktop}_b sh ../web/scripts/e2e-server.sh`,
       url: `http://127.0.0.1:${PORT_B}/healthz`,
       reuseExistingServer: false,
       stdout: "pipe",

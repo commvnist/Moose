@@ -1,4 +1,4 @@
-# Keys that sign ComVOIP releases, in OpenSSH's allowed_signers format:
+# Keys that sign Moose releases, in OpenSSH's allowed_signers format:
 # SHA256SUMS (namespace moose-release) and release tags (namespace git).
 # See docs/releases.md. Fingerprint SHA256:blufHr6yakG/d4hx4Br9Owxyy/V1AeBowZDwusGF5FA
 releases@moose namespaces="git,moose-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGBIDIYmHJr6/u5jqLl2088+2pYm6F8jYU7GSl2kV5+f Moose releases

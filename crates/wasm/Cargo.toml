@@ -1,6 +1,6 @@
 [package]
 name = "moose-wasm"
-description = "The ComVOIP core and client engine compiled to WebAssembly for the web app's worker"
+description = "The Moose core and client engine compiled to WebAssembly for the web app's worker"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

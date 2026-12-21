@@ -9,11 +9,11 @@ rtc:
   # Every call's media on one UDP port.
   udp_port: 7882
   use_external_ip: false
-# Shared with the ComVOIP server's processes; LiveKit keeps its room
+# Shared with the Moose server's processes; LiveKit keeps its room
 # routing here.
 redis:
   address: valkey:6379
-# Tells the ComVOIP server who joins and leaves each call, signed with the
+# Tells the Moose server who joins and leaves each call, signed with the
 # API key; the server reads the room again from LiveKit itself. The key's
 # name, unlike its secret, isn't secret.
 webhook:
