@@ -23,9 +23,9 @@ and File lists every server the app holds an account on, to switch between
 them. Web links open in the browser.
 
 Links of the form `moose://chat.example/invite#…` (or `…/claim#…`)
-open the app at that invite or setup link, as do those with the older
-`comvoip://`: the app registers both schemes with the system when
-installed, and takes only invite and setup links that way
+open the app at that invite or setup link: the app registers the scheme
+with the system when installed, and takes only invite and setup links
+that way
 (`src/setup/routes.js` `linkFromAppLink`). Over a page of the app, such
 as a call, it asks before leaving it.
 
@@ -81,7 +81,7 @@ website's, so a copied folder opens nothing without it.
 ### Passkeys
 
 The app signs in with a password (OPAQUE: the server never learns it). It
-is built with `VITE_COMVOIP_PACKAGED=1`, which keeps the web app from
+is built with `VITE_MOOSE_PACKAGED=1`, which keeps the web app from
 offering passkeys. On macOS, system passkeys need each server's domain
 named in the signed app (Apple's associated domains), which a self-hosted
 server can't be; on Linux Electron has no passkey support; on Windows,
@@ -113,8 +113,8 @@ folder with people's data, and the keychain entry, after that
 ## Tests
 
 ```sh
-cargo build -p comvoip-server
-COMVOIP_TEST_DATABASE_URL=postgres://… npm test
+cargo build -p moose-server
+MOOSE_TEST_DATABASE_URL=postgres://… npm test
 ```
 
 `npm test` checks which addresses run as the app, then drives the app with

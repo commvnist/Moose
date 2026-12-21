@@ -27,7 +27,7 @@ test("the noise filter removes steady noise and keeps a voice", async ({ page })
       buffer.getChannelData(0).forEach((_, i, data) => (data[i] = sound(i)));
       const source = context.createBufferSource();
       source.buffer = buffer;
-      const filter = new AudioWorkletNode(context, "comvoip-denoise", {
+      const filter = new AudioWorkletNode(context, "moose-denoise", {
         channelCount: 1,
         channelCountMode: "explicit",
         outputChannelCount: [1],
@@ -71,7 +71,7 @@ test("once the noise filter's output starts, it never drops a stretch of samples
     });
     const source = context.createBufferSource();
     source.buffer = buffer;
-    const filter = new AudioWorkletNode(context, "comvoip-denoise", {
+    const filter = new AudioWorkletNode(context, "moose-denoise", {
       channelCount: 1,
       channelCountMode: "explicit",
       outputChannelCount: [1],

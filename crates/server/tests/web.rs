@@ -1,7 +1,7 @@
 //! The web app's files: served at its pages, with headers that keep the
 //! page's code to the server's own files.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as for the gateway tests.
+//! Set MOOSE_TEST_DATABASE_URL as for the gateway tests.
 
 mod common;
 
@@ -10,7 +10,7 @@ use common::*;
 /// A folder holding a stand-in for the built app.
 fn built_app() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "comvoip-web-{}",
+        "moose-web-{}",
         rand_core::RngCore::next_u64(&mut rand_core::OsRng)
     ));
     std::fs::create_dir_all(dir.join("assets")).unwrap();
@@ -154,7 +154,7 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
 #[tokio::test]
 async fn without_a_built_app_only_the_api_is_served() {
     let server = TestServer::start_configured(fresh_database().await, |c| {
-        c.web_dir = std::env::temp_dir().join("comvoip-web-absent")
+        c.web_dir = std::env::temp_dir().join("moose-web-absent")
     })
     .await;
     assert_eq!(get(&server, "/").await.status(), 404);

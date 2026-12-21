@@ -10,7 +10,7 @@ import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
-const DB = process.env.E2E_DB ?? "comvoip_desktop";
+const DB = process.env.E2E_DB ?? "moose_desktop";
 /// The entry script of the app's own build; the server's website build has another.
 const PACKAGED_ENTRY = readFileSync(path.resolve(import.meta.dirname, "../web/index.html"), "utf8").match(
   /<script type="module"[^>]* src="([^"]+)"/,
@@ -53,11 +53,11 @@ function opened(app: ElectronApplication): Promise<string[]> {
 
 /// The setup link of the server at `origin`, named `domain`, on `db`.
 function setupLink(db = DB, domain = "localhost", origin = ORIGIN): string {
-  const out = execFileSync("../target/debug/comvoipd", ["claim-link"], {
+  const out = execFileSync("../target/debug/moosed", ["claim-link"], {
     env: {
       ...process.env,
-      COMVOIP_DATABASE_URL: `${process.env.COMVOIP_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`,
-      COMVOIP_DOMAIN: domain,
+      MOOSE_DATABASE_URL: `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`,
+      MOOSE_DOMAIN: domain,
     },
   }).toString();
   const token = out.match(/claim#(\S+)/)?.[1];
@@ -88,7 +88,7 @@ async function send(page: Page, text: string) {
 }
 
 test.describe.serial("the desktop app", () => {
-  const ownerHome = mkdtempSync(path.join(tmpdir(), "comvoip-owner-"));
+  const ownerHome = mkdtempSync(path.join(tmpdir(), "moose-owner-"));
   let owner: { app: ElectronApplication; page: Page };
   let erin: { app: ElectronApplication; page: Page };
   let invite: string;
@@ -183,7 +183,7 @@ test.describe.serial("the desktop app", () => {
   test("the app's page sets and clears a mute key, and a key that types is refused", async () => {
     const { page } = owner;
     const set = (key: string | null) =>
-      page.evaluate((key) => (globalThis as unknown as { comvoipDesktop: { setMuteKey(k: string | null): Promise<boolean> } }).comvoipDesktop.setMuteKey(key), key);
+      page.evaluate((key) => (globalThis as unknown as { mooseDesktop: { setMuteKey(k: string | null): Promise<boolean> } }).mooseDesktop.setMuteKey(key), key);
     expect(await set("KeyM")).toBe(false);
     expect(await set("Ctrl+Shift+KeyM")).toBe(true);
     expect(await set(null)).toBe(true);
@@ -202,7 +202,7 @@ test.describe.serial("the desktop app", () => {
   });
 
   test("a second person joins from the invite link and they chat", async () => {
-    erin = await launch(mkdtempSync(path.join(tmpdir(), "comvoip-erin-")));
+    erin = await launch(mkdtempSync(path.join(tmpdir(), "moose-erin-")));
     const { page } = erin;
     await page.getByLabel("Invite or setup link").fill(invite);
     await page.getByRole("button", { name: "Continue" }).click();
@@ -242,7 +242,7 @@ test.describe.serial("the desktop app", () => {
     await expect(owner.page.getByText("Ready")).toBeVisible({ timeout: 30_000 });
     await send(owner.page, "minutes attached");
 
-    const target = path.join(mkdtempSync(path.join(tmpdir(), "comvoip-save-")), "picked.pdf");
+    const target = path.join(mkdtempSync(path.join(tmpdir(), "moose-save-")), "picked.pdf");
     // The save dialog answers with the place the person picked, and says
     // what it offered.
     await erin.app.evaluate(({ dialog }, picked) => {
@@ -266,14 +266,14 @@ test.describe.serial("the desktop app", () => {
     // The page reaches the computer only through the preload's bridge
     // (the mute key, previews and the unread count on the app's icon),
     // whose preview call refuses links on this machine.
-    expect(await owner.page.evaluate(() => Object.keys((globalThis as { comvoipDesktop?: object }).comvoipDesktop ?? {}))).toEqual([
+    expect(await owner.page.evaluate(() => Object.keys((globalThis as { mooseDesktop?: object }).mooseDesktop ?? {}))).toEqual([
       "setMuteKey",
       "onMuteKey",
       "preview",
       "setBadge",
     ]);
     const local = await owner.page.evaluate(() =>
-      (globalThis as unknown as { comvoipDesktop: { preview(url: string): Promise<unknown> } }).comvoipDesktop.preview(location.href),
+      (globalThis as unknown as { mooseDesktop: { preview(url: string): Promise<unknown> } }).mooseDesktop.preview(location.href),
     );
     expect(local).toBeNull();
     // The site, stood in for in the main process's own HTTPS requests: the

@@ -5,8 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, Signed};
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, Signed};
 
 use super::{ChannelKind, Community, Context, Effect, EntryError, Id, Member, check_text, key};
 use crate::identity::KnownIdentity;

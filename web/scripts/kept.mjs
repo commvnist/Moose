@@ -1,17 +1,12 @@
-// Pins the strings that carry the product's first name for good. The name
-// people read may change; these may not, because something outlives them:
-// signatures already made, keys derived from them, data under them, or an
-// older version at the other end. Part of `npm run check`.
-//
-// The old name is put together here from two halves, so a search-and-replace
-// over the repository changes the sources and leaves this list as it is.
+// Pins the strings that may not change by accident, because something
+// outlives them: signatures already made, keys derived from them, data
+// under them, or another version at the other end. Changing one is a
+// breaking change, made here on purpose. Part of `npm run check`.
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const N = ["com", "voip"].join("");
-const M = ["Com", "VOIP"].join("");
-const ID = `io.github.commvnist.${N}`;
-const JAVA = `android/native/app/src/main/java/io/github/commvnist/${N}`;
+const ID = "io.github.commvnist.moose";
+const JAVA = "android/native/app/src/main/java/io/github/commvnist/moose";
 const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 
 /// What is signed, hashed, derived from or bound into a cipher: exactly
@@ -27,9 +22,9 @@ const PROTOCOL = [
     // The web app's passkeys and device lock.
     .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap")
     .split(",")
-    .map((use) => `${N}.v1 ${use}`),
+    .map((use) => `moose.v1 ${use}`),
   // Linking a device (crates/core/src/link.rs).
-  ...["to the signed-in device", "to the new device", "code"].map((use) => `${N} link v1: ${use}`),
+  ...["to the signed-in device", "to the new device", "code"].map((use) => `moose link v1: ${use}`),
 ];
 
 /// What is stored, or read by another server or version, by the file that
@@ -37,51 +32,51 @@ const PROTOCOL = [
 const KEPT = {
   // Between servers, and between app and server.
   "crates/server/src/lib.rs": ["rotation/{key}", "profile/{name}", "id/{name}", "server", "load", "network"]
-    .map((path) => `"/.well-known/${N}/${path}"`)
-    .concat(`"${N}:{}:{database}:"`),
-  "crates/server/src/peer.rs": [`"${N}-peer"`, `"${N}-grant"`],
-  "crates/server/src/servers.rs": [`"/.well-known/${N}/server"`],
-  "crates/server/src/network.rs": [`"${N}-network:"`, `"/.well-known/${N}/network"`],
-  "crates/bot/src/lib.rs": [`"x-${N}-signature"`],
-  "crates/core/src/keys.rs": [`"${N}-verify:1:"`],
-  "crates/proto/src/lib.rs": [`${N}.v1`],
+    .map((path) => `"/.well-known/moose/${path}"`)
+    .concat(`"moose:{}:{database}:"`),
+  "crates/server/src/peer.rs": [`"moose-peer"`, `"moose-grant"`],
+  "crates/server/src/servers.rs": [`"/.well-known/moose/server"`],
+  "crates/server/src/network.rs": [`"moose-network:"`, `"/.well-known/moose/network"`],
+  "crates/bot/src/lib.rs": [`"x-moose-signature"`],
+  "crates/core/src/keys.rs": [`"moose-verify:1:"`],
+  "crates/proto/src/lib.rs": [`moose.v1`],
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
-    .map((path) => `/.well-known/${N}/${path}`)
+    .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs, and the notifications' names.
-    .concat(`"${N}-lock"`, `"${N}-push"`),
-  "web/src/App.tsx": [`"${N}-move"`, `"${N}-move-ready"`],
-  "web/src/Settings.tsx": [`"${N}-move"`, `"${N}-move-ready"`],
+    .concat(`"moose-lock"`, `"moose-push"`),
+  "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
+  "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
-  "web/src/store.ts": [`"${N}"`, `"${N}-history"`, `"${N}-search"`, `"${N}-push"`, `"${N}-search-index"`],
-  "web/src/voice.ts": [`"${N}.voice"`],
-  "web/src/sounds.ts": [`"${N}.sounds"`],
-  "web/src/emoji.ts": [`"${N}.emoji"`],
-  "web/src/previews.ts": [`"${N}.previews"`],
-  "web/src/callVolume.ts": [`"${N}.callVolumes"`],
-  "web/src/appearance.ts": [`"${N}.appearance"`],
-  "web/src/Setup.tsx": [`"${N}.setup"`],
-  "web/sw/sw.js": [`\`${N}-\${RELEASE}\``, `startsWith("${N}-")`, `"${N}-push"`],
+  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`],
+  "web/src/voice.ts": [`"moose.voice"`],
+  "web/src/sounds.ts": [`"moose.sounds"`],
+  "web/src/emoji.ts": [`"moose.emoji"`],
+  "web/src/previews.ts": [`"moose.previews"`],
+  "web/src/callVolume.ts": [`"moose.callVolumes"`],
+  "web/src/appearance.ts": [`"moose.appearance"`],
+  "web/src/Setup.tsx": [`"moose.setup"`],
+  "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],
   // The apps: another id is another app beside the first, without its data.
   "android/native/app/build.gradle": [`applicationId "${ID}"`],
   "android/capacitor.config.json": [`"appId": "${ID}"`],
-  "android/native/app/src/main/AndroidManifest.xml": [`android:scheme="${N}"`],
+  "android/native/app/src/main/AndroidManifest.xml": [`android:scheme="moose"`],
   // The servers saved in the Android app, and the links it opens.
-  [`${JAVA}/Servers.java`]: [`getSharedPreferences("${N}"`],
-  [`${JAVA}/Routes.java`]: [`"${N}".equalsIgnoreCase(`],
+  [`${JAVA}/Servers.java`]: [`getSharedPreferences("moose"`],
+  [`${JAVA}/Routes.java`]: [`"moose".equalsIgnoreCase(`],
   // The desktop app's: Electron names its data folder and its keychain
   // entry after `productName` here, and Linux its package after `name`.
-  "desktop/package.json": [`"name": "${N}-desktop"`, `"productName": "${M}"`, `"desktopName": "${N}.desktop"`],
-  "desktop/electron-builder.yml": [`appId: ${ID}\n`, `executableName: ${M}\n`, `schemes: [moose, ${N}]`],
-  "desktop/src/main.js": [`"${ID}"`, `"electron.app.${M}"`, `"${N}.desktop"`, `scheme: "${N}"`],
+  "desktop/package.json": [`"name": "moose-desktop"`, `"productName": "Moose"`, `"desktopName": "moose.desktop"`],
+  "desktop/electron-builder.yml": [`appId: ${ID}\n`, `executableName: Moose\n`, `schemes: [moose]`],
+  "desktop/src/main.js": [`"${ID}"`, `"moose.desktop"`, `scheme: "moose-app"`],
   // A server's own: another name starts an empty database, or none.
   "deploy/compose.yaml": [
-    `name: ${N}\n`,
-    `POSTGRES_USER: ${N}`,
-    `POSTGRES_DB: ${N}`,
-    `\n  ${N}d:\n`,
-    `@postgres:5432/${N}`,
-    `media:/var/lib/${N}/media`,
+    `name: moose\n`,
+    `POSTGRES_USER: moose`,
+    `POSTGRES_DB: moose`,
+    `\n  moosed:\n`,
+    `@postgres:5432/moose`,
+    `media:/var/lib/moose/media`,
   ],
 };
 

@@ -56,7 +56,7 @@ function store() {
   if (changed.size === 0) return;
   const now = Object.fromEntries([...changed].map((key) => [key, drafts.get(key) ?? null]));
   changed.clear();
-  client.request({ op: "keepDrafts", drafts: now }).catch((e: unknown) => console.error("comvoip: a draft wasn't stored:", e));
+  client.request({ op: "keepDrafts", drafts: now }).catch((e: unknown) => console.error("moose: a draft wasn't stored:", e));
 }
 
 // A phone may end the page once it is out of sight.

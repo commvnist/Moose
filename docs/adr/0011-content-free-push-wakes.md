@@ -8,7 +8,7 @@ decision-makers: Nick (project owner; 2026-12-15: "Go with your recommendation")
 
 ## Context and Problem Statement
 
-A device learns of a message only while it holds a gateway connection to the server that stores it. A phone with the app closed, or a browser with no ComVOIP tab, learns of a direct message or a mention only when it is next opened. Record 0001 (item 13) planned "content-free wake-up pushes through FCM, with UnifiedPush as an option", and design 0001 names a `push` module owning `push_targets`, but neither says which server sends a push or how a server that isn't the device's home reaches it.
+A device learns of a message only while it holds a gateway connection to the server that stores it. A phone with the app closed, or a browser with no Moose tab, learns of a direct message or a mention only when it is next opened. Record 0001 (item 13) planned "content-free wake-up pushes through FCM, with UnifiedPush as an option", and design 0001 names a `push` module owning `push_targets`, but neither says which server sends a push or how a server that isn't the device's home reaches it.
 
 This supersedes record 0001 item 13 in part: the Android app's push is Web Push to a UnifiedPush distributor, and FCM becomes a later fallback for phones without one; the rest of item 13 (content-free wakes) stands.
 

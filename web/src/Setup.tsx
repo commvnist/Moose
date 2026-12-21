@@ -25,7 +25,7 @@ const WORDS: Record<Step, { about: string; open: string }> = {
 
 /// What this device remembers of the card: until when it is put off, and
 /// the steps it has shown, so it can say how many there are.
-const KEPT = "comvoip.setup";
+const KEPT = "moose.setup";
 const LATER_MS = 7 * 24 * 60 * 60 * 1000;
 /// How long a community is new: one its owner keeps to themself isn't
 /// unfinished for ever.
@@ -236,7 +236,7 @@ function CallCheck({ host, voice, onClose }: { host: string; voice: { id: number
               <p>
                 The call server answers, but the call itself can't get through. Allow TCP port 7881 and UDP port 7882 to
                 this machine in its firewall, and check that the server knows this machine's public address:{" "}
-                <code>sudo moose set</code> shows it as COMVOIP_PUBLIC_IP. Then try again.
+                <code>sudo moose set</code> shows it as MOOSE_PUBLIC_IP. Then try again.
               </p>
             ) : (
               <p>

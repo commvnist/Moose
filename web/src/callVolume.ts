@@ -17,7 +17,7 @@ const DEFAULT: PersonVolume = { volume: 1, muted: false };
 const KEPT = 500;
 const IDENTITY = /^[0-9a-f]{1,256}$/;
 
-const store = localSettings<Record<string, PersonVolume>>("comvoip.callVolumes", (saved) => {
+const store = localSettings<Record<string, PersonVolume>>("moose.callVolumes", (saved) => {
   const kept: Record<string, PersonVolume> = {};
   if (!saved || typeof saved !== "object") return kept;
   for (const [identity, value] of Object.entries(saved as Record<string, unknown>).slice(-KEPT)) {

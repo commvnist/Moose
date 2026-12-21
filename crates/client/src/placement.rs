@@ -1,13 +1,13 @@
 //! The round trips a conversation's member devices share inside its group
 //! ([`pb::Measurements`]), as this device keeps them for 7 days to place
-//! the hub by ([`comvoip_core::placement`]).
+//! the hub by ([`moose_core::placement`]).
 
 use std::collections::BTreeMap;
 
-use comvoip_core::address::Host;
-use comvoip_core::keys::PublicKey;
-use comvoip_core::placement::{self, Measurement};
-use comvoip_proto::v1 as pb;
+use moose_core::address::Host;
+use moose_core::keys::PublicKey;
+use moose_core::placement::{self, Measurement};
+use moose_proto::v1 as pb;
 
 /// Servers one measurement may name: a conversation's hub and its
 /// candidates are its members' homes and their shared servers.
@@ -144,7 +144,7 @@ impl Measured {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use comvoip_core::keys::SigningKey;
+    use moose_core::keys::SigningKey;
 
     const NOW: u64 = 1_800_000_000;
 

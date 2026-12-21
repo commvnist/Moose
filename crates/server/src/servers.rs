@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use comvoip_core::address::Host;
-use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1 as pb;
+use moose_core::address::Host;
+use moose_core::keys::{PublicKey, Purpose, SigningKey};
+use moose_proto::Message as _;
+use moose_proto::v1 as pb;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use webauthn_rs::prelude::Url;
@@ -208,7 +208,7 @@ impl ServerIdentity {
     }
 }
 
-/// `GET /.well-known/comvoip/server`: this server's signed card. Any site
+/// `GET /.well-known/moose/server`: this server's signed card. Any site
 /// may read it.
 pub async fn card(State(app): State<Arc<App>>) -> Response {
     (
@@ -222,7 +222,7 @@ pub async fn card(State(app): State<Arc<App>>) -> Response {
         .into_response()
 }
 
-/// `GET /.well-known/comvoip/load`: this server's signed load card, as
+/// `GET /.well-known/moose/load`: this server's signed load card, as
 /// measured in the last minute. Any site may read it.
 pub async fn load_card(State(app): State<Arc<App>>) -> Response {
     let card = app.server.load.lock().expect("load lock").0.clone();
@@ -336,7 +336,7 @@ pub struct Card {
 pub struct Peers {
     /// For `https://{domain}`, at public addresses only.
     public: reqwest::Client,
-    /// For the origins `COMVOIP_PEER_ORIGINS` names, as given.
+    /// For the origins `MOOSE_PEER_ORIGINS` names, as given.
     listed: reqwest::Client,
     origins: BTreeMap<Host, Url>,
     cards: Mutex<HashMap<Host, (Card, Instant)>>,
@@ -620,10 +620,10 @@ impl Peers {
         }
     }
 
-    /// `GET path` at `domain` with the `ComVOIP-Peer` header `signature`
-    /// (and the `ComVOIP-Grant` header `grant`, when given), under the
+    /// `GET path` at `domain` with the `Moose-Peer` header `signature`
+    /// (and the `Moose-Grant` header `grant`, when given), under the
     /// same fetch rules as cards: HTTPS to a public address (or the origin
-    /// `COMVOIP_PEER_ORIGINS` names), no redirects. The whole
+    /// `MOOSE_PEER_ORIGINS` names), no redirects. The whole
     /// call (connecting, the answer and its body) has `timeout`; a body
     /// past `max_bytes` fails it.
     pub async fn get(
@@ -643,7 +643,7 @@ impl Peers {
         body_within(request.timeout(timeout), &url, max_bytes).await
     }
 
-    /// `POST path` at `domain` with `body` and the `ComVOIP-Peer` header
+    /// `POST path` at `domain` with `body` and the `Moose-Peer` header
     /// `signature`, under the fetch rules of [`Peers::get`] and with its
     /// bounds. Answers the status and the body.
     pub async fn post(
@@ -715,7 +715,7 @@ impl Peers {
     }
 
     async fn read(&self, domain: &Host) -> Result<Card, String> {
-        let path = "/.well-known/comvoip/server";
+        let path = "/.well-known/moose/server";
         let (client, url) = self.locate(domain, path);
         let Answer { status, body, .. } =
             body_within(client.get(&url), &url, CARD_MAX_BYTES).await?;

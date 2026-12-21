@@ -3,8 +3,8 @@
 //! Every signature binds a fixed context string for its kind, so a signature
 //! made for one kind of message can never be replayed as another.
 
-use comvoip_proto::v1::Signed;
 use ed25519_dalek::{Signature, Signer};
+use moose_proto::v1::Signed;
 use rand_core::{OsRng, RngCore};
 
 /// What a signature is for. Each value fixes the context string that is
@@ -42,30 +42,30 @@ impl Purpose {
     /// never follow the product's name (web/scripts/kept.mjs pins them).
     fn context(self) -> &'static [u8] {
         match self {
-            Purpose::DeviceCertificate => b"comvoip.v1 device-certificate",
-            Purpose::IdentityDocument => b"comvoip.v1 identity-document",
-            Purpose::RotationStatement => b"comvoip.v1 rotation-statement",
-            Purpose::RecoveryChange => b"comvoip.v1 recovery-change",
-            Purpose::LoginChallenge => b"comvoip.v1 login-challenge",
-            Purpose::CommunityEntry => b"comvoip.v1 community-entry",
-            Purpose::Attestation => b"comvoip.v1 attestation",
-            Purpose::Vouch => b"comvoip.v1 vouch",
-            Purpose::Message => b"comvoip.v1 message",
-            Purpose::InboxItem => b"comvoip.v1 inbox-item",
-            Purpose::MoveProof => b"comvoip.v1 move-proof",
-            Purpose::ServerCard => b"comvoip.v1 server-card",
-            Purpose::LoadCard => b"comvoip.v1 load-card",
-            Purpose::CallTicket => b"comvoip.v1 call-ticket",
-            Purpose::TicketPresentation => b"comvoip.v1 ticket-presentation",
-            Purpose::PeerRequest => b"comvoip.v1 peer-request",
-            Purpose::CopyGrant => b"comvoip.v1 copy-grant",
-            Purpose::HubRequest => b"comvoip.v1 hub-request",
-            Purpose::NetworkList => b"comvoip.v1 network-list",
-            Purpose::Reachability => b"comvoip.v1 reachability",
-            Purpose::InviteProof => b"comvoip.v1 invite-proof",
-            Purpose::MemberBinding => b"comvoip.v1 member-binding",
-            Purpose::ReportKey => b"comvoip.v1 report-key",
-            Purpose::BotCard => b"comvoip.v1 bot-card",
+            Purpose::DeviceCertificate => b"moose.v1 device-certificate",
+            Purpose::IdentityDocument => b"moose.v1 identity-document",
+            Purpose::RotationStatement => b"moose.v1 rotation-statement",
+            Purpose::RecoveryChange => b"moose.v1 recovery-change",
+            Purpose::LoginChallenge => b"moose.v1 login-challenge",
+            Purpose::CommunityEntry => b"moose.v1 community-entry",
+            Purpose::Attestation => b"moose.v1 attestation",
+            Purpose::Vouch => b"moose.v1 vouch",
+            Purpose::Message => b"moose.v1 message",
+            Purpose::InboxItem => b"moose.v1 inbox-item",
+            Purpose::MoveProof => b"moose.v1 move-proof",
+            Purpose::ServerCard => b"moose.v1 server-card",
+            Purpose::LoadCard => b"moose.v1 load-card",
+            Purpose::CallTicket => b"moose.v1 call-ticket",
+            Purpose::TicketPresentation => b"moose.v1 ticket-presentation",
+            Purpose::PeerRequest => b"moose.v1 peer-request",
+            Purpose::CopyGrant => b"moose.v1 copy-grant",
+            Purpose::HubRequest => b"moose.v1 hub-request",
+            Purpose::NetworkList => b"moose.v1 network-list",
+            Purpose::Reachability => b"moose.v1 reachability",
+            Purpose::InviteProof => b"moose.v1 invite-proof",
+            Purpose::MemberBinding => b"moose.v1 member-binding",
+            Purpose::ReportKey => b"moose.v1 report-key",
+            Purpose::BotCard => b"moose.v1 bot-card",
         }
     }
 
@@ -150,10 +150,10 @@ pub enum CodeCheck {
 
 /// Bound into the safety number's hash, so its digits never equal a hash
 /// of the same keys made for another use.
-const SAFETY_NUMBER_CONTEXT: &[u8] = b"comvoip.v1 safety-number";
+const SAFETY_NUMBER_CONTEXT: &[u8] = b"moose.v1 safety-number";
 /// What a verification code begins with; the digit after it is its
 /// version.
-const CODE_PREFIX: &str = "comvoip-verify:1:";
+const CODE_PREFIX: &str = "moose-verify:1:";
 
 /// The two keys in byte order, so both people get the same pair.
 fn sorted<'a>(a: &'a PublicKey, b: &'a PublicKey) -> [&'a PublicKey; 2] {
@@ -334,13 +334,13 @@ mod tests {
 
     #[test]
     fn safety_number_matches_its_fixed_vector() {
-        // SHA-512("comvoip.v1 safety-number" || 0 || both keys in byte
+        // SHA-512("moose.v1 safety-number" || 0 || both keys in byte
         // order), each 5-byte chunk modulo 100000, worked with Python's
         // hashlib and the keys of seeds 0x01.. and 0x02.. from the
         // `cryptography` package.
         assert_eq!(
             safety_number(&key(2), &key(1)),
-            "74318 11188 60966 06885 42262 62743 12042 52432 01631 95507 47036 75831"
+            "80817 88901 14510 57835 74890 69282 13196 71927 24508 66183 66805 11055"
         );
     }
 
@@ -354,9 +354,7 @@ mod tests {
         );
         assert_eq!(
             check_verification_code(
-                &code
-                    .to_uppercase()
-                    .replace("COMVOIP-VERIFY", "comvoip-verify"),
+                &code.to_uppercase().replace("MOOSE-VERIFY", "moose-verify"),
                 &alice,
                 &bob
             ),

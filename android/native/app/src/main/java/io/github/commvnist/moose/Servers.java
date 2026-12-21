@@ -1,4 +1,4 @@
-package io.github.commvnist.comvoip;
+package io.github.commvnist.moose;
 
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -17,7 +17,7 @@ final class Servers {
     private List<String> list;
 
     Servers(Context context) {
-        prefs = context.getSharedPreferences("comvoip", Context.MODE_PRIVATE);
+        prefs = context.getSharedPreferences("moose", Context.MODE_PRIVATE);
         list = load(prefs.getString(KEY, "[]"));
     }
 

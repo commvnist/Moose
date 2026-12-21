@@ -18,10 +18,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use comvoip_core::keys::PublicKey;
-use comvoip_core::permissions::Permissions;
-use comvoip_core::wait;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
+use moose_core::wait;
+use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
@@ -203,7 +203,7 @@ pub(crate) async fn delete_own(
         match found {
             None | Some((_, _, true)) => {}
             Some((device, Some(tag), _)) => {
-                let shown = tag == comvoip_core::deletion::tag(&d.secret);
+                let shown = tag == moose_core::deletion::tag(&d.secret);
                 match own {
                     Own::Copy if !shown => continue,
                     _ if !shown => return Err(not_yours().into()),
@@ -269,7 +269,7 @@ fn stored_send_id(sender_device: &[u8], m: &pb::SendMessage) -> Option<Vec<u8>> 
     if m.send_id.is_empty() {
         None
     } else if sender_device.is_empty() {
-        let mut hash = Sha256::new_with_prefix(b"comvoip.v1 sealed-send-id");
+        let mut hash = Sha256::new_with_prefix(b"moose.v1 sealed-send-id");
         hash.update(&m.send_id);
         hash.update(&m.delete_tag);
         Some(hash.finalize()[..16].to_vec())
@@ -449,8 +449,8 @@ impl Kind {
     /// The channel and start epoch a group id of this kind names.
     fn parse(self, id: &[u8]) -> Option<(u64, u64)> {
         match self {
-            Kind::Channel => comvoip_core::encryption::parse_group_id(id),
-            Kind::Call => comvoip_core::encryption::parse_call_group_id(id),
+            Kind::Channel => moose_core::encryption::parse_group_id(id),
+            Kind::Call => moose_core::encryption::parse_call_group_id(id),
         }
     }
 }
@@ -627,7 +627,7 @@ impl Delivery {
         // Kept so this device is later given only its own welcome entries.
         // A package that names no reference (bytes no member could add)
         // keeps none, and the device finds no welcome for it.
-        if let Some(reference) = comvoip_core::encryption::key_package_ref(&package) {
+        if let Some(reference) = moose_core::encryption::key_package_ref(&package) {
             sqlx::query(
                 "INSERT INTO claimed_key_packages (space, device_key, reference) VALUES ($1, $2, $3)
                  ON CONFLICT (space, device_key, reference) DO UPDATE SET claimed_at = now()",
@@ -709,7 +709,7 @@ impl Delivery {
             ))
         };
         let (frame_group, frame_epoch) =
-            comvoip_core::encryption::commit_frame(&c.commit).ok_or_else(wrong_frame)?;
+            moose_core::encryption::commit_frame(&c.commit).ok_or_else(wrong_frame)?;
         let kind = Kind::of(c.call);
         let (frame_name, frame_start) = kind.parse(&frame_group).ok_or_else(wrong_frame)?;
         if frame_start.checked_add(frame_epoch) != Some(c.epoch) {
@@ -1292,7 +1292,7 @@ impl Delivery {
         // Reading a welcome of thousands of entries takes a while: off the
         // threads that serve connections.
         let welcome = tokio::task::spawn_blocking(move || {
-            comvoip_core::encryption::trim_welcome(&welcome, &references)
+            moose_core::encryption::trim_welcome(&welcome, &references)
         })
         .await
         .map_err(|e| ServerError::Corrupt(format!("reading a welcome: {e}")))?
@@ -1451,7 +1451,7 @@ impl Delivery {
                 && (community.space() != 0 || m.control || (m.pins && m.thread != 0)))
             || (m.pins && !files.is_empty())
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
-            || m.deletes.len() > comvoip_core::deletion::MAX_DELETIONS
+            || m.deletes.len() > moose_core::deletion::MAX_DELETIONS
             || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
             || (!m.deletes.is_empty()
                 && (m.control || m.pins || m.webhook_post != 0 || !files.is_empty()))
@@ -1493,11 +1493,11 @@ impl Delivery {
                     return Err(crate::sealed::signed_in_only().into());
                 }
                 let class = if m.control {
-                    comvoip_core::tokens::Class::Control
+                    moose_core::tokens::Class::Control
                 } else if files.is_empty() {
-                    comvoip_core::tokens::Class::Send
+                    moose_core::tokens::Class::Send
                 } else {
-                    comvoip_core::tokens::Class::SendFiles
+                    moose_core::tokens::Class::SendFiles
                 };
                 Some(
                     crate::sealed::check(
@@ -1506,7 +1506,7 @@ impl Delivery {
                         m.payment.as_ref(),
                         class,
                         m.channel,
-                        comvoip_core::tokens::tokens_for_message(m.envelope.len()),
+                        moose_core::tokens::tokens_for_message(m.envelope.len()),
                         now,
                     )
                     .await?,
@@ -1555,7 +1555,7 @@ impl Delivery {
         m: &pb::SendMessage,
         now: u64,
     ) -> Result<crate::sealed::Paid, Failure> {
-        use comvoip_core::tokens::Class;
+        use moose_core::tokens::Class;
         let check = |class| {
             crate::sealed::check(
                 tokens,
@@ -1563,7 +1563,7 @@ impl Delivery {
                 m.payment.as_ref(),
                 class,
                 m.channel,
-                comvoip_core::tokens::tokens_for_message(m.envelope.len()),
+                moose_core::tokens::tokens_for_message(m.envelope.len()),
                 now,
             )
         };
@@ -1759,8 +1759,7 @@ impl Delivery {
                         }
                         slow_mode(&mut tx, community, session, m.channel, now).await?;
                     }
-                    (Sender::Sealed(_), Some(p))
-                        if p.class == comvoip_core::tokens::Class::Send => {}
+                    (Sender::Sealed(_), Some(p)) if p.class == moose_core::tokens::Class::Send => {}
                     (Sender::Sealed(_), _) => return Err(nothing_deleted().into()),
                 }
             }
@@ -2205,7 +2204,7 @@ impl Delivery {
             if n > 0 && n % SWEPT_AT_ONCE == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            if let Some((identity, device)) = comvoip_core::encryption::key_package_owner(package) {
+            if let Some((identity, device)) = moose_core::encryption::key_package_owner(package) {
                 self.events
                     .devices_rejoined(community.space(), identity, vec![device]);
             }
@@ -2217,7 +2216,7 @@ impl Delivery {
 /// `deletes` as a deletion message keeps it, for the copies made of it;
 /// None for any other message.
 pub(crate) fn stored_deletes(deletes: &[pb::Deletion]) -> Option<Vec<u8>> {
-    use comvoip_proto::Message as _;
+    use moose_proto::Message as _;
     (!deletes.is_empty()).then(|| {
         pb::Deletions {
             deletions: deletes.to_vec(),
@@ -2389,7 +2388,7 @@ pub async fn key_packages_held(
     match held {
         Ok((last_resort, others)) => (
             last_resort
-                .and_then(|p| comvoip_core::encryption::key_package_ref(&p))
+                .and_then(|p| moose_core::encryption::key_package_ref(&p))
                 .unwrap_or_default(),
             u32::try_from(others).unwrap_or(u32::MAX),
         ),
@@ -2421,10 +2420,10 @@ async fn may_join_call(
 /// call group's commits.
 async fn call_audience(
     community: &CommunityService,
-    mut readers: comvoip_core::encryption::Readers,
+    mut readers: moose_core::encryption::Readers,
     channel: u64,
     now: u64,
-) -> comvoip_core::encryption::Readers {
+) -> moose_core::encryption::Readers {
     let mut allowed = std::collections::BTreeMap::new();
     for identity in readers.devices.values() {
         if !allowed.contains_key(identity) {

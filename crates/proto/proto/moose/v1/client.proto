@@ -1,9 +1,9 @@
 syntax = "proto3";
 
-package comvoip.v1;
+package moose.v1;
 
-import "comvoip/v1/identity.proto";
-import "comvoip/v1/encryption.proto";
+import "moose/v1/identity.proto";
+import "moose/v1/encryption.proto";
 
 // A client engine's state, kept by the app between sessions (encrypted at
 // rest by the app, since it holds the device's secrets) so that a reload
@@ -45,9 +45,9 @@ message ClientState {
   // This device's texts each hub took lately (the newest 200), so a split
   // that a failover settles against that hub sends them again.
   repeated SentText sent = 16;
-  // Names keys offered to this engine (comvoip-core `names`), 32 bytes each.
+  // Names keys offered to this engine (moose-core `names`), 32 bytes each.
   repeated bytes names_keys = 30;
-  // Member profiles opened from messages (comvoip-core `MemberProfile`),
+  // Member profiles opened from messages (moose-core `MemberProfile`),
   // one per member key, checked again when restored.
   repeated bytes member_profiles = 31;
   // The messages this device opened lately (the newest 4,096), so one the
@@ -130,7 +130,7 @@ message CarriedChannel {
   // reading only epoch_keys keeps the keys it saved.
   repeated EpochKey epoch_keys = 4;
   // Every other key held: more keys for an epoch, keys only the members
-  // who sent them vouch for (comvoip-core `HeldKey`), and each unchecked
+  // who sent them vouch for (moose-core `HeldKey`), and each unchecked
   // key, written in epoch_keys or not. A key listed in both is read as
   // listed here.
   repeated HeldKey more_keys = 91;
@@ -245,5 +245,5 @@ message QueuedText {
 
 message QueuedDeletion {
   uint64 id = 1;
-  bytes message_ref = 2; // comvoip-core `message_ref`, 16 bytes
+  bytes message_ref = 2; // moose-core `message_ref`, 16 bytes
 }

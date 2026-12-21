@@ -162,7 +162,7 @@ export class Reading {
       await this.add(messages);
       this.tell();
       const jump = ++this.jumps;
-      void this.scan(jump).catch((e: unknown) => console.error("comvoip: couldn't read what names the messages shown:", e));
+      void this.scan(jump).catch((e: unknown) => console.error("moose: couldn't read what names the messages shown:", e));
       return id;
     }, null);
   }

@@ -2,7 +2,7 @@
 //! elsewhere, follows its hub within seconds, serves its history to
 //! members read-only, also once the hub has stopped, answers no other
 //! server about it, and deletes it once its log turns copies off; against
-//! real servers on real PostgreSQL (COMVOIP_TEST_DATABASE_URL).
+//! real servers on real PostgreSQL (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 
@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use common::kept::*;
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_server::peer::{self, PullError};
+use moose_core::address::Host;
+use moose_server::peer::{self, PullError};
 use tokio::net::{TcpListener, TcpStream};
 
 const A: &str = "a.example";
@@ -560,7 +560,7 @@ async fn a_replica_whose_copy_took_the_move_follows_the_new_hub() {
         .unwrap();
     };
     back(false).await;
-    comvoip_server::moves::sweep(&c.app).await.unwrap();
+    moose_server::moves::sweep(&c.app).await.unwrap();
     until("the copy to be complete", || async {
         follows().await.is_some()
     })
@@ -803,7 +803,7 @@ async fn a_hub_that_stays_down_is_asked_no_more_often_for_all_that_is_said() {
 /// sender's secret against the tag it took the message with.
 #[tokio::test]
 async fn a_copy_deletes_what_the_senders_secret_shows_and_nothing_on_its_hubs_word() {
-    use comvoip_core::deletion::tag;
+    use moose_core::deletion::tag;
     let all = servers(&[A, B]).await;
     let (a, b) = (&all[0], &all[1]);
     let chat = conversation(a, pb::SpaceKind::Direct).await;

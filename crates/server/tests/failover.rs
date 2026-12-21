@@ -1,7 +1,7 @@
 //! Failover: a conversation whose hub is cut off fails over to a member's
 //! home that keeps a replica, and once the link is back the split settles
 //! by the shared rule at every server holding a copy; three real servers
-//! on real PostgreSQL (COMVOIP_TEST_DATABASE_URL), the hub reached through
+//! on real PostgreSQL (MOOSE_TEST_DATABASE_URL), the hub reached through
 //! a link the test cuts.
 
 mod common;
@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use common::kept::*;
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_core::community::{FAILOVER_AFTER_SECONDS, open_entry, sign_reachability};
-use comvoip_server::servers::Answer;
+use moose_core::address::Host;
+use moose_core::community::{FAILOVER_AFTER_SECONDS, open_entry, sign_reachability};
+use moose_server::servers::Answer;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -673,7 +673,7 @@ async fn a_hub_gives_way_to_no_side_that_moves_nothing() {
         "/v1/peer/failover",
         notice.encode_to_vec(),
     );
-    let signature = comvoip_server::peer::sign(&b.app, &to, "POST", path, &body, now());
+    let signature = moose_server::peer::sign(&b.app, &to, "POST", path, &body, now());
     let (status, _) = b
         .app
         .peers
@@ -1047,7 +1047,7 @@ async fn a_home_answers_whether_it_reaches_a_hub_only_to_another_members_home() 
     let path = format!("/v1/peer/reach?hub={A}&space={}", chat.space);
     let ask = |from: &TestServer| {
         let to = Host::parse(B).unwrap();
-        let signature = comvoip_server::peer::sign(&from.app, &to, "GET", &path, &[], now());
+        let signature = moose_server::peer::sign(&from.app, &to, "GET", &path, &[], now());
         let app = from.app.clone();
         let path = path.clone();
         async move {
@@ -1098,7 +1098,7 @@ async fn tell_as_b(b: &TestServer, to: &str, notice: pb::PeerFailover) -> u16 {
     let path = "/v1/peer/failover";
     let body = notice.encode_to_vec();
     let to = Host::parse(to).unwrap();
-    let signature = comvoip_server::peer::sign(&b.app, &to, "POST", path, &body, now());
+    let signature = moose_server::peer::sign(&b.app, &to, "POST", path, &body, now());
     let (status, _) = b
         .app
         .peers
@@ -1239,8 +1239,8 @@ async fn a_hub_its_failovers_server_kept_reaching_does_not_give_way() {
 /// Servers a, b and c: a keeps a network listing c, which joins it and
 /// reaches a only through a link the test cuts; b is in no network.
 async fn network_three() -> (Vec<TestServer>, watch::Sender<bool>) {
-    use comvoip_server::config::NetworkConfig;
-    use comvoip_server::network::Invite;
+    use moose_server::config::NetworkConfig;
+    use moose_server::network::Invite;
     servers_linking_with(&[A, B, C], &[(C, A)], |i, started, c| {
         c.network_every = Duration::from_millis(500);
         c.network = match i {
@@ -1417,8 +1417,8 @@ async fn reports_gathered_from_most_members_exempt_a_failover_within_a_week() {
 /// Servers a, b, c and d: a keeps a network listing c and d, which join
 /// it; b is in no network.
 async fn network_four() -> Vec<TestServer> {
-    use comvoip_server::config::NetworkConfig;
-    use comvoip_server::network::Invite;
+    use moose_server::config::NetworkConfig;
+    use moose_server::network::Invite;
     let (all, _) = servers_linking_with(&[A, B, C, D], &[], |i, started, c| {
         c.network_every = Duration::from_millis(500);
         c.network = match i {
@@ -1520,8 +1520,8 @@ async fn community_network_with(
     links: &[(&str, &str)],
     more: impl Fn(&mut Config),
 ) -> (Vec<TestServer>, watch::Sender<bool>) {
-    use comvoip_server::config::NetworkConfig;
-    use comvoip_server::network::Invite;
+    use moose_server::config::NetworkConfig;
+    use moose_server::network::Invite;
     let listed: std::collections::BTreeSet<Host> = domains[1..]
         .iter()
         .map(|d| Host::parse(d).unwrap())
@@ -1647,7 +1647,7 @@ async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_me
     joins_community(a, &mut at_a_owner, &owner, &carol, "carol@home.example").await;
     let role = Change::CreateRole(pb::CreateRole {
         name: "Admin".into(),
-        permissions: comvoip_core::permissions::Permissions::MANAGE_SERVER.0,
+        permissions: moose_core::permissions::Permissions::MANAGE_SERVER.0,
         ..Default::default()
     });
     let entry = at_a_owner.entry(&owner.identity, role).await;
@@ -1929,6 +1929,6 @@ async fn a_replica_that_took_over_lacking_a_file_has_it_from_the_old_hub_once_ba
         .unwrap();
     cut.send_replace(false);
     assert!(!tell_until_answered(b, at_b, A).await);
-    comvoip_server::moves::fetch_lacking(&b.app).await.unwrap();
+    moose_server::moves::fetch_lacking(&b.app).await.unwrap();
     assert_eq!(holds_file(b).await, Some((at_b, Some(100))));
 }

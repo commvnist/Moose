@@ -3,7 +3,7 @@
 //! or an app of a member who may send there) encrypts it into the channel.
 //! A post is deleted in the transaction that stores its message, or after
 //! 24 hours, or once its webhook is gone (hourly). The log names each
-//! webhook and the SHA-256 of its token (comvoip-core `community`), so the
+//! webhook and the SHA-256 of its token (moose-core `community`), so the
 //! server checks a token against its own replay of the log.
 
 use std::sync::Arc;
@@ -14,8 +14,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use comvoip_core::wait;
-use comvoip_proto::v1 as pb;
+use moose_core::wait;
+use moose_proto::v1 as pb;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
@@ -44,7 +44,7 @@ pub fn post_limits() -> Limiter<u64> {
 }
 
 /// A bot's sends: 1 a second, 10 at once.
-pub fn bot_send_limits() -> Limiter<comvoip_core::keys::PublicKey> {
+pub fn bot_send_limits() -> Limiter<moose_core::keys::PublicKey> {
     Limiter::new(1.0, 10.0)
 }
 
@@ -191,8 +191,8 @@ async fn queue(
 /// then held for it for a minute.
 pub async fn claim(
     app: &App,
-    member: &comvoip_core::keys::PublicKey,
-    device: &comvoip_core::keys::PublicKey,
+    member: &moose_core::keys::PublicKey,
+    device: &moose_core::keys::PublicKey,
 ) -> Result<pb::WebhookPosts, ServerError> {
     let now = now_seconds();
     let webhooks: Vec<i64> = app
@@ -255,7 +255,7 @@ pub enum Relay {
 pub async fn check(
     tx: &mut sqlx::PgConnection,
     community: &crate::community::CommunityService,
-    member: &comvoip_core::keys::PublicKey,
+    member: &moose_core::keys::PublicKey,
     id: u64,
     channel: u64,
     now: u64,

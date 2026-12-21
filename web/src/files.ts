@@ -3,7 +3,7 @@
 // file. The sealing itself is the shared core's (attachment_* in wasm).
 
 import { refusalIn } from "./refusal";
-import { attachment_chunk, attachment_open_chunk, attachment_seal_chunk } from "./wasm/comvoip_wasm.js";
+import { attachment_chunk, attachment_open_chunk, attachment_seal_chunk } from "./wasm/moose_wasm.js";
 
 export const UNOPENABLE = "This file couldn't be opened.";
 

@@ -223,7 +223,7 @@ function clip(/** @type {string} */ text, /** @type {number} */ max) {
 }
 
 /// What a page's head says of it: Open Graph first, then its title and
-/// description. Within the limits comvoip-client's `rich` checks.
+/// description. Within the limits moose-client's `rich` checks.
 export function describePage(/** @type {string} */ html, /** @type {URL} */ url) {
   const head = html.slice(0, MAX_PAGE_BYTES);
   /** @type {Record<string, string>} */

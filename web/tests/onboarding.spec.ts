@@ -18,7 +18,7 @@ watchConsole();
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
-const DB = process.env.E2E_DB ?? "comvoip_e2e";
+const DB = process.env.E2E_DB ?? "moose_e2e";
 
 /// A browser profile with a platform passkey authenticator, with or
 /// without the PRF extension.
@@ -75,16 +75,16 @@ async function takeBack(page: Page, row: Locator) {
 }
 
 function databaseUrl(db: string): string {
-  return `${process.env.COMVOIP_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`;
+  return `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`;
 }
 
 /// The setup link of the server at `origin`, named `domain`, on `db`.
 function setupLink(db = DB, domain = "localhost", origin = ORIGIN): string {
-  const out = execFileSync("../target/debug/comvoipd", ["claim-link"], {
+  const out = execFileSync("../target/debug/moosed", ["claim-link"], {
     env: {
       ...process.env,
-      COMVOIP_DATABASE_URL: databaseUrl(db),
-      COMVOIP_DOMAIN: domain,
+      MOOSE_DATABASE_URL: databaseUrl(db),
+      MOOSE_DOMAIN: domain,
     },
   }).toString();
   const token = out.match(/claim#(\S+)/)?.[1];
@@ -273,7 +273,7 @@ function keepBehindIndex(page: Page, text: string): Promise<void> {
   return page.evaluate(
     async (text) => {
       const key = await new Promise<CryptoKey>((resolve, reject) => {
-        const opening = indexedDB.open("comvoip");
+        const opening = indexedDB.open("moose");
         opening.onerror = () => reject(opening.error);
         opening.onsuccess = () => {
           const request = opening.result.transaction("kv").objectStore("kv").get("key");
@@ -282,7 +282,7 @@ function keepBehindIndex(page: Page, text: string): Promise<void> {
         };
       });
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const opening = indexedDB.open("comvoip-history");
+        const opening = indexedDB.open("moose-history");
         opening.onsuccess = () => resolve(opening.result);
         opening.onerror = () => reject(opening.error);
       });
@@ -342,7 +342,7 @@ function indexedWords(page: Page): Promise<string[]> {
       });
     }
     const key = await new Promise<CryptoKey>((resolve, reject) => {
-        const opening = indexedDB.open("comvoip");
+        const opening = indexedDB.open("moose");
         opening.onerror = () => reject(opening.error);
         opening.onsuccess = () => {
           const request = opening.result.transaction("kv").objectStore("kv").get("key");
@@ -350,7 +350,7 @@ function indexedWords(page: Page): Promise<string[]> {
           request.onerror = () => reject(request.error);
         };
       });
-    const chunks = await all<{ k: unknown[]; iv: Uint8Array; data: ArrayBuffer }>("comvoip-search", "chunks");
+    const chunks = await all<{ k: unknown[]; iv: Uint8Array; data: ArrayBuffer }>("moose-search", "chunks");
     const found: string[] = [];
     for (const c of chunks) {
       const plain = await crypto.subtle.decrypt(
@@ -418,7 +418,7 @@ function inLiveKitMemory(needles: Buffer[]): boolean[] {
       const argv = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0");
       const config = argv[argv.indexOf("--config") + 1];
       return (
-        argv[0] === process.env.COMVOIP_TEST_LIVEKIT &&
+        argv[0] === process.env.MOOSE_TEST_LIVEKIT &&
         argv.includes("--config") &&
         readFileSync(config, "utf8").startsWith(`port: ${LIVEKIT_PORT}\n`)
       );
@@ -600,7 +600,7 @@ function kept(page: Page) {
   return page.evaluate(
     () =>
       new Promise<string[]>((done, fail) => {
-        const request = indexedDB.open("comvoip");
+        const request = indexedDB.open("moose");
         request.onerror = () => fail(request.error);
         request.onsuccess = () => {
           const db = request.result;
@@ -620,7 +620,7 @@ function writtenBytes(page: Page) {
   return page.evaluate(
     () =>
       new Promise<number>((done, fail) => {
-        const request = indexedDB.open("comvoip");
+        const request = indexedDB.open("moose");
         request.onerror = () => fail(request.error);
         request.onsuccess = () => {
           const db = request.result;
@@ -668,7 +668,7 @@ function keptMessages(page: Page, where?: string) {
   return page.evaluate(
     (where) =>
       new Promise<number>((done, fail) => {
-        const request = indexedDB.open("comvoip-history");
+        const request = indexedDB.open("moose-history");
         // Not there: nothing is kept, and none is made by looking.
         request.onupgradeneeded = () => request.transaction!.abort();
         request.onerror = () => (request.error?.name === "AbortError" ? done(0) : fail(request.error));
@@ -689,7 +689,7 @@ function keptMessages(page: Page, where?: string) {
 /// Drops and creates the database `db`, for a server a test starts.
 function freshDatabase(db: string) {
   execFileSync("psql", [
-    process.env.COMVOIP_TEST_DATABASE_URL!,
+    process.env.MOOSE_TEST_DATABASE_URL!,
     "-qc",
     `DROP DATABASE IF EXISTS ${db} WITH (FORCE)`,
     "-c",
@@ -699,7 +699,7 @@ function freshDatabase(db: string) {
 
 /// A folder for the files of the server on `db`, kept across its restarts.
 function mediaDir(db: string): string {
-  const dir = `${tmpdir()}/comvoip_e2e_media_${db}`;
+  const dir = `${tmpdir()}/moose_e2e_media_${db}`;
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -707,15 +707,15 @@ function mediaDir(db: string): string {
 /// Starts a server a test starts and stops itself, at `domain`, listening
 /// on `port`, once it answers; `env` adds to or overrides its settings.
 async function startServer(db: string, domain: string, port: number, env: Record<string, string> = {}): Promise<ChildProcess> {
-  const server = spawn("../target/debug/comvoipd", ["serve"], {
+  const server = spawn("../target/debug/moosed", ["serve"], {
     env: {
       ...process.env,
-      COMVOIP_DATABASE_URL: databaseUrl(db),
-      COMVOIP_DOMAIN: domain,
-      COMVOIP_LISTEN: `127.0.0.1:${port}`,
-      COMVOIP_WEB_ORIGIN: `http://${domain}:${port}`,
-      COMVOIP_WEB_DIR: "dist",
-      COMVOIP_MEDIA_DIR: mediaDir(db),
+      MOOSE_DATABASE_URL: databaseUrl(db),
+      MOOSE_DOMAIN: domain,
+      MOOSE_LISTEN: `127.0.0.1:${port}`,
+      MOOSE_WEB_ORIGIN: `http://${domain}:${port}`,
+      MOOSE_WEB_DIR: "dist",
+      MOOSE_MEDIA_DIR: mediaDir(db),
       ...env,
     },
     stdio: "ignore",
@@ -750,7 +750,7 @@ function serveAppAlone(page: Page, origin: string) {
 /// The document a server at `origin` serves for `name`, as base64, or the
 /// status it answered.
 function servedDocument(origin: string, name: string) {
-  return fetch(`${origin}/.well-known/comvoip/id/${name}`).then(async (r) =>
+  return fetch(`${origin}/.well-known/moose/id/${name}`).then(async (r) =>
     r.ok ? Buffer.from(await r.arrayBuffer()).toString("base64") : `${r.status}`,
   );
 }
@@ -832,8 +832,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await expect(setup).toHaveCount(0);
     await owner.evaluate(() => {
-      const kept = JSON.parse(localStorage.getItem("comvoip.setup")!);
-      localStorage.setItem("comvoip.setup", JSON.stringify({ ...kept, until: Date.now() - 1 }));
+      const kept = JSON.parse(localStorage.getItem("moose.setup")!);
+      localStorage.setItem("moose.setup", JSON.stringify({ ...kept, until: Date.now() - 1 }));
     });
     await owner.reload();
     await setup.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
@@ -1596,7 +1596,7 @@ test.describe.serial("a community from its setup link", () => {
     const saved = () =>
       erin.evaluate(async () => {
         const db = await new Promise<IDBDatabase>((done) => {
-          const opening = indexedDB.open("comvoip");
+          const opening = indexedDB.open("moose");
           opening.onsuccess = () => done(opening.result);
         });
         const store = db.transaction(db.objectStoreNames[0]!).objectStore(db.objectStoreNames[0]!);
@@ -2006,7 +2006,7 @@ test.describe.serial("a community from its setup link", () => {
     bea.context().on("request", (r) => {
       if (r.method() === "DELETE" && r.url().includes("/v1/inbox/")) taken.push(r.url());
     });
-    await holdShut(bea, "comvoip", "kv");
+    await holdShut(bea, "moose", "kv");
     await group.getByRole("button", { name: "Start group" }).click();
     await invited;
     await bea.waitForTimeout(1500);
@@ -2061,7 +2061,7 @@ test.describe.serial("a community from its setup link", () => {
     // A request whose sender's home doesn't confirm the address it claims
     // isn't shown, and a home that never answers holds nothing else up;
     // once the home confirms it, it is shown.
-    const unconfirmed = (url: URL) => /^\/\.well-known\/comvoip\/id\/erin\d{4}$/.test(url.pathname);
+    const unconfirmed = (url: URL) => /^\/\.well-known\/moose\/id\/erin\d{4}$/.test(url.pathname);
     await bea.context().route(unconfirmed, () => new Promise<void>(() => {}));
     await sam.context().route(
       (url) => url.host === DOMAIN_B,
@@ -2245,7 +2245,7 @@ test.describe.serial("a community from its setup link", () => {
     await fresh.evaluate(
       () =>
         new Promise<void>((done, fail) => {
-          const request = indexedDB.deleteDatabase("comvoip");
+          const request = indexedDB.deleteDatabase("moose");
           request.onsuccess = () => done();
           request.onerror = () => fail(request.error);
           request.onblocked = () => fail(new Error("blocked"));
@@ -2841,7 +2841,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // A home can't make a device delete what it kept: a statement its own
     // recovery key didn't sign changes nothing.
-    const rotation = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/rotation/");
+    const rotation = (url: URL) => url.pathname.startsWith("/.well-known/moose/rotation/");
     await phone.route(rotation, (route) => route.fulfill({ status: 200, body: Buffer.from("not a statement of hers") }));
     await phone.reload();
     await expect(log(phone).getByText("first stone")).toBeVisible({ timeout: 60_000 });
@@ -2850,8 +2850,8 @@ test.describe.serial("a community from its setup link", () => {
     // Until told otherwise, Erin hears from Bea's home that Bea's key is
     // the one she had: as when someone holding a stolen key of a friend's
     // moves it in a log of their own, the home doesn't back the log.
-    const beaLookup = (url: URL) => url.pathname === "/.well-known/comvoip/id/bea";
-    const oldLookup = await erin.context().request.get(`http://127.0.0.1:${PORT_B}/.well-known/comvoip/id/bea`, {
+    const beaLookup = (url: URL) => url.pathname === "/.well-known/moose/id/bea";
+    const oldLookup = await erin.context().request.get(`http://127.0.0.1:${PORT_B}/.well-known/moose/id/bea`, {
       headers: { origin: ORIGIN },
     });
     expect(oldLookup.ok()).toBe(true);
@@ -2888,7 +2888,7 @@ test.describe.serial("a community from its setup link", () => {
     // A message comes meanwhile, and the store of messages is busy until
     // the page ends: when the old keys' engines end, it is only beside the
     // account, and must still be there under the new keys.
-    await holdShut(bea, "comvoip-history", "messages");
+    await holdShut(bea, "moose-history", "messages");
     await gatewayOf(bea).evaluate(() => {
       const g = globalThis as unknown as { __beside: boolean };
       const { put } = IDBObjectStore.prototype;
@@ -3039,7 +3039,7 @@ test.describe.serial("a community from its setup link", () => {
     await bea.evaluate(
       () =>
         new Promise<void>((done, fail) => {
-          const request = indexedDB.deleteDatabase("comvoip");
+          const request = indexedDB.deleteDatabase("moose");
           request.onsuccess = () => done();
           request.onerror = () => fail(request.error);
           request.onblocked = () => fail(new Error("blocked"));
@@ -3861,7 +3861,7 @@ test.describe.serial("a community from its setup link", () => {
     // reaches the opens that fall back to the kept page.
     await context.route(isPage, async (route) => {
       const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
-      const html = (await response.text()).replace("<head>", '<head><meta name="comvoip-test-page" content="changed">');
+      const html = (await response.text()).replace("<head>", '<head><meta name="moose-test-page" content="changed">');
       await route.fulfill({ response, body: html });
     });
     await page.reload();
@@ -3872,7 +3872,7 @@ test.describe.serial("a community from its setup link", () => {
       .poll(
         async () => {
           await page.reload();
-          return await page.locator('meta[name="comvoip-test-page"]').count();
+          return await page.locator('meta[name="moose-test-page"]').count();
         },
         { timeout: 15_000 },
       )
@@ -3888,7 +3888,7 @@ test.describe.serial("a community from its setup link", () => {
     // files change on disk as a release changes them: a new name for the
     // page's script. They are this server's own copy of the app
     // (scripts/e2e-server.sh), which no other run serves.
-    const dist = pathToFileURL(`${tmpdir()}/comvoip_e2e_web_${DB}_b/`);
+    const dist = pathToFileURL(`${tmpdir()}/moose_e2e_web_${DB}_b/`);
     const workerFile = new URL("sw.js", dist);
     const builtWorker = readFileSync(workerFile);
     const released = builtWorker.toString("utf8");
@@ -3915,13 +3915,13 @@ test.describe.serial("a community from its setup link", () => {
         const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
         const html = (await response.text())
           .replace(`/${script}`, `/${next}`)
-          .replace("<head>", '<head><meta name="comvoip-test-release" content="next">');
+          .replace("<head>", '<head><meta name="moose-test-release" content="next">');
         await route.fulfill({ response, body: html });
       };
       await context.route(isPage, nextPage);
       await page.reload();
       await expect(club).toBeVisible({ timeout: 30_000 });
-      await expect(page.locator('meta[name="comvoip-test-release"]')).toHaveCount(1);
+      await expect(page.locator('meta[name="moose-test-release"]')).toHaveCount(1);
       // Its worker isn't in place yet, so with no network the page kept is
       // the one this release's worker installed with, whose files it keeps.
       // (The route goes first: its answers would reach the page offline.)
@@ -3929,7 +3929,7 @@ test.describe.serial("a community from its setup link", () => {
       await context.setOffline(true);
       await page.reload();
       await expect(club).toBeVisible({ timeout: 30_000 });
-      await expect(page.locator('meta[name="comvoip-test-release"]')).toHaveCount(0);
+      await expect(page.locator('meta[name="moose-test-release"]')).toHaveCount(0);
       await context.setOffline(false);
       await page.reload();
       await expect(club).toBeVisible({ timeout: 30_000 });
@@ -4197,7 +4197,7 @@ async function liveKitRooms(port: number): Promise<Record<string, number>> {
   const call = async (method: string, body: object, grant: object) => {
     const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
     const now = Math.floor(Date.now() / 1000);
-    const unsigned = `${part({ alg: "HS256", typ: "JWT" })}.${part({ iss: "comvoip", nbf: now - 10, exp: now + 60, video: grant })}`;
+    const unsigned = `${part({ alg: "HS256", typ: "JWT" })}.${part({ iss: "moose", nbf: now - 10, exp: now + 60, video: grant })}`;
     const signature = createHmac("sha256", "e2e-livekit-secret-of-at-least-32-characters").update(unsigned).digest("base64url");
     const reply = await fetch(`http://127.0.0.1:${port}/twirp/livekit.RoomService/${method}`, {
       method: "POST",
@@ -4235,11 +4235,11 @@ test("a conversation's call runs on the server nearest its callers, which admits
   const dbH = `${DB}_h`;
   const dbV = `${DB}_v`;
   const calls = (livekit: number) => ({
-    COMVOIP_FEDERATED_CALLS: "true",
-    COMVOIP_LIVEKIT_URL: `ws://127.0.0.1:${livekit}`,
-    COMVOIP_LIVEKIT_API_URL: `http://127.0.0.1:${livekit}`,
-    COMVOIP_LIVEKIT_API_KEY: "comvoip",
-    COMVOIP_LIVEKIT_API_SECRET: "e2e-livekit-secret-of-at-least-32-characters",
+    MOOSE_FEDERATED_CALLS: "true",
+    MOOSE_LIVEKIT_URL: `ws://127.0.0.1:${livekit}`,
+    MOOSE_LIVEKIT_API_URL: `http://127.0.0.1:${livekit}`,
+    MOOSE_LIVEKIT_API_KEY: "moose",
+    MOOSE_LIVEKIT_API_SECRET: "e2e-livekit-secret-of-at-least-32-characters",
   });
   freshDatabase(dbH);
   freshDatabase(dbV);
@@ -4250,7 +4250,7 @@ test("a conversation's call runs on the server nearest its callers, which admits
     liveKits.push(await startLiveKit(liveKitH, portH), await startLiveKit(liveKitV, portV));
     servers.push(await startServer(dbH, domainH, portH, calls(liveKitH)));
     // Here Hana's home answers at a port; anywhere else, at its domain.
-    servers.push(await startServer(dbV, domainV, portV, { ...calls(liveKitV), COMVOIP_PEER_ORIGINS: `${domainH}=http://127.0.0.1:${portH}` }));
+    servers.push(await startServer(dbV, domainV, portV, { ...calls(liveKitV), MOOSE_PEER_ORIGINS: `${domainH}=http://127.0.0.1:${portH}` }));
 
     // Each home would answer at its domain alone; here each has a port.
     const reach = async (context: BrowserContext) => {
@@ -4455,7 +4455,7 @@ test("a device keeps showing what it received after the server that hosted it is
     await expect(log(alice).getByText("this one is taken back later")).toHaveCount(0, { timeout: 30_000 });
     await alice.context().close();
     await stop(serverX);
-    execFileSync("psql", [process.env.COMVOIP_TEST_DATABASE_URL!, "-qc", `DROP DATABASE ${x.db} WITH (FORCE)`]);
+    execFileSync("psql", [process.env.MOOSE_TEST_DATABASE_URL!, "-qc", `DROP DATABASE ${x.db} WITH (FORCE)`]);
     await expect(bob.getByText(/^(You're offline\.|Connecting…)/)).toBeVisible({ timeout: 30_000 });
     await gateway.evaluate(() => {
       (globalThis as unknown as { __gateway: { skew: number } }).__gateway.skew = 0;
@@ -4495,7 +4495,7 @@ test("a conversation moves to another member's home server, and both follow it t
   const [x, y] = [at(10, "m"), at(11, "n")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
   // Each reaches the other at a port here, as at its domain elsewhere.
-  const peers = { COMVOIP_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
   freshDatabase(x.db);
   freshDatabase(y.db);
   const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
@@ -4599,7 +4599,7 @@ test("a member reads a conversation's history through their home while its serve
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y] = [at(20, "r"), at(21, "s")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { COMVOIP_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
   freshDatabase(x.db);
   freshDatabase(y.db);
   const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
@@ -4711,7 +4711,7 @@ test("a member's app reaches a conversation hosted elsewhere through their home,
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y] = [at(40, "hub"), at(41, "via")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { COMVOIP_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
   freshDatabase(x.db);
   freshDatabase(y.db);
   const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
@@ -4795,20 +4795,20 @@ test("a conversation keeps copies on its server's network once a member turns th
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y] = [at(50, "u"), at(51, "v")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { COMVOIP_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  const keeps = { ...peers, COMVOIP_NETWORK_SERVERS: y.domain };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
   freshDatabase(x.db);
   freshDatabase(y.db);
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
-      env: { ...process.env, COMVOIP_DATABASE_URL: databaseUrl(x.db), COMVOIP_DOMAIN: x.domain, ...keeps },
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
+      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
       .trim();
-    expect(invite).toMatch(/^comvoip-network:[A-Za-z0-9_-]{43}#u\.localhost$/);
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_NETWORK: invite }));
+    expect(invite).toMatch(/^moose-network:[A-Za-z0-9_-]{43}#u\.localhost$/);
+    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
     // Alice's home reads Bob's card again a minute after it found him down.
     await expect
       .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
@@ -4872,9 +4872,9 @@ test("a community moves to a server keeping its copy, its members follow it, and
 }) => {
   test.setTimeout(300_000);
   // The app as built to write a community's copies and moves.
-  const dist = `${tmpdir()}/comvoip_e2e_dist_community_copies`;
+  const dist = `${tmpdir()}/moose_e2e_dist_community_copies`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1" },
+    env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
     stdio: "ignore",
   });
   // Alice's server keeps a network with the other one, whose operator
@@ -4882,19 +4882,19 @@ test("a community moves to a server keeping its copy, its members follow it, and
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y] = [at(70, "cx"), at(71, "cy")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { COMVOIP_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(","), COMVOIP_WEB_DIR: dist };
-  const keeps = { ...peers, COMVOIP_NETWORK_SERVERS: y.domain };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(","), MOOSE_WEB_DIR: dist };
+  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
   freshDatabase(x.db);
   freshDatabase(y.db);
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
-      env: { ...process.env, COMVOIP_DATABASE_URL: databaseUrl(x.db), COMVOIP_DOMAIN: x.domain, ...keeps },
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
+      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
       .trim();
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_NETWORK: invite }));
+    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
     await expect
       .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
       .toEqual({ servers: [y.domain] });
@@ -5026,9 +5026,9 @@ test("a member reads a community from its network's copy while its server is sto
   // The app as built to write a community's copies and moves, for its
   // founder; its members' homes serve the app as released, which reads
   // copies and follows moves.
-  const dist = `${tmpdir()}/comvoip_e2e_dist_community_reads`;
+  const dist = `${tmpdir()}/moose_e2e_dist_community_reads`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1" },
+    env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
     stdio: "ignore",
   });
   // Alice's server x keeps a network with y; Dave and Erin's home z is
@@ -5036,18 +5036,18 @@ test("a member reads a community from its network's copy while its server is sto
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y, z] = [at(80, "rx"), at(81, "ry"), at(82, "rz")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { COMVOIP_PEER_ORIGINS: [x, y, z].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  const keeps = { ...peers, COMVOIP_NETWORK_SERVERS: y.domain, COMVOIP_WEB_DIR: dist };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y, z].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain, MOOSE_WEB_DIR: dist };
   for (const s of [x, y, z]) freshDatabase(s.db);
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
-      env: { ...process.env, COMVOIP_DATABASE_URL: databaseUrl(x.db), COMVOIP_DOMAIN: x.domain, ...keeps },
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
+      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
       .trim();
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_WEB_DIR: dist, COMVOIP_NETWORK: invite }));
+    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_WEB_DIR: dist, MOOSE_NETWORK: invite }));
     servers.push(await startServer(z.db, z.domain, z.port, peers));
     await expect
       .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
@@ -5243,9 +5243,9 @@ test("an admin's app fails a community over to its network's copy while its serv
 }) => {
   test.setTimeout(420_000);
   // Every app as built to write a community's copies and failovers.
-  const dist = `${tmpdir()}/comvoip_e2e_dist_community_failover`;
+  const dist = `${tmpdir()}/moose_e2e_dist_community_failover`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1" },
+    env: { ...process.env, VITE_MOOSE_COMMUNITY_COPIES: "1" },
     stdio: "ignore",
   });
   // Alice's server x keeps a network with y; Dave's home z is outside it.
@@ -5253,20 +5253,20 @@ test("an admin's app fails a community over to its network's copy while its serv
   const [x, y, z] = [at(85, "fx"), at(86, "fy"), at(87, "fz")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
   const peers = {
-    COMVOIP_PEER_ORIGINS: [x, y, z].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(","),
-    COMVOIP_WEB_DIR: dist,
+    MOOSE_PEER_ORIGINS: [x, y, z].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(","),
+    MOOSE_WEB_DIR: dist,
   };
-  const keeps = { ...peers, COMVOIP_NETWORK_SERVERS: y.domain };
+  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: y.domain };
   for (const s of [x, y, z]) freshDatabase(s.db);
   const servers = [await startServer(x.db, x.domain, x.port, keeps)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
-      env: { ...process.env, COMVOIP_DATABASE_URL: databaseUrl(x.db), COMVOIP_DOMAIN: x.domain, ...keeps },
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
+      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
       .trim();
-    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_NETWORK: invite }));
+    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
     servers.push(await startServer(z.db, z.domain, z.port, peers));
     await expect
       .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
@@ -5368,7 +5368,7 @@ test("an admin's app fails a community over to its network's copy while its serv
     await clockOf(alice).evaluate(() => ((self as unknown as { __shift: number }).__shift = -16 * 60_000));
     await stop(servers[0]);
     count(y, "UPDATE spaces SET progress_at = NULL WHERE replica");
-    servers[1] = await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_NETWORK: invite });
+    servers[1] = await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite });
     const unreached = "SELECT count(*) FROM spaces WHERE replica AND hub_unreachable_since IS NOT NULL";
     await expect.poll(() => count(y, unreached), { timeout: 10_000, intervals: [200] }).toBe("1");
     count(y, "UPDATE spaces SET hub_unreachable_since = now() - interval '16 minutes' WHERE replica");
@@ -5425,19 +5425,19 @@ test("a member whose home keeps no copy reads a conversation from its server's n
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y, z, w] = [at(60, "nx"), at(61, "ny"), at(62, "nz"), at(63, "nw")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { COMVOIP_PEER_ORIGINS: [x, y, z, w].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
-  const keeps = { ...peers, COMVOIP_NETWORK_SERVERS: `${w.domain},${z.domain}` };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y, z, w].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const keeps = { ...peers, MOOSE_NETWORK_SERVERS: `${w.domain},${z.domain}` };
   for (const s of [x, y, z, w]) freshDatabase(s.db);
   const servers = [await startServer(x.db, x.domain, x.port, keeps), await startServer(y.db, y.domain, y.port, peers)];
   const contexts: BrowserContext[] = [];
   try {
-    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
-      env: { ...process.env, COMVOIP_DATABASE_URL: databaseUrl(x.db), COMVOIP_DOMAIN: x.domain, ...keeps },
+    const invite = execFileSync("../target/debug/moosed", ["network-invite"], {
+      env: { ...process.env, MOOSE_DATABASE_URL: databaseUrl(x.db), MOOSE_DOMAIN: x.domain, ...keeps },
     })
       .toString()
       .trim();
-    servers.push(await startServer(z.db, z.domain, z.port, { ...peers, COMVOIP_NETWORK: invite }));
-    servers.push(await startServer(w.db, w.domain, w.port, { ...peers, COMVOIP_NETWORK: invite }));
+    servers.push(await startServer(z.db, z.domain, z.port, { ...peers, MOOSE_NETWORK: invite }));
+    servers.push(await startServer(w.db, w.domain, w.port, { ...peers, MOOSE_NETWORK: invite }));
     await expect
       .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
       .toEqual({ servers: [w.domain, z.domain] });
@@ -5585,7 +5585,7 @@ test("a conversation moves by itself to the server its members have reached far 
   const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
   const [x, y] = [at(30, "p"), at(31, "q")];
   const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
-  const peers = { COMVOIP_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const peers = { MOOSE_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
   freshDatabase(x.db);
   freshDatabase(y.db);
   const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
@@ -5713,7 +5713,7 @@ test("someone makes an account by open sign-up with a password, a friend sees th
   const s = { port: PORT + 60, domain: "o.localhost", db: `${DB}_o` };
   const origin = `http://${s.domain}:${s.port}`;
   freshDatabase(s.db);
-  const server = await startServer(s.db, s.domain, s.port, { COMVOIP_OPEN_SIGNUP: "true" });
+  const server = await startServer(s.db, s.domain, s.port, { MOOSE_OPEN_SIGNUP: "true" });
   const contexts: BrowserContext[] = [];
   try {
     const browserFor = async () => {
@@ -6217,7 +6217,7 @@ test("what is said of a move fits a phone, with long names and addresses", async
     await expect(asked).toBeVisible({ timeout: 60_000 });
     await phones(laptop, asked, "53-phone-did-you-move");
     // Out of reach of its home, it can't take the account back yet.
-    const lookup = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/id/");
+    const lookup = (url: URL) => url.pathname.startsWith("/.well-known/moose/id/");
     await laptop.context().route(lookup, (route) => route.abort());
     await asked.getByRole("button", { name: "I didn't move it" }).click();
     const keep = laptop.getByRole("dialog", { name: "Keep your account here" });
@@ -6310,7 +6310,7 @@ test("a removal no signed-in device made deletes nothing, and refusing it brings
 function keptAccount(page: Page, patch?: { set?: Record<string, unknown>; drop?: string[] }): Promise<Record<string, unknown>> {
   return page.evaluate(async (patch) => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const opening = indexedDB.open("comvoip");
+      const opening = indexedDB.open("moose");
       opening.onsuccess = () => resolve(opening.result);
       opening.onerror = () => reject(opening.error);
     });
@@ -6359,8 +6359,8 @@ interface Core {
 let loaded: Core | null = null;
 async function core(): Promise<Core> {
   if (!loaded) {
-    const wasm = (await import(pathToFileURL(`${process.cwd()}/src/wasm/comvoip_wasm.js`).href)) as Core;
-    wasm.initSync({ module: readFileSync(`${process.cwd()}/src/wasm/comvoip_wasm_bg.wasm`) });
+    const wasm = (await import(pathToFileURL(`${process.cwd()}/src/wasm/moose_wasm.js`).href)) as Core;
+    wasm.initSync({ module: readFileSync(`${process.cwd()}/src/wasm/moose_wasm_bg.wasm`) });
     loaded = wasm;
   }
   return loaded;
@@ -6572,7 +6572,7 @@ test("new keys in a log delete nothing until a home has them from a signed-in de
     await expect(log(phone).locator(".message:not(.pending)", { hasText: "from the phone" })).toBeVisible({ timeout: 60_000 });
     // As where someone with the recovery key alone put new keys in the
     // community's log: no home of the account has them.
-    const said = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/rotation/");
+    const said = (url: URL) => url.pathname.startsWith("/.well-known/moose/rotation/");
     await phone.context().route(said, (route) => route.fulfill({ status: 404, body: "" }));
     await laptop.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
     const banner = laptop.getByRole("dialog", { name: "Save your recovery key" });
@@ -6813,7 +6813,7 @@ test("a member searches the messages their device kept, finds files by name, nev
     await erin.evaluate(
       () =>
         new Promise<void>((resolve, reject) => {
-          const deleting = indexedDB.deleteDatabase("comvoip-search");
+          const deleting = indexedDB.deleteDatabase("moose-search");
           deleting.onsuccess = () => resolve();
           deleting.onerror = () => reject(deleting.error);
         }),
@@ -6855,13 +6855,13 @@ test("a member searches the messages their device kept, finds files by name, nev
   }
 });
 
-/// What `comvoip`'s store holds, by key: whether each value is a
+/// What `moose`'s store holds, by key: whether each value is a
 /// CryptoKey, and the lock record's fields.
 function storeShape(page: Page) {
   return page.evaluate(
     () =>
       new Promise<{ keys: string[]; cryptoKeys: string[]; lock: string[] | null }>((done, fail) => {
-        const request = indexedDB.open("comvoip");
+        const request = indexedDB.open("moose");
         request.onerror = () => fail(request.error);
         request.onsuccess = () => {
           const db = request.result;
@@ -7023,7 +7023,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     await page.evaluate(
       () =>
         new Promise<void>((done, fail) => {
-          const deleting = indexedDB.deleteDatabase("comvoip-history");
+          const deleting = indexedDB.deleteDatabase("moose-history");
           deleting.onsuccess = () => done();
           deleting.onerror = () => fail(deleting.error);
         }),
@@ -7848,9 +7848,9 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
   const origin = `http://${domain}:${port}`;
   const db = `${DB}_w`;
   freshDatabase(db);
-  const server = await startServer(db, domain, port, { COMVOIP_BOTS: "true" });
-  const state = mkdtempSync(`${tmpdir()}/comvoip-bot-`);
-  const program = "../target/debug/comvoip-bot";
+  const server = await startServer(db, domain, port, { MOOSE_BOTS: "true" });
+  const state = mkdtempSync(`${tmpdir()}/moose-bot-`);
+  const program = "../target/debug/moose-bot";
   let bot: ChildProcess | null = null;
   try {
     const { context, page } = await person(browser);
@@ -8143,7 +8143,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await owner.getByRole("button", { name: "general", exact: true }).click();
     const at = owner.url();
     // The store of messages is busy until the page ends, so none is written.
-    await holdShut(owner, "comvoip-history", "messages");
+    await holdShut(owner, "moose-history", "messages");
     // And what is written beside the account takes a second and a half.
     await gatewayOf(owner).evaluate(() => {
       const { put, get } = IDBObjectStore.prototype;

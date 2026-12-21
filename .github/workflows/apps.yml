@@ -42,7 +42,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      MOOSE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       # actions/checkout can't fetch a repository of SHA-256 objects.
       - name: Check out
@@ -67,7 +67,7 @@ jobs:
       # Ubuntu 24.04 keeps unprivileged user namespaces from programs
       # without an AppArmor profile, and Chromium's sandbox needs them.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: cargo build --locked -p comvoip-server
+      - run: cargo build --locked -p moose-server
       - run: npm ci --ignore-scripts && npm run build
         working-directory: web
       - run: npm ci --ignore-scripts && node node_modules/electron/install.js
@@ -112,5 +112,5 @@ jobs:
         working-directory: android/native
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: comvoip-android-debug
+          name: moose-android-debug
           path: android/native/app/build/outputs/apk/debug/*.apk

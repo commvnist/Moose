@@ -1,28 +1,28 @@
-//! comvoip-bot: sets up and runs a ComVOIP bot.
+//! moose-bot: sets up and runs a Moose bot.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use comvoip_bot::{Config, Handing, Incoming, Outgoing, State, parse_command, run};
+use moose_bot::{Config, Handing, Incoming, Outgoing, State, parse_command, run};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
 const USAGE: &str = "\
 Usage:
-  comvoip-bot init --name <name> [--state <dir>]
-      Makes the bot's keys in <dir> (default ./comvoip-bot), kept there only.
-  comvoip-bot card [--command \"name: description\"]... [--state <dir>]
+  moose-bot init --name <name> [--state <dir>]
+      Makes the bot's keys in <dir> (default ./moose-bot), kept there only.
+  moose-bot card [--command \"name: description\"]... [--state <dir>]
       Prints the code an admin pastes in Community settings > Bots to add
       the bot. Each --command is listed for members to use as /name.
-  comvoip-bot run --server <domain[:port]> [--forward <url>] [--json] [--state <dir>]
+  moose-bot run --server <domain[:port]> [--forward <url>] [--json] [--state <dir>]
       Connects and prints each message and command in the bot's channels.
       --forward POSTs each as JSON to <url>, signed with the header
-      X-ComVOIP-Signature: sha256=<hex HMAC-SHA256 of the body>.
+      X-Moose-Signature: sha256=<hex HMAC-SHA256 of the body>.
       --json prints one JSON object per line, and reads lines such as
       {\"op\":\"send\",\"channel\":12,\"text\":\"hello\"} to send.
       --gateway <url> connects to that WebSocket URL instead of
       wss://<server>/v1/gateway (for a test server).
-  comvoip-bot forward-secret [--state <dir>]
+  moose-bot forward-secret [--state <dir>]
       Prints, as hex, the 32-byte key --forward signs with, for the
       receiving end: decode the hex and key the HMAC with those bytes.
 ";
@@ -42,7 +42,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
     let command = raw.next().ok_or("say which command")?;
     let mut args = Args {
         command,
-        state: PathBuf::from("comvoip-bot"),
+        state: PathBuf::from("moose-bot"),
         name: None,
         commands: vec![],
         server: None,
@@ -90,7 +90,7 @@ async fn go(args: Args) -> Result<(), String> {
             let name = args.name.ok_or("init needs --name <name>")?;
             let state = State::init(&args.state, &name).map_err(|e| e.to_string())?;
             println!(
-                "Made the bot {} in {}. Its keys stay there: back the folder up, and share it with no one.\nNext: `comvoip-bot card` prints the code an admin uses to add it.",
+                "Made the bot {} in {}. Its keys stay there: back the folder up, and share it with no one.\nNext: `moose-bot card` prints the code an admin uses to add it.",
                 state.name(),
                 args.state.display()
             );

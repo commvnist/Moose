@@ -1,7 +1,7 @@
 import type { View } from "./protocol";
 
 /// What a log shows for a name sealed under a key this device lacks
-/// (comvoip-core `names`).
+/// (moose-core `names`).
 export const SEALED_PLACEHOLDERS = ["…", "⋯"];
 
 /// `view` with a word in place of each name this device can't open yet. Its

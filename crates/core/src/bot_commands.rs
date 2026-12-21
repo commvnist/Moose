@@ -3,15 +3,15 @@
 //! The box binds the channel and the sender, so a member can't copy another
 //! member's command into another channel or pass it off as their own.
 
-use comvoip_proto::Message;
-use comvoip_proto::v1 as pb;
+use moose_proto::Message;
+use moose_proto::v1 as pb;
 use zeroize::Zeroizing;
 
 use crate::community::Id;
 use crate::keys::PublicKey;
 use crate::sealed_box;
 
-const LABEL: &[u8] = b"comvoip.v1 bot command";
+const LABEL: &[u8] = b"moose.v1 bot command";
 
 /// The longest arguments a command carries, in bytes.
 pub const MAX_ARGS: usize = 2000;

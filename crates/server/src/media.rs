@@ -1,6 +1,6 @@
 //! Attachments: sealed files the apps upload over HTTPS and attach to
 //! messages. The server never holds a file's key; it stores the sealed bytes
-//! under `COMVOIP_MEDIA_DIR`, named by the blob id, and serves them to
+//! under `MOOSE_MEDIA_DIR`, named by the blob id, and serves them to
 //! whoever holds the read secret, while the message naming them is stored.
 //!
 //! Every blob counts against the server-wide media cap (`media_usage`) from
@@ -25,12 +25,12 @@ use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use comvoip_core::attachment::{padme, sealed_len};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::permissions::Permissions;
-use comvoip_core::wait;
-use comvoip_proto::v1::{self as pb, ErrorCode};
 use futures_util::StreamExt;
+use moose_core::attachment::{padme, sealed_len};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
+use moose_core::wait;
+use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tokio::io::AsyncWriteExt;
@@ -222,8 +222,8 @@ impl Media {
         if let Err(e) = written {
             let owner = owner_of(&dir);
             return Err(ServerError::Config(format!(
-                "files can't be written to COMVOIP_MEDIA_DIR ({}, {owner}): {e}; \
-                 make it writable by the user comvoipd runs as",
+                "files can't be written to MOOSE_MEDIA_DIR ({}, {owner}): {e}; \
+                 make it writable by the user moosed runs as",
                 dir.display()
             )));
         }
@@ -304,7 +304,7 @@ impl Media {
                 tracing::warn!(
                     used,
                     cap = self.cap,
-                    "files fill four fifths of the media cap; once it is full no file is taken. Raise COMVOIP_MEDIA_MAX_GB if the disk has room"
+                    "files fill four fifths of the media cap; once it is full no file is taken. Raise MOOSE_MEDIA_MAX_GB if the disk has room"
                 );
             }
         } else if filled < QUIET_AGAIN {
@@ -354,9 +354,9 @@ impl Media {
                         tokens,
                         community,
                         c.payment.as_ref(),
-                        comvoip_core::tokens::Class::Upload,
+                        moose_core::tokens::Class::Upload,
                         0,
-                        comvoip_core::tokens::tokens_for_upload(c.size),
+                        moose_core::tokens::tokens_for_upload(c.size),
                         now,
                     )
                     .await?,
@@ -720,7 +720,7 @@ impl Media {
         misses: &Limiter<String>,
         from: &String,
     ) -> Result<Readable, sqlx::Error> {
-        let read_hash = comvoip_core::attachment::read_hash(secret);
+        let read_hash = moose_core::attachment::read_hash(secret);
         if let Some(space) = space {
             let named: Option<Vec<u8>> = sqlx::query_scalar(
                 "SELECT id FROM blobs WHERE id IN ($1, $3) AND space = $4 AND read_hash = $2
@@ -1211,7 +1211,7 @@ pub fn limits(max_file_mb: u64, cap_gb: u64) -> Result<(u64, u64), ServerError> 
     // does; a padded file the cap can't hold is refused as out of space.
     if sealed_len(max_file) > cap {
         return Err(ServerError::Config(format!(
-            "COMVOIP_MAX_FILE_MB ({max_file_mb}) is larger than COMVOIP_MEDIA_MAX_GB ({cap_gb}) allows; \
+            "MOOSE_MAX_FILE_MB ({max_file_mb}) is larger than MOOSE_MEDIA_MAX_GB ({cap_gb}) allows; \
              lower the first or raise the second"
         )));
     }

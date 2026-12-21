@@ -18,7 +18,7 @@ test("the app's pages may use the microphone and camera", () => {
 });
 
 test("no other page may, nor a request for no device or an unknown one", () => {
-  for (const url of ["https://other.example/", "https://chat.example.evil/", "http://chat.example/", "comvoip://setup/index.html", "not a url"]) {
+  for (const url of ["https://other.example/", "https://chat.example.evil/", "http://chat.example/", "moose-app://setup/index.html", "not a url"]) {
     assert.equal(mayRequest("media", { requestingUrl: url, securityOrigin: url, mediaTypes: ["audio"] }, APP), false, url);
     assert.equal(mayCheck("media", url, { securityOrigin: url, mediaType: "audio" }, APP), false, url);
   }
@@ -38,7 +38,7 @@ test("the frame asking decides, not the page around it", () => {
 test("the app's pages may show notifications, and no other page may", () => {
   assert.equal(mayRequest("notifications", { requestingUrl: page, securityOrigin: page }, APP), true);
   assert.equal(mayCheck("notifications", "https://chat.example", { securityOrigin: page }, APP), true);
-  for (const url of ["https://other.example/", "http://chat.example/", "comvoip://setup/index.html"]) {
+  for (const url of ["https://other.example/", "http://chat.example/", "moose-app://setup/index.html"]) {
     assert.equal(mayRequest("notifications", { requestingUrl: url, securityOrigin: url }, APP), false, url);
     assert.equal(mayCheck("notifications", url, { securityOrigin: url }, APP), false, url);
   }
@@ -47,15 +47,15 @@ test("the app's pages may show notifications, and no other page may", () => {
 test("the app's pages may go full screen (a shared screen, say), and no other page may", () => {
   assert.equal(mayRequest("fullscreen", { requestingUrl: page, securityOrigin: page }, APP), true);
   assert.equal(mayCheck("fullscreen", "https://chat.example", { securityOrigin: page }, APP), true);
-  for (const url of ["https://other.example/", "http://chat.example/", "comvoip://setup/index.html"]) {
+  for (const url of ["https://other.example/", "http://chat.example/", "moose-app://setup/index.html"]) {
     assert.equal(mayRequest("fullscreen", { requestingUrl: url, securityOrigin: url }, APP), false, url);
     assert.equal(mayCheck("fullscreen", url, { securityOrigin: url }, APP), false, url);
   }
 });
 
 test("the clipboard is open to every page, and nothing else to any", () => {
-  assert.equal(mayRequest("clipboard-sanitized-write", { requestingUrl: "comvoip://setup/index.html" }, APP), true);
-  assert.equal(mayCheck("clipboard-sanitized-write", "comvoip://setup", {}, APP), true);
+  assert.equal(mayRequest("clipboard-sanitized-write", { requestingUrl: "moose-app://setup/index.html" }, APP), true);
+  assert.equal(mayCheck("clipboard-sanitized-write", "moose-app://setup", {}, APP), true);
   for (const permission of ["geolocation", "clipboard-read", "midi", "openExternal"]) {
     assert.equal(mayRequest(permission, { requestingUrl: page, securityOrigin: page }, APP), false, permission);
     assert.equal(mayCheck(permission, "https://chat.example", { securityOrigin: page }, APP), false, permission);
@@ -66,7 +66,7 @@ test("only the app's pages may share a screen", () => {
   assert.equal(mayRequest("display-capture", { requestingUrl: page, securityOrigin: page }, APP), true);
   assert.equal(mayCheck("display-capture", "https://chat.example", { securityOrigin: page }, APP), true);
   assert.equal(mayCaptureScreen("https://chat.example", APP), true);
-  for (const url of ["https://other.example/", "comvoip://setup/index.html", "comvoip://picker/index.html", "not a url"]) {
+  for (const url of ["https://other.example/", "moose-app://setup/index.html", "moose-app://picker/index.html", "not a url"]) {
     assert.equal(mayRequest("display-capture", { requestingUrl: url, securityOrigin: url }, APP), false, url);
     assert.equal(mayCheck("display-capture", url, { securityOrigin: url }, APP), false, url);
     assert.equal(mayCaptureScreen(url, APP), false, url);

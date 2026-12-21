@@ -1,13 +1,13 @@
 //! Moderation on the server: slow mode, the verification wait counted
 //! from when this server stored a join, and reports to moderators.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says.
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says.
 
 mod common;
 
 use common::*;
-use comvoip_core::permissions::Permissions;
-use comvoip_core::report::report_key;
+use moose_core::permissions::Permissions;
+use moose_core::report::report_key;
 
 // -- Helpers ----------------------------------------------------------------
 
@@ -413,11 +413,11 @@ async fn a_member_files_at_most_ten_reports_an_hour_and_reports_go_after_thirty_
     assert_eq!(owner_client.reports().await.len(), 10);
 
     let day = 86_400;
-    comvoip_server::reports::expire(&server.pool, now() + 30 * day - 60)
+    moose_server::reports::expire(&server.pool, now() + 30 * day - 60)
         .await
         .unwrap();
     assert_eq!(owner_client.reports().await.len(), 10);
-    comvoip_server::reports::expire(&server.pool, now() + 30 * day + 60)
+    moose_server::reports::expire(&server.pool, now() + 30 * day + 60)
         .await
         .unwrap();
     assert!(owner_client.reports().await.is_empty());
@@ -482,7 +482,7 @@ impl Client {
 
 fn tagged(secret: [u8; 32]) -> pb::SendMessage {
     pb::SendMessage {
-        delete_tag: comvoip_core::deletion::tag(&secret).to_vec(),
+        delete_tag: moose_core::deletion::tag(&secret).to_vec(),
         ..Default::default()
     }
 }
@@ -606,7 +606,7 @@ async fn a_deleted_root_keeps_its_place_while_others_replies_remain_and_nothing_
     assert!(page[0].envelope.is_empty());
     assert_eq!(
         page[0].deleted_hash,
-        comvoip_core::encryption::envelope_hash(&[7; 32])
+        moose_core::encryption::envelope_hash(&[7; 32])
     );
     assert!(page[1].deletion);
     let kept: Vec<u8> = sqlx::query_scalar("SELECT envelope FROM messages WHERE id = $1")
@@ -707,7 +707,7 @@ async fn one_who_may_not_send_gets_a_deletion_stored_only_for_a_message_of_their
         .unwrap();
     let timeout = Change::Timeout(pb::Timeout {
         member: alice.identity.public().to_vec(),
-        until: comvoip_server::gateway::now_seconds() + 3600,
+        until: moose_server::gateway::now_seconds() + 3600,
         ..Default::default()
     });
     owner_client.submit_change(&owner.identity, timeout).await;
@@ -829,7 +829,7 @@ async fn a_deleted_messages_files_leave_the_disk_unless_it_is_reported_and_no_ot
     let (server, owner, mut owner_client) = founded().await;
     let (channel, _alice, mut alice, epoch) =
         shared_channel(&server, &owner, &mut owner_client, 0).await;
-    let now = comvoip_server::gateway::now_seconds();
+    let now = moose_server::gateway::now_seconds();
     let dir = server.app.config.media_dir.clone();
     tokio::fs::create_dir_all(&dir).await.unwrap();
     let file = |n: u8| dir.join(format!("{n:02x}").repeat(16));
@@ -902,7 +902,7 @@ async fn a_repeat_of_a_deleted_message_is_answered_beside_the_sweep_until_its_ma
     sqlx::query("INSERT INTO reports (space, channel, message, created_at) VALUES (0, $1, $2, $3)")
         .bind(channel as i64)
         .bind(first.id as i64)
-        .bind(comvoip_server::gateway::now_seconds() as i64)
+        .bind(moose_server::gateway::now_seconds() as i64)
         .execute(&server.pool)
         .await
         .unwrap();

@@ -1797,7 +1797,7 @@ fn a_member_names_the_servers_keeping_copies_of_a_conversation() {
     );
 }
 
-/// `cargo test --release -p comvoip-core replay_benchmark -- --ignored --nocapture`
+/// `cargo test --release -p moose-core replay_benchmark -- --ignored --nocapture`
 #[test]
 #[ignore = "run by hand with --release"]
 fn replay_benchmark_a_year_of_a_1000_member_community() {

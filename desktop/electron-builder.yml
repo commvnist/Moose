@@ -1,6 +1,6 @@
 # Installers for Windows (NSIS), macOS (DMG) and Linux (AppImage, deb).
 # `npm run dist` builds the app's files into web/ first.
-appId: io.github.commvnist.comvoip
+appId: io.github.commvnist.moose
 productName: Moose
 # Releases are uploaded by hand for now; nothing is published from a build.
 publish: null
@@ -14,12 +14,11 @@ files:
   # The tray's icons (build/ is left out unless named).
   - build/icons/32x32.png
   - build/tray/*.png
-# Invite and setup links as moose://<server>/invite#…, and comvoip:// as
-# before, registered with macOS and Linux here and by the app itself on
-# Windows (src/main.js).
+# Invite and setup links as moose://<server>/invite#…, registered with
+# macOS and Linux here and by the app itself on Windows (src/main.js).
 protocols:
   - name: Moose link
-    schemes: [moose, comvoip]
+    schemes: [moose]
 # Only this package's own code runs: no Node options or inspector from the
 # environment, no running as plain Node, and the app loaded only from its
 # archive, checked against a hash built into the program on Windows and
@@ -34,9 +33,9 @@ electronFuses:
   grantFileProtocolExtraPrivileges: false
 win:
   target: nsis
-  # As it was first called, so pinned shortcuts, the login entry and Windows'
-  # own permissions still find the program after an update.
-  executableName: ComVOIP
+  # Pinned shortcuts, the login entry and Windows' own permissions find the
+  # program by this name, so it stays the same across updates.
+  executableName: Moose
 nsis:
   oneClick: true
   perMachine: false

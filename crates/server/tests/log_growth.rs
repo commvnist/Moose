@@ -1,19 +1,19 @@
 //! How fast members may grow a log that is never pruned: by person, by
 //! everyone who manages nothing together, and by the length of each field;
 //! against a real server on a real PostgreSQL
-//! (COMVOIP_TEST_DATABASE_URL). Most entries go to the log's service
+//! (MOOSE_TEST_DATABASE_URL). Most entries go to the log's service
 //! itself, past the 20 requests a second of a connection, by a clock the
 //! test holds.
 
 mod common;
 
 use common::*;
-use comvoip_core::identity::{
+use moose_core::identity::{
     issue_device_certificate, rotate_identity, sign_recovery_change, sign_rotation,
 };
-use comvoip_core::names::{self, Field};
-use comvoip_core::permissions::Permissions;
-use comvoip_server::community::Failure;
+use moose_core::names::{self, Field};
+use moose_core::permissions::Permissions;
+use moose_server::community::Failure;
 
 /// Writes to a server's log as its members' devices would, in order, at
 /// `now` by both clocks.
@@ -283,7 +283,7 @@ async fn one_person_grows_the_log_only_so_far_by_long_documents_and_new_keys() {
             recovery: RecoveryKey::generate(),
         };
         let statement =
-            comvoip_core::identity::sign_rotation(statement_by, bob.id(), next.id(), writer.now);
+            moose_core::identity::sign_rotation(statement_by, bob.id(), next.id(), writer.now);
         // The recovery key stays the same person's.
         let next = Person {
             recovery: std::mem::replace(&mut bob.recovery, RecoveryKey::generate()),

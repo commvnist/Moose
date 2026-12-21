@@ -4,8 +4,8 @@
 //! are fetched again then. And the other side: answering a request that
 //! whoever took it on may have left without the right keys.
 
-use comvoip_core::encryption::{Group, KeyringTaken};
-use comvoip_core::permissions::Permissions;
+use moose_core::encryption::{Group, KeyringTaken};
+use moose_core::permissions::Permissions;
 
 use crate::sealed::random_below;
 use crate::{BTreeMap, BTreeSet, Engine, Id, Opened, Outgoing, PublicKey, pb};
@@ -564,14 +564,14 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::tests::engine;
-    use comvoip_core::encryption::{Head, HeldKey, MAX_KEYRING_KEYS};
+    use moose_core::encryption::{Head, HeldKey, MAX_KEYRING_KEYS};
 
     /// A message lies further back than one answer reaches from where this
     /// device joined, and the member who answers holds every key.
     #[test]
     fn an_honest_member_whose_answer_had_no_room_for_a_key_is_not_passed_over() {
         let e = engine();
-        let member = comvoip_core::keys::SigningKey::generate().public();
+        let member = moose_core::keys::SigningKey::generate().public();
         let head = Head {
             sequence: 0,
             hash: [0; 32],
@@ -633,8 +633,8 @@ mod tests {
     fn a_request_that_names_somebody_is_answered_late_unless_another_member_did() {
         let mut e = engine();
         let (named, other) = (
-            comvoip_core::keys::SigningKey::generate().public(),
-            comvoip_core::keys::SigningKey::generate().public(),
+            moose_core::keys::SigningKey::generate().public(),
+            moose_core::keys::SigningKey::generate().public(),
         );
         let head = Head {
             sequence: 0,
@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn a_member_is_answered_in_every_channel_at_once_but_not_over_and_over() {
-        let asker = comvoip_core::keys::SigningKey::generate().public();
+        let asker = moose_core::keys::SigningKey::generate().public();
         let mut answered = Answered::default();
         for channel in 0..50 {
             assert_eq!(answered.count(asker, channel, 0), Ok(()));

@@ -12,7 +12,7 @@ Each device keeps its account (identity seed, device key, engine state with ever
 
 Signal once shipped: a profile copied from a locked device opens nothing; today it opens everything (reading: by construction, `Store.open` reads the key from the same database).
 
-Non-goals: protecting a running, unlocked app (the key is in the worker's memory, as now); hiding that the browser has a ComVOIP account, or which home it uses; the operating system key stores (record 0001 item 4's plan), which can be added later as one more way to unlock; locking the account on other devices (removal and key changes already do that).
+Non-goals: protecting a running, unlocked app (the key is in the worker's memory, as now); hiding that the browser has a Moose account, or which home it uses; the operating system key stores (record 0001 item 4's plan), which can be added later as one more way to unlock; locking the account on other devices (removal and key changes already do that).
 
 ## Requirements and acceptance criteria
 
@@ -70,14 +70,14 @@ One lock per device, with one or two ways to unlock it: a passkey, a PIN, or bot
 
 - `K`, the storage key: AES-GCM 256, random. Seals the account record and every kept message, as the current key does. Held in memory non-extractable; made extractable only for the moment a lock change wraps it again, after R6's unlock.
 - The way's secret `w`: for a PIN, Argon2id(PIN, salt 16 random bytes, 64 MiB, 3 passes, 1 lane) → 32 bytes; for a passkey, its PRF output for a salt of 32 random bytes kept with the lock (never the vault's fixed salt, so the two outputs differ); for no lock (after one was turned off), none (see `device` below).
-- From `w`, by HKDF-SHA256 with no salt: `kek = HKDF(w, "comvoip.v1 device-lock kek")` (AES-GCM 256, non-extractable) and `auth = HKDF(w, "comvoip.v1 device-lock auth")` (32 bytes, sent to the home with remote wipe on).
+- From `w`, by HKDF-SHA256 with no salt: `kek = HKDF(w, "moose.v1 device-lock kek")` (AES-GCM 256, non-extractable) and `auth = HKDF(w, "moose.v1 device-lock auth")` (32 bytes, sent to the home with remote wipe on).
 - `share`: 32 random bytes the home keeps; imported as an AES-GCM 256 key.
 - The wrap: `inner = AES-GCM(kek, K raw)`; without remote wipe the wrap is `inner`, with it `AES-GCM(share, inner)`. The PIN way's wrap failing to open is the wrong-PIN signal when remote wipe is off.
 - The `device` way, for a lock turned off after it was on: a stored non-extractable AES-GCM key is `kek`, and `auth` is 32 random bytes kept beside it, so a copy still needs the home's share, which a removal deletes.
 
 ### Stored data (device)
 
-In the `comvoip` database's `kv` store:
+In the `moose` database's `kv` store:
 
 | key | before any lock (today) | once a lock was first turned on |
 |---|---|---|
@@ -94,7 +94,7 @@ In the `comvoip` database's `kv` store:
 - A change with remote wipe on stores the new share first (`PUT` with `keep` naming the current one, so the home holds both), then writes the lock naming it, adding the current id to `stale` in the same transaction. Each id in `stale` is deleted at the home (`DELETE`) after the change and at every opening until the home answers 204, then dropped. A crash before the lock is written leaves the device on the current lock, its share kept; the new row is deleted by the device's next `PUT`. A crash after leaves the device on the new lock, with the old id in `stale` (R5).
 - `generation`: 16 random bytes, new each time `K` changes (only at the first lock); `rekeying`: the old storage key while re-keying is under way.
 - `idle`: minutes, or null for "when the app closes".
-- `drafts`: one record, changed at most about once a second while something is written, and at once when it is emptied. As a message is sent, arrives or fails, it changes in the same write as `account`, or before it: whenever the app ends, the words are in it. It is the one record tabs change together (read, changed and written under the Web Lock `comvoip-drafts`), where each tab writes its own `account` over the others'; so a message on its way is in both, with the tab that sends it. That tab holds the lock `comvoip-tab-{id}`: once nobody does, the message wasn't sent. A release from before it (0.6.0) leaves it alone: after a first lock set there it no longer opens, and after a sign-out there it stays, sealed, until a release that knows it starts.
+- `drafts`: one record, changed at most about once a second while something is written, and at once when it is emptied. As a message is sent, arrives or fails, it changes in the same write as `account`, or before it: whenever the app ends, the words are in it. It is the one record tabs change together (read, changed and written under the Web Lock `moose-drafts`), where each tab writes its own `account` over the others'; so a message on its way is in both, with the tab that sends it. That tab holds the lock `moose-tab-{id}`: once nobody does, the message wasn't sent. A release from before it (0.6.0) leaves it alone: after a first lock set there it no longer opens, and after a sign-out there it stays, sealed, until a release that knows it starts.
 - The history database's `meta` store keeps the same `generation`.
 
 Re-keying, at the first lock only (the old key is non-extractable and can't be wrapped):
@@ -155,7 +155,7 @@ Not built. The app runs on its home's site, and its data belongs to that site's 
 - **Spoofing:** anyone can call `open`; it needs the 16-byte `id` (in the profile only) and the right `auth`. Without the profile nothing is learned.
 - **Tampering:** the lock record is in the clear; changing it (another salt, `kind`) only makes unwrapping fail, since `K` is under AES-GCM. Swapping a `device` way into a PIN-locked record needs a wrap under a key the attacker doesn't have.
 - **Repudiation:** no new actions to attribute.
-- **Information disclosure:** a copied profile with remote wipe off: guessing a PIN offline at the Argon2 cost; a passkey's PRF output can't be guessed. With remote wipe on, guesses go through the home's 10-try count. The home learns `SHA-256(auth)` and can guess a PIN offline against it, but holds no copy of the device's data; the home plus a stolen copy is the same as remote wipe off. The plain `lock` record shows that the browser has a locked ComVOIP account, its home's domain, and the way.
+- **Information disclosure:** a copied profile with remote wipe off: guessing a PIN offline at the Argon2 cost; a passkey's PRF output can't be guessed. With remote wipe on, guesses go through the home's 10-try count. The home learns `SHA-256(auth)` and can guess a PIN offline against it, but holds no copy of the device's data; the home plus a stolen copy is the same as remote wipe off. The plain `lock` record shows that the browser has a locked Moose account, its home's domain, and the way.
 - **Denial of service:** someone with the profile can spend the 10 tries and make the data unopenable on purpose; they could equally delete the profile. `open` is rate-limited per network.
 - **Elevation of privilege:** the share grants nothing at the home; the device's session token stays inside the sealed account record.
 
@@ -173,7 +173,7 @@ The other threads changing `store.ts`, `worker.ts` and `App.tsx` (profiles, meta
 |---|---|
 | a lock that leaves a CryptoKey or plain-key data (R1) | browser test reads IndexedDB after locking: no `CryptoKey` value in `kv`, no `key`, `account`, `signing-in` |
 | wrong PIN opens, right PIN fails (R2) | browser test: PIN lock, reload, wrong then right PIN, account and a kept message shown |
-| re-keying loses data (R5) | browser test: kept messages, lock on, reopen; resuming re-keying shown by a test that stops the page after step 2 through a test-only pause (`VITE_COMVOIP_TEST_HOOKS`) |
+| re-keying loses data (R5) | browser test: kept messages, lock on, reopen; resuming re-keying shown by a test that stops the page after step 2 through a test-only pause (`VITE_MOOSE_TEST_HOOKS`) |
 | stale tab writes (R10) | browser test: two pages, lock on in one, the other reloads to the unlock screen |
 | passkey lock (R3) | browser test with the virtual authenticator, which gives PRF output, as the sign-up tests use |
 | share released to a removed device, past 10 tries, after a key change (R4) | server integration tests in `crates/server/tests/accounts.rs` |

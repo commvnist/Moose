@@ -1,12 +1,12 @@
 //! Server networks: servers whose operators agreed to keep copies of each
 //! other's conversations.
 //!
-//! One server keeps a network's list (`COMVOIP_NETWORK_SERVERS`): the
+//! One server keeps a network's list (`MOOSE_NETWORK_SERVERS`): the
 //! network's id is that server's key, and the list (`Network`), signed
 //! with it, names it and the servers its operator listed; it is signed
 //! again only when they change (stored in `network_lists`). Another server
-//! joins by the network's invite (`COMVOIP_NETWORK`,
-//! `comvoip-network:{id}#{keeper}`), which its operator pastes: it reads
+//! joins by the network's invite (`MOOSE_NETWORK`,
+//! `moose-network:{id}#{keeper}`), which its operator pastes: it reads
 //! the list from the keeper at start and every 10 minutes, keeps the
 //! newest the id's key signed (`network_lists`, so a restart while the
 //! keeper is down keeps the network), and its card names the id. Two
@@ -32,10 +32,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_core::address::Host;
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1 as pb;
+use moose_core::address::Host;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_proto::Message as _;
+use moose_proto::v1 as pb;
 use sqlx::PgPool;
 
 use crate::account::Failure;
@@ -52,7 +52,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_MAX_BYTES: usize = 256 * 1024;
 /// Conversations in one answer to a peer asking which to copy.
 const REPLICAS_PAGE: i64 = 1000;
-const INVITE_SCHEME: &str = "comvoip-network:";
+const INVITE_SCHEME: &str = "moose-network:";
 
 /// A network's invite: its id, the key of the server keeping its list,
 /// and that server's domain.
@@ -63,7 +63,7 @@ pub struct Invite {
 }
 
 impl Invite {
-    /// Reads `comvoip-network:{id}#{keeper}`, the id a 32-byte key in
+    /// Reads `moose-network:{id}#{keeper}`, the id a 32-byte key in
     /// base64url without padding; `None` for anything else.
     pub fn parse(text: &str) -> Option<Invite> {
         let (id, keeper) = text.trim().strip_prefix(INVITE_SCHEME)?.split_once('#')?;
@@ -95,7 +95,7 @@ pub fn id_of(config: &Config, key: &PublicKey) -> Option<String> {
     }
 }
 
-/// The invite to the network this server keeps, for `comvoipd
+/// The invite to the network this server keeps, for `moosed
 /// network-invite`; `None` where it keeps none.
 pub async fn invite(config: &Config) -> Result<Option<String>, ServerError> {
     if !matches!(config.network, Some(NetworkConfig::Keep(_))) {
@@ -238,7 +238,7 @@ impl Network {
             .peers
             .get_public(
                 keeper,
-                "/.well-known/comvoip/network",
+                "/.well-known/moose/network",
                 READ_TIMEOUT,
                 LIST_MAX_BYTES,
             )
@@ -464,7 +464,7 @@ async fn copy_from(app: &Arc<App>, peer: &Host) {
     }
 }
 
-/// `GET /.well-known/comvoip/network`: the list of this server's network
+/// `GET /.well-known/moose/network`: the list of this server's network
 /// as signed by its keeper. Any site may read it.
 pub async fn list(State(app): State<Arc<App>>) -> Response {
     let signed = app

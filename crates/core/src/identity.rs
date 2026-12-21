@@ -4,11 +4,11 @@
 
 use std::collections::BTreeSet;
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{
+use hkdf::Hkdf;
+use moose_proto::Message;
+use moose_proto::v1::{
     DeviceCertificate, IdentityDocument, RecoveryChange, RecoveryPublic, RotationStatement, Signed,
 };
-use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -94,11 +94,11 @@ impl RecoveryKey {
     }
 
     pub fn signing_key(&self) -> SigningKey {
-        SigningKey::from_seed(&self.derive(b"comvoip.v1 recovery sign"))
+        SigningKey::from_seed(&self.derive(b"moose.v1 recovery sign"))
     }
 
     pub fn seal_secret(&self) -> SealSecret {
-        SealSecret::from(*self.derive(b"comvoip.v1 recovery seal"))
+        SealSecret::from(*self.derive(b"moose.v1 recovery seal"))
     }
 
     pub fn public(&self) -> RecoveryPublic {

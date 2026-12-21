@@ -36,7 +36,7 @@ Chosen option: **1, spaces**, because it delivers R3, R8 and R11 by running code
 
 - Good: group conversations get history for new members and devices, leave, kick (by the owner), the audit log and later calls with no new encryption code.
 - Good: a conversation invite names the invitee's identity, so its code is useless to anyone else, including the home server that relays it.
-- Bad: a group whose owner stops using ComVOIP pauses sending after 7 days for good; its members start a new group, losing nothing they can read.
+- Bad: a group whose owner stops using Moose pauses sending after 7 days for good; its members start a new group, losing nothing they can read.
 - Bad: each stored table that a log or its groups own gains a `space` column in its key, and every service query names it. An image from before this change cannot run on the migrated schema, so this lands before the first release, and rolling it back means a forward fix or restoring the database from before the migration.
 - Bad: conversations carry the community log's machinery (head gossip, attestations) that a 2-person log hardly needs. It costs a few small entries and an hourly attestation per member.
 

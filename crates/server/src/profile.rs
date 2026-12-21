@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use comvoip_core::address;
+use moose_core::address;
 
 use crate::App;
 use crate::account::{Failure, lock_account, signed_in};
@@ -46,7 +46,7 @@ pub async fn put(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /.well-known/comvoip/profile/{name}`: the account's sealed
+/// `GET /.well-known/moose/profile/{name}`: the account's sealed
 /// profile, for any site's app to open with the key its messages carry.
 pub async fn get(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
     // Names are stored lowercase; one that cannot exist is simply not found.

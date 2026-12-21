@@ -10,10 +10,10 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use comvoip_core::keys::PublicKey;
-use comvoip_core::report::{MAX_COPIES, MAX_COPY_BYTES, verify_report_key};
-use comvoip_core::wait;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use moose_core::keys::PublicKey;
+use moose_core::report::{MAX_COPIES, MAX_COPY_BYTES, verify_report_key};
+use moose_core::wait;
+use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 
 use crate::Outgoing;
@@ -91,7 +91,7 @@ impl Reports {
              ON CONFLICT (device) DO UPDATE SET signed = EXCLUDED.signed, updated_at = now()",
         )
         .bind(device.as_bytes().as_slice())
-        .bind(comvoip_proto::Message::encode_to_vec(signed))
+        .bind(moose_proto::Message::encode_to_vec(signed))
         .execute(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -125,7 +125,7 @@ impl Reports {
                 .map_err(ServerError::from)?;
         let keys = rows
             .iter()
-            .filter_map(|b| <pb::Signed as comvoip_proto::Message>::decode(b.as_slice()).ok())
+            .filter_map(|b| <pb::Signed as moose_proto::Message>::decode(b.as_slice()).ok())
             .collect();
         Ok(pb::ReportKeys { keys })
     }

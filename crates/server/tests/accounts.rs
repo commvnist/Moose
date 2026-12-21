@@ -1,14 +1,14 @@
 //! Home accounts end to end: passkeys, passwords (OPAQUE), admission,
 //! sessions, the vault and identity documents, against a real PostgreSQL.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as for the gateway tests.
+//! Set MOOSE_TEST_DATABASE_URL as for the gateway tests.
 
 mod common;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
-use comvoip_core::account::Suite;
+use moose_core::account::Suite;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -721,7 +721,7 @@ async fn identity_documents_are_public_for_home_accounts_only() {
 
     let response = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/owner", http.base))
+        .get(format!("{}/.well-known/moose/id/owner", http.base))
         .send()
         .await
         .unwrap();
@@ -729,12 +729,12 @@ async fn identity_documents_are_public_for_home_accounts_only() {
     assert_eq!(response.headers()["access-control-allow-origin"], "*");
     let bytes = response.bytes().await.unwrap();
     let signed = pb::Signed::decode(bytes.as_ref()).unwrap();
-    let document = comvoip_core::identity::verify_document(&signed).unwrap();
+    let document = moose_core::identity::verify_document(&signed).unwrap();
     assert_eq!(document.identity_key, owner.id());
 
     let missing = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/nobody", http.base))
+        .get(format!("{}/.well-known/moose/id/nobody", http.base))
         .send()
         .await
         .unwrap();
@@ -820,7 +820,7 @@ async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
         "an 11th wrong password from another /64 of the same /56"
     );
     // Across sites, the name takes only so many wrong passwords an hour.
-    let per_name = comvoip_server::account::WRONG_PASSWORDS_PER_NAME as usize;
+    let per_name = moose_server::account::WRONG_PASSWORDS_PER_NAME as usize;
     for n in 10..per_name {
         http.forwarded_for = Some(format!("2001:db8:{:x}::1", 0x100 + n));
         assert_eq!(
@@ -854,7 +854,7 @@ async fn expiry_removes_only_expired_sessions() {
         .execute(&server.pool)
         .await
         .unwrap();
-    comvoip_server::account::expire(&server.pool).await.unwrap();
+    moose_server::account::expire(&server.pool).await.unwrap();
     let left: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM account_sessions")
         .fetch_all(&server.pool)
         .await
@@ -1083,7 +1083,7 @@ async fn an_identity_document_is_found_by_its_name_in_any_letter_case() {
     password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
     let response = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/Owner", http.base))
+        .get(format!("{}/.well-known/moose/id/Owner", http.base))
         .send()
         .await
         .unwrap();
@@ -1294,17 +1294,17 @@ async fn put_identity(http: &Http, token: &str, document: &pb::Signed) -> HttpRe
     .await
 }
 
-async fn served_document(http: &Http, name: &str) -> comvoip_core::identity::Document {
+async fn served_document(http: &Http, name: &str) -> moose_core::identity::Document {
     let bytes = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/{name}", http.base))
+        .get(format!("{}/.well-known/moose/id/{name}", http.base))
         .send()
         .await
         .unwrap()
         .bytes()
         .await
         .unwrap();
-    comvoip_core::identity::verify_document(&pb::Signed::decode(bytes.as_ref()).unwrap()).unwrap()
+    moose_core::identity::verify_document(&pb::Signed::decode(bytes.as_ref()).unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -1485,8 +1485,8 @@ async fn storing_a_removal_ends_the_removed_device_s_sessions_and_those_naming_n
         assert!(live(token).await);
     }
 
-    let without_phone = comvoip_core::identity::next_document(&owner.identity, &listing, |c| {
-        comvoip_core::identity::revoke_device(c, &phone)
+    let without_phone = moose_core::identity::next_document(&owner.identity, &listing, |c| {
+        moose_core::identity::revoke_device(c, &phone)
     })
     .unwrap();
     assert_eq!(
@@ -1507,7 +1507,7 @@ async fn storing_a_removal_ends_the_removed_device_s_sessions_and_those_naming_n
     assert!(live(&tablet_token).await);
     // Its token no longer opens the account.
     let next =
-        comvoip_core::identity::next_document(&owner.identity, &without_phone, |_| {}).unwrap();
+        moose_core::identity::next_document(&owner.identity, &without_phone, |_| {}).unwrap();
     assert_eq!(put_identity(&http, &phone_token, &next).await.status, 401);
     // A later change that removes no one more ends no session, though the
     // document still lists a revoked key.
@@ -1534,8 +1534,8 @@ async fn storing_a_removal_ends_the_removed_device_s_sessions_and_those_naming_n
         .as_str()
         .unwrap()
         .to_string();
-    let without_tablet = comvoip_core::identity::next_document(&owner.identity, &next, |c| {
-        comvoip_core::identity::revoke_device(c, &tablet)
+    let without_tablet = moose_core::identity::next_document(&owner.identity, &next, |c| {
+        moose_core::identity::revoke_device(c, &tablet)
     })
     .unwrap();
     assert_eq!(
@@ -1576,8 +1576,8 @@ async fn a_removed_device_s_open_connection_is_closed() {
     let (mut laptop, ready) = Client::login_with(&server, &owner, listing.clone()).await;
     ready.unwrap();
     // The phone removes it.
-    let without_laptop = comvoip_core::identity::next_document(&owner.identity, &listing, |c| {
-        comvoip_core::identity::revoke_device(c, &owner.device.public())
+    let without_laptop = moose_core::identity::next_document(&owner.identity, &listing, |c| {
+        moose_core::identity::revoke_device(c, &owner.device.public())
     })
     .unwrap();
     assert_eq!(
@@ -1693,8 +1693,8 @@ async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
     let minted = minted.body["token"].as_str().unwrap().to_string();
     assert_eq!(me(minted.clone()).await, 200);
 
-    let without_phone = comvoip_core::identity::next_document(&owner.identity, &listing, |c| {
-        comvoip_core::identity::revoke_device(c, &phone)
+    let without_phone = moose_core::identity::next_document(&owner.identity, &listing, |c| {
+        moose_core::identity::revoke_device(c, &phone)
     })
     .unwrap();
     assert_eq!(
@@ -1736,7 +1736,7 @@ fn key_change<'a>(
     KeyChange {
         passkey: true,
         password,
-        statement: comvoip_core::identity::sign_rotation(recovery, old.id(), new.id(), now()),
+        statement: moose_core::identity::sign_rotation(recovery, old.id(), new.id(), now()),
         document: document_listing(new, address, 2, &[], &old.recovery),
     }
 }
@@ -1936,7 +1936,7 @@ async fn changing_keys_replaces_every_way_in_and_moves_the_account_to_the_new_id
     let served = http
         .client
         .get(format!(
-            "{}/.well-known/comvoip/rotation/{}",
+            "{}/.well-known/moose/rotation/{}",
             http.base,
             B64.encode(owner.id().as_bytes())
         ))
@@ -1952,7 +1952,7 @@ async fn changing_keys_replaces_every_way_in_and_moves_the_account_to_the_new_id
     let none = http
         .client
         .get(format!(
-            "{}/.well-known/comvoip/rotation/{}",
+            "{}/.well-known/moose/rotation/{}",
             http.base,
             B64.encode(new.id().as_bytes())
         ))
@@ -2024,15 +2024,11 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
 
     let mut cases: Vec<(&str, KeyChange, u16)> = Vec::new();
     let mut wrong_recovery = right();
-    wrong_recovery.statement = comvoip_core::identity::sign_rotation(
-        &RecoveryKey::generate(),
-        owner.id(),
-        new.id(),
-        now(),
-    );
+    wrong_recovery.statement =
+        moose_core::identity::sign_rotation(&RecoveryKey::generate(), owner.id(), new.id(), now());
     cases.push(("another recovery key", wrong_recovery, 403));
     let mut other_old = right();
-    other_old.statement = comvoip_core::identity::sign_rotation(
+    other_old.statement = moose_core::identity::sign_rotation(
         &owner.recovery,
         SigningKey::generate().public(),
         new.id(),
@@ -2064,7 +2060,7 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
     cases.push(("a document naming another address", elsewhere, 400));
     let mut taken = right();
     taken.statement =
-        comvoip_core::identity::sign_rotation(&owner.recovery, owner.id(), other.id(), now());
+        moose_core::identity::sign_rotation(&owner.recovery, owner.id(), other.id(), now());
     taken.document = document_listing(&other, &address, 2, &[], &owner.recovery);
     cases.push(("another account's identity key", taken, 400));
 
@@ -2634,9 +2630,9 @@ async fn community_with(member: &Person) -> TestServer {
 /// Registration's admission for a move: `signer`'s move proof for `name`
 /// here at `time`, carrying `current` as the identity's document.
 fn move_proof(signer: &Person, current: &pb::Signed, name: &str, time: u64) -> Value {
-    let signature = comvoip_core::account::sign_move_proof(
+    let signature = moose_core::account::sign_move_proof(
         &signer.identity,
-        &comvoip_core::address::Host::parse(DOMAIN).unwrap(),
+        &moose_core::address::Host::parse(DOMAIN).unwrap(),
         name,
         time,
     );
@@ -2786,7 +2782,7 @@ async fn a_move_proof_is_refused_unless_a_member_signed_it_for_this_name_just_no
     );
     let missing = http
         .client
-        .get(format!("{}/.well-known/comvoip/id/alice", http.base))
+        .get(format!("{}/.well-known/moose/id/alice", http.base))
         .send()
         .await
         .unwrap();
@@ -2867,7 +2863,7 @@ async fn change_keys_elsewhere(server: &TestServer, person: &Person) -> (Person,
         &renewed.recovery,
     );
     let rotate = Change::RotateIdentity(pb::RotateIdentity {
-        statement: Some(comvoip_core::identity::sign_rotation(
+        statement: Some(moose_core::identity::sign_rotation(
             &person.recovery,
             person.id(),
             renewed.id(),
@@ -2960,7 +2956,7 @@ async fn a_sign_in_is_checked_against_a_document_stored_while_it_ran() {
     let address = format!("owner@{DOMAIN}");
     let first = owner.document_at(&address, 1);
     let new_recovery = RecoveryKey::generate();
-    let changed = comvoip_core::identity::change_recovery(
+    let changed = moose_core::identity::change_recovery(
         &owner.identity,
         &first,
         &owner.recovery,
@@ -3058,7 +3054,7 @@ async fn an_account_answers_only_to_the_recovery_key_its_own_document_names() {
     );
     assert_eq!(
         served_document(&http, "alice").await.recovery.sign_key,
-        comvoip_core::identity::verify_document(&away)
+        moose_core::identity::verify_document(&away)
             .unwrap()
             .recovery
             .sign_key
@@ -3240,11 +3236,11 @@ async fn word(
     http: &Http,
     person: &Person,
     device: &PublicKey,
-) -> comvoip_server::account::AccountWord {
+) -> moose_server::account::AccountWord {
     let said = http
         .client
         .get(format!(
-            "{}/.well-known/comvoip/word/{}/{}",
+            "{}/.well-known/moose/word/{}/{}",
             http.base,
             B64.encode(person.id().to_vec()),
             B64.encode(device.to_vec()),
@@ -3267,7 +3263,7 @@ async fn remove_device(http: &Http, token: &str, device: &PublicKey) -> u16 {
 
 /// The version after `document` with these removals.
 fn revoking(person: &Person, document: &pb::Signed, revoked: &[PublicKey]) -> pb::Signed {
-    comvoip_core::identity::next_document(&person.identity, document, |c| {
+    moose_core::identity::next_document(&person.identity, document, |c| {
         c.revoked = revoked.to_vec()
     })
     .unwrap()
@@ -3315,7 +3311,7 @@ async fn only_the_removal_of_a_device_by_name_from_a_signed_in_one_tells_it_to_d
     assert_eq!(share.status, 204, "{:?}", share.body);
     let devices = async || {
         let reply = http.get_as("/v1/account/devices", token).await;
-        serde_json::from_value::<comvoip_server::account::AccountDevices>(reply.body).unwrap()
+        serde_json::from_value::<moose_server::account::AccountDevices>(reply.body).unwrap()
     };
     let mut signed_in = vec![
         B64.encode(owner.device.public().to_vec()),
@@ -3424,7 +3420,7 @@ async fn a_refused_device_is_shown_the_document_that_leaves_it_out() {
     });
     let entry = client.entry(&alice.identity, joined).await;
     client.submit(entry).await.unwrap();
-    let away = comvoip_core::identity::next_document(&alice.identity, &listing, |c| {
+    let away = moose_core::identity::next_document(&alice.identity, &listing, |c| {
         c.address = Address::parse("alice@elsewhere.example").unwrap();
         c.revoked.push(alice.device.public());
     })
@@ -3673,7 +3669,7 @@ async fn the_home_takes_a_new_recovery_key_only_with_the_current_one_s_signature
 
     // Signed by a key that isn't the account's recovery key: refused.
     let thief = RecoveryKey::generate();
-    let forged = comvoip_core::identity::change_recovery(
+    let forged = moose_core::identity::change_recovery(
         &owner.identity,
         &sign_document(
             &owner.identity,
@@ -3695,7 +3691,7 @@ async fn the_home_takes_a_new_recovery_key_only_with_the_current_one_s_signature
     assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
 
     let new_recovery = RecoveryKey::generate();
-    let changed = comvoip_core::identity::change_recovery(
+    let changed = moose_core::identity::change_recovery(
         &owner.identity,
         &first,
         &owner.recovery,
@@ -3719,7 +3715,7 @@ async fn the_home_takes_a_new_recovery_key_only_with_the_current_one_s_signature
     assert_eq!(pinned, new_recovery.signing_key().public().to_vec());
 
     // The replaced key can sign no further change.
-    let again = comvoip_core::identity::change_recovery(
+    let again = moose_core::identity::change_recovery(
         &owner.identity,
         &first,
         &owner.recovery,
@@ -3727,7 +3723,7 @@ async fn the_home_takes_a_new_recovery_key_only_with_the_current_one_s_signature
         now(),
     )
     .unwrap();
-    let next = comvoip_core::identity::next_document(&owner.identity, &again, |_| {}).unwrap();
+    let next = moose_core::identity::next_document(&owner.identity, &again, |_| {}).unwrap();
     let refused = put_identity(&http, &token, &next).await;
     assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
 }
@@ -3735,7 +3731,7 @@ async fn the_home_takes_a_new_recovery_key_only_with_the_current_one_s_signature
 #[tokio::test]
 async fn a_server_holding_an_older_document_signs_in_a_device_whose_recovery_key_changed() {
     let (server, owner, _client) = founded().await;
-    let changed = comvoip_core::identity::change_recovery(
+    let changed = moose_core::identity::change_recovery(
         &owner.identity,
         &owner.document(1, vec![]),
         &owner.recovery,
@@ -3787,7 +3783,7 @@ async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
     let token = made.body["token"].as_str().unwrap().to_string();
     let get = |name: &str| {
         http.client
-            .get(format!("{}/.well-known/comvoip/profile/{name}", http.base))
+            .get(format!("{}/.well-known/moose/profile/{name}", http.base))
             .send()
     };
     assert_eq!(get("owner").await.unwrap().status(), 404);
@@ -4076,8 +4072,8 @@ async fn a_device_s_shares_go_with_the_device_and_with_a_key_change_except_the_a
     // Removing the phone deletes its share; the others' stay.
     let listing = document_listing(&owner, &address, 2, &[phone, tablet], &owner.recovery);
     assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
-    let without_phone = comvoip_core::identity::next_document(&owner.identity, &listing, |c| {
-        comvoip_core::identity::revoke_device(c, &phone)
+    let without_phone = moose_core::identity::next_document(&owner.identity, &listing, |c| {
+        moose_core::identity::revoke_device(c, &phone)
     })
     .unwrap();
     assert_eq!(
@@ -4141,9 +4137,9 @@ fn member_key_proof(
     let proof = admission["member_proof"].as_object_mut().unwrap();
     proof.insert("member_profile".into(), json!(B64.encode(profile)));
     if let Some(member) = member {
-        let signature = comvoip_core::account::sign_move_proof(
+        let signature = moose_core::account::sign_move_proof(
             member,
-            &comvoip_core::address::Host::parse(DOMAIN).unwrap(),
+            &moose_core::address::Host::parse(DOMAIN).unwrap(),
             "alice",
             time,
         );
@@ -4160,7 +4156,7 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
     let server = community_with(&member).await;
     let http = Http::new(&server);
     let current = alice.document(1, vec![]);
-    let profile = comvoip_core::member::profile(&alice.identity, &current, &member.id());
+    let profile = moose_core::member::profile(&alice.identity, &current, &member.id());
     let at = now();
 
     let stranger = Person::new();
@@ -4174,7 +4170,7 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
             member_key_proof(
                 &alice,
                 &current,
-                &comvoip_core::member::profile(&alice.identity, &current, &stranger.id()),
+                &moose_core::member::profile(&alice.identity, &current, &stranger.id()),
                 Some(&stranger.identity),
                 at,
             ),
@@ -4188,7 +4184,7 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
             member_key_proof(
                 &alice,
                 &current,
-                &comvoip_core::member::profile(
+                &moose_core::member::profile(
                     &stranger.identity,
                     &stranger.document(1, vec![]),
                     &member.id(),

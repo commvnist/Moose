@@ -3,9 +3,9 @@ use crate::address::Address;
 use crate::community::{invite_code_hash, sign_attestation, sign_entry, verify_attestation};
 use crate::identity::{DocumentContent, RecoveryKey, sign_document};
 use crate::keys::SigningKey;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1 as pb;
-use comvoip_proto::v1::community_entry::Change;
+use moose_proto::Message as _;
+use moose_proto::v1 as pb;
+use moose_proto::v1::community_entry::Change;
 
 struct Person {
     key: SigningKey,

@@ -31,7 +31,7 @@
 //! commit with a path does.
 //!
 //! Messages are not MLS application messages. Each epoch yields a 32-byte
-//! epoch key (the MLS exporter, label `comvoip.v1 epoch-key`); a message is
+//! epoch key (the MLS exporter, label `moose.v1 epoch-key`); a message is
 //! sealed with it (XChaCha20-Poly1305) and signed by the sending device.
 //! Members keep every epoch key they held, and hand them to a new reader
 //! entitled to history as a keyring sealed to that reader alone, so history
@@ -43,8 +43,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, Signed};
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, Signed};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
@@ -100,14 +100,14 @@ fn encoded_key_len(bytes: &[u8]) -> Option<usize> {
 }
 /// The group context extension holding the log head (private-use range).
 const HEAD_EXTENSION: u16 = 0xF0C0;
-const EPOCH_KEY_LABEL: &str = "comvoip.v1 epoch-key";
+const EPOCH_KEY_LABEL: &str = "moose.v1 epoch-key";
 /// HKDF info prefix giving each channel its own key from a group's epoch
 /// key: a reader of one channel's history learns nothing of another
 /// channel that shared its group.
-const CHANNEL_KEY_LABEL: &[u8] = b"comvoip.v1 channel-key";
-const ENVELOPE_CONTEXT: &[u8] = b"comvoip.v1 envelope";
-const KEY_COMMITMENT_LABEL: &[u8] = b"comvoip.v1 key-commitment";
-const KEYRING_LABEL: &[u8] = b"comvoip.v1 keyring";
+const CHANNEL_KEY_LABEL: &[u8] = b"moose.v1 channel-key";
+const ENVELOPE_CONTEXT: &[u8] = b"moose.v1 envelope";
+const KEY_COMMITMENT_LABEL: &[u8] = b"moose.v1 key-commitment";
+const KEYRING_LABEL: &[u8] = b"moose.v1 keyring";
 /// Largest envelope ciphertext: the server's message limit.
 pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
 /// The AEAD tag added to every ciphertext.
@@ -545,7 +545,7 @@ fn group_head(extensions: &Extensions<GroupContext>) -> Option<Head> {
 /// extensions, so it needs no update path: its size does not grow with
 /// the blank nodes of the tree. The authenticated data is inside the
 /// committer's signature (RFC 9420, FramedContentTBS).
-const HEAD_AAD: &[u8] = b"comvoip.v1 head";
+const HEAD_AAD: &[u8] = b"moose.v1 head";
 
 fn head_aad(head: Head) -> Vec<u8> {
     let mut aad = HEAD_AAD.to_vec();
@@ -2088,7 +2088,7 @@ pub struct Opened {
 /// that identity with that nonce.
 pub fn message_ref(identity: &PublicKey, nonce: &[u8]) -> [u8; 16] {
     let digest = Sha256::new()
-        .chain_update(b"comvoip.v1 message ref")
+        .chain_update(b"moose.v1 message ref")
         .chain_update(identity.as_bytes())
         .chain_update(nonce)
         .finalize();
@@ -3144,7 +3144,7 @@ fn keyring_page(keys: &BTreeMap<u64, Vec<Held>>, before: Option<u64>) -> pb::Key
 }
 
 /// A channel's key at a group epoch: HKDF-Expand(epoch key,
-/// "comvoip.v1 channel-key" || channel id, 32).
+/// "moose.v1 channel-key" || channel id, 32).
 fn channel_key(epoch_key: &[u8; 32], channel: Id) -> [u8; 32] {
     let hk = hkdf::Hkdf::<Sha256>::from_prk(epoch_key).expect("a 32-byte key is a SHA-256 PRK");
     let mut info = CHANNEL_KEY_LABEL.to_vec();
@@ -3156,7 +3156,7 @@ fn channel_key(epoch_key: &[u8; 32], channel: Id) -> [u8; 32] {
 }
 
 /// What a message's signed body carries to name the channel key it was
-/// sealed under: HKDF-Expand(key, "comvoip.v1 key-commitment", 32). It
+/// sealed under: HKDF-Expand(key, "moose.v1 key-commitment", 32). It
 /// gives nothing of the key away.
 pub fn key_commitment(key: &[u8; 32]) -> [u8; 32] {
     let hk = hkdf::Hkdf::<Sha256>::from_prk(key).expect("a 32-byte key is a SHA-256 PRK");

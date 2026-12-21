@@ -8,7 +8,7 @@
 
 ## Problem
 
-ComVOIP tells nobody that anything happened unless its tab is open and looked at. A server in the rail shows one dot for "something arrived while another server was shown"; channels show nothing; a message that arrived while the device was offline lights nothing at all (`web/src/worker.ts`, `c.unread` is set only for live, non-history messages). There is no way to name someone in a message, no notification on any platform, and a phone with the app closed learns of a direct message only when it is next opened. People coming from Discord expect all three: a push on the phone for a direct message or a mention, an @mention that reaches the person named, and unread and mention badges on channels and servers.
+Moose tells nobody that anything happened unless its tab is open and looked at. A server in the rail shows one dot for "something arrived while another server was shown"; channels show nothing; a message that arrived while the device was offline lights nothing at all (`web/src/worker.ts`, `c.unread` is set only for live, non-history messages). There is no way to name someone in a message, no notification on any platform, and a phone with the app closed learns of a direct message only when it is next opened. People coming from Discord expect all three: a push on the phone for a direct message or a mention, an @mention that reaches the person named, and unread and mention badges on channels and servers.
 
 Signals, with readings now:
 
@@ -39,7 +39,7 @@ Non-goals:
   - Erin closes her browser on her phone; Bea mentions her; within seconds her phone shows "You were mentioned on b.example".
   - Edge: a burst of 50 messages in a direct conversation gives one notification, not 50.
   - Edge: the direct conversation is hosted on Bea's home and Erin's device reaches it through Erin's home (the default relay): Erin is still woken.
-  - The Android app: with a UnifiedPush distributor (ntfy, say) installed, the app registers with it and shows the same notifications natively; without one, Settings says "Install a UnifiedPush app, such as ntfy, to get notifications when ComVOIP is closed."
+  - The Android app: with a UnifiedPush distributor (ntfy, say) installed, the app registers with it and shows the same notifications natively; without one, Settings says "Install a UnifiedPush app, such as ntfy, to get notifications when Moose is closed."
 - **R5 Push learns little.** The push service sees neither content nor sender, and payloads have a fixed size. The server that stores a message learns which of its devices the message wakes and, from the sender's hints, which members and roles it mentions (whether or not they turned notifications on; never stored or logged). The home learns which of its account's devices are woken and when, and which server sends each wake by its network address, but not which channel or sender. Source: the request's "privacy-preserving" (coordinator's note, 2026-12-15) and record 0001's drivers.
 - **R6 Self-hostable without Google.** The server sends standard Web Push (RFC 8030, 8291, 8292), which works with any push service a browser or UnifiedPush distributor uses; nothing needs an account with Google or anyone else. Source: the request's "self-hostable without depending on Google where possible".
 - **R7 Controls.** Notifications are off until the person turns them on (the browser asks permission then); a server's level is "All messages", "Only mentions" (default) or "Nothing"; conversations always notify unless notifications are off; "Show message text" can be turned off. Where push isn't available (no `PushManager`, the browser refuses, or the Android app with no distributor), the toggle says why and notifications still show while the app runs. Source: Discord's defaults, chosen under the owner's delegation (2026-12-15: "Go with your recommendation").
@@ -125,7 +125,7 @@ enum WakeLevel {
 - in a conversation: every message;
 - in the community: level ALL: every message; MENTIONS: when the device's identity is in `identities`, holds a role in `roles` that is mentionable or the sender has Mention @everyone in the channel, or `everyone` is set and the sender has Mention @everyone there (as Discord). Identities and roles that aren't the channel's readers are ignored. `@here` wakes no one (it names who is online).
 
-An older server answers `SetWake` with an error; the app then counts that server as giving no wakes until its next connection, and doesn't retry. "No connection to this process" is per process: with several processes (`COMVOIP_PROCESSES`), a device connected to another one may be woken too; its push notification and the app's own carry the same tag, so the device shows one.
+An older server answers `SetWake` with an error; the app then counts that server as giving no wakes until its next connection, and doesn't retry. "No connection to this process" is per process: with several processes (`MOOSE_PROCESSES`), a device connected to another one may be woken too; its push notification and the app's own carry the same tag, so the device shows one.
 
 A device's wake is coalesced per space to one each 30 s (a mention after an "all" wake still goes). Wakes go out from a queue of at most 10,000, 16 requests at once, batched per home; past the queue's size wakes are dropped and counted in a log line. A wake row unused and unrenewed for 30 days is deleted; a device renews it on every connection. The app asks once for each place: when it signs in there, or, where the log doesn't list the device yet, as soon as it does (a conversation begun or joined while the app runs, a device linked later). It asks again when the level changes, and, at a server a conversation or community has just moved to, for about two minutes while that server refuses it because the move hasn't landed.
 
@@ -141,8 +141,8 @@ Removing a device or ending its session (sign-out, key change, removal) deletes 
 ### Dependencies
 
 - Push services: one HTTPS POST per push, 5 s timeout, no redirects, public addresses only (the resolver `servers.rs` uses for cards), no retry. When a push service is down, the device gets no push and catches up when opened.
-- Member homes: one HTTPS POST per batch, 5 s timeout, no redirects, public addresses only (or `COMVOIP_PEER_ORIGINS` in tests), no retry.
-- Crates: `p256` 0.13 (ECDH, ECDSA), `hkdf` 0.12, `aes-gcm` 0.10, already in `Cargo.lock` (p256 and aes-gcm through OpenMLS's RustCrypto backend and hpke-rs, hkdf through opaque-ke and comvoip-core), now named by the server: no new crate enters the build. A Web Push crate (`web-push`) was weighed and lost: it brings its own HTTP client and `ece` with OpenSSL, crates the tree doesn't have, for about 150 lines of encryption RFC 8291's own example checks.
+- Member homes: one HTTPS POST per batch, 5 s timeout, no redirects, public addresses only (or `MOOSE_PEER_ORIGINS` in tests), no retry.
+- Crates: `p256` 0.13 (ECDH, ECDSA), `hkdf` 0.12, `aes-gcm` 0.10, already in `Cargo.lock` (p256 and aes-gcm through OpenMLS's RustCrypto backend and hpke-rs, hkdf through opaque-ke and moose-core), now named by the server: no new crate enters the build. A Web Push crate (`web-push`) was weighed and lost: it brings its own HTTP client and `ece` with OpenSSL, crates the tree doesn't have, for about 150 lines of encryption RFC 8291's own example checks.
 
 ## Risks and threat model
 

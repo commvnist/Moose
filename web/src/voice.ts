@@ -121,7 +121,7 @@ function hotkey(value: unknown): string | null {
   return typeof value === "string" && parseHotkey(value) ? value : null;
 }
 
-const store = localSettings<VoiceSettings>("comvoip.voice", (saved) => {
+const store = localSettings<VoiceSettings>("moose.voice", (saved) => {
   const s = (saved ?? {}) as Partial<Record<keyof VoiceSettings, unknown>>;
   return {
     muteKey: hotkey(s.muteKey),

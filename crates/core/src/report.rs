@@ -8,9 +8,9 @@
 //! signature ([`crate::encryption::verify_sealed`]) and that it is the
 //! message the server lists for the report ([`verify`]).
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, Signed};
 use hkdf::Hkdf;
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, Signed};
 use sha2::Sha256;
 
 use crate::community::Id;
@@ -18,8 +18,8 @@ use crate::encryption::{EncryptionError, VerifiedSealed, verify_sealed};
 use crate::keys::{PublicKey, Purpose, SigningKey};
 use crate::sealed_box;
 
-const SEAL_INFO: &[u8] = b"comvoip.v1 report seal";
-const LABEL: &[u8] = b"comvoip.v1 report";
+const SEAL_INFO: &[u8] = b"moose.v1 report seal";
+const LABEL: &[u8] = b"moose.v1 report";
 /// The longest comment a report carries, in characters.
 pub const MAX_COMMENT: usize = 1000;
 /// The most moderator devices one report is sealed to.

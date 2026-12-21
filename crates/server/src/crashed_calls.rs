@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use comvoip_core::keys::PublicKey;
+use moose_core::keys::PublicKey;
 use serde_json::{Value, json};
 
 use crate::App;

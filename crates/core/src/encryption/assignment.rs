@@ -484,7 +484,7 @@ fn digest(readers: &Readers) -> [u8; 32] {
 /// order among the group's leaves.
 pub fn committer_order(group: Id, head: u64, device: &crate::keys::PublicKey) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"comvoip.v1 committer");
+    hash.update(b"moose.v1 committer");
     hash.update(group.to_be_bytes());
     hash.update(head.to_be_bytes());
     hash.update(device.as_bytes());

@@ -39,7 +39,7 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
             const [[, was]] = await is.records(name);
             new Uint8Array(was.data)[0] ^= 1;
             await new Promise<void>((resolve) => {
-              const asked = indexedDB.open("comvoip");
+              const asked = indexedDB.open("moose");
               asked.onsuccess = () => {
                 asked.result.transaction("kv", "readwrite").objectStore("kv").put(was, name).onsuccess = () => {
                   asked.result.close();
@@ -53,7 +53,7 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
           /// Every record kept whose name begins with `start`.
           records: (start: string) =>
             new Promise<[string, any][]>((resolve) => {
-              const asked = indexedDB.open("comvoip");
+              const asked = indexedDB.open("moose");
               asked.onsuccess = () => {
                 const all: [string, any][] = [];
                 const cursor = asked.result.transaction("kv").objectStore("kv").openCursor();
@@ -186,7 +186,7 @@ test("a message deleted while writing fails stays deleted", async ({ tab }) => {
       const { transaction } = IDBDatabase.prototype;
       let step = 0;
       IDBDatabase.prototype.transaction = function (names, mode, options) {
-        if (this.name === "comvoip-history") {
+        if (this.name === "moose-history") {
           // The first deletion can't be written, once.
           if (mode === "readwrite" && step === 0) {
             step = 1;
@@ -222,7 +222,7 @@ test("messages of an account an earlier version forgot only in part don't stop a
       await is.lock(history);
       // It ended with the account and its lock gone, and the messages not.
       await new Promise<void>((resolve) => {
-        const asked = indexedDB.open("comvoip");
+        const asked = indexedDB.open("moose");
         asked.onsuccess = () => {
           asked.result.transaction("kv", "readwrite").objectStore("kv").clear().onsuccess = () => {
             asked.result.close();
@@ -325,15 +325,15 @@ test("what is erased while a lock is set doesn't come back", async ({ tab }) => 
 test("search finds what is kept when another tab looks while a lock is set", async ({ tab }) => {
   const [first, second] = [await tab(), await tab()];
   const waiting = () =>
-    first.evaluate(async () => (await navigator.locks.query()).pending!.filter((l) => l.name === "comvoip-search-index").length);
+    first.evaluate(async () => (await navigator.locks.query()).pending!.filter((l) => l.name === "moose-search-index").length);
   await first.evaluate(async () => {
     const history = await store.openHistory(() => {});
     const place = { where: "here", root: "r" };
     history.keep(place, { id: 1, channel: 1, sender: 2, sentAt: 1, serverTime: 1, text: "harbour", held: null, attachments: [] });
     await history.newest(place, 1);
-    await navigator.locks.request("comvoip-search-index", () => {});
+    await navigator.locks.request("moose-search-index", () => {});
     let free!: () => void;
-    void navigator.locks.request("comvoip-search-index", () => new Promise<void>((resolve) => (free = resolve)));
+    void navigator.locks.request("moose-search-index", () => new Promise<void>((resolve) => (free = resolve)));
     const look = async () => (await history.search([{ ...place, channels: [1] }], "harbour", 9, () => true)).hits.length;
     Object.assign(globalThis, { look, free: () => free(), locking: is.lock(history) });
   });
@@ -373,7 +373,7 @@ for (const locked of [false, true]) {
         await history.newest(place, 1);
         // Nothing more is written to the messages until the tab ends.
         await new Promise<void>((held) => {
-          const asked = indexedDB.open("comvoip-history");
+          const asked = indexedDB.open("moose-history");
           asked.onsuccess = () => {
             const records = asked.result.transaction("messages", "readwrite").objectStore("messages");
             const hold = () => {
@@ -403,7 +403,7 @@ for (const locked of [false, true]) {
 /// Nothing more is written to the history's messages until the tab ends.
 const holdHistory = () =>
   new Promise<void>((held) => {
-    const asked = indexedDB.open("comvoip-history");
+    const asked = indexedDB.open("moose-history");
     asked.onsuccess = () => {
       const records = asked.result.transaction("messages", "readwrite").objectStore("messages");
       const hold = () => {
@@ -485,7 +485,7 @@ test("a deletion takes its message at the next start whatever order their parts 
       await store.onDisk();
       // As another tab, or another order of writing, would leave them.
       await new Promise<void>((done) => {
-        const asked = indexedDB.open("comvoip");
+        const asked = indexedDB.open("moose");
         asked.onsuccess = () => {
           const records = asked.result.transaction("kv", "readwrite").objectStore("kv");
           const all = records.getAll(IDBKeyRange.bound("unkept+", "unkept+\uffff"));

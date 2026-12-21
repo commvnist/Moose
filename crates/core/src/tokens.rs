@@ -31,7 +31,7 @@ pub const PERIOD_SECONDS: u64 = 3600;
 /// The most inputs one batch may hold.
 pub const MAX_BATCH: usize = 64;
 
-const INFO_LABEL: &[u8] = b"comvoip.v1 send-token";
+const INFO_LABEL: &[u8] = b"moose.v1 send-token";
 
 /// What a token pays for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -136,7 +136,7 @@ impl TokenKey {
     pub fn generate() -> Self {
         let seed = Zeroizing::new(random_bytes::<32>());
         Self {
-            server: PoprfServer::new_from_seed(seed.as_ref(), b"comvoip.v1 token-key")
+            server: PoprfServer::new_from_seed(seed.as_ref(), b"moose.v1 token-key")
                 .expect("a 32-byte seed derives a key"),
         }
     }

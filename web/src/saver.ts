@@ -44,7 +44,7 @@ export function end(holder: { session: { free(): void } | null }) {
     session?.free();
   } catch (error) {
     // One that broke off inside a call can't be freed either.
-    console.warn("comvoip: an engine couldn't be freed:", error);
+    console.warn("moose: an engine couldn't be freed:", error);
   }
 }
 

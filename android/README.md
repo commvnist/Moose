@@ -9,7 +9,7 @@ its own files under the address of the server it talks to, so the page
 works exactly as on the website while its code comes from this package,
 never from a server. No signed builds are published yet (see the main
 README): that holds for an app you built from source, as below, or got
-from someone you trust to have done so; the `comvoip-android-debug` APK
+from someone you trust to have done so; the `moose-android-debug` APK
 that CI builds is a debug build, which anyone with the phone and a USB
 cable can read the app's data from. `AppWebViewClient` answers the app's pages
 and files on those servers; the API, other servers and the WebSocket go to
@@ -18,8 +18,8 @@ the network unchanged. Web links open in the browser.
 On first start the app shows a setup page (shared with the desktop app):
 paste an invite link or your server's setup link, or share an invite
 link to Moose from another app. A `moose://chat.example/invite#…`
-(or `…/claim#…`) link, or one with the older `comvoip://`, from a
-browser or another app, opens the app at that link too
+(or `…/claim#…`) link from a browser or another app opens the app at
+that link too
 (`Routes.linkFromAppLink`); over a page of the app, such as a call, it
 asks before leaving it. Once a link has done its job, the app opens that
 server at each start. Long-press the app icon for "Servers and invites"
@@ -28,7 +28,7 @@ to open another link or switch to another server you have an account on.
 The app signs in with a password (OPAQUE: the server never learns it).
 Passkeys in an Android app need each server to publish a Digital Asset
 Links file naming the app and the server to accept the app's origin, so
-the packaged build (`VITE_COMVOIP_PACKAGED=1`) doesn't offer them yet.
+the packaged build (`VITE_MOOSE_PACKAGED=1`) doesn't offer them yet.
 
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.
@@ -49,7 +49,7 @@ npm run apk      # builds the web app, copies it in, and builds native/app/build
 
 Or open `native/` in Android Studio after `npm run web && npx cap sync android`.
 Every push that changes the app builds a debug APK in GitHub Actions
-(the `apps` workflow's `comvoip-android-debug` artifact).
+(the `apps` workflow's `moose-android-debug` artifact).
 
 `native/app/src/test` holds unit tests for which addresses run as the app
 (`./gradlew testDebugUnitTest`).

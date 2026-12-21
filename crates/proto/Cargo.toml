@@ -1,6 +1,6 @@
 [package]
-name = "comvoip-proto"
-description = "ComVOIP wire and storage messages (Protocol Buffers, package comvoip.v1)"
+name = "moose-proto"
+description = "Moose wire and storage messages (Protocol Buffers, package moose.v1)"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true

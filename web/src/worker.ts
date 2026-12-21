@@ -72,8 +72,8 @@ import init, {
   unwrap_for_password,
   wrap_for_passkey,
   wrap_for_password,
-} from "./wasm/comvoip_wasm.js";
-import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
+} from "./wasm/moose_wasm.js";
+import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { UNOPENABLE, cutToSize, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
@@ -312,7 +312,7 @@ const saver = new Saver(
   },
   (error) => {
     if (error instanceof StaleKey) stale();
-    else console.error("comvoip: couldn't save; trying again with the next change:", error);
+    else console.error("moose: couldn't save; trying again with the next change:", error);
   },
 );
 /// Conversations read from a copy a server keeps for the hub's network,
@@ -340,18 +340,18 @@ function staleThrows(error: unknown): never {
 
 /// Tells other tabs the lock was set or changed, so they reload at once
 /// rather than at their next write.
-const lockChannel = new BroadcastChannel("comvoip-lock");
+const lockChannel = new BroadcastChannel("moose-lock");
 lockChannel.onmessage = () => stale();
 
 /// This tab, to the others. It holds the lock of its name for as long as it
 /// runs, so they can tell whether what it was sending still goes.
 const TAB = crypto.randomUUID();
-const tabLock = (tab: string) => `comvoip-tab-${tab}`;
+const tabLock = (tab: string) => `moose-tab-${tab}`;
 void navigator.locks.request(tabLock(TAB), () => new Promise(() => {}));
 
 /// Tells the other tabs the key of a message that wasn't sent, once this one
 /// sends it again or removes it.
-const unsentChannel = new BroadcastChannel("comvoip-unsent");
+const unsentChannel = new BroadcastChannel("moose-unsent");
 unsentChannel.onmessage = ({ data: key }: MessageEvent<string>) => {
   if (!unsent.get(key)?.pending.failed) return;
   drop(key);
@@ -897,9 +897,9 @@ function tabs(): ServerTab[] {
 /// Whether the app writes what apps before 0.3.0 refuse in a community:
 /// invites that a join proves rather than reveals, a community's copies on
 /// its server's network, and moving or failing one over (off unless built
-/// with `VITE_COMVOIP_COMMUNITY_COPIES=1`; design 0002, "Older apps").
+/// with `VITE_MOOSE_COMMUNITY_COPIES=1`; design 0002, "Older apps").
 /// Apps read them either way.
-const COMMUNITY_COPIES = import.meta.env.VITE_COMVOIP_COMMUNITY_COPIES === "1";
+const COMMUNITY_COPIES = import.meta.env.VITE_MOOSE_COMMUNITY_COPIES === "1";
 const MANAGE_SERVER = 1n << 1n;
 /// Whether each server's card says it keeps and serves copies of
 /// communities, by host, and when it was read; asked once at a time.
@@ -916,7 +916,7 @@ function keepsCommunityCopies(host: string): boolean {
     void (async () => {
       let copies = kept?.copies ?? false;
       try {
-        const response = await fetch(`${originOf(host)}/.well-known/comvoip/server`, {
+        const response = await fetch(`${originOf(host)}/.well-known/moose/server`, {
           signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
         });
         if (response.ok) {
@@ -924,7 +924,7 @@ function keepsCommunityCopies(host: string): boolean {
           copies = card.domain === serverName(host) && card.communityCopies;
         }
       } catch (e) {
-        console.warn(`comvoip: couldn't read ${host}'s card:`, e);
+        console.warn(`moose: couldn't read ${host}'s card:`, e);
       }
       communityCards.set(host, { at: Date.now(), copies });
       communityCardsAsked.delete(host);
@@ -1095,7 +1095,7 @@ function onDisk(): Promise<void> | null {
     const late = new Promise<void>((r) => (timer = setTimeout(r, SHOWN_WRITTEN_MS)));
     for (let writing = store?.onDisk(); writing && performance.now() < until; writing = store?.onDisk()) {
       if ((await Promise.race([writing.then(() => "written"), late.then(() => "late")])) === "late") {
-        console.error(`comvoip: received messages are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
+        console.error(`moose: received messages are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
         break;
       }
     }
@@ -1172,7 +1172,7 @@ function connect(c: Conn) {
       try {
         session.receive(frame, Date.now());
       } catch (error) {
-        console.warn(`comvoip: closing the connection to ${c.host} after a bad frame:`, error);
+        console.warn(`moose: closing the connection to ${c.host} after a bad frame:`, error);
         ws.close();
       }
     }
@@ -1257,7 +1257,7 @@ async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy:
 async function isThere(host: string): Promise<boolean> {
   try {
     const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
-    return (await fetch(`${originOf(host)}/.well-known/comvoip/server`, { cache: "no-store", signal })).ok;
+    return (await fetch(`${originOf(host)}/.well-known/moose/server`, { cache: "no-store", signal })).ok;
   } catch {
     return false;
   }
@@ -1322,7 +1322,7 @@ function apart(place: string, session: Session, act: (session: Session) => void)
     act(session);
     return true;
   } catch (error) {
-    console.error(`comvoip: something went wrong with ${place}:`, error);
+    console.error(`moose: something went wrong with ${place}:`, error);
     // What it showed before that, a message received among it, is shown.
     push();
   }
@@ -1344,7 +1344,7 @@ function showEach(session: Session, events: EngineEvent[], show: (events: Engine
       const at = reached.get(left);
       if (!at || !answers(session)) throw error;
       // The kind alone: an error's own words may quote a message.
-      console.error(`comvoip: an event (${at.type}) couldn't be shown: ${error instanceof Error ? error.name : typeof error}`);
+      console.error(`moose: an event (${at.type}) couldn't be shown: ${error instanceof Error ? error.name : typeof error}`);
       left = [...left.slice(left.indexOf(at) + 1), { type: "changed" }];
     }
   }
@@ -1383,7 +1383,7 @@ function keepState(place: string, kept: { snapshot: string | null } | undefined,
   try {
     kept.snapshot = b64(session.snapshot());
   } catch (error) {
-    console.error(`comvoip: the engine of ${place} can't be read:`, error);
+    console.error(`moose: the engine of ${place} can't be read:`, error);
     setTimeout(() => readAgain(place, session));
     throw error;
   }
@@ -1424,7 +1424,7 @@ function readAgain(place: string, session: Session, mute = false) {
       push();
       return;
     } catch (error) {
-      console.error(`comvoip: what was saved of ${place} can't be opened:`, error);
+      console.error(`moose: what was saved of ${place} can't be opened:`, error);
     }
   }
   // Left running, it would have every frame close the connection.
@@ -1439,7 +1439,7 @@ const READ_AGAIN_MS = 10 * 60_000;
 /// after a reload; reconnecting retries from a clean state.
 function unsaved(ws: WebSocket | null, error: unknown) {
   if (error instanceof StaleKey) stale();
-  else console.error("comvoip: couldn't save; reconnecting instead of sending:", error);
+  else console.error("moose: couldn't save; reconnecting instead of sending:", error);
   ws?.close();
 }
 
@@ -1474,7 +1474,7 @@ async function postSealed(c: Conn, session: Session, request: Sealed) {
     else if (answer) session.receive(answer, Date.now());
     else session.sealed_unposted(request.id, Date.now());
   } catch (error) {
-    console.error("comvoip: a sealed answer didn't read:", error);
+    console.error("moose: a sealed answer didn't read:", error);
     session.sealed_unposted(request.id, Date.now());
   }
   after(c);
@@ -1587,8 +1587,8 @@ function callEvent(where: string, event: EngineEvent): boolean {
 
 /// Whether a conversation's call may run on a server nearer its callers
 /// than its host (on unless the app is built with
-/// `VITE_COMVOIP_CALL_CHOICE=0`).
-const CHOOSE_CALL_SERVER = import.meta.env.VITE_COMVOIP_CALL_CHOICE !== "0";
+/// `VITE_MOOSE_CALL_CHOICE=0`).
+const CHOOSE_CALL_SERVER = import.meta.env.VITE_MOOSE_CALL_CHOICE !== "0";
 /// Round trips timed per server; the median counts.
 const PROBES = 5;
 /// The whole of a server's card and probes, and a ticket's redeem.
@@ -1610,7 +1610,7 @@ async function timeServer(
 ): Promise<{ ms: number; calls: boolean; members: boolean; card: Uint8Array } | null> {
   const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
   try {
-    const response = await fetch(`${origin}/.well-known/comvoip/server`, { signal });
+    const response = await fetch(`${origin}/.well-known/moose/server`, { signal });
     if (!response.ok) return null;
     const card = new Uint8Array(await response.arrayBuffer());
     const read = JSON.parse(server_card(card)) as { domain: string; calls: boolean; members: boolean };
@@ -2258,10 +2258,10 @@ function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessag
 // -- Messages kept on this device ----------------------------------------------
 
 /// Whether this device keeps the messages it receives, so it shows them
-/// with no server reachable: the app flag `VITE_COMVOIP_LOCAL_HISTORY`,
+/// with no server reachable: the app flag `VITE_MOOSE_LOCAL_HISTORY`,
 /// on unless built with "0". Off, what was kept is erased when the app
 /// starts.
-const KEEP_HISTORY = import.meta.env.VITE_COMVOIP_LOCAL_HISTORY !== "0";
+const KEEP_HISTORY = import.meta.env.VITE_MOOSE_LOCAL_HISTORY !== "0";
 /// Kept messages shown per channel when a session starts: as many as the
 /// engine's first page of history, so a community of many channels opens
 /// holding no more than it did.
@@ -2721,7 +2721,7 @@ function addKept(where: string, k: Keeper, m: KeptMessage) {
   try {
     addMessage(k.screen, m, where);
   } catch (error) {
-    console.error(`comvoip: a kept message couldn't be shown: ${error instanceof Error ? error.name : typeof error}`);
+    console.error(`moose: a kept message couldn't be shown: ${error instanceof Error ? error.name : typeof error}`);
   }
 }
 
@@ -2939,8 +2939,8 @@ function open(host: string): Conn {
 
 /// Community texts go sealed, paid with anonymous tokens, where the server
 /// takes them (decision record 0006; off in a build with
-/// `VITE_COMVOIP_SEALED=0`).
-const SEALED_SENDING = import.meta.env.VITE_COMVOIP_SEALED !== "0";
+/// `VITE_MOOSE_SEALED=0`).
+const SEALED_SENDING = import.meta.env.VITE_MOOSE_SEALED !== "0";
 
 function start(c: Conn, session: Session, fromSnapshot = false) {
   c.session = session;
@@ -3299,7 +3299,7 @@ function followCommunity(c: Conn, domain: string, space: string) {
   try {
     session.move_to(domain, space);
   } catch (e) {
-    console.error("comvoip: couldn't follow a community's move:", e);
+    console.error("moose: couldn't follow a community's move:", e);
     return;
   }
   kept.at = { host, space };
@@ -3547,7 +3547,7 @@ async function keepNow(): Promise<void> {
     })
     .catch((error: unknown) => {
       if (error instanceof StaleKey) stale();
-      else console.error("comvoip: drafts not kept:", error);
+      else console.error("moose: drafts not kept:", error);
     });
 }
 
@@ -3555,7 +3555,7 @@ async function keepNow(): Promise<void> {
 /// so sending from one erases what another is writing there: told of it,
 /// that one keeps its own again.
 const typed = new Map<string, Draft>();
-const erasedChannel = new BroadcastChannel("comvoip-drafts");
+const erasedChannel = new BroadcastChannel("moose-drafts");
 erasedChannel.onmessage = ({ data: keys }: MessageEvent<string[]>) => {
   const mine = keys.flatMap((key) => (typed.has(key) ? [[key, typed.get(key)!] as const] : []));
   if (mine.length > 0) void keepDrafts(Object.fromEntries(mine));
@@ -3589,7 +3589,7 @@ function forgetKept(place: string) {
         along = over(erased, along);
         keepSoon();
       })
-      .catch((error: unknown) => console.error("comvoip: drafts not forgotten:", error));
+      .catch((error: unknown) => console.error("moose: drafts not forgotten:", error));
   }
   for (const key of Object.keys(along.drafts)) if (here(key)) along.drafts[key] = null;
   for (const [key, x] of Object.entries(along.unsent)) if (x?.where === place) along.unsent[key] = null;
@@ -4041,7 +4041,7 @@ async function nameToken(token: string, place: string, k: Keeper, conversation: 
 /// token, base64url, as a push names them) to the places they wake.
 function pushNames(): Promise<{ put(v: unknown): Promise<void> }> {
   return new Promise((resolve, reject) => {
-    const open = indexedDB.open("comvoip-push", 1);
+    const open = indexedDB.open("moose-push", 1);
     open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {
@@ -4164,7 +4164,7 @@ async function claim(key: string): Promise<boolean> {
       return true;
     })
     .catch((error: unknown) => {
-      console.error("comvoip: a message not sent wasn't found in what is kept:", error);
+      console.error("moose: a message not sent wasn't found in what is kept:", error);
       return true;
     });
   if (taken) unsentChannel.postMessage(key);
@@ -4180,7 +4180,7 @@ function watch(tab: string) {
   void navigator.locks
     .request(tabLock(tab), () => undefined)
     .then(() => ended(tab))
-    .catch((error: unknown) => console.error("comvoip: messages of another tab not looked at:", error));
+    .catch((error: unknown) => console.error("moose: messages of another tab not looked at:", error));
 }
 
 /// A tab has closed: what it was still sending wasn't sent, unless this
@@ -5237,7 +5237,7 @@ function letMembersRename(s: Space, view: View) {
   try {
     actIn(s, { kind: "editRole", role: everyone.id, permissions });
   } catch (e) {
-    console.warn("comvoip: a group's members couldn't be let rename it:", e);
+    console.warn("moose: a group's members couldn't be let rename it:", e);
   }
 }
 
@@ -5286,7 +5286,7 @@ function invitedTo(s: Space): string[] {
   const settled = new Set([...community.members, ...community.bans].map((m) => m.id));
   const named = [...new Set(community.invited)].filter((id) => !waiting.has(id) && !settled.has(id));
   if (named.length > 0) {
-    // Newest first, its kinds as comvoip-wasm's `manage::audit` words them.
+    // Newest first, its kinds as moose-wasm's `manage::audit` words them.
     const log = JSON.parse(s.session.audit()) as { sequence: number; author: string; kind: string; target?: string }[];
     const oldest = log.at(-1)?.sequence ?? 0;
     for (const id of named) {
@@ -5647,7 +5647,7 @@ async function lookUp(
   if (at <= 0 || !domain) throw new Problem("Enter an address such as ada@chat.example.");
   let response: Response;
   try {
-    response = await fetch(`${originOf(domain)}/.well-known/comvoip/id/${encodeURIComponent(name)}`, {
+    response = await fetch(`${originOf(domain)}/.well-known/moose/id/${encodeURIComponent(name)}`, {
       signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
     });
   } catch {
@@ -6056,7 +6056,7 @@ async function followKeyChanges() {
         await forgetContact(change.old);
         done.add(change);
       } catch (error) {
-        console.warn("comvoip: a friend's old key still reaches this inbox:", error);
+        console.warn("moose: a friend's old key still reaches this inbox:", error);
         if (lapsed(change)) done.add(change);
       }
       continue;
@@ -6089,7 +6089,7 @@ async function followKeyChanges() {
     try {
       await allow(next, friend !== undefined);
     } catch (error) {
-      console.warn("comvoip: a friend's new key isn't allowed to reach this inbox yet:", error);
+      console.warn("moose: a friend's new key isn't allowed to reach this inbox yet:", error);
       continue;
     }
     if (friend) {
@@ -6110,7 +6110,7 @@ async function followKeyChanges() {
       await forgetContact(change.old);
       done.add(change);
     } catch (error) {
-      console.warn("comvoip: a friend's old key still reaches this inbox:", error);
+      console.warn("moose: a friend's old key still reaches this inbox:", error);
     }
   }
   const left = saved.follows.filter((f) => !done.has(f));
@@ -6258,9 +6258,9 @@ function within<T, U = null>(promise: Promise<T>, ms: number, otherwise: U = nul
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 /// Whether the app offers to move conversations (on unless the app is
-/// built with `VITE_COMVOIP_HUB_MOVES=0`). A move another member makes is
+/// built with `VITE_MOOSE_HUB_MOVES=0`). A move another member makes is
 /// followed either way.
-const OFFER_MOVES = import.meta.env.VITE_COMVOIP_HUB_MOVES !== "0";
+const OFFER_MOVES = import.meta.env.VITE_MOOSE_HUB_MOVES !== "0";
 
 /// The servers conversation `s` may move to by hand: its members' homes,
 /// but the one it is on.
@@ -6300,7 +6300,7 @@ function followMove(from: Conn, s: Space, domain: string, space: string) {
   try {
     s.session.move_to(domain, space);
   } catch (e) {
-    console.error("comvoip: couldn't follow a conversation's move:", e);
+    console.error("moose: couldn't follow a conversation's move:", e);
     return;
   }
   kept.at = { host, space };
@@ -6450,12 +6450,12 @@ async function moveConversation(key: string, to: string, placement = false) {
 // -- Placing conversations by their members' round trips --------------------------
 
 /// Whether the app moves a conversation to the server nearest its members
-/// by itself (on unless the app is built with `VITE_COMVOIP_PLACEMENT=0`):
+/// by itself (on unless the app is built with `VITE_MOOSE_PLACEMENT=0`):
 /// it shares this device's round trips with the conversation's members,
 /// and the device whose turn it is moves the conversation once placement
-/// (comvoip-core `placement`) names a server. Off, it does neither; moves
+/// (moose-core `placement`) names a server. Off, it does neither; moves
 /// others' apps make are followed either way.
-const PLACE_CONVERSATIONS = import.meta.env.VITE_COMVOIP_PLACEMENT !== "0";
+const PLACE_CONVERSATIONS = import.meta.env.VITE_MOOSE_PLACEMENT !== "0";
 /// How often the app looks whether a conversation is due a measurement or
 /// a move: often, so a device back from sleep measures within seconds.
 /// Each look that isn't due costs no request.
@@ -6511,8 +6511,8 @@ async function loadOf(domain: string, home: boolean): Promise<Load | null> {
     try {
       const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
       const [card, loadCard] = await Promise.all([
-        fetch(`${originOf(host)}/.well-known/comvoip/server`, { signal }),
-        fetch(`${originOf(host)}/.well-known/comvoip/load`, { signal, cache: "no-store" }),
+        fetch(`${originOf(host)}/.well-known/moose/server`, { signal }),
+        fetch(`${originOf(host)}/.well-known/moose/load`, { signal, cache: "no-store" }),
       ]);
       if (card.ok && loadCard.ok) {
         const serverCard = new Uint8Array(await card.arrayBuffer());
@@ -6522,7 +6522,7 @@ async function loadOf(domain: string, home: boolean): Promise<Load | null> {
         }
       }
     } catch (e) {
-      console.warn(`comvoip: couldn't read ${domain}'s load card:`, e);
+      console.warn(`moose: couldn't read ${domain}'s load card:`, e);
     }
   }
   loads.set(domain, { readAt: Date.now(), load });
@@ -6549,7 +6549,7 @@ async function placeConversations() {
       for (const s of [...c.spaces.values()]) await placeConversation(c, s, time);
     }
   } catch (e) {
-    console.error("comvoip: placing conversations failed:", e);
+    console.error("moose: placing conversations failed:", e);
   } finally {
     placing = false;
   }
@@ -6595,7 +6595,7 @@ async function placeConversation(c: Conn, s: Space, time: (domain: string) => Re
     await moveConversation(s.key, to, true);
   } catch (e) {
     s.placementFailed.add(to);
-    console.warn(`comvoip: couldn't move a conversation to ${to}, nearer its members; not trying it again before the next measurement:`, e);
+    console.warn(`moose: couldn't move a conversation to ${to}, nearer its members; not trying it again before the next measurement:`, e);
   }
 }
 
@@ -6679,11 +6679,11 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
 /// Whether the app fails a conversation over to the copy it reads (this
 /// account's home's, or one a server keeps for the hub's network, which
 /// it reads only with this on) when its server has been out of reach for
-/// 15 minutes (on unless the app is built with `VITE_COMVOIP_FAILOVER=0`).
+/// 15 minutes (on unless the app is built with `VITE_MOOSE_FAILOVER=0`).
 /// A community, read from a copy a server keeps for its network, fails
-/// over the same way, but only with `VITE_COMVOIP_COMMUNITY_COPIES=1` as
+/// over the same way, but only with `VITE_MOOSE_COMMUNITY_COPIES=1` as
 /// well, and only by a member who may manage its server.
-const FAILOVER = import.meta.env.VITE_COMVOIP_FAILOVER !== "0";
+const FAILOVER = import.meta.env.VITE_MOOSE_FAILOVER !== "0";
 /// How long a conversation's server stays out of reach before the app
 /// fails it over to the copy it reads, as that copy's server itself
 /// waits.
@@ -7002,9 +7002,9 @@ function backToHub(hub: Conn) {
 
 /// Whether the app reaches conversations hosted elsewhere through this
 /// account's home where it keeps their replicas (on unless the app is
-/// built with `VITE_COMVOIP_RELAY=0`), so the device keeps one connection,
+/// built with `VITE_MOOSE_RELAY=0`), so the device keeps one connection,
 /// to its home, for all of them. Off, it connects to each hub itself.
-const RELAY = import.meta.env.VITE_COMVOIP_RELAY !== "0";
+const RELAY = import.meta.env.VITE_MOOSE_RELAY !== "0";
 /// How long after relaying a conversation failed it is tried again.
 const RELAY_AGAIN_MS = 10 * 60 * 1000;
 
@@ -7137,7 +7137,7 @@ function networkOf(host: string): string[] {
         });
         if (response.ok) servers = ((await response.json()) as { servers: string[] }).servers;
       } catch (e) {
-        console.warn(`comvoip: couldn't read ${host}'s network:`, e);
+        console.warn(`moose: couldn't read ${host}'s network:`, e);
       }
       networks.set(host, { at: Date.now(), servers });
       networksAsked.delete(host);
@@ -7257,7 +7257,7 @@ let inboxing: Promise<void> = Promise.resolve();
 /// Requests from others wait to be answered.
 function syncInbox(): Promise<void> {
   inboxing = inboxing.then(() =>
-    inboxOnce().catch((error: unknown) => console.warn("comvoip: the inbox didn't sync:", error)),
+    inboxOnce().catch((error: unknown) => console.warn("moose: the inbox didn't sync:", error)),
   );
   return inboxing;
 }
@@ -7444,7 +7444,7 @@ function enqueue(address: string, recipient: string, kind: Record<string, unknow
 
 function flushOutbox(): Promise<void> {
   flushing = flushing.then(() =>
-    flushOnce().catch((error: unknown) => console.warn("comvoip: the outbox didn't flush:", error)),
+    flushOnce().catch((error: unknown) => console.warn("moose: the outbox didn't flush:", error)),
   );
   return flushing;
 }
@@ -7566,7 +7566,7 @@ async function lookForAside() {
     asideTold = false;
     push();
   } catch (error) {
-    console.error("comvoip: couldn't look for what was set aside:", error);
+    console.error("moose: couldn't look for what was set aside:", error);
   }
 }
 
@@ -7575,7 +7575,7 @@ async function lookForAside() {
 function warningSeen(warning: string) {
   if (asideTold || warning !== ASIDE_SAID) return;
   asideTold = true;
-  void store?.tell(asideNames).catch((error: unknown) => console.error("comvoip: couldn't note what was said:", error));
+  void store?.tell(asideNames).catch((error: unknown) => console.error("moose: couldn't note what was said:", error));
 }
 
 /// Merges this device's server list with the vault's, saves the merge to
@@ -7584,7 +7584,7 @@ function warningSeen(warning: string) {
 function syncList(): Promise<void> {
   syncing = syncing.then(() =>
     syncOnce()
-      .catch((error: unknown) => console.warn("comvoip: the server list didn't sync:", error))
+      .catch((error: unknown) => console.warn("moose: the server list didn't sync:", error))
       .then((synced) => {
         // What changed here may be missing there: the next reading syncs it.
         if (!synced) vault.seen.delete("servers");
@@ -7705,7 +7705,7 @@ function readVault(): Promise<void> {
     await vault.idle;
   };
   vaultRead = once()
-    .catch((error: unknown) => console.warn("comvoip: the vault wasn't read:", error))
+    .catch((error: unknown) => console.warn("moose: the vault wasn't read:", error))
     .finally(() => {
       vaultRead = null;
       if (vaultAgain) {
@@ -7878,7 +7878,7 @@ function viewOf(session: Session): View {
 /// can't be read.
 async function homeDocument(name: string): Promise<string | null> {
   try {
-    const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" });
     if (!response.ok) return null;
     return b64(new Uint8Array(await response.arrayBuffer()));
   } catch {
@@ -7894,7 +7894,7 @@ async function accountHere(name = saved && homeName(saved)): Promise<boolean | n
   if (!saved || !name) return null;
   const { identity } = info(keysOf(saved).document);
   try {
-    const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" });
+    const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" });
     if (response.status === 404) return false;
     if (!response.ok) return null;
     return info(b64(new Uint8Array(await response.arrayBuffer()))).identity === identity;
@@ -8155,7 +8155,7 @@ async function accountWord(base: string, device: string): Promise<AccountWord | 
   if (!saved) return null;
   const { identity } = info(keysOf(saved).document);
   try {
-    const response = await fetch(`${base}/.well-known/comvoip/word/${identity}/${device}`, { cache: "no-store" });
+    const response = await fetch(`${base}/.well-known/moose/word/${identity}/${device}`, { cache: "no-store" });
     return response.ok ? await response.json() : null;
   } catch {
     return null;
@@ -8350,7 +8350,7 @@ async function mergeFork(keys: Keys, other: string) {
     if (fork_winner(keys.document, other) === "a") return;
     merged = merge_fork(keys.identitySeed, other, keys.document);
   } catch (e) {
-    console.warn("comvoip: couldn't merge two documents of this account at one version", e);
+    console.warn("moose: couldn't merge two documents of this account at one version", e);
     return;
   }
   // The merged document follows the winner, which this device takes first.
@@ -8440,7 +8440,7 @@ async function signOutHere(anyway: boolean) {
         "STILL_LISTED",
       );
     }
-    console.warn("comvoip: signed out without telling the home:", error);
+    console.warn("moose: signed out without telling the home:", error);
   }
   if (token) {
     await authed(token, "DELETE", "/v1/push/subscription").catch(() => null);
@@ -8514,7 +8514,7 @@ async function readNotices() {
     accountNotices = ((await response.json()) as { notices: AccountNotice[] }).notices;
     push();
   } catch (error) {
-    console.warn("comvoip: the account's notices weren't read:", error);
+    console.warn("moose: the account's notices weren't read:", error);
   }
 }
 
@@ -8541,7 +8541,7 @@ async function passwordChangeSeen(ids: number[]) {
 // -- Changing keys ------------------------------------------------------------
 
 /// Reads whether the home moved this identity to new keys
-/// (`/.well-known/comvoip/rotation/{key}`). A statement signed by the
+/// (`/.well-known/moose/rotation/{key}`). A statement signed by the
 /// recovery key this device's own document pins means the account's keys
 /// were changed: on another device, so everything here goes; or on this
 /// one, by a finish whose answer was lost, so this device takes the new
@@ -8552,9 +8552,12 @@ async function lookForKeyChange(): Promise<boolean> {
   if (!saved) return false;
   const { document, deviceSeed } = keysOf(saved);
   const old = info(document).identity;
-  const here = await accountWord("", public_key_of(deviceSeed));
+  const rotation = (base: string) => fetch(`${base}/.well-known/moose/rotation/${old}`, { cache: "no-store" }).catch(() => null);
+  // The home's statement is asked beside its word, not after it: an opening
+  // waits for this before it connects (`openAccount`).
+  const [here, atHome] = await Promise.all([accountWord("", public_key_of(deviceSeed)), rotation("")]);
   for (const base of homesOf(here?.moved_to)) {
-    const response = await fetch(`${base}/.well-known/comvoip/rotation/${old}`, { cache: "no-store" }).catch(() => null);
+    const response = base === "" ? atHome : await rotation(base);
     // A 404 says nothing of this device's own change, if any: the home may
     // still be committing it. It stays kept; a later look, or the next
     // change, settles it.
@@ -9680,7 +9683,7 @@ async function readProfile(address: string) {
   profileReads.add(address);
   try {
     const response = await fetch(
-      `${originOf(domain)}/.well-known/comvoip/profile/${encodeURIComponent(address.slice(0, at))}`,
+      `${originOf(domain)}/.well-known/moose/profile/${encodeURIComponent(address.slice(0, at))}`,
       { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) },
     );
     if (response.status !== 200 && response.status !== 404) return;
@@ -9792,7 +9795,7 @@ async function moveProfile() {
   try {
     // One the new home already holds (saved on another device since) is
     // newer: the handed-over one goes.
-    const held = await fetch(`/.well-known/comvoip/profile/${encodeURIComponent(homeName(saved))}`, {
+    const held = await fetch(`/.well-known/moose/profile/${encodeURIComponent(homeName(saved))}`, {
       cache: "no-store",
     });
     if (held.status !== 200 && held.status !== 404) throw new Error(`reading the profile answered ${held.status}`);
@@ -9800,7 +9803,7 @@ async function moveProfile() {
       await storeProfile({ ...kept, picture: kept.picture ? unb64(kept.picture) : null });
     }
   } catch (error) {
-    console.warn("comvoip: the profile didn't move yet:", error);
+    console.warn("moose: the profile didn't move yet:", error);
     return;
   }
   if (saved?.profileToMove === kept) {
@@ -9873,7 +9876,7 @@ function isLocked(): boolean {
 function lockToRecovery(): Promise<boolean> {
   const done = vault.idle.then(() =>
     lockOnce().catch((error: unknown) => {
-      console.warn("comvoip: the vault key wasn't sealed to the recovery key:", error);
+      console.warn("moose: the vault key wasn't sealed to the recovery key:", error);
       return false;
     }),
   );
@@ -10311,7 +10314,7 @@ async function openAccount(step?: string): Promise<Opened> {
   const [raw, desk] = await Promise.all([
     store.load(),
     store.loadDesk().catch((error: unknown) => {
-      console.warn("comvoip: the last place didn't open:", error);
+      console.warn("moose: the last place didn't open:", error);
       return null;
     }),
   ]);
@@ -10321,7 +10324,7 @@ async function openAccount(step?: string): Promise<Opened> {
     const forgotten = await store.finishForgetting().then(
       () => true,
       (error: unknown) => {
-        console.error("comvoip: another account's messages aren't deleted yet; going on without any:", error);
+        console.error("moose: another account's messages aren't deleted yet; going on without any:", error);
         return false;
       },
     );
@@ -10329,7 +10332,7 @@ async function openAccount(step?: string): Promise<Opened> {
       history = await (raw ? openHistory() : within(openHistory(), HISTORY_WAIT_MS)).catch((error: unknown) => {
         // Making an account here deletes one that is damaged.
         if (raw || error instanceof StaleKey) throw error;
-        console.error("comvoip: couldn't open the kept messages:", error);
+        console.error("moose: couldn't open the kept messages:", error);
         return null;
       });
     } else {
@@ -10350,7 +10353,7 @@ async function openAccount(step?: string): Promise<Opened> {
   if (store.isRemote() || store.hasStale()) {
     void store
       .dropStale(homeLock())
-      .catch((error: unknown) => console.error("comvoip: old device-lock shares not dropped:", error));
+      .catch((error: unknown) => console.error("moose: old device-lock shares not dropped:", error));
   }
   await persist();
   active = saved.home;
@@ -10402,11 +10405,11 @@ async function openAccount(step?: string): Promise<Opened> {
   }
   void moveProfile();
   void settleRecoveryChange()
-    .catch((e: unknown) => console.warn("comvoip: recovery key change unsettled:", e))
+    .catch((e: unknown) => console.warn("moose: recovery key change unsettled:", e))
     .then(lockToRecovery);
   void ownProfileKey(false)
     .then(() => push())
-    .catch((e: unknown) => console.warn("comvoip: profile key not read:", e));
+    .catch((e: unknown) => console.warn("moose: profile key not read:", e));
   return { account: true, ...(kept ? { kept } : {}) };
 }
 
@@ -10614,7 +10617,7 @@ async function serve(request: Request): Promise<unknown> {
     case "hasAccount": {
       const typed = request.name.trim().toLowerCase();
       const name = typed.endsWith(`@${location.hostname}`) ? typed.slice(0, typed.lastIndexOf("@")) : typed;
-      const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" }).catch(() => null);
+      const response = await fetch(`/.well-known/moose/id/${encodeURIComponent(name)}`, { cache: "no-store" }).catch(() => null);
       if (response?.ok) return true;
       if (response?.status === 404 || response?.status === 400) return false;
       throw new Problem("Can't reach your server. Check your connection and try again.");
@@ -10950,7 +10953,7 @@ async function serve(request: Request): Promise<unknown> {
         // knows what to change.
         const over = e instanceof Error && /^over the limit: (.*)$/.exec(e.message);
         if (over) throw new Problem(`That bot card is over a limit (${over[1]}). Its owner can make the bot again within it.`);
-        throw new Problem("That isn't a bot card. Copy the whole code `comvoip-bot card` printed.");
+        throw new Problem("That isn't a bot card. Copy the whole code `moose-bot card` printed.");
       }
     case "keepEmoji":
       if (!saved) return null;
@@ -11676,7 +11679,7 @@ onmessage = async (event: MessageEvent<Envelope>) => {
     if (error instanceof Problem) {
       reply = { ok: false, message: error.message, code: error.code };
     } else {
-      console.error("comvoip worker:", error);
+      console.error("moose worker:", error);
       reply = { ok: false, message: plainly(error) };
     }
   }

@@ -2,7 +2,7 @@
 
 A home for your people, kept private.
 
-Moose (formerly ComVOIP) is a self-hostable voice and text chat
+Moose is a self-hostable voice and text chat
 platform in which every message, file and call is end-to-end encrypted:
 the people who run a server can't read or hear what its members say.
 Anyone with a Linux machine and a domain name can run a server with one
@@ -10,7 +10,7 @@ command, and one account can join any number of servers run by different
 people.
 
 It has a web app, a desktop app (Windows, macOS and Linux, built with
-Electron) and an Android app (built with Capacitor). The server, `comvoipd`,
+Electron) and an Android app (built with Capacitor). The server, `moosed`,
 is written in Rust and runs beside PostgreSQL, Valkey, LiveKit (for calls)
 and Caddy (for HTTPS).
 
@@ -103,9 +103,9 @@ sudo moose update
 ```
 
 (On a server installed with 0.6.2 or earlier, `moose` is there from its
-second update on; until then, `sudo sh /opt/comvoip/install.sh --update`.)
+second update on; until then, `sudo sh /opt/moose/install.sh --update`.)
 
-The server runs the image `ghcr.io/commvnist/comvoip:latest` by default.
+The server runs the image `ghcr.io/commvnist/moose:latest` by default.
 To stay on one release instead, see
 [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
@@ -141,7 +141,7 @@ is wrong, and every setting.
 The desktop and Android apps sign in with a password; passkeys are web
 only for now. No signed desktop or Android builds are published yet: build
 them from source as their READMEs describe. Each push that changes the apps
-builds a debug Android APK as the `comvoip-android-debug` artifact of the
+builds a debug Android APK as the `moose-android-debug` artifact of the
 `apps` workflow.
 
 ## Build and test from source
@@ -153,10 +153,10 @@ git clone https://github.com/commvnist/ComVOIP
 cd ComVOIP
 ```
 
-The repository, the server's program, settings and folders, and the names
-inside the protocol keep the old name; what is stored and signed depends
-on many of them. `web/scripts/kept.mjs` lists those and fails the web
-app's check when one changes.
+The names inside the protocol, and those of what is stored and signed,
+can't change without breaking what was made under them.
+`web/scripts/kept.mjs` lists those and fails the web app's check when one
+changes.
 
 You need Rust 1.97 with `rustfmt`, `clippy` and the
 `wasm32-unknown-unknown` target, `wasm-bindgen-cli` at the version
@@ -170,7 +170,7 @@ These are the commands CI runs ([.github/workflows](.github/workflows)).
 rustup target add wasm32-unknown-unknown
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy -p comvoip-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
@@ -186,7 +186,7 @@ eval "$(scripts/test-db.sh)"
 image="livekit/livekit-server:$(sed -n 's|^ *image: livekit/livekit-server:||p' deploy/compose.yaml)"
 docker pull -q "$image"
 id="$(docker create "$image")" && docker cp "$id:/livekit-server" /tmp/livekit-server && docker rm "$id"
-export COMVOIP_TEST_LIVEKIT=/tmp/livekit-server
+export MOOSE_TEST_LIVEKIT=/tmp/livekit-server
 cargo test --workspace --locked
 ```
 
@@ -194,12 +194,12 @@ cargo test --workspace --locked
 
 ```sh
 cargo install --locked wasm-bindgen-cli --version 0.2.130
-cargo build --locked -p comvoip-server
+cargo build --locked -p moose-server
 cd web
 npm ci --ignore-scripts
 npx playwright install --with-deps chromium
 npm run build
-COMVOIP_TEST_DATABASE_URL=postgres://… COMVOIP_TEST_LIVEKIT=/tmp/livekit-server npm test
+MOOSE_TEST_DATABASE_URL=postgres://… MOOSE_TEST_LIVEKIT=/tmp/livekit-server npm test
 ```
 
 See [web/README.md](web/README.md) for what the browser tests start and
@@ -224,8 +224,8 @@ cd native && ./gradlew --no-daemon testDebugUnitTest assembleDebug
 ### Server image and install test
 
 ```sh
-docker build -f deploy/Dockerfile -t comvoip .
-cargo build --release --locked -p comvoip-server
+docker build -f deploy/Dockerfile -t moose .
+cargo build --release --locked -p moose-server
 sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
 ```
 

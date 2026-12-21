@@ -3,7 +3,7 @@
 // A passkey's PRF output unlocks the account's vault. The salt is fixed, so
 // the same passkey gives the same output on every device it syncs to.
 
-const PRF_SALT = new TextEncoder().encode("comvoip.v1 vault prf salt 000001");
+const PRF_SALT = new TextEncoder().encode("moose.v1 vault prf salt 000001");
 
 function b64(bytes: ArrayBuffer | Uint8Array): string {
   const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -19,11 +19,11 @@ function unb64(text: string): Uint8Array<ArrayBuffer> {
 
 /// Whether this browser could make a passkey that unlocks a vault: false
 /// when it says it can't, true when it says it can or doesn't say.
-/// The desktop and Android apps (built with VITE_COMVOIP_PACKAGED=1) use
+/// The desktop and Android apps (built with VITE_MOOSE_PACKAGED=1) use
 /// passwords: their platforms tie passkeys to domains an app must declare
 /// ahead, which self-hosted servers can't be (desktop/README.md).
 export async function passkeysLikely(): Promise<boolean> {
-  if (import.meta.env.VITE_COMVOIP_PACKAGED === "1") return false;
+  if (import.meta.env.VITE_MOOSE_PACKAGED === "1") return false;
   if (typeof PublicKeyCredential === "undefined" || !navigator.credentials) return false;
   const withCapabilities = PublicKeyCredential as unknown as {
     getClientCapabilities?: () => Promise<Record<string, boolean>>;

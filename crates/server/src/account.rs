@@ -17,14 +17,14 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_core::account::Suite;
-use comvoip_core::address;
-use comvoip_core::community::{Hash, invite_code_hash};
-use comvoip_core::identity::{self, IdentityError, KnownIdentity};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::wait;
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
+use moose_core::account::Suite;
+use moose_core::address;
+use moose_core::community::{Hash, invite_code_hash};
+use moose_core::identity::{self, IdentityError, KnownIdentity};
+use moose_core::keys::PublicKey;
+use moose_core::wait;
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use opaque_ke::{
     CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload,
     ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
@@ -666,7 +666,7 @@ impl OpenSignUps {
         if taken.is_err() && self.refused.first((), now) {
             tracing::warn!(
                 from = wide,
-                "open sign-ups come faster than this server takes them; more are asked to wait. Invites still work; if nobody expects this many, turn off COMVOIP_OPEN_SIGNUP"
+                "open sign-ups come faster than this server takes them; more are asked to wait. Invites still work; if nobody expects this many, turn off MOOSE_OPEN_SIGNUP"
             );
         }
         taken
@@ -744,7 +744,7 @@ async fn admit_member(
         .map_err(|_| Failure::malformed())?;
     let document = identity::verify_document(&signed).map_err(|_| Failure::malformed())?;
     let signature = decode_b64(&proof.signature)?;
-    comvoip_core::account::verify_move_proof(
+    moose_core::account::verify_move_proof(
         &document.identity_key,
         &signature,
         &app.config.domain,
@@ -797,18 +797,17 @@ async fn admit_member(
 fn shown_member_key(
     app: &App,
     proof: &MemberProof,
-    document: &comvoip_core::identity::Document,
+    document: &moose_core::identity::Document,
     name: &str,
 ) -> Option<PublicKey> {
     let (Some(profile), Some(signature)) = (&proof.member_profile, &proof.member_signature) else {
         return None;
     };
-    let (member_key, behind) =
-        comvoip_core::member::read_profile(&decode_b64(profile).ok()?).ok()?;
+    let (member_key, behind) = moose_core::member::read_profile(&decode_b64(profile).ok()?).ok()?;
     if behind.identity_key != document.identity_key {
         return None;
     }
-    comvoip_core::account::verify_move_proof(
+    moose_core::account::verify_move_proof(
         &member_key,
         &decode_b64(signature).ok()?,
         &app.config.domain,
@@ -822,7 +821,7 @@ fn shown_member_key(
 /// The communities other than its own whose hub this server is: it shows
 /// their invites, and makes accounts and takes home moves by their invites
 /// and members as for its own, unless its operator turned that off
-/// (`COMVOIP_ACCOUNTS_FOR_HOSTED`, [`admits_for_hosted`]). A conversation
+/// (`MOOSE_ACCOUNTS_FOR_HOSTED`, [`admits_for_hosted`]). A conversation
 /// hosted here, or a copy kept for another hub, admits no one.
 async fn hosted_communities(app: &App) -> Result<Vec<Arc<CommunityService>>, ServerError> {
     let ids: Vec<i64> =
@@ -2448,7 +2447,7 @@ pub struct AccountWord {
     pub version: Option<i64>,
 }
 
-/// `GET /.well-known/comvoip/word/{identity}/{device}`: what devices signed
+/// `GET /.well-known/moose/word/{identity}/{device}`: what devices signed
 /// in to the account with this identity key said of it and of that device
 /// (both keys unpadded base64url). A document alone doesn't show it: the
 /// identity key signs any. Any site may read it.
@@ -3140,7 +3139,7 @@ pub async fn rotate_finish(
 
 // -- Public identity documents --------------------------------------------
 
-/// `GET /.well-known/comvoip/rotation/{key}`: the statement that moved the
+/// `GET /.well-known/moose/rotation/{key}`: the statement that moved the
 /// identity key `key` (unpadded base64url) of an account here to another,
 /// as protobuf bytes, signed by that identity's recovery key. A device of
 /// the old key checks it against the recovery key its own document pins.
@@ -3166,7 +3165,7 @@ pub async fn rotation_statement(State(app): State<Arc<App>>, Path(key): Path<Str
     }
 }
 
-/// `GET /.well-known/comvoip/id/{name}`: the newest identity document of a
+/// `GET /.well-known/moose/id/{name}`: the newest identity document of a
 /// user whose home is this server, as protobuf bytes. Any site may read it.
 pub async fn identity_document(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
     // Names are stored lowercase; one that cannot exist is simply not found.

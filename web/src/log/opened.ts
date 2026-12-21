@@ -112,7 +112,7 @@ function bridged(answer: string): string {
 }
 
 export async function saveFile(blob: Blob, name: string): Promise<void> {
-  const bridge = (globalThis as { comvoipFiles?: SaveBridge }).comvoipFiles;
+  const bridge = (globalThis as { mooseFiles?: SaveBridge }).mooseFiles;
   if (bridge) {
     const handle = bridged(bridge.open(name, blob.type || "application/octet-stream"));
     try {

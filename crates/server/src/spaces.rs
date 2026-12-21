@@ -7,18 +7,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use comvoip_core::address::Host;
-use comvoip_core::community::Community;
-use comvoip_core::keys::PublicKey;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use moose_core::address::Host;
+use moose_core::community::Community;
+use moose_core::keys::PublicKey;
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::PgPool;
 use tokio::sync::RwLock;
 
 use crate::bus::Events;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
-use comvoip_core::community::Hub;
+use moose_core::community::Hub;
 
 /// Spaces one home account may have made and not yet emptied.
 pub const MAX_SPACES_PER_CREATOR: i64 = 500;

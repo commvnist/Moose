@@ -1,6 +1,6 @@
 [package]
-name = "comvoip-core"
-description = "ComVOIP shared core: identity, community log, permissions and encryption, used by the server and every client"
+name = "moose-core"
+description = "Moose shared core: identity, community log, permissions and encryption, used by the server and every client"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-comvoip-proto.workspace = true
+moose-proto.workspace = true
 ed25519-dalek.workspace = true
 x25519-dalek.workspace = true
 rand_core.workspace = true

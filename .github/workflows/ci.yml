@@ -28,9 +28,9 @@ jobs:
           --health-cmd "valkey-cli ping"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-      COMVOIP_TEST_VALKEY_URL: redis://localhost:6379
-      COMVOIP_TEST_LIVEKIT: /tmp/livekit-server
+      MOOSE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      MOOSE_TEST_VALKEY_URL: redis://localhost:6379
+      MOOSE_TEST_LIVEKIT: /tmp/livekit-server
     steps:
       # actions/checkout can't fetch a repository of SHA-256 objects.
       - name: Check out
@@ -49,7 +49,7 @@ jobs:
       - run: rustup toolchain install 1.97 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown && rustup default 1.97
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo clippy -p comvoip-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnings
       # The call tests run the LiveKit server the deployment uses.
       - name: LiveKit server for the call tests
         run: |
@@ -72,8 +72,8 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
     env:
-      COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-      COMVOIP_TEST_LIVEKIT: /tmp/livekit-server
+      MOOSE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      MOOSE_TEST_LIVEKIT: /tmp/livekit-server
     defaults:
       run:
         working-directory: web
@@ -113,7 +113,7 @@ jobs:
           id="$(docker create "$image")"
           docker cp "$id:/livekit-server" /tmp/livekit-server
           docker rm "$id"
-      - run: cargo build --locked -p comvoip-server -p comvoip-bot
+      - run: cargo build --locked -p moose-server -p moose-bot
       - run: npm run build
       - run: npm test
 
@@ -135,7 +135,7 @@ jobs:
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           git checkout -q FETCH_HEAD
       - run: rustup toolchain install 1.97 --profile minimal && rustup default 1.97
-      - run: cargo build --release --locked -p comvoip-server
+      - run: cargo build --release --locked -p moose-server
       - run: sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
 
   image:
@@ -188,8 +188,8 @@ jobs:
           target: release
           push: true
           tags: |
-            ghcr.io/commvnist/comvoip:${{ steps.tag.outputs.name }}
-            ghcr.io/commvnist/comvoip:${{ github.sha }}
+            ghcr.io/commvnist/moose:${{ steps.tag.outputs.name }}
+            ghcr.io/commvnist/moose:${{ github.sha }}
       # Self-hosters pull without signing in: fail here, not in their
       # installs, if the published image can't be pulled that way.
-      - run: docker logout ghcr.io && docker pull ghcr.io/commvnist/comvoip:${{ github.sha }}
+      - run: docker logout ghcr.io && docker pull ghcr.io/commvnist/moose:${{ github.sha }}

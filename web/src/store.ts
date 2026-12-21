@@ -17,17 +17,17 @@ import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
 
-const DB = "comvoip";
+const DB = "moose";
 const STORE = "kv";
 /// The messages kept, in a database of their own, so the account's
 /// database keeps the version every release of the app opens it at.
-const HISTORY_DB = "comvoip-history";
+const HISTORY_DB = "moose-history";
 /// How many bytes of sealed messages a device keeps before the oldest go.
 export const HISTORY_LIMIT = 2 * 1024 ** 3;
 /// The search index of the kept messages, in a database of its own: an
 /// app from before search still opens the messages' database at the
 /// version it knows.
-const SEARCH_DB = "comvoip-search";
+const SEARCH_DB = "moose-search";
 
 /// One server this account is on, as this browser keeps it.
 export interface SavedServer {
@@ -519,9 +519,9 @@ export class WrongUnlock extends Error {}
 /// How long a locked device stays open without input, unless changed.
 export const IDLE_MINUTES = 60;
 
-const KEK_INFO = new TextEncoder().encode("comvoip.v1 device-lock kek");
-const AUTH_INFO = new TextEncoder().encode("comvoip.v1 device-lock auth");
-const SHARE_PLACE = "comvoip.v1 device-lock share";
+const KEK_INFO = new TextEncoder().encode("moose.v1 device-lock kek");
+const AUTH_INFO = new TextEncoder().encode("moose.v1 device-lock auth");
+const SHARE_PLACE = "moose.v1 device-lock share";
 /// Each way's `auth`, sealed under the storage key, so a change made
 /// after unlocking with one way can store them all with a new share.
 const AUTHS = "lock-auths@2";
@@ -535,7 +535,7 @@ type Auths = { pin?: KeptAuth; passkey?: KeptAuth; seen?: { id: string; failures
 function keptFor(kept: KeptAuth | undefined, way: PinWay | PasskeyWay): kept is KeptAuth {
   return !!kept && kept.salt.length === way.salt.length && kept.salt.every((b, i) => b === way.salt[i]);
 }
-const WRAP_PLACE = "comvoip.v1 device-lock wrap";
+const WRAP_PLACE = "moose.v1 device-lock wrap";
 /// Kept messages sealed again per transaction while re-keying.
 const REKEY_BATCH = 500;
 
@@ -695,7 +695,7 @@ const FORGETTING = "forgetting";
 /// messages: another tab may never let go of them.
 const FORGET_WAIT_MS = 5000;
 /// One tab at a time changes the drafts, each only its own.
-const DRAFTS_LOCK = "comvoip-drafts";
+const DRAFTS_LOCK = "moose-drafts";
 
 /// A message on its way (`pending.failed` false) or not sent, kept until it
 /// arrives or is removed: the account has the first as well, but each tab
@@ -875,7 +875,7 @@ export class Store {
     const seen = id
       ? ((
           await this.read<Auths>([AUTHS]).catch((error: unknown) => {
-            console.error("comvoip: the lock's kept proofs didn't open; wrong tries told again:", error);
+            console.error("moose: the lock's kept proofs didn't open; wrong tries told again:", error);
             return null;
           })
         )?.seen ?? null)
@@ -884,7 +884,7 @@ export class Store {
     await this.noteAuths(
       { [proof.kind]: await authOf(proof.secret) },
       id ? { id, failures: opened.failures } : undefined,
-    ).catch((error: unknown) => console.error("comvoip: couldn't note the lock's proof; kept as it was:", error));
+    ).catch((error: unknown) => console.error("moose: couldn't note the lock's proof; kept as it was:", error));
     return { rekeyed, failures: Math.max(0, opened.failures - before), total: opened.failures };
   }
 
@@ -1092,7 +1092,7 @@ export class Store {
       try {
         await home.remove(id);
       } catch (error) {
-        console.error("comvoip: couldn't delete an old device-lock share at the home; kept to try again:", error);
+        console.error("moose: couldn't delete an old device-lock share at the home; kept to try again:", error);
         continue;
       }
       const lock = this.lock!;
@@ -1149,7 +1149,7 @@ export class Store {
           // is. Moved away, the next start would find none.
           const newer = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(after));
           if (before === "account" && !newer) throw error;
-          console.error(`comvoip: ${before} didn't open while re-keying; set aside:`, error);
+          console.error(`moose: ${before} didn't open while re-keying; set aside:`, error);
           return undefined;
         });
         const again = value === undefined ? null : await seal(key, value);
@@ -1319,14 +1319,14 @@ export class Store {
             }
             if (gone > 0 && !this.partsOverflowed) {
               this.partsOverflowed = true;
-              console.error(`comvoip: messages received wait beside the account past ${UNWRITTEN_MAX} characters with no save of it; the oldest ${gone} parts went, and more go until it is saved`);
+              console.error(`moose: messages received wait beside the account past ${UNWRITTEN_MAX} characters with no save of it; the oldest ${gone} parts went, and more go until it is saved`);
             }
           };
           return account;
         });
       }).catch((error: unknown) => {
         // The next save of the account takes them.
-        if (!(error instanceof StaleKey)) console.error("comvoip: messages just received weren't written beside the account:", error);
+        if (!(error instanceof StaleKey)) console.error("moose: messages just received weren't written beside the account:", error);
       }),
     );
     const writing = this.writingHanded;
@@ -1403,10 +1403,10 @@ export class Store {
     this.held = null;
     this.carrying = null;
     await this.finishForgetting().catch((error: unknown) => {
-      console.error("comvoip: the messages kept aren't deleted yet; the next start goes on with it:", error);
+      console.error("moose: the messages kept aren't deleted yet; the next start goes on with it:", error);
     });
     // The places push notifications name (worker.ts, nameToken).
-    indexedDB.deleteDatabase("comvoip-push");
+    indexedDB.deleteDatabase("moose-push");
   }
 
   /// Deletes the messages of an account no longer here, where that didn't
@@ -1431,7 +1431,7 @@ export class Store {
       await call(this.db, "readwrite", (s) => s.delete(FORGETTING));
       return this.history;
     } catch (error) {
-      console.error("comvoip: couldn't empty the kept messages; deleting them whole:", error);
+      console.error("moose: couldn't empty the kept messages; deleting them whole:", error);
     }
     this.history?.end();
     this.history = null;
@@ -1439,7 +1439,7 @@ export class Store {
       await this.finishForgetting();
       return await inTime(open());
     } catch (error) {
-      console.error("comvoip: couldn't delete the kept messages; going on without any:", error);
+      console.error("moose: couldn't delete the kept messages; going on without any:", error);
       return null;
     }
   }
@@ -1614,7 +1614,7 @@ export class Store {
       try {
         parts.push({ name: names[i], of: sealed.of, value: await unseal<Unwritten[]>(key, sealed) });
       } catch (error) {
-        console.error("comvoip: messages handed to the history don't open:", error);
+        console.error("moose: messages handed to the history don't open:", error);
       }
     }
     return parts;
@@ -1637,7 +1637,7 @@ export class Store {
       if (failed.length > 0) {
         await this.guarded(this.lock?.generation ?? null, (s) => {
           for (const { name, sealed, error } of failed) {
-            console.error(`comvoip: ${name} didn't open; set aside:`, error);
+            console.error(`moose: ${name} didn't open; set aside:`, error);
             s.put(sealed, aside(name, sealed));
             const now = s.get(name);
             now.onsuccess = () => {
@@ -1942,7 +1942,7 @@ export class Held {
       this.size -= weight(this.all.shift()!);
       gone += 1;
     }
-    if (gone > 0) console.error(`comvoip: ${gone} received messages had no room to wait for a history; the oldest went`);
+    if (gone > 0) console.error(`moose: ${gone} received messages had no room to wait for a history; the oldest went`);
   }
 }
 
@@ -2335,7 +2335,7 @@ export class History {
 
   async follow() {
     await this.carry().catch((error: unknown) => {
-      console.error("comvoip: what was saved with the account didn't follow what is kept:", error);
+      console.error("moose: what was saved with the account didn't follow what is kept:", error);
     });
   }
 
@@ -2602,7 +2602,7 @@ export class History {
     const done = this.work.then(job);
     this.work = done.catch((error: unknown) => {
       if (error instanceof StaleKey) this.onStale();
-      else console.error(`comvoip: couldn't ${what} kept on this device:`, error);
+      else console.error(`moose: couldn't ${what} kept on this device:`, error);
     });
     return done;
   }
@@ -2725,7 +2725,7 @@ async function openKeyed(key: CryptoKey, rows: Row[]): Promise<{ k: Key; message
   );
   const messages = opened.filter((m) => m !== null);
   if (messages.length < rows.length) {
-    console.warn(`comvoip: ${rows.length - messages.length} kept messages didn't open and aren't shown`);
+    console.warn(`moose: ${rows.length - messages.length} kept messages didn't open and aren't shown`);
   }
   return messages;
 }
@@ -2779,7 +2779,7 @@ const CHUNK = 256;
 /// Kept messages added to a new index per step while catching up.
 const CATCH_UP_BATCH = 500;
 /// Held, across this browser's tabs, while the index is read and changed.
-const SEARCH_LOCK = "comvoip-search-index";
+const SEARCH_LOCK = "moose-search-index";
 
 /// A chunk's key: its messages' place and channel, and the first id it
 /// covers. It covers every kept message of that channel from that id to
@@ -2942,7 +2942,7 @@ class SearchIndex {
         (done) => {
           if (!done) setTimeout(() => this.catchUp(false), 0);
         },
-        (error: unknown) => console.error("comvoip: couldn't index the messages kept on this device:", error),
+        (error: unknown) => console.error("moose: couldn't index the messages kept on this device:", error),
       );
   }
 
@@ -2970,7 +2970,7 @@ class SearchIndex {
         const after = rows[i + 1]?.k;
         candidates.push({ k, next: after && after[2] === k[2] ? after[3] : null, last: chunk.last });
       });
-      if (chunks.includes(null)) console.warn("comvoip: some of the search index didn't open; searching without it");
+      if (chunks.includes(null)) console.warn("moose: some of the search index didn't open; searching without it");
     }
     candidates.sort((a, b) => b.last - a.last);
     const hits: SearchHit[] = [];
@@ -3002,7 +3002,7 @@ class SearchIndex {
         await this.see();
       })
       .catch(async (error: unknown) => {
-        console.error(`comvoip: couldn't ${what} for search; the index is made again at the next start:`, error);
+        console.error(`moose: couldn't ${what} for search; the index is made again at the next start:`, error);
         await transaction(this.db, "readwrite", async (tx) => tx.objectStore(STATE).delete(PROGRESS)).catch(() => {});
       });
   }

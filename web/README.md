@@ -2,8 +2,8 @@
 
 The browser app: the invite page, one-step sign-up, the chat and calls. The client
 engine runs as WebAssembly in a worker that holds the keys; the page asks it
-for what to show. `comvoipd` serves the built app from `COMVOIP_WEB_DIR`
-(the image puts it at `/usr/share/comvoip/web`).
+for what to show. `moosed` serves the built app from `MOOSE_WEB_DIR`
+(the image puts it at `/usr/share/moose/web`).
 
 Needs Node 22, the `wasm32-unknown-unknown` Rust target and
 `wasm-bindgen-cli` at the version `Cargo.lock` pins.
@@ -11,8 +11,8 @@ Needs Node 22, the `wasm32-unknown-unknown` Rust target and
 ```sh
 npm ci --ignore-scripts
 npm run build                       # engine to WebAssembly, type check, bundle into dist/
-cargo build -p comvoip-server       # the server the tests run
-COMVOIP_TEST_DATABASE_URL=postgres://… COMVOIP_TEST_LIVEKIT=/path/to/livekit-server npm test
+cargo build -p moose-server       # the server the tests run
+MOOSE_TEST_DATABASE_URL=postgres://… MOOSE_TEST_LIVEKIT=/path/to/livekit-server npm test
 ```
 
 The tests start two servers on fresh databases (`scripts/e2e-server.sh`)
@@ -26,12 +26,12 @@ against WCAG 2.2 A and AA with axe (`@axe-core/playwright`); `E2E_SHOTS=<folder>
 saves screenshots of those screens.
 
 The app keeps the messages a device receives in IndexedDB
-(`comvoip-history`), sealed under the same storage key as the account
+(`moose-history`), sealed under the same storage key as the account
 (kept wrapped under a passkey, a PIN or passphrase, or both, once the device is locked;
 docs/design/0003-device-lock.md), so a conversation whose server is gone can still be read.
 Message search runs over those kept messages, on the device: servers
 never see what is searched for. Its index is a database of its own
-(`comvoip-search`), so an app from before search still opens the
+(`moose-search`), so an app from before search still opens the
 messages' database. Per channel it holds chunks of a few hundred
 messages, each a list of the words they hold, sealed under the same key
 and bound to its place; at rest it shows the place, channel and message
@@ -39,7 +39,7 @@ ids the messages' own keys show, and each chunk's sealed size, never a
 word. A device whose index is missing or broken makes it again from the
 kept messages, a batch at a time, and so does a device locked for the
 first time, once what it keeps is sealed under the new key. Building with
-`VITE_COMVOIP_LOCAL_HISTORY=0` turns keeping off, and with it search;
+`VITE_MOOSE_LOCAL_HISTORY=0` turns keeping off, and with it search;
 the app then erases what it kept, the index included, when it starts.
 
 For development, `npm run dev` serves the app with hot reload and passes

@@ -88,4 +88,4 @@ class Denoiser extends AudioWorkletProcessor {
   }
 }
 
-registerProcessor("comvoip-denoise", Denoiser);
+registerProcessor("moose-denoise", Denoiser);

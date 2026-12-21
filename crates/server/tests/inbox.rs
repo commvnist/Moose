@@ -1,14 +1,14 @@
 //! Home inboxes end to end: posting signed items, the recipient reading
 //! and clearing them, contacts, settings and limits, against a real
-//! PostgreSQL (COMVOIP_TEST_DATABASE_URL, as for the gateway tests).
+//! PostgreSQL (MOOSE_TEST_DATABASE_URL, as for the gateway tests).
 
 mod common;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_core::inbox::{Kind, open_item, sign_item};
+use moose_core::address::Host;
+use moose_core::inbox::{Kind, open_item, sign_item};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -100,7 +100,7 @@ impl Http {
     }
 
     /// The inbox's waiting items, opened.
-    async fn inbox(&self, token: &str) -> Vec<(i64, comvoip_core::inbox::Item)> {
+    async fn inbox(&self, token: &str) -> Vec<(i64, moose_core::inbox::Item)> {
         let reply = self.get("/v1/inbox", token).await;
         assert_eq!(reply.status, 200, "{:?}", reply.body);
         reply.body["items"]
@@ -686,7 +686,7 @@ async fn one_ipv6_site_shares_a_limit_and_one_site_cannot_keep_strangers_out() {
     assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
     // Strangers from one site bring one inbox only that site's share of
     // new items an hour, so a genuine stranger from elsewhere still gets in.
-    let share = comvoip_server::inbox::STRANGER_ITEMS_PER_SITE_PER_HOUR as usize;
+    let share = moose_server::inbox::STRANGER_ITEMS_PER_SITE_PER_HOUR as usize;
     let mut landed = 0;
     for _ in 0..60 {
         let reply = http
@@ -795,7 +795,7 @@ async fn items_go_after_30_days_and_asks_when_they_lapse() {
     .await
     .unwrap();
 
-    comvoip_server::inbox::expire(&server.pool).await.unwrap();
+    moose_server::inbox::expire(&server.pool).await.unwrap();
     let left = http.inbox(&bob_token).await;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].1.sender_key(), carol.id());
@@ -831,8 +831,8 @@ async fn any_page_may_ask_to_post_to_an_inbox() {
 
 #[tokio::test]
 async fn an_item_posted_through_one_process_tells_its_recipient_on_another() {
-    let url = std::env::var("COMVOIP_TEST_VALKEY_URL")
-        .expect("set COMVOIP_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379");
+    let url = std::env::var("MOOSE_TEST_VALKEY_URL")
+        .expect("set MOOSE_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379");
     let pool = fresh_database().await;
     let a = TestServer::start_configured(pool.clone(), |c| c.valkey_url = Some(url.clone())).await;
     let b = TestServer::start_configured(pool, |c| c.valkey_url = Some(url.clone())).await;

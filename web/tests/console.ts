@@ -8,17 +8,17 @@ import { test, type Browser, type BrowserContext, type Page } from "@playwright/
 const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
   {
     test: /a message that can't be shown is kept/,
-    seen: /^logged comvoip: (an event \(\w+\)|a kept message) couldn't be shown/,
+    seen: /^logged moose: (an event \(\w+\)|a kept message) couldn't be shown/,
     why: "the test hands the worker a message the page can't show",
   },
   {
     test: /a message received is shown though what follows it goes wrong/,
-    seen: /^logged comvoip: something went wrong with .*mark_entry: not in the stand-in/,
+    seen: /^logged moose: something went wrong with .*mark_entry: not in the stand-in/,
     why: "the stand-in engine has no mark_entry, which is the failure the test needs",
   },
   {
     test: /engine (that )?breaks/,
-    seen: /^logged comvoip: something went wrong with .*(recursive use of an object detected|unreachable)|^shown Something went wrong here/,
+    seen: /^logged moose: something went wrong with .*(recursive use of an object detected|unreachable)|^shown Something went wrong here/,
     why: "the test breaks the engine on purpose, and the app says so",
   },
   {
@@ -40,7 +40,7 @@ const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
 
 /// What counts: an uncaught error on a page, and "Something went wrong"
 /// shown on one or logged by the app.
-const SHOWN = "comvoip-test: shown: ";
+const SHOWN = "moose-test: shown: ";
 const WRONG = /something went wrong|couldn't be shown/i;
 
 // Has the page say in its console when "Something went wrong" appears in
@@ -53,7 +53,7 @@ function watchShown() {
     const line = text!.slice(at, at + 160).replace(/\s+/g, " ");
     if (told.has(line)) return;
     told.add(line);
-    console.error(`comvoip-test: shown: ${line}`);
+    console.error(`moose-test: shown: ${line}`);
   };
   new MutationObserver((changes) => {
     for (const change of changes) {

@@ -12,9 +12,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::kept::*;
 use common::*;
-use comvoip_core::account::Suite;
-use comvoip_core::address::Host;
-use comvoip_server::config::LiveKitConfig;
+use moose_core::account::Suite;
+use moose_core::address::Host;
+use moose_server::config::LiveKitConfig;
 use opaque_ke::ClientRegistration;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -154,7 +154,7 @@ async fn uploads_that_are_refused_count_against_no_share() {
     .unwrap();
     let person = Person::new();
     let (mut client, chat) = own_conversation(&server, &person, "person").await;
-    for _ in 0..comvoip_server::media::MAX_UNATTACHED {
+    for _ in 0..moose_server::media::MAX_UNATTACHED {
         create_upload(&mut client, upload(chat, 1_000))
             .await
             .unwrap();
@@ -236,7 +236,7 @@ async fn files_over_their_part_before_there_was_one_are_refused_a_month_later() 
     assert!(e.unwrap_err().message.starts_with("You've used your share"));
 
     let space = client.space;
-    let month_ago = comvoip_server::gateway::now_seconds() - 31 * 24 * 3600;
+    let month_ago = moose_server::gateway::now_seconds() - 31 * 24 * 3600;
     let since = server.app.config.media_dir.join(".parts-since");
     assert!(since.exists());
     stop(&mut server);
@@ -292,7 +292,7 @@ async fn push_service(delay: Duration) -> (String, tokio::sync::mpsc::UnboundedR
 
 /// A session of `name`'s on the server, for `device` if given.
 async fn session(server: &TestServer, name: &str, device: Option<&Person>) -> String {
-    let token: [u8; 32] = comvoip_server::random_bytes();
+    let token: [u8; 32] = moose_server::random_bytes();
     sqlx::query(
         "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
          VALUES ($1, $2, now() + interval '30 days', $3)",
@@ -390,7 +390,7 @@ async fn one_account_s_devices_never_hold_up_another_s_pushes() {
     server
         .app
         .push
-        .wake_account(&server.pool, "one", comvoip_server::push::Kind::Message)
+        .wake_account(&server.pool, "one", moose_server::push::Kind::Message)
         .await;
     let at = tokio::time::timeout(Duration::from_secs(30), asked.recv())
         .await
@@ -545,7 +545,7 @@ async fn with_bad(bad: &[Bad]) -> Vec<TestServer> {
 /// As [`with_bad`], with b.example configured by `configure`.
 async fn with_bad_and(
     bad: &[Bad],
-    configure: impl Fn(&mut comvoip_server::config::Config),
+    configure: impl Fn(&mut moose_server::config::Config),
 ) -> Vec<TestServer> {
     let names: Vec<String> = (0..bad.len()).map(|n| format!("m{n}.example")).collect();
     let mut domains = vec!["a.example"];
@@ -765,7 +765,7 @@ async fn slow_and_endless_servers_never_hold_up_copies_from_another() {
 /// once, and nothing else in time. Its address.
 async fn silent() -> SocketAddr {
     use axum::extract::Query;
-    use comvoip_proto::Message as _;
+    use moose_proto::Message as _;
     let heads = |Query(q): Query<std::collections::HashMap<String, String>>| async move {
         let head = |s: &str| pb::PeerHead {
             space: s.parse().unwrap(),
@@ -878,7 +878,7 @@ async fn first_copies_from_silent_servers_leave_their_places_to_others() {
     for (name, person) in people.iter().enumerate() {
         copied_from(b, name, 1_000 + name as i64, copy, Some(person), false).await;
     }
-    comvoip_server::moves::sweep(&b.app).await.unwrap();
+    moose_server::moves::sweep(&b.app).await.unwrap();
     assert_eq!(b.app.copies.available_permits(), 0);
     let other = conversation(c, pb::SpaceKind::Group).await;
     let mut carol = at_home(b, &other.bob, "carol@b.example").await;
@@ -1027,7 +1027,7 @@ async fn one_person_s_relays_hold_little_memory_and_no_unfinished_frame() {
                 request: Some(Request::OpenSpace(pb::OpenSpace::default())),
             }),
             time: now(),
-            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+            nonce: moose_server::random_bytes::<16>().to_vec(),
             device_key: bad.bob.device.public().to_vec(),
         };
         let signed = bad
@@ -1126,7 +1126,7 @@ async fn one_network_has_few_requests_waiting_for_an_unknown_server() {
     let ask = async |n: usize| {
         http.post(url(&server, "/v1/peer/spaces/1/submit"))
             .header("x-forwarded-for", format!("2a00:1450:4001:ab0{}::1", n % 8))
-            .header("comvoip-peer", format!("slow.example {} AAAA", now()))
+            .header("moose-peer", format!("slow.example {} AAAA", now()))
             .send()
             .await
             .unwrap()
@@ -1179,7 +1179,7 @@ async fn one_network_has_few_unknown_servers_looked_up() {
     let ask = async |from: &str, n: usize| {
         http.post(url(&server, "/v1/peer/spaces/1/listen"))
             .header("x-forwarded-for", from)
-            .header("comvoip-peer", format!("victim{n}.example {} AAAA", now()))
+            .header("moose-peer", format!("victim{n}.example {} AAAA", now()))
             .body("x")
             .send()
             .await
@@ -1323,7 +1323,7 @@ async fn documents_and_report_keys_go_only_of_those_nobody_lists() {
     age(&recent, 80).await;
     Client::login(&server, &returning).await;
 
-    comvoip_server::forget_unlisted(&sweeps.app).await.unwrap();
+    moose_server::forget_unlisted(&sweeps.app).await.unwrap();
     for person in [&owner, &homed, &alice, &bob, &returning, &recent] {
         assert!(held(&server, person).await);
     }
@@ -1405,7 +1405,7 @@ async fn a_call_ticket_has_another_server_asked_only_for_who_showed_who_they_are
         c.livekit = Some(LiveKitConfig {
             public_url: "ws://livekit.invalid".into(),
             api_url: "http://127.0.0.1:9".into(),
-            api_key: "comvoip".into(),
+            api_key: "moose".into(),
             api_secret: "a-test-secret-of-at-least-32-chars".into(),
         });
     })
@@ -1437,7 +1437,7 @@ async fn a_call_ticket_has_another_server_asked_only_for_who_showed_who_they_are
             ),
             via: here.clone(),
             time: now(),
-            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+            nonce: moose_server::random_bytes::<16>().to_vec(),
         };
         let body = pb::RedeemTicket {
             presentation: Some(

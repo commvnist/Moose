@@ -44,7 +44,7 @@ inside.warn = (w) => {
 test.beforeAll(async () => {
   const asked = readdirSync(path("../src"))
     .filter((f) => f.endsWith(".ts"))
-    .flatMap((f) => [...readFileSync(path(`../src/${f}`), "utf8").matchAll(/\{([^}]*)\} from "\.\/wasm\/comvoip_wasm\.js"/g)]);
+    .flatMap((f) => [...readFileSync(path(`../src/${f}`), "utf8").matchAll(/\{([^}]*)\} from "\.\/wasm\/moose_wasm\.js"/g)]);
   const names = new Set(asked.flatMap(([, list]) => list.split(",").flatMap((n) => n.trim() || [])));
   const made = readFileSync(path("./fake/engine.ts"), "utf8");
   const missing = [...names].filter((n) => !new RegExp(`export (const|class) ${n}\\b`).test(made));
@@ -53,15 +53,15 @@ test.beforeAll(async () => {
     configFile: false,
     logLevel: "error",
     cacheDir: path("../node_modules/.vite-worker"),
-    define: { "import.meta.env.VITE_COMVOIP_COMMUNITY_COPIES": '"1"' },
+    define: { "import.meta.env.VITE_MOOSE_COMMUNITY_COPIES": '"1"' },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     plugins: [
       {
         name: "stand-in",
         enforce: "pre",
         resolveId(id) {
-          if (id.endsWith("/comvoip_wasm.js")) return path("./fake/engine.ts");
-          if (id.includes("comvoip_wasm_bg.wasm")) return "\0no-wasm";
+          if (id.endsWith("/moose_wasm.js")) return path("./fake/engine.ts");
+          if (id.includes("moose_wasm_bg.wasm")) return "\0no-wasm";
         },
         load: (id) => (id === "\0no-wasm" ? "export default ''" : undefined),
         transform(code, id) {
@@ -332,7 +332,7 @@ const messagesKept = ({ page }: Tab): Promise<number> =>
   page.evaluate(
     () =>
       new Promise((resolve) => {
-        const asked = indexedDB.open("comvoip-history");
+        const asked = indexedDB.open("moose-history");
         asked.onsuccess = () => {
           const count = asked.result.transaction("messages").objectStore("messages").count();
           count.onsuccess = () => (asked.result.close(), resolve(count.result));
@@ -363,7 +363,7 @@ test("messages stay when no account is found, and go once another is made", asyn
 
 /// Holds the search index's lock in the tab's page, as a tab that hangs does.
 const hangSearch = ({ page }: Tab) =>
-  page.evaluate(() => new Promise<void>((held) => void navigator.locks.request("comvoip-search-index", () => (held(), new Promise(() => {})))));
+  page.evaluate(() => new Promise<void>((held) => void navigator.locks.request("moose-search-index", () => (held(), new Promise(() => {})))));
 
 test("signing in deletes another account's messages when they can't be emptied", async ({ context }) => {
   await keepMessage(context);
@@ -382,7 +382,7 @@ test("signing in goes on without kept messages when another account's can't be d
   await app.page.evaluate(
     () =>
       new Promise<void>((resolve) => {
-        const asked = indexedDB.open("comvoip-history");
+        const asked = indexedDB.open("moose-history");
         asked.onsuccess = () => {
           (globalThis as any).held = asked.result;
           resolve();
@@ -403,12 +403,12 @@ const forgetHeld = (page: Page) =>
   page.evaluate(
     () =>
       new Promise<void>((resolve) => {
-        const store = indexedDB.open("comvoip");
+        const store = indexedDB.open("moose");
         store.onsuccess = () => {
           const put = store.result.transaction("kv", "readwrite").objectStore("kv").put(true, "forgetting");
           put.onsuccess = () => {
             store.result.close();
-            const asked = indexedDB.open("comvoip-history");
+            const asked = indexedDB.open("moose-history");
             asked.onsuccess = () => {
               (globalThis as any).held = asked.result;
               resolve();
@@ -592,7 +592,7 @@ test("the person is told once that drafts and messages not sent couldn't be open
   await before.page.evaluate(
     () =>
       new Promise<void>((resolve) => {
-        const asked = indexedDB.open("comvoip");
+        const asked = indexedDB.open("moose");
         asked.onsuccess = () => {
           const records = asked.result.transaction("kv", "readwrite").objectStore("kv");
           const read = records.get("drafts");

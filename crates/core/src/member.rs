@@ -9,9 +9,9 @@
 //! member key from its profile: the identity's document and a binding the
 //! identity key signs, sealed under the community's names key.
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{MemberBinding, MemberProfile, RecoveryPublic, Signed};
 use hkdf::Hkdf;
+use moose_proto::Message;
+use moose_proto::v1::{MemberBinding, MemberProfile, RecoveryPublic, Signed};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -27,8 +27,8 @@ use crate::sealed_box;
 /// no server is home to a member key.
 pub const MEMBER_DOMAIN: &str = "member.invalid";
 
-const DEVICE_LABEL: &[u8] = b"comvoip.v1 member-device";
-const RECOVERY_LABEL: &[u8] = b"comvoip.v1 member-recovery";
+const DEVICE_LABEL: &[u8] = b"moose.v1 member-device";
+const RECOVERY_LABEL: &[u8] = b"moose.v1 member-recovery";
 
 /// A member key and its member recovery key, both random.
 pub struct MemberKeys {

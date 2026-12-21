@@ -55,7 +55,7 @@ export function loadFailed() {
 }
 
 export function startOffline(onUpdate: () => void) {
-  if (started || import.meta.env.VITE_COMVOIP_PACKAGED === "1" || !("serviceWorker" in navigator)) return;
+  if (started || import.meta.env.VITE_MOOSE_PACKAGED === "1" || !("serviceWorker" in navigator)) return;
   started = true;
   updated = onUpdate;
   navigator.serviceWorker.addEventListener("controllerchange", compare);

@@ -1,6 +1,6 @@
 # LiveKit, the media server for calls. Calls are end-to-end encrypted by
 # the clients, so LiveKit forwards frames it can't read. Compose passes its
-# API secret (LIVEKIT_KEYS, under the key name comvoip) and the address
+# API secret (LIVEKIT_KEYS, under the key name moose) and the address
 # clients reach it at (NODE_IP) from .env; nothing secret is in this file.
 port: 7880
 rtc:
@@ -9,17 +9,17 @@ rtc:
   # Every call's media on one UDP port.
   udp_port: 7882
   use_external_ip: false
-# Shared with the ComVOIP server's processes; LiveKit keeps its room
+# Shared with the Moose server's processes; LiveKit keeps its room
 # routing here.
 redis:
   address: valkey:6379
-# Tells the ComVOIP server who joins and leaves each call, signed with the
+# Tells the Moose server who joins and leaves each call, signed with the
 # API key; the server reads the room again from LiveKit itself. The key's
 # name, unlike its secret, isn't secret.
 webhook:
-  api_key: comvoip
+  api_key: moose
   urls:
-    - http://comvoipd:8080/v1/livekit/webhook
+    - http://moosed:8080/v1/livekit/webhook
 # Errors only: at warn level LiveKit logs participants and their addresses.
 logging:
   level: error

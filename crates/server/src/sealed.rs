@@ -15,12 +15,12 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::permissions::Permissions;
-use comvoip_core::tokens::{self as token, Class, Token, TokenKey};
-use comvoip_core::wait;
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
+use moose_core::tokens::{self as token, Class, Token, TokenKey};
+use moose_core::wait;
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
@@ -29,7 +29,7 @@ use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::{To, client_ip, now_seconds};
 use crate::identity::Session;
-use comvoip_proto::v1::response::Result as Reply;
+use moose_proto::v1::response::Result as Reply;
 
 /// Batches one `GetSendTokens` may ask for.
 pub const MAX_BATCHES: usize = 8;
@@ -354,7 +354,7 @@ pub(crate) fn uploader_of(secret: &[u8]) -> Result<[u8; 32], ApiError> {
         return Err(ApiError::malformed());
     }
     let mut h = Sha256::new();
-    h.update(b"comvoip.v1 attach-secret");
+    h.update(b"moose.v1 attach-secret");
     h.update(secret);
     Ok(h.finalize().into())
 }

@@ -17,7 +17,7 @@ DECLARE
     -- backup: `moose restore` and `moose restored yes` say so. A server
     -- that only finds its database in a new place can't know: moving it to
     -- another machine looks the same. A mark not yet acted on still holds.
-    went_back CONSTANT BOOLEAN := coalesce(current_setting('comvoip.went_back', true), '') = 'yes'
+    went_back CONSTANT BOOLEAN := coalesce(current_setting('moose.went_back', true), '') = 'yes'
         OR coalesce((SELECT convert_from(value, 'UTF8')::json->>'went_back' = 'true'
                         AND convert_from(value, 'UTF8')::json->>'steps_moved' = 'false'
                      FROM server_settings WHERE name = 'restored'), false);
@@ -31,7 +31,7 @@ BEGIN
     IF to_regclass('messages_id_seq') IS NOT NULL THEN
         PERFORM setval('messages_id_seq', greatest(
             nextval('messages_id_seq'),
-            nullif(current_setting('comvoip.numbered', true), '')::bigint) + (1 << 24));
+            nullif(current_setting('moose.numbered', true), '')::bigint) + (1 << 24));
     END IF;
 
     -- One-time keys, of which the devices have thrown the used ones away.
@@ -61,7 +61,7 @@ BEGIN
     INSERT INTO server_settings (name, value)
         SELECT 'restored', convert_to(json_build_object(
             'at', floor(extract(epoch FROM now())),
-            'backup', nullif(current_setting('comvoip.backup_made', true), '')::bigint,
+            'backup', nullif(current_setting('moose.backup_made', true), '')::bigint,
             'went_back', went_back,
             'steps_moved', false)::text, 'UTF8')
         ON CONFLICT (name) DO UPDATE SET value = excluded.value;

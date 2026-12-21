@@ -2,8 +2,8 @@
 //! length: sealed values above all, which no one without the names key can
 //! judge by what they say.
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, CommunityEntry, community_entry::Change as C};
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, CommunityEntry, community_entry::Change as C};
 
 use super::{EntryError, MAX_ROLES};
 use crate::names::Field;

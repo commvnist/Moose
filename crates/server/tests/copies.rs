@@ -4,7 +4,7 @@
 //! takes, dooms and replaces no file of a space hosted or kept here, and
 //! keeps out neither a copy from elsewhere nor its files; a conversation
 //! that moved passes its files to a copy from where it moved; against real servers on real PostgreSQL
-//! (COMVOIP_TEST_DATABASE_URL).
+//! (MOOSE_TEST_DATABASE_URL).
 
 mod common;
 
@@ -14,9 +14,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::kept::*;
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_server::media::CopiedFile;
-use comvoip_server::peer;
+use moose_core::address::Host;
+use moose_server::media::CopiedFile;
+use moose_server::peer;
 
 const A: &str = "a.example";
 const B: &str = "b.example";
@@ -228,7 +228,7 @@ async fn a_copy_given_up_leaves_another_space_only_the_files_it_took_from_there(
                 .unwrap();
             std::fs::remove_file(file_of(a)).unwrap();
         }
-        comvoip_server::moves::sweep(&a.app).await.unwrap();
+        moose_server::moves::sweep(&a.app).await.unwrap();
         until_complete(a, 9).await;
         assert_eq!(holds_file(a).await, Some((9, Some(100))));
 
@@ -298,7 +298,7 @@ async fn a_conversation_moves_with_its_file_where_another_copy_holds_the_id() {
         for (server, bytes) in [(a, b"true"), (c, b"fake")] {
             std::fs::write(file_of(server), bytes).unwrap();
             sqlx::query("UPDATE blobs SET read_hash = $1")
-                .bind(comvoip_core::attachment::read_hash(secret).as_slice())
+                .bind(moose_core::attachment::read_hash(secret).as_slice())
                 .execute(&server.pool)
                 .await
                 .unwrap();
@@ -533,7 +533,7 @@ async fn a_copy_stopped_at_a_file_goes_on_with_it() {
         .await
         .unwrap();
     until("the copier stopping", || async {
-        b.app.copies.available_permits() == comvoip_server::moves::COPIES_AT_ONCE
+        b.app.copies.available_permits() == moose_server::moves::COPIES_AT_ONCE
     })
     .await;
 
@@ -543,7 +543,7 @@ async fn a_copy_stopped_at_a_file_goes_on_with_it() {
     ] {
         sqlx::query(resumed).execute(&b.pool).await.unwrap();
     }
-    comvoip_server::moves::sweep(&b.app).await.unwrap();
+    moose_server::moves::sweep(&b.app).await.unwrap();
     let copy: i64 = sqlx::query_scalar("SELECT id FROM spaces")
         .fetch_one(&b.pool)
         .await
@@ -732,7 +732,7 @@ async fn a_file_is_read_from_the_conversation_the_app_names() {
         channel: 5,
         uploader: vec![7; 32],
         size: 4,
-        read_hash: comvoip_core::attachment::read_hash(b"secret").to_vec(),
+        read_hash: moose_core::attachment::read_hash(b"secret").to_vec(),
         message: 100,
         attached_at: 1_700_000_001,
         created_at: 1_700_000_000,

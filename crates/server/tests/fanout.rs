@@ -1,8 +1,8 @@
 //! Two server processes serving one community through Valkey, against a
 //! real PostgreSQL and Valkey.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as for the other tests, and
-//! COMVOIP_TEST_VALKEY_URL to a Valkey (or Redis) the tests may publish
+//! Set MOOSE_TEST_DATABASE_URL as for the other tests, and
+//! MOOSE_TEST_VALKEY_URL to a Valkey (or Redis) the tests may publish
 //! on, such as `redis://127.0.0.1:6379`. Every key a test writes starts
 //! with its own database's name.
 
@@ -11,8 +11,8 @@ mod common;
 use common::*;
 
 fn valkey_url() -> String {
-    std::env::var("COMVOIP_TEST_VALKEY_URL")
-        .expect("set COMVOIP_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379")
+    std::env::var("MOOSE_TEST_VALKEY_URL")
+        .expect("set MOOSE_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379")
 }
 
 async fn shared(pool: PgPool) -> TestServer {
@@ -209,7 +209,7 @@ async fn identities_only_a_stopped_process_held_go_offline() {
         (gone_id.clone(), false)
     );
     // A process that stopped without closing its connections.
-    let prefix = format!("comvoip:{DOMAIN}:{}:", database_name(&a.pool).await);
+    let prefix = format!("moose:{DOMAIN}:{}:", database_name(&a.pool).await);
     let valkey = redis::Client::open(valkey_url()).unwrap();
     let mut conn = valkey.get_multiplexed_async_connection().await.unwrap();
     let _: () = redis::pipe()
@@ -248,7 +248,7 @@ async fn each_beat_repairs_presence_sets_and_members_hear_what_changed() {
     owner_on_a
         .event_where(|e| presence(e).filter(|(id, online)| *id == ghost && !online))
         .await;
-    let prefix = format!("comvoip:{DOMAIN}:{}:", database_name(&a.pool).await);
+    let prefix = format!("moose:{DOMAIN}:{}:", database_name(&a.pool).await);
     let valkey = redis::Client::open(valkey_url()).unwrap();
     let mut conn = valkey.get_multiplexed_async_connection().await.unwrap();
     let processes: Vec<String> = redis::cmd("ZRANGE")
@@ -296,7 +296,7 @@ async fn each_beat_repairs_presence_sets_and_members_hear_what_changed() {
 async fn a_gap_in_another_process_s_events_makes_clients_here_reconnect() {
     let (a, b, owner, _owner_on_a) = two_processes().await;
     let (mut owner_on_b, _) = Client::login(&b, &owner).await;
-    let channel = format!("comvoip:{DOMAIN}:{}:events", database_name(&a.pool).await);
+    let channel = format!("moose:{DOMAIN}:{}:events", database_name(&a.pool).await);
     let valkey = redis::Client::open(valkey_url()).unwrap();
     let mut conn = valkey.get_multiplexed_async_connection().await.unwrap();
     // Log notices from a third process, numbered 1, 2, then 4.

@@ -1,14 +1,14 @@
 //! The gateway end to end, against a real PostgreSQL.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL to a server URL whose user may create
+//! Set MOOSE_TEST_DATABASE_URL to a server URL whose user may create
 //! databases (`eval "$(scripts/test-db.sh)"` starts one). Each test makes
-//! its own `comvoip_test_*` database and leaves it in place; drop those
+//! its own `moose_test_*` database and leaves it in place; drop those
 //! databases when done.
 
 mod common;
 
 use common::*;
-use comvoip_core::wait;
+use moose_core::wait;
 
 // -- Tests ----------------------------------------------------------------
 
@@ -442,7 +442,7 @@ async fn sign_in_until_slowed(
 #[tokio::test]
 async fn sign_ins_from_one_address_are_rate_limited() {
     let server = TestServer::start().await;
-    let most = 2 * comvoip_server::gateway::SIGN_INS_PER_NETWORK as usize;
+    let most = 2 * moose_server::gateway::SIGN_INS_PER_NETWORK as usize;
     let (_, _, e) = sign_in_until_slowed(&server, |_| None, most).await;
     assert_eq!(code(&e), ErrorCode::RateLimited);
     assert!(e.message.starts_with("Slow down. Try again in"));
@@ -565,7 +565,7 @@ async fn a_page_of_entries_holds_at_most_500() {
     for (sequence, entry) in entries.iter().enumerate() {
         sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES ($1, $2, $3)")
             .bind(sequence as i64)
-            .bind(comvoip_core::community::entry_hash(entry).as_slice())
+            .bind(moose_core::community::entry_hash(entry).as_slice())
             .bind(entry.encode_to_vec())
             .execute(&pool)
             .await
@@ -634,7 +634,7 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
         .execute(&server.pool)
         .await
         .unwrap();
-    let admin = PgPool::connect(&std::env::var("COMVOIP_TEST_DATABASE_URL").unwrap())
+    let admin = PgPool::connect(&std::env::var("MOOSE_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
     let cut = {
@@ -670,9 +670,9 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
     .execute(&admin)
     .await
     .unwrap();
-    let pool = comvoip_server::db::connect(&format!(
+    let pool = moose_server::db::connect(&format!(
         "{}/{database}",
-        std::env::var("COMVOIP_TEST_DATABASE_URL")
+        std::env::var("MOOSE_TEST_DATABASE_URL")
             .unwrap()
             .rsplit_once('/')
             .unwrap()
@@ -701,7 +701,7 @@ async fn an_append_stored_without_its_acknowledgement_is_picked_up_from_the_tabl
     // and its acknowledgement is lost.
     let landed = owner_client.entry(&owner.identity, invite(b"landed")).await;
     sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES (1, $1, $2)")
-        .bind(comvoip_core::community::entry_hash(&landed).as_slice())
+        .bind(moose_core::community::entry_hash(&landed).as_slice())
         .bind(landed.encode_to_vec())
         .execute(&server.pool)
         .await
@@ -714,7 +714,7 @@ async fn an_append_stored_without_its_acknowledgement_is_picked_up_from_the_tabl
     assert_eq!(head.sequence, 1);
     assert_eq!(
         head.hash,
-        comvoip_core::community::entry_hash(&landed).to_vec()
+        moose_core::community::entry_hash(&landed).to_vec()
     );
     let next = owner_client.entry(&owner.identity, invite(b"next")).await;
     assert_eq!(owner_client.submit(next).await.unwrap().sequence, 2);
@@ -734,7 +734,7 @@ async fn an_entry_whose_commit_landed_unacknowledged_is_accepted_and_announced()
 
     let landed = owner_client.entry(&owner.identity, invite(b"landed")).await;
     sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES (3, $1, $2)")
-        .bind(comvoip_core::community::entry_hash(&landed).as_slice())
+        .bind(moose_core::community::entry_hash(&landed).as_slice())
         .bind(landed.encode_to_vec())
         .execute(&server.pool)
         .await
@@ -808,7 +808,7 @@ async fn sign_ins_are_limited_per_network_behind_a_proxy() {
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
     // A different address in one /64 each time: one /64 shares one limit.
-    let most = 2 * comvoip_server::gateway::SIGN_INS_PER_NETWORK as usize;
+    let most = 2 * moose_server::gateway::SIGN_INS_PER_NETWORK as usize;
     sign_in_until_slowed(
         &server,
         |n| Some(format!("2001:db8:1:2::{:x}", n + 1)),
@@ -1025,7 +1025,7 @@ async fn a_socket_reads_no_more_than_a_sign_in_before_it_signs_in() {
         space: 0,
         request: Some(Request::Auth(pb::Auth {
             identity_document: None,
-            device_key: vec![7; 4 * comvoip_server::gateway::SIGNING_IN_BYTES],
+            device_key: vec![7; 4 * moose_server::gateway::SIGNING_IN_BYTES],
             challenge_signature: None,
         })),
     };
@@ -1069,7 +1069,7 @@ async fn connect_from(
 
 #[tokio::test]
 async fn sockets_not_signed_in_from_a_few_sites_leave_room_for_everyone_else() {
-    use comvoip_server::gateway::{SIGNING_IN, SIGNING_IN_PER_NETWORK, SIGNING_IN_PER_SITE};
+    use moose_server::gateway::{SIGNING_IN, SIGNING_IN_PER_NETWORK, SIGNING_IN_PER_SITE};
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
     // One /56 opens a full share from more of its /64s than its site's
@@ -1144,7 +1144,7 @@ async fn closing(
 
 #[tokio::test]
 async fn devices_behind_one_address_sign_in_together() {
-    use comvoip_server::gateway::SOCKETS_PER_NETWORK;
+    use moose_server::gateway::SOCKETS_PER_NETWORK;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
@@ -1201,10 +1201,10 @@ async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected(
     // The laptop of the same identity signs in with a document removing
     // the phone.
     let laptop = SigningKey::generate();
-    let v2 = comvoip_core::identity::next_document(&phone.identity, &v1, |c| {
+    let v2 = moose_core::identity::next_document(&phone.identity, &v1, |c| {
         let certificate = issue_device_certificate(&phone.identity, laptop.public(), "Laptop", 2);
-        comvoip_core::identity::add_device(c, &certificate);
-        comvoip_core::identity::revoke_device(c, &phone.device.public());
+        moose_core::identity::add_device(c, &certificate);
+        moose_core::identity::revoke_device(c, &phone.device.public());
     })
     .unwrap();
     let as_laptop = Person {
@@ -1222,7 +1222,7 @@ async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected(
 
 #[tokio::test]
 async fn a_stored_document_closes_only_the_devices_it_newly_revokes() {
-    use comvoip_server::identity::accept_document;
+    use moose_server::identity::accept_document;
     let server = TestServer::start().await;
     let events = &server.app.events;
     let alice = Person::new();
@@ -1257,8 +1257,8 @@ async fn a_stored_document_closes_only_the_devices_it_newly_revokes() {
 
 #[tokio::test]
 async fn a_removal_stored_for_an_identity_with_no_stored_document_is_published() {
-    use comvoip_core::identity::KnownIdentity;
-    use comvoip_server::identity::accept_document;
+    use moose_core::identity::KnownIdentity;
+    use moose_server::identity::accept_document;
     let server = TestServer::start().await;
     let events = &server.app.events;
     let alice = Person::new();
@@ -1308,7 +1308,7 @@ async fn sockets_not_signed_in_are_limited_per_network() {
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
     let mut held = Vec::new();
-    for _ in 0..comvoip_server::gateway::SIGNING_IN_PER_NETWORK {
+    for _ in 0..moose_server::gateway::SIGNING_IN_PER_NETWORK {
         held.push(Client::open_from(&server, Some("192.0.2.1")).await);
     }
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1355,7 +1355,7 @@ async fn sockets_not_signed_in_are_limited_per_network() {
 
 #[tokio::test]
 async fn signed_in_non_members_are_limited_per_network_and_per_site() {
-    use comvoip_server::gateway::{NON_MEMBER_SOCKETS_PER_NETWORK, NON_MEMBER_SOCKETS_PER_SITE};
+    use moose_server::gateway::{NON_MEMBER_SOCKETS_PER_NETWORK, NON_MEMBER_SOCKETS_PER_SITE};
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
     // A new identity, free to make, signed in from `from`: never a member.
@@ -1413,7 +1413,7 @@ async fn signed_in_non_members_are_limited_per_network_and_per_site() {
 
 #[tokio::test]
 async fn a_class_behind_one_address_joins_and_stays_connected() {
-    use comvoip_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
+    use moose_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
     let (server, owner, mut admin) = founded_with(|c| c.behind_proxy = true).await;
     let entry = admin.entry(&owner.identity, invite(b"welcome")).await;
     admin.submit(entry).await.unwrap();
@@ -1475,7 +1475,7 @@ async fn a_class_behind_one_address_joins_and_stays_connected() {
 
 #[tokio::test]
 async fn only_joining_the_community_frees_a_place_and_open_sign_ups_hold_one() {
-    use comvoip_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
+    use moose_server::gateway::NON_MEMBER_SOCKETS_PER_NETWORK;
     let (server, _owner, _admin) = founded_with(|c| c.behind_proxy = true).await;
     let sign_in = async |person: &Person, from: &str| {
         let document = person.document(1, vec![]);
@@ -1621,7 +1621,7 @@ async fn a_member_cannot_list_the_device_another_publishes_key_packages_with() {
         )
         .await;
     match late {
-        Err(comvoip_server::community::Failure::Refused(e)) => {
+        Err(moose_server::community::Failure::Refused(e)) => {
             assert_eq!(e.code, ErrorCode::RateLimited)
         }
         other => panic!("{other:?}"),

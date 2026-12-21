@@ -6,7 +6,7 @@ Both keep the community end-to-end encrypted: a bot is a member with keys
 of its own, kept on the machine that runs it, and a webhook's posts are
 encrypted by a member's app or a bot before anyone reads them in the app.
 
-Your server's operator turns both on with `COMVOIP_BOTS=true`
+Your server's operator turns both on with `MOOSE_BOTS=true`
 ([self-hosting.md](self-hosting.md#bots-and-webhooks)); until then the
 settings below are refused.
 
@@ -29,12 +29,12 @@ settings below are refused.
 
 ## Running a bot
 
-Build the `comvoip-bot` program from this repository (`cargo build
---release -p comvoip-bot`; it is `target/release/comvoip-bot`), then:
+Build the `moose-bot` program from this repository (`cargo build
+--release -p moose-bot`; it is `target/release/moose-bot`), then:
 
 ```sh
-comvoip-bot init --name Weather          # its keys, in ./comvoip-bot
-comvoip-bot card --command "weather: Today's forecast"
+moose-bot init --name Weather          # its keys, in ./moose-bot
+moose-bot card --command "weather: Today's forecast"
 ```
 
 `card` prints a code. In the community, an admin with "Manage community"
@@ -42,10 +42,10 @@ opens **Community settings > Bots**, presses **Add bot…**, pastes the code,
 presses **Read card**, picks the channels and presses **Add** with the bot's name. Then run it:
 
 ```sh
-comvoip-bot run --server chat.example.com
+moose-bot run --server chat.example.com
 ```
 
-It prints each message and command in its channels. The `./comvoip-bot`
+It prints each message and command in its channels. The `./moose-bot`
 folder holds the bot's private keys and encryption state, readable only by
 you: back it up, and don't share it. It is saved before the bot sends
 anything that changes it, so the bot can be stopped at any moment.
@@ -63,7 +63,7 @@ there is refused, as the community's webhooks are (410, below).
 
 ### From code
 
-- **JSON lines:** `comvoip-bot run --json` prints one JSON object per line
+- **JSON lines:** `moose-bot run --json` prints one JSON object per line
   and reads lines such as `{"op":"send","channel":12,"text":"Hello"}` to
   send. Each line it prints is `{"type":"ready","member":true}`,
   `{"type":"message","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"text":…,"bot":false}`
@@ -71,13 +71,13 @@ there is refused, as the community's webhooks are (410, below).
   `{"type":"command","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"name":…,"args":…}`,
   or `{"type":"error","message":…}` for a notice such as a reconnect.
   Ending its input stops it, once its state is saved.
-- **JavaScript or TypeScript:** the [`@comvoip/bot`](../sdk/bot) package
+- **JavaScript or TypeScript:** the [`@moose/bot`](../sdk/bot) package
   runs the program for you and gives these as events.
-- **Rust:** the `comvoip-bot` crate's `run` function is the same loop.
+- **Rust:** the `moose-bot` crate's `run` function is the same loop.
 - **Any HTTP service:** `--forward https://example.com/hook` POSTs each
   message and command as JSON, signed with the header
-  `X-ComVOIP-Signature: sha256=<hex>`, the HMAC-SHA256 of the body keyed
-  with the 32 bytes `comvoip-bot forward-secret` prints as hex (decode the
+  `X-Moose-Signature: sha256=<hex>`, the HMAC-SHA256 of the body keyed
+  with the 32 bytes `moose-bot forward-secret` prints as hex (decode the
   hex first). Check it before trusting
   a body. A POST that fails is tried again after 1, 3 and 9 seconds, then
   dropped. Answers go back through `--json`'s input.

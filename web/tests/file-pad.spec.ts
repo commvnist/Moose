@@ -9,13 +9,13 @@ import {
   attachment_padme,
   attachment_sealed_len,
   initSync,
-} from "../src/wasm/comvoip_wasm.js";
+} from "../src/wasm/moose_wasm.js";
 import { cutToSize, openFile, sealFile } from "../src/files";
 import { watchConsole } from "./console";
 
 watchConsole();
 
-initSync({ module: readFileSync(new URL("../src/wasm/comvoip_wasm_bg.wasm", import.meta.url)) });
+initSync({ module: readFileSync(new URL("../src/wasm/moose_wasm_bg.wasm", import.meta.url)) });
 
 const KEY = Buffer.alloc(32, 7).toString("base64url");
 

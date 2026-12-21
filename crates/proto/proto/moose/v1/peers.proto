@@ -7,13 +7,13 @@ syntax = "proto3";
 // copies that shares a network with the answering server, or the hub).
 // Answers carry the stored bytes unchanged, so the receiver checks each
 // signature and hash itself, and a repeat returns the same bytes.
-package comvoip.v1;
+package moose.v1;
 
-import "comvoip/v1/identity.proto";
-import "comvoip/v1/gateway.proto";
+import "moose/v1/identity.proto";
+import "moose/v1/gateway.proto";
 
 // Signed by `from`'s server key for one request to `to`. Sent in the
-// `ComVOIP-Peer` header as `{from} {time} {signature as base64url}`; the
+// `Moose-Peer` header as `{from} {time} {signature as base64url}`; the
 // receiver rebuilds the rest from the request itself, so a signature
 // covers exactly the method, path (with its query), body and time it came
 // with. Refused PEER_CLOCK more than 5 minutes from the receiver's clock,
@@ -102,7 +102,7 @@ message PeerMessage {
   bool control = 7;
   // As the hub holds it, empty when the sender chose none. For a sealed
   // message since 0.7, the first 16 bytes of
-  // SHA-256("comvoip.v1 sealed-send-id" || SendMessage.send_id || delete_tag).
+  // SHA-256("moose.v1 sealed-send-id" || SendMessage.send_id || delete_tag).
   bytes send_id = 8;
   uint64 thread = 50;       // the thread's root id, 0 for none (SendMessage.thread)
   bool pins = 51;           // a pin list (SendMessage.pins)
@@ -146,7 +146,7 @@ message PeerMoveReady {
 // Signed by `member`'s identity key, a member of the conversation `space`
 // hosted at `hub`: `to` may copy it, for a move there, until `expires`.
 // A server that is no member's home reads the conversation at its hub
-// only with one, sent as the `ComVOIP-Grant` header (base64url of the
+// only with one, sent as the `Moose-Grant` header (base64url of the
 // `Signed`), and the hub takes a move there only with one; each holds
 // only while `member` is a member. The member's app signs one with every
 // `MoveSpace`.

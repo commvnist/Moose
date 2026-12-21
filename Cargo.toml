@@ -5,14 +5,14 @@ members = ["crates/proto", "crates/core", "crates/client", "crates/server", "cra
 [workspace.package]
 edition = "2024"
 rust-version = "1.94"
-version = "0.7.0"
+version = "0.8.0"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
-comvoip-proto = { path = "crates/proto" }
-comvoip-core = { path = "crates/core" }
-comvoip-client = { path = "crates/client" }
-comvoip-bot = { path = "crates/bot" }
+moose-proto = { path = "crates/proto" }
+moose-core = { path = "crates/core" }
+moose-client = { path = "crates/client" }
+moose-bot = { path = "crates/bot" }
 ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

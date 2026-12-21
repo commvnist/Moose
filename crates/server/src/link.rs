@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_proto::v1::ErrorCode;
+use moose_proto::v1::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use crate::account::{Failure, decode_b64};

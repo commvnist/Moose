@@ -32,12 +32,12 @@
 
 use std::collections::HashMap;
 
-use comvoip_core::community::{Community, EVERYONE, Effect, Member, Subject};
-use comvoip_core::identity::verify_document;
-use comvoip_core::keys::PublicKey;
-use comvoip_core::permissions::Permissions;
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
+use moose_core::community::{Community, EVERYONE, Effect, Member, Subject};
+use moose_core::identity::verify_document;
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
 
 use crate::budget::{Allowance, Budget};
 
@@ -601,10 +601,10 @@ impl LogAllowance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use comvoip_core::address::Address;
-    use comvoip_core::community::{invite_code_hash, sign_entry};
-    use comvoip_core::identity::{DocumentContent, RecoveryKey, sign_document};
-    use comvoip_core::keys::SigningKey;
+    use moose_core::address::Address;
+    use moose_core::community::{invite_code_hash, sign_entry};
+    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
+    use moose_core::keys::SigningKey;
 
     const DAY: u64 = 24 * 3600;
 
@@ -670,8 +670,8 @@ mod tests {
             allowance.follow(&replayed.apply(entry).unwrap().effect, stored);
         }
         if moved {
-            let domain = comvoip_core::address::Host::parse("new.example").unwrap();
-            let hub = comvoip_core::community::Hub { domain, space: 1 };
+            let domain = moose_core::address::Host::parse("new.example").unwrap();
+            let hub = moose_core::community::Hub { domain, space: 1 };
             allowance.follow(&Effect::HubMoved(hub), stored);
         }
         let entry = CommunityEntry::decode(log.last().unwrap().body.as_slice()).unwrap();

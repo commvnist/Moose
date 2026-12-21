@@ -1,6 +1,6 @@
 //! Content-free push from the home, end to end: subscriptions, wake
 //! tokens and wakes from servers, against a real PostgreSQL
-//! (COMVOIP_TEST_DATABASE_URL) and a stand-in push service on 127.0.0.1
+//! (MOOSE_TEST_DATABASE_URL) and a stand-in push service on 127.0.0.1
 //! that decrypts what it receives with the subscription's own keys.
 
 mod common;
@@ -12,8 +12,8 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
-use comvoip_core::inbox::{Kind, sign_item};
 use hkdf::Hkdf;
+use moose_core::inbox::{Kind, sign_item};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -226,7 +226,7 @@ async fn an_inbox_item_pushes_a_signed_content_free_wake() {
             reqwest::Method::POST,
             "/v1/inbox/erin",
             None,
-            Some(json!({ "item": B64.encode(comvoip_proto::Message::encode_to_vec(&item)) })),
+            Some(json!({ "item": B64.encode(moose_proto::Message::encode_to_vec(&item)) })),
         )
         .await;
     assert_eq!(status, 204, "{body}");
@@ -380,7 +380,7 @@ async fn a_change_to_the_account_wakes_its_other_sessions_at_once() {
         .await;
     }
     let push = &server.app.push;
-    use comvoip_server::push::Kind;
+    use moose_server::push::Kind;
     push.wake_account(&server.pool, "erin", Kind::Message).await;
     next(&mut pushes).await;
     next(&mut pushes).await;
@@ -413,7 +413,7 @@ async fn a_subscription_its_push_service_calls_gone_is_deleted() {
     server
         .app
         .push
-        .wake_account(&server.pool, "erin", comvoip_server::push::Kind::Message)
+        .wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
         .await;
     next(&mut pushes).await;
     // The push service answered before the row goes; wait for it.

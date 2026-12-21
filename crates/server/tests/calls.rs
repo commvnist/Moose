@@ -2,7 +2,7 @@
 //! call and who hears of it, webhooks it signs, and devices taken out of a
 //! call when the log takes away their right.
 //!
-//! Set COMVOIP_TEST_LIVEKIT to a `livekit-server` binary (1.13); each test
+//! Set MOOSE_TEST_LIVEKIT to a `livekit-server` binary (1.13); each test
 //! starts its own on free local ports. A test participant connects only
 //! LiveKit's signalling WebSocket, which is enough for LiveKit to list it.
 
@@ -14,14 +14,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_core::permissions::Permissions;
-use comvoip_server::calls;
-use comvoip_server::config::LiveKitConfig;
+use moose_core::address::Host;
+use moose_core::permissions::Permissions;
+use moose_server::calls;
+use moose_server::config::LiveKitConfig;
 use serde_json::{Value, json};
 use sha2::Digest;
 
-const KEY: &str = "comvoip";
+const KEY: &str = "moose";
 const SECRET: &str = "a-test-secret-of-at-least-32-chars";
 
 /// A local port no other test of this run takes, free now for TCP and
@@ -75,8 +75,8 @@ impl LiveKit {
     /// Starts LiveKit on `port`, posting webhooks to `server`, logging at
     /// the level the deployment uses.
     async fn start(port: u16, server: SocketAddr) -> Self {
-        let binary = std::env::var("COMVOIP_TEST_LIVEKIT").expect(
-            "set COMVOIP_TEST_LIVEKIT to a livekit-server 1.13 binary (from the livekit/livekit-server image)",
+        let binary = std::env::var("MOOSE_TEST_LIVEKIT").expect(
+            "set MOOSE_TEST_LIVEKIT to a livekit-server 1.13 binary (from the livekit/livekit-server image)",
         );
         let deployed = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/livekit.yaml"),
@@ -88,7 +88,7 @@ impl LiveKit {
             .expect("deploy/livekit.yaml sets a log level")
             .trim()
             .to_string();
-        let dir = std::env::temp_dir().join(format!("comvoip-livekit-{port}"));
+        let dir = std::env::temp_dir().join(format!("moose-livekit-{port}"));
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("livekit.yaml");
         std::fs::write(
@@ -240,7 +240,7 @@ fn deny(channel: u64, bits: Permissions) -> Change {
     Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(channel)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            comvoip_core::community::EVERYONE,
+            moose_core::community::EVERYONE,
         )),
         allow: 0,
         deny: bits.0,
@@ -916,7 +916,7 @@ fn presented(device: &SigningKey, ticket: Signed, via: &str, time: u64) -> Signe
             ticket: Some(ticket),
             via: via.into(),
             time,
-            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+            nonce: moose_server::random_bytes::<16>().to_vec(),
         }
         .encode_to_vec(),
     )
@@ -1159,7 +1159,7 @@ async fn a_ticket_the_hub_signed_for_one_of_vias_users_needs_that_devices_own_si
     let removed = f
         .bob
         .document_with(&format!("bob@{VIA}"), 9, vec![f.bob.device.public()]);
-    comvoip_server::identity::accept_document(pool, events, &removed, None, None)
+    moose_server::identity::accept_document(pool, events, &removed, None, None)
         .await
         .unwrap();
     let for_bob = ticket_signed_by(

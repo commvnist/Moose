@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use comvoip_proto::v1 as pb;
+use moose_proto::v1 as pb;
 
 use crate::community::Id;
 

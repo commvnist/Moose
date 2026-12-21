@@ -1,10 +1,10 @@
-# The ComVOIP stack: the server, its database, Valkey (which the server's
+# The Moose stack: the server, its database, Valkey (which the server's
 # processes and LiveKit share), LiveKit for calls, and Caddy for HTTPS.
 # install.sh writes .env beside this file; see it for the settings.
 #
 # More server processes, to spread the load, are configuration only: run
-# moose set COMVOIP_PROCESSES=2. Updates keep the count.
-name: comvoip
+# moose set MOOSE_PROCESSES=2. Updates keep the count.
+name: moose
 
 # Every container's log is kept by Docker's local driver and bounded, so
 # logs never fill the disk the database writes to (Docker's default driver
@@ -21,13 +21,13 @@ services:
     restart: unless-stopped
     logging: *logging
     environment:
-      POSTGRES_USER: comvoip
-      POSTGRES_DB: comvoip
+      POSTGRES_USER: moose
+      POSTGRES_DB: moose
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run install.sh, which sets it}
     volumes:
       - postgres:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "comvoip", "-d", "comvoip"]
+      test: ["CMD", "pg_isready", "-U", "moose", "-d", "moose"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -45,69 +45,69 @@ services:
       timeout: 5s
       retries: 20
 
-  comvoipd:
-    image: ${COMVOIP_IMAGE:-ghcr.io/commvnist/comvoip:latest}
+  moosed:
+    image: ${MOOSE_IMAGE:-ghcr.io/commvnist/moose:latest}
     restart: unless-stopped
     logging: *logging
-    scale: ${COMVOIP_PROCESSES:-1}
+    scale: ${MOOSE_PROCESSES:-1}
     depends_on:
       postgres:
         condition: service_healthy
       valkey:
         condition: service_healthy
     environment:
-      COMVOIP_DOMAIN: ${COMVOIP_DOMAIN:?run install.sh, which sets it}
-      COMVOIP_DATABASE_URL: postgres://comvoip:${POSTGRES_PASSWORD}@postgres:5432/comvoip
-      COMVOIP_VALKEY_URL: redis://valkey:6379
-      COMVOIP_BEHIND_PROXY: "true"
+      MOOSE_DOMAIN: ${MOOSE_DOMAIN:?run install.sh, which sets it}
+      MOOSE_DATABASE_URL: postgres://moose:${POSTGRES_PASSWORD}@postgres:5432/moose
+      MOOSE_VALKEY_URL: redis://valkey:6379
+      MOOSE_BEHIND_PROXY: "true"
       # Where clients reach LiveKit, and the key the server signs call
       # tokens with.
-      COMVOIP_LIVEKIT_URL: wss://${COMVOIP_DOMAIN}/livekit
-      COMVOIP_LIVEKIT_API_URL: http://livekit:7880
-      COMVOIP_LIVEKIT_API_KEY: comvoip
-      COMVOIP_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}
+      MOOSE_LIVEKIT_URL: wss://${MOOSE_DOMAIN}/livekit
+      MOOSE_LIVEKIT_API_URL: http://livekit:7880
+      MOOSE_LIVEKIT_API_KEY: moose
+      MOOSE_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}
       # Whether calls may run on a nearer server, and this one's call
       # service for others' calls.
-      COMVOIP_FEDERATED_CALLS: ${COMVOIP_FEDERATED_CALLS:-true}
+      MOOSE_FEDERATED_CALLS: ${MOOSE_FEDERATED_CALLS:-true}
       # Whether conversations may move between this server and members'
       # home servers.
-      COMVOIP_HUB_MOVES: ${COMVOIP_HUB_MOVES:-true}
+      MOOSE_HUB_MOVES: ${MOOSE_HUB_MOVES:-true}
       # Whether admins may add bots and webhooks. Turn on once members'
       # desktop and Android apps are on a release that shows bots.
-      COMVOIP_BOTS: ${COMVOIP_BOTS:-false}
+      MOOSE_BOTS: ${MOOSE_BOTS:-false}
       # Whether this server keeps copies of conversations hosted elsewhere
       # for its accounts, and serves its own to members' home servers.
-      COMVOIP_REPLICAS: ${COMVOIP_REPLICAS:-true}
+      MOOSE_REPLICAS: ${MOOSE_REPLICAS:-true}
       # Whether this server passes its accounts' traffic for conversations
       # it keeps copies of on to the servers hosting them, and takes what
       # other servers pass on for their own accounts.
-      COMVOIP_RELAY: ${COMVOIP_RELAY:-true}
+      MOOSE_RELAY: ${MOOSE_RELAY:-true}
       # Whether a member at home here may take a conversation over to this
       # server's copy once its server has been out of reach for 15 minutes.
-      COMVOIP_FAILOVER: ${COMVOIP_FAILOVER:-true}
+      MOOSE_FAILOVER: ${MOOSE_FAILOVER:-true}
       # Whether conversations may move here when all their members belong
       # to this server's community, though none has an account here.
-      COMVOIP_HOST_FOR_MEMBERS: ${COMVOIP_HOST_FOR_MEMBERS:-false}
+      MOOSE_HOST_FOR_MEMBERS: ${MOOSE_HOST_FOR_MEMBERS:-false}
       # Whether anyone may make an account here without an invite.
-      COMVOIP_OPEN_SIGNUP: ${COMVOIP_OPEN_SIGNUP:-false}
+      MOOSE_OPEN_SIGNUP: ${MOOSE_OPEN_SIGNUP:-false}
       # Whether a ban also holds, for 30 days, the network the banned member
       # last connected from. On, the server keeps members' network addresses.
-      COMVOIP_NETWORK_BANS: ${COMVOIP_NETWORK_BANS:-false}
+      MOOSE_NETWORK_BANS: ${MOOSE_NETWORK_BANS:-false}
       # Whether this server makes accounts, and takes home moves, for the
       # communities that moved here, by their invites and members.
-      COMVOIP_ACCOUNTS_FOR_HOSTED: ${COMVOIP_ACCOUNTS_FOR_HOSTED:-true}
+      MOOSE_ACCOUNTS_FOR_HOSTED: ${MOOSE_ACCOUNTS_FOR_HOSTED:-true}
       # A server network: the other servers this one lists (it keeps the
       # list), or the invite it joined by; at most one of the two.
-      COMVOIP_NETWORK_SERVERS: ${COMVOIP_NETWORK_SERVERS:-}
-      COMVOIP_NETWORK: ${COMVOIP_NETWORK:-}
+      MOOSE_NETWORK_SERVERS: ${MOOSE_NETWORK_SERVERS:-}
+      MOOSE_NETWORK: ${MOOSE_NETWORK:-}
       # Attachments: the largest file (MB) and all files together (GB).
-      COMVOIP_MAX_FILE_MB: ${COMVOIP_MAX_FILE_MB:-100}
-      COMVOIP_MEDIA_MAX_GB: ${COMVOIP_MEDIA_MAX_GB:-20}
+      MOOSE_MAX_FILE_MB: ${MOOSE_MAX_FILE_MB:-100}
+      MOOSE_MEDIA_MAX_GB: ${MOOSE_MEDIA_MAX_GB:-20}
       # One encryption group per set of readers (shared), or per channel.
-      COMVOIP_GROUP_MODE: ${COMVOIP_GROUP_MODE:-shared}
+      MOOSE_GROUP_MODE: ${MOOSE_GROUP_MODE:-shared}
       RUST_LOG: info,sqlx=warn
     volumes:
-      - media:/var/lib/comvoip/media
+      - media:/var/lib/moose/media
 
   livekit:
     image: livekit/livekit-server:v1.13.11
@@ -117,9 +117,9 @@ services:
         condition: service_healthy
     command: ["--config", "/etc/livekit.yaml"]
     environment:
-      LIVEKIT_KEYS: "comvoip: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}"
+      LIVEKIT_KEYS: "moose: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}"
       # The address clients send call media to.
-      NODE_IP: ${COMVOIP_PUBLIC_IP:?run sudo moose update, which sets it}
+      NODE_IP: ${MOOSE_PUBLIC_IP:?run sudo moose update, which sets it}
     ports:
       - "7881:7881"
       - "7882:7882/udp"
@@ -139,17 +139,17 @@ services:
     # An install.sh before 0.6.1 starts Caddy again, with the Caddyfile an
     # update brings, only if this service changed too: this label did.
     labels:
-      comvoip.log: filtered
+      moose.log: filtered
     depends_on:
-      - comvoipd
+      - moosed
       - livekit
     ports:
       - "80:80"
       - "443:443"
       - "443:443/udp"
     environment:
-      COMVOIP_DOMAIN: ${COMVOIP_DOMAIN}
-      COMVOIP_TLS: ${COMVOIP_TLS:-public}
+      MOOSE_DOMAIN: ${MOOSE_DOMAIN}
+      MOOSE_TLS: ${MOOSE_TLS:-public}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

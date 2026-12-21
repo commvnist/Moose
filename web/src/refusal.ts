@@ -15,7 +15,7 @@ function sentence(body: string): string | null {
 /// For an answer without a sentence from `who` ("Your server", a domain).
 /// Its status says nothing to people, so it goes to the console.
 export function noAnswer(who: string, status: number, next = "Try again in a moment."): string {
-  console.warn(`comvoip: ${who} answered ${status}`);
+  console.warn(`moose: ${who} answered ${status}`);
   return `${who} can't be reached right now. ${next}`;
 }
 

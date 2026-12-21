@@ -15,9 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use comvoip_core::community::{ChannelKind, Id};
-use comvoip_core::tokens::{self, Blinded, Class, Token};
-use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request};
+use moose_core::community::{ChannelKind, Id};
+use moose_core::tokens::{self, Blinded, Class, Token};
+use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
 #[cfg(doc)]
 use crate::Message;
@@ -170,7 +170,7 @@ pub(crate) fn random_below(bound: u64) -> u64 {
     if bound == 0 {
         0
     } else {
-        u64::from_le_bytes(comvoip_core::keys::random_bytes::<8>()) % bound
+        u64::from_le_bytes(moose_core::keys::random_bytes::<8>()) % bound
     }
 }
 
@@ -677,7 +677,7 @@ impl Engine {
     }
 }
 
-use comvoip_proto::Message as _;
+use moose_proto::Message as _;
 
 #[cfg(test)]
 mod tests {

@@ -24,8 +24,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
 use sha2::{Digest, Sha256};
 
 use crate::address::Host;
@@ -401,7 +401,7 @@ pub fn is_proven_code(code: &[u8]) -> bool {
 pub fn invite_code_key(code: &[u8]) -> SigningKey {
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     hkdf::Hkdf::<Sha256>::new(None, code)
-        .expand(b"comvoip.v1 invite code key", seed.as_mut())
+        .expand(b"moose.v1 invite code key", seed.as_mut())
         .expect("32 bytes is a valid HKDF length");
     SigningKey::from_seed(&seed)
 }

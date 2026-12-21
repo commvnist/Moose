@@ -3,25 +3,25 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
 #
-# That leaves this script in /opt/comvoip and the command `moose`, which
-# runs it: `sudo moose update`, say. `sudo sh /opt/comvoip/install.sh
+# That leaves this script in /opt/moose and the command `moose`, which
+# runs it: `sudo moose update`, say. `sudo sh /opt/moose/install.sh
 # --update` does the same. Without arguments it lists its commands.
 #
 # Needs Docker with Compose, DNS for the domain pointing at this machine,
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
 #
 # Settings for the script itself, all optional:
-#   COMVOIP_DIR     where the server's files live (default /opt/comvoip)
-#   COMVOIP_IMAGE   the server image (default ghcr.io/commvnist/comvoip:latest);
+#   MOOSE_DIR     where the server's files live (default /opt/moose)
+#   MOOSE_IMAGE   the server image (default ghcr.io/commvnist/moose:latest);
 #                   kept in .env
-#   COMVOIP_SOURCE  where the files of STACK below and this script come from:
+#   MOOSE_SOURCE  where the files of STACK below and this script come from:
 #                   a URL or a folder (default this repository's deploy
 #                   folder on GitHub)
-#   COMVOIP_TLS     public (default) or internal, Caddy's own CA, for tests;
+#   MOOSE_TLS     public (default) or internal, Caddy's own CA, for tests;
 #                   kept in .env
-#   COMVOIP_PULL    never: use images already on this machine, built or
+#   MOOSE_PULL    never: use images already on this machine, built or
 #                   loaded here
-#   COMVOIP_PUBLIC_IP  the address clients send call media to (default the
+#   MOOSE_PUBLIC_IP  the address clients send call media to (default the
 #                   address the domain points at); kept in .env
 # The server's own settings are in .env: `moose set` lists and changes them.
 #
@@ -38,8 +38,8 @@
 
 set -eu
 
-DIR="${COMVOIP_DIR:-/opt/comvoip}"
-SOURCE="${COMVOIP_SOURCE:-https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy}"
+DIR="${MOOSE_DIR:-/opt/moose}"
+SOURCE="${MOOSE_SOURCE:-https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy}"
 NEXT="$DIR/next"
 GOOD="$DIR/good"
 LOG="$DIR/last.log"
@@ -57,7 +57,7 @@ STACK="compose.yaml Caddyfile livekit.yaml"
 # What this script needs besides: itself, and what a restore runs.
 TOOLS="install.sh after-restore.sql"
 # With these two they make a version. .held is there after a rollback: its
-# date, and the COMVOIP_IMAGE line to go back to following.
+# date, and the MOOSE_IMAGE line to go back to following.
 STATE="$STACK .env .held"
 SKIP_DNS_CHECK=""
 # Files of STACK and TOOLS this run put in a folder that lacked them.
@@ -105,7 +105,7 @@ compose_next() {
 # A service's containers, running or not, whatever .env and compose.yaml say.
 containers() {
     local label
-    docker ps -aq --filter label=com.docker.compose.project=comvoip \
+    docker ps -aq --filter label=com.docker.compose.project=moose \
         --filter "label=com.docker.compose.service=$1" \
         --filter label=com.docker.compose.oneoff=False
 }
@@ -123,7 +123,7 @@ image_of() { docker inspect -f '{{.Image}}' "$(container "$1")" 2>/dev/null; } #
 
 version_of() { # version_of <image>: 0.6.2, say
     local v
-    v="$(docker run --rm --network none "$1" version 2>/dev/null | sed -n 's/^comvoipd //p')" || v=""
+    v="$(docker run --rm --network none "$1" version 2>/dev/null | sed -n 's/^moosed //p')" || v=""
     printf '%s' "${v:-an unknown version}"
 }
 
@@ -157,7 +157,7 @@ lock() { # lock [<seconds to wait>]
 begin() { # begin [<seconds to wait for another run>]
     need_tools
     # A script this one handed over to holds its lock already.
-    if [ -z "${COMVOIP_HANDED_OVER:-}" ]; then
+    if [ -z "${MOOSE_HANDED_OVER:-}" ]; then
         lock "$@"
         (umask 077; : > "$LOG")
     fi
@@ -176,7 +176,7 @@ tidy_up() {
     local f
     forget_loaded
     rm -rf "${NEXT:?}" "${DIR:?}/backups/"*.part
-    docker rm -f comvoip-dns-check comvoip-port-check >/dev/null 2>&1 || :
+    docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
         for f in $MADE last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
@@ -187,7 +187,7 @@ tidy_up() {
 # Sets what a failure says as long as nothing was changed.
 untouched() {
     SAFE="Nothing was changed."
-    ! is_healthy "$(container comvoipd)" || SAFE="Nothing was changed, and your server runs on as it was."
+    ! is_healthy "$(container moosed)" || SAFE="Nothing was changed, and your server runs on as it was."
 }
 
 need_server() {
@@ -201,23 +201,23 @@ random_hex() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 # The settings an owner may change: name, value when not set, what it does.
 settings_list() {
     cat <<'EOF'
-COMVOIP_OPEN_SIGNUP|false|Whether anyone may make an account here without an invite
-COMVOIP_BOTS|false|Whether admins may add bots and webhooks
-COMVOIP_MAX_FILE_MB|100|The largest file a member may attach, in MB
-COMVOIP_MEDIA_MAX_GB|20|All members' files together, in GB
-COMVOIP_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
-COMVOIP_PROCESSES|1|How many server processes share the load
-COMVOIP_PUBLIC_IP||The address apps send calls to: this machine's public one
-COMVOIP_HUB_MOVES|true|Whether conversations may move between this server and others
-COMVOIP_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
-COMVOIP_RELAY|true|Whether members' traffic to those conversations goes through this server
-COMVOIP_FAILOVER|true|Whether a conversation may go on here when its own server is gone
-COMVOIP_HOST_FOR_MEMBERS|false|Whether conversations between members without an account here may move here
-COMVOIP_ACCOUNTS_FOR_HOSTED|true|Whether people invited to a community that moved here may make an account
-COMVOIP_FEDERATED_CALLS|true|Whether calls may use another server's call service, and others this one's
-COMVOIP_NETWORK_SERVERS||The other servers of a network this server keeps, with commas between
-COMVOIP_NETWORK||The invite of a network this server joined
-COMVOIP_GROUP_MODE|shared|How channels are encrypted: shared, or per-channel if sharing must be off
+MOOSE_OPEN_SIGNUP|false|Whether anyone may make an account here without an invite
+MOOSE_BOTS|false|Whether admins may add bots and webhooks
+MOOSE_MAX_FILE_MB|100|The largest file a member may attach, in MB
+MOOSE_MEDIA_MAX_GB|20|All members' files together, in GB
+MOOSE_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
+MOOSE_PROCESSES|1|How many server processes share the load
+MOOSE_PUBLIC_IP||The address apps send calls to: this machine's public one
+MOOSE_HUB_MOVES|true|Whether conversations may move between this server and others
+MOOSE_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
+MOOSE_RELAY|true|Whether members' traffic to those conversations goes through this server
+MOOSE_FAILOVER|true|Whether a conversation may go on here when its own server is gone
+MOOSE_HOST_FOR_MEMBERS|false|Whether conversations between members without an account here may move here
+MOOSE_ACCOUNTS_FOR_HOSTED|true|Whether people invited to a community that moved here may make an account
+MOOSE_FEDERATED_CALLS|true|Whether calls may use another server's call service, and others this one's
+MOOSE_NETWORK_SERVERS||The other servers of a network this server keeps, with commas between
+MOOSE_NETWORK||The invite of a network this server joined
+MOOSE_GROUP_MODE|shared|How channels are encrypted: shared, or per-channel if sharing must be off
 EOF
 }
 
@@ -228,7 +228,7 @@ ensure_env() { # ensure_env <domain> <file>
     env="$2"
     # Kept once found, unless given again.
     ip=""
-    if [ -n "${COMVOIP_PUBLIC_IP:-}" ] || [ -z "$(setting COMVOIP_PUBLIC_IP "$env")" ]; then
+    if [ -n "${MOOSE_PUBLIC_IP:-}" ] || [ -z "$(setting MOOSE_PUBLIC_IP "$env")" ]; then
         ip="$(public_ip "$1")" || exit 1
     fi
     has() { grep -q "^$1=" "$env"; }
@@ -237,16 +237,16 @@ ensure_env() { # ensure_env <domain> <file>
         touch "$env"
         {
             # A value given again replaces the one kept.
-            sed -e '' ${ip:+-e '/^COMVOIP_PUBLIC_IP=/d'} ${COMVOIP_IMAGE:+-e '/^COMVOIP_IMAGE=/d'} "$env"
+            sed -e '' ${ip:+-e '/^MOOSE_PUBLIC_IP=/d'} ${MOOSE_IMAGE:+-e '/^MOOSE_IMAGE=/d'} "$env"
             # A file edited without a final newline would join the next line.
             [ -z "$(tail -c1 "$env")" ] || echo
-            has COMVOIP_DOMAIN || printf 'COMVOIP_DOMAIN=%s\n' "$1"
+            has MOOSE_DOMAIN || printf 'MOOSE_DOMAIN=%s\n' "$1"
             has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
-            has COMVOIP_TLS || printf 'COMVOIP_TLS=%s\n' "$TLS"
+            has MOOSE_TLS || printf 'MOOSE_TLS=%s\n' "$TLS"
             has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
-            has COMVOIP_MEDIA_MAX_GB || printf 'COMVOIP_MEDIA_MAX_GB=%s\n' "$(media_cap)"
-            [ -z "${COMVOIP_IMAGE:-}" ] || printf 'COMVOIP_IMAGE=%s\n' "$COMVOIP_IMAGE"
-            [ -z "$ip" ] || printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip"
+            has MOOSE_MEDIA_MAX_GB || printf 'MOOSE_MEDIA_MAX_GB=%s\n' "$(media_cap)"
+            [ -z "${MOOSE_IMAGE:-}" ] || printf 'MOOSE_IMAGE=%s\n' "$MOOSE_IMAGE"
+            [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
         } > "$env.new"
         grep -q '^# Settings' "$env.new" || {
             printf '\n# Settings. Change one with: sudo %s set NAME=value\n' "$MOOSE"
@@ -278,8 +278,8 @@ free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4
 # nothing, and nothing else would say so.
 name_unknown_settings() { # name_unknown_settings <the folder .env is in>
     local known name plain meant k
-    known="$(grep -ho '\${COMVOIP_[A-Z_]*' "$1"/*.yaml | cut -c 3- | sort -u)"
-    sed -n 's/^\(COMVOIP_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
+    known="$(grep -ho '\${MOOSE_[A-Z_]*' "$1"/*.yaml | cut -c 3- | sort -u)"
+    sed -n 's/^\(MOOSE_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
         ! printf '%s\n' "$known" | grep -qx "$name" || continue
         plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
         meant="$(printf '%s\n' "$known" | while read -r k; do
@@ -293,12 +293,12 @@ name_unknown_settings() { # name_unknown_settings <the folder .env is in>
 # nothing.
 check_settings() {
     local said why
-    if said="$(compose_next run --rm --no-deps -T comvoipd check-config 2>&1)"; then return 0; fi
+    if said="$(compose_next run --rm --no-deps -T moosed check-config 2>&1)"; then return 0; fi
     printf '%s\n' "$said" >> "$LOG"
     # A server from before 0.7.0 reads its settings first and then doesn't
     # know the command, which answers the question too.
     case "$said" in *'unknown command'*) BEFORE_070=1; return 0 ;; esac
-    why="$(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)"
+    why="$(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)"
     [ -z "$why" ] || fail "The settings can't work: $why. $SAFE"
     fail "The server's program couldn't be run to check the settings. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
 }
@@ -319,20 +319,20 @@ resolve() { # resolve <domain>: its address, IPv4 if it has one
     printf '%s' "$a"
 }
 
-# Where clients send call media: COMVOIP_PUBLIC_IP, else the address the
+# Where clients send call media: MOOSE_PUBLIC_IP, else the address the
 # domain points at. A loopback or private address (a hosts file naming this
 # machine, say) would reach no one outside.
 public_ip() {
     local ip why
-    ip="${COMVOIP_PUBLIC_IP:-}"
-    why="COMVOIP_PUBLIC_IP is $ip"
+    ip="${MOOSE_PUBLIC_IP:-}"
+    why="MOOSE_PUBLIC_IP is $ip"
     if [ -z "$ip" ]; then
         ip="$(resolve "$1")"
         [ -n "$ip" ] || fail "$1 doesn't resolve. Point an A record for $1 at this machine, then run this again. $SAFE"
         why="$1 resolves to $ip here (this machine's hosts file may name it)"
     fi
     [ "$TLS" = internal ] || ! is_private "$ip" \
-        || fail "$why, which callers outside can't reach. Run this again with COMVOIP_PUBLIC_IP set to this machine's public address: sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh … $SAFE"
+        || fail "$why, which callers outside can't reach. Run this again with MOOSE_PUBLIC_IP set to this machine's public address: sudo MOOSE_PUBLIC_IP=203.0.113.7 sh … $SAFE"
     printf '%s' "$ip"
 }
 
@@ -371,10 +371,10 @@ ports_fail() { # ports_fail <what Docker said> <tcp|udp>:<port>...
 # update that adds calls to a server installed without them does.
 check_call_ports() {
     local err
-    docker rm -f comvoip-port-check >/dev/null 2>&1 || :
-    err="$(docker run -d --rm --name comvoip-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
+    docker rm -f moose-port-check >/dev/null 2>&1 || :
+    err="$(docker run -d --rm --name moose-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
         caddy respond --listen :80 ok 2>&1 >/dev/null)" || ports_fail "$err" tcp:7881 udp:7882
-    docker rm -f comvoip-port-check >/dev/null 2>&1 || :
+    docker rm -f moose-port-check >/dev/null 2>&1 || :
 }
 
 # The domain must resolve, and reach this machine on port 80, before
@@ -390,10 +390,10 @@ check_dns() {
         || fail "Couldn't download Caddy from Docker Hub. Docker said: $(printf '%s\n' "$err" | last_line) $SAFE"
     token="$(random_hex)"
     # A responder left by an interrupted run would hold the ports.
-    docker rm -f comvoip-dns-check >/dev/null 2>&1 || :
+    docker rm -f moose-dns-check >/dev/null 2>&1 || :
     # Holding every port also shows they're free. 7881 answers too, so the
     # call address can be tried below.
-    err="$(docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 \
+    err="$(docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 \
         -p 7881:80 -p 7882:7882/udp caddy:2 \
         caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:7881 udp:7882
     seen=""
@@ -417,10 +417,10 @@ check_dns() {
     if [ -z "$SKIP_DNS_CHECK" ] && [ "$(curl -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null || :)" != "$token" ]; then
         warn "Calls will be sent to $ip, and that didn't reach this machine on port 7881."
         say "   If $domain goes through a proxy (such as Cloudflare's), calls won't work: run"
-        say "   this again with COMVOIP_PUBLIC_IP set to this machine's own public address."
+        say "   this again with MOOSE_PUBLIC_IP set to this machine's own public address."
         say "   Otherwise check that a firewall allows TCP 7881 and UDP 7882."
     fi
-    docker rm -f comvoip-dns-check >/dev/null 2>&1 || :
+    docker rm -f moose-dns-check >/dev/null 2>&1 || :
 }
 
 # Why the domain may not reach this machine, by the likeliest case.
@@ -495,7 +495,7 @@ fetch() { # fetch <name> <folder>
 
 pull() { # pull <compose|compose_next> [--policy missing]
     local how said
-    [ "${COMVOIP_PULL:-}" != never ] || return 0
+    [ "${MOOSE_PULL:-}" != never ] || return 0
     how="$1"
     shift
     said="$("$how" pull --quiet "$@" 2>&1)" && return 0
@@ -572,12 +572,12 @@ use_file() { # use_file <service> <file in $DIR> <the file in the container>
 why_not() {
     local s c said code silent
     silent=""
-    for s in postgres valkey livekit comvoipd caddy; do
+    for s in postgres valkey livekit moosed caddy; do
         c="$(container "$s")"
         [ -n "$c" ] || continue
         ! is_healthy "$c" || continue
         said="$(docker logs --tail 60 "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' \
-            | grep -i 'error\|fatal\|panic\|comvoipd: ' | last_line | sed "s/^[0-9][0-9TZ:.-]* *//; s/^$s: //")"
+            | grep -i 'error\|fatal\|panic\|moosed: ' | last_line | sed "s/^[0-9][0-9TZ:.-]* *//; s/^$s: //")"
         [ -z "$said" ] || { printf '%s: %s' "$s" "$said"; return; }
         code="$(docker inspect -f '{{.State.ExitCode}}' "$c" 2>/dev/null)"
         [ "${code:-0}" = 0 ] || silent="${silent:-$s stops as it starts, with exit code $code, and gives no reason.}"
@@ -591,9 +591,9 @@ why_not() {
 # seen running well.
 save_good() {
     local c id f
-    c="$(container comvoipd)"
+    c="$(container moosed)"
     [ -n "$c" ] || return 0
-    id="$(image_of comvoipd)"
+    id="$(image_of moosed)"
     rm -rf "${GOOD:?}.part"
     mkdir -m 700 "$GOOD.part"
     for f in $STATE; do [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$GOOD.part/$f"; done
@@ -601,7 +601,7 @@ save_good() {
     version_of "$id" > "$GOOD.part/version"
     ! is_healthy "$c" || date -u +%FT%TZ > "$GOOD.part/ran"
     # A name of its own, so cleaning up old images doesn't take it.
-    docker tag "$id" comvoip-good:latest 2>> "$LOG" || :
+    docker tag "$id" moose-good:latest 2>> "$LOG" || :
     rm -rf "${GOOD:?}.old"
     [ ! -d "$GOOD" ] || mv "$GOOD" "$GOOD.old"
     mv "$GOOD.part" "$GOOD"
@@ -627,7 +627,7 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
     fi
     if [ -z "$WHY" ]; then
         save_good
-        if [ -f "$DIR/.restoring" ]; then drop_database comvoip_before || :; rm -f "${DIR:?}/.restoring"; fi
+        if [ -f "$DIR/.restoring" ]; then drop_database moose_before || :; rm -f "${DIR:?}/.restoring"; fi
         rm -f "${DIR:?}/.changing" "${DIR:?}/.env.failed"
         return 0
     fi
@@ -648,7 +648,7 @@ go_back() { # go_back <domain>
     if [ "$(image_id "$want")" != "$(cat "$GOOD/image")" ]; then
         case "$want" in
             *@*) ;; # names one version for good
-            *) docker tag comvoip-good:latest "$want" >> "$LOG" 2>&1 || : ;;
+            *) docker tag moose-good:latest "$want" >> "$LOG" 2>&1 || : ;;
         esac
     fi
     BACK=no
@@ -666,7 +666,7 @@ good_files() {
 }
 
 image_name() { # image_name <compose|compose_next>: the server image it names
-    "$1" config comvoipd 2>/dev/null | sed -n '/^  comvoipd:$/,/^  [^ ]/s/^    image: //p' | head -n 1
+    "$1" config moosed 2>/dev/null | sed -n '/^  moosed:$/,/^  [^ ]/s/^    image: //p' | head -n 1
 }
 
 # A change cut off half way (a power cut, a killed script) left files of
@@ -687,7 +687,7 @@ recover() {
     doing "Putting back $good, as a change was cut off half way"
     no_interrupt
     read_tls
-    go_back "$(setting COMVOIP_DOMAIN "$GOOD/.env")"
+    go_back "$(setting MOOSE_DOMAIN "$GOOD/.env")"
     let_interrupt
     [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. Why: $(why_not)"
     ok "Back on $good, as a change was cut off half way ($cut)"
@@ -719,7 +719,7 @@ ensure_postgres() {
     ! is_healthy "$c" || return 0
     docker start "$c" >> "$LOG" 2>&1 || return 1
     i=0
-    until docker exec "$c" pg_isready -q -U comvoip -d comvoip 2>/dev/null; do
+    until docker exec "$c" pg_isready -q -U moose -d moose 2>/dev/null; do
         [ "$i" -lt 60 ] || return 1
         i=$((i + 1))
         sleep 1
@@ -727,17 +727,17 @@ ensure_postgres() {
 }
 
 postgres() { docker exec -i "$(container postgres)" "$@"; }
-query() { postgres psql -U comvoip -d "${2:-comvoip}" -v ON_ERROR_STOP=1 -Atqc "$1" 2>> "$LOG"; } # query <SQL> [<database>]
+query() { postgres psql -U moose -d "${2:-moose}" -v ON_ERROR_STOP=1 -Atqc "$1" 2>> "$LOG"; } # query <SQL> [<database>]
 
 # Where members' files are on this machine.
-files_folder() { docker volume inspect -f '{{.Mountpoint}}' comvoip_media 2>/dev/null; }
+files_folder() { docker volume inspect -f '{{.Mountpoint}}' moose_media 2>/dev/null; }
 
 # Copies members' files into a backup: after the database, so each file it
 # names that is still there is in it.
 copy_files() { # copy_files <the backup's folder>
     local from last b need f free
     from="$(files_folder)"
-    [ -d "$from" ] || fail "Members' files (the Docker volume comvoip_media) aren't on this machine's disk, so they couldn't be backed up. $SAFE"
+    [ -d "$from" ] || fail "Members' files (the Docker volume moose_media) aren't on this machine's disk, so they couldn't be backed up. $SAFE"
     last="$(for b in $(backups); do [ ! -d "$DIR/backups/$b/files" ] || echo "$DIR/backups/$b/files"; done | tail -n 1)"
     if cp -al "$from" "$1/files" 2>/dev/null; then :; else
         # Another disk: what the last backup has is linked, the rest copied.
@@ -774,13 +774,13 @@ take_backup() {
         [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$part/$f" || fail "Couldn't copy $f into the backup. $SAFE"
     done
     ensure_postgres || fail "The database doesn't run, so it couldn't be backed up. $(why_not) $SAFE"
-    need="$(query "SELECT pg_database_size('comvoip') / 1024")" \
+    need="$(query "SELECT pg_database_size('moose') / 1024")" \
         || fail "The database didn't answer, so it couldn't be backed up. $(last_line < "$LOG") $SAFE"
     free="$(free_kb "$part")"
     # It must leave 1 GB free, for the database.
     [ "${free:-0}" -gt $((need + 1048576)) ] \
         || fail "The disk is nearly full: a backup needs up to $((need / 1024)) MB and must leave 1 GB free, and $DIR/backups has $((${free:-0} / 1024)) MB. Free some space, then run this again (older backups in $DIR/backups can go). $SAFE"
-    postgres pg_dump -U comvoip -d comvoip --format=custom > "$part/postgres.dump" 2>> "$LOG" \
+    postgres pg_dump -U moose -d moose --format=custom > "$part/postgres.dump" 2>> "$LOG" \
         || fail "Couldn't back up the database. $(last_line < "$LOG") $SAFE"
     # Reads all of it, so a copy cut short or damaged is found now.
     postgres pg_restore -f /dev/null < "$part/postgres.dump" 2>> "$LOG" \
@@ -799,7 +799,7 @@ take_backup() {
 # back never lands on one that didn't.
 keep_image() { # keep_image <the backup's folder>
     local id digest
-    id="$(image_of comvoipd)" || return 0
+    id="$(image_of moosed)" || return 0
     [ -f "$GOOD/ran" ] && [ "$id" = "$(cat "$GOOD/image")" ] || return 0
     cp "$GOOD/version" "$1/version"
     # By its registry digest, which can be pulled again once gone here; else
@@ -807,7 +807,7 @@ keep_image() { # keep_image <the backup's folder>
     # by a tag that keeps it.
     digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$id" 2>/dev/null | grep / | sed -n 1p)"
     if [ -z "$digest" ]; then
-        digest="comvoip-backup:$BACKUP"
+        digest="moose-backup:$BACKUP"
         docker tag "$id" "$digest" >> "$LOG" 2>&1 || return 0
     fi
     printf '%s\n' "$digest" > "$1/image"
@@ -842,14 +842,14 @@ drop_old_backups() {
         [ "$(printf '%s' "$b" | tr -d TZ)" -lt "$a_day_ago" ] || wanted=1
         [ -z "$wanted" ] || continue
         rm -rf "${DIR:?}/backups/${b:?}"
-        docker rmi "comvoip-backup:$b" >/dev/null 2>&1 || :
+        docker rmi "moose-backup:$b" >/dev/null 2>&1 || :
     done
 }
 
 # ---- Putting a database back ----
 #
-# It is loaded as comvoip_restore while comvoip is in use. The swap renames
-# comvoip to comvoip_before, which stays until the restored one runs.
+# It is loaded as moose_restore while moose is in use. The swap renames
+# moose to moose_before, which stays until the restored one runs.
 
 count_database() { query "SELECT count(*) FROM pg_database WHERE datname = '$1'" postgres; } # 1 if there is one, else 0
 drop_database() { query "DROP DATABASE IF EXISTS $1 WITH (FORCE)" postgres; }
@@ -858,7 +858,7 @@ drop_database() { query "DROP DATABASE IF EXISTS $1 WITH (FORCE)" postgres; }
 # one may be.
 forget_loaded() {
     [ -f "$DIR/.loading" ] || return 0
-    ! drop_database comvoip_restore 2>/dev/null || rm -f "${DIR:?}/.loading"
+    ! drop_database moose_restore 2>/dev/null || rm -f "${DIR:?}/.loading"
 }
 
 load_database() { # load_database <postgres.dump>
@@ -866,17 +866,17 @@ load_database() { # load_database <postgres.dump>
     # The server's own database must not run out of room meanwhile. A dump
     # is packed: unpacked it's a few times its size.
     need=$(($(du -k "$1" | cut -f 1) * 5))
-    size="$(query "SELECT pg_database_size('comvoip') / 1024" 2>/dev/null)" && [ "$size" -le "$need" ] || need="${size:-$need}"
-    free="$(free_kb "$(docker volume inspect -f '{{.Mountpoint}}' comvoip_postgres 2>/dev/null)")"
+    size="$(query "SELECT pg_database_size('moose') / 1024" 2>/dev/null)" && [ "$size" -le "$need" ] || need="${size:-$need}"
+    free="$(free_kb "$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres 2>/dev/null)")"
     [ -z "$free" ] || [ "$free" -gt $((need + 1048576)) ] \
         || fail "The disk is nearly full: loading the backup needs about $((need / 1024)) MB and must leave 1 GB free, and there's $((free / 1024)) MB. Free some space, then run this again. $SAFE"
     # The last message number in use here, which may be past the backup's.
     numbered="$(query "SELECT coalesce(max(last_value), 0) FROM pg_sequences WHERE sequencename = 'messages_id_seq'")" \
         || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
     : > "$DIR/.loading"
-    drop_database comvoip_restore && query "CREATE DATABASE comvoip_restore" postgres \
-        && postgres pg_restore -U comvoip -d comvoip_restore --no-owner --exit-on-error < "$1" 2>> "$LOG" \
-        && postgres psql -U comvoip -d comvoip_restore -v ON_ERROR_STOP=1 -q -c "SET comvoip.backup_made = '$(made_at "$(dirname "$1")")'" -c "SET comvoip.numbered = '$numbered'" -c "SET comvoip.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
+    drop_database moose_restore && query "CREATE DATABASE moose_restore" postgres \
+        && postgres pg_restore -U moose -d moose_restore --no-owner --exit-on-error < "$1" 2>> "$LOG" \
+        && postgres psql -U moose -d moose_restore -v ON_ERROR_STOP=1 -q -c "SET moose.backup_made = '$(made_at "$(dirname "$1")")'" -c "SET moose.numbered = '$numbered'" -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
     said="$(grep -i 'error:' "$LOG" | last_line)"
     fail "The backup's database couldn't be loaded: ${said:-$(last_line < "$LOG")}. $SAFE"
 }
@@ -895,22 +895,22 @@ swap_back() {
     [ -f "$DIR/.restoring" ] || return 0
     stop_server
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || return 1
-    waits="$(count_database comvoip_before)" || return 1
+    waits="$(count_database moose_before)" || return 1
     if [ "$waits" = 1 ]; then
-        drop_database comvoip_restore && rename_databases comvoip comvoip_restore comvoip_before comvoip || return 1
-        drop_database comvoip_restore || :
+        drop_database moose_restore && rename_databases moose moose_restore moose_before moose || return 1
+        drop_database moose_restore || :
     fi
     rm -f "${DIR:?}/.restoring"
 }
 
-stop_server() { containers comvoipd | xargs -r docker stop -t 30 >> "$LOG" 2>&1 || :; }
+stop_server() { containers moosed | xargs -r docker stop -t 30 >> "$LOG" 2>&1 || :; }
 
 # Puts a backup's files back beside those there now. None are deleted:
 # what the database doesn't name, the server leaves alone.
 put_files_back() { # put_files_back <the backup's folder>
     local to
     to="$(files_folder)"
-    [ -d "$to" ] || fail "Members' files have no folder on this machine's disk (the Docker volume comvoip_media). $SAFE"
+    [ -d "$to" ] || fail "Members' files have no folder on this machine's disk (the Docker volume moose_media). $SAFE"
     if [ -d "$1/files" ]; then
         cp -aln "$1/files/." "$to/" 2>/dev/null || cp -an "$1/files/." "$to/" 2>> "$LOG" || return 1
     elif [ -f "$1/media.tar" ]; then
@@ -935,10 +935,10 @@ check_backup() { # check_backup <its folder>
 # that came while as many went.
 missing_from_backup() { # missing_from_backup <table> <column>
     local d
-    for d in comvoip comvoip_restore; do
+    for d in moose moose_restore; do
         query "SELECT $2 FROM $1" "$d" > "$NEXT/.rows" && LC_ALL=C sort "$NEXT/.rows" > "$NEXT/.$d" || { echo unknown; return; }
     done
-    LC_ALL=C comm -23 "$NEXT/.comvoip" "$NEXT/.comvoip_restore" | wc -l
+    LC_ALL=C comm -23 "$NEXT/.moose" "$NEXT/.moose_restore" | wc -l
 }
 
 # ---- Commands ----
@@ -971,7 +971,7 @@ joined() {
     printf '%s' "$out"
 }
 
-command_line() { printf '%s\n' "COMVOIP_DIR='$DIR' exec sh '$DIR/install.sh' \"\$@\""; }
+command_line() { printf '%s\n' "MOOSE_DIR='$DIR' exec sh '$DIR/install.sh' \"\$@\""; }
 
 is_our_command() { [ -f "$1" ] && grep -qxF "$(command_line)" "$1"; }
 
@@ -989,14 +989,14 @@ name_command() {
 # one's names, ports and volumes, and would be laid hands on.
 refuse_second_server() {
     local c theirs name good
-    c="$(container comvoipd)"
+    c="$(container moosed)"
     if [ -n "$c" ]; then
         theirs="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$c")"
         name="$(running_domain)"
         fail "This machine already has a server${name:+, for $name}, in $theirs. Two servers on one machine aren't supported: use another machine for the second. $SAFE"
     fi
-    docker volume inspect comvoip_postgres >/dev/null 2>&1 || return 0
-    fail "This machine still holds a server's data (the Docker volume comvoip_postgres), but its settings aren't in $DIR. If its folder is elsewhere, run this with COMVOIP_DIR set to it. If you have a backup, copy its .env to $DIR/.env and run this again. To delete that data for good instead: sudo docker volume rm comvoip_postgres comvoip_media. $SAFE"
+    docker volume inspect moose_postgres >/dev/null 2>&1 || return 0
+    fail "This machine still holds a server's data (the Docker volume moose_postgres), but its settings aren't in $DIR. If its folder is elsewhere, run this with MOOSE_DIR set to it. If you have a backup, copy its .env to $DIR/.env and run this again. To delete that data for good instead: sudo docker volume rm moose_postgres moose_media. $SAFE"
 }
 
 # A server whose database is gone would start as a new, empty one, and
@@ -1005,13 +1005,13 @@ need_database() {
     ! is_half_restored || fail "A restore on this machine didn't finish, so there's no server to run yet. Run the same restore command again. Nothing was changed."
     # Without either, this is an install that stopped before it had one.
     [ -d "$GOOD" ] || [ -n "$(backups)" ] || return 0
-    has_volume || fail "This server's database (the Docker volume comvoip_postgres) is gone, and without it the server would start empty.$(last_backup_text) Nothing was changed."
+    has_volume || fail "This server's database (the Docker volume moose_postgres) is gone, and without it the server would start empty.$(last_backup_text) Nothing was changed."
 }
 
 has_volume() {
     local all
     all="$(docker volume ls -q 2>> "$LOG")" || fail "Docker didn't answer: $(last_line < "$LOG") Nothing was changed."
-    printf '%s\n' "$all" | grep -qx comvoip_postgres
+    printf '%s\n' "$all" | grep -qx moose_postgres
 }
 
 # Whether a restore on a new machine stopped before everything was in place.
@@ -1030,22 +1030,22 @@ last_backup_text() {
 # The domain the server runs under now, whatever .env says by now.
 running_domain() {
     local c
-    c="$(container comvoipd)"
-    [ -z "$c" ] || docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^COMVOIP_DOMAIN=//p'
+    c="$(container moosed)"
+    [ -z "$c" ] || docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | sed -n 's/^MOOSE_DOMAIN=//p'
 }
 
 # A server's name is in its members' accounts and links.
 keep_domain() { # keep_domain <the domain .env names>
     local runs
     runs="$(running_domain)"
-    [ -z "$runs" ] || [ "$runs" = "$1" ] || fail "This server is $runs, and its name can't change: members' accounts and invite links carry it. Put COMVOIP_DOMAIN=$runs back in $DIR/.env and keep that name pointing here. (A server no one has set up yet can start over: sudo $MOOSE uninstall --delete-data, then install.) $SAFE"
+    [ -z "$runs" ] || [ "$runs" = "$1" ] || fail "This server is $runs, and its name can't change: members' accounts and invite links carry it. Put MOOSE_DOMAIN=$runs back in $DIR/.env and keep that name pointing here. (A server no one has set up yet can start over: sudo $MOOSE uninstall --delete-data, then install.) $SAFE"
 }
 
-read_tls() { TLS="${COMVOIP_TLS:-$(setting COMVOIP_TLS)}"; TLS="${TLS:-public}"; }
+read_tls() { TLS="${MOOSE_TLS:-$(setting MOOSE_TLS)}"; TLS="${TLS:-public}"; }
 
 # From .env alone from here on: Compose would take these over it.
 forget_environment() {
-    unset COMVOIP_IMAGE COMVOIP_TLS COMVOIP_PUBLIC_IP COMVOIP_DOMAIN COMVOIP_PROCESSES COMPOSE_FILE COMPOSE_PROJECT_NAME
+    unset MOOSE_IMAGE MOOSE_TLS MOOSE_PUBLIC_IP MOOSE_DOMAIN MOOSE_PROCESSES COMPOSE_FILE COMPOSE_PROJECT_NAME
 }
 
 install() { # install <domain>
@@ -1081,7 +1081,7 @@ install() { # install <domain>
 # makes a new setup link.
 finish_install() { # finish_install <domain>
     local installed
-    installed="$(setting COMVOIP_DOMAIN)"
+    installed="$(setting MOOSE_DOMAIN)"
     [ "$installed" = "$1" ] || fail "This machine already has a server, for $installed. Two servers on one machine aren't supported, and a server's name can't change: use another machine for $1. $SAFE"
     keep_domain "$1"
     need_database
@@ -1097,7 +1097,7 @@ finish_install() { # finish_install <domain>
 run_installed() { # run_installed <domain> [restored]
     doing "Starting the server"
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
-    ok "Server $(version_of "$(image_of comvoipd)") runs"
+    ok "Server $(version_of "$(image_of moosed)") runs"
     doing "Waiting for its HTTPS certificate (up to 2 minutes)"
     wait_https "$1" 120 || fail "The server runs, but https://$1 doesn't work yet: $(why_no_https) Check that ports 80 and 443 are open to the internet. $SAFE"
     say_https "$1"
@@ -1110,7 +1110,7 @@ run_installed() { # run_installed <domain> [restored]
 show_claim_link() { # show_claim_link <domain>
     local status link
     status=0
-    link="$(docker exec "$(container comvoipd)" comvoipd claim-link 2>> "$LOG")" || status=$?
+    link="$(docker exec "$(container moosed)" moosed claim-link 2>> "$LOG")" || status=$?
     say ""
     case "$status" in
         0)
@@ -1151,8 +1151,8 @@ differs() {
         [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$c")" = "${line#*=}" ] || return 0
         [ "$(docker inspect -f '{{.Image}}' "$c")" = "$(image_id "$(docker inspect -f '{{.Config.Image}}' "$c")")" ] || return 0
     done
-    n="$(setting COMVOIP_PROCESSES "$NEXT/.env")"
-    [ "$(containers comvoipd | wc -l)" = "${n:-1}" ] || return 0
+    n="$(setting MOOSE_PROCESSES "$NEXT/.env")"
+    [ "$(containers moosed | wc -l)" = "${n:-1}" ] || return 0
     return 1
 }
 
@@ -1161,7 +1161,7 @@ differs() {
 brings_software() {
     local f
     for f in $STACK; do cmp -s "$NEXT/$f" "$DIR/$f" || return 0; done
-    [ "$(image_id "$(image_name compose_next)")" != "$(image_of comvoipd)" ]
+    [ "$(image_id "$(image_name compose_next)")" != "$(image_of moosed)" ]
 }
 
 # Checks next/, backs up if it brings other software, and puts it to work.
@@ -1192,16 +1192,16 @@ update() { # update [--newest]
     untouched
     need_server
     read_tls
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
     [ -d "$GOOD" ] || save_good
-    if [ -z "${COMVOIP_HANDED_OVER:-}" ]; then
+    if [ -z "${MOOSE_HANDED_OVER:-}" ]; then
         prepare_next
         if [ "${1:-}" = --newest ] && [ -f "$DIR/.held" ]; then
-            # The rollback's COMVOIP_IMAGE names one version for good; this
+            # The rollback's MOOSE_IMAGE names one version for good; this
             # puts back what was there before it.
-            sed -i '/^COMVOIP_IMAGE=/d' "$NEXT/.env"
+            sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
             sed -n '2{/./p;}' "$DIR/.held" >> "$NEXT/.env"
             : > "$NEXT/.newest"
         fi
@@ -1210,15 +1210,15 @@ update() { # update [--newest]
             for f in $STACK install.sh; do fetch "$f" "$NEXT"; done
             # The new version's own script knows best what it needs. One
             # from before 0.7.0 couldn't go on from here, so this one stays.
-            grep -q COMVOIP_HANDED_OVER "$NEXT/install.sh" || rm -f "${NEXT:?}/install.sh"
+            grep -q MOOSE_HANDED_OVER "$NEXT/install.sh" || rm -f "${NEXT:?}/install.sh"
             if [ -f "$NEXT/install.sh" ] && ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
-                COMVOIP_HANDED_OVER=1 COMVOIP_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
+                MOOSE_HANDED_OVER=1 MOOSE_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
             fi
         fi
     fi
     [ ! -f "$NEXT/install.sh" ] || for f in $TOOLS; do fetch "$f" "$NEXT"; done
     # A server installed before calls holds nothing on their ports yet.
-    docker ps --filter label=com.docker.compose.project=comvoip --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
+    docker ps --filter label=com.docker.compose.project=moose --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
     pull compose_next
@@ -1274,10 +1274,10 @@ prepare_version() { # prepare_version <backup>
     esac
     prepare_next
     for f in $STACK; do [ ! -f "$DIR/backups/$1/$f" ] || cp -p "$DIR/backups/$1/$f" "$NEXT/$f"; done
-    followed="$(sed -n '/^COMVOIP_IMAGE=/p' "$DIR/.env" | tail -n 1)"
+    followed="$(sed -n '/^MOOSE_IMAGE=/p' "$DIR/.env" | tail -n 1)"
     [ ! -f "$DIR/.held" ] || followed="$(sed -n 2p "$DIR/.held")"
-    sed -i '/^COMVOIP_IMAGE=/d' "$NEXT/.env"
-    printf 'COMVOIP_IMAGE=%s\n' "$image" >> "$NEXT/.env"
+    sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
+    printf 'MOOSE_IMAGE=%s\n' "$image" >> "$NEXT/.env"
     { date -u '+%-d %b %Y'; printf '%s\n' "$followed"; } > "$NEXT/.held"
     forget_environment
     image_id "$image" >/dev/null || { doing "Downloading the earlier version"; pull compose_next; }
@@ -1312,7 +1312,7 @@ rollback() { # rollback [<backup>] [--with-data] [--yes]
     untouched
     need_server
     read_tls
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
     [ -d "$GOOD" ] || save_good
@@ -1374,7 +1374,7 @@ After=docker.service
 
 [Service]
 Type=oneshot
-Environment=COMVOIP_DIR=$DIR
+Environment=MOOSE_DIR=$DIR
 ExecStart=/bin/sh $DIR/install.sh backup --nightly
 EOF
             cat > "$TIMER" <<EOF
@@ -1399,7 +1399,7 @@ EOF
         ! is_our_nightly "$CRON" || return 0
         if [ ! -e "$CRON" ]; then
             printf '%s\n' "# Backs up the server each night. Empty this file to turn that off." \
-                "30 3 * * * root COMVOIP_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1" > "$CRON"
+                "30 3 * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1" > "$CRON"
             ok "It is backed up each night, to $DIR/backups"
             return
         fi
@@ -1440,8 +1440,8 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check]
     doing "Checking the backup"
     check_backup "$folder"
     ok "The backup is whole: $(backup_time "$folder")"
-    domain="$(setting COMVOIP_DOMAIN "$folder/.env")"
-    installed="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN "$folder/.env")"
+    installed="$(setting MOOSE_DOMAIN)"
     [ -z "$installed" ] || [ "$domain" = "$installed" ] || fail "This backup is of $domain, and the server here is $installed. $SAFE"
     [ -z "$installed" ] || keep_domain "$domain"
     if [ ! -f "$DIR/.env" ] || is_half_restored || ! has_volume; then
@@ -1483,8 +1483,8 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     https_now "$domain"
     before="$HTTPS" BACKUP=""
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || fail "The database doesn't start. $(why_not) $SAFE"
-    waits="$(count_database comvoip_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
-    [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as comvoip_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U comvoip --force comvoip_before. $SAFE"
+    waits="$(count_database moose_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
+    [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as moose_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U moose --force moose_before. $SAFE"
     check_settings
     doing "Loading the backup beside the database in use"
     load_database "$1/postgres.dump"
@@ -1509,7 +1509,7 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     ok "What there was is in $DIR/backups/$BACKUP"
     doing "Starting the server with the backup"
     WHY=""
-    rename_databases comvoip comvoip_before comvoip_restore comvoip || WHY="the databases couldn't be swapped: $(last_line < "$LOG")"
+    rename_databases moose moose_before moose_restore moose || WHY="the databases couldn't be swapped: $(last_line < "$LOG")"
     [ -n "$WHY" ] || put_files_back "$1" || WHY="members' files couldn't be put back: $(last_line < "$LOG")"
     if [ -n "$WHY" ]; then go_back "$domain"; else switch "$domain" "$before" && return 0; fi
     [ "$BACK" = yes ] || fail "The restore didn't work, and what ran before doesn't start again, so the server is DOWN. What there was is in $DIR/backups/$BACKUP. Why: $WHY. Now: $(why_not)"
@@ -1602,7 +1602,7 @@ restore_new() { # restore_new <folder>
     # and they may be newer than the backup's.
     from="$1/.env"
     [ ! -f "$DIR/.env" ] || from="$DIR/.env"
-    TLS="${COMVOIP_TLS:-$(setting COMVOIP_TLS "$from")}"
+    TLS="${MOOSE_TLS:-$(setting MOOSE_TLS "$from")}"
     TLS="${TLS:-public}"
     SAFE="Nothing was changed."
     if ! is_half_restored; then
@@ -1614,7 +1614,7 @@ restore_new() { # restore_new <folder>
         [ -n "$(container caddy)" ] || check_dns "$domain"
     fi
     for f in $STACK; do
-        if [ -z "$(setting COMVOIP_IMAGE "$from")" ]; then
+        if [ -z "$(setting MOOSE_IMAGE "$from")" ]; then
             fetch "$f" "$DIR"
         elif [ ! -f "$DIR/$f" ]; then
             cp "$1/$f" "$DIR/$f" || fail "The backup has no $f. $SAFE"
@@ -1627,10 +1627,10 @@ restore_new() { # restore_new <folder>
     SAFE="Nothing is lost: the backup is untouched. Run the same command again to finish."
     echo new > "$DIR/.restoring"
     rm -rf "${GOOD:?}" "${DIR:?}/.changing"
-    was="$(setting COMVOIP_PUBLIC_IP "$from")"
-    (umask 077; sed '/^COMVOIP_PUBLIC_IP=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
+    was="$(setting MOOSE_PUBLIC_IP "$from")"
+    (umask 077; sed '/^MOOSE_PUBLIC_IP=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
     ensure_env "$domain" "$DIR/.env"
-    now="$(setting COMVOIP_PUBLIC_IP)"
+    now="$(setting MOOSE_PUBLIC_IP)"
     [ -z "$was" ] || [ "$was" = "$now" ] || ok "Calls go to $now from now on, not to $was"
     forget_environment
     doing "Downloading the server"
@@ -1643,7 +1643,7 @@ restore_new() { # restore_new <folder>
     doing "Loading the backup"
     AFTER_RESTORE="$DIR/after-restore.sql"
     load_database "$1/postgres.dump"
-    { drop_database comvoip_before && rename_databases comvoip comvoip_before comvoip_restore comvoip && drop_database comvoip_before; } \
+    { drop_database moose_before && rename_databases moose moose_before moose_restore moose && drop_database moose_before; } \
         || fail "The database couldn't be put in place. $(last_line < "$LOG") $SAFE"
     put_files_back "$1" || fail "Members' files couldn't be put back. $(last_line < "$LOG") $SAFE"
     # The server is this one now. Restoring again would drop what people
@@ -1661,11 +1661,11 @@ change_settings() {
     need_tools
     need_server
     if [ "$#" = 0 ]; then
-        say "Settings of $(setting COMVOIP_DOMAIN). Change one with: sudo $MOOSE set NAME=value"
+        say "Settings of $(setting MOOSE_DOMAIN). Change one with: sudo $MOOSE set NAME=value"
         settings_list | while IFS='|' read -r name value what; do
             now="$(setting "$name")"
             # An invite lets in whoever holds it, so it isn't shown.
-            if [ "$name" = COMVOIP_NETWORK ] && [ -n "$now" ]; then now="(set)"; fi
+            if [ "$name" = MOOSE_NETWORK ] && [ -n "$now" ]; then now="(set)"; fi
             say ""
             say "  $name=${now:-$value}$([ -n "$now" ] || printf '   (not set)')"
             say "      $what"
@@ -1675,7 +1675,7 @@ change_settings() {
     begin
     untouched
     read_tls
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     keep_domain "$domain"
     need_database
     [ -d "$GOOD" ] || save_good
@@ -1683,10 +1683,10 @@ change_settings() {
     changed=""
     for pair in "$@"; do
         name="${pair%%=*}" value="${pair#*=}"
-        case "$name" in COMVOIP_*) ;; *) name="COMVOIP_$name" ;; esac
+        case "$name" in MOOSE_*) ;; *) name="MOOSE_$name" ;; esac
         settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo $MOOSE set. $SAFE"
         case "$pair" in
-            COMVOIP_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set COMVOIP_NETWORK, which asks for it. $SAFE" ;;
+            MOOSE_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NETWORK, which asks for it. $SAFE" ;;
             *=*) ;;
             *) value="$(ask "The value for $name:")" || fail "'$pair' has no value. Use: sudo $MOOSE set $name=value. $SAFE" ;;
         esac
@@ -1744,7 +1744,7 @@ Nothing was changed." ;;
     no_interrupt
     doing "Telling the server that its database went back"
     stop_server
-    postgres psql -U comvoip -d comvoip -v ON_ERROR_STOP=1 -q -c "SET comvoip.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 \
+    postgres psql -U moose -d moose -v ON_ERROR_STOP=1 -q -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 \
         || said="$(last_line < "$LOG")"
     SAFE="Messages and files are untouched. Run the same command again to finish."
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
@@ -1763,7 +1763,7 @@ start() {
     begin
     need_server
     read_tls
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     need_database
     SAFE="Messages and files are untouched. What's wrong: sudo $MOOSE doctor"
     doing "Starting the server"
@@ -1783,7 +1783,7 @@ doctor() {
     need_server
     read_tls
     WRONG=0 ASIDE=0
-    say "How $(setting COMVOIP_DOMAIN) is doing:"
+    say "How $(setting MOOSE_DOMAIN) is doing:"
     say ""
     flock -n "$DIR/.lock" true || attention "An update, backup or change is running now, so some of this may be about to change"
     if is_half_restored; then
@@ -1794,7 +1794,7 @@ doctor() {
     look_at_parts
     look_at_server
     look_at_restored
-    look_at_https "$(setting COMVOIP_DOMAIN)"
+    look_at_https "$(setting MOOSE_DOMAIN)"
     look_at_disk
     look_at_memory
     look_at_clock
@@ -1834,7 +1834,7 @@ look_at_change() {
 look_at_parts() {
     local s c what well
     well=0
-    for s in postgres:database valkey:"link between server processes" livekit:"call server" comvoipd:server caddy:"web server (HTTPS)"; do
+    for s in postgres:database valkey:"link between server processes" livekit:"call server" moosed:server caddy:"web server (HTTPS)"; do
         what="${s#*:}" s="${s%%:*}"
         c="$(container "$s")"
         if [ -z "$c" ]; then
@@ -1853,12 +1853,12 @@ look_at_parts() {
 # The server's side: what it finds when it uses each of them.
 look_at_server() {
     local c said name value errors
-    c="$(container comvoipd)"
+    c="$(container moosed)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
-    said="$(docker exec "$c" comvoipd status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
+    said="$(docker exec "$c" moosed status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
     case "$said" in
         *'unknown command'*)
-            attention "This version ($(version_of "$(image_of comvoipd)")) can't say how its database and calls are" "0.7.0 and later can: sudo $MOOSE update"
+            attention "This version ($(version_of "$(image_of moosed)")) can't say how its database and calls are" "0.7.0 and later can: sudo $MOOSE update"
             return ;;
     esac
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
@@ -1989,7 +1989,7 @@ look_at_copies() {
 say_how_to_copy() {
     say "Copy them to another machine each night: run sudo crontab -e and add this line,"
     say "with a machine of yours that root here can reach by SSH:"
-    say "30 5 * * * rsync -aH $DIR/backups/ backup@nas.example.net:comvoip-backups/ && touch $DIR/backups/.copied"
+    say "30 5 * * * rsync -aH $DIR/backups/ backup@nas.example.net:moose-backups/ && touch $DIR/backups/.copied"
 }
 
 look_at_settings() {
@@ -1997,9 +1997,9 @@ look_at_settings() {
     if [ "$(stat -c %a "$DIR/.env")" != 600 ]; then attention "Others on this machine can read the server's secrets in $DIR/.env" "Close it: sudo chmod 600 $DIR/.env"; fi
     said="$(name_unknown_settings "$DIR")"
     [ -z "$said" ] || { ASIDE=$((ASIDE + $(printf '%s\n' "$said" | wc -l))); say "$said"; }
-    if ! said="$(compose run --rm --no-deps -T comvoipd check-config 2>&1)"; then
+    if ! said="$(compose run --rm --no-deps -T moosed check-config 2>&1)"; then
         case "$said" in *'unknown command'*) return 0 ;; esac
-        wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)" "Change them with sudo $MOOSE set"
+        wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)" "Change them with sudo $MOOSE set"
     fi
 }
 
@@ -2008,15 +2008,15 @@ logs() { # logs [-f] [<part>]
     local a follow part c
     need_tools
     need_server
-    follow="" part=comvoipd
+    follow="" part=moosed
     for a in "$@"; do
         case "$a" in
             -f | --follow) follow=-f ;;
-            server) part=comvoipd ;;
+            server) part=moosed ;;
             database) part=postgres ;;
             calls) part=livekit ;;
             https) part=caddy ;;
-            comvoipd | postgres | livekit | caddy | valkey) part="$a" ;;
+            moosed | postgres | livekit | caddy | valkey) part="$a" ;;
             *) fail "There are logs of: server, calls, database, https. For example: sudo $MOOSE logs calls" ;;
         esac
     done
@@ -2035,7 +2035,7 @@ uninstall() { # uninstall [--delete-data]
     local domain typed v f
     begin
     need_server
-    domain="$(setting COMVOIP_DOMAIN)"
+    domain="$(setting MOOSE_DOMAIN)"
     if [ "${1:-}" = --delete-data ]; then
         say "This deletes the server $domain for good: every account, message and file, its"
         say "settings, and the backups in $DIR/backups. It can't be undone."
@@ -2050,11 +2050,11 @@ uninstall() { # uninstall [--delete-data]
     no_more_nightly
     ok "The server is stopped and no longer starts by itself"
     if [ "${1:-}" = --delete-data ]; then
-        for v in comvoip_postgres comvoip_media comvoip_caddy_data comvoip_caddy_config; do
+        for v in moose_postgres moose_media moose_caddy_data moose_caddy_config; do
             docker volume inspect "$v" >/dev/null 2>&1 || continue
             docker volume rm "$v" >> "$LOG" 2>&1 || fail "Docker didn't delete the volume $v. $(last_line < "$LOG") $SAFE"
         done
-        docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^comvoip-backup:' -e '^comvoip-good:' \
+        docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
         for f in backups backup.log good .changing .restoring .held .loading .env.failed .env; do rm -rf "${DIR:?}/${f:?}"; done
@@ -2062,8 +2062,8 @@ uninstall() { # uninstall [--delete-data]
         return
     fi
     say ""
-    say "Its data is still here: $DIR and Docker's volumes comvoip_postgres and"
-    say "comvoip_media. To run it again: sudo sh $DIR/install.sh $domain"
+    say "Its data is still here: $DIR and Docker's volumes moose_postgres and"
+    say "moose_media. To run it again: sudo sh $DIR/install.sh $domain"
     say "To delete everything for good: sudo sh $DIR/install.sh --uninstall --delete-data"
 }
 

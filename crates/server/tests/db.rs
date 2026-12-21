@@ -1,7 +1,7 @@
 //! The schema: a server goes on starting on a database a newer release
 //! migrated, which is its way back.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says.
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says.
 
 mod common;
 
@@ -17,7 +17,7 @@ async fn a_database_holding_a_newer_release_s_migration_still_starts_this_one() 
     .execute(&pool)
     .await
     .unwrap();
-    comvoip_server::db::migrate(&pool).await.unwrap();
+    moose_server::db::migrate(&pool).await.unwrap();
 }
 
 #[tokio::test]
@@ -35,7 +35,7 @@ async fn an_index_whose_build_was_cut_off_is_built_again() {
         .execute(&pool)
         .await
         .unwrap();
-    comvoip_server::db::migrate(&pool).await.unwrap();
+    moose_server::db::migrate(&pool).await.unwrap();
     let valid: bool = sqlx::query_scalar(
         "SELECT indisvalid FROM pg_index WHERE indexrelid = 'messages_deleted'::regclass",
     )
@@ -48,8 +48,8 @@ async fn an_index_whose_build_was_cut_off_is_built_again() {
 #[tokio::test]
 async fn a_server_that_is_set_up_keeps_its_name() {
     let pool = fresh_database().await;
-    let host = |name: &str| comvoip_core::address::Host::parse(name).unwrap();
-    let keep = async |name: &str| comvoip_server::db::keep_domain(&pool, &host(name)).await;
+    let host = |name: &str| moose_core::address::Host::parse(name).unwrap();
+    let keep = async |name: &str| moose_server::db::keep_domain(&pool, &host(name)).await;
 
     // Before anyone owns it, its name may still be put right.
     keep("typo.example").await.unwrap();
@@ -65,7 +65,7 @@ async fn a_server_that_is_set_up_keeps_its_name() {
     keep("chat.example").await.unwrap();
     let refused = keep("new.example").await.unwrap_err().to_string();
     assert!(
-        refused.contains("set COMVOIP_DOMAIN back to chat.example"),
+        refused.contains("set MOOSE_DOMAIN back to chat.example"),
         "{refused}"
     );
     keep("chat.example").await.unwrap();
@@ -76,7 +76,7 @@ async fn a_server_that_is_set_up_keeps_its_name() {
 #[tokio::test]
 async fn a_database_put_back_from_a_backup_is_made_ready_once() {
     let pool = fresh_database().await;
-    let start = async || comvoip_server::db::after_restore(&pool).await.unwrap();
+    let start = async || moose_server::db::after_restore(&pool).await.unwrap();
     let state = async || -> (i64, i64) {
         sqlx::query_as(
             "SELECT (SELECT last_value FROM messages_id_seq), (SELECT count(*) FROM key_packages)",
@@ -108,9 +108,7 @@ async fn a_database_put_back_from_a_backup_is_made_ready_once() {
     assert!(id > 1 << 24, "{id}");
     start().await;
     assert_eq!(state().await, (id, 1), "done once");
-    let mark = comvoip_server::db::setting(&pool, "restored")
-        .await
-        .unwrap();
+    let mark = moose_server::db::setting(&pool, "restored").await.unwrap();
     let mark: serde_json::Value = serde_json::from_slice(&mark.unwrap()).unwrap();
     assert_eq!(mark["went_back"], false, "only its owner knows: {mark}");
     assert_eq!(mark["steps_moved"], false, "{mark}");
@@ -134,7 +132,7 @@ async fn make_settings_again(pool: &sqlx::PgPool) {
 #[tokio::test]
 async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_moved_on() {
     let pool = fresh_database().await;
-    comvoip_server::db::after_restore(&pool).await.unwrap();
+    moose_server::db::after_restore(&pool).await.unwrap();
     sqlx::raw_sql(
         "INSERT INTO spaces (id, creator, kind, landed, replica) VALUES
              (5, decode(repeat('00', 32), 'hex'), 2, true, false),
@@ -170,7 +168,7 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     .await
     .unwrap();
     make_settings_again(&pool).await;
-    comvoip_server::db::after_restore(&pool).await.unwrap();
+    moose_server::db::after_restore(&pool).await.unwrap();
     assert_eq!(steps().await, as_they_were);
     let posts = "SELECT count(*) FROM webhook_posts";
     let waiting: i64 = sqlx::query_scalar(posts).fetch_one(&pool).await.unwrap();
@@ -180,14 +178,14 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     // processes then start together.
     let before = minutes();
     sqlx::raw_sql(concat!(
-        "SET comvoip.went_back = 'yes';",
+        "SET moose.went_back = 'yes';",
         include_str!("../../../deploy/after-restore.sql"),
-        "RESET comvoip.went_back;"
+        "RESET moose.went_back;"
     ))
     .execute(&pool)
     .await
     .unwrap();
-    let start = || comvoip_server::db::after_restore(&pool);
+    let start = || moose_server::db::after_restore(&pool);
     let (a, b, c) = tokio::join!(start(), start(), start());
     a.and(b).and(c).unwrap();
     let waiting: i64 = sqlx::query_scalar(posts).fetch_one(&pool).await.unwrap();
@@ -205,17 +203,17 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     .unwrap();
     assert_eq!(call, (4 + further, 4 + further, 0));
 
-    comvoip_server::db::after_restore(&pool).await.unwrap();
+    moose_server::db::after_restore(&pool).await.unwrap();
     assert_eq!(steps().await, moved, "moved once");
 }
 
 /// Two processes that start on one database at the same moment, as after an
-/// install with `COMVOIP_PROCESSES`, both start: while one waits for the
+/// install with `MOOSE_PROCESSES`, both start: while one waits for the
 /// other's migrations it holds nothing that an index built there waits for.
 #[tokio::test]
 async fn processes_starting_at_once_on_an_empty_database_all_start() {
     let url = empty_database().await;
-    let starts = (0..4).map(|_| comvoip_server::db::connect(&url));
+    let starts = (0..4).map(|_| moose_server::db::connect(&url));
     for started in futures_util::future::join_all(starts).await {
         started.unwrap();
     }
@@ -233,12 +231,12 @@ async fn a_process_waits_for_another_s_migrations_while_it_lives() {
     let mut other = pool.acquire().await.unwrap().detach();
     other.lock().await.unwrap();
     let within = std::time::Duration::from_secs(1);
-    let waited = comvoip_server::db::migrate_within(&pool, within).await;
+    let waited = moose_server::db::migrate_within(&pool, within).await;
     let said = waited.unwrap_err().to_string();
     assert!(said.contains("another process is still changing"), "{said}");
     drop(other);
     let within = std::time::Duration::from_secs(10);
-    comvoip_server::db::migrate_within(&pool, within)
+    moose_server::db::migrate_within(&pool, within)
         .await
         .unwrap();
 }

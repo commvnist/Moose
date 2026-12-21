@@ -34,11 +34,11 @@ use std::time::Instant;
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
-use comvoip_core::address::Host;
-use comvoip_core::identity::verify_document;
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use moose_core::address::Host;
+use moose_core::identity::verify_document;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode};
 use serde::Serialize;
 use serde_json::json;
 

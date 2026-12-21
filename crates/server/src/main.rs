@@ -1,16 +1,16 @@
-//! `comvoipd`: the server. `comvoipd claim-link` prints a fresh link that
-//! finishes setting the server up; `comvoipd network-invite` prints the
-//! invite to the server network this server keeps (`COMVOIP_NETWORK_SERVERS`);
-//! `comvoipd check-config` says whether the settings can work, changing
+//! `moosed`: the server. `moosed claim-link` prints a fresh link that
+//! finishes setting the server up; `moosed network-invite` prints the
+//! invite to the server network this server keeps (`MOOSE_NETWORK_SERVERS`);
+//! `moosed check-config` says whether the settings can work, changing
 //! nothing (the installer asks before it applies them);
-//! `comvoipd status` says how the server stands (`moose doctor` asks);
-//! `comvoipd healthcheck` exits 0 when the running server answers its
-//! health check (for container health checks); `comvoipd help` lists these.
+//! `moosed status` says how the server stands (`moose doctor` asks);
+//! `moosed healthcheck` exits 0 when the running server answers its
+//! health check (for container health checks); `moosed help` lists these.
 
-use comvoip_server::config::Config;
+use moose_server::config::Config;
 
 const USAGE: &str = "\
-usage: comvoipd [command]
+usage: moosed [command]
 
 commands:
   serve           run the server (the default)
@@ -22,7 +22,7 @@ commands:
   help            show this
   version         print the version
 
-Settings are read from COMVOIP_* environment variables: see docs/self-hosting.md.";
+Settings are read from MOOSE_* environment variables: see docs/self-hosting.md.";
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -42,7 +42,7 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         Some("version" | "-V" | "--version") => {
-            println!("comvoipd {}", env!("CARGO_PKG_VERSION"));
+            println!("moosed {}", env!("CARGO_PKG_VERSION"));
             return std::process::ExitCode::SUCCESS;
         }
         _ => {}
@@ -50,7 +50,7 @@ async fn main() -> std::process::ExitCode {
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("comvoipd: {e}");
+            eprintln!("moosed: {e}");
             return std::process::ExitCode::from(2);
         }
     };
@@ -60,7 +60,7 @@ async fn main() -> std::process::ExitCode {
         Some("network-invite") => network_invite(&config).await,
         Some("check-config") => check_config(&config),
         Some("status") => {
-            if comvoip_server::health::status(&config).await {
+            if moose_server::health::status(&config).await {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE
@@ -68,16 +68,16 @@ async fn main() -> std::process::ExitCode {
         }
         Some("healthcheck") => healthcheck(&config).await,
         Some(other) => {
-            eprintln!("comvoipd: unknown command {other:?}\n\n{USAGE}");
+            eprintln!("moosed: unknown command {other:?}\n\n{USAGE}");
             std::process::ExitCode::from(2)
         }
     }
 }
 
 async fn serve(config: Config) -> std::process::ExitCode {
-    comvoip_server::open_files::raise_limit();
+    moose_server::open_files::raise_limit();
     let listen = config.listen;
-    let started = match comvoip_server::start(config).await {
+    let started = match moose_server::start(config).await {
         Ok(started) => started,
         Err(e) => {
             tracing::error!(error = %e, "could not start");
@@ -97,7 +97,7 @@ async fn serve(config: Config) -> std::process::ExitCode {
         }
     };
     tracing::info!(%listen, "serving");
-    match comvoip_server::serve(listener, started.app, stop_signal()).await {
+    match moose_server::serve(listener, started.app, stop_signal()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "server stopped");
@@ -132,46 +132,46 @@ async fn stop_signal() {
 
 /// Each setting read by itself by now, this asks whether they work together.
 fn check_config(config: &Config) -> std::process::ExitCode {
-    match comvoip_server::media::limits(config.max_file_mb, config.media_max_gb) {
+    match moose_server::media::limits(config.max_file_mb, config.media_max_gb) {
         Ok(_) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("comvoipd: {e}");
+            eprintln!("moosed: {e}");
             std::process::ExitCode::from(2)
         }
     }
 }
 
 async fn claim_link(config: &Config) -> std::process::ExitCode {
-    match comvoip_server::new_claim_link(config).await {
+    match moose_server::new_claim_link(config).await {
         Ok(Some(link)) => {
             println!("{link}");
             std::process::ExitCode::SUCCESS
         }
         Ok(None) => {
-            eprintln!("comvoipd: this server is already set up; its owner manages it from the app");
+            eprintln!("moosed: this server is already set up; its owner manages it from the app");
             std::process::ExitCode::from(3)
         }
         Err(e) => {
-            eprintln!("comvoipd: could not make a link: {e}");
+            eprintln!("moosed: could not make a link: {e}");
             std::process::ExitCode::FAILURE
         }
     }
 }
 
 async fn network_invite(config: &Config) -> std::process::ExitCode {
-    match comvoip_server::network::invite(config).await {
+    match moose_server::network::invite(config).await {
         Ok(Some(invite)) => {
             println!("{invite}");
             std::process::ExitCode::SUCCESS
         }
         Ok(None) => {
             eprintln!(
-                "comvoipd: this server keeps no network; list the servers to invite in COMVOIP_NETWORK_SERVERS first"
+                "moosed: this server keeps no network; list the servers to invite in MOOSE_NETWORK_SERVERS first"
             );
             std::process::ExitCode::from(3)
         }
         Err(e) => {
-            eprintln!("comvoipd: could not make the invite: {e}");
+            eprintln!("moosed: could not make the invite: {e}");
             std::process::ExitCode::FAILURE
         }
     }

@@ -18,7 +18,7 @@ const RELEASE = __RELEASE__;
 const ASSETS = __ASSETS__;
 /// The app's mark, on its pages and on notifications.
 const PICTURES = ["/favicon.svg", "/icon-192.png", "/badge.png"];
-const CACHE = `comvoip-${RELEASE}`;
+const CACHE = `moose-${RELEASE}`;
 const PAGE = "/";
 const PAGE_WAIT_MS = 800;
 
@@ -50,7 +50,7 @@ self.addEventListener("activate", (event) => {
       // Only a cache whose install finished holds the page (put last), so
       // one left empty by a failed install never takes the place of the
       // release a tab runs. Caches are listed oldest first.
-      const before = (await caches.keys()).filter((name) => name.startsWith("comvoip-") && name !== CACHE);
+      const before = (await caches.keys()).filter((name) => name.startsWith("moose-") && name !== CACHE);
       const whole = [];
       for (const name of before) if (await (await caches.open(name)).match(PAGE)) whole.push(name);
       const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
@@ -153,7 +153,7 @@ async function earlier(request) {
 // A push carries no message: only `{t, k}`, the wake token's id and what
 // kind of thing arrived ("message", "mention", "all", or "account" for a
 // changed password), padded to one size. The app keeps each token id's
-// place and its name in the `comvoip-push` database (worker.ts, nameToken);
+// place and its name in the `moose-push` database (worker.ts, nameToken);
 // the notification names that place, and opening it opens the app, which
 // reads the message.
 
@@ -177,7 +177,7 @@ async function showPush(event) {
     // Its own tag: a message's notification must not take its place.
     await self.registration.showNotification("Your password was changed", {
       body: "Not you? Open Moose now.",
-      tag: "comvoip-account",
+      tag: "moose-account",
       icon: "/icon-192.png",
       badge: "/badge.png",
       data: null,
@@ -189,7 +189,7 @@ async function showPush(event) {
   const body = where?.name ? `In ${where.name}` : "Open Moose to read it.";
   await self.registration.showNotification(title, {
     body,
-    tag: where ? where.place : "comvoip",
+    tag: where ? where.place : "moose",
     icon: "/icon-192.png",
     // Android keeps only its shape, for the bar at the top of the screen.
     badge: "/badge.png",
@@ -202,7 +202,7 @@ async function showPush(event) {
 /// The place a token id wakes, as the app named it, or null.
 function placeOf(id) {
   return new Promise((resolve) => {
-    const open = indexedDB.open("comvoip-push", 1);
+    const open = indexedDB.open("moose-push", 1);
     open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
     open.onerror = () => resolve(null);
     open.onsuccess = () => {

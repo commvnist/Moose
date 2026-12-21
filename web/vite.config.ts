@@ -10,7 +10,7 @@ import react from "@vitejs/plugin-react";
 /// newest page of its release.
 function serviceWorker(): Plugin {
   return {
-    name: "comvoip-service-worker",
+    name: "moose-service-worker",
     apply: "build",
     generateBundle(_options, bundle) {
       const assets = Object.keys(bundle)

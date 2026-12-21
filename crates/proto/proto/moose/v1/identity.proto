@@ -4,11 +4,11 @@ syntax = "proto3";
 // statements. Every signed structure travels as the exact bytes that were
 // signed (`body`) plus the signature, so verification never depends on
 // re-encoding.
-package comvoip.v1;
+package moose.v1;
 
 // Bytes signed by one key. `body` is an encoded message of the kind its
 // container names; `signature` is Ed25519 over `context || body`, where the
-// context string is fixed per kind (see comvoip-core).
+// context string is fixed per kind (see moose-core).
 message Signed {
   bytes body = 1;
   bytes signature = 2;

@@ -1,12 +1,12 @@
 #!/bin/sh
 # Builds a commit's release files into a directory, the same bytes from
-# any machine: comvoipd-linux-amd64 and comvoip-web.tar.gz.
+# any machine: moosed-linux-amd64 and moose-web.tar.gz.
 #
 #   scripts/release-build.sh <commit> <dir>
 #
 # The build sees only the commit's files (git archive), never local
 # changes or untracked files, and takes its times from the commit.
-# Behind a TLS-intercepting proxy set COMVOIP_CACERT to its CA bundle.
+# Behind a TLS-intercepting proxy set MOOSE_CACERT to its CA bundle.
 set -eu
 commit="${1:?usage: scripts/release-build.sh <commit> <dir>}"
 out="${2:?usage: scripts/release-build.sh <commit> <dir>}"
@@ -18,6 +18,6 @@ trap 'rm -rf "$work"' EXIT
 git archive "$commit" | tar -x -C "$work"
 mkdir -p "$out"
 set -- --build-arg SOURCE_DATE_EPOCH="$epoch"
-if [ -n "${COMVOIP_CACERT:-}" ]; then set -- "$@" --secret id=cacert,src="$COMVOIP_CACERT"; fi
+if [ -n "${MOOSE_CACERT:-}" ]; then set -- "$@" --secret id=cacert,src="$MOOSE_CACERT"; fi
 docker buildx build "$@" --platform linux/amd64 -f "$work/deploy/Dockerfile" \
     --target artifacts --output type=local,dest="$out" "$work"

@@ -2,7 +2,7 @@
 //! ordered by the server from devices that may join the call, kept apart
 //! from channel groups, and ended with the call.
 //!
-//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says. LiveKit's room
+//! Set MOOSE_TEST_DATABASE_URL as tests/gateway.rs says. LiveKit's room
 //! service is a stand-in here; tests/calls.rs runs the real one.
 
 mod common;
@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::*;
-use comvoip_core::encryption::{Commit, Device, Group, Readers};
-use comvoip_core::permissions::Permissions;
-use comvoip_server::config::LiveKitConfig;
+use moose_core::encryption::{Commit, Device, Group, Readers};
+use moose_core::permissions::Permissions;
+use moose_server::config::LiveKitConfig;
 use serde_json::json;
 
 fn device(person: &Person) -> Device {
@@ -367,7 +367,7 @@ fn stand_in(port: u16) -> LiveKitConfig {
     LiveKitConfig {
         public_url: format!("ws://127.0.0.1:{port}"),
         api_url: format!("http://127.0.0.1:{port}"),
-        api_key: "comvoip".into(),
+        api_key: "moose".into(),
         api_secret: "a-test-secret-of-at-least-32-chars".into(),
     }
 }

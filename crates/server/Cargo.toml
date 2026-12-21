@@ -1,6 +1,6 @@
 [package]
-name = "comvoip-server"
-description = "comvoipd: the ComVOIP server (gateway, identities, community log)"
+name = "moose-server"
+description = "moosed: the Moose server (gateway, identities, community log)"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -8,12 +8,12 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "comvoipd"
+name = "moosed"
 path = "src/main.rs"
 
 [dependencies]
-comvoip-proto.workspace = true
-comvoip-core.workspace = true
+moose-proto.workspace = true
+moose-core.workspace = true
 tokio.workspace = true
 axum.workspace = true
 http-body.workspace = true
@@ -44,7 +44,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustix.workspace = true
 
 [dev-dependencies]
-comvoip-client.workspace = true
-comvoip-bot.workspace = true
+moose-client.workspace = true
+moose-bot.workspace = true
 tokio-tungstenite.workspace = true
 webauthn-authenticator-rs.workspace = true

@@ -15,9 +15,9 @@ use zeroize::Zeroizing;
 
 use crate::sealed_box;
 
-const TO_SIGNED_IN: &[u8] = b"comvoip link v1: to the signed-in device";
-const TO_NEW_DEVICE: &[u8] = b"comvoip link v1: to the new device";
-const CODE: &[u8] = b"comvoip link v1: code";
+const TO_SIGNED_IN: &[u8] = b"moose link v1: to the signed-in device";
+const TO_NEW_DEVICE: &[u8] = b"moose link v1: to the new device";
+const CODE: &[u8] = b"moose link v1: code";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LinkError {
@@ -113,10 +113,10 @@ mod tests {
 
     #[test]
     fn the_code_is_four_digits_that_depend_on_both_keys_and_their_roles() {
-        // SHA-256("comvoip link v1: code" || [1; 32] || [2; 32]), first 4
+        // SHA-256("moose link v1: code" || [1; 32] || [2; 32]), first 4
         // bytes big-endian, mod 10,000, worked out apart from this code
         // (Python hashlib).
-        assert_eq!(code(&[1; 32], &[2; 32]), "2124");
+        assert_eq!(code(&[1; 32], &[2; 32]), "7821");
         let codes: std::collections::BTreeSet<String> =
             (0..=255u8).map(|b| code(&[1; 32], &[b; 32])).collect();
         assert!(codes.len() > 240, "{} distinct codes", codes.len());

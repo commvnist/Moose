@@ -1,7 +1,7 @@
 //! Requests between servers: signing the ones this server makes, and
 //! checking the ones it answers.
 //!
-//! A request carries `ComVOIP-Peer: {from} {time} {signature}`, the
+//! A request carries `Moose-Peer: {from} {time} {signature}`, the
 //! signature by `from`'s server key over a `PeerRequest` that names both
 //! servers, the method, the path with its query, the body's SHA-256 and
 //! the time. The receiver rebuilds that from the request it got, so a
@@ -30,10 +30,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_core::address::Host;
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use moose_core::address::Host;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -45,10 +45,10 @@ use crate::servers::NoKey;
 use crate::{App, community};
 
 /// The header a server's request is signed in.
-pub const HEADER: &str = "comvoip-peer";
+pub const HEADER: &str = "moose-peer";
 /// The header a member's `CopyGrant` travels in, for a server that is no
 /// member's home.
-pub const GRANT_HEADER: &str = "comvoip-grant";
+pub const GRANT_HEADER: &str = "moose-grant";
 /// The longest a `CopyGrant` may run: a copy may take 6 hours, and one
 /// whose move is unsettled is read again for a week.
 pub const GRANT_FOR: u64 = 8 * 24 * 3600;
@@ -80,7 +80,7 @@ fn request_body(
     .encode_to_vec()
 }
 
-/// The `ComVOIP-Peer` header value for this server's request to `to`.
+/// The `Moose-Peer` header value for this server's request to `to`.
 pub fn sign(app: &App, to: &Host, method: &str, path: &str, body: &[u8], time: u64) -> String {
     let from = &app.config.domain;
     let signed = app.server.sign(
@@ -144,7 +144,7 @@ pub async fn authenticate(
     Ok(from)
 }
 
-/// A request's `ComVOIP-Peer` header, read, and signed within
+/// A request's `Moose-Peer` header, read, and signed within
 /// `SIGNED_WITHIN` of now: who says they sent the request, which only
 /// [`PeerHeader::verify`] confirms, over its body.
 pub struct PeerHeader {
@@ -185,7 +185,7 @@ pub async fn key_of(
 impl PeerHeader {
     pub fn read(headers: &HeaderMap, ip: IpAddr) -> Result<PeerHeader, Failure> {
         let malformed =
-            || Failure::bad_request("A server's request carried no valid ComVOIP-Peer header.");
+            || Failure::bad_request("A server's request carried no valid Moose-Peer header.");
         let value = headers
             .get(HEADER)
             .and_then(|v| v.to_str().ok())
@@ -300,7 +300,7 @@ async fn served(app: &App, space: u64) -> Result<Option<Served<'_>>, Failure> {
 /// The space `space` if it is here and its log names `peer` in a role
 /// (the home of one of a conversation's members, or a server keeping
 /// copies that shares a network with this one), or `grant` (the
-/// `ComVOIP-Grant` header's) lets `peer` copy it. A server named to keep
+/// `Moose-Grant` header's) lets `peer` copy it. A server named to keep
 /// copies stays named after the member who named it leaves: outside this
 /// server's network it is served nothing.
 pub async fn space_naming<'a>(
@@ -352,7 +352,7 @@ pub async fn granted(
         && conversation.is_member(&member).await
 }
 
-/// The `ComVOIP-Grant` header's grant, if it carries one; a header that
+/// The `Moose-Grant` header's grant, if it carries one; a header that
 /// isn't one counts as none.
 fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
     let value = headers.get(GRANT_HEADER)?.to_str().ok()?;
@@ -360,7 +360,7 @@ fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
 }
 
 /// A protobuf answer, which a repeat of the request gets again unchanged.
-pub(crate) fn answer(message: impl comvoip_proto::Message) -> Response {
+pub(crate) fn answer(message: impl moose_proto::Message) -> Response {
     answer_bytes(message.encode_to_vec())
 }
 
@@ -665,7 +665,7 @@ pub async fn messages(
             pins,
             delete_tag: delete_tag.unwrap_or_default(),
             deletes: deletes
-                .and_then(|d| <pb::Deletions as comvoip_proto::Message>::decode(d.as_slice()).ok())
+                .and_then(|d| <pb::Deletions as moose_proto::Message>::decode(d.as_slice()).ok())
                 .map(|d| d.deletions)
                 .unwrap_or_default(),
             deleted_hash: deleted_hash.unwrap_or_default(),
@@ -856,7 +856,7 @@ pub enum PullError {
 
 /// `GET path` at `domain`, signed by this server, decoded as `T`; within
 /// `timeout`, and refused past `max_bytes`.
-pub async fn pull<T: comvoip_proto::Message + Default>(
+pub async fn pull<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
     path: &str,
@@ -867,7 +867,7 @@ pub async fn pull<T: comvoip_proto::Message + Default>(
 }
 
 /// As [`pull`], carrying `grant` (a signed `CopyGrant`) when given.
-pub async fn pull_granted<T: comvoip_proto::Message + Default>(
+pub async fn pull_granted<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
     path: &str,

@@ -1,4 +1,4 @@
-//! A ComVOIP bot: a member of one community with keys of its own, kept in
+//! A Moose bot: a member of one community with keys of its own, kept in
 //! a state folder on its owner's machine. An admin adds it by its card
 //! (printed by [`State::card`]) and grants it channels; it reads and sends
 //! only there, end to end encrypted like any member.
@@ -6,7 +6,7 @@
 //! [`run`] keeps the bot connected, hands each message and each command
 //! sealed to it to the caller as an [`Incoming`], sends each [`Outgoing`]
 //! the caller gives, and, with a forward URL, posts each one as signed
-//! JSON. The `comvoip-bot` CLI wraps it, speaking JSON lines.
+//! JSON. The `moose-bot` CLI wraps it, speaking JSON lines.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -14,19 +14,17 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
-use comvoip_core::address::{Address, suggest_name};
-use comvoip_core::bot_commands::{self, CommandSecret};
-use comvoip_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
-use comvoip_core::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-};
-use comvoip_core::keys::{PublicKey, SigningKey, random_bytes};
-use comvoip_core::names;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::Signed;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
+use moose_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
+use moose_core::address::{Address, suggest_name};
+use moose_core::bot_commands::{self, CommandSecret};
+use moose_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
+use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
+use moose_core::keys::{PublicKey, SigningKey, random_bytes};
+use moose_core::names;
+use moose_proto::Message as _;
+use moose_proto::v1::Signed;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -48,7 +46,7 @@ const LAST_RECEIPTS: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum BotError {
-    #[error("no bot in {0}: run `comvoip-bot init --name <name>` first")]
+    #[error("no bot in {0}: run `moose-bot init --name <name>` first")]
     NoState(PathBuf),
     #[error("a bot is already set up in {0}")]
     Exists(PathBuf),
@@ -301,7 +299,7 @@ impl State {
     pub fn set_commands(&mut self, commands: Vec<(String, String)>) -> Result<(), BotError> {
         let valid = commands.len() <= 25
             && commands.iter().all(|(name, description)| {
-                comvoip_core::community::valid_command_name(name) && description.len() <= 100
+                moose_core::community::valid_command_name(name) && description.len() <= 100
             });
         if !valid {
             return Err(BotError::BadCommand);
@@ -351,7 +349,7 @@ fn hex(bytes: &[u8]) -> String {
 pub fn parse_command(text: &str) -> Result<(String, String), BotError> {
     let (name, description) = text.split_once(':').unwrap_or((text, ""));
     let name = name.trim().trim_start_matches('/').to_owned();
-    if !comvoip_core::community::valid_command_name(&name) {
+    if !moose_core::community::valid_command_name(&name) {
         return Err(BotError::BadCommand);
     }
     Ok((name, description.trim().to_owned()))
@@ -634,7 +632,7 @@ struct Forward {
 }
 
 impl Forward {
-    /// POSTs `body` signed with `X-ComVOIP-Signature: sha256=<hex HMAC>`,
+    /// POSTs `body` signed with `X-Moose-Signature: sha256=<hex HMAC>`,
     /// retried after 1, 3 and 9 s; a body that never lands is reported.
     fn send(
         &self,
@@ -654,7 +652,7 @@ impl Forward {
                     .post(&url)
                     .timeout(FORWARD_TIMEOUT)
                     .header("content-type", "application/json")
-                    .header("x-comvoip-signature", &signature)
+                    .header("x-moose-signature", &signature)
                     .body(body.clone())
                     .send()
                     .await;
@@ -920,7 +918,7 @@ mod tests {
 
     #[test]
     fn a_bot_goes_on_from_the_newest_id_an_earlier_version_kept() {
-        let dir = std::env::temp_dir().join(format!("comvoip-bot-kept-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moose-bot-kept-{}", std::process::id()));
         State::init(&dir, "Weather").unwrap();
         std::fs::write(dir.join(NEWEST_HANDED_FILE), r#"{"7":41}"#).unwrap();
         let handed = State::load(&dir).unwrap().handed;
@@ -930,7 +928,7 @@ mod tests {
 
     #[test]
     fn a_bot_is_named_within_what_a_community_takes() {
-        let dir = std::env::temp_dir().join(format!("comvoip-bot-name-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moose-bot-name-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for refused in ["", &"w".repeat(MAX_BOT_NAME + 1), "Weather\n"] {
             assert!(

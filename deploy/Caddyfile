@@ -1,5 +1,5 @@
-# HTTPS for the ComVOIP server. Caddy obtains and renews the certificate
-# for COMVOIP_DOMAIN itself. COMVOIP_TLS=internal uses Caddy's own CA
+# HTTPS for the Moose server. Caddy obtains and renews the certificate
+# for MOOSE_DOMAIN itself. MOOSE_TLS=internal uses Caddy's own CA
 # instead, for tests without public DNS.
 
 # Caddy writes down each request it couldn't hand on, as whenever the
@@ -53,8 +53,8 @@
 	tls internal
 }
 
-{$COMVOIP_DOMAIN} {
-	import tls_{$COMVOIP_TLS:public}
+{$MOOSE_DOMAIN} {
+	import tls_{$MOOSE_TLS:public}
 	encode zstd gzip
 	header {
 		Strict-Transport-Security "max-age=31536000"
@@ -80,7 +80,7 @@
 		reverse_proxy livekit:7880
 	}
 	handle {
-		# Every server process (COMVOIP_PROCESSES in .env) answers under
+		# Every server process (MOOSE_PROCESSES in .env) answers under
 		# one name. A request that can't reach the one chosen, as while it
 		# restarts, is tried again for 5 seconds. A process that is gone
 		# may not answer at all, so each try waits 250 ms for a connection
@@ -94,7 +94,7 @@
 		# Caddy counts is the server's, and with a single process that
 		# would turn everyone away.
 		reverse_proxy {
-			dynamic a comvoipd 8080 {
+			dynamic a moosed 8080 {
 				refresh 5s
 			}
 			lb_try_duration 5s
@@ -134,7 +134,7 @@
 				</style>
 				<h1>Back in a moment</h1>
 				<p>This server is starting, or being updated. Nothing is lost. The page opens by itself once it's ready.</p>
-				<p><small>Is this your server, and has this taken more than 2 minutes? Run <code>sudo /opt/comvoip/moose doctor</code> on its machine.</small></p>
+				<p><small>Is this your server, and has this taken more than 2 minutes? Run <code>sudo /opt/moose/moose doctor</code> on its machine.</small></p>
 				</html>
 				HTML 503
 		}

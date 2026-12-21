@@ -1,4 +1,4 @@
-//! comvoipd: the ComVOIP server.
+//! moosed: the Moose server.
 //!
 //! Every server runs the same binary. It hosts one community, whose signed
 //! log it checks with the shared core before storing, the conversations
@@ -55,8 +55,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
 use axum::serve::ListenerExt as _;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1 as pb;
+use moose_proto::Message as _;
+use moose_proto::v1 as pb;
 use sqlx::PgPool;
 
 use crate::account::Accounts;
@@ -90,9 +90,9 @@ pub struct Outgoing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Audience {
     /// These members' signed-in devices.
-    Members(std::collections::BTreeSet<comvoip_core::keys::PublicKey>),
+    Members(std::collections::BTreeSet<moose_core::keys::PublicKey>),
     /// These devices: a channel's readers.
-    Devices(std::collections::BTreeSet<comvoip_core::keys::PublicKey>),
+    Devices(std::collections::BTreeSet<moose_core::keys::PublicKey>),
 }
 
 impl Outgoing {
@@ -100,7 +100,7 @@ impl Outgoing {
     /// the members before and after it, so a member it removes hears of it.
     pub fn to_members<'a>(
         space: u64,
-        states: impl IntoIterator<Item = &'a comvoip_core::community::Community>,
+        states: impl IntoIterator<Item = &'a moose_core::community::Community>,
         event: pb::event::Event,
     ) -> Arc<Self> {
         let members = states
@@ -113,7 +113,7 @@ impl Outgoing {
     /// To `members`' signed-in devices, about `space`.
     pub fn to_these(
         space: u64,
-        members: std::collections::BTreeSet<comvoip_core::keys::PublicKey>,
+        members: std::collections::BTreeSet<moose_core::keys::PublicKey>,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::new(space, event, Audience::Members(members))
@@ -122,7 +122,7 @@ impl Outgoing {
     /// To the devices `readers` entitles.
     pub fn to_readers(
         space: u64,
-        readers: &comvoip_core::encryption::Readers,
+        readers: &moose_core::encryption::Readers,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::new(
@@ -134,7 +134,7 @@ impl Outgoing {
 
     /// To one identity's signed-in devices, on space 0.
     pub fn to_identity(
-        identity: comvoip_core::keys::PublicKey,
+        identity: moose_core::keys::PublicKey,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::new(0, event, Audience::Members([identity].into()))
@@ -158,8 +158,8 @@ impl Outgoing {
 
     pub fn reaches(
         &self,
-        identity: &comvoip_core::keys::PublicKey,
-        device: &comvoip_core::keys::PublicKey,
+        identity: &moose_core::keys::PublicKey,
+        device: &moose_core::keys::PublicKey,
     ) -> bool {
         match &self.audience {
             Audience::Members(members) => members.contains(identity),
@@ -210,20 +210,20 @@ pub struct App {
     pub relay_waits: Arc<Places<String>>,
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
-    pub move_checks: Arc<Places<comvoip_core::address::Host>>,
+    pub move_checks: Arc<Places<moose_core::address::Host>>,
     /// Relayed requests to join a call, by the home that relays them: each
     /// waits for LiveKit, which may be down.
-    pub relay_joins: Arc<Places<comvoip_core::address::Host>>,
+    pub relay_joins: Arc<Places<moose_core::address::Host>>,
     /// The identities assembling a commit now: one each.
-    pub assembling_by: std::sync::Mutex<std::collections::HashSet<comvoip_core::keys::PublicKey>>,
+    pub assembling_by: std::sync::Mutex<std::collections::HashSet<moose_core::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
     pub large_by_member:
-        std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
+        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
     pub events: Arc<bus::Events>,
     /// Valkey, when several processes serve the community.
     pub bus: Option<Arc<bus::Bus>>,
     /// Signed-in connections to this process per identity, for presence.
-    pub presence: std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
+    pub presence: std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
     /// Gateway sign-ins per client network (an IPv4 address or IPv6 /64)
     /// and per site (`community::site`).
     pub sign_ins: gateway::SignInLimits,
@@ -251,12 +251,12 @@ pub struct App {
     /// signature is checked (which may read the sender's card).
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
-    pub peer_limits: Limiter<comvoip_core::address::Host>,
+    pub peer_limits: Limiter<moose_core::address::Host>,
     /// Requests members' homes relay here, per sending network, before
     /// their signature is checked: a home relays for all its users.
     pub relay_ip_limits: Limiter<String>,
     /// Relayed requests per device, once verified: as one connection's.
-    pub relay_limits: Limiter<comvoip_core::keys::PublicKey>,
+    pub relay_limits: Limiter<moose_core::keys::PublicKey>,
     /// Posts to each incoming webhook.
     pub webhook_posts: Limiter<u64>,
 
@@ -348,7 +348,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
             let database: String = sqlx::query_scalar("SELECT current_database()")
                 .fetch_one(&pool)
                 .await?;
-            let prefix = format!("comvoip:{}:{database}:", config.domain);
+            let prefix = format!("moose:{}:{database}:", config.domain);
             let (bus, events) = bus::Bus::connect(url, prefix, EVENTS)
                 .await
                 .map_err(|e| ServerError::Valkey(e.to_string()))?;
@@ -546,12 +546,12 @@ pub fn router(app: Arc<App>) -> Router {
             put(inbox::put_contact).delete(inbox::delete_contact),
         )
         .route(
-            "/.well-known/comvoip/rotation/{key}",
+            "/.well-known/moose/rotation/{key}",
             get(account::rotation_statement)
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/word/{identity}/{device}",
+            "/.well-known/moose/word/{identity}/{device}",
             get(account::account_word).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
@@ -561,11 +561,11 @@ pub fn router(app: Arc<App>) -> Router {
             )),
         )
         .route(
-            "/.well-known/comvoip/profile/{name}",
+            "/.well-known/moose/profile/{name}",
             get(profile::get).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/id/{name}",
+            "/.well-known/moose/id/{name}",
             get(account::identity_document)
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
@@ -587,15 +587,15 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/server",
+            "/.well-known/moose/server",
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/load",
+            "/.well-known/moose/load",
             get(servers::load_card).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
-            "/.well-known/comvoip/network",
+            "/.well-known/moose/network",
             get(network::list).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
@@ -665,9 +665,9 @@ pub fn router(app: Arc<App>) -> Router {
 const BODY_IDLE: Duration = Duration::from_secs(30);
 
 /// What other servers may ask of this one: only relayed requests while
-/// both hub moves and replicas are off (`COMVOIP_HUB_MOVES`,
-/// `COMVOIP_REPLICAS`), and those only while relaying is on
-/// (`COMVOIP_RELAY`), so the other paths are unknown here; whether a copy
+/// both hub moves and replicas are off (`MOOSE_HUB_MOVES`,
+/// `MOOSE_REPLICAS`), and those only while relaying is on
+/// (`MOOSE_RELAY`), so the other paths are unknown here; whether a copy
 /// is ready for a move only while moves are on.
 fn peer_routes(config: &Config) -> Router<Arc<App>> {
     let relayed = if config.relay {
