@@ -1178,8 +1178,11 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
 
 /// The page a move opens at the new home: it asks the account's page that
 /// opened it for the identity, whose workers then talk directly, and makes
-/// the account here.
+/// the account here. Any page can open this one and offer an identity it
+/// knows, so nothing is taken before the person says that they came from
+/// there.
 function MoveHere({ onDone }: { onDone: () => void }) {
+  const [offer, setOffer] = useState<{ origin: string; port: MessagePort } | null>(null);
   const [account, setAccount] = useState<{ address: string; from: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   // One route for the form, whose effects run once per route.
@@ -1193,10 +1196,7 @@ function MoveHere({ onDone }: { onDone: () => void }) {
     const listener = (event: MessageEvent<{ type?: string }>) => {
       if (event.source !== opener || event.data?.type !== "moose-move" || !event.ports[0]) return;
       window.removeEventListener("message", listener);
-      const port = event.ports[0];
-      client
-        .request<{ address: string; from: string }>({ op: "moveTake", port, from: event.origin }, [port])
-        .then(setAccount, (e: Error) => setError(e.message));
+      setOffer({ origin: event.origin, port: event.ports[0] });
     };
     window.addEventListener("message", listener);
     // Says only that this page is ready; the identity comes on a channel
@@ -1210,6 +1210,33 @@ function MoveHere({ onDone }: { onDone: () => void }) {
         <Logo />
         <h1>This move can't go on</h1>
         <p className="muted">{error}</p>
+      </Centered>
+    );
+  }
+  function take({ origin, port }: NonNullable<typeof offer>) {
+    setOffer(null);
+    client
+      .request<{ address: string; from: string }>({ op: "moveTake", port, from: origin }, [port])
+      .then(setAccount, (e: Error) => setError(e.message));
+  }
+  function refuse({ port }: NonNullable<typeof offer>) {
+    port.close();
+    setOffer(null);
+    setError("You stopped it, and nothing was taken. You can close this window.");
+  }
+  if (offer) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>Did you just start this move?</h1>
+        <p>
+          <strong>{offer.origin}</strong> offers an account to move to {location.hostname}.
+        </p>
+        <p className="muted">
+          Go on only if that is the address of your own server and you chose "Make this my home" there. Otherwise the account
+          isn't yours, and someone else could read all you write with it.
+        </p>
+        <FormEnd action="Move it here" onAction={() => take(offer)} cancel="Stop" onCancel={() => refuse(offer)} />
       </Centered>
     );
   }

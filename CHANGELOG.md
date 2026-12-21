@@ -8,6 +8,13 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Security
+
+- **Moving your home asks first.** Before your account goes to another
+  server, the app names it and says what the people who run it could then
+  do. The new server's page names the address the account comes from, and
+  takes nothing until you say you started the move there.
+
 ### Fixed
 
 - **Calls work again in conversations hosted on another server** when your

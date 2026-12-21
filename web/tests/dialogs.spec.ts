@@ -83,7 +83,9 @@ async function open(page: Page, changed: Partial<Screen> = {}) {
     route.fulfill({
       contentType: "text/javascript",
       body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)} };
+        self.asked = [];
         onmessage = ({ data: { id, request } }) => {
+          self.asked.push(request.op);
           const reply = (reply) => postMessage({ id, reply });
           if (request.op === "moveCommunity") return void (self.answerMove = reply);
           reply({ ok: true, value: answers[request.op] ?? null });
@@ -172,4 +174,55 @@ test("a move that fails is told to whoever asked, with its settings closed or op
   await expect(page.getByRole("alert")).toHaveText("This community didn't move. Why.");
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByText("Moving Book club to there.example…")).toBeVisible();
+});
+
+test("the account goes to another server only once the person agrees to what its operator gets", async ({ page, context }) => {
+  const there = { ...screen.servers[0], host: "there.example", name: "Chess club", home: false };
+  await context.route("http://there.example/**", (route) =>
+    route.fulfill({ contentType: "text/html", body: `<script>opener.postMessage({ type: "moose-move-ready" }, "*")</script>` }),
+  );
+  await open(page, { servers: [...screen.servers, there] });
+  const handedOver = () => page.workers()[0].evaluate(() => (self as any).asked.filter((op: string) => op === "moveHandover").length);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("navigation", { name: "Settings" }).getByRole("button", { name: "Account" }).click();
+  await page.getByRole("button", { name: "Move home…" }).click();
+  const choose = page.getByRole("dialog", { name: "Move home" }).getByRole("button", { name: "Make this my home" }).last();
+  const question = page.getByRole("alertdialog", { name: "Make there.example your home?" });
+  await choose.click();
+  await expect(question).toContainText("The people who run it could then act as you");
+  await question.getByRole("button", { name: "Cancel" }).click();
+  await expect(question).toHaveCount(0);
+  expect([context.pages().length, await handedOver()]).toEqual([1, 0]);
+  await choose.click();
+  await question.getByRole("button", { name: "Hand over my account" }).click();
+  await expect.poll(handedOver).toBe(1);
+  expect(context.pages().map((p) => new URL(p.url()).origin)).toContain("http://there.example");
+});
+
+test("a page that offers an account to move here is named, and nothing is taken before the person agrees", async ({ page, context, baseURL }) => {
+  await context.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `const answers = { init: { account: false }, moveTake: { address: "ada@old.example", from: "http://old.example" } };
+        self.asked = [];
+        onmessage = ({ data: { id, request } }) => {
+          self.asked.push([request.op, request.from]);
+          postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
+        };`,
+    }),
+  );
+  await context.route("http://old.example/**", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<button onclick="const to = window.open('${baseURL}/move'); onmessage = () => to.postMessage({ type: 'moose-move' }, '*', [new MessageChannel().port2])">go</button>`,
+    }),
+  );
+  await page.goto("http://old.example/");
+  const [here] = await Promise.all([context.waitForEvent("page"), page.getByRole("button", { name: "go" }).click()]);
+  const taken = () => here.workers()[0].evaluate(() => (self as any).asked.filter(([op]: string[]) => op === "moveTake"));
+  await expect(here.getByText("http://old.example")).toBeVisible();
+  expect(await taken()).toEqual([]);
+  await here.getByRole("button", { name: "Move it here" }).click();
+  await expect(here.getByText("ada@old.example moves here")).toBeVisible();
+  expect(await taken()).toEqual([["moveTake", "http://old.example"]]);
 });
