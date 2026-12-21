@@ -1530,6 +1530,12 @@ impl Session {
         Ok(Value::Object(people).to_string())
     }
 
+    /// The community's disputed keys, none before it is known.
+    fn disputed(&self) -> &std::collections::BTreeMap<PublicKey, u64> {
+        static NONE: std::collections::BTreeMap<PublicKey, u64> = std::collections::BTreeMap::new();
+        self.engine.community().map_or(&NONE, |c| &c.disputed)
+    }
+
     /// Names from the log, read on from where the last call stopped.
     fn names(&self) -> std::cell::Ref<'_, manage::Names> {
         {
@@ -2073,7 +2079,7 @@ impl Session {
         let Some(key) = key.and_then(|k| PublicKey::from_bytes(&k).ok()) else {
             return vec![identity.to_owned()];
         };
-        let keys = manage::keys_of(self.engine.log(), key);
+        let keys = manage::keys_of(self.engine.log(), self.disputed(), key);
         keys.iter().map(hex).collect()
     }
 
@@ -2118,7 +2124,14 @@ impl Session {
             kind,
             limit: limit as usize,
         };
-        audit::read(self.engine.log(), self.engine.names_key().as_ref(), &query).to_string()
+        let names_key = self.engine.names_key();
+        audit::read(
+            self.engine.log(),
+            self.disputed(),
+            names_key.as_ref(),
+            &query,
+        )
+        .to_string()
     }
 
     /// The newest 200 entries by kind, as JSON (see [`manage::audit`]), for

@@ -308,6 +308,8 @@ pub struct Community {
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
     pub removed_bots: BTreeSet<PublicKey>,
+    /// Every key that has been a member's here, a member's now included.
+    pub been_members: BTreeSet<PublicKey>,
     /// Incoming webhooks, by the sequence of the entry that created each.
     pub webhooks: BTreeMap<Id, Webhook>,
     /// The hub the latest `HubMove` named; `None` while the space is on
@@ -582,6 +584,7 @@ impl Community {
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
             removed_bots: BTreeSet::new(),
+            been_members: BTreeSet::from([author]),
             webhooks: BTreeMap::new(),
             hub: None,
             hub_moved_at: None,
@@ -902,6 +905,12 @@ impl Community {
             if *voucher == author {
                 return Err(e);
             }
+            // A change of identity key naming a key in use here was taken
+            // only by a server from before that rule; the owner may give
+            // back a log holding one.
+            if matches!(change, Some(PbChange::RotateIdentity(_))) && self.acts_as_owner(voucher) {
+                return Ok(());
+            }
             self.check_standing(voucher, change)
         })
     }
@@ -912,13 +921,55 @@ impl Community {
     /// from before a rule replays entries that break it, so refusing one
     /// in the replay would part it from those that hold it.
     ///
-    /// Nobody comes in by the invite of someone banned, unless who decides
-    /// on bans vouches for it. Moving a channel between categories, or
-    /// setting it to follow its category, changes who can see it as setting
-    /// its overwrites does, and needs the same: Manage Roles, a place above
-    /// each role and member it touches, and what it changes held.
+    /// Nobody comes in by the invite of someone banned, unless who decides on
+    /// bans vouches for it. A change of identity key names no other member's
+    /// key, or a banned one, unless the owner vouches: the replay keeps one
+    /// signed by a replaced recovery key as a dispute, which would mark that
+    /// key disputed and take its holder's powers. Moving a channel between
+    /// categories, or setting it to follow its category, changes who can see it
+    /// as setting its overwrites does, and needs the same: Manage Roles, a
+    /// place above each role and member it touches, and what it changes held.
     fn check_standing(&self, who: &PublicKey, change: Option<&PbChange>) -> Result<(), EntryError> {
         match change {
+            Some(PbChange::RotateIdentity(c)) => {
+                let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
+                let named = pb::RotationStatement::decode(statement.body.as_slice())
+                    .map_err(|_| EntryError::Malformed)?;
+                let new = key(&named.new_identity_key)?;
+                let Ok(subject) = self.member_with_key(&key(&named.old_identity_key)?) else {
+                    return Ok(());
+                };
+                if new == subject {
+                    return Ok(());
+                }
+                if self.members.contains_key(&new) || self.bans.contains_key(&new) {
+                    return Err(EntryError::Invalid("the new key is already in use here"));
+                }
+                // A dispute marks the key it names disputed, which keeps its
+                // holder from joining by any invite made before it: it names
+                // no key a member, a bot or a rotation away (retired) ever
+                // held here, and none disputed already.
+                let Some(document) = c.new_document.as_ref() else {
+                    return Ok(());
+                };
+                let Ok(seen) = identity::verify_document(document) else {
+                    return Ok(());
+                };
+                let mut known = self.members[&subject].identity.clone();
+                known.follow_recovery_changes(&seen);
+                let disputes = matches!(
+                    known.offer_rotation(statement),
+                    Ok(identity::Change::Disputed)
+                );
+                if disputes
+                    && (self.been_members.contains(&new) || self.disputed.contains_key(&new))
+                {
+                    return Err(EntryError::Invalid(
+                        "a dispute names no key that was ever used here",
+                    ));
+                }
+                Ok(())
+            }
             Some(PbChange::Join(c)) => {
                 let banned = invite_named(c)?
                     .and_then(|hash| self.invites.get(&hash))
@@ -1694,6 +1745,7 @@ impl Community {
                 if let Some(hash) = invite {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
+                self.been_members.insert(author);
                 self.members.insert(
                     author,
                     Member {
@@ -2286,6 +2338,7 @@ impl Community {
         self.retired.insert(old);
         if let Some(mut member) = self.members.remove(&old) {
             member.identity = known;
+            self.been_members.insert(new);
             self.members.insert(new, member);
         }
         if self.owner == old {

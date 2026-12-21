@@ -8,13 +8,14 @@
 
 use crate::manage::{bot_of_card, key_change};
 use comvoip_core::community::{EVERYONE, invite_named};
+use comvoip_core::keys::PublicKey;
 use comvoip_core::names::{Field, NamesKey, show};
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::community_entry::Change;
 use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, set_overwrite};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// What is asked for: the newest `limit` entries that match.
 pub struct Query {
@@ -145,7 +146,13 @@ fn hex(bytes: &[u8]) -> String {
 /// `kind` is "people", "channels", "roles", "messages",
 /// "community" or "devices"; a part is a string, or `{name}`, `{member}`
 /// (hex), `{permissions}`, `{until}` or `{seconds}`.
-pub fn read(log: &[Signed], key: Option<&NamesKey>, query: &Query) -> Value {
+/// `disputed` is the community's (see [`key_change`]).
+pub fn read(
+    log: &[Signed],
+    disputed: &BTreeMap<PublicKey, u64>,
+    key: Option<&NamesKey>,
+    query: &Query,
+) -> Value {
     let mut then = Then::default();
     let mut found: VecDeque<Value> = VecDeque::new();
     let mut more = false;
@@ -158,7 +165,10 @@ pub fn read(log: &[Signed], key: Option<&NamesKey>, query: &Query) -> Value {
             Change::Kick(c) => Some(hex(&c.member)),
             // Someone removed may have come back and changed keys.
             Change::RotateIdentity(c) => {
-                if let Some((old, new)) = key_change(c) {
+                if let Some((old, new)) = key_change(c, disputed) {
+                    if let Some(roles) = then.roles_of.remove(old.as_bytes().as_slice()) {
+                        then.roles_of.insert(new.to_vec(), roles);
+                    }
                     let (old, new) = (hex(old.as_bytes()), hex(new.as_bytes()));
                     for entry in &mut found {
                         if entry["removed"] == old {
@@ -690,17 +700,9 @@ fn describe(
                 then.name(c.webhook, "a webhook"),
             ],
         ),
-        Change::RotateIdentity(c) => {
-            let moved = c
-                .statement
-                .and_then(|s| pb::RotationStatement::decode(s.body.as_slice()).ok());
-            if let Some(s) = moved
-                && let Some(roles) = then.roles_of.remove(&s.old_identity_key)
-            {
-                then.roles_of.insert(s.new_identity_key, roles);
-            }
-            line("devices", vec![say("got a new identity key")])
-        }
+        // Its roles move with it in `read`, where the community's
+        // disputed keys are known.
+        Change::RotateIdentity(_) => line("devices", vec![say("got a new identity key")]),
         Change::ChangeRecovery(_) => line("devices", vec![say("changed their recovery key")]),
         Change::UpdateIdentity(_) => line("devices", vec![say("changed their devices or profile")]),
         Change::HubMove(c) => line(
@@ -738,7 +740,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let read = read(&log, None, query);
+        let read = read(&log, &BTreeMap::new(), None, query);
         let entries = read["entries"].as_array().unwrap().iter();
         entries
             .map(|e| {

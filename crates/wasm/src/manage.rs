@@ -1,7 +1,7 @@
 //! Managing a community from the app: the changes it can ask for, as
 //! JSON, and the community's roles, bans and audit log for its screens.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use comvoip_core::community::{Community, Subject, invite_named};
 use comvoip_core::keys::PublicKey;
@@ -453,7 +453,7 @@ pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Va
                 }
             }
             Some(Change::RotateIdentity(change)) => {
-                if let Some((old, new)) = key_change(change) {
+                if let Some((old, new)) = key_change(change, &c.disputed) {
                     for who in joined.values_mut().flatten() {
                         if who["member"] == hex(&old) {
                             who["member"] = json!(hex(&new));
@@ -541,17 +541,32 @@ pub(crate) fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
     Some(document.identity_key)
 }
 
-/// The old key and the new one of an accepted change of identity key.
-pub(crate) fn key_change(change: &pb::RotateIdentity) -> Option<(PublicKey, PublicKey)> {
+/// The old key and the new one of a logged change of identity key that
+/// changed someone's key, given the community's `disputed` keys.
+///
+/// One whose new key is disputed changed nobody's: the log keeps a
+/// rotation that only disputed an identity, and its new key may be anyone's,
+/// a member's too. One applied before its identity was found disputed is
+/// left out as well, since that identity lost its place then.
+pub(crate) fn key_change(
+    change: &pb::RotateIdentity,
+    disputed: &BTreeMap<PublicKey, u64>,
+) -> Option<(PublicKey, PublicKey)> {
     let statement = change.statement.as_ref()?;
     let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
     let key = |bytes| PublicKey::from_bytes(bytes).ok();
-    Some((key(&named.old_identity_key)?, key(&named.new_identity_key)?))
+    let (old, new) = (key(&named.old_identity_key)?, key(&named.new_identity_key)?);
+    (!disputed.contains_key(&new)).then_some((old, new))
 }
 
 /// Every key the holder of `identity` has had by `log`, the one they have
 /// now first. The log knows them also once they left or were banned.
-pub fn keys_of(log: &[Signed], identity: PublicKey) -> Vec<PublicKey> {
+/// `disputed` is the community's (see [`key_change`]).
+pub fn keys_of(
+    log: &[Signed],
+    disputed: &BTreeMap<PublicKey, u64>,
+    identity: PublicKey,
+) -> Vec<PublicKey> {
     let changes: Vec<_> = log
         .iter()
         .filter_map(|signed| {
@@ -559,7 +574,7 @@ pub fn keys_of(log: &[Signed], identity: PublicKey) -> Vec<PublicKey> {
                 .ok()?
                 .change?
             {
-                Change::RotateIdentity(change) => key_change(&change),
+                Change::RotateIdentity(change) => key_change(&change, disputed),
                 _ => None,
             }
         })
@@ -806,7 +821,7 @@ mod tests {
             kind: None,
             limit: 10,
         };
-        let page = crate::audit::read(&log, None, &query);
+        let page = crate::audit::read(&log, &BTreeMap::new(), None, &query);
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.last().unwrap()["removed"], json!(hex(&third)));
     }
@@ -820,8 +835,45 @@ mod tests {
             change(second, third),
         ];
         for one in [first, second, third] {
-            assert_eq!(keys_of(&log, one), [third, second, first]);
+            assert_eq!(keys_of(&log, &BTreeMap::new(), one), [third, second, first]);
         }
-        assert_eq!(keys_of(&[], first), [first]);
+        assert_eq!(keys_of(&[], &BTreeMap::new(), first), [first]);
+    }
+
+    #[test]
+    fn a_rotation_that_only_disputed_an_identity_joins_nobodys_keys() {
+        let [attacker, member] = [key(), key()];
+        let kick = entry(Change::Kick(pb::Kick {
+            member: attacker.to_vec(),
+            ..Default::default()
+        }));
+        let roles = |member: PublicKey, roles: Vec<u64>| {
+            entry(Change::SetMemberRoles(pb::SetMemberRoles {
+                member: member.to_vec(),
+                roles,
+            }))
+        };
+        // The log keeps a rotation by a replaced recovery key, naming a
+        // member's key, and holds both keys disputed by it.
+        let log = [
+            kick,
+            roles(attacker, vec![5]),
+            change(attacker, member),
+            roles(member, Vec::new()),
+        ];
+        let disputed = BTreeMap::from([(attacker, 2), (member, 2)]);
+        assert_eq!(keys_of(&log, &disputed, attacker), [attacker]);
+        assert_eq!(keys_of(&log, &disputed, member), [member]);
+        let query = crate::audit::Query {
+            person: Vec::new(),
+            kind: None,
+            limit: 10,
+        };
+        let page = crate::audit::read(&log, &disputed, None, &query);
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.last().unwrap()["removed"], json!(hex(&attacker)));
+        // The member had no roles, so emptying them takes none away.
+        let newest = entries.first().unwrap()["parts"].to_string();
+        assert!(!newest.contains("took from"), "{newest}");
     }
 }
