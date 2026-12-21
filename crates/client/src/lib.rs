@@ -150,9 +150,10 @@ const MAX_EARLY: usize = 500;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
-/// Why nothing is sent in a restricted channel after a week without a
-/// moderator's attestation.
-const PAUSED: &str = "Sending is paused here until a moderator is online.";
+/// Why nothing is sent in a restricted channel after a week without the
+/// owner's attestation or two other moderators'.
+const PAUSED: &str =
+    "Sending is paused here until the owner or two other moderators have been online.";
 /// What a person is told before a deletion goes signed in.
 const TELLS_SERVER: &str = "Deleting it now tells the server that you wrote it, which it may not know. Delete it again if that's all right.";
 /// What a person is told when a server's community isn't the one their
@@ -516,9 +517,9 @@ pub enum Notice {
     /// the server's is followed.
     Equivocated { identity: PublicKey },
     /// How far moderators' attestations let the log be trusted, when it
-    /// changes: Warn is "This server hasn't shown recent activity from a
-    /// moderator"; Paused also pauses sending in channels @everyone can't
-    /// view.
+    /// changes: Warn is "This server hasn't shown recent activity from the
+    /// owner or two other moderators"; Paused also pauses sending in channels
+    /// @everyone can't view.
     Trust(Trust),
 }
 
@@ -817,7 +818,9 @@ enum Pending {
     /// that may hold one for this device, newest first.
     CallWelcome {
         channel: Id,
-        rest: Vec<u64>,
+        /// The commit whose welcome was asked for.
+        by: pb::GroupCommit,
+        rest: Vec<pb::GroupCommit>,
     },
     CallClaim {
         channel: Id,
@@ -1394,6 +1397,8 @@ pub struct Engine {
     voice_known: bool,
     /// Who is online was asked on this connection.
     presence_asked: bool,
+    /// The server answered that on this connection: `online` is known.
+    presence_known: bool,
     moderation: moderation::Moderation,
     /// Sealed sending: tokens and requests posted with no session.
     sealing: sealed::Sealing,
@@ -1545,6 +1550,7 @@ impl Engine {
             call_started: BTreeMap::new(),
             voice_known: false,
             presence_asked: false,
+            presence_known: false,
             moderation: Default::default(),
             sealing: Default::default(),
             log: Vec::new(),
@@ -3083,6 +3089,7 @@ impl Engine {
         self.voice.clear();
         self.voice_known = false;
         self.presence_asked = false;
+        self.presence_known = false;
         self.moderation.disconnected();
         self.sealing_disconnected();
         self.submitting = false;
@@ -4112,7 +4119,8 @@ impl Engine {
                 match r.result {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
-                            && !matches!(pending, Pending::Auth) =>
+                            && !matches!(pending, Pending::Auth)
+                            && !self.refusal_stands(&request) =>
                     {
                         // Sent again once the server's allowance refills; an
                         // upload in parts waits longer each time no place is
@@ -4439,6 +4447,8 @@ impl Engine {
                     .iter()
                     .filter_map(|k| PublicKey::from_bytes(k).ok())
                     .collect();
+                self.presence_known = true;
+                self.online_changed();
                 self.events.push(Event::CommunityChanged);
             }
             (Pending::Voice, Reply::Voice(v)) => {
@@ -6245,6 +6255,7 @@ impl Engine {
                         self.online.remove(&who)
                     };
                     if changed {
+                        self.online_changed();
                         self.events.push(Event::CommunityChanged);
                     }
                 }
@@ -6478,6 +6489,8 @@ impl Engine {
             if page.epoch == 0 {
                 return self.start_group(slot);
             }
+            let out = &mut self.slots.entry(slot).or_default().outside;
+            out.group_head = Some(page.head_sequence);
             if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
                 match self.claim_restart(slot, page.epoch) {
                     Turn::Now => return self.restart_group(slot, page.epoch),
@@ -7761,9 +7774,17 @@ impl Engine {
                 return self.ask_keyring(channel, false, Some(m.epoch), from);
             }
             // The server accepted it at the group's epoch then; a commit
-            // ordered after it has since moved this device on.
+            // ordered after it has since moved this device on. Whoever is
+            // gone sends nothing new.
             Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {
-                Ok(o) if sent_by_listed_device(self.community.as_ref(), &o) => Ok(o),
+                Ok(o)
+                    if self.community.as_ref().is_some_and(|c| {
+                        c.is_member(&o.identity)
+                            && c.sender_known(&o.identity, &o.device, m.server_time)
+                    }) =>
+                {
+                    Ok(o)
+                }
                 _ => Err(false),
             },
             Err(_) => Err(false),
@@ -8023,7 +8044,7 @@ impl Engine {
                 // for one to come.
                 if let Ok(o) = group.open(&m.envelope)
                     && o.channel == channel
-                    && sent_by_listed_device(community, &o)
+                    && sent_by_member(community, &o, m.server_time)
                 {
                     match &o.content.kind {
                         Some(pb::content::Kind::KeyringRequest(_)) => {
@@ -8056,7 +8077,7 @@ impl Engine {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel => continue,
-                Ok(o) if !sent_by_listed_device(community, &o) => continue,
+                Ok(o) if !sent_by_member(community, &o, m.server_time) => continue,
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
                     if group
@@ -8268,15 +8289,12 @@ impl Engine {
     }
 }
 
-/// Whether `opened` came from a device its sender's document, as the log
-/// holds it, lists unrevoked: what a stored message opened without the
-/// group's member list must show, so a device its owner revoked (lost or
-/// stolen) speaks for them no more. A sender no longer a member is taken
-/// as the message says: the log keeps no document of theirs.
-fn sent_by_listed_device(community: Option<&Community>, opened: &Opened) -> bool {
-    community
-        .and_then(|c| c.members.get(&opened.identity))
-        .is_none_or(|m| m.identity.document().device(&opened.device).is_ok())
+/// Whether the log shows who sent `opened`, which the server dates `at`, as
+/// a member then: what a stored message opened without the group's member
+/// list must show, since whoever holds the group's keys can seal one in any
+/// name.
+fn sent_by_member(community: Option<&Community>, opened: &Opened, at: u64) -> bool {
+    community.is_some_and(|c| c.sender_known(&opened.identity, &opened.device, at))
 }
 
 /// Whether message `id` of `channel`, whose signed body is `body`, is

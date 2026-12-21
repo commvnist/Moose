@@ -2972,7 +2972,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "spans" | "banner" | "notice" | "connection">;
+  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "waiting" | "spans" | "banner" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -3138,6 +3138,9 @@ function Conversation({
   const maySend = channel.canSend && !readOnly && !held;
   const mayAttach = maySend && channel.canAttach;
   const ready = screen.ready.includes(channel.id);
+  const settingUp = screen.waiting.includes(channel.id)
+    ? "Waiting for someone else here to come online. Their app lets this device in, and then you can read and write."
+    : "Setting up encryption for this conversation…";
   const [verifying, setVerifying] = useState(false);
   // The bots that read this channel, and the commands they list.
   const bots = [...members.values()].filter((m) => m.bot?.reads.includes(channel.id));
@@ -3577,7 +3580,7 @@ function Conversation({
         >
           {messages.length === 0 && pending.length === 0 && (
             <div className="empty">
-              {ready ? `No posts in ${channel.name} yet. Start one below.` : "Setting up encryption for this conversation…"}
+              {ready ? `No posts in ${channel.name} yet. Start one below.` : settingUp}
             </div>
           )}
           <Posts
@@ -3610,7 +3613,7 @@ function Conversation({
               editing={editing}
               empty={
                 <div className="empty">
-                  {ready ? `This is the start of ${here}. Say hello!` : "Setting up encryption for this conversation…"}
+                  {ready ? `This is the start of ${here}. Say hello!` : settingUp}
                 </div>
               }
               onAsk={ask}

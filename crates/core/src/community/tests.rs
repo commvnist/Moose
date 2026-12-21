@@ -778,6 +778,70 @@ fn a_timeout_stops_sending_but_not_reading() {
     assert!(log.state.channel_viewers(room).contains(&alice.id()));
 }
 
+fn time_out(member: &Person, until: u64) -> PbChange {
+    PbChange::Timeout(pb::Timeout {
+        member: member.id().to_vec(),
+        until,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_timeout_outlasts_leaving_and_takes_a_moderators_powers_though_old_logs_that_dont_say_so_replay()
+ {
+    let (owner, mod_, bob) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mod_);
+    log.admit(&owner, &bob);
+    let powers = Permissions::KICK_MEMBERS | Permissions::TIMEOUT_MEMBERS;
+    let moderators = log.by(&owner, role("Moderators", powers)).sequence;
+    log.by(&owner, set_roles(&mod_, &[moderators]));
+    log.by(&owner, invite(b"open", 0, 0));
+    let until = log.time + 1000;
+    log.by(&owner, time_out(&mod_, until));
+    log.by(&owner, time_out(&bob, until));
+    let ended = |log: &Log| {
+        let mut later = log.clone();
+        later.time = until;
+        later
+    };
+
+    let held = [
+        (&mod_, kick(&bob)),
+        (&mod_, invite(b"mine", 0, 0)),
+        (&bob, invite(b"mine", 0, 0)),
+    ];
+    for (who, change) in held {
+        let entry = log.next(&who.key, change.clone());
+        assert!(log.state.check_new(&entry).is_err(), "{change:?}");
+        assert!(log.state.check_vouched(&entry, &who.id()).is_err());
+        // One held back too lets nothing through; the owner may.
+        let other = if who.id() == bob.id() { &mod_ } else { &bob };
+        assert!(log.state.check_vouched(&entry, &other.id()).is_err());
+        assert_eq!(log.state.check_vouched(&entry, &owner.id()), Ok(()));
+        let later = ended(&log).next(&who.key, change);
+        assert_eq!(log.state.check_new(&later), Ok(()));
+    }
+
+    let leave = log.next(&bob.key, PbChange::Leave(pb::Leave {}));
+    assert_eq!(log.state.check_new(&leave), Ok(()));
+    log.state.apply(&leave).unwrap();
+    log.entries.push(leave);
+    let joining = log.next(&bob.key, join(&bob, b"open"));
+    assert!(log.state.check_new(&joining).is_err());
+    assert_eq!(log.state.check_vouched(&joining, &owner.id()), Ok(()));
+    let later = ended(&log).next(&bob.key, join(&bob, b"open"));
+    assert_eq!(log.state.check_new(&later), Ok(()));
+
+    // A server from before these rules took such entries: that log still
+    // replays, to what it did then.
+    log.by(&bob, join(&bob, b"open"));
+    log.by(&mod_, kick(&bob));
+    let replayed = Community::replay(&log.entries).unwrap();
+    assert_eq!(replayed.head_hash, log.state.head_hash);
+    assert!(!replayed.is_member(&bob.id()));
+}
+
 #[test]
 fn deleting_a_message_needs_manage_messages_in_that_channel() {
     let owner = Person::new();

@@ -8,6 +8,19 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Changed
+
+- **Private channels stay open on the word of the owner or two moderators.**
+  Apps warn after a day, and pause sending in private channels after a
+  week, without a sign of the owner or of two other moderators. One
+  moderator was enough before. A moderator's own app doesn't count its
+  own sign: with the owner away for a week, each of only two moderators
+  pauses in private channels. Where fewer than three moderators are
+  active, the owner needs to open the app at least once a week.
+- **A channel says when it waits for someone.** Where only someone else
+  who is online can let your device into a channel, it says so instead of
+  "Setting up encryption".
+
 ### Fixed
 
 - **Calls work again in conversations hosted on another server** when your
@@ -61,6 +74,27 @@ doesn't exist.
 - **The install test (`scripts/install-test.sh`) stops on a machine that
   has a Moose server,** before it changes anything. It used to delete that
   server's data when it cleaned up after itself.
+- **Joining while everyone else is away takes seconds.** People who join
+  when nobody who could let them in is online can read and write after a
+  few seconds, also in large communities. A new device of someone who is
+  already a member still waits up to a minute, and in a community of more
+  than 64 devices until someone else is online.
+- **A time-out holds until it ends,** whether or not the person stays.
+  Someone timed out can't make invites, and a moderator who is timed out
+  can't moderate meanwhile. The owner still can.
+- **The rule against links reads the address a link really opens.**
+- **A moderator's sign of activity counts only up to now,** in the warning
+  about missing moderators and the pause that follows it.
+- **An app no longer takes a server's honest refusal for hiding changes.**
+  Where a server refused a change by its own rules or settings, the app
+  could warn that the server may be hiding changes, and stop sending.
+  Servers need this version too, for the apps that aren't updated yet.
+- **A message is shown only from someone who was a member when it was
+  sent.** What people who have left wrote while they were here stays.
+- **A bot in JavaScript whose program can't start can be closed:**
+  `close()` answers `null` then, where it never answered before.
+- **A call goes on after its server is restored from a backup.** Some of
+  the people in it could stay silent to the others for minutes.
 
 ### Security
 

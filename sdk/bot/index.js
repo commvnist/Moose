@@ -20,8 +20,12 @@ export class Bot extends EventEmitter {
         this.emit("exit", code);
         resolve(code);
       });
+      this.#child.on("error", (error) => {
+        // A program that never started has no exit to wait for.
+        if (this.#child.pid === undefined) resolve(null);
+        this.emit("error", error);
+      });
     });
-    this.#child.on("error", (error) => this.emit("error", error));
     createInterface({ input: this.#child.stdout }).on("line", (line) => {
       let event;
       try {

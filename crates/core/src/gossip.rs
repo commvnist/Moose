@@ -1,6 +1,6 @@
 //! Head gossip and attestation clocks: how a client catches up with a log
 //! head it learns from another member, and how long it trusts a community
-//! without hearing from a moderator.
+//! without hearing from its owner or two moderators.
 //!
 //! Every sealed message carries its sender's newest server-accepted entry,
 //! and every member signs an hourly attestation of its head. A server that
@@ -11,6 +11,8 @@
 //! the server lacked. A made-up or conflicting entry stops no one: an entry
 //! that does not replay is ignored, and one that conflicts with the
 //! server's is the server's word against an author who signed two.
+
+use std::collections::BTreeMap;
 
 use moose_proto::v1::{Signed, SpaceKind};
 
@@ -197,17 +199,21 @@ impl MemberChain {
     /// Applies each of `part`'s entries that comes next in the chain and
     /// is not past the heard head; an entry that does not decode, is out
     /// of place or is past the head is skipped, and the part stops at the
-    /// first that does not replay.
+    /// first that does not replay, or that its author wasn't entitled to by
+    /// the rules for entries passed on. A server takes such an entry where
+    /// a member with the power vouches for it; a client vouches for what
+    /// others name without asking its member, so it never does for these.
     pub fn extend<'e>(&mut self, heard: &Heard, part: impl IntoIterator<Item = &'e Signed>) {
         for entry in part {
-            let Ok((opened, _)) = crate::community::open_entry(entry) else {
+            let Ok((opened, author)) = crate::community::open_entry(entry) else {
                 continue;
             };
             if opened.sequence != self.filled.head_sequence + 1 || opened.sequence > heard.sequence
             {
                 continue;
             }
-            if self.filled.apply(entry).is_err() {
+            let refused = self.filled.check_relayed(entry, &author).is_err();
+            if refused || self.filled.apply(entry).is_err() {
                 break;
             }
             self.entries.push(entry.clone());
@@ -277,10 +283,16 @@ fn unreached(community: Community, appended: Vec<Signed>) -> CatchUp {
 
 // -- Attestation clocks ---------------------------------------------------------
 
-/// After this long without a moderator's attestation, the client warns.
+/// After this long without the attestations [`moderator_last_seen`] counts,
+/// the client warns.
 pub const WARN_AFTER_SECONDS: u64 = 24 * 60 * 60;
 /// After this long, sending pauses in channels @everyone cannot view.
 pub const PAUSE_AFTER_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// How far ahead (seconds) of whoever judges it an attestation may be
+/// dated: past this it counts for nothing, or it would keep its signer
+/// recently seen until its time.
+pub const ATTESTED_AHEAD_SECONDS: u64 = 300;
 
 /// The permissions whose holders' attestations keep a community trusted:
 /// those who can remove a reader.
@@ -292,33 +304,58 @@ pub const MODERATION: Permissions = Permissions::KICK_MEMBERS
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trust {
     Fine,
-    /// "This server hasn't shown recent activity from a moderator."
+    /// The server hasn't shown recent activity from the owner or two other
+    /// moderators.
     Warn,
-    /// Sending pauses in channels @everyone cannot view: "Sending is
-    /// paused here until a moderator is online."
+    /// Nor for a week: sending pauses in channels @everyone cannot view.
     Paused,
 }
 
-/// The newest time a current moderator attested a head this client's log
-/// holds. `attestations` pairs each signer with its verified attestation;
-/// one whose head is not in `log` (not yet caught up, or made up) counts
-/// for nothing.
+/// The newest time by which the owner, or two other current moderators, had
+/// attested a head this client's log holds. One moderator's word isn't
+/// enough: the change a server hides may be that one's own removal. `me`,
+/// this client's member, counts only as the owner: their own word says
+/// nothing of what the server hides from them.
+///
+/// `attestations` pairs each signer with its verified attestation; one
+/// whose head is not in `log` (not yet caught up, or made up) or dated
+/// further ahead of `now` than [`ATTESTED_AHEAD_SECONDS`] counts for
+/// nothing.
 pub fn moderator_last_seen(
     community: &Community,
     log: &[Signed],
     attestations: &[(PublicKey, Attested)],
+    me: &PublicKey,
+    now: u64,
 ) -> Option<u64> {
-    attestations
+    let mut newest: BTreeMap<PublicKey, u64> = BTreeMap::new();
+    let counted = attestations
         .iter()
+        .filter(|(_, a)| !dated_ahead(a, now))
         .filter(|(signer, _)| community.base_permissions(signer).intersects(MODERATION))
         .filter(|(_, a)| {
             usize::try_from(a.head_sequence)
                 .ok()
                 .and_then(|i| log.get(i))
                 .is_some_and(|e| entry_hash(e) == a.head_hash)
-        })
-        .map(|(_, a)| a.created_at)
-        .max()
+        });
+    for (signer, a) in counted {
+        let at = newest.entry(*signer).or_default();
+        *at = a.created_at.max(*at);
+    }
+    let owners = newest
+        .extract_if(.., |signer, _| community.acts_as_owner(signer))
+        .map(|(_, at)| at)
+        .next();
+    newest.remove(me);
+    let mut others: Vec<u64> = newest.into_values().collect();
+    others.sort_unstable();
+    owners.max(others.into_iter().nth_back(1))
+}
+
+/// Whether an attestation is dated further ahead of `now` than any counts.
+pub fn dated_ahead(attested: &Attested, now: u64) -> bool {
+    attested.created_at > now.saturating_add(ATTESTED_AHEAD_SECONDS)
 }
 
 /// The trust to show at `now` in a log of `kind`, given the last moderator

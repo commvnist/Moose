@@ -1033,6 +1033,8 @@ export interface Screen {
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
   ready: number[];
+  /// Channels this device can read only once somebody else there is online.
+  waiting: number[];
   /// Channels with messages kept on this device before those shown.
   earlier: number[];
   /// What each channel's list leaves out, where someone has read back in it.
@@ -1231,7 +1233,8 @@ export interface ConversationScreen {
   pending: PendingMessage[];
   uploads: UploadChip[];
   ready: number[];
-  /// As `Screen.earlier` and `Screen.spans`.
+  /// As `Screen.waiting`, `Screen.earlier` and `Screen.spans`.
+  waiting: number[];
   earlier: number[];
   spans: Record<number, Span>;
   notice: string | null;

@@ -6,8 +6,8 @@ use super::*;
 use crate::sealed::random_below;
 
 /// The most devices a group may have for one that waited in vain to start
-/// it again: past this, everyone fetching a new group costs more than the
-/// device's place is worth.
+/// it again while somebody who could add it is online: past this, everyone
+/// fetching a new group costs more than the device's place is worth.
 pub(crate) const RESTART_DEVICES: usize = 64;
 /// How long a device that a change took out waits for a welcome before it
 /// starts the group again: this, and up to as much again at random, so that
@@ -19,6 +19,10 @@ const TAKEN_OUT_SPREAD_MS: u64 = 3_000;
 /// take their turns first ([`TURN_WAIT_MS`]).
 const NOT_ADDED_WAIT_MS: u64 = 45_000;
 const NOT_ADDED_SPREAD_MS: u64 = 15_000;
+/// The same while nobody who could add it is online: there is no turn to
+/// wait for, only the other newcomers, of whom one starts the group.
+const NOBODY_ON_WAIT_MS: u64 = 3_000;
+const NOBODY_ON_SPREAD_MS: u64 = 3_000;
 /// The least time between one start of a slot's group and the next. The
 /// last is short on purpose: a member who keeps putting every device out
 /// silences the channel for that long each time.
@@ -60,6 +64,19 @@ const SAVED_EACH_MS: u64 = 5_000;
 /// Past this the wait is over, and no longer saved.
 const SAVED_UP_TO_MS: u64 = NOT_ADDED_WAIT_MS + NOT_ADDED_SPREAD_MS;
 
+/// What a device out of a slot's group waits for before it starts the group
+/// again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitFor {
+    /// A welcome back, after a change took it out.
+    WayBack,
+    /// The devices that could add it, each in its turn: somebody online may
+    /// have one, or who is online isn't known.
+    Turns,
+    /// Nobody: no device that could add it is online.
+    Nobody,
+}
+
 /// How long this device has been out of a slot's group. Only time on a
 /// connection to the hub counts, where a member could have added it, over
 /// all of them: the sum of the earlier ones is each channel's
@@ -71,8 +88,12 @@ pub(crate) struct Outside {
     /// How long it was out when it last started the group again: the next
     /// wait counts from there.
     started: u64,
-    /// It starts the group again once it has been out this long.
-    start_at: Option<u64>,
+    /// It starts the group again once it has been out this long, and what
+    /// it waits for until then.
+    start_at: Option<(WaitFor, u64)>,
+    /// The log head the group's last commit was made under, as the server
+    /// last said: who joined after it isn't in the group.
+    pub(crate) group_head: Option<u64>,
     /// When the wait is saved next, or there is more to tell.
     pub(crate) look_at: Option<u64>,
     /// Who took this device out without a reason in the log, and when.
@@ -217,6 +238,7 @@ impl Engine {
             out.since = None;
             out.started = 0;
             out.start_at = None;
+            out.group_head = None;
             out.look_at = None;
             s.restart_from = None;
         }
@@ -464,20 +486,37 @@ impl Engine {
         // identity that was the channel's only reader moved to new keys,
         // say.
         let alone = devices == 1;
-        if !taken_out && devices > RESTART_DEVICES {
-            return self.idle(slot);
-        }
+        let wait = if taken_out {
+            WaitFor::WayBack
+        } else if self.nobody_to_add_it(slot) {
+            WaitFor::Nobody
+        } else {
+            WaitFor::Turns
+        };
         let (now, out_ms) = (self.now_ms, self.out_ms(slot));
         let s = self.slots.entry(slot).or_default();
         let started = s.outside.started;
-        let at = *s.outside.start_at.get_or_insert_with(|| {
-            started
-                + if taken_out {
-                    TAKEN_OUT_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS)
-                } else {
-                    NOT_ADDED_WAIT_MS + random_below(NOT_ADDED_SPREAD_MS)
-                }
-        });
+        let at = match (wait, s.outside.start_at) {
+            (_, Some((before, at))) if before == wait => at,
+            (WaitFor::WayBack, _) => {
+                started + TAKEN_OUT_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS)
+            }
+            // Counted from now, also where it waited before: whoever just
+            // went may be back at once, as when the server restarted.
+            (WaitFor::Nobody, before) => {
+                let at = out_ms + NOBODY_ON_WAIT_MS + random_below(NOBODY_ON_SPREAD_MS);
+                before.map_or(at, |(_, before)| at.min(before))
+            }
+            // Someone who could add it came online: their turn first.
+            (WaitFor::Turns, Some((WaitFor::Nobody, _))) => {
+                out_ms + TURN_WAIT_MS + random_below(NOBODY_ON_SPREAD_MS)
+            }
+            (WaitFor::Turns, _) => started + NOT_ADDED_WAIT_MS + random_below(NOT_ADDED_SPREAD_MS),
+        };
+        s.outside.start_at = Some((wait, at));
+        if wait == WaitFor::Turns && devices > RESTART_DEVICES {
+            return self.idle(slot);
+        }
         if out_ms < at && !alone {
             s.turn_at = Some(now + (at - out_ms));
             return self.idle(slot);
@@ -485,6 +524,50 @@ impl Engine {
         // Started at the epoch the next page gives.
         s.orphan = true;
         self.get_commits(slot, 0, 1, false);
+    }
+
+    /// Whether it is known that nobody online could have a device in the
+    /// slot's group: one that may read there, of a member who was one by the
+    /// group's last commit. Who is online is told by person, so another
+    /// device of this member's own counts as online.
+    fn nobody_to_add_it(&self, slot: Id) -> bool {
+        let (Some(community), Some(readers), Some(at)) = (
+            self.community.as_ref(),
+            self.current_readers(self.lead(slot)),
+            self.slots.get(&slot).and_then(|s| s.outside.group_head),
+        ) else {
+            return false;
+        };
+        let (me, device) = (self.identity(), self.device.device_key());
+        let was_there = |who| {
+            let member = community.members.get(who);
+            member.is_some_and(|m| m.joined_sequence <= at)
+        };
+        self.presence_known
+            && !readers.devices.iter().any(|(d, who)| {
+                *d != device && (*who == me || self.online.contains(who)) && was_there(who)
+            })
+    }
+
+    /// Who is online changed: where that changes what this device waits for
+    /// to be in a group, it looks again now.
+    pub(crate) fn online_changed(&mut self) {
+        let waiting: Vec<Id> = self
+            .slots
+            .iter()
+            .filter(|(slot, s)| {
+                let nobody = match s.outside.start_at {
+                    Some((WaitFor::Turns, _)) => false,
+                    Some((WaitFor::Nobody, _)) => true,
+                    Some((WaitFor::WayBack, _)) | None => return false,
+                };
+                nobody != self.nobody_to_add_it(**slot)
+            })
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in waiting {
+            self.slots.get_mut(&slot).expect("present").turn_at = Some(self.now_ms);
+        }
     }
 
     /// Whether this device starts the slot's group again now, at epoch

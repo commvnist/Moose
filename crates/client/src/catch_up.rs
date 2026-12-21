@@ -6,17 +6,20 @@
 //! asks the sender inside the channel's group, replays what the sender
 //! supplies, and gives the server back each entry it lacked, vouched for
 //! by this member. A server that then refuses a chain that replays, while
-//! supplying nothing in its place, is hiding changes: sending stops. A
-//! sender that can't supply a chain that replays has its message marked.
+//! supplying nothing in its place, is hiding changes: sending stops, unless
+//! the change it refused is one an honest server may refuse
+//! ([`Engine::may_be_refused`]). A sender that can't supply a chain that
+//! replays has its message marked.
 //! An error that says nothing of the entries (the server failing) is
 //! retried a few times, sending held meanwhile, and only then counts as a
 //! refusal, so a server can't escape by failing instead of refusing.
 
 use std::collections::{BTreeSet, VecDeque};
 
-use moose_core::community::{Hash, Id, sign_vouch};
+use moose_core::community::{Hash, Id, adds_bots, check_lengths, open_entry, sign_vouch};
 use moose_core::gossip::{self, Heard, MemberChain, Need};
 use moose_core::keys::PublicKey;
+use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::{Engine, Event, Notice, Outgoing, Pending};
@@ -456,11 +459,57 @@ impl Engine {
         self.resubmit_next();
     }
 
+    /// Whether an honest server may refuse `entry`, given back on top of
+    /// this log, though it replays: refusing one hides nothing, so the
+    /// catch-up ends there. Its reasons aren't in the log, and any member
+    /// may name such an entry:
+    ///
+    /// - whether it moves conversations and communities, where to and how
+    ///   often, and whether it takes bots, are its own settings and records;
+    /// - this member's vouch counts for nothing where the entry takes them
+    ///   out or changes their key;
+    /// - it holds this member's own entries to the lengths of new ones;
+    /// - once the log names another hub, it takes nothing more.
+    ///
+    /// Someone else's removal by another member is never among them at the
+    /// hub: a server that refuses that is caught.
+    fn may_be_refused(&self, entry: &Signed) -> bool {
+        let Ok((opened, author)) = open_entry(entry) else {
+            return false;
+        };
+        let me = self.identity();
+        let too_long = author == me && check_lengths(&opened, entry.body.len()).is_err();
+        let ends_vouch = || {
+            let mut after = self.community.clone();
+            let applied = after.as_mut().is_some_and(|c| c.apply(entry).is_ok());
+            applied && after.is_some_and(|c| !c.is_member(&me))
+        };
+        self.moved_away().is_some()
+            || adds_bots(&opened)
+            || matches!(opened.change, Some(Change::HubMove(_)))
+            || too_long
+            || ends_vouch()
+    }
+
+    /// Whether `request` gives back an entry whose refusal is final here
+    /// also where the server says to try later: it says so for apps that
+    /// take any other answer for hiding changes.
+    pub(crate) fn refusal_stands(&self, request: &Request) -> bool {
+        matches!(request, Request::SubmitEntry(s)
+            if s.relay.is_some() && s.entry.as_ref().is_some_and(|e| self.may_be_refused(e)))
+    }
+
     /// The server refused an entry it lacked: fetch again, and stop
     /// sending if it still supplies nothing in that entry's place. An
     /// error that says nothing of the entry (the server failing) is tried
     /// again.
     pub(crate) fn relay_refused(&mut self, entry: &Signed, code: ErrorCode) {
+        // Another entry in its place is fetched, and a failure tried again,
+        // as for any.
+        if !matches!(code, ErrorCode::StaleHead | ErrorCode::Internal) && self.may_be_refused(entry)
+        {
+            return self.unreached();
+        }
         let refusal = matches!(
             code,
             ErrorCode::EntryRefused

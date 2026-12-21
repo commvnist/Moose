@@ -523,6 +523,7 @@ function emptyScreen(host: string): Screen {
     pending: [],
     uploads: [],
     ready: [],
+    waiting: [],
     earlier: [],
     spans: {},
     inviteLink: null,
@@ -1911,6 +1912,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "changed":
         changed = true;
         break;
+      case "place":
+        screen.waiting = screen.waiting.filter((id) => id !== event.channel);
+        if (event.place === "waiting") screen.waiting.push(event.channel);
+        changed = true;
+        break;
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
         void fetchPinned(c, event.channel);
@@ -2090,8 +2096,8 @@ function notice(
         event.trust === "fine"
           ? null
           : event.trust === "warn"
-            ? "This server hasn't shown recent activity from a moderator."
-            : "This server hasn't shown activity from a moderator for a week, so sending is paused in private channels until one is online.";
+            ? "This server hasn't shown recent activity from the owner or two other moderators."
+            : "This server hasn't shown activity from the owner or two other moderators for a week, so sending is paused in private channels until they have been online.";
       break;
     case "equivocated": {
       const who = screen.view?.community?.members.find((x) => x.id === event.identity);
@@ -2966,6 +2972,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.screen.pins = {};
   for (const w of [...wanted]) if (w.startsWith(`${c.host}#`)) wanted.delete(w);
   c.screen.ready = [];
+  c.screen.waiting = [];
   c.screen.earlier = [];
   c.screen.spans = {};
   c.screen.view = viewOf(session);
@@ -3223,6 +3230,7 @@ function hostCommunity(
       pending: [],
       uploads: [],
       ready: [],
+      waiting: [],
       earlier: [],
     spans: {},
       notice: null,
@@ -3391,6 +3399,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   void persist();
   c.screen.messages = {};
   c.screen.ready = [];
+  c.screen.waiting = [];
   c.screen.earlier = [];
   c.screen.spans = {};
   hostCommunity(c, kept.at, null, null, session);
@@ -4620,6 +4629,7 @@ function openSpace(key: string) {
       pending: [],
       uploads: [],
       ready: [],
+      waiting: [],
       earlier: [],
     spans: {},
       notice: null,
@@ -4695,6 +4705,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.refused = false;
   s.screen.messages = {};
   s.screen.ready = [];
+  s.screen.waiting = [];
   s.screen.earlier = [];
   s.screen.spans = {};
   s.screen.view = viewOf(s.session);
@@ -4832,6 +4843,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         s.opens = Math.max(0, s.opens - 1);
         s.signedInOn = c.socket;
         wakeAgain(s);
+        changed = true;
+        break;
+      case "place":
+        screen.waiting = screen.waiting.filter((id) => id !== event.channel);
+        if (event.place === "waiting") screen.waiting.push(event.channel);
         changed = true;
         break;
       case "ready":
@@ -6347,6 +6363,7 @@ function giveWay(from: Conn, s: Space, domain: string, space: string) {
   s.relayed = false;
   s.screen.messages = {};
   s.screen.ready = [];
+  s.screen.waiting = [];
   s.screen.earlier = [];
   s.screen.spans = {};
   s.moving?.(null);

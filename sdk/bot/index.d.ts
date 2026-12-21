@@ -55,6 +55,6 @@ export declare class Bot extends EventEmitter {
   send(channel: number, text: string): void;
   /** Answers a command in its channel. */
   reply(command: Command, text: string): void;
-  /** Stops the bot once its state is saved; resolves with the exit code. */
+  /** Stops the bot once its state is saved; resolves with the exit code, or null if the program could not start. */
   close(): Promise<number | null>;
 }

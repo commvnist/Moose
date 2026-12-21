@@ -203,6 +203,7 @@ const screen: Screen = {
   pending: [],
   uploads: [],
   ready: [1, 2],
+  waiting: [],
   earlier: [],
   spans: {},
   inviteLink: null,

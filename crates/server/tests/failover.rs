@@ -11,7 +11,9 @@ use std::time::Duration;
 use common::kept::*;
 use common::*;
 use moose_core::address::Host;
-use moose_core::community::{FAILOVER_AFTER_SECONDS, open_entry, sign_reachability};
+use moose_core::community::{
+    FAILOVER_AFTER_SECONDS, entry_hash, open_entry, sign_reachability, sign_vouch,
+};
 use moose_server::servers::Answer;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -411,9 +413,26 @@ async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_wa
     let refused = at_b_carol.entries().await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotAMember, "{refused:?}");
     let written = at_b_carol.entry(&carol.identity, invite(b"held out")).await;
-    let refused = at_b_carol.submit(written).await.unwrap_err();
+    let refused = at_b_carol.submit(written.clone()).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotAMember, "{refused:?}");
     let ready = at_b_bob.open_space(at_b).await.unwrap();
+    // Given back by a member, it is put off: Bob's app would take another
+    // refusal for a server hiding changes.
+    let log = at_b_bob.entries().await.unwrap();
+    let state = Community::replay(&log).unwrap();
+    let (sequence, hash) = (state.head_sequence + 1, entry_hash(&written));
+    let relay = pb::Relay {
+        attester: chat.bob.id().to_vec(),
+        attestation: Some(sign_vouch(
+            &chat.bob.identity,
+            &state,
+            sequence,
+            hash,
+            now(),
+        )),
+    };
+    let refused = at_b_bob.relay(written, relay).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited, "{refused:?}");
     assert!(ready.member);
     assert_eq!(
         ready.lost_branch.map(|l| l.entries),
