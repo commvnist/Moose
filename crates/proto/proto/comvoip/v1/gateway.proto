@@ -836,6 +836,9 @@ message Error {
   // for one who can't read the log (a joiner, an invite's preview).
   string moved_domain = 90;
   uint64 moved_space = 91;
+  // With DEVICE_REVOKED at sign-in: the newest document this server knows
+  // of the identity, which leaves the device out. Absent up to 0.6.2.
+  Signed newest_document = 92;
 }
 
 enum ErrorCode {

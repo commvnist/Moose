@@ -316,8 +316,13 @@ export function NewRecoveryKey({
     <Dialog title="New recovery key" onClose={onClose}>
       <form className="stack" onSubmit={submit}>
         <p>
-          Make a new recovery key if yours may have been seen by someone else. The old one stops working, and the new
-          one shows next for you to save.
+          Make a new recovery key if one of your copies is missing, or if someone else may have seen it. You need the
+          current key for this. The new one shows next for you to save.
+        </p>
+        <p>
+          The old key always opens copies made before now. Changing your keys makes what is in them useless for signing
+          in as you: do that next, under Settings › Account, if someone else may have it. In communities on other
+          servers the old key keeps some power even then, until you leave and join again.
         </p>
         <p className="muted">
           Servers that haven't updated to this version yet won't let this account sign in after the change, until they

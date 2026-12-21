@@ -26,6 +26,7 @@ import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
+import { CheckRecoveryKey, RecoverySetting } from "./recovery";
 import { SaveRecoveryKey } from "./Setup";
 import { ChangePassword, SignOut } from "./SignIn";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
@@ -127,7 +128,7 @@ export function useRun() {
 // -- Account --------------------------------------------------------------------
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
-  const [open, setOpen] = useState<"save" | "recovery" | "keys" | "move" | "password" | "out" | null>(null);
+  const [open, setOpen] = useState<"save" | "check" | "recovery" | "keys" | "move" | "password" | "out" | null>(null);
   const [copied, setCopied] = useState(false);
   const close = () => setOpen(null);
   return (
@@ -152,25 +153,13 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         </button>
       </Setting>
       <h4 className="dialog-section">Keys</h4>
-      {screen.recovery && (
-        <Setting name="Recovery key" about="Not saved yet. You need it to lock out a lost device that someone else may be using.">
-          <button type="button" aria-label="Save recovery key…" onClick={() => setOpen("save")}>
-            Save…
-          </button>
-        </Setting>
-      )}
-      <Setting
-        name={screen.recovery ? "New recovery key" : "Recovery key"}
-        about={
-          screen.recovery
-            ? "If someone else may have seen this one. It stops working."
-            : "Locks out a lost device that someone else may be using. Replace it if you lost it."
-        }
-      >
-        <button type="button" aria-label="Replace recovery key…" onClick={() => setOpen("recovery")}>
-          Replace…
-        </button>
-      </Setting>
+      <RecoverySetting
+        client={client}
+        screen={screen}
+        onSave={() => setOpen("save")}
+        onCheck={() => setOpen("check")}
+        onReplace={() => setOpen("recovery")}
+      />
       <Setting name="Account keys" about="Change them if someone may have copied a device's files.">
         <button type="button" aria-label="Change keys…" onClick={() => setOpen("keys")}>
           Change…
@@ -189,7 +178,8 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
         </button>
       </Setting>
       {open === "recovery" && <NewRecoveryKey client={client} holdsCurrent={screen.recovery != null} onMade={() => setOpen("save")} onClose={close} />}
-      {open === "save" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} onClose={close} />}
+      {open === "save" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} until={screen.recoveryUntil} onClose={close} />}
+      {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "password" && <ChangePassword home={home} onClose={close} />}
       {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
@@ -222,6 +212,10 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   const [error, setError] = useState<string | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
   const [from] = useState(address);
+  const [canTell, setCanTell] = useState(true);
+  useEffect(() => {
+    client.request<boolean>({ op: "canTellHome" }).then(setCanTell, () => undefined);
+  }, []);
   // The identity goes only to a server whose community this account is
   // known to be in: that server checks membership only once it holds it.
   const others = servers.filter((s) => s.host !== location.host && s.member);
@@ -254,6 +248,12 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
             Your account moves to a server whose community you're a member of. Your friends, servers and conversations
             come along, and your devices follow.
           </p>
+          {!canTell && (
+            <Notice kind="warning">
+              This device's sign-in at {serverName(location.host)} has ended, so that server won't learn where you went and
+              goes on giving people your old address. Move from a device that is signed in, if you have one.
+            </Notice>
+          )}
           {others.length === 0 ? (
             <p>Join the community of the server you want as your home first, from its invite link.</p>
           ) : (
@@ -434,6 +434,30 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 <TrashIcon size={16} />
               </button>
             )}
+          </li>
+        ))}
+        {home.signedOut.map((d) => (
+          <li key={d.device}>
+            <span className="who">
+              <strong>{d.label || "Unnamed device"}</strong>
+              <small className="muted">Signed out. It may still hold messages.</small>
+            </span>
+            <button
+              className="small"
+              aria-label={`Erase it: ${d.label || "Unnamed device"}`}
+              disabled={busy}
+              onClick={async () => {
+                const yes = await ask({
+                  title: `Erase ${d.label || "Unnamed device"}?`,
+                  about:
+                    "No device signed in to your account removed it. If it's yours and you didn't remove it, someone has your account's keys: keep it, and change your keys.",
+                  act: "Erase",
+                });
+                if (yes) void run(() => client.request({ op: "eraseOther", device: d.device }));
+              }}
+            >
+              Erase it
+            </button>
           </li>
         ))}
       </ul>

@@ -493,6 +493,36 @@ pub fn with_address(identity_seed: &str, document: &str, address: &str) -> Resul
     Ok(b64(&next.encode_to_vec()))
 }
 
+/// The version after `newest` with the name the first of `documents` has,
+/// `address`, and the devices in `stay` that any of them lists: the person
+/// takes back what `newest` changed.
+#[wasm_bindgen]
+pub fn take_back(
+    identity_seed: &str,
+    newest: &str,
+    documents: Vec<String>,
+    stay: Vec<String>,
+    address: &str,
+) -> Result<String, JsError> {
+    let documents = documents
+        .iter()
+        .map(|d| signed(d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stay = stay
+        .iter()
+        .map(|k| public_key(k))
+        .collect::<Result<Vec<_>, _>>()?;
+    let next = comvoip_core::identity::take_back(
+        &signing_key(identity_seed)?,
+        &signed(newest)?,
+        &documents,
+        &stay,
+        Address::parse(address).map_err(err)?,
+    )
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
 /// Of two documents of this identity at one version, the one every device
 /// keeps: `"a"` or `"b"`.
 #[wasm_bindgen]
@@ -632,6 +662,26 @@ pub fn rotate_member(
         json!({ "seed": b64(&new.to_seed()), "statement": b64(&statement.encode_to_vec()) })
             .to_string(),
     )
+}
+
+/// A member recovery key's seed, sealed to the identity's recovery key
+/// `recovery` (as shown or typed), sealed to the one `document` names
+/// instead: a change of recovery key does this for every member key, or
+/// none could be replaced afterwards. Fails when `recovery` doesn't open it.
+#[wasm_bindgen]
+pub fn reseal_member(
+    sealed_recovery: &str,
+    recovery: &str,
+    document: &str,
+) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let identity = verify_document(&signed(document)?).map_err(err)?;
+    let member_recovery = comvoip_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?)
+        .ok_or_else(|| JsError::new("That recovery key doesn't open this member key's."))?;
+    Ok(b64(&comvoip_core::member::seal_recovery(
+        &member_recovery,
+        &identity.recovery.seal_key,
+    )))
 }
 
 /// A new recovery key, in the form shown for saving.
@@ -870,6 +920,24 @@ pub fn unwrap_for_password(wrapped: &str, export_key: &str) -> Result<String, Js
 pub fn wrap_for_password(vault_key: &str, export_key: &str) -> Result<String, JsError> {
     let key = VaultKey::from_bytes(key32(vault_key)?);
     Ok(b64(&key.wrap_for_password(&unb64(export_key)?)))
+}
+
+/// The vault key sealed to the recovery key `document` names, so whoever
+/// holds that recovery key, and nobody else, opens it.
+#[wasm_bindgen]
+pub fn wrap_for_recovery(vault_key: &str, document: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    let identity = verify_document(&signed(document)?).map_err(err)?;
+    Ok(b64(&key.seal_to_recovery(&identity.recovery.seal_key)))
+}
+
+/// The vault key [`wrap_for_recovery`] sealed, opened with the recovery
+/// key `recovery` as shown or typed; fails for another one.
+#[wasm_bindgen]
+pub fn unwrap_for_recovery(wrapped: &str, recovery: &str) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let key = VaultKey::open_with_recovery(&recovery, &unb64(wrapped)?).map_err(err)?;
+    Ok(b64(key.as_bytes()))
 }
 
 /// `plaintext` sealed as vault item `item`.

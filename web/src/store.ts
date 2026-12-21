@@ -92,6 +92,10 @@ export interface MemberEntry {
   recovery: string;
   /// The member recovery key's seed, sealed to the identity's recovery key.
   sealedRecovery: string;
+  /// The recovery key it is sealed to (its public signing key), which apps
+  /// up to 0.6.2 don't say: an account whose document names another can't
+  /// replace this member key.
+  sealedTo?: string;
   addedAt: number;
   removedAt?: number;
 }
@@ -228,7 +232,7 @@ export interface Saved {
   /// server's account API; null for accounts made before the list synced.
   vaultKey: string | null;
   token: string | null;
-  /// The recovery key, until the user saves it or it is 7 days old.
+  /// The recovery key, until the user saves it or it is 30 days old.
   recovery: string | null;
   recoveryMadeAt: number;
   friends: FriendEntry[];
@@ -252,6 +256,25 @@ export interface Saved {
   /// friend may reach this account here and each direct conversation the
   /// old home hosted is started again here.
   movedFrom?: string;
+  /// A document of this identity that names another address or leaves this
+  /// device out, while the home has no word of a signed-in device doing so:
+  /// followed only once it has, or the person says it was them.
+  heardMove?: string;
+  /// Once the account moved away: the name it has at this device's home,
+  /// the document it had there last, and whether the person said on this
+  /// device that they moved it.
+  nameHere?: string;
+  documentHere?: string;
+  moveMine?: boolean;
+  /// A log says the account's keys were changed, and no home does: the
+  /// person is asked.
+  heardKeys?: boolean;
+  /// Devices this one saw leave the account, by their names, until the home
+  /// says that the person removed them.
+  signedOut?: { device: string; label: string }[];
+  /// On a move's new home's device: the name the account had, where it was
+  /// taken there, until the person has read that.
+  renamedFrom?: string;
   /// On a move's new home's device: the profile handed over (its picture
   /// base64url), kept until it is stored at the new home.
   profileToMove?: { status: string; about: string; picture: string | null; pictureType: string | null };
@@ -287,7 +310,13 @@ export interface Saved {
   profileKeys?: Record<string, string>;
   /// A new recovery key sent to the home and not yet seen there: shown
   /// once the home's document names it, dropped otherwise.
-  recoveryChange?: { fresh: string; at: number };
+  recoveryChange?: {
+    fresh: string;
+    at: number;
+    /// Each member recovery key's seed sealed to the new key, by its public
+    /// half, for the member keys to take once the home holds the change.
+    members?: Record<string, string>;
+  };
   /// Member keys, as the vault item `members` last merged here.
   members?: MemberEntry[];
   /// What this device has read, by server host or conversation key.

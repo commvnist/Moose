@@ -7,7 +7,8 @@ use std::time::Instant;
 use comvoip_core::identity::{self, Document, IdentityError, KnownIdentity};
 use comvoip_core::keys::{PublicKey, Purpose};
 use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
+use futures_util::TryStreamExt;
 use sqlx::PgPool;
 
 use crate::bus::Events;
@@ -150,7 +151,9 @@ pub async fn login(
     let document = if new && !keeps() {
         claimed
     } else {
-        accept_document(pool, events, presented, known).await?.0
+        accept_document(pool, events, presented, known, Some(&device))
+            .await?
+            .0
     };
     match document.device(&device) {
         Ok(_) => {
@@ -167,11 +170,55 @@ pub async fn login(
                 device,
             })
         }
-        Err(_) => Err(LoginError::Api(ApiError::new(
-            ErrorCode::DeviceRevoked,
-            "This device was removed from your account. Sign in again to add it back.",
-        ))),
+        Err(_) => Err(LoginError::Api(ApiError {
+            newest_document: signed_form(pool, &document).await?.map(Box::new),
+            ..ApiError::new(
+                ErrorCode::DeviceRevoked,
+                "This device was removed from your account. Sign in again to add it back.",
+            )
+        })),
     }
+}
+
+/// How far back in the community's log `signed_form` looks: a refused
+/// device comes back again and again.
+const LOOK_BACK: i64 = 10_000;
+
+/// `document` as its identity signed it, from what is stored or else from
+/// the end of the community's log, which may hold a newer one.
+async fn signed_form(pool: &PgPool, document: &Document) -> Result<Option<Signed>, ServerError> {
+    let is_it =
+        |s: &Signed| identity::verify_document(s).is_ok_and(|d| d.digest == document.digest);
+    if let Some(stored) = stored_document(pool, &document.identity_key)
+        .await?
+        .filter(is_it)
+    {
+        return Ok(Some(stored));
+    }
+    let mut entries = sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT entry FROM (
+             SELECT entry, sequence FROM governance_log WHERE space = 0
+             ORDER BY sequence DESC LIMIT $2
+         ) newest
+         WHERE position($1 IN entry) > 0 ORDER BY sequence DESC",
+    )
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(LOOK_BACK)
+    .fetch(pool);
+    while let Some(entry) = entries.try_next().await? {
+        let carried = Signed::decode(entry.as_slice())
+            .ok()
+            .and_then(|s| pb::CommunityEntry::decode(s.body.as_slice()).ok())
+            .and_then(|e| match e.change {
+                Some(Change::UpdateIdentity(u)) => u.document,
+                Some(Change::Join(j)) => j.identity_document,
+                _ => None,
+            });
+        if let Some(found) = carried.filter(is_it) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -188,25 +235,32 @@ impl From<sqlx::Error> for LoginError {
     }
 }
 
-/// Stores a member's own newer document. Returns it when it changed what
-/// is stored, so members can be told; an unchanged or older one returns
-/// `None`.
+/// Stores a member's own newer document, sent by the device `publisher`
+/// names. Returns it when it changed what is stored, so members can be
+/// told; an unchanged or older one returns `None`.
 pub async fn publish(
     pool: &PgPool,
     events: &Events,
-    publisher: &PublicKey,
+    publisher: &Session,
     presented: &Signed,
     known: KnownIdentity,
 ) -> Result<Option<Signed>, LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
-    if document.identity_key != *publisher {
+    if document.identity_key != publisher.identity {
         return Err(LoginError::Api(ApiError::new(
             ErrorCode::NotPermitted,
             "You can only publish your own identity.",
         )));
     }
-    let (_, changed) = accept_document(pool, events, presented, Some(known)).await?;
+    let (_, changed) = accept_document(
+        pool,
+        events,
+        presented,
+        Some(known),
+        Some(&publisher.device),
+    )
+    .await?;
     Ok(changed)
 }
 
@@ -216,15 +270,23 @@ pub async fn publish(
 /// document if storing it changed the stored row. A stored change closes
 /// the open connections of the devices it newly revokes, wherever they
 /// are.
+///
+/// `device` is the device that signed for the request, if one did. An
+/// account here takes a new address only from a device signed in to it
+/// (`may_readdress`); from anyone else the document is answered for, and
+/// not stored.
 pub async fn accept_document(
     pool: &PgPool,
     events: &Events,
     presented: &Signed,
     known: Option<KnownIdentity>,
+    device: Option<&PublicKey>,
 ) -> Result<(Document, Option<Signed>), LoginError> {
     loop {
         // Decided again on the document stored meanwhile, if any was.
-        if let Some(accepted) = accept_over_stored(pool, events, presented, known.clone()).await? {
+        if let Some(accepted) =
+            accept_over_stored(pool, events, presented, known.clone(), device).await?
+        {
             return Ok(accepted);
         }
     }
@@ -237,6 +299,7 @@ async fn accept_over_stored(
     events: &Events,
     presented: &Signed,
     known: Option<KnownIdentity>,
+    device: Option<&PublicKey>,
 ) -> Result<Option<(Document, Option<Signed>)>, LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
@@ -295,11 +358,22 @@ async fn accept_over_stored(
     if newest.digest != document.digest || stored.as_ref() == Some(presented) {
         return Ok(Some((newest, None)));
     }
+    // One that no longer verifies names no address to keep.
+    if let Some(held) = stored
+        .as_ref()
+        .and_then(|s| identity::verify_document(s).ok())
+        && held.address != newest.address
+        && holds_account(pool, &newest.identity_key).await?
+        && !may_readdress(pool, &held, &newest, device).await?
+    {
+        return Ok(Some((newest, None)));
+    }
     let over = stored.as_ref().map(|s| s.encode_to_vec());
     if !store(pool, &newest, presented, Some(&over.unwrap_or_default())).await? {
         let now = stored_document(pool, &document.identity_key).await?;
         return Ok((now == stored).then_some((newest, None)));
     }
+    forget_other_move(pool, &newest).await?;
     // Removals new against the stored document; the rest were closed
     // when their removal was stored. With none stored, every removal:
     // a device may have signed in on the community's copy, which is
@@ -312,14 +386,51 @@ async fn accept_over_stored(
     Ok(Some((newest, Some(presented.clone()))))
 }
 
+/// Drops what was said of a move elsewhere than `document`'s address: the
+/// account went on from there, or came back.
+pub(crate) async fn forget_other_move(
+    db: impl sqlx::PgExecutor<'_>,
+    document: &Document,
+) -> Result<(), ServerError> {
+    sqlx::query("DELETE FROM announced_moves WHERE identity_key = $1 AND address <> $2")
+        .bind(document.identity_key.as_bytes().as_slice())
+        .bind(document.address.to_string())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Whether an account here has this identity key.
-async fn holds_account(pool: &PgPool, identity_key: &PublicKey) -> Result<bool, ServerError> {
+pub(crate) async fn holds_account(
+    pool: &PgPool,
+    identity_key: &PublicKey,
+) -> Result<bool, ServerError> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
             .bind(identity_key.as_bytes().as_slice())
             .fetch_one(pool)
             .await?,
     )
+}
+
+/// Whether `device` may give the account whose document is `held` the
+/// address in `new`: only one signed in to the account, which the identity
+/// key alone can't make, and only for another server or a move back, not
+/// for another name here. The address is where people are sent who look the
+/// account up, and where its own devices go.
+async fn may_readdress(
+    pool: &PgPool,
+    held: &Document,
+    new: &Document,
+    device: Option<&PublicKey>,
+) -> Result<bool, ServerError> {
+    let Some(device) = device else {
+        return Ok(false);
+    };
+    if held.address.host() == new.address.host() || held.revoked.contains(device) {
+        return Ok(false);
+    }
+    crate::account::device_signed_in(pool, &held.identity_key, device).await
 }
 
 pub(crate) async fn stored_document(

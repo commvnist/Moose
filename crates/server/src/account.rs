@@ -42,7 +42,7 @@ use webauthn_rs_proto::ResidentKeyRequirement;
 use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
 use crate::gateway::{client_ip, now_seconds};
-use crate::identity::{LoginError, accept_document};
+use crate::identity::{LoginError, accept_document, holds_account};
 use crate::json::Json;
 use crate::limits::{Episodes, Limiter};
 use crate::spaces::Lookup;
@@ -347,8 +347,8 @@ pub struct NewAccount {
     pub identity_document: String,
     #[serde(default)]
     pub vault: Vec<VaultWrite>,
-    /// The device making the account, one the document lists; its first
-    /// where left out, as by apps before 0.7.
+    /// The device making the account, one the document lists. Apps before
+    /// 0.7 leave it out: theirs is the last, added for this.
     #[serde(default)]
     pub device_key: Option<String>,
 }
@@ -1154,14 +1154,33 @@ async fn create_account(
             ));
         }
         Some(key) => Some(key),
-        None => document.devices.first().map(|d| d.device_key),
+        // Added to the document last, after those that an account moving
+        // here had at its old home.
+        None => document.devices.last().map(|d| d.device_key),
     };
     if !matches!(admitted, Admitted::Member { .. }) {
         // Storing a verified identity document is harmless even if the
         // account is then refused: the gateway stores the documents of
         // everyone who signs in. A move's is stored below, only once its
         // checks pass, since it names this server as the identity's home.
-        accept_document(&app.pool, &app.events, &signed, None).await?;
+        // What the community's log knows of the identity counts too: its
+        // member may have no document here, after a move of the community.
+        // Someone who has an account here hears so first, whatever name
+        // and document they came with; the insert below checks it again.
+        if holds_account(&app.pool, &document.identity_key).await? {
+            return Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotPermitted,
+                HAS_ACCOUNT,
+            ));
+        }
+        let known = app.community.member_identity(&document.identity_key).await;
+        let (newest, _) = accept_document(&app.pool, &app.events, &signed, known, None).await?;
+        if newest.digest != document.digest {
+            return Err(Failure::bad_request(
+                "This server knows a newer version of this identity. Sign in on the device that has it.",
+            ));
+        }
     }
     let mut tx = app.pool.begin().await?;
     // One account creation at a time, so the counts below cannot race.
@@ -1445,6 +1464,27 @@ pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<Stri
     .fetch_optional(pool)
     .await?;
     name.ok_or_else(Failure::not_signed_in)
+}
+
+/// Whether `device` holds a live session of the account here whose identity
+/// key is `identity_key`: its way in (a passkey, a password, or a link from
+/// a signed-in device) made that session.
+pub(crate) async fn device_signed_in(
+    pool: &PgPool,
+    identity_key: &PublicKey,
+    device: &PublicKey,
+) -> Result<bool, ServerError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM account_sessions s JOIN home_accounts a USING (name)
+             WHERE a.identity_key = $1 AND s.device_key = $2 AND s.expires_at > now()
+               AND s.created_at > now() - make_interval(days => $3))",
+    )
+    .bind(identity_key.as_bytes().as_slice())
+    .bind(device.as_bytes().as_slice())
+    .bind(SESSION_MAX_DAYS)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Locks the account's row for a write, and checks again under the lock
@@ -2198,6 +2238,242 @@ pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<
     }))
 }
 
+/// The device a session is of, by its public key (unpadded base64url).
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SessionDevice {
+    pub device_key: String,
+}
+
+/// `PUT /v1/account/session`: names the device the asking session is of,
+/// which the account's document must list. A server up to 0.6.2 named
+/// another for an account that moved here.
+pub async fn session_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SessionDevice>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let device = device_key(Some(&body.device_key))?.ok_or_else(Failure::malformed)?;
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let listed = identity::verify_document(&stored).is_ok_and(|d| d.device(&device).is_ok());
+    if !listed {
+        return Err(Failure::bad_request(
+            "Your account doesn't list this device. Sign in again on it.",
+        ));
+    }
+    sqlx::query("UPDATE account_sessions SET device_key = $2 WHERE token_hash = $1")
+        .bind(bearer_hash(&headers)?)
+        .bind(device.to_vec())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The most devices of one account kept as removed.
+const MAX_REMOVED: i64 = 1000;
+
+/// `POST /v1/account/remove-device`: the person removes a device, as
+/// another one signed in to the account says. A device deletes what it
+/// kept on this word alone: a document that leaves it out, whoever stored
+/// it, only signs it out. The account's document changes separately, and
+/// may leave the device out already.
+pub async fn remove_device(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SessionDevice>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let device = device_key(Some(&body.device_key))?.ok_or_else(Failure::malformed)?;
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let (identity, asking, kept): (Vec<u8>, Option<Vec<u8>>, i64) = sqlx::query_as(
+        "SELECT a.identity_key,
+                (SELECT device_key FROM account_sessions WHERE token_hash = $2),
+                (SELECT count(*) FROM removed_devices r WHERE r.identity_key = a.identity_key)
+         FROM home_accounts a WHERE a.name = $1",
+    )
+    .bind(&name)
+    .bind(bearer_hash(&headers)?)
+    .fetch_one(&mut *tx)
+    .await?;
+    if asking.is_some_and(|a| a == device.to_vec()) {
+        return Err(Failure::bad_request("This is the device you're using."));
+    }
+    if kept >= MAX_REMOVED {
+        return Err(Failure::bad_request(
+            "This account removed too many devices. Change your keys instead.",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO removed_devices (identity_key, device_key) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&identity)
+    .bind(device.to_vec())
+    .execute(&mut *tx)
+    .await?;
+    // Its sign-in ends, and its remote-wipe share goes.
+    for ends in [
+        "DELETE FROM account_sessions WHERE name = $1 AND device_key = $2",
+        "DELETE FROM device_locks WHERE name = $1 AND device_key = $2",
+    ] {
+        sqlx::query(ends)
+            .bind(&name)
+            .bind(device.to_vec())
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let identity =
+        PublicKey::from_bytes(&identity).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    app.events.devices_revoked(identity, vec![device]);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Devices of an account, by their public keys (unpadded base64url).
+#[derive(Deserialize, Serialize, Debug)]
+pub struct AccountDevices {
+    /// Those that came in by a passkey, a password or a link, and whose
+    /// sign-in holds or that keep a remote-wipe share here. The identity
+    /// key alone makes a device neither, though it can list any.
+    pub signed_in: Vec<String>,
+    /// Those the person removed.
+    pub removed: Vec<String>,
+    /// Those that a document stored by a device signed in to the account
+    /// left out, never one that a document only brought here did.
+    pub signed_out: Vec<String>,
+}
+
+/// `GET /v1/account/devices` (session required).
+pub async fn devices(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<AccountDevices>, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let encoded = |keys: Vec<Vec<u8>>| keys.iter().map(|k| B64.encode(k)).collect();
+    let signed_in = sqlx::query_scalar(
+        "SELECT device_key FROM account_sessions
+         WHERE name = $1 AND device_key IS NOT NULL AND expires_at > now()
+           AND created_at > now() - make_interval(days => $2)
+         UNION SELECT device_key FROM device_locks WHERE name = $1",
+    )
+    .bind(&name)
+    .bind(SESSION_MAX_DAYS)
+    .fetch_all(&app.pool)
+    .await?;
+    let removed = sqlx::query_scalar(
+        "SELECT device_key FROM removed_devices JOIN home_accounts USING (identity_key)
+         WHERE name = $1",
+    )
+    .bind(&name)
+    .fetch_all(&app.pool)
+    .await?;
+    let signed_out = sqlx::query_scalar(
+        "SELECT device_key FROM signed_out_devices JOIN home_accounts USING (identity_key)
+         WHERE name = $1",
+    )
+    .bind(&name)
+    .fetch_all(&app.pool)
+    .await?;
+    Ok(Json(AccountDevices {
+        signed_in: encoded(signed_in),
+        removed: encoded(removed),
+        signed_out: encoded(signed_out),
+    }))
+}
+
+/// Where an account's home is, by its document of this version.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Move {
+    pub address: String,
+    pub version: u64,
+}
+
+/// `PUT /v1/account/move`: the person moves their account to `address`, or
+/// keeps it here, as a device signed in to it says. The account's other
+/// devices take another address only once this is said.
+pub async fn move_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Move>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let address = address::Address::parse(&body.address).map_err(|_| Failure::malformed())?;
+    let version = i64::try_from(body.version).map_err(|_| Failure::malformed())?;
+    announce(&app.pool, &name, &address, version).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Keeps that the account `name` is at `address`, by a document of
+/// `version`, as a device signed in to it says.
+async fn announce(
+    db: impl sqlx::PgExecutor<'_>,
+    name: &str,
+    address: &address::Address,
+    version: i64,
+) -> Result<(), ServerError> {
+    sqlx::query(
+        "INSERT INTO announced_moves (identity_key, address, version)
+         SELECT identity_key, $2, $3 FROM home_accounts WHERE name = $1
+         ON CONFLICT (identity_key) DO UPDATE
+           SET address = excluded.address, version = excluded.version",
+    )
+    .bind(name)
+    .bind(address.to_string())
+    .bind(version)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// What devices signed in to an account said of it here.
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
+pub struct AccountWord {
+    /// Whether one of them removed the device asked about.
+    pub removed: bool,
+    /// Where the person moved the account, or kept it.
+    pub moved_to: Option<String>,
+    /// The version of the document that did: an older word than a device's
+    /// own document says nothing of what came after.
+    pub version: Option<i64>,
+}
+
+/// `GET /.well-known/comvoip/word/{identity}/{device}`: what devices signed
+/// in to the account with this identity key said of it and of that device
+/// (both keys unpadded base64url). A document alone doesn't show it: the
+/// identity key signs any. Any site may read it.
+pub async fn account_word(
+    State(app): State<Arc<App>>,
+    Path((identity, device)): Path<(String, String)>,
+) -> Result<Json<AccountWord>, Failure> {
+    let (identity, device) = (decode_b64(&identity)?, decode_b64(&device)?);
+    let (removed, moved_to, version) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM removed_devices WHERE identity_key = $1 AND device_key = $2),
+                m.address, m.version
+         FROM (SELECT 1) one LEFT JOIN announced_moves m ON m.identity_key = $1",
+    )
+    .bind(identity)
+    .bind(device)
+    .fetch_one(&app.pool)
+    .await?;
+    Ok(Json(AccountWord {
+        removed,
+        moved_to,
+        version,
+    }))
+}
+
 pub async fn sign_out(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -2505,6 +2781,11 @@ pub async fn identity_put(
     .bind(document.recovery.sign_key.as_bytes().as_slice())
     .execute(&mut *tx)
     .await?;
+    crate::identity::forget_other_move(&mut *tx, &document).await?;
+    if document.address.to_string() == own {
+        // Its devices that followed it elsewhere come back on this word.
+        announce(&mut *tx, &name, &document.address, document.version as i64).await?;
+    }
     // A removal ends the removed devices' sessions here, and every other
     // session that names no device the document lists (none, or one
     // being linked or signing in), since any of them could have come
@@ -2515,12 +2796,12 @@ pub async fn identity_put(
         .difference(&current.revoked)
         .map(|k| k.to_vec())
         .collect();
+    let listed: Vec<Vec<u8>> = document
+        .devices
+        .iter()
+        .map(|d| d.device_key.to_vec())
+        .collect();
     if !revoked.is_empty() {
-        let listed: Vec<Vec<u8>> = document
-            .devices
-            .iter()
-            .map(|d| d.device_key.to_vec())
-            .collect();
         sqlx::query(
             "DELETE FROM account_sessions
              WHERE name = $1
@@ -2531,6 +2812,15 @@ pub async fn identity_put(
         .bind(&revoked)
         .bind(bearer_hash(&headers)?)
         .bind(&listed)
+        .execute(&mut *tx)
+        .await?;
+        // A device signed in to the account left these out.
+        sqlx::query(
+            "INSERT INTO signed_out_devices (identity_key, device_key)
+             SELECT $1, unnest($2::bytea[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(document.identity_key.as_bytes().as_slice())
+        .bind(&revoked)
         .execute(&mut *tx)
         .await?;
         // A removed device's shares go, so neither it nor a copy of what

@@ -215,9 +215,10 @@ pub async fn redeem(
             .map_err(|_| forged("a ticket its issuer's key didn't sign"))?;
     }
     // 6. Not removed since, by a newer document known here.
-    let (document, _) = crate::identity::accept_document(&app.pool, &app.events, document, known)
-        .await
-        .map_err(|_| forged("an identity document that doesn't verify"))?;
+    let (document, _) =
+        crate::identity::accept_document(&app.pool, &app.events, document, known, None)
+            .await
+            .map_err(|_| forged("an identity document that doesn't verify"))?;
     if document.identity_key != identity || document.device(&device).is_err() {
         return Err(forged("a device its identity's document doesn't list"));
     }

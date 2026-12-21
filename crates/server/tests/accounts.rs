@@ -2697,40 +2697,46 @@ async fn a_member_makes_this_server_its_home_by_proof_of_membership() {
 /// its document lists.
 #[tokio::test]
 async fn an_account_s_first_session_names_the_listed_device_that_made_it() {
-    let alice = Person::new();
-    let server = community_with(&alice).await;
-    let http = Http::new(&server);
-    let current = alice.document(1, vec![]);
     let phone = SigningKey::generate();
-    let next = document_listing(
-        &alice,
-        &format!("alice@{DOMAIN}"),
-        2,
-        &[phone.public()],
-        &alice.recovery,
-    );
-    let make = |device: &SigningKey| {
-        let mut account = moved_account(&next, "keys/vault");
-        account["device_key"] = json!(B64.encode(device.public().as_bytes()));
-        password_register_with(
-            &http,
-            "alice",
-            "pw",
-            move_proof(&alice, &current, "alice", now()),
-            account,
-        )
-    };
+    let tablet = SigningKey::generate();
+    // Apps that don't say which device it is have just added it, as the last.
+    for (says, named) in [(Some(&phone), &phone), (None, &tablet)] {
+        let alice = Person::new();
+        let server = community_with(&alice).await;
+        let http = Http::new(&server);
+        let current = alice.document(1, vec![]);
+        let next = document_listing(
+            &alice,
+            &format!("alice@{DOMAIN}"),
+            2,
+            &[phone.public(), tablet.public()],
+            &alice.recovery,
+        );
+        let make = |device: Option<&SigningKey>| {
+            let mut account = moved_account(&next, "keys/vault");
+            if let Some(device) = device {
+                account["device_key"] = json!(B64.encode(device.public().as_bytes()));
+            }
+            password_register_with(
+                &http,
+                "alice",
+                "pw",
+                move_proof(&alice, &current, "alice", now()),
+                account,
+            )
+        };
 
-    let unlisted = make(&SigningKey::generate()).await;
-    assert_eq!(unlisted.status, 400, "{unlisted:?}");
-    let made = make(&phone).await;
-    assert_eq!(made.status, 200, "{made:?}");
-    let named: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE name = 'alice'")
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
-    assert_eq!(named, Some(phone.public().to_vec()));
+        let unlisted = make(Some(&SigningKey::generate())).await;
+        assert_eq!(unlisted.status, 400, "{unlisted:?}");
+        let made = make(says).await;
+        assert_eq!(made.status, 200, "{made:?}");
+        let session: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE name = 'alice'")
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        assert_eq!(session, Some(named.public().to_vec()));
+    }
 }
 
 #[tokio::test]
@@ -3089,6 +3095,459 @@ async fn an_account_answers_only_to_the_recovery_key_its_own_document_names() {
     );
     let (_, signed_in) = Client::login_with(&server, &alice, away).await;
     signed_in.unwrap();
+}
+
+#[tokio::test]
+async fn an_account_takes_a_new_address_only_from_a_device_signed_in_to_it() {
+    let (server, _owner, _client) = founded_with_invite(b"welcome", 0).await;
+    let http = Http::new(&server);
+    let alice = Person::new();
+    let here = format!("alice@{DOMAIN}");
+    let made = password_register(&http, "alice", "pw", &alice, invite_admission(b"welcome")).await;
+    assert_eq!(made.status, 200, "{made:?}");
+    let (mut laptop, _) = Client::login_with(&server, &alice, alice.document_at(&here, 1)).await;
+    let entry = laptop
+        .entry(&alice.identity, join(&alice, b"welcome"))
+        .await;
+    laptop.submit(entry).await.unwrap();
+    // What the server serves as the account's address, and the version.
+    let served = async || {
+        let d = served_document(&http, "alice").await;
+        (d.address.to_string(), d.version)
+    };
+    let naming = |address: &str, version: u64, more: &[PublicKey]| {
+        document_listing(&alice, address, version, more, &alice.recovery)
+    };
+
+    // The identity key without any way in: a device it certifies itself.
+    let other = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&alice.recovery.to_display()).unwrap(),
+    };
+    let theirs = other.device.public();
+    let elsewhere = "alice@elsewhere.example";
+    let sign_in = async |document: pb::Signed| {
+        let (client, signed_in) = Client::login_with(&server, &other, document).await;
+        // It gets in as a device of the identity: only the address is kept.
+        signed_in.unwrap();
+        client
+    };
+    sign_in(naming(elsewhere, 2, &[theirs])).await;
+    assert_eq!(served().await, (here.clone(), 1));
+    // Nor once the stored document lists that device, at a sign-in or after.
+    let mut client = sign_in(naming(&here, 3, &[theirs])).await;
+    assert_eq!(served().await, (here.clone(), 3));
+    let publish = |document: pb::Signed| {
+        Request::PublishIdentity(pb::PublishIdentity {
+            identity_document: Some(document),
+        })
+    };
+    client
+        .request(publish(naming(elsewhere, 4, &[theirs])))
+        .await
+        .unwrap();
+    sign_in(naming(elsewhere, 5, &[theirs])).await;
+    assert_eq!(served().await, (here.clone(), 3));
+
+    // The account's own laptop tells of a move, but not of another name here.
+    laptop
+        .request(publish(naming(&format!("anna@{DOMAIN}"), 6, &[])))
+        .await
+        .unwrap();
+    assert_eq!(served().await, (here.clone(), 3));
+    laptop
+        .request(publish(naming(elsewhere, 7, &[])))
+        .await
+        .unwrap();
+    assert_eq!(served().await, (elsewhere.into(), 7));
+    // What it named stays, whoever else names another.
+    sign_in(naming("alice@third.example", 8, &[theirs])).await;
+    assert_eq!(served().await, (elsewhere.into(), 7));
+}
+
+#[tokio::test]
+async fn a_device_whose_sign_in_ended_or_that_was_removed_gives_no_new_address() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let here = format!("owner@{DOMAIN}");
+    let away = |version| {
+        document_listing(
+            &owner,
+            "owner@elsewhere.example",
+            version,
+            &[],
+            &owner.recovery,
+        )
+    };
+    // The session ends in `left` days, and was made `age` days ago.
+    let set = async |left: i32, age: i32| {
+        sqlx::query(
+            "UPDATE account_sessions SET expires_at = now() + make_interval(days => $1),
+                    created_at = now() - make_interval(days => $2)",
+        )
+        .bind(left)
+        .bind(age)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    };
+    let sign_in = async |document: pb::Signed| {
+        let (_, signed_in) = Client::login_with(&server, &owner, document).await;
+        signed_in.unwrap();
+        served_document(&http, "owner").await.address.to_string()
+    };
+
+    set(-1, 31).await;
+    assert_eq!(sign_in(away(2)).await, here);
+    set(1, 91).await;
+    assert_eq!(sign_in(away(3)).await, here);
+    set(1, 1).await;
+
+    // Removed by a document another device brought: its session is left,
+    // and it lists itself again.
+    let laptop = Person {
+        identity: SigningKey::from_seed(&owner.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&owner.recovery.to_display()).unwrap(),
+    };
+    let removal = sign_document(
+        &laptop.identity,
+        &DocumentContent {
+            recovery: laptop.recovery.public(),
+            address: Address::parse(&here).unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![issue_device_certificate(
+                &laptop.identity,
+                laptop.device.public(),
+                "Laptop",
+                1,
+            )],
+            revoked: vec![owner.device.public()],
+            version: 4,
+        },
+    );
+    let (_, signed_in) = Client::login_with(&server, &laptop, removal).await;
+    signed_in.unwrap();
+    assert_eq!(sign_in(away(5)).await, here);
+}
+
+/// What devices signed in to the account of `person` said of it, and of
+/// `device`.
+async fn word(
+    http: &Http,
+    person: &Person,
+    device: &PublicKey,
+) -> comvoip_server::account::AccountWord {
+    let said = http
+        .client
+        .get(format!(
+            "{}/.well-known/comvoip/word/{}/{}",
+            http.base,
+            B64.encode(person.id().to_vec()),
+            B64.encode(device.to_vec()),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(said.headers()["access-control-allow-origin"], "*");
+    said.json().await.unwrap()
+}
+
+async fn remove_device(http: &Http, token: &str, device: &PublicKey) -> u16 {
+    let request = http
+        .client
+        .post(format!("{}/v1/account/remove-device", http.base))
+        .bearer_auth(token)
+        .json(&json!({ "device_key": B64.encode(device.to_vec()) }));
+    http.send(request).await.status
+}
+
+/// The version after `document` with these removals.
+fn revoking(person: &Person, document: &pb::Signed, revoked: &[PublicKey]) -> pb::Signed {
+    comvoip_core::identity::next_document(&person.identity, document, |c| {
+        c.revoked = revoked.to_vec()
+    })
+    .unwrap()
+}
+
+/// A device deletes what it kept only where another one signed in to the
+/// account asked for that device to be removed. A document that revokes it
+/// is no such word, whoever stores it.
+#[tokio::test]
+async fn only_the_removal_of_a_device_by_name_from_a_signed_in_one_tells_it_to_delete() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap();
+    let here = format!("owner@{DOMAIN}");
+    let key = || SigningKey::generate().public();
+    let (phone, tablet, lost) = (key(), key(), key());
+    let listing = |version, devices: &[PublicKey]| {
+        document_listing(&owner, &here, version, devices, &owner.recovery)
+    };
+    assert_eq!(
+        put_identity(&http, token, &listing(2, &[phone, tablet, lost]))
+            .await
+            .status,
+        204
+    );
+    // At the gateway, as anyone with the identity key can; then by the
+    // account's session, as taking a change back does.
+    let left_out = revoking(&owner, &listing(2, &[]), &[phone]);
+    let (_, signed_in) = Client::login_with(&server, &owner, left_out.clone()).await;
+    signed_in.unwrap();
+    assert!(!word(&http, &owner, &phone).await.removed);
+    let both = revoking(&owner, &left_out, &[phone, tablet]);
+    assert_eq!(put_identity(&http, token, &both).await.status, 204);
+    assert!(!word(&http, &owner, &phone).await.removed);
+    assert!(!word(&http, &owner, &tablet).await.removed);
+
+    // The word of a signed-in device, on one the document lists no more.
+    let device = Some(B64.encode(lost.to_vec()));
+    let theirs = token_of(&password_login_naming(&http, "owner", "pw", device).await);
+    let share = http
+        .put_as("/v1/account/device-lock", &theirs, lock_put(1, &[7], None))
+        .await;
+    assert_eq!(share.status, 204, "{:?}", share.body);
+    let devices = async || {
+        let reply = http.get_as("/v1/account/devices", token).await;
+        serde_json::from_value::<comvoip_server::account::AccountDevices>(reply.body).unwrap()
+    };
+    let mut signed_in = vec![
+        B64.encode(owner.device.public().to_vec()),
+        B64.encode(lost.to_vec()),
+    ];
+    signed_in.sort();
+    let mut listed = devices().await.signed_in;
+    listed.sort();
+    assert_eq!(listed, signed_in);
+    // Of the two left out, only the one a signed-in device's document
+    // left out is offered to erase: the gateway's document left the phone
+    // out first.
+    assert_eq!(devices().await.signed_out, [B64.encode(tablet.to_vec())]);
+    assert_eq!(remove_device(&http, &B64.encode([7; 32]), &lost).await, 401);
+    assert_eq!(
+        remove_device(&http, token, &owner.device.public()).await,
+        400
+    );
+    assert!(!word(&http, &owner, &lost).await.removed);
+    assert_eq!(remove_device(&http, token, &lost).await, 204);
+    assert!(word(&http, &owner, &lost).await.removed);
+    assert!(!word(&http, &owner, &phone).await.removed);
+    let now = devices().await;
+    assert_eq!(now.signed_in, [B64.encode(owner.device.public().to_vec())]);
+    assert_eq!(now.removed, [B64.encode(lost.to_vec())]);
+    assert_eq!(http.get_as("/v1/account/me", &theirs).await.status, 401);
+    assert_eq!(lock_open(&http, 1, 7).await.status, 404);
+
+    // A document that lists it again, as one made before may, changes
+    // nothing of that.
+    assert_eq!(
+        put_identity(&http, token, &listing(5, &[lost]))
+            .await
+            .status,
+        204
+    );
+    assert!(word(&http, &owner, &lost).await.removed);
+}
+
+/// The account's devices take another address only on the word of one that
+/// is signed in, the address of this home included.
+#[tokio::test]
+async fn only_a_signed_in_device_says_where_the_account_moved_or_stays() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap();
+    let (here, there) = (format!("owner@{DOMAIN}"), "owner@elsewhere.example");
+    let at =
+        |address: &str, version| document_listing(&owner, address, version, &[], &owner.recovery);
+    let gateway = async |document: pb::Signed| {
+        let (_, signed_in) = Client::login_with(&server, &owner, document).await;
+        signed_in.unwrap();
+    };
+    let said = async || {
+        let word = word(&http, &owner, &owner.device.public()).await;
+        word.moved_to.map(|a| (a, word.version.unwrap()))
+    };
+    let say = async |token: &str, version: u64| {
+        http.put_as(
+            "/v1/account/move",
+            token,
+            json!({ "address": there, "version": version }),
+        )
+        .await
+        .status
+    };
+    // Brought at the gateway, a version with this home's address is no word.
+    gateway(at(&here, 2)).await;
+    assert_eq!(said().await, None);
+    assert_eq!(put_identity(&http, token, &at(&here, 3)).await.status, 204);
+    assert_eq!(said().await, Some((here.clone(), 3)));
+    gateway(at(&here, 9)).await;
+    assert_eq!(said().await, Some((here.clone(), 3)));
+
+    assert_eq!(say(&B64.encode([7; 32]), 10).await, 401);
+    assert_eq!(say(token, 10).await, 204);
+    gateway(at(there, 10)).await;
+    assert_eq!(said().await, Some((there.into(), 10)));
+    // Taken back.
+    assert_eq!(put_identity(&http, token, &at(&here, 11)).await.status, 204);
+    assert_eq!(said().await, Some((here, 11)));
+}
+
+/// A device that was away while the community's log left it out learns
+/// which document did, though its home didn't store that one.
+#[tokio::test]
+async fn a_refused_device_is_shown_the_document_that_leaves_it_out() {
+    let (server, _owner, _client) = founded_with_invite(b"welcome", 0).await;
+    let http = Http::new(&server);
+    let alice = Person::new();
+    let here = format!("alice@{DOMAIN}");
+    password_register(&http, "alice", "pw", &alice, invite_admission(b"welcome")).await;
+    let other = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&alice.recovery.to_display()).unwrap(),
+    };
+    let listing = document_listing(&alice, &here, 2, &[other.device.public()], &alice.recovery);
+    let (mut client, _) = Client::login_with(&server, &other, listing.clone()).await;
+    let joined = Change::Join(pb::Join {
+        invite_code: b"welcome".to_vec(),
+        identity_document: Some(listing.clone()),
+        ..Default::default()
+    });
+    let entry = client.entry(&alice.identity, joined).await;
+    client.submit(entry).await.unwrap();
+    let away = comvoip_core::identity::next_document(&alice.identity, &listing, |c| {
+        c.address = Address::parse("alice@elsewhere.example").unwrap();
+        c.revoked.push(alice.device.public());
+    })
+    .unwrap();
+    let update = Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(away.clone()),
+    });
+    let entry = client.entry(&alice.identity, update).await;
+    client.submit(entry).await.unwrap();
+
+    let (_, refused) = Client::login_with(&server, &alice, listing).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::DeviceRevoked);
+    assert_eq!(refused.newest_document, Some(away));
+    assert_eq!(served_document(&http, "alice").await.version, 2);
+}
+
+/// Alice's account came here by a move: its document lists the device of
+/// her old home first, then the one that moved it. Then she moves on, and
+/// this server is told as apps up to 0.6.2 tell it: that device signs in
+/// to the gateway with the moved document.
+#[tokio::test]
+async fn an_account_that_moved_here_is_followed_when_it_moves_on() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let mover = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&alice.recovery.to_display()).unwrap(),
+    };
+    let here = format!("alice@{DOMAIN}");
+    let phone = [mover.device.public()];
+    let made = password_register_with(
+        &http,
+        "alice",
+        "pw",
+        move_proof(&alice, &alice.document(1, vec![]), "alice", now()),
+        moved_account(
+            &document_listing(&alice, &here, 2, &phone, &alice.recovery),
+            "keys/vault",
+        ),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{made:?}");
+    let token = made.body["token"].as_str().unwrap();
+    let move_on = async |address: &str, version| {
+        let away = document_listing(&alice, address, version, &phone, &alice.recovery);
+        let (_, signed_in) = Client::login_with(&server, &mover, away).await;
+        signed_in.unwrap();
+        served_document(&http, "alice").await.address.to_string()
+    };
+    let first = "alice@elsewhere.example";
+    assert_eq!(move_on(first, 3).await, first);
+
+    // A session made here by 0.6.2 names the other device, until its own
+    // says which it is; one the account doesn't list is no answer.
+    sqlx::query("UPDATE account_sessions SET device_key = $1 WHERE name = 'alice'")
+        .bind(alice.device.public().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let second = "alice@third.example";
+    assert_eq!(move_on(second, 4).await, first);
+    let name_device = async |device: PublicKey| {
+        let body = json!({ "device_key": B64.encode(device.to_vec()) });
+        http.put_as("/v1/account/session", token, body).await.status
+    };
+    assert_eq!(name_device(SigningKey::generate().public()).await, 400);
+    assert_eq!(move_on(second, 4).await, first);
+    assert_eq!(name_device(phone[0]).await, 204);
+    assert_eq!(move_on(second, 4).await, second);
+}
+
+/// The log here knows Alice, but no document of hers is stored: as after
+/// her community moved here from another server.
+#[tokio::test]
+async fn an_invite_makes_no_account_for_an_identity_with_a_recovery_key_the_log_does_not_know() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let forget = async || {
+        sqlx::query("DELETE FROM identities WHERE identity_key = $1")
+            .bind(alice.id().to_vec())
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    };
+    forget().await;
+    let other = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::generate(),
+    };
+    let address = format!("alice@{DOMAIN}");
+    let sign_up = async |document: pb::Signed| {
+        password_register_with(
+            &http,
+            "alice",
+            "pw",
+            invite_admission(b"welcome"),
+            moved_account(&document, "keys/vault"),
+        )
+        .await
+    };
+    let refused = sign_up(document_listing(&other, &address, 9, &[], &other.recovery)).await;
+    assert_ne!(refused.status, 200, "{refused:?}");
+    // One older than the log's is no account's document either.
+    let stale = sign_up(document_listing(&alice, &address, 1, &[], &alice.recovery)).await;
+    assert_eq!(
+        (stale.status, stale.code()),
+        (400, "MALFORMED"),
+        "{stale:?}"
+    );
+    let stored: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identities WHERE identity_key = $1)")
+            .bind(alice.id().to_vec())
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert!(!stored);
+    let made = sign_up(document_listing(&alice, &address, 2, &[], &alice.recovery)).await;
+    assert_eq!(made.status, 200, "{made:?}");
 }
 
 async fn move_back_after_a_key_change(name: &str, changes: usize) {

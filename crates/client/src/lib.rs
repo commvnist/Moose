@@ -4752,6 +4752,10 @@ impl Engine {
             Pending::WebhookPosts => self.asking_posts = false,
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
                 self.fetching_entries = false;
+                // What leaves it out, for the app to look into.
+                if let Some(document) = e.newest_document {
+                    self.offer_document(document);
+                }
                 self.events.push(Event::DeviceRevoked);
                 self.fail(None, e.message);
             }
@@ -6054,9 +6058,13 @@ impl Engine {
         let Some(Change::UpdateIdentity(u)) = &entry.change else {
             return;
         };
-        let Some(document) = u.document.clone() else {
-            return;
-        };
+        if let Some(document) = u.document.clone() {
+            self.offer_document(document);
+        }
+    }
+
+    /// [`Self::offer_logged_document`], for a document from anywhere.
+    fn offer_document(&mut self, document: Signed) {
         let Ok(d) = comvoip_core::identity::verify_document(&document) else {
             return;
         };

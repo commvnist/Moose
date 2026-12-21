@@ -74,7 +74,7 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
           onCancel={onClose}
         />
       </div>
-      {saving && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} onClose={() => setSaving(false)} />}
+      {saving && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} until={screen.recoveryUntil} onClose={() => setSaving(false)} />}
     </Dialog>
   );
 }

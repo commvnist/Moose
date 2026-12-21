@@ -58,6 +58,38 @@ doesn't exist.
   member's allowance for copies there.** The app also gets a file from the
   conversation it belongs to now, even when another one lists the same
   file.
+- **Moving your account to another server takes a device that is signed in
+  to it.** If your app hears of a move that your server has no word of from
+  such a device, it asks "Did you move your account?" and changes nothing
+  until you answer. If it wasn't you, it keeps your account and its devices
+  as they were and offers to change your keys. After a move made with version
+  0.6, your other devices ask too.
+- **A device deletes what it kept only when you remove it with "Remove".**
+  Removed that way on another device, it deletes everything once it
+  reaches your server. Anything else that takes it off your account only
+  signs it out: it keeps its messages and asks "Did you remove this device
+  from your account?". Settings lists a device that one of your devices
+  signed out this way as "Signed out. It may still hold messages." with
+  "Erase it", which asks first.
+  - **Removing a device with version 0.6 of the app no longer wipes a
+    device on this version: it signs it out instead.** It keeps what it
+    has and asks, and whoever holds it answers. Erase it from a device on
+    this version. A device locked with a PIN and remote wipe still shuts:
+    the removal drops its share on your server. Reloading a page left
+    open on version 0.6 gets this version.
+  - The same holds for a removal made before your server was updated, and
+    with version 0.6 on your server a removed device asks instead of
+    deleting. A device that still runs version 0.6 deletes what it kept
+    as before.
+- **New keys delete what your other devices kept only when you changed them
+  while signed in.** If a device hears of new keys that your server has no
+  word of, it keeps everything and asks "Did you change your account's
+  keys?".
+- **If your account was moved without you,** "Your account moved" now has
+  "I didn't move it", which brings it back, with its name and every device
+  signed in to it. A device whose sign-in had ended is signed out, keeps its
+  messages, and asks: answering "I didn't remove it" there brings it back.
+- **Accounts are better protected when someone signs up with an invite.**
 
 ### Added
 
@@ -312,6 +344,17 @@ doesn't exist.
   stay listed once closed, with who closed them.
 - **Names that look like another member's show their address,** also when
   they imitate it with letters of another alphabet.
+- **Your recovery key opens what your server keeps for you.** The app stores
+  what it needs for that at your server, sealed so that only the key opens
+  it, at each start. "Check…" beside "Recovery key" in Settings tries the key
+  you saved. Getting back in with the recovery key alone comes in a later
+  version. Open this version once on a device that is signed in, so that it
+  will work for you.
+- **A recovery key you haven't saved stays for 30 days,** not 7, and the
+  banner says until when. Until you say you saved it, anyone using that
+  device can see it.
+- **If someone may have seen your recovery key, change your keys too,** after
+  making a new one: the old one opens older copies of what your server keeps.
 
 ### Fixed
 
@@ -483,6 +526,12 @@ doesn't exist.
 - **A locked device that can't be opened no longer tells you to erase it.** It
   may hold the only copy of your account. The app first asks your server
   whether it has the account, and offers erasing only then.
+- **A new recovery key keeps its power over every community.** Once you
+  replaced your recovery key, "Change keys" stopped with "That isn't your
+  recovery key." if you had joined a community on another server before. It
+  now works, and locks a lost device out there too. If you replaced the key
+  with 0.6.2 or older, the change goes through everywhere else, and Settings
+  names the communities to leave and join again.
 
 ### Upgrade and operation notes
 

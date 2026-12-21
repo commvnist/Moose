@@ -132,9 +132,6 @@ struct Double {
     call_commits: usize,
     /// Reads of call commits the device sent to the server.
     call_syncs: usize,
-    /// Channel key packages the device published on their own, outside an
-    /// entry.
-    publishes: usize,
     /// Entries the device submitted.
     submits: usize,
     /// Requests for this channel's commits never reach the server, so the
@@ -510,7 +507,6 @@ impl Peer {
                         .unwrap();
                     continue;
                 }
-                Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
                 Some(Request::ClaimCommit(_)) => {
                     self.double.leases_asked += 1;
@@ -1463,32 +1459,28 @@ async fn a_new_device_another_device_listed_first_still_publishes_its_keys() {
     assert_eq!(phone.double.hide_from, None);
 
     // The phone drops its own entry and publishes its key packages alone,
-    // so members can add it.
+    // so members can add it: asked for until the server has stored them.
+    let mut admin = Client::login(&server, &owner).await.0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while phone.double.publishes == 0 {
+    loop {
+        let claimed = admin
+            .request(Request::ClaimKeyPackage(pb::ClaimKeyPackage {
+                device_key: phone_key.public().to_vec(),
+                call: false,
+            }))
+            .await;
+        if matches!(claimed, Ok(Reply::KeyPackage(_))) {
+            break;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the phone never published its key packages"
+            "the phone never published its key packages: {claimed:?}"
         );
         alongside(
             &mut owner_peer,
             alongside(&mut laptop, phone.run_for(Duration::from_millis(200))),
         )
         .await;
-    }
-    // Sent is not yet stored.
-    let mut admin = Client::login(&server, &owner).await.0;
-    loop {
-        let claim = pb::ClaimKeyPackage {
-            device_key: phone_key.public().to_vec(),
-            call: false,
-        };
-        let claimed = admin.request(Request::ClaimKeyPackage(claim)).await;
-        if matches!(claimed, Ok(Reply::KeyPackage(_))) {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{claimed:?}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
         !phone

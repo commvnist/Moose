@@ -1152,10 +1152,14 @@ async fn a_ticket_the_hub_signed_for_one_of_vias_users_needs_that_devices_own_si
     .await;
     assert_eq!(status, 200, "{answer}");
     // Once removed, with a document this server has, Bob's device gets
-    // nothing by the one that still lists it.
+    // nothing by the one that still lists it. The document keeps his
+    // address: this server, his home, takes another only from a device
+    // signed in to his account.
     let (pool, events) = (&f.via.pool, &f.via.app.events);
-    let removed = f.bob.document(9, vec![f.bob.device.public()]);
-    comvoip_server::identity::accept_document(pool, events, &removed, None)
+    let removed = f
+        .bob
+        .document_with(&format!("bob@{VIA}"), 9, vec![f.bob.device.public()]);
+    comvoip_server::identity::accept_document(pool, events, &removed, None, None)
         .await
         .unwrap();
     let for_bob = ticket_signed_by(

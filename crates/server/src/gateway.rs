@@ -1939,9 +1939,7 @@ async fn handle(
             let Some(known) = community.member_identity(&session.identity).await else {
                 return to.error(id, &ApiError::not_a_member(), "publish by non-member");
             };
-            match identity::publish(&app.pool, &app.events, &session.identity, &document, known)
-                .await
-            {
+            match identity::publish(&app.pool, &app.events, session, &document, known).await {
                 Ok(Some(newest)) => {
                     let event = pb::event::Event::IdentityUpdated(newest);
                     announce_where_member(app, session.identity, event).await;

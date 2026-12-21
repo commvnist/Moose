@@ -80,7 +80,7 @@ import { ProfileDetails, useProfile } from "./profiles";
 import { channelPlace } from "./levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
 import { FriendSetting } from "./Befriend";
-import { LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
+import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
 import { SetupCard } from "./Setup";
@@ -1652,6 +1652,8 @@ function OutOfCommunity({
   return (
     <Centered>
       <Logo />
+      {/* Keys or a move this device heard of may be why. */}
+      <MoveNotices home={screen.home} />
       <h1>{title}</h1>
       <p className="muted">{about[tab.out!]}</p>
       <Told notice={screen.notice} />
@@ -1793,7 +1795,8 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       {/* Each server its own: a lost connection is one that server had. */}
       <ConnectionBanner key={screen.host} connection={screen.connection} />
-      {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+      {screen.renamed && <RenamedBanner {...screen.renamed} />}
+      <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
     </>
   );
@@ -2257,7 +2260,9 @@ function BackButton({ label, onClick }: { label: string; onClick: () => void }) 
 
 function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
   const me = screen.view ? members.get(screen.view.me) : undefined;
-  return me ? <Account name={label(me)} address={me.address} /> : null;
+  // The address this device goes by: a log can name another, which the
+  // person is asked about first.
+  return me ? <Account name={label(me)} address={screen.home?.address ?? me.address} /> : null;
 }
 
 /// A member's picture, status line and description, atop their card.
@@ -2571,16 +2576,183 @@ function ConnectionBanner({ connection }: { connection: Screen["connection"] }) 
   );
 }
 
-/// On a device whose account moved to another server: it keeps nothing
-/// new here, and signing in at the new home goes on with the account.
-function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
+/// Whoever didn't move it can take it back.
+function MovedBanner({ moved, onRefuse }: { moved: NonNullable<HomeScreen["moved"]>; onRefuse: () => void }) {
+  const here = serverName(location.host);
   return (
     <div className="banner" role="region" aria-label="Your account moved">
-      <p>Your account moved to {moved.address}. Sign in there to keep using it on this device.</p>
+      <p>
+        Your account moved to {moved.address}. Sign in there to go on with it: here it only shows what this device has,
+        and sends nothing to {here}.
+        {moved.untold &&
+          " That server doesn't know, because this device's sign-in there has ended. It still gives people your old address, so tell them the new one."}
+      </p>
       <div className="row">
-        <button onClick={() => location.assign(originOf(moved.host))}>
-          Sign in at {moved.address.slice(moved.address.lastIndexOf("@") + 1)}
+        <button onClick={() => location.assign(originOf(moved.host))}>Sign in there</button>
+        <button onClick={onRefuse}>I didn't move it</button>
+      </div>
+    </div>
+  );
+}
+
+/// A move no signed-in device told this device's home of, so whoever holds
+/// a copy of the account's key could have made it up. `followed`: an app up
+/// to 0.6.2 took it all the same.
+function HeardMoveBanner({ address, followed, onRefuse }: { address: string; followed?: boolean; onRefuse: () => void }) {
+  return (
+    <div className="banner" role="region" aria-label="Did you move your account?">
+      <p>
+        <strong>Did you move your account to {address}?</strong> Your server has no word of it from you.{" "}
+        {followed ? "Until you answer, this device sends nothing there." : "Nothing has changed on this device."} If it
+        wasn't you, someone else has your account's keys.
+      </p>
+      <div className="row">
+        <button onClick={() => client.request({ op: "followMove" })}>I moved it</button>
+        <button onClick={onRefuse}>I didn't move it</button>
+      </div>
+    </div>
+  );
+}
+
+/// A removal of this device that its home has no word of.
+function HeardRemovalBanner({ address, onRefuse }: { address: string | null; onRefuse: () => void }) {
+  async function erase() {
+    const yes = await ask({
+      title: "Delete your account from this device?",
+      about: "This device is signed out, and everything it kept is deleted.",
+      act: "Delete",
+    });
+    if (yes) await client.request({ op: "followMove" });
+  }
+  return (
+    <div className="banner" role="region" aria-label="Did you remove this device?">
+      <p>
+        <strong>Did you remove this device from your account{address && ` and move the account to ${address}`}?</strong>{" "}
+        Your server has no word of it from you. Nothing was deleted here. If it wasn't you, someone else has your
+        account's keys.
+      </p>
+      <div className="row">
+        <button onClick={() => void erase()}>I removed it</button>
+        <button onClick={onRefuse}>I didn't remove it</button>
+      </div>
+    </div>
+  );
+}
+
+/// New keys that a log holds, signed with the recovery key, and that no
+/// home has from a signed-in device.
+function HeardKeysBanner() {
+  const [notMe, setNotMe] = useState(false);
+  async function erase() {
+    const yes = await ask({
+      title: "Delete your account from this device?",
+      about: "This device is signed out, and everything it kept is deleted.",
+      act: "Delete",
+    });
+    if (yes) await client.request({ op: "followKeys" });
+  }
+  return (
+    <div className="banner" role="region" aria-label="Did you change your keys?">
+      <p>
+        <strong>Did you change your account's keys?</strong> Something signed with your recovery key says so, but your
+        server, {serverName(location.host)}, has no word of it from you. Nothing was deleted here.
+      </p>
+      {notMe && (
+        <p role="status">
+          Then someone else has your recovery key. Keep this device as it is: make a new recovery key, then change your
+          keys.
+        </p>
+      )}
+      <div className="row">
+        <button onClick={() => setNotMe(true)}>I didn't change them</button>
+        <button className="danger" onClick={() => void erase()}>
+          I changed them: delete everything on this device…
         </button>
+      </div>
+    </div>
+  );
+}
+
+/// What this device knows of a change to the account that its person may
+/// not have made, and the way back, which stays open once there is nothing
+/// left to say.
+function MoveNotices({ home }: { home: HomeScreen | null }) {
+  const [refusing, setRefusing] = useState(false);
+  const refuse = () => setRefusing(true);
+  const { moved, heardMove: heard } = home ?? {};
+  return (
+    <>
+      {moved && !moved.unsure && <MovedBanner moved={moved} onRefuse={refuse} />}
+      {moved?.unsure && <HeardMoveBanner address={moved.address} followed onRefuse={refuse} />}
+      {heard?.removed && <HeardRemovalBanner address={heard.address} onRefuse={refuse} />}
+      {heard && !heard.removed && heard.address && <HeardMoveBanner address={heard.address} onRefuse={refuse} />}
+      {home?.heardKeys && <HeardKeysBanner />}
+      {refusing && <RefuseMove onClose={() => setRefusing(false)} />}
+    </>
+  );
+}
+
+/// Takes the account back from a move its person didn't make, then offers
+/// new keys, without which whoever made it can do it again.
+function RefuseMove({ onClose }: { onClose: () => void }) {
+  const [stage, setStage] = useState<"ask" | "working" | "kept" | "keys">("ask");
+  const [error, setError] = useState<string | null>(null);
+  async function keep() {
+    setStage("working");
+    setError(null);
+    try {
+      await client.request({ op: "refuseMove" });
+      setStage("kept");
+    } catch (e) {
+      setError((e as Error).message);
+      setStage("ask");
+    }
+  }
+  if (stage === "keys") return <ChangeKeys onClose={onClose} />;
+  if (stage === "kept") {
+    return (
+      <Dialog key="kept" title="Your account stays" onClose={onClose}>
+        <div className="stack">
+          <p role="status">
+            People find you at the address you had, and every device signed in to your account is on it. One that isn't
+            keeps its messages, and asks. Now change your keys: until you do, whoever has a copy of them can do this again
+            and act as you.
+          </p>
+          <FormEnd action="Change keys…" onAction={() => setStage("keys")} cancel="Later" onCancel={onClose} />
+        </div>
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog key="ask" title="Keep your account here" onClose={onClose}>
+      <div className="stack">
+        <p>
+          Your account keeps the address and the devices it had. If you did make the change yourself, close this
+          instead.
+        </p>
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd
+          action="Keep it here"
+          busy={stage === "working" && "Keeping it…"}
+          onAction={() => void keep()}
+          onCancel={onClose}
+        />
+      </div>
+    </Dialog>
+  );
+}
+
+/// After a move to a server where the account's name was taken: the name
+/// it has there, which the person types to sign in.
+function RenamedBanner({ from, address }: { from: string; address: string }) {
+  return (
+    <div className="banner" role="region" aria-label="Your new name">
+      <p>
+        Your address is now <strong>{address}</strong>. Someone here already has the name “{from}”: perhaps you, with an
+        account from before. Sign in with the new name from now on.
+      </p>
+      <div className="row">
+        <button onClick={() => client.request({ op: "renamedRead" })}>Got it</button>
       </div>
     </div>
   );
@@ -3664,7 +3836,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
     <>
       {/* Without its messages yet, its page says so itself. */}
       {open?.view?.community && <ConnectionBanner key={open.key} connection={open.connection} />}
-      {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+      {screen.renamed && <RenamedBanner {...screen.renamed} />}
+      <MoveNotices home={screen.home} />
       <AccountBanner screen={screen} />
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />

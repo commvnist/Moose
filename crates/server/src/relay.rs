@@ -367,7 +367,8 @@ async fn relayed(
         ));
     }
     let known = service.member_identity(&claimed.identity_key).await;
-    let (newest, _) = identity::accept_document(&app.pool, &app.events, &presented, known).await?;
+    let (newest, _) =
+        identity::accept_document(&app.pool, &app.events, &presented, known, None).await?;
     if newest.device(&device).is_err() {
         return Err(Failure::new(
             StatusCode::UNAUTHORIZED,

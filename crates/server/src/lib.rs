@@ -507,6 +507,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/me", get(account::me))
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
+        .route("/v1/account/session", put(account::session_put))
+        .route("/v1/account/move", put(account::move_put))
+        .route("/v1/account/devices", get(account::devices))
+        .route("/v1/account/remove-device", post(account::remove_device))
         .route("/v1/account/rotate/start", post(account::rotate_start))
         .route(
             "/v1/account/rotate/finish",
@@ -545,6 +549,10 @@ pub fn router(app: Arc<App>) -> Router {
             "/.well-known/comvoip/rotation/{key}",
             get(account::rotation_statement)
                 .layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/.well-known/comvoip/word/{identity}/{device}",
+            get(account::account_word).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
             "/v1/account/profile",

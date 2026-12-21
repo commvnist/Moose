@@ -3,6 +3,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { calls, useCall } from "./calls/live";
+import { date } from "./dates";
 import { CopyIcon } from "./icons";
 import type { Screen } from "./protocol";
 import { client } from "./session";
@@ -95,14 +96,14 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
       </p>
       <p className="muted">{WORDS[step].about}</p>
       <FormEnd quiet action={WORDS[step].open} onAction={() => (step === "invite" ? onInvite?.() : setOpen(step))} cancel="Later" onCancel={later} />
-      {open === "recovery" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} onClose={() => setOpen(null)} />}
+      {open === "recovery" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} until={screen.recoveryUntil} onClose={() => setOpen(null)} />}
       {open === "call" && voice && <CallCheck host={screen.host} voice={voice} onClose={() => setOpen(null)} />}
     </section>
   );
 }
 
 /// The recovery key, to be kept elsewhere; this device forgets it then.
-export function SaveRecoveryKey({ recovery, onClose }: { recovery: string; onClose: () => void }) {
+export function SaveRecoveryKey({ recovery, until, onClose }: { recovery: string; until: number; onClose: () => void }) {
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -122,7 +123,8 @@ export function SaveRecoveryKey({ recovery, onClose }: { recovery: string; onClo
       <div className="stack">
         <p>
           Keep it somewhere safe, like a password manager. With it you can lock out a lost device that someone else may be
-          using. Once you've saved it, this device stops showing it.
+          using. Until you say that you've saved it, anyone using this device can see it here. This device keeps it until{" "}
+          {date(Math.floor(until / 1000))}, and nobody can give your account another one after that.
         </p>
         <code className="recovery-key">{recovery}</code>
         <button

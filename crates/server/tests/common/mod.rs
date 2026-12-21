@@ -255,7 +255,8 @@ impl Person {
         self.document_with(address, version, vec![])
     }
 
-    fn document_with(&self, address: &str, version: u64, revoked: Vec<PublicKey>) -> Signed {
+    /// A document naming `address`, with `revoked` removed.
+    pub fn document_with(&self, address: &str, version: u64, revoked: Vec<PublicKey>) -> Signed {
         sign_document(
             &self.identity,
             &DocumentContent {

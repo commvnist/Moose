@@ -192,10 +192,25 @@ export type Request =
   /// done by or to one person where those are given.
   | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
   | { op: "recoverySaved" }
+  /// The notice that a move gave the account another name was read.
+  | { op: "renamedRead" }
+  /// The person made the change this device heard of: it follows the move,
+  /// or deletes what it kept.
+  | { op: "followMove" }
+  /// They didn't: the account keeps what it had.
+  | { op: "refuseMove" }
+  /// Whether this device can tell its home of a move: false once its
+  /// sign-in there has ended.
+  | { op: "canTellHome" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
   /// one this device made and still shows.
   | { op: "changeRecovery"; recovery: string }
+  /// Brings `vaultLocked` and `stuckIn` up to date with the home.
+  | { op: "refreshRecovery" }
+  /// Opens what the home keeps for the account with the recovery key, and
+  /// brings `stuckIn` up to date.
+  | { op: "checkRecovery"; recovery: string }
   /// Whether this server takes accounts without an invite.
   | { op: "signupOpen" }
   /// Saves this account's profile (shared, sealed, with whoever reads its
@@ -373,6 +388,11 @@ export type Request =
   | { op: "changePassword"; current: string; next: string }
   /// This device's answer to password changes: they were the person's own.
   | { op: "passwordChangeSeen"; ids: number[] }
+  /// A device already off the account is to delete what it kept.
+  | { op: "eraseOther"; device: string }
+  /// The person changed the keys this device heard were changed: it deletes
+  /// what it kept.
+  | { op: "followKeys" }
   /// What a key change must make: a new password when the account has one.
   | { op: "keyChangeNeeds" }
   /// Starts a key change: checks the recovery key and asks the home for
@@ -1018,7 +1038,20 @@ export interface Screen {
   inviteLink: string | null;
   /// Offer the owner who just set the server up a test call.
   callCheck: boolean;
+  /// The recovery key, until it is saved, and when this device drops it
+  /// (Unix milliseconds).
   recovery: string | null;
+  recoveryUntil: number;
+  /// Whether the recovery key opens what the home keeps for the account:
+  /// "unknown" until this device stored it there itself, "signedOut" while
+  /// it can't, its sign-in at the home having lapsed.
+  vaultLocked: "yes" | "unknown" | "signedOut";
+  /// After a move that couldn't keep the account's name: the name it had,
+  /// and its address now.
+  renamed: { from: string; address: string } | null;
+  /// The communities where a key change can't replace this account's
+  /// member key, as far as this device knows.
+  stuckIn: string[];
   /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
@@ -1272,11 +1305,23 @@ export interface HomeScreen {
   /// Where the account moved, when its address names another server than
   /// this device's home: the device stops writing there and shows how to
   /// sign in at the new home.
-  moved: { address: string; host: string } | null;
+  /// Where the account moved. `untold`: its old home, this device's,
+  /// still names the old address and can't be told from here. `unsure`: no
+  /// signed-in device said so, so the person is asked.
+  moved: { address: string; host: string; untold: boolean; unsure: boolean } | null;
   /// The password changes another device made that this one hasn't
   /// answered: the last one's time and device, by the name that device gave
   /// itself (empty: none; null: it isn't on the account's list).
   passwordChanged: { ids: number[]; at: number; device: string | null } | null;
+  /// A change this device heard of and its home has no word of: the person
+  /// is asked. `address`, where it moves the account; `removed`, that it
+  /// takes this device off the account.
+  heardMove: { address: string | null; removed: boolean } | null;
+  /// This device heard that the account's keys were changed, and no home of
+  /// the account has word of it: the person is asked.
+  heardKeys: boolean;
+  /// Devices off the account that nobody told to delete what they kept.
+  signedOut: { device: string; label: string }[];
   notice: string | null;
 }
 
