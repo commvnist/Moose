@@ -2,7 +2,7 @@
 
 A home for your people, kept private.
 
-Moose (formerly ComVOIP) is a self-hostable voice and text chat
+Moose is a self-hostable voice and text chat
 platform in which every message, file and call is end-to-end encrypted:
 the people who run a server can't read or hear what its members say.
 Anyone with a Linux machine and a domain name can run a server with one
@@ -141,7 +141,7 @@ is wrong, and every setting.
 The desktop and Android apps sign in with a password; passkeys are web
 only for now. No signed desktop or Android builds are published yet: build
 them from source as their READMEs describe. Each push that changes the apps
-builds a debug Android APK as the `comvoip-android-debug` artifact of the
+builds a debug Android APK as the `moose-android-debug` artifact of the
 `apps` workflow.
 
 ## Build and test from source
@@ -153,10 +153,10 @@ git clone https://github.com/commvnist/ComVOIP
 cd ComVOIP
 ```
 
-The repository, the server's program, settings and folders, and the names
-inside the protocol keep the old name; what is stored and signed depends
-on many of them. `web/scripts/kept.mjs` lists those and fails the web
-app's check when one changes.
+The names inside the protocol, and those of what is stored and signed,
+can't change without breaking what was made under them.
+`web/scripts/kept.mjs` lists those and fails the web app's check when one
+changes.
 
 You need Rust 1.97 with `rustfmt`, `clippy` and the
 `wasm32-unknown-unknown` target, `wasm-bindgen-cli` at the version

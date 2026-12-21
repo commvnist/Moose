@@ -12,7 +12,7 @@ Each device keeps its account (identity seed, device key, engine state with ever
 
 Signal once shipped: a profile copied from a locked device opens nothing; today it opens everything (reading: by construction, `Store.open` reads the key from the same database).
 
-Non-goals: protecting a running, unlocked app (the key is in the worker's memory, as now); hiding that the browser has a ComVOIP account, or which home it uses; the operating system key stores (record 0001 item 4's plan), which can be added later as one more way to unlock; locking the account on other devices (removal and key changes already do that).
+Non-goals: protecting a running, unlocked app (the key is in the worker's memory, as now); hiding that the browser has a Moose account, or which home it uses; the operating system key stores (record 0001 item 4's plan), which can be added later as one more way to unlock; locking the account on other devices (removal and key changes already do that).
 
 ## Requirements and acceptance criteria
 
@@ -77,7 +77,7 @@ One lock per device, with one or two ways to unlock it: a passkey, a PIN, or bot
 
 ### Stored data (device)
 
-In the `comvoip` database's `kv` store:
+In the `moose` database's `kv` store:
 
 | key | before any lock (today) | once a lock was first turned on |
 |---|---|---|
@@ -155,7 +155,7 @@ Not built. The app runs on its home's site, and its data belongs to that site's 
 - **Spoofing:** anyone can call `open`; it needs the 16-byte `id` (in the profile only) and the right `auth`. Without the profile nothing is learned.
 - **Tampering:** the lock record is in the clear; changing it (another salt, `kind`) only makes unwrapping fail, since `K` is under AES-GCM. Swapping a `device` way into a PIN-locked record needs a wrap under a key the attacker doesn't have.
 - **Repudiation:** no new actions to attribute.
-- **Information disclosure:** a copied profile with remote wipe off: guessing a PIN offline at the Argon2 cost; a passkey's PRF output can't be guessed. With remote wipe on, guesses go through the home's 10-try count. The home learns `SHA-256(auth)` and can guess a PIN offline against it, but holds no copy of the device's data; the home plus a stolen copy is the same as remote wipe off. The plain `lock` record shows that the browser has a locked ComVOIP account, its home's domain, and the way.
+- **Information disclosure:** a copied profile with remote wipe off: guessing a PIN offline at the Argon2 cost; a passkey's PRF output can't be guessed. With remote wipe on, guesses go through the home's 10-try count. The home learns `SHA-256(auth)` and can guess a PIN offline against it, but holds no copy of the device's data; the home plus a stolen copy is the same as remote wipe off. The plain `lock` record shows that the browser has a locked Moose account, its home's domain, and the way.
 - **Denial of service:** someone with the profile can spend the 10 tries and make the data unopenable on purpose; they could equally delete the profile. `open` is rate-limited per network.
 - **Elevation of privilege:** the share grants nothing at the home; the device's session token stays inside the sealed account record.
 

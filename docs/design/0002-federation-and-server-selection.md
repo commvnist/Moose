@@ -20,7 +20,7 @@ Non-goals:
 
 - Multi-master writes, or any merge of concurrent writes beyond the existing fork rules.
 - Moving a live call between servers, or one call spanning several LiveKit servers.
-- A central directory of servers, or any service ComVOIP's authors run.
+- A central directory of servers, or any service Moose's authors run.
 - Anonymity from the servers a user chooses to use (metadata stays visible to the servers serving a space, as record 0001 accepts).
 - Speaking MIMI's wire format while it is a draft.
 

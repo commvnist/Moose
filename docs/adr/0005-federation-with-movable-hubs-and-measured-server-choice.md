@@ -10,7 +10,7 @@ decision-makers: Nick (project owner; chose option 2 on 2026-12-12)
 
 Record 0002 gave every user a portable identity and a home server, and ruled out any server-to-server protocol (its item 7): a client connects to every server it uses, and each conversation or community lives on exactly one server. Record 0004 made a conversation a small community ("space") hosted on the starting participant's home server.
 
-The owner asked on 2026-12-12: if Alice deletes her server, does Bob still have the messages; could two people talk through a community server they both joined; what if the host has bad latency and the conversation should move to the other person's server; and could servers combine into a network for redundancy. He then asked for federation to be part of ComVOIP, with servers chosen "based on performance and throughput and load".
+The owner asked on 2026-12-12: if Alice deletes her server, does Bob still have the messages; could two people talk through a community server they both joined; what if the host has bad latency and the conversation should move to the other person's server; and could servers combine into a network for redundancy. He then asked for federation to be part of Moose, with servers chosen "based on performance and throughput and load".
 
 As built today, the answer to the first question is no. Each device keeps the epoch keys of the groups it is in (crates/client/src/lib.rs, `Engine::snapshot`) but no message text, and the ciphertext exists only on the host. When the host stays out of reach for 7 days the app shows the conversation as gone and offers to start a new, empty one (web/src/worker.ts, `GONE_AFTER_MS`, `restartGroup`). Only a server holding the participant's home account may found a conversation (crates/server/src/spaces.rs), so a shared community server cannot host it. A call always uses the host's LiveKit, however far it is from the callers.
 
@@ -82,7 +82,7 @@ Chosen by the owner: option 2, **hub and replicas with measured placement**, del
 
 * Good, because it meets drivers 1 to 4, as above.
 * Good, because it keeps one order per space, so MLS and the signed log need no merge rules beyond the existing fork rules.
-* Good, because it is the model the IETF MIMI working group is standardising for MLS rooms across providers (draft-ietf-mimi-protocol-07, November 2026: "Each MIMI protocol room is hosted at a single provider"), so ComVOIP's model can later speak it.
+* Good, because it is the model the IETF MIMI working group is standardising for MLS rooms across providers (draft-ietf-mimi-protocol-07, November 2026: "Each MIMI protocol room is hosted at a single provider"), so Moose's model can later speak it.
 * Bad, because of the metadata spread and the new protocol, as under Consequences.
 
 ### Multi-master replication

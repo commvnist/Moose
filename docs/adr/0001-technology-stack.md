@@ -4,18 +4,18 @@ date: 2026-12-09
 decision-makers: Nick (project owner)
 ---
 
-# Technology stack for ComVOIP
+# Technology stack for Moose
 
 ## Context and Problem Statement
 
-ComVOIP is a self-hostable platform for voice calls, video calls and text messaging between user accounts, where calls and messages are end-to-end encrypted: an operator running the server, or anyone who takes it over, cannot read messages or hear and see calls.
+Moose is a self-hostable platform for voice calls, video calls and text messaging between user accounts, where calls and messages are end-to-end encrypted: an operator running the server, or anyone who takes it over, cannot read messages or hear and see calls.
 
 The repository is empty, so every layer is open. Several choices are expensive to reverse once data and clients exist: the end-to-end encryption protocol (every stored message and every device's key material depends on it), the server language (all server code), the media server (the call path and its client SDKs), the database (stored data) and the client stack (all client code). This record chooses each layer, names the strongest alternative, and says what decided between them.
 
 The owner has set four constraints (2026-12-09):
 
 * Platforms, in order: web app, then desktop app, then Android app. The owner named no iOS app; this record treats iOS as out of scope (see More Information).
-* ComVOIP builds its own server and protocol rather than building on an existing ecosystem such as Matrix.
+* Moose builds its own server and protocol rather than building on an existing ecosystem such as Matrix.
 * The server is written in Rust.
 * Scale: "Say 20, but build it for performance and scalability", read here as calls of about 20 people that must scale beyond that by adding nodes.
 * Reuse: "Lets reuse what we can, but only if its well supported and won't affect our security"; applied here to keep LiveKit for the call media path.
@@ -60,12 +60,12 @@ The decision is a stack, so options are compared per layer; the chosen option co
 
 Chosen stack, in order of how expensive each layer is to reverse:
 
-1. **Messaging E2EE: MLS, RFC 9420, using OpenMLS (0.9.2, released 2026-12-08).** MLS is the IETF standard for group end-to-end encryption; it gives forward secrecy and post-compromise security to whole groups at a per-member cost that grows with the logarithm of group size, and has a standard architecture (RFC 9750). OpenMLS is the Rust implementation Wire's production client library (core-crypto) builds on. A 1:1 conversation is an MLS group of two, so one protocol covers every conversation; each device is its own MLS client. Ciphersuite: the hybrid post-quantum `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` that OpenMLS implements, if the spike below shows it works in the WebAssembly build, so recorded message and call content cannot be decrypted later by a quantum computer (TLS, OPAQUE and signatures stay classical); otherwise the classical `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`. The IETF MLS working group's post-quantum ciphersuites draft (draft-ietf-mls-pq-ciphersuites) has no final code points yet, which is acceptable only because ComVOIP clients talk to ComVOIP clients.
+1. **Messaging E2EE: MLS, RFC 9420, using OpenMLS (0.9.2, released 2026-12-08).** MLS is the IETF standard for group end-to-end encryption; it gives forward secrecy and post-compromise security to whole groups at a per-member cost that grows with the logarithm of group size, and has a standard architecture (RFC 9750). OpenMLS is the Rust implementation Wire's production client library (core-crypto) builds on. A 1:1 conversation is an MLS group of two, so one protocol covers every conversation; each device is its own MLS client. Ciphersuite: the hybrid post-quantum `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519` that OpenMLS implements, if the spike below shows it works in the WebAssembly build, so recorded message and call content cannot be decrypted later by a quantum computer (TLS, OPAQUE and signatures stay classical); otherwise the classical `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`. The IETF MLS working group's post-quantum ciphersuites draft (draft-ietf-mls-pq-ciphersuites) has no final code points yet, which is acceptable only because Moose clients talk to Moose clients.
 2. **Call E2EE: keys derived from the conversation's MLS group, as RFC 9605 (SFrame) §5.2 describes (`MLS-Exporter("SFrame 1.0 Base Key", "", AEAD.Nk)` per epoch, a per-sender key from it).** Clients hand those keys to LiveKit's custom key provider, which encrypts each encoded audio and video frame on the sender and decrypts on the receiver, so the media server forwards frames it cannot read. A member joining or leaving moves the group to a new epoch, which changes every key. Discord's DAVE protocol (every Discord voice and video call except stage channels since March 2026) uses the same pattern at large scale. The encoded-transform API this needs is in Chrome and Edge 141+, Firefox 117+, Safari 15.4+, Chrome for Android, and Electron (Chromium).
 3. **Client: one TypeScript web app (React 19, Vite 8, LiveKit's `livekit-client` 2.26 and `@livekit/components-react`), shipped three ways in the owner's order: as a website, as an Electron (45) desktop app for Windows, macOS and Linux, and as a Capacitor (9) Android app.** The same UI, call code and encryption code run on every target, so the web app the owner wants first is the whole client and each later platform is a shell around it. LiveKit's custom key provider is documented for its JavaScript SDK, which is the one every target uses. Electron bundles Chromium, so WebRTC and encoded transforms work identically on every desktop, Linux included. The Android shell adds one small Kotlin plugin for what a web view cannot do: a foreground service that keeps a call alive with the screen off, Android's incoming-call notification, and push.
 4. **Client crypto core: one Rust crate (OpenMLS, the OPAQUE client from opaque-ke, message types) compiled to WebAssembly with wasm-bindgen, running in a Web Worker on every client.** OpenMLS has a `js` feature for this and builds `wasm32-unknown-unknown` in its CI, though it does not test it there; the spike confirms it. Keys at rest are wrapped with a non-extractable WebCrypto key in IndexedDB on the web, with Electron's `safeStorage` on desktop, and with the Android Keystore through the Kotlin plugin.
 5. **Server: Rust, with tokio (1.54) and axum (0.8.9)** (owner's decision). The server is a delivery service: it stores and forwards MLS ciphertext and key packages and never holds plaintext. It shares with the client core the OPAQUE server side, the parsing of MLS message framing (to enforce one commit order per conversation and to validate key packages) and the Protocol Buffers message types. Each server process is stateless apart from its open WebSockets, so more processes can run behind the proxy. The per-conversation commit order is decided in PostgreSQL (a commit is accepted only if the conversation's stored epoch still matches), so any process can accept a commit.
-6. **Media: LiveKit server (Apache-2.0, 1.13.x, released through Oct 2026), self-hosted.** A selective forwarding unit with simulcast and dynacast (each receiver gets only the layers it shows), AV1/VP9/VP8 and Opus, an embedded TURN server for clients behind strict firewalls, and end-to-end encryption of media and data with a pluggable key provider. A 20-person call fits on one node; more rooms or larger calls are spread across nodes that coordinate through Redis-protocol storage (Valkey). The app server mints short-lived LiveKit access tokens with the `livekit-api` crate; LiveKit never sees an encryption key. Calls use LiveKit's own signaling protocol and client SDK; ComVOIP's own protocol covers accounts, messaging and call keys. The owner confirmed this split (2026-12-09): reuse well-supported components where they do not weaken security, which LiveKit meets because it never holds a call key.
+6. **Media: LiveKit server (Apache-2.0, 1.13.x, released through Oct 2026), self-hosted.** A selective forwarding unit with simulcast and dynacast (each receiver gets only the layers it shows), AV1/VP9/VP8 and Opus, an embedded TURN server for clients behind strict firewalls, and end-to-end encryption of media and data with a pluggable key provider. A 20-person call fits on one node; more rooms or larger calls are spread across nodes that coordinate through Redis-protocol storage (Valkey). The app server mints short-lived LiveKit access tokens with the `livekit-api` crate; LiveKit never sees an encryption key. Calls use LiveKit's own signaling protocol and client SDK; Moose's own protocol covers accounts, messaging and call keys. The owner confirmed this split (2026-12-09): reuse well-supported components where they do not weaken security, which LiveKit meets because it never holds a call key.
 7. **Database: PostgreSQL 18 (released 2025-09-25) via sqlx 0.9, with compile-time-checked queries and versioned migrations.** It holds accounts, devices, credentials, key packages, conversation membership and queued ciphertext. Read replicas and partitioning of the message queue by conversation are the scaling path when one primary is outgrown.
 8. **Fan-out: Valkey (9.x, BSD-licensed, a Linux Foundation project) pub/sub carries messages and presence between app-server processes,** the same Valkey that LiveKit uses for multi-node. One extra container serves both, instead of a separate message broker.
 9. **Accounts: OPAQUE passwords (RFC 9807, July 2025, via opaque-ke 4.0) as the login on every client, with passkeys (WebAuthn, via webauthn-rs 0.6) as an added option where they work.** A passkey is bound to the domain of the page that creates it, and the Electron and Android apps load their code from their package rather than from the self-hoster's domain, so passkeys work on the website but in the apps only through extra steps that the spike checks (on Android, the system Credential Manager plus a Digital Asset Links file each server publishes). OPAQUE runs in the shared Rust core, so it works identically everywhere. OPAQUE means the server never receives the password, not even at registration, so a compromised server cannot log passwords typed into an installed client; a stolen database still allows an offline guessing attack per user (slowed by key stretching), but no precomputed one. Login identity (account) and encryption identity (per-device MLS credential) are separate; adding a device requires approval from an existing device or a recovery key, never only the server's say-so.
@@ -89,7 +89,7 @@ Confirmed by the owner (2026-12-09); each is measured by a load test before the 
 * Good, because the server reuses the core's OPAQUE, MLS framing and message-type code, so that code is written and tested once.
 * Good, because a self-hoster runs one Compose file on one host; nothing requires a paid licence.
 * Bad, because MLS needs the server to deliver handshake messages to a group in one agreed order, which is more server logic than Signal's pairwise model needs.
-* Bad, because LiveKit's frame format is not the SFrame wire format, so keys follow RFC 9605 but frames do not interoperate with other SFrame clients; acceptable since only ComVOIP clients join ComVOIP calls.
+* Bad, because LiveKit's frame format is not the SFrame wire format, so keys follow RFC 9605 but frames do not interoperate with other SFrame clients; acceptable since only Moose clients join Moose calls.
 * Bad, because end-to-end encryption hides content, not metadata: the server and LiveKit still see which accounts talk to whom, when, and how much.
 * Bad, because the server distributes device keys, so a malicious server could add its own device to a conversation unless users compare safety numbers or a QR code once per contact; clients must offer that verification and show when a member's devices change.
 * Bad, because the website's code is delivered by the server it is meant to be protected from: a compromised server can send a modified web client that reads passwords and keys. The end-to-end guarantee holds against the server only for the Electron and Android apps, which ship their code in a signed package rather than loading it from the server; they must never load app code remotely.
@@ -114,7 +114,7 @@ Later, each feature diff checks MLS behaviour against the IETF MLS interop test 
 
 ### Whole system: own server and protocol (chosen) vs build on Matrix
 
-* The owner chose to build ComVOIP's own server and protocol.
+* The owner chose to build Moose's own server and protocol.
 * Matrix (self-hosted homeserver, matrix-rust-sdk, Element Call over LiveKit) would have delivered accounts, messaging and calls on every platform with far less to build, but its shipped encryption is Olm/Megolm, whose group sessions lack post-compromise security; MLS for Matrix is still experimental (arewemlsyet.com, updated 2025-06-20); and federation is a much larger protocol and attack surface than a single-server platform needs.
 * XMPP with OMEMO is mature and federated, but OMEMO is a pairwise Signal-style protocol with the same group limits as Signal's, and call encryption would still be designed separately, as here.
 
@@ -141,7 +141,7 @@ Later, each feature diff checks MLS behaviour against the IETF MLS interop test 
 
 * Good, because the server never holds a call key, and membership changes rotate keys through the same MLS group that protects the chat.
 * Good, because the derivation is the one RFC 9605 §5.2 standardises, and the same shape runs at Discord's scale (DAVE).
-* Good, because the JavaScript SDK, the one every ComVOIP client uses, is the one whose custom key provider LiveKit documents.
+* Good, because the JavaScript SDK, the one every Moose client uses, is the one whose custom key provider LiveKit documents.
 
 ### Call E2EE: LiveKit's built-in shared room key
 
@@ -155,16 +155,16 @@ Later, each feature diff checks MLS behaviour against the IETF MLS interop test 
 
 ### Media server: LiveKit (chosen)
 
-* Good, because it is Apache-2.0, released roughly monthly (1.13.6 through 1.13.10 between Aug and Oct 2026), and its JavaScript SDK (`livekit-client` 2.26, 2026-12-08) serves every ComVOIP client.
+* Good, because it is Apache-2.0, released roughly monthly (1.13.6 through 1.13.10 between Aug and Oct 2026), and its JavaScript SDK (`livekit-client` 2.26, 2026-12-08) serves every Moose client.
 * Good, because E2EE, simulcast, dynacast, embedded TURN, multi-node scaling and Prometheus metrics come built in; OpenTalk (since 2025, replacing Janus) and Element Call both build on it.
 * Bad, because it is an opinionated platform; deep media customisation is harder than with a library.
 
 ### Media server: mediasoup driven from the Rust server
 
-* Good, because mediasoup publishes a Rust crate (0.36, 2026-12-07, "Cutting Edge WebRTC Video Conferencing in Rust") that the app server can drive directly, so calls would run over ComVOIP's own signaling protocol from its own Rust server, while mediasoup's C++ media workers do the SFU routing, simulcast layer selection and congestion feedback. It is ISC-licensed.
-* Good, because it is the cheapest way to make the call path ComVOIP's own protocol, if the owner wants that (driver 7).
-* Bad, because room management, multi-node routing between servers, TURN, reconnection, and the client side (mediasoup-client plus encoded-transform E2EE wiring) are left to this project; LiveKit provides all of them, along with the client SDK every ComVOIP target uses, and driver 3 depends on the multi-node part.
-* It becomes the right choice if the owner wants the call protocol to be ComVOIP's own; the call-key interface keeps that swap open later.
+* Good, because mediasoup publishes a Rust crate (0.36, 2026-12-07, "Cutting Edge WebRTC Video Conferencing in Rust") that the app server can drive directly, so calls would run over Moose's own signaling protocol from its own Rust server, while mediasoup's C++ media workers do the SFU routing, simulcast layer selection and congestion feedback. It is ISC-licensed.
+* Good, because it is the cheapest way to make the call path Moose's own protocol, if the owner wants that (driver 7).
+* Bad, because room management, multi-node routing between servers, TURN, reconnection, and the client side (mediasoup-client plus encoded-transform E2EE wiring) are left to this project; LiveKit provides all of them, along with the client SDK every Moose target uses, and driver 3 depends on the multi-node part.
+* It becomes the right choice if the owner wants the call protocol to be Moose's own; the call-key interface keeps that swap open later.
 
 ### Media server: custom Rust SFU on str0m
 

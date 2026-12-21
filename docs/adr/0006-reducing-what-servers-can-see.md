@@ -17,7 +17,7 @@ Message content, call media and attachments are end-to-end encrypted, but every 
 - kept each member's last network address (`member_presence.prefix`, an exact IPv4 address or IPv6 /64) for 30 days, to extend bans to it, and logged client addresses at debug level;
 - kept the sender of every inbox item, deleted or not, for 30 days after it arrived.
 
-The owner approved four reductions: sealed sender, hidden membership and names, size padding, and minimal logs by default, and chose to hide member lists in this same change. This record settles what each one means in ComVOIP's design, where the server replays a signed log to enforce who may read and send, and what each one cannot hide.
+The owner approved four reductions: sealed sender, hidden membership and names, size padding, and minimal logs by default, and chose to hide member lists in this same change. This record settles what each one means in Moose's design, where the server replays a signed log to enforce who may read and send, and what each one cannot hide.
 
 ## Decision Drivers
 

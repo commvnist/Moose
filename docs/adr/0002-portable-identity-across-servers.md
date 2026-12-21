@@ -8,18 +8,18 @@ decision-makers: Nick (project owner; chose this option on 2026-12-09; record te
 
 ## Context and Problem Statement
 
-ComVOIP servers are self-hosted by different people, and the owner wants users to "join self hosted servers, and save their lists of servers", and to be "p2p friends and call/text with e2e encryption" (request, 2026-12-09). A user therefore needs one identity that works on many servers no one coordinates, friends who live on other servers, and direct messages and calls between them.
+Moose servers are self-hosted by different people, and the owner wants users to "join self hosted servers, and save their lists of servers", and to be "p2p friends and call/text with e2e encryption" (request, 2026-12-09). A user therefore needs one identity that works on many servers no one coordinates, friends who live on other servers, and direct messages and calls between them.
 
 The stack record (0001) chose MLS for all messaging, LiveKit for call media, OPAQUE for passwords, and an own protocol rather than Matrix; it did not decide how identity works across servers. Whatever is chosen here is expensive to reverse: every stored account, every device credential inside every MLS group, every friend link and every saved server list will depend on it.
 
-Terms used below. A **server** is one self-hosted ComVOIP deployment (one domain, one Compose stack). A user's **home server** is the one server that keeps their inbox and encrypted account backup. A **community** is what the app shows as a "server": channels, roles and members; in version 1 each server hosts exactly one community.
+Terms used below. A **server** is one self-hosted Moose deployment (one domain, one Compose stack). A user's **home server** is the one server that keeps their inbox and encrypted account backup. A **community** is what the app shows as a "server": channels, roles and members; in version 1 each server hosts exactly one community.
 
 ## Decision Drivers
 
 1. Cross-server friends, direct messages and calls, end-to-end encrypted (owner's request).
 2. A user's server list follows them to every device (owner's request: "save their lists of servers").
 3. No server can impersonate a user or read their messages (stack record driver 1).
-4. Self-hostable by one person: no central service ComVOIP's authors run, and nothing a small server must keep in sync with every other (stack record driver 2).
+4. Self-hostable by one person: no central service Moose's authors run, and nothing a small server must keep in sync with every other (stack record driver 2).
 5. A user keeps their identity and friends if one server disappears or turns hostile.
 6. A small protocol and attack surface (stack record driver 6).
 
@@ -95,7 +95,7 @@ Chosen: option 1, **portable identity key with a home server**, because it is th
 
 ## More Information
 
-* Supersedes stack record 0001 item 9 and its reading of ComVOIP as a single-server platform, once accepted: sign-in happens at the home server only, where an OPAQUE password is the default and the packaged apps' login, and a passkey with the PRF extension is offered instead where the browser likely supports it; either unwraps the account vault. Other servers authenticate devices by key, so neither runs there. Every other item of 0001 stands.
+* Supersedes stack record 0001 item 9 and its reading of Moose as a single-server platform, once accepted: sign-in happens at the home server only, where an OPAQUE password is the default and the packaged apps' login, and a passkey with the PRF extension is offered instead where the browser likely supports it; either unwraps the account vault. Other servers authenticate devices by key, so neither runs there. Every other item of 0001 stands.
 * OpenMLS supports joining a group by external commit and accepts proposals from external senders named in the group's `external_senders` extension (OpenMLS book, read 2026-12-09, https://latest.openmls.tech/book/); the design relies on both.
 * Assumptions whose failure reopens this record:
   1. Users accept one connection per active server, and Android battery use stays acceptable with per-server push. If not, a content-free "wake" relay from hosting servers to home servers is the smallest server-to-server addition.

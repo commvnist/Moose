@@ -18,7 +18,7 @@ Communities want automation: a bot that answers commands, a CI system or monitor
 The plan the owner accepted (project chat, 2026-12-15) states the outcomes:
 
 1. Bots are real members with their own identity and device keys, joining MLS groups like a person, reading only channels they are added to, shown with a "Bot" badge.
-2. Bots run where their owner chooses, using an SDK shipped with ComVOIP (Rust core plus TypeScript). The server never holds a bot's keys.
+2. Bots run where their owner chooses, using an SDK shipped with Moose (Rust core plus TypeScript). The server never holds a bot's keys.
 3. Admins grant scoped permissions: adding a bot is a signed log entry listing exactly which channels it may read or post in, and every member's app shows which bots can read a channel.
 4. Incoming webhooks are post-only, one channel each, with a secret URL. Posts are encrypted by a bot device the admin names, or by any online member's app. They are labelled as webhook messages and a webhook reads nothing.
 5. Outgoing events go through a bot that decrypts on its own machine.

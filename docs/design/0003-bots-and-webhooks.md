@@ -8,7 +8,7 @@
 
 ## Problem
 
-ComVOIP communities have no automation. A team cannot have a bot answer commands, have CI or monitoring post into a channel, or pass channel events to another service, which other chat platforms offer and users miss most after voice and notifications (owner's list, 2026-12-15). The usual server-side design would give the server plaintext, which records 0002 and 0003 rule out. Signal: communities with a bot or webhook, unknown now (none can exist).
+Moose communities have no automation. A team cannot have a bot answer commands, have CI or monitoring post into a channel, or pass channel events to another service, which other chat platforms offer and users miss most after voice and notifications (owner's list, 2026-12-15). The usual server-side design would give the server plaintext, which records 0002 and 0003 rule out. Signal: communities with a bot or webhook, unknown now (none can exist).
 
 Non-goals: bots in voice calls; bots in direct or group conversations; a bot marketplace or hosted bots; rich embeds and buttons (the "richer messages" work may add them; bots then use them as members do); a Discord- or Slack-compatible bot API beyond accepting their simplest incoming webhook body.
 
