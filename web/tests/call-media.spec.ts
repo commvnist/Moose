@@ -5,6 +5,9 @@
 
 import { test, expect } from "@playwright/test";
 import { mayPlay } from "../src/callMedia";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const me = "device-me";
 const other = "device-other";

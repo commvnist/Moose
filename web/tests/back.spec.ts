@@ -2,6 +2,9 @@
 // Back closes the top layer, then returns to the place before.
 
 import { test, expect } from "@playwright/test";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 /// A browser's history, as far as back.ts uses it: going is heard later.
 function fakeHistory() {

@@ -5,6 +5,9 @@
 import { test, expect } from "@playwright/test";
 import type { ChatMessage } from "../src/protocol";
 import { pinned, repliesOf, replyCount, takesNaming, topLevel } from "../src/threads";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 function message(id: number, fields: Partial<ChatMessage> = {}): ChatMessage {
   return { id, channel: 1, sender: "aa", sentAt: id, serverTime: id, text: `m${id}`, attachments: [], hash: `h${id}`, ...fields };

@@ -5,6 +5,9 @@
 
 import { test, expect } from "@playwright/test";
 import { KeySchedule, OLD_KEYS_KEPT_MS, OWN_KEY_DELAY_MS, SLOTS, type EpochKeys, type Keyring } from "../src/callKeys";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 /// What each device's slots hold now.
 class Ring implements Keyring {

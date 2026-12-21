@@ -12,6 +12,9 @@ import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;

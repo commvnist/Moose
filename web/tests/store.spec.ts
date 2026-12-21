@@ -5,6 +5,9 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 let server: ViteDevServer;
 

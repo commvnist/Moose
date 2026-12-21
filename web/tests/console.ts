@@ -1,0 +1,113 @@
+// Fails a test whose pages throw an error nothing catches, or show or log
+// "Something went wrong", unless the test is listed below as expecting it.
+// Each spec calls `watchConsole()` once, at its top level.
+
+import { test, type Browser, type BrowserContext, type Page } from "@playwright/test";
+
+/// What a test may see, by its title, each with why.
+const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
+  {
+    test: /a message that can't be shown is kept/,
+    seen: /^logged comvoip: (an event \(\w+\)|a kept message) couldn't be shown/,
+    why: "the test hands the worker a message the page can't show",
+  },
+  {
+    test: /a message received is shown though what follows it goes wrong/,
+    seen: /^logged comvoip: something went wrong with .*mark_entry: not in the stand-in/,
+    why: "the stand-in engine has no mark_entry, which is the failure the test needs",
+  },
+  {
+    test: /engine (that )?breaks/,
+    seen: /^logged comvoip: something went wrong with .*(recursive use of an object detected|unreachable)|^shown Something went wrong here/,
+    why: "the test breaks the engine on purpose, and the app says so",
+  },
+  {
+    test: /a device locked with a PIN opens only with it/,
+    seen: /^uncaught .*This device's lock changed in another tab/,
+    why: "a second tab finds the lock changed under it, which the test makes happen",
+  },
+  {
+    test: /a request the browser's storage fails is answered in a plain sentence/,
+    seen: /^uncaught Error: crashed while writing/,
+    why: "the test makes a storage write throw",
+  },
+  {
+    test: /a PIN changed while its proof wasn't kept|a device locked with a PIN opens only with it|a device's lock changes or turns off|a tab that missed a PIN change/,
+    seen: /^uncaught Error: crashed (while re-keying|after the lock changed)|^uncaught .*This device's lock changed in another tab/,
+    why: "the test crashes a write mid-lock, as a tab closed then would, and a second tab finds the lock changed",
+  },
+];
+
+/// What counts: an uncaught error on a page, and "Something went wrong"
+/// shown on one or logged by the app.
+const SHOWN = "comvoip-test: shown: ";
+const WRONG = /something went wrong|couldn't be shown/i;
+
+// Has the page say in its console when "Something went wrong" appears in
+// it, so a page closed before the test ends still tells.
+function watchShown() {
+  const told = new Set<string>();
+  const look = (text: string | null | undefined) => {
+    const at = text?.indexOf("Something went wrong") ?? -1;
+    if (at < 0) return;
+    const line = text!.slice(at, at + 160).replace(/\s+/g, " ");
+    if (told.has(line)) return;
+    told.add(line);
+    console.error(`comvoip-test: shown: ${line}`);
+  };
+  new MutationObserver((changes) => {
+    for (const change of changes) {
+      if (change.type === "characterData") look(change.target.textContent);
+      for (const node of change.addedNodes) look(node.textContent);
+    }
+  }).observe(document, { subtree: true, childList: true, characterData: true });
+}
+
+let seen: string[] = [];
+
+function watchPage(page: Page) {
+  page.on("pageerror", (error) => seen.push(`uncaught ${error.stack ?? String(error)}`));
+  page.on("console", (message) => {
+    const text = message.text();
+    if (text.startsWith(SHOWN)) seen.push(`shown ${text.slice(SHOWN.length)}`);
+    else if (message.type() === "error" && WRONG.test(text)) seen.push(`logged ${text}`);
+  });
+}
+
+async function watchContext(context: BrowserContext) {
+  const marked = context as BrowserContext & { __watched?: true };
+  if (marked.__watched) return;
+  marked.__watched = true;
+  await context.addInitScript(watchShown);
+  context.on("page", watchPage);
+  for (const page of context.pages()) watchPage(page);
+}
+
+function watchBrowser(browser: Browser) {
+  const marked = browser as Browser & { __watched?: true };
+  if (marked.__watched) return;
+  marked.__watched = true;
+  const newContext = browser.newContext.bind(browser);
+  browser.newContext = async (...options) => {
+    const context = await newContext(...options);
+    await watchContext(context);
+    return context;
+  };
+}
+
+export function watchConsole() {
+  test.beforeEach(async ({ browser, context }) => {
+    seen = [];
+    watchBrowser(browser);
+    await watchContext(context);
+  });
+  test.afterEach(async ({}, info) => {
+    const title = info.titlePath.slice(1).join(" › ");
+    const allowed = EXPECTED.filter((e) => e.test.test(title));
+    const unexpected = [...new Set(seen)].filter((line) => !allowed.some((e) => e.seen.test(line)));
+    seen = [];
+    if (unexpected.length > 0 && info.status === "passed") {
+      throw new Error(`the app went wrong where nothing expected it:\n${unexpected.map((l) => `  ${l.slice(0, 600)}`).join("\n")}`);
+    }
+  });
+}

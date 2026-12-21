@@ -6,6 +6,9 @@ import { deletionKey, emptied } from "../src/deletions";
 import { fold } from "../src/rich";
 import { onlyEmoji, parse, plain } from "../src/markdown";
 import type { ChatMessage } from "../src/protocol";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const ALICE = "a1";
 const BOB = "b2";

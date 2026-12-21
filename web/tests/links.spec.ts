@@ -4,6 +4,9 @@ import { test, expect } from "@playwright/test";
 import { hostNaming } from "../src/links";
 import { claimedName, withNames } from "../src/names";
 import type { View } from "../src/protocol";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 // links.ts reads the scheme the app came over, which a page has.
 const global = globalThis as unknown as { location?: { protocol: string } };

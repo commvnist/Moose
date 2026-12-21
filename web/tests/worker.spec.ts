@@ -7,6 +7,9 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { snapshotOf, type Part } from "./fake/engine";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;

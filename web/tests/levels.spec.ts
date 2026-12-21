@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { channelPlace, FOR_GOOD, levelIn, nextEnd, type PlaceEntry } from "../src/levels";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 test("the nearest choice decides what notifies, and any mute over it silences it until it ends", () => {
   const entry = (place: string, more: Partial<PlaceEntry>): PlaceEntry => ({ place, addedAt: 1, ...more });

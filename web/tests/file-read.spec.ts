@@ -3,6 +3,9 @@
 
 import { test, expect } from "@playwright/test";
 import { FileSecrets, WrongLength, readSealed, type FileSecret } from "../src/fileRead";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 /// An answer streaming `total` bytes in pieces of `piece`, counting what
 /// was pulled from it.

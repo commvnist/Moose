@@ -3,6 +3,9 @@
 
 import { test, expect } from "@playwright/test";
 import { roomFor, ROOM } from "../src/pictures";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 test("a picture's room is its own shape, no larger than a conversation shows", () => {
   expect(roomFor(4000, 3000)).toEqual({ width: 352, height: 264 });

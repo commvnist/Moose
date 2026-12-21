@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { VaultSync, type VaultItem } from "../src/vault";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 /// A device whose lists are names, with a vault that answers as `save` says.
 function device(vault: VaultItem[], own: string[], save: (v: VaultItem) => "taken" | "conflict" | "gone") {

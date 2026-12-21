@@ -4,6 +4,9 @@
 import { test, expect } from "@playwright/test";
 import type { CallParticipant, CallState } from "../src/callState";
 import { callSounds } from "../src/callSounds";
+import { watchConsole } from "./console";
+
+watchConsole();
 
 const me = { device: "d1", me: true, joining: false, leaving: false } as CallParticipant;
 const other = { device: "d2", me: false, joining: false, leaving: false } as CallParticipant;
