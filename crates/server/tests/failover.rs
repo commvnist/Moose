@@ -1016,14 +1016,14 @@ fn bobs_failover_on(log: &[Signed], base: usize, bob: &Person, space: u64) -> Si
     )
 }
 
-/// b.example, a member's home, posts a failover notice to `to` as its
-/// own: the status `to` answers.
-async fn tell_as_b(b: &TestServer, to: &str, notice: pb::PeerFailover) -> u16 {
+/// `from` posts a failover notice to `to` as its own: the status `to`
+/// answers.
+async fn tell_from(from: &TestServer, to: &str, notice: pb::PeerFailover) -> u16 {
     let path = "/v1/peer/failover";
     let body = notice.encode_to_vec();
     let to = Host::parse(to).unwrap();
-    let signature = moose_server::peer::sign(&b.app, &to, "POST", path, &body, now());
-    let (status, _) = b
+    let signature = moose_server::peer::sign(&from.app, &to, "POST", path, &body, now());
+    let (status, _) = from
         .app
         .peers
         .post(
@@ -1049,7 +1049,7 @@ async fn a_replica_reaching_its_hub_is_not_deleted_by_another_homes_notice() {
     let mut split = split_conversation(&all).await;
     let log = split.chat.at_a_alice.entries().await.unwrap();
     let entry = bobs_failover_on(&log, log.len() - 2, &split.chat.bob, 4242);
-    let status = tell_as_b(
+    let status = tell_from(
         b,
         C,
         pb::PeerFailover {
@@ -1086,7 +1086,7 @@ async fn a_replica_follows_only_the_hub_a_sides_entries_name() {
         now(),
         invite(b"anything"),
     );
-    let status = tell_as_b(
+    let status = tell_from(
         b,
         C,
         pb::PeerFailover {
@@ -1146,10 +1146,10 @@ async fn a_hub_its_failovers_server_kept_reaching_does_not_give_way() {
         messages_after: 0,
         refused: None,
     };
-    assert_eq!(tell_as_b(b, A, notice(Some(passed_on))).await, 409);
+    assert_eq!(tell_from(b, A, notice(Some(passed_on))).await, 409);
     // Its own failover is answered refused, b's follower having asked a
     // about the conversation all along.
-    assert_eq!(tell_as_b(b, A, notice(None)).await, 200);
+    assert_eq!(tell_from(b, A, notice(None)).await, 200);
     assert_eq!(superseded_by(a, split.chat.space).await, None);
     assert_eq!(log_head(a, split.chat.space).await as usize, log.len() - 1);
     let next = split
@@ -1805,7 +1805,7 @@ async fn a_founding_server_refuses_a_failover_whose_server_kept_reaching_it() {
         messages_through: 0,
         superseded: None,
     };
-    assert_eq!(tell_as_b(b, A, notice).await, 200);
+    assert_eq!(tell_from(b, A, notice).await, 200);
     assert!(founding_superseded_by(a).await.is_none());
     assert_eq!(log_head(a, 0).await, head);
     let next = at_a_owner
@@ -1855,4 +1855,42 @@ async fn a_replica_that_took_over_lacking_a_file_has_it_from_the_old_hub_once_ba
     assert!(!tell_until_answered(b, at_b, A).await);
     moose_server::moves::fetch_lacking(&b.app).await.unwrap();
     assert_eq!(holds_file(b).await, Some((at_b, Some(100))));
+}
+
+/// A failover notice from a server the conversation's log never named is
+/// refused before the log is read: it is made unreadable here, so reading it
+/// would fail.
+#[tokio::test]
+async fn a_failover_notice_from_a_server_the_log_never_named_reads_no_log() {
+    let all = servers(&[A, B, C]).await;
+    let (a, c) = (&all[0], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let head = chat.at_a_alice.head().await;
+    let failover = sign_entry(
+        &chat.bob.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now(),
+        Change::HubMove(pb::HubMove {
+            space: 9,
+            to_domain: C.into(),
+            reason: pb::MoveReason::Failover as i32,
+            base_sequence: head.sequence,
+            reachability: vec![],
+        }),
+    );
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: chat.space,
+        space: 9,
+        entry: Some(failover),
+        messages_through: 0,
+        superseded: None,
+    };
+    sqlx::query("UPDATE governance_log SET entry = '\\x00' WHERE space = $1 AND sequence = 1")
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(tell_from(c, A, notice).await, 404);
 }

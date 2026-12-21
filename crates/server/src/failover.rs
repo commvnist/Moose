@@ -240,6 +240,14 @@ fn names(state: &Community, host: &Host) -> bool {
     crate::community::names_member_home(state, host) || state.replica_servers.contains(host)
 }
 
+fn not_named_in_log() -> Failure {
+    ApiError::new(
+        ErrorCode::PeerNotNamed,
+        "a copy whose log doesn't name the peer",
+    )
+    .into()
+}
+
 /// How long each other member's home is given to answer whether it
 /// reaches the hub.
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -710,16 +718,19 @@ async fn split_of(service: &CommunityService, entry: &Signed) -> Result<Option<S
         )
         .into());
     }
-    let at_fork = Community::replay(&entries[..=base as usize]).map_err(|(i, e)| {
-        ServerError::Corrupt(format!(
-            "space {}: stored entry {i} doesn't replay: {e}",
-            service.space()
-        ))
-    })?;
-    Ok(Some(Split {
-        at_fork,
-        ours: entries[base as usize + 1..].to_vec(),
-    }))
+    let space = service.space();
+    let mut entries = entries;
+    let ours = entries.split_off(base as usize + 1);
+    // A long log takes seconds: on a thread of its own, not one that serves.
+    let at_fork = tokio::task::spawn_blocking(move || Community::replay(&entries))
+        .await
+        .map_err(|e| ServerError::Corrupt(format!("replaying space {space} stopped: {e}")))?
+        .map_err(|(i, e)| {
+            ServerError::Corrupt(format!(
+                "space {space}: stored entry {i} doesn't replay: {e}"
+            ))
+        })?;
+    Ok(Some(Split { at_fork, ours }))
 }
 
 /// Stores `side` as superseding the copy `service`, and tells its members
@@ -927,6 +938,20 @@ async fn settle(
             "A conversation's hub gives way only to the server its failover moved it to.",
         ));
     }
+    // Before the log is read whole, which anyone with a server could ask for
+    // again and again: a server it never named there is refused by what is
+    // held of it.
+    let base = community::open_entry(first).map_err(|_| ApiError::malformed())?;
+    let base = base.0.sequence.saturating_sub(1);
+    if !service
+        .inspect(|state| names(state, peer))
+        .await
+        .unwrap_or(false)
+        && service.stopped_naming_home(peer, base).is_none()
+        && service.stopped_naming_keeper(peer, base).is_none()
+    {
+        return Err(not_named_in_log());
+    }
     let split = split_of(service, first).await?;
     // Only a server the log names as a member's home or among those
     // keeping copies, where the failover split from this copy (its side
@@ -937,11 +962,7 @@ async fn settle(
         (None, None) => false,
     };
     if !named {
-        return Err(ApiError::new(
-            ErrorCode::PeerNotNamed,
-            "a copy whose log doesn't name the peer",
-        )
-        .into());
+        return Err(not_named_in_log());
     }
     let Some(split) = split else {
         // The copy hasn't reached the entry the side built on: a replica
@@ -1108,11 +1129,7 @@ async fn settle_refused(
         return Ok(settled);
     };
     if !names(&state, peer) {
-        return Err(ApiError::new(
-            ErrorCode::PeerNotNamed,
-            "a copy whose log doesn't name the peer",
-        )
-        .into());
+        return Err(not_named_in_log());
     }
     if !replica {
         return Ok(settled);
