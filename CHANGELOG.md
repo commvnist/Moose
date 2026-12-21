@@ -10,6 +10,12 @@ doesn't exist.
 
 ### Fixed
 
+- **The server's parts run with fewer rights and a limit on memory.** The
+  database can be reached only by the server, and each part starts with
+  only the rights it needs. No part may take more than a fifth of the
+  machine's memory (`MOOSE_MEMORY_MB`, set at the next update). PostgreSQL,
+  Valkey, LiveKit and Caddy are now the exact images a version was tested
+  with, so they change only with an update of Moose.
 - **Deleted files no longer pile up in the nightly backups** until the
   server's disk is full. The oldest backups now lose their files, and keep
   the database, when files that members deleted take more than a quarter of

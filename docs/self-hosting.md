@@ -339,6 +339,7 @@ backup is made. They are kept in `/opt/moose/.env`.
 | `MOOSE_MEDIA_MAX_GB` | half the free disk, when installed | All members' files together, in GB |
 | `MOOSE_NETWORK_BANS` | `false` | Whether a ban also holds the network last connected from; keeps members' addresses for 30 days |
 | `MOOSE_PROCESSES` | `1` | How many server processes share the load |
+| `MOOSE_MEMORY_MB` | a fifth of the machine's, when installed | The most memory each part of the server (database, server process, call server, web server) may take, in MB. After adding memory to the machine, raise it |
 | `MOOSE_PUBLIC_IP` | where the name points | The address apps send calls to: this machine's public one |
 | `MOOSE_HUB_MOVES` | `true` | Whether conversations may move between this server and others |
 | `MOOSE_REPLICAS` | `true` | Whether this server keeps copies of its members' conversations on other servers |

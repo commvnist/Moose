@@ -82,6 +82,8 @@ if [ -z "$IMAGE" ]; then
     IMAGE=moose:test
 fi
 
+CADDY="$(sed -n 's/^ *image: *\(caddy:.*\)$/\1/p' deploy/compose.yaml)"
+
 export MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$PWD/deploy" MOOSE_TLS=internal MOOSE_PULL=never
 
 # A domain that doesn't resolve: told so, and nothing starts.
@@ -103,7 +105,7 @@ check "nothing left running for it" "[ -z \"\$(docker ps -q --filter name=moose)
 echo "127.0.0.1 $DOMAIN" >> /etc/hosts
 
 # Port 443 already taken: told so, and nothing is left running.
-docker run -d --rm --name moose-test-port -p 443:80 caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 443:80 "$CADDY" caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outp" 2>&1; then
     echo "FAIL a taken port accepted"; exit 1
 fi
@@ -112,7 +114,7 @@ check "a taken port is explained" "grep -q 'already uses port 443 (the Docker co
 check "nothing started for it either" "[ -z \"\$(docker ps -q --filter name=moose)\" ] && [ ! -e '$WORK/none/.env' ]"
 
 # The call port (UDP 7882) taken: told so too.
-docker run -d --rm --name moose-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 7882:80/udp "$CADDY" caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outu" 2>&1; then
     echo "FAIL a taken call port accepted"; exit 1
 fi
@@ -128,7 +130,7 @@ check "a loopback call address is explained" "grep -q \"callers outside can't re
 check "nothing left for it" "[ -z \"\$(docker ps -q --filter name=moose)\" ] && [ ! -e '$WORK/none/.env' ]"
 
 # A responder left running by an interrupted install doesn't block the next.
-docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 caddy:2 caddy respond --listen :80 stale >/dev/null
+docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 "$CADDY" caddy respond --listen :80 stale >/dev/null
 
 # A resolving domain: installed, served over HTTPS, and a claim link shown.
 MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out2" 2>&1 || { cat "$WORK/out2"; exit 1; }
@@ -138,6 +140,8 @@ check "secrets file is private" "[ \"\$(stat -c %a '$WORK/stack/.env')\" = 600 ]
 check "healthz over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "the server raised its limit on open files" "(cd '$WORK/stack' && docker compose exec -T moosed cat /proc/1/limits) | awk '/^Max open files/ {exit \$4 != \$5}'"
 check "websocket upgrade through caddy" "curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://$DOMAIN/v1/gateway | grep -q 101"
+check "no part of the server holds rights it doesn't name" "[ -z \"\$(docker ps -q --filter label=com.docker.compose.project=moose | xargs docker inspect -f '{{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{gt .HostConfig.Memory 0}}' | grep -vxF '[ALL] [no-new-privileges:true] true')\" ]"
+check "only the server reaches the database" "! docker exec moose-caddy-1 nc -zw2 postgres 5432 2>/dev/null && ! docker exec moose-livekit-1 nc -zw2 postgres 5432 2>/dev/null && [ \"\$(docker network inspect -f '{{.Internal}} {{len .Containers}}' moose_database)\" = 'true 2' ]"
 check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
 check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
 check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'MOOSE_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
@@ -207,7 +211,7 @@ check "websocket through either" "for i in 1 2 3 4; do curl -sk -o /dev/null -w 
 # An update to a server whose call ports are taken (as one installed
 # before calls may find them) says so before changing anything.
 (cd "$WORK/stack" && docker compose stop livekit >/dev/null 2>&1)
-docker run -d --rm --name moose-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 7882:80/udp "$CADDY" caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/outq" 2>&1; then
     echo "FAIL an update onto taken call ports reported success"; exit 1
 fi
@@ -346,7 +350,7 @@ backup="$(newest)"
 check "a backup holds the database, files and secrets" "[ -s '$backup/postgres.dump' ] && [ -s '$backup/files/kept' ] && [ \"\$(stat -c %a '$backup/.env')\" = 600 ]"
 check "a backup runs each night" "[ -e /etc/cron.d/moose-backup ] || [ -e /etc/systemd/system/moose-backup.timer ]"
 note after
-(cd "$WORK/stack" && docker compose exec -T -u root moosed rm /var/lib/moose/media/kept)
+(cd "$WORK/stack" && docker compose exec -T moosed rm -f /var/lib/moose/media/kept)
 ids="$(query "SELECT last_value FROM messages_id_seq")"
 cp -a "$backup" "$WORK/damaged" && echo x >> "$WORK/damaged/postgres.dump"
 if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$WORK/damaged" --yes > "$WORK/outb2" 2>&1; then

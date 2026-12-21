@@ -19,8 +19,9 @@
 #                   folder on GitHub)
 #   MOOSE_TLS     public (default) or internal, Caddy's own CA, for tests;
 #                   kept in .env
-#   MOOSE_PULL    never: use images already on this machine, built or
-#                   loaded here
+#   MOOSE_PULL    never: use the server image already on this machine, built
+#                   or loaded here. The other parts' images, which
+#                   compose.yaml names by digest, are downloaded where missing
 #   MOOSE_PUBLIC_IP  the address clients send call media to (default the
 #                   address the domain points at); kept in .env
 # The server's own settings are in .env: `moose set` lists and changes them.
@@ -207,6 +208,7 @@ MOOSE_MAX_FILE_MB|100|The largest file a member may attach, in MB
 MOOSE_MEDIA_MAX_GB|20|All members' files together, in GB
 MOOSE_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
 MOOSE_PROCESSES|1|How many server processes share the load
+MOOSE_MEMORY_MB|1024|The most memory each part of the server may take, in MB
 MOOSE_PUBLIC_IP||The address apps send calls to: this machine's public one
 MOOSE_HUB_MOVES|true|Whether conversations may move between this server and others
 MOOSE_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
@@ -245,6 +247,7 @@ ensure_env() { # ensure_env <domain> <file>
             has MOOSE_TLS || printf 'MOOSE_TLS=%s\n' "$TLS"
             has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
             has MOOSE_MEDIA_MAX_GB || printf 'MOOSE_MEDIA_MAX_GB=%s\n' "$(media_cap)"
+            has MOOSE_MEMORY_MB || printf 'MOOSE_MEMORY_MB=%s\n' "$(memory_share)"
             [ -z "${MOOSE_IMAGE:-}" ] || printf 'MOOSE_IMAGE=%s\n' "$MOOSE_IMAGE"
             [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
         } > "$env.new"
@@ -271,6 +274,10 @@ media_cap() {
     [ "$gb" -ge 1 ] || gb=1
     echo "$gb"
 }
+
+# How many megabytes each part of the server may take: a fifth of the
+# machine's memory, so one that runs wild ends alone and not the machine.
+memory_share() { awk '/^MemTotal:/ { mb = int($2 / 1024 / 5) } END { print (mb < 512 ? 512 : mb) }' /proc/meminfo; }
 
 free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }'; }
 
@@ -367,12 +374,15 @@ ports_fail() { # ports_fail <what Docker said> <tcp|udp>:<port>...
     fail "Couldn't take ports 80, 443, 7881 and UDP port 7882, which Moose needs. Docker said: $said $SAFE"
 }
 
-# Calls need 7881 and UDP 7882 free: checked by holding them, as an
-# update that adds calls to a server installed without them does.
+# The Caddy image next/ names, which the checks of ports and DNS use too.
+caddy_image() { sed -n 's/^ *image: *\(caddy:.*\)$/\1/p' "$NEXT/compose.yaml"; }
+
+# Calls need 7881 and UDP 7882 free: checked by holding them, as an update
+# to a server whose call server doesn't run does.
 check_call_ports() {
     local err
     docker rm -f moose-port-check >/dev/null 2>&1 || :
-    err="$(docker run -d --rm --name moose-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
+    err="$(docker run -d --rm --name moose-port-check -p 7881:7881 -p 7882:7882/udp "$(caddy_image)" \
         caddy respond --listen :80 ok 2>&1 >/dev/null)" || ports_fail "$err" tcp:7881 udp:7882
     docker rm -f moose-port-check >/dev/null 2>&1 || :
 }
@@ -380,13 +390,16 @@ check_call_ports() {
 # The domain must resolve, and reach this machine on port 80, before
 # anything starts: a temporary responder answers with a fresh token.
 check_dns() {
-    local domain address err token seen i ip url
+    local domain address err token seen i ip url caddy
     domain="$1"
     doing "Checking that $domain points at this machine"
     address="$(resolve "$domain")"
     [ -n "$address" ] \
         || fail "$domain doesn't resolve yet. Point an A record (and AAAA, if this machine has IPv6) for $domain at this machine, wait a few minutes, then run this again. $SAFE"
-    image_id caddy:2 >/dev/null || err="$(docker pull -q caddy:2 2>&1)" \
+    mkdir -p "$NEXT"
+    fetch compose.yaml "$NEXT"
+    caddy="$(caddy_image)"
+    image_id "$caddy" >/dev/null || err="$(docker pull -q "$caddy" 2>&1)" \
         || fail "Couldn't download Caddy from Docker Hub. Docker said: $(printf '%s\n' "$err" | last_line) $SAFE"
     token="$(random_hex)"
     # A responder left by an interrupted run would hold the ports.
@@ -394,7 +407,7 @@ check_dns() {
     # Holding every port also shows they're free. 7881 answers too, so the
     # call address can be tried below.
     err="$(docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 \
-        -p 7881:80 -p 7882:7882/udp caddy:2 \
+        -p 7881:80 -p 7882:7882/udp "$caddy" \
         caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:7881 udp:7882
     seen=""
     i=0
@@ -495,9 +508,9 @@ fetch() { # fetch <name> <folder>
 
 pull() { # pull <compose|compose_next> [--policy missing]
     local how said
-    [ "${MOOSE_PULL:-}" != never ] || return 0
     how="$1"
     shift
+    [ "${MOOSE_PULL:-}" != never ] || set -- --policy missing postgres valkey livekit caddy
     said="$("$how" pull --quiet "$@" 2>&1)" && return 0
     printf '%s\n' "$said" >> "$LOG"
     fail "Couldn't download the server. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
@@ -1699,7 +1712,8 @@ restore_new() { # restore_new <folder>
     echo new > "$DIR/.restoring"
     rm -rf "${GOOD:?}" "${DIR:?}/.changing"
     was="$(setting MOOSE_PUBLIC_IP "$from")"
-    (umask 077; sed '/^MOOSE_PUBLIC_IP=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
+    # Both are this machine's own.
+    (umask 077; sed -e '/^MOOSE_PUBLIC_IP=/d' -e '/^MOOSE_MEMORY_MB=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
     ensure_env "$domain" "$DIR/.env"
     now="$(setting MOOSE_PUBLIC_IP)"
     [ -z "$was" ] || [ "$was" = "$now" ] || ok "Calls go to $now from now on, not to $was"
