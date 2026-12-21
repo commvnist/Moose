@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn a_spent_bucket_outlasts_a_flood_of_other_keys() {
-        // As account.rs failed_by_name: 100 an hour, 100 at once.
+        // As account.rs `WrongPasswords::by_name`: 100 an hour, 100 at once.
         let now = Instant::now();
         let limiter = Limiter::new(100.0 / 3600.0, 100.0);
         for _ in 0..100 {

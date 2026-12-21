@@ -68,22 +68,74 @@ const ADMISSION_LOCK: i64 = 0x636f_6d76_6f69_7001;
 /// together: far past what its owner mistypes, while bounding guesses
 /// spread over many networks to 100 an hour.
 pub const WRONG_PASSWORDS_PER_NAME: f64 = 100.0;
+/// Of those, how many from one site: a fifth, so that no one site, nor any
+/// four, uses up what the owner's own sign-in needs.
+const WRONG_PASSWORDS_PER_SITE: f64 = 20.0;
 
 pub struct Accounts {
     webauthn: Webauthn,
     opaque: ServerSetup<Suite>,
     /// Sign-in and registration attempts per client network: 10 a minute.
     by_network: Limiter<String>,
-    /// Failed password sign-ins per account name and client site
-    /// (`community::site`: an IPv6 /56, else the IPv4 address): 10 a
-    /// minute. Keyed by site too, so a few failures elsewhere never lock
-    /// the owner out.
-    failed_by_site: Limiter<(String, String)>,
-    /// Failed password sign-ins per account name from anywhere:
-    /// `WRONG_PASSWORDS_PER_NAME` an hour, far past an owner's own
-    /// mistakes, so guesses spread over many sites stay bounded.
-    failed_by_name: Limiter<String>,
+    wrong: WrongPasswords,
     open: OpenSignUps,
+}
+
+/// Failed password sign-ins. A site is `community::site`: an IPv6 /56, else
+/// the IPv4 address.
+struct WrongPasswords {
+    /// Per account name and site, 10 a minute. Keyed by site too, so a few
+    /// failures elsewhere never lock the owner out.
+    by_site: Limiter<(String, String)>,
+    /// The same, `WRONG_PASSWORDS_PER_SITE` an hour, so that one site
+    /// guessing steadily leaves most of what the name takes to others, its
+    /// owner's among them.
+    by_site_hourly: Limiter<(String, String)>,
+    /// Per account name from anywhere: `WRONG_PASSWORDS_PER_NAME` an hour,
+    /// far past an owner's own mistakes, so guesses spread over many sites
+    /// stay bounded.
+    by_name: Limiter<String>,
+}
+
+/// One attempt charged to each limit, given back unless kept.
+struct WrongPassword<'a> {
+    by_site: [crate::limits::Charge<'a, (String, String)>; 2],
+    by_name: crate::limits::Charge<'a, String>,
+}
+
+impl WrongPasswords {
+    fn new() -> Self {
+        let hourly = |wrong: f64| (wrong / 3600.0, wrong);
+        let (site, site_burst) = hourly(WRONG_PASSWORDS_PER_SITE);
+        let (name, name_burst) = hourly(WRONG_PASSWORDS_PER_NAME);
+        Self {
+            by_site: Limiter::new(10.0 / 60.0, 10.0),
+            by_site_hourly: Limiter::new(site, site_burst),
+            by_name: Limiter::new(name, name_burst),
+        }
+    }
+
+    /// The site's limits first: a site refused by its own takes nothing
+    /// from the name's.
+    fn charge(&self, name: &str, ip: IpAddr, now: Instant) -> Result<WrongPassword<'_>, u64> {
+        let key = (name.to_owned(), community::site(ip));
+        Ok(WrongPassword {
+            by_site: [
+                self.by_site.charge(&key, now)?,
+                self.by_site_hourly.charge(&key, now)?,
+            ],
+            by_name: self.by_name.charge(&key.0, now)?,
+        })
+    }
+}
+
+impl WrongPassword<'_> {
+    fn keep(self) {
+        for site in self.by_site {
+            site.keep();
+        }
+        self.by_name.keep();
+    }
 }
 
 impl Accounts {
@@ -117,11 +169,7 @@ impl Accounts {
             webauthn,
             opaque,
             by_network: Limiter::new(10.0 / 60.0, 20.0),
-            failed_by_site: Limiter::new(10.0 / 60.0, 10.0),
-            failed_by_name: Limiter::new(
-                WRONG_PASSWORDS_PER_NAME / 3600.0,
-                WRONG_PASSWORDS_PER_NAME,
-            ),
+            wrong: WrongPasswords::new(),
             open: OpenSignUps::default(),
         })
     }
@@ -1876,23 +1924,16 @@ async fn limit_guesses<T>(
     // finish is charged before it runs, so finishes sent together can't
     // all pass, and is given back unless it fails.
     let ip = client_ip(app.config.behind_proxy, peer, headers);
-    let now = Instant::now();
-    let by_site = app
+    let wrong = app
         .accounts
-        .failed_by_site
-        .charge(&(name.to_owned(), community::site(ip)), now)
-        .map_err(Failure::limited)?;
-    let by_name = app
-        .accounts
-        .failed_by_name
-        .charge(&name.to_owned(), now)
+        .wrong
+        .charge(name, ip, Instant::now())
         .map_err(Failure::limited)?;
     let finished = attempt.await;
     if let Err(e) = &finished
         && matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
     {
-        by_site.keep();
-        by_name.keep();
+        wrong.keep();
     }
     finished
 }
@@ -3489,5 +3530,28 @@ pub async fn identity_document(State(app): State<Arc<App>>, Path(name): Path<Str
             .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => Failure::from(e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_site_that_guesses_steadily_leaves_the_name_room_for_its_owner() {
+        let wrong = WrongPasswords::new();
+        let (guessing, owners) = ([192, 0, 2, 1].into(), [198, 51, 100, 1].into());
+        let start = Instant::now();
+        // As fast as the limit by the minute lets it, for two hours.
+        let mut now = start;
+        for attempt in 0..1200 {
+            now = start + Duration::from_secs(6 * attempt);
+            if let Ok(charge) = wrong.charge("owner", guessing, now) {
+                charge.keep();
+            }
+        }
+        let refused = wrong.charge("owner", owners, now).err();
+        assert_eq!(refused, None, "seconds the owner is told to wait");
     }
 }

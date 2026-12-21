@@ -28,6 +28,8 @@ doesn't exist.
   Devices first and remove any you don't know; if you find one, change your
   keys too. Your own devices stay signed in once their app is updated; one
   that isn't asks you to sign in again.
+- **One network that keeps guessing your password can no longer keep you
+  from signing in with it.** It gets 20 wrong tries an hour on a name.
 
 ## [0.8.0] - 2026-12-21
 
