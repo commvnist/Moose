@@ -84,10 +84,18 @@ and Caddy (for HTTPS).
 
 You need a Linux server with Docker (with the Compose plugin) and `curl`,
 and a domain name whose DNS record points at the server. Ports 80 and 443
-must be open, and TCP 7881 and UDP 7882 for calls. Then run:
+must be open, and TCP 7881 and UDP 7882 for calls.
+
+**No release is published yet:** there is no signed release, no server image
+to download, and no desktop or Android app to download. Build the server
+yourself, on the machine it will run on. That takes Git 2.29 or later, about
+10 GB of disk and half an hour or more:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org
+git clone https://github.com/commvnist/Moose
+cd Moose
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
 ```
 
 The script checks that `chat.example.org` reaches this machine and that the
@@ -96,18 +104,16 @@ HTTPS certificate, and prints a link. Open that link to become the server's
 owner. If something is missing (Docker, DNS, a free port), it says what and
 stops before starting anything.
 
-To update:
+To update, in the same folder:
 
 ```sh
-sudo moose update
+git pull
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never moose update
 ```
 
-(On a server installed with 0.6.2 or earlier, `moose` is there from its
-second update on; until then, `sudo sh /opt/moose/install.sh --update`.)
-
-The server runs the image `ghcr.io/commvnist/moose:latest` by default.
-To stay on one release instead, see
-[Pinning a release](docs/self-hosting.md#pinning-a-release).
+Give both settings each time: without them, `moose update` looks for a
+published version.
 
 The [hosting guide](docs/self-hosting.md) goes by task: what you need before
 you start, day to day, backups and a new machine, what to do when something
@@ -139,10 +145,8 @@ is wrong, and every setting.
   [android/README.md](android/README.md).
 
 The desktop and Android apps sign in with a password; passkeys are web
-only for now. No signed desktop or Android builds are published yet: build
-them from source as their READMEs describe. Each push that changes the apps
-builds a debug Android APK as the `moose-android-debug` artifact of the
-`apps` workflow.
+only for now. Neither is published yet: build them from source as their
+READMEs describe.
 
 ## Build and test from source
 

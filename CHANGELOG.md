@@ -10,6 +10,12 @@ doesn't exist.
 
 ### Fixed
 
+- **The guides say what there is to download today, which is nothing yet:**
+  no signed release, server image or app is published. They now show how to
+  build the server and install and update it from that. What they and the
+  installer still held for servers from before 0.8.0 is gone, and
+  `moose restore` says in plain words that it can't read a backup from 0.7.0
+  or earlier.
 - **The server's parts run with fewer rights and a limit on memory.** The
   database can be reached only by the server, and each part starts with
   only the rights it needs. No part may take more than a fifth of the

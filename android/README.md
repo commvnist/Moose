@@ -48,8 +48,9 @@ npm run apk      # builds the web app, copies it in, and builds native/app/build
 ```
 
 Or open `native/` in Android Studio after `npm run web && npx cap sync android`.
-Every push that changes the app builds a debug APK in GitHub Actions
-(the `apps` workflow's `moose-android-debug` artifact).
+No APK is published yet. Each push and pull request that changes the
+app builds a debug one in GitHub Actions (the `apps` workflow's
+`moose-android-debug` artifact), which takes a GitHub account to download.
 
 `native/app/src/test` holds unit tests for which addresses run as the app
 (`./gradlew testDebugUnitTest`).

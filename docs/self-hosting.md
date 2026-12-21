@@ -49,9 +49,19 @@ with other services (single sign-on).
 
 ## Install
 
+No release is published yet, so there is no server image to download. Build
+it on the machine itself, which takes Git 2.29 or later, about 10 GB of disk
+and half an hour or more:
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org
+git clone https://github.com/commvnist/Moose
+cd Moose
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
 ```
+
+Keep the folder: updates are built there. PostgreSQL, Valkey, LiveKit and
+Caddy are downloaded, as exactly the images `deploy/compose.yaml` names.
 
 It checks that the name reaches this machine, starts the server with HTTPS,
 and prints a link. Open the link to set the server up and become its owner.
@@ -73,7 +83,7 @@ machine has another public address, or its address changes, set it:
 | Type | To |
 |---|---|
 | `sudo moose doctor` | see how the server is doing, and what to mend |
-| `sudo moose update` | get the newest version |
+| `sudo moose update` | start a newer version (see [Updating](#updating)) |
 | `sudo moose rollback` | go back to the version before |
 | `sudo moose backup` | back up now; it also happens each night |
 | `sudo moose restore` | put a backup back, here or on a new machine |
@@ -86,10 +96,6 @@ machine has another public address, or its address changes, set it:
 Every command checks what it can before it changes anything, can be run
 again, and says whether your data is safe and what to type next. Only one
 change runs at a time.
-
-A server installed with 0.6.2 or earlier gets the command `moose` on its
-second update. Until then, `sudo sh /opt/moose/install.sh --update` does
-the same.
 
 Another program is called `moose` too. If the machine has it, the installer
 leaves it alone and says so: use `sudo /opt/moose/moose` then wherever this
@@ -114,30 +120,34 @@ Some settings people look for (all are [below](#every-setting)):
   quarter of the rest for your members' conversations. Files in
   conversations are refused once their part is full, so raise the limit if
   your people mostly write each other directly. Of what is left, no one
-  person or other server takes more than a share. If your conversations
-  already held more than their part when you updated to 0.7, their files are
-  still taken for 30 days, and the log says each day how many are left. In
-  the last quarter of the limit, the 1 GB of files each person may start an
-  hour shrinks as space runs out.
+  person or other server takes more than a share. In the last quarter of the
+  limit, the 1 GB of files each person may start an hour shrinks as space
+  runs out.
 
 Notifications need no setting up.
 
 ## Updating
 
+In the folder you built the server in:
+
 ```sh
-sudo moose update
+git pull
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never moose update
 ```
 
-It downloads the new version and checks your settings with it while the
+Give both settings each time. Without them, `moose update` looks for a
+published server image. There is none yet, so it stops and changes nothing.
+
+It fetches the new version's files and checks your settings with it while the
 server runs on. If there is something new, it backs up the database, reads
 that backup back, and starts the new version. If that doesn't start, or
 HTTPS stops working, it goes back by itself to the version that ran, and
 says why. Then nothing was lost. An update that would leave less than 1 GB
 free stops with nothing changed.
 
-Updating from 0.6: run the update twice, with
-`sudo sh /opt/moose/install.sh --update`. The second run installs the
-moose command and nightly backups.
+A server of 0.7.0 or earlier can't be updated: install anew, as the
+[changelog](../CHANGELOG.md) of 0.8.0 says.
 
 If a new version runs but misbehaves:
 
@@ -154,10 +164,6 @@ If the earlier version can't use the database as it is now, the rollback
 says so and leaves the server as it was. Then you can go back with that
 version's own database, by adding `--with-data`. That is a restore: read
 "Putting a backup back" first.
-
-Going back to a version before 0.7.0 soon after a restore: channels and
-conversations nobody has opened since the restore would stay silent there.
-The rollback counts them and asks first.
 
 ## Backups
 
@@ -253,9 +259,6 @@ the server. Taking the restore back opens it again. Tell people not to erase
 such a device or clear its data before: it may hold the only copy of their
 account.
 
-A bot built from the Rust crate of a version before 0.7.0 can stay silent
-after a restore until you build it again.
-
 **What can be refused:** the server takes the changes back in order. It
 refuses one that lists a device belonging to another member, and no later
 change comes back past it. Its log then says "refused a change that
@@ -276,8 +279,8 @@ nobody sees new messages, and have the channels' encryption start again.
 
 The server notices a database loaded into another PostgreSQL, skips message
 numbers at once, and `moose doctor` asks which of the two it was. It doesn't
-notice when a copy or snapshot of the whole disk is put back, nor a backup
-made before 0.7.0: say `restored yes` then.
+notice when a copy or snapshot of the whole disk is put back: say
+`restored yes` then. A backup from 0.7.0 or earlier can't be put back.
 
 ## Moving to a new machine
 
@@ -289,7 +292,10 @@ made before 0.7.0: say `restored yes` then.
 4. On the new machine, with Docker installed:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s restore /root/20261219T101500Z
+git clone https://github.com/commvnist/Moose
+cd Moose
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh restore /root/20261219T101500Z
 ```
 
 People's apps carry on by themselves once DNS points at the new machine. The
@@ -372,52 +378,34 @@ something of your own, put it in another Compose file and name that in
 
 ### Checking what you run
 
-Releases from v0.3.0 on are signed, and rebuild from source to the same
-bytes. [releases.md](releases.md) says how to check a release's signature,
-rebuild it yourself, and compare the server in your image with it.
+You build the server from the source you cloned, so what you check is that
+source: `git log -1` in its folder says which commit it is. No release is
+signed or published yet. Once one is, [releases.md](releases.md) says how to
+check its signature and rebuild it.
 
-Not yet: an update checks no signature. It runs, as root, the
-`install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
-`main` when it runs, and the images their tags name then:
-`ghcr.io/commvnist/moose:latest` (the newest build of `main`) and the
-Postgres, Valkey and Caddy images by their tags. The server image isn't
-among the files a release signs (its digest isn't in `SHA256SUMS`), so
-[releases.md](releases.md) can check the server binary inside it, but not
-the image. To choose what runs, pin a release (see "Pinning a release").
+The build takes its base images by digest and its dependencies by lockfile,
+and `compose.yaml` names the other four images by digest, so all of them
+change only when the source does.
+
+An update checks no signature. It runs, as root, the `install.sh` in the
+folder `MOOSE_SOURCE` names, or the one on `main` at GitHub without it.
+
+### A machine that can't download
+
+`MOOSE_PULL=never` keeps the installer from looking for the server's image
+anywhere but on the machine. It still downloads the other four images where
+they are missing. To bring them all from another machine, use `docker save`
+and `docker load`. The machine then needs Docker's containerd image store,
+the default on new installs since Docker 29: `docker info` shows
+`driver-type: io.containerd.snapshotter.v1`. The older store doesn't know
+loaded images by their digest, and the installer tries to download them.
 
 ### Pinning a release
 
-By default the server runs `ghcr.io/commvnist/moose:latest`, the newest
-build of `main`, and each update moves to it. A published release also has
-an image under its version, such as `ghcr.io/commvnist/moose:v0.8.0`.
-
-**Check first that the release is published.** This page names v0.8.0 ahead
-of that: when 0.8.0 was merged it had no tag and no image, and the commands
-below fail until it has both. It is published once
-`docker pull ghcr.io/commvnist/moose:v0.8.0` works and `v0.8.0` is among
-the repository's tags.
-
-A release's image expects the `compose.yaml` of the same release, so pin
-both: `MOOSE_IMAGE` names the image, and `MOOSE_SOURCE` the release's
-`deploy` folder to take the stack's files from. To install a release:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/v0.8.0/deploy/install.sh | sudo MOOSE_IMAGE=ghcr.io/commvnist/moose:v0.8.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/Moose/v0.8.0/deploy sh -s chat.example.org
-```
-
-The installer keeps `MOOSE_IMAGE` in `/opt/moose/.env`; it doesn't keep
-`MOOSE_SOURCE`, so give that on every update. To pin a server that is
-already installed, or to move to a later release, give both:
-
-```sh
-sudo MOOSE_IMAGE=ghcr.io/commvnist/moose:v0.8.0 MOOSE_SOURCE=https://raw.githubusercontent.com/commvnist/Moose/v0.8.0/deploy moose update
-```
-
-To follow `main` again, delete the `MOOSE_IMAGE` line from
-`/opt/moose/.env` and run `sudo moose update`. Read
-[CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
-A server updated past 0.1.0 can't move back to 0.1.0: its database no
-longer has a key 0.1.0 needs to store members' key requests.
+The server stays on what you built last: nothing updates it by itself. To
+build a particular version, name its commit before the build:
+`git switch --detach <commit>`. Read [CHANGELOG.md](../CHANGELOG.md) before
+moving back to an earlier one.
 
 ### What the server keeps about people
 
@@ -426,8 +414,7 @@ no client's network address to its logs or its database, and when someone
 deletes a friend request or invite from their inbox, it forgets who sent it.
 Caddy keeps no log of visits. It notes a request only when it fails on the
 way, as while the server restarts: when, which method, and what went wrong,
-never who asked or the address asked for. Servers before 0.6.1 noted those
-too; see the [changelog](../CHANGELOG.md) for clearing them. Its rate limits
+never who asked or the address asked for. Its rate limits
 by network address live in memory only and reset when it restarts. Backups
 hold what the server held when they were taken: up to 4 weeks of it here,
 and as long as you keep the copies you make.
@@ -580,10 +567,7 @@ Valkey, and updates keep the count.
 
 If you start the processes yourself, stop those of the old version before
 you start the first of a new one, or of an older one on the way back.
-Processes of one version take turns bringing the database up to date. One
-of version 0.6.2 or earlier that starts at the same moment can end either
-of them with "deadlock detected"; nothing is lost, and starting that one
-again is enough.
+They take turns bringing the database up to date.
 
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its
@@ -607,12 +591,6 @@ whoever set them up with `moose-bot`) and incoming webhooks; see
 [bots.md](bots.md). Servers take neither until you turn them on:
 `sudo moose set MOOSE_BOTS=yes`.
 
-Turn them on only once your members' desktop and Android apps are on a
-release whose changelog lists bots and webhooks (the first release after
-0.3.0). An older app can't read a community's log once it holds a bot or a
-webhook, and stops at that entry until it is updated; the web app updates
-with the server.
-
 While they are off, the server refuses adding a bot or making a webhook, and
 every webhook URL answers 404. Removing a bot and deleting a webhook always
 work, so turning the switch off again stops new ones without stranding the
@@ -621,8 +599,8 @@ ones that exist.
 Posts to a webhook reach the server unencrypted and wait in its database for
 a member's app, or the webhook's bot, to encrypt them into the channel: at
 most 100 per webhook, for at most a day. The server never logs a webhook
-URL, whose last part is its secret, and from 0.6.1 on neither does the
-bundled Caddy. If you put another proxy in front, keep it from logging
-`/v1/hooks/` paths, and the `access_token` in `/livekit/` ones. The limits
-on webhook posts (30 a minute each, bursts of 10) and bot messages (1 a
-second, bursts of 10) are counted per server process.
+URL, whose last part is its secret, and neither does the bundled Caddy. If
+you put another proxy in front, keep it from logging `/v1/hooks/` paths, and
+the `access_token` in `/livekit/` ones. The limits on webhook posts (30 a
+minute each, bursts of 10) and bot messages (1 a second, bursts of 10)
+are counted per server process.

@@ -5,11 +5,6 @@
 #
 # It uses the names a real server has and deletes what is under them at its
 # end, so it runs only on a machine without a server or anything left of one.
-#
-# With MOOSE_TEST_OLD_INSTALL (an earlier release's install.sh, with its
-# compose.yaml, Caddyfile and livekit.yaml beside it) and
-# MOOSE_TEST_OLD_IMAGE (that release's image), it also installs that
-# release and updates it to this checkout with the earlier script.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -401,10 +396,16 @@ cp -a "$backup" "$WORK/copy"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update > "$WORK/outb4" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
 check "a server whose database is gone doesn't start empty" "grep -q 'would start empty' '$WORK/outb4' && ! docker volume inspect moose_postgres >/dev/null 2>&1"
-# A folder from before good/ was kept, as 0.6.0 leaves it.
+# Nor without the copy of what ran well.
 rm -rf "$WORK/stack/good"
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$DOMAIN" > "$WORK/outb4b" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
 check "nor does one that only its backups tell of" "grep -q 'would start empty' '$WORK/outb4b' && ! docker volume inspect moose_postgres >/dev/null 2>&1"
+# A backup from before 0.8.0 names its server by another setting.
+cp -a "$backup" "$WORK/copy-old"
+rm -f "$WORK/copy-old/SHA256SUMS"
+sed -i 's/^MOOSE_/OLDNAME_/' "$WORK/copy-old/.env"
+MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy-old" > "$WORK/outb4c" 2>&1 && { echo "FAIL a backup from before 0.8.0 was accepted"; exit 1; }
+check "a backup from 0.7.0 or earlier is refused in plain words" "grep -q 'is from 0.7.0 or earlier' '$WORK/outb4c' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
 # A restored server that doesn't start leaves the backup's data in place.
 if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5a" 2>&1; then
     echo "FAIL a restored server that doesn't start reported success"; exit 1
@@ -425,27 +426,4 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 
-# A server of an earlier release, updated by that release's own script,
-# which fetches this one's files and image but doesn't run its script.
-OLD_INSTALL="${MOOSE_TEST_OLD_INSTALL:-}" OLD_IMAGE="${MOOSE_TEST_OLD_IMAGE:-}"
-if [ -n "$OLD_INSTALL" ] && [ -n "$OLD_IMAGE" ]; then
-    (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1) || true
-    docker compose -p moose down -v >/dev/null 2>&1 || true
-    forget_moose
-    running() { docker inspect -f '{{.Image}}' "$(cd "$WORK/old" && docker compose ps -q moosed | head -n 1)"; }
-    # That script keeps the image it was first given, as an earlier
-    # release's .env does, so the tag is moved on in its place.
-    docker tag "$OLD_IMAGE" moose:test-old
-    MOOSE_IMAGE=moose:test-old MOOSE_SOURCE="$(cd "$(dirname "$OLD_INSTALL")" && pwd)" MOOSE_DIR="$WORK/old" \
-        sh "$OLD_INSTALL" "$DOMAIN" > "$WORK/outo1" 2>&1 || { cat "$WORK/outo1"; exit 1; }
-    check "the earlier release serves over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null && [ \"\$(running)\" = \"\$(docker inspect -f '{{.Id}}' '$OLD_IMAGE')\" ]"
-    docker tag "$IMAGE" moose:test-old
-    MOOSE_IMAGE=moose:test-old MOOSE_DIR="$WORK/old" sh "$WORK/old/install.sh" --update > "$WORK/outo2" 2>&1 || { cat "$WORK/outo2"; exit 1; }
-    check "its update runs this image over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null && [ \"\$(running)\" = \"\$(docker inspect -f '{{.Id}}' '$IMAGE')\" ]"
-    check "it keeps this install.sh for the next update" "cmp -s '$WORK/old/install.sh' deploy/install.sh"
-    check "it has no moose yet" "[ ! -e /usr/local/bin/moose ] && [ ! -e '$WORK/old/moose' ]"
-    MOOSE_DIR="$WORK/old" sh "$WORK/old/install.sh" --update > "$WORK/outo3" 2>&1 || { cat "$WORK/outo3"; exit 1; }
-    check "the update after installs moose and nightly backups" "grep -qs '$WORK/old/' /usr/local/bin/moose && { grep -qs '$WORK/old/' /etc/cron.d/moose-backup || grep -qs '$WORK/old/' /etc/systemd/system/moose-backup.service; }"
-    check "and says so" "grep -q 'Set up the moose command, nightly backups and' '$WORK/outo3' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
-fi
 echo "install test passed"

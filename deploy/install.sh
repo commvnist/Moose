@@ -1,7 +1,10 @@
 #!/bin/sh
 # Installs a Moose server, and looks after one.
 #
-#   curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org
+# With a server image built from this repository (README.md, "Install a
+# server"), in the repository's folder:
+#
+#   sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
 #
 # That leaves this script in /opt/moose and the command `moose`, which
 # runs it: `sudo moose update`, say. `sudo sh /opt/moose/install.sh
@@ -122,7 +125,7 @@ is_healthy() { # is_healthy <container>
 image_id() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null; }
 image_of() { docker inspect -f '{{.Image}}' "$(container "$1")" 2>/dev/null; } # image_of <service>
 
-version_of() { # version_of <image>: 0.6.2, say
+version_of() { # version_of <image>: 0.8.0, say
     local v
     v="$(docker run --rm --network none "$1" version 2>/dev/null | sed -n 's/^moosed //p')" || v=""
     printf '%s' "${v:-an unknown version}"
@@ -302,9 +305,6 @@ check_settings() {
     local said why
     if said="$(compose_next run --rm --no-deps -T moosed check-config 2>&1)"; then return 0; fi
     printf '%s\n' "$said" >> "$LOG"
-    # A server from before 0.7.0 reads its settings first and then doesn't
-    # know the command, which answers the question too.
-    case "$said" in *'unknown command'*) BEFORE_070=1; return 0 ;; esac
     why="$(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)"
     [ -z "$why" ] || fail "The settings can't work: $why. $SAFE"
     fail "The server's program couldn't be run to check the settings. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
@@ -708,9 +708,9 @@ recover() {
 
 # ---- Backups: $DIR/backups/<UTC time> ----
 #
-# Each holds postgres.dump (the database), files/ (members' files; those of
-# 0.6.2 and earlier have media.tar), files.list (their sizes), .env, the files of STACK, and image and
-# version (what ran, if it ran well). Files never change once stored, so a
+# Each holds postgres.dump (the database), files/ (members' files),
+# files.list (their sizes), .env, the files of STACK, and image and version
+# (what ran, if it ran well). Files never change once stored, so a
 # backup links to those the volume or the last backup has where it can, and
 # takes next to no room until members delete some. An older one whose files/
 # was deleted to save room has the file files-not-kept.
@@ -990,8 +990,6 @@ put_files_back() { # put_files_back <the backup's folder>
     [ -d "$to" ] || fail "Members' files have no folder on this machine's disk (the Docker volume moose_media). $SAFE"
     if [ -d "$1/files" ]; then
         cp -aln "$1/files/." "$to/" 2>/dev/null || cp -an "$1/files/." "$to/" 2>> "$LOG" || return 1
-    elif [ -f "$1/media.tar" ]; then
-        tar -x --skip-old-files -f "$1/media.tar" -C "$to" 2>> "$LOG" || return 1
     fi
     # A copy made by another account belongs to that one.
     chown -R --reference="$to" "$to"
@@ -1002,6 +1000,7 @@ put_files_back() { # put_files_back <the backup's folder>
 # elsewhere before that still has them, whatever its mark says.
 check_backup() { # check_backup <its folder>
     [ -s "$1/postgres.dump" ] && [ -s "$1/.env" ] || fail "$1 isn't a backup of a server: it has no postgres.dump or .env. Copied with scp or rsync, names that start with a dot may have stayed behind. $SAFE"
+    [ -n "$(setting MOOSE_DOMAIN "$1/.env")" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"
     [ ! -f "$1/SHA256SUMS" ] || (cd "$1" && sha256sum -c --quiet SHA256SUMS) >> "$LOG" 2>&1 \
         || fail "The backup $1 is damaged: its files aren't what they were when it was made. Use another one. $SAFE"
     NO_FILES=""
@@ -1011,7 +1010,6 @@ check_backup() { # check_backup <its folder>
         NO_FILES="$(files_gone "$1")"
         warn "Members' files weren't kept in this backup, to save room. Of those it names, $NO_FILES aren't on this server either: messages come back without them"
     fi
-    [ ! -f "$1/media.tar" ] || tar -tf "$1/media.tar" > /dev/null 2>> "$LOG" || fail "The backup $1 is damaged: media.tar can't be read. Use another one. $SAFE"
 }
 
 # How many rows are here now that the backup being restored doesn't have, by
@@ -1292,16 +1290,14 @@ update() { # update [--newest]
         if ! is_held; then
             doing "Fetching the newest version"
             for f in $STACK install.sh; do fetch "$f" "$NEXT"; done
-            # The new version's own script knows best what it needs. One
-            # from before 0.7.0 couldn't go on from here, so this one stays.
-            grep -q MOOSE_HANDED_OVER "$NEXT/install.sh" || rm -f "${NEXT:?}/install.sh"
-            if [ -f "$NEXT/install.sh" ] && ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
+            # The new version's own script knows best what it needs.
+            if ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
                 MOOSE_HANDED_OVER=1 MOOSE_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
             fi
         fi
     fi
     [ ! -f "$NEXT/install.sh" ] || for f in $TOOLS; do fetch "$f" "$NEXT"; done
-    # A server installed before calls holds nothing on their ports yet.
+    # A call server that doesn't run holds nothing on its ports.
     docker ps --filter label=com.docker.compose.project=moose --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
@@ -1314,8 +1310,7 @@ update() { # update [--newest]
         ok "Newest version: $new"
     fi
     name_unknown_settings "$NEXT"
-    # A server updated by a script from before 0.7.0 gets these on the
-    # update after.
+    # What this run adds because it was missing.
     had_command=""; [ ! -e "$OWN_COMMAND" ] || had_command=1
     had_nightly=""; ! { is_our_nightly "$TIMER" || is_our_nightly "$CRON"; } || had_nightly=1
     had_guide=""; ! grep -q '^# Settings' "$DIR/.env" || had_guide=1
@@ -1368,24 +1363,6 @@ prepare_version() { # prepare_version <backup>
     TO="$(version_of "$image")"
 }
 
-# A restore moves each group's step on by 2^20 and more (db.rs, `MOVE_STEPS`),
-# and the first app of 0.7.0 or later to open it starts it again there. The
-# apps before that can't, and would go on sending what nobody can read.
-ask_about_waiting() {
-    local waiting answer
-    case "$TO" in 0.[0-6].*) ;; *) return 0 ;; esac
-    waiting="$(query "SELECT count(*) FROM groups WHERE epoch - start_epoch >= 1048576")" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
-    [ "$waiting" != 0 ] || return 0
-    say ""
-    say "Since the restore nobody has opened $waiting of the channels and conversations"
-    say "here. On $TO people can't read what is new in those: only 0.7.0 and later can set"
-    say "their encryption up again. So first let someone who is in them open the app and"
-    say "wait a minute, or go back and update again later."
-    [ -z "$yes" ] || return 0
-    answer="$(ask "Go back all the same? Type yes:")" || fail "This needs an answer typed at a terminal, or --yes. $SAFE"
-    [ "$answer" = yes ] || fail "Not done. $SAFE"
-}
-
 rollback() { # rollback [<backup>] [--with-data] [--yes]
     local from with_data yes a domain was
     from="" with_data="" yes=""
@@ -1416,7 +1393,6 @@ rollback() { # rollback [<backup>] [--with-data] [--yes]
     else
         say "Going back from $was to $TO, which ran on $(backup_time "$DIR/backups/$from")."
         say "Messages, files and settings stay as they are now."
-        ask_about_waiting
         ROLLBACK="$from"
         apply_next "$domain" "Going back to $TO"
     fi
@@ -1611,13 +1587,8 @@ say_what_goes() { # say_what_goes <folder>
     say "  accounts: $accounts"
     say "  changes to communities and groups (who is in them, channels, roles): $log"
     say ""
-    if [ -n "${BEFORE_070:-}" ]; then
-        say "IMPORTANT: if someone joined or left since then, nobody may be able to send in"
-        say "that community or group afterwards. Version 0.7.0 and later cure that."
-    else
-        say "People's apps give the changes to communities and groups back by themselves"
-        say "once they connect. The messages and accounts don't come back."
-    fi
+    say "People's apps give the changes to communities and groups back by themselves"
+    say "once they connect. The messages and accounts don't come back."
     if [ "$accounts" != 0 ]; then
         say ""
         say "IMPORTANT: accounts that will then exist only on their owners' devices: $accounts."
@@ -1641,7 +1612,6 @@ restore_mark() {
     query "SELECT concat_ws(' ', convert_from(value, 'UTF8')::json->>'steps_moved', convert_from(value, 'UTF8')::json->>'went_back', convert_from(value, 'UTF8')::json->>'at')
         FROM server_settings WHERE name = 'restored'"
 }
-steps_moved() { case "$(restore_mark)" in 'true '*) ;; *) return 1 ;; esac; }
 
 # What to do once the server has lost what the apps still know.
 say_apps_give_back() {
@@ -1665,15 +1635,7 @@ say_restored() { # say_restored <folder>
     say "Your server is back to $(backup_time "$1")."
     say "Messages, accounts and groups made after that are gone from the server. Messages"
     say "people had received by then stay on their devices."
-    if steps_moved; then
-        say_apps_give_back
-    else
-        say "Check two things:"
-        say "  - anyone you removed after that is still removed;"
-        say "  - a device that was lost or removed after that: remove it again."
-        say "If people can't send in a community, someone joined or left it after the backup."
-        say "Version 0.7.0 and later cure that: sudo $MOOSE update --newest"
-    fi
+    say_apps_give_back
     [ -z "${BACKUP:-}" ] || say "To take this restore back: sudo $MOOSE restore $BACKUP"
 }
 
@@ -1834,12 +1796,8 @@ Nothing was changed." ;;
     SAFE="Messages and files are untouched. Run the same command again to finish."
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
     [ -z "${said:-}" ] || fail "That didn't work: $said. Your server runs as before."
-    if steps_moved; then
-        ok "The server runs, and people's apps set the channels' encryption up again"
-        say_apps_give_back
-    else
-        ok "Noted. Version 0.7.0 and later do the rest: sudo $MOOSE update --newest"
-    fi
+    ok "The server runs, and people's apps set the channels' encryption up again"
+    say_apps_give_back
 }
 
 # start: runs the server as it is, after it or a part of it stopped.
@@ -1941,11 +1899,6 @@ look_at_server() {
     c="$(container moosed)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
     said="$(docker exec "$c" moosed status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
-    case "$said" in
-        *'unknown command'*)
-            attention "This version ($(version_of "$(image_of moosed)")) can't say how its database and calls are" "0.7.0 and later can: sudo $MOOSE update"
-            return ;;
-    esac
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
     if is_held; then attention "It runs $value and stays on it, since a rollback" "For the newest version: sudo $MOOSE update --newest"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
@@ -2087,7 +2040,6 @@ look_at_settings() {
     said="$(name_unknown_settings "$DIR")"
     [ -z "$said" ] || { ASIDE=$((ASIDE + $(printf '%s\n' "$said" | wc -l))); say "$said"; }
     if ! said="$(compose run --rm --no-deps -T moosed check-config 2>&1)"; then
-        case "$said" in *'unknown command'*) return 0 ;; esac
         wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)" "Change them with sudo $MOOSE set"
     fi
 }
