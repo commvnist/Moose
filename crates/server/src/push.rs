@@ -38,9 +38,9 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 
-use comvoip_core::address::Host;
-use comvoip_core::keys::PublicKey;
-use comvoip_proto::v1 as pb;
+use moose_core::address::Host;
+use moose_core::keys::PublicKey;
+use moose_proto::v1 as pb;
 
 use crate::account::{Failure, bearer_hash, signed_in};
 use crate::community::{CommunityService, Failure as Refusal, Mentioned};

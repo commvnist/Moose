@@ -9,12 +9,12 @@
 
 use std::collections::BTreeMap;
 
-use comvoip_core::community::{Attested, Id, sign_attestation, verify_attestation};
-use comvoip_core::gossip::{
+use moose_core::community::{Attested, Id, sign_attestation, verify_attestation};
+use moose_core::gossip::{
     self, PAUSE_AFTER_SECONDS, Trust, WARN_AFTER_SECONDS, moderator_last_seen,
 };
-use comvoip_core::keys::PublicKey;
-use comvoip_proto::v1::{self as pb, Signed, client_frame::Request};
+use moose_core::keys::PublicKey;
+use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
 use crate::{Engine, Event, Notice, Pending};
 

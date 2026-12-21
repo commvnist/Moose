@@ -5,7 +5,7 @@
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
 use axum::response::{IntoResponse, Response};
-use comvoip_proto::v1::ErrorCode;
+use moose_proto::v1::ErrorCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

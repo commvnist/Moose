@@ -170,7 +170,7 @@ These are the commands CI runs ([.github/workflows](.github/workflows)).
 rustup target add wasm32-unknown-unknown
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo clippy -p comvoip-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
@@ -194,7 +194,7 @@ cargo test --workspace --locked
 
 ```sh
 cargo install --locked wasm-bindgen-cli --version 0.2.130
-cargo build --locked -p comvoip-server
+cargo build --locked -p moose-server
 cd web
 npm ci --ignore-scripts
 npx playwright install --with-deps chromium
@@ -225,7 +225,7 @@ cd native && ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
 ```sh
 docker build -f deploy/Dockerfile -t comvoip .
-cargo build --release --locked -p comvoip-server
+cargo build --release --locked -p moose-server
 sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
 ```
 

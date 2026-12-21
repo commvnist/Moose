@@ -5,7 +5,7 @@
 //! release, on the host it should judge:
 //!
 //! ```sh
-//! cargo test -p comvoip-server --release --test load -- --ignored --nocapture
+//! cargo test -p moose-server --release --test load -- --ignored --nocapture
 //! ```
 //!
 //! The server runs in this process, so the clients' work shares its CPU:

@@ -72,8 +72,8 @@ import init, {
   unwrap_for_password,
   wrap_for_passkey,
   wrap_for_password,
-} from "./wasm/comvoip_wasm.js";
-import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
+} from "./wasm/moose_wasm.js";
+import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { UNOPENABLE, cutToSize, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
@@ -5286,7 +5286,7 @@ function invitedTo(s: Space): string[] {
   const settled = new Set([...community.members, ...community.bans].map((m) => m.id));
   const named = [...new Set(community.invited)].filter((id) => !waiting.has(id) && !settled.has(id));
   if (named.length > 0) {
-    // Newest first, its kinds as comvoip-wasm's `manage::audit` words them.
+    // Newest first, its kinds as moose-wasm's `manage::audit` words them.
     const log = JSON.parse(s.session.audit()) as { sequence: number; author: string; kind: string; target?: string }[];
     const oldest = log.at(-1)?.sequence ?? 0;
     for (const id of named) {
@@ -6453,7 +6453,7 @@ async function moveConversation(key: string, to: string, placement = false) {
 /// by itself (on unless the app is built with `VITE_MOOSE_PLACEMENT=0`):
 /// it shares this device's round trips with the conversation's members,
 /// and the device whose turn it is moves the conversation once placement
-/// (comvoip-core `placement`) names a server. Off, it does neither; moves
+/// (moose-core `placement`) names a server. Off, it does neither; moves
 /// others' apps make are followed either way.
 const PLACE_CONVERSATIONS = import.meta.env.VITE_MOOSE_PLACEMENT !== "0";
 /// How often the app looks whether a conversation is due a measurement or

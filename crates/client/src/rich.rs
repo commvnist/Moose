@@ -7,7 +7,7 @@
 //! dropping the rest; [`check`] refuses a malformed one before it is
 //! queued, so a sender learns at once.
 
-use comvoip_proto::v1 as pb;
+use moose_proto::v1 as pb;
 
 /// Custom emoji one message carries at most.
 pub const MAX_EMOJI: usize = 10;
@@ -60,7 +60,7 @@ pub struct Shown {
     pub attachments: Vec<pb::Attachment>,
     /// The server id of the message replied to.
     pub reply_to: Option<u64>,
-    /// The ref (comvoip-core `message_ref`) of the message a reply,
+    /// The ref (moose-core `message_ref`) of the message a reply,
     /// reaction or edit names; readers apply it only to the message with
     /// that ref.
     pub target_ref: Option<[u8; 16]>,

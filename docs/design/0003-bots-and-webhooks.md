@@ -158,5 +158,5 @@ S6. docs: bots and webhooks guide — delivers R15 (docs) — proven by running 
 
 ## Open questions
 
-1. May `comvoip-bot` use `tokio-tungstenite` at runtime (today a test-only dependency of `comvoip-server`, 0.29 in the lockfile)? Recommended: yes; it is the WebSocket client the server's own tests already run against this gateway. Delegated by the owner (2026-12-15); taken.
+1. May `comvoip-bot` use `tokio-tungstenite` at runtime (today a test-only dependency of `moose-server`, 0.29 in the lockfile)? Recommended: yes; it is the WebSocket client the server's own tests already run against this gateway. Delegated by the owner (2026-12-15); taken.
 2. Staging: a switch off by default and a two-release rollout (recommended), or bots on at once, breaking older desktop and Android apps in any community that adds a bot. Delegated; the switch and staging are taken.

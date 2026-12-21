@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use common::kept::{bring, stored_file};
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_server::media::{CopiedFile, Noted};
-use comvoip_server::peer::{self, PullError};
+use moose_core::address::Host;
+use moose_server::media::{CopiedFile, Noted};
+use moose_server::peer::{self, PullError};
 
 const A: &str = "a.example";
 const B: &str = "b.example";
@@ -626,7 +626,7 @@ async fn a_copy_whose_log_is_too_many_bytes_is_refused() {
             };
             let mut body = entry.encode_to_vec();
             body.extend_from_slice(&unknown_field);
-            assert!(body.len() <= comvoip_core::community::MAX_ENTRY_BYTES);
+            assert!(body.len() <= moose_core::community::MAX_ENTRY_BYTES);
             let signed = chat.alice.identity.sign(Purpose::CommunityEntry, body);
             previous = entry_hash(&signed);
             sequences.push(sequence);
@@ -760,7 +760,7 @@ async fn a_copy_whose_old_hub_went_silent_holds_its_account_until_it_ends() {
     .execute(&b.pool)
     .await
     .unwrap();
-    comvoip_server::moves::sweep(&b.app).await.unwrap();
+    moose_server::moves::sweep(&b.app).await.unwrap();
     let started = Instant::now();
     let left = "SELECT count(*) FROM spaces WHERE id = $1";
     while sqlx::query_scalar::<_, i64>(left)
@@ -804,7 +804,7 @@ async fn the_sweep_resumes_a_copy_whose_copier_stopped() {
         .await
         .unwrap();
     let started = Instant::now();
-    while b.app.copies.available_permits() < comvoip_server::moves::COPIES_AT_ONCE {
+    while b.app.copies.available_permits() < moose_server::moves::COPIES_AT_ONCE {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the copier didn't stop within 30 seconds"
@@ -820,14 +820,14 @@ async fn the_sweep_resumes_a_copy_whose_copier_stopped() {
         .app
         .copies
         .clone()
-        .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
+        .try_acquire_many_owned(moose_server::moves::COPIES_AT_ONCE as u32)
         .unwrap();
     sqlx::query("UPDATE spaces SET progress_at = now() - interval '2 hours' WHERE id = $1")
         .bind(id as i64)
         .execute(&b.pool)
         .await
         .unwrap();
-    comvoip_server::moves::sweep(&b.app).await.unwrap();
+    moose_server::moves::sweep(&b.app).await.unwrap();
     landed(b, id).await;
     assert!(at_b_bob.open_space(id).await.unwrap().member);
     assert_eq!(messages(b, id).await, messages(a, chat.space).await);
@@ -891,7 +891,7 @@ async fn a_copier_whose_copy_was_taken_over_mid_request_writes_nothing() {
     stall.commit().await.unwrap();
 
     let started = Instant::now();
-    while b.app.copies.available_permits() < comvoip_server::moves::COPIES_AT_ONCE {
+    while b.app.copies.available_permits() < moose_server::moves::COPIES_AT_ONCE {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the copier didn't stop within 30 seconds"
@@ -1291,7 +1291,7 @@ async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
         .app
         .copies
         .clone()
-        .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
+        .try_acquire_many_owned(moose_server::moves::COPIES_AT_ONCE as u32)
         .unwrap();
     let waits = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
         .await
@@ -1313,7 +1313,7 @@ async fn a_stopped_copy_of_someone_without_an_account_takes_no_members_turn() {
         .app
         .copies
         .clone()
-        .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
+        .try_acquire_many_owned(moose_server::moves::COPIES_AT_ONCE as u32)
         .unwrap();
     sqlx::query(
         "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
@@ -1324,7 +1324,7 @@ async fn a_stopped_copy_of_someone_without_an_account_takes_no_members_turn() {
     .execute(&b.pool)
     .await
     .unwrap();
-    comvoip_server::moves::resume(&b.app, 70).await.unwrap();
+    moose_server::moves::resume(&b.app, 70).await.unwrap();
     ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
         .await
         .unwrap();

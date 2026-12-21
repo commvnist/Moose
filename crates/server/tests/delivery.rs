@@ -21,7 +21,7 @@ fn text(body: &str) -> pb::Content {
     }
 }
 
-fn body(opened: &comvoip_core::encryption::Opened) -> String {
+fn body(opened: &moose_core::encryption::Opened) -> String {
     match &opened.content.kind {
         Some(pb::content::Kind::Text(t)) => t.body.clone(),
         other => panic!("expected text, got {other:?}"),
@@ -866,7 +866,7 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
         "INSERT INTO claimed_key_packages (space, device_key, reference) VALUES (0, $1, $2)",
     )
     .bind(owner.device.public().as_bytes().as_slice())
-    .bind(comvoip_core::encryption::key_package_ref(&package).unwrap())
+    .bind(moose_core::encryption::key_package_ref(&package).unwrap())
     .execute(&server.app.pool)
     .await
     .unwrap();
@@ -988,7 +988,7 @@ async fn a_member_stores_at_most_its_budget_of_commits_and_messages() {
     let (_server, owner, mut owner_client) = founded().await;
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
     let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
-    let budget = comvoip_server::delivery::STORE_BUDGET_BYTES as usize;
+    let budget = moose_server::delivery::STORE_BUDGET_BYTES as usize;
     let mut used = 0;
     let mut last = None;
     // Commits up to about 200 KiB short of the 64 MiB budget.
@@ -1050,7 +1050,7 @@ async fn oversized_or_empty_deliveries_are_refused_before_anything_is_stored() {
             }),
         )
         .await;
-    let max = comvoip_server::delivery::MAX_ENVELOPE_BYTES;
+    let max = moose_server::delivery::MAX_ENVELOPE_BYTES;
     let err = owner_client
         .send(general, 0, vec![0; max + 1])
         .await
@@ -1058,7 +1058,7 @@ async fn oversized_or_empty_deliveries_are_refused_before_anything_is_stored() {
     assert_eq!(code(&err), ErrorCode::TooLarge);
     let err = owner_client.send(general, 0, vec![]).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::Malformed);
-    let package_max = comvoip_server::delivery::MAX_KEY_PACKAGE_BYTES;
+    let package_max = moose_server::delivery::MAX_KEY_PACKAGE_BYTES;
     let err = owner_client
         .publish_packages(vec![vec![0; package_max + 1]])
         .await
@@ -1428,7 +1428,7 @@ async fn claims_at_once_from_one_member_take_only_its_share_of_one_time_packages
         .count();
     assert_eq!(
         one_time,
-        comvoip_server::delivery::ONE_TIME_CLAIMS_PER_CLAIMER as usize,
+        moose_server::delivery::ONE_TIME_CLAIMS_PER_CLAIMER as usize,
         "one identity's claims at once take its share of one-time packages, no more"
     );
 }
@@ -1714,7 +1714,7 @@ async fn a_message_waits_for_a_commit_another_process_is_storing_and_then_is_sta
 
 // -- Attachments ------------------------------------------------------------
 
-use comvoip_core::attachment;
+use moose_core::attachment;
 use sha2::{Digest, Sha256};
 
 /// A file sealed as an app seals it, with its read secret.
@@ -1725,7 +1725,7 @@ struct File {
 
 impl File {
     fn of(plain: &[u8]) -> Self {
-        let secret: [u8; 32] = comvoip_server::random_bytes();
+        let secret: [u8; 32] = moose_server::random_bytes();
         Self {
             sealed: attachment::seal(&[3; 32], plain),
             secret,
@@ -1781,7 +1781,7 @@ impl Client {
             epoch,
             envelope: vec![0xAB; 64],
             control: false,
-            send_id: comvoip_server::random_bytes::<16>().to_vec(),
+            send_id: moose_server::random_bytes::<16>().to_vec(),
             attachments: files,
             wake: None,
             ..Default::default()
@@ -2145,10 +2145,10 @@ async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_at
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(channel)),
                 subject: Some(pb::set_overwrite::Subject::Role(
-                    comvoip_core::community::EVERYONE,
+                    moose_core::community::EVERYONE,
                 )),
                 allow: 0,
-                deny: comvoip_core::permissions::Permissions::ATTACH_FILES.0,
+                deny: moose_core::permissions::Permissions::ATTACH_FILES.0,
             }),
         )
         .await;
@@ -2169,10 +2169,10 @@ async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_at
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(channel)),
                 subject: Some(pb::set_overwrite::Subject::Role(
-                    comvoip_core::community::EVERYONE,
+                    moose_core::community::EVERYONE,
                 )),
-                allow: comvoip_core::permissions::Permissions::ATTACH_FILES.0,
-                deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+                allow: moose_core::permissions::Permissions::ATTACH_FILES.0,
+                deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
             }),
         )
         .await;
@@ -2376,8 +2376,7 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
     let dir = media_dir();
     let pool = PgPool::connect_lazy("postgres://unused/unused").unwrap();
     for _ in 0..300 {
-        let open =
-            || comvoip_server::media::Media::open(pool.clone(), dir.clone(), 100, 20, [0; 32]);
+        let open = || moose_server::media::Media::open(pool.clone(), dir.clone(), 100, 20, [0; 32]);
         let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
         a.unwrap().unwrap();
         b.unwrap().unwrap();
@@ -2448,7 +2447,7 @@ async fn a_device_is_given_only_its_own_welcome_entries_and_the_tree() {
     assert_ne!(alice_welcome.welcome, carol_welcome.welcome);
     // Each joins by its own copy; Alice's copy opens nothing for Carol.
     let at = |_| Ok(readers.clone());
-    let hint = comvoip_core::encryption::commit_head_hint(&sent.commit);
+    let hint = moose_core::encryption::commit_head_hint(&sent.commit);
     assert!(
         carol_device
             .join_at(&alice_welcome.welcome, &alice_welcome.tree, hint, at)
@@ -2606,7 +2605,7 @@ async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused(
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
     let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
     let commit = spare_commit(&me, &mut group, &readers);
-    let limit = comvoip_server::delivery::MAX_REPLY_PART_BYTES;
+    let limit = moose_server::delivery::MAX_REPLY_PART_BYTES;
     // Under 32 MiB in all, but the welcome and the tree together would
     // make a reply past the frame.
     let submit = pb::SubmitCommit {
@@ -2619,7 +2618,7 @@ async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused(
         call: false,
         tree: vec![2; limit / 2 + 1],
     };
-    for piece in parts(&submit, comvoip_proto::COMMIT_PART_BYTES)
+    for piece in parts(&submit, moose_proto::COMMIT_PART_BYTES)
         .iter()
         .rev()
         .skip(1)
@@ -2630,14 +2629,14 @@ async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused(
             Ok(Reply::Ok(_))
         ));
     }
-    let last = parts(&submit, comvoip_proto::COMMIT_PART_BYTES)
+    let last = parts(&submit, moose_proto::COMMIT_PART_BYTES)
         .pop()
         .unwrap();
     let err = owner_client.request(last).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::TooLarge);
 }
 
-/// `cargo test -p comvoip-server --release --test delivery creating_a_group_of_3000 -- --ignored --nocapture`
+/// `cargo test -p moose-server --release --test delivery creating_a_group_of_3000 -- --ignored --nocapture`
 #[tokio::test]
 #[ignore = "builds 3,000 key packages; run by hand with --release"]
 async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
@@ -2694,7 +2693,7 @@ async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
     println!("create_ms {create_ms} bytes {size}");
     // Over the 15 MiB an app sends whole, and the old commit limit.
     assert!(size > 15 * 1024 * 1024, "{size}");
-    let pieces = parts(&submit, comvoip_proto::COMMIT_PART_BYTES);
+    let pieces = parts(&submit, moose_proto::COMMIT_PART_BYTES);
     for piece in &pieces[..pieces.len() - 1] {
         assert!(matches!(
             owner_client.request(piece.clone()).await,
@@ -2780,10 +2779,10 @@ fn hide(channel: u64) -> Change {
     Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(channel)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            comvoip_core::community::EVERYONE,
+            moose_core::community::EVERYONE,
         )),
         allow: 0,
-        deny: comvoip_core::permissions::Permissions::VIEW_CHANNEL.0,
+        deny: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
     })
 }
 
@@ -2791,7 +2790,7 @@ fn show(channel: u64) -> Change {
     Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(channel)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            comvoip_core::community::EVERYONE,
+            moose_core::community::EVERYONE,
         )),
         allow: 0,
         deny: 0,
@@ -2836,7 +2835,7 @@ async fn start_shared_group(
 #[tokio::test]
 async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_segment() {
     let (server, owner, mut client) = founded_with(|c| {
-        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+        c.group_mode = moose_core::encryption::GroupMode::Shared;
     })
     .await;
     let general = client
@@ -2981,7 +2980,7 @@ async fn groups_at(client: &mut Client, at: u64) -> Result<Vec<(u64, Vec<u64>)>,
 #[tokio::test]
 async fn a_group_whose_named_channel_is_deleted_still_orders_its_other_channel_after_the_sweep() {
     let (server, owner, mut client) = founded_with(|c| {
-        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+        c.group_mode = moose_core::encryption::GroupMode::Shared;
     })
     .await;
     let general = client
@@ -3032,7 +3031,7 @@ async fn a_group_whose_named_channel_is_deleted_still_orders_its_other_channel_a
 #[tokio::test]
 async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped() {
     let (server, owner, mut client) = founded_with(|c| {
-        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+        c.group_mode = moose_core::encryption::GroupMode::Shared;
     })
     .await;
     let general = client
@@ -3312,7 +3311,7 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
                 target: Some(pb::set_overwrite::Target::Channel(channel)),
                 subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
                 allow: 0,
-                deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+                deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
             }),
         )
         .await;
@@ -3333,7 +3332,7 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
     // so they come after whoever can make one.
     let ranks = |head, waiting: [&Person; 2]| {
         let mut waiting = waiting.map(|p| p.device.public());
-        waiting.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
+        waiting.sort_by_key(|d| moose_core::encryption::committer_order(channel, head, d));
         [&[owner.device.public()][..], &waiting]
             .concat()
             .iter()
@@ -3382,7 +3381,7 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
 fn ranks(channel: u64, head: u64, inside: &[PublicKey], waiting: &[PublicKey]) -> Vec<Vec<u8>> {
     let sorted = |devices: &[PublicKey]| {
         let mut devices = devices.to_vec();
-        devices.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
+        devices.sort_by_key(|d| moose_core::encryption::committer_order(channel, head, d));
         devices
     };
     let ranked = [sorted(inside), sorted(waiting)].concat();
@@ -3767,9 +3766,9 @@ async fn a_thread_roots_only_on_a_top_level_text_of_its_channel_and_pins_need_ma
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(channel)),
                 subject: Some(pb::set_overwrite::Subject::Role(
-                    comvoip_core::community::EVERYONE,
+                    moose_core::community::EVERYONE,
                 )),
-                allow: comvoip_core::permissions::Permissions::MANAGE_MESSAGES.0,
+                allow: moose_core::permissions::Permissions::MANAGE_MESSAGES.0,
                 deny: 0,
             }),
         )
@@ -3986,7 +3985,7 @@ async fn a_reply_sent_while_its_root_is_being_deleted_waits_and_is_refused() {
 
 // -- Sealed sending (decision record 0006) -----------------------------------
 
-use comvoip_core::tokens::{Blinded, Class, Token};
+use moose_core::tokens::{Blinded, Class, Token};
 
 /// Tokens fetched for each `(class, channel, count)`, unblinded against
 /// the key the answer names; an empty list where none were issued.
@@ -4021,7 +4020,7 @@ async fn fetch_tokens(
             if issued.evaluated.is_empty() {
                 return vec![];
             }
-            let info = comvoip_core::tokens::info(0, class, channel, answer.rights, answer.period);
+            let info = moose_core::tokens::info(0, class, channel, answer.rights, answer.period);
             b.finish(&key, &info, &issued.evaluated, &issued.proof)
                 .unwrap()
         })
@@ -4651,7 +4650,7 @@ async fn a_sealed_deletion_pays_as_a_reader_and_only_for_a_message_it_takes_back
         channel,
         epoch,
         envelope: vec![1; 100],
-        delete_tag: comvoip_core::deletion::tag(&secret).to_vec(),
+        delete_tag: moose_core::deletion::tag(&secret).to_vec(),
         ..Default::default()
     };
     let deletion = |id: u64, secret: [u8; 32], payment| {
@@ -4766,7 +4765,7 @@ async fn a_repeat_without_tokens_doesnt_tell_that_a_deleted_message_is_reported(
     let text = |n: u8, payment| {
         Request::SendMessage(pb::SendMessage {
             send_id: vec![n; 16],
-            delete_tag: comvoip_core::deletion::tag(&[n; 32]).to_vec(),
+            delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
             payment,
             ..base.clone()
         })
@@ -4786,7 +4785,7 @@ async fn a_repeat_without_tokens_doesnt_tell_that_a_deleted_message_is_reported(
             )
             .bind(channel as i64)
             .bind(stored.id as i64)
-            .bind(comvoip_server::gateway::now_seconds() as i64)
+            .bind(moose_server::gateway::now_seconds() as i64)
             .execute(&server.pool)
             .await
             .unwrap();
@@ -4845,7 +4844,7 @@ async fn a_sealed_text_is_stored_once_whatever_another_member_stored_under_its_s
             other => panic!("unexpected reply {other:?}"),
         }
     };
-    let tag = |secret: u8| comvoip_core::deletion::tag(&[secret; 32]).to_vec();
+    let tag = |secret: u8| moose_core::deletion::tag(&[secret; 32]).to_vec();
     for (n, theirs, held_by) in [
         (1, tag(100), "nothing: left there"),
         (2, vec![], "nothing: left there, without a tag"),
@@ -4865,7 +4864,7 @@ async fn a_sealed_text_is_stored_once_whatever_another_member_stored_under_its_s
             )
             .bind(channel as i64)
             .bind(first.id as i64)
-            .bind(comvoip_server::gateway::now_seconds() as i64)
+            .bind(moose_server::gateway::now_seconds() as i64)
             .execute(&server.pool)
             .await
             .unwrap();
@@ -4926,7 +4925,7 @@ async fn a_text_first_sent_before_there_were_tags_is_stored_once() {
     .bind(channel as i64)
     .bind(group.epoch() as i64)
     .bind(vec![1u8; 100])
-    .bind(comvoip_server::gateway::now_seconds() as i64)
+    .bind(moose_server::gateway::now_seconds() as i64)
     .bind(vec![7u8; 16])
     .fetch_one(&server.pool)
     .await
@@ -4943,7 +4942,7 @@ async fn a_text_first_sent_before_there_were_tags_is_stored_once() {
             epoch: group.epoch(),
             envelope: vec![2; 100],
             send_id: vec![id; 16],
-            delete_tag: comvoip_core::deletion::tag(&[7; 32]).to_vec(),
+            delete_tag: moose_core::deletion::tag(&[7; 32]).to_vec(),
             payment,
             ..Default::default()
         })

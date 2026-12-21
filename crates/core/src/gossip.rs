@@ -12,7 +12,7 @@
 //! that does not replay is ignored, and one that conflicts with the
 //! server's is the server's word against an author who signed two.
 
-use comvoip_proto::v1::{Signed, SpaceKind};
+use moose_proto::v1::{Signed, SpaceKind};
 
 use crate::community::{Attested, Community, EntryError, Hash, Id, entry_hash, equivocation};
 use crate::keys::PublicKey;
@@ -258,8 +258,8 @@ pub fn answer(log: &[Signed], after: u64, through: u64) -> Vec<Signed> {
 
 /// An entry's exact cost inside an `EntriesDelivery`.
 fn prost_len(entry: &Signed) -> usize {
-    use comvoip_proto::Message as _;
-    comvoip_proto::v1::EntriesDelivery {
+    use moose_proto::Message as _;
+    moose_proto::v1::EntriesDelivery {
         entries: vec![entry.clone()],
     }
     .encoded_len()

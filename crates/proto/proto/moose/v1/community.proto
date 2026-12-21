@@ -3,11 +3,11 @@ syntax = "proto3";
 // The signed community log. Every change to a community is an entry signed
 // by the identity key of the member who made it, over its content and the
 // previous entry's hash. The server and every client replay the log with the
-// same rules (comvoip-core `community`), so no party trusts another's account
+// same rules (moose-core `community`), so no party trusts another's account
 // of who may do what.
-package comvoip.v1;
+package moose.v1;
 
-import "comvoip/v1/identity.proto";
+import "moose/v1/identity.proto";
 
 message CommunityEntry {
   uint64 sequence = 1;       // 0 for the founding entry, then +1
@@ -77,11 +77,11 @@ message Found {
   string name = 1;
   Signed owner_document = 2; // the owner's identity document
   SpaceKind kind = 3;
-  // An 8-byte random salt || the first 8 bytes of SHA-256("comvoip.v1
+  // An 8-byte random salt || the first 8 bytes of SHA-256("moose.v1
   // names-key" || names key): names the key that seals this log's names,
-  // which the server never sees (comvoip-core `names`).
+  // which the server never sees (moose-core `names`).
   bytes names_key_id = 30;
-  // Sealed under the names key (comvoip-core `names`); the plain field
+  // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_name = 31;
 }
@@ -95,14 +95,14 @@ message SetCommunity {
   optional JoinPolicy join_policy = 3;
   optional uint32 retention_days = 4; // 0 keeps messages forever
   // Moderation settings. Each is checked against its limits when an entry
-  // is made (comvoip-core `Community::check_new`); replay skips one that
+  // is made (moose-core `Community::check_new`); replay skips one that
   // breaks them, as releases that predate the field skip it.
   optional VerificationLevel verification_level = 20; // communities only
   optional AutomodRules automod = 21; // replaces the whole rule set
   // Names the log's names key where Found named none; ignored once one is
   // named (the key never changes) or when not 16 bytes.
   optional bytes names_key_id = 30;
-  // Sealed under the names key (comvoip-core `names`); the plain field
+  // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   optional bytes sealed_name = 31;
 }
@@ -150,7 +150,7 @@ message Links {
 message CreateCategory {
   string name = 1;
   int64 position = 2;
-  // Sealed under the names key (comvoip-core `names`); the plain field
+  // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_name = 30;
 }
@@ -178,7 +178,7 @@ message CreateChannel {
   // titles, each with its replies as its thread. Fixed at creation;
   // ignored on voice channels. Apps that predate it show a text channel.
   bool forum = 50;
-  // Sealed under the names key (comvoip-core `names`); the plain field
+  // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_name = 30;
   bytes sealed_topic = 31;
@@ -207,7 +207,7 @@ message CreateRole {
   uint64 permissions = 3;
   bool hoist = 4;
   bool mentionable = 5;
-  // Sealed under the names key (comvoip-core `names`); the plain field
+  // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_name = 30;
 }
@@ -291,7 +291,7 @@ message Kick {
 message Ban {
   bytes member = 1;
   string reason = 2;
-  // Sealed under the names key (comvoip-core `names`); the plain field
+  // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_reason = 30;
 }
@@ -315,7 +315,7 @@ message Timeout {
 message SetNickname {
   bytes member = 1;
   string nickname = 2; // empty clears it
-  // Sealed under the names key (comvoip-core `names`); the plain field
+  // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.
   bytes sealed_nickname = 30;
 }

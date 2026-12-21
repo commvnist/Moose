@@ -4,10 +4,10 @@ syntax = "proto3";
 // to conversations, posted by other people's apps to the recipient's
 // home server (POST /v1/inbox/{name}) and fetched by the recipient's
 // devices.
-package comvoip.v1;
+package moose.v1;
 
-import "comvoip/v1/community.proto";
-import "comvoip/v1/identity.proto";
+import "moose/v1/community.proto";
+import "moose/v1/identity.proto";
 
 // Signed by the sender's identity key (context "moose.v1 inbox-item").
 message InboxItem {

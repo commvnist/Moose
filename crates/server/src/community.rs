@@ -10,14 +10,14 @@
 
 use std::net::IpAddr;
 
-use comvoip_core::address::Host;
-use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
-use comvoip_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
-use comvoip_core::identity::KnownIdentity;
-use comvoip_core::keys::PublicKey;
-use comvoip_core::wait;
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
+use moose_core::address::Host;
+use moose_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
+use moose_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
+use moose_core::identity::KnownIdentity;
+use moose_core::keys::PublicKey;
+use moose_core::wait;
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -872,7 +872,7 @@ impl CommunityService {
             .filter(|(device, _)| self.events.is_connected(self.space, device))
             .map(|(device, owner)| {
                 let order =
-                    comvoip_core::encryption::committer_order(group, state.head_sequence, device);
+                    moose_core::encryption::committer_order(group, state.head_sequence, device);
                 ((waiting.contains_key(device), order), *device, *owner)
             })
             .collect();
@@ -883,7 +883,7 @@ impl CommunityService {
                 channels.iter().any(|&c| {
                     state
                         .channel_permissions(owner, c, now)
-                        .contains(comvoip_core::permissions::Permissions::SEND_MESSAGES)
+                        .contains(moose_core::permissions::Permissions::SEND_MESSAGES)
                 })
             })
             .take(RANKED)
@@ -1276,7 +1276,7 @@ impl CommunityService {
         member: &PublicKey,
         channel: Id,
         now: u64,
-    ) -> comvoip_core::permissions::Permissions {
+    ) -> moose_core::permissions::Permissions {
         let (permissions, waits_from) = {
             let guard = self.state.read().await;
             let held = self.held.read().expect("held lock");
@@ -1285,7 +1285,7 @@ impl CommunityService {
                     c.channel_permissions(member, channel, now),
                     c.wait_counts_from(member),
                 ),
-                None => return comvoip_core::permissions::Permissions::NONE,
+                None => return moose_core::permissions::Permissions::NONE,
             }
         };
         // A joiner sets their join entry's time, so a relayed join dated
@@ -1294,8 +1294,7 @@ impl CommunityService {
         if let Some(sequence) = waits_from {
             let stored = self.stored_at(sequence).await.unwrap_or(u64::MAX);
             if stored.saturating_add(community::VERIFICATION_WAIT_SECONDS) > now {
-                return permissions
-                    .minus(comvoip_core::permissions::Permissions::UNVERIFIED_REVOKES);
+                return permissions.minus(moose_core::permissions::Permissions::UNVERIFIED_REVOKES);
             }
         }
         permissions
@@ -1332,7 +1331,7 @@ impl CommunityService {
     }
 
     /// The sequence of the log's newest entry that may narrow what members
-    /// may send or read, which send tokens name ([`comvoip_core::tokens`]);
+    /// may send or read, which send tokens name ([`moose_core::tokens`]);
     /// 0 before the community is founded.
     pub async fn rights(&self) -> u64 {
         self.state.read().await.as_ref().map_or(0, |c| c.rights)
@@ -1352,7 +1351,7 @@ impl CommunityService {
 
     /// Whether `member` may attach files in some channel now.
     pub async fn may_attach_somewhere(&self, member: &PublicKey, now: u64) -> bool {
-        use comvoip_core::permissions::Permissions;
+        use moose_core::permissions::Permissions;
         let guard = self.state.read().await;
         let held = self.held.read().expect("held lock");
         let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
@@ -1400,7 +1399,7 @@ impl CommunityService {
             .iter()
             .filter(|(id, _)| {
                 c.channel_permissions(id, channel, now)
-                    .contains(comvoip_core::permissions::Permissions::MANAGE_MESSAGES)
+                    .contains(moose_core::permissions::Permissions::MANAGE_MESSAGES)
             })
             .map(|(id, m)| {
                 let d = m.identity.document();
@@ -1430,7 +1429,7 @@ impl CommunityService {
             .copied()
             .filter(|&ch| {
                 c.channel_permissions(member, ch, now)
-                    .contains(comvoip_core::permissions::Permissions::MANAGE_MESSAGES)
+                    .contains(moose_core::permissions::Permissions::MANAGE_MESSAGES)
             })
             .collect()
     }
@@ -1466,7 +1465,7 @@ impl CommunityService {
         wake: &pb::Wake,
         now: u64,
     ) -> Option<Mentioned> {
-        use comvoip_core::permissions::Permissions;
+        use moose_core::permissions::Permissions;
         let guard = self.state.read().await;
         let c = guard.as_ref()?;
         if c.is_conversation() {
@@ -1510,7 +1509,7 @@ impl CommunityService {
         let guard = self.state.read().await;
         guard.as_ref().is_some_and(|c| {
             c.channels.get(&channel).is_some_and(|ch| {
-                ch.kind == comvoip_core::community::ChannelKind::Voice || c.is_conversation()
+                ch.kind == moose_core::community::ChannelKind::Voice || c.is_conversation()
             })
         })
     }
@@ -2260,7 +2259,7 @@ impl CommunityService {
             .fetch_optional(&self.pool)
             .await
             .map_err(ServerError::from)?;
-            let owner = package.and_then(|p| comvoip_core::encryption::key_package_owner(&p));
+            let owner = package.and_then(|p| moose_core::encryption::key_package_owner(&p));
             let Some((owner, signer)) = owner else {
                 continue;
             };
@@ -2887,7 +2886,7 @@ impl CommunityService {
                 .keys()
                 .filter(|m| {
                     c.base_permissions(m)
-                        .intersects(comvoip_core::gossip::MODERATION)
+                        .intersects(moose_core::gossip::MODERATION)
                 })
                 .map(|m| m.to_vec())
                 .collect()

@@ -40,7 +40,7 @@ check() { if (eval "$2"); then echo "ok   $1"; else echo "FAIL $1"; exit 1; fi; 
 # without it, the host's release binary is put in one.
 IMAGE="${MOOSE_TEST_IMAGE:-}"
 if [ -z "$IMAGE" ]; then
-    cargo build --release --quiet -p comvoip-server
+    cargo build --release --quiet -p moose-server
     docker build --quiet --target prebuilt -f deploy/Dockerfile -t comvoip:test . >/dev/null
     IMAGE=comvoip:test
 fi

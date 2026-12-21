@@ -13,9 +13,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use common::*;
-use comvoip_server::calls::sign;
-use comvoip_server::config::LiveKitConfig;
-use comvoip_server::crashed_calls::ROUNDS;
+use moose_server::calls::sign;
+use moose_server::config::LiveKitConfig;
+use moose_server::crashed_calls::ROUNDS;
 use serde_json::{Value, json};
 
 const KEY: &str = "moose";

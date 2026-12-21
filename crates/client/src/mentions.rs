@@ -5,10 +5,10 @@
 //! can wake the devices of those named (design 0011). `@here` names who is
 //! online, whose devices need no waking, so it makes no hint.
 
-use comvoip_core::community::{Community, Id};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::permissions::Permissions;
-use comvoip_proto::v1 as pb;
+use moose_core::community::{Community, Id};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
+use moose_proto::v1 as pb;
 
 /// Hints for at most this many identities and roles each, as the server
 /// reads no more.

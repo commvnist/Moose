@@ -14,10 +14,10 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_core::permissions::Permissions;
-use comvoip_server::calls;
-use comvoip_server::config::LiveKitConfig;
+use moose_core::address::Host;
+use moose_core::permissions::Permissions;
+use moose_server::calls;
+use moose_server::config::LiveKitConfig;
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -240,7 +240,7 @@ fn deny(channel: u64, bits: Permissions) -> Change {
     Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(channel)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            comvoip_core::community::EVERYONE,
+            moose_core::community::EVERYONE,
         )),
         allow: 0,
         deny: bits.0,
@@ -916,7 +916,7 @@ fn presented(device: &SigningKey, ticket: Signed, via: &str, time: u64) -> Signe
             ticket: Some(ticket),
             via: via.into(),
             time,
-            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+            nonce: moose_server::random_bytes::<16>().to_vec(),
         }
         .encode_to_vec(),
     )
@@ -1159,7 +1159,7 @@ async fn a_ticket_the_hub_signed_for_one_of_vias_users_needs_that_devices_own_si
     let removed = f
         .bob
         .document_with(&format!("bob@{VIA}"), 9, vec![f.bob.device.public()]);
-    comvoip_server::identity::accept_document(pool, events, &removed, None, None)
+    moose_server::identity::accept_document(pool, events, &removed, None, None)
         .await
         .unwrap();
     let for_bob = ticket_signed_by(

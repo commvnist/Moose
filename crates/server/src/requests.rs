@@ -20,10 +20,10 @@ use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
-use comvoip_core::address::Host;
-use comvoip_proto::v1::ErrorCode;
 use futures_util::task::AtomicWaker;
 use http_body::{Frame, SizeHint};
+use moose_core::address::Host;
+use moose_proto::v1::ErrorCode;
 
 use crate::account::Failure;
 use crate::community::site;

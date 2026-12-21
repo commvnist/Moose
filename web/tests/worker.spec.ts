@@ -44,7 +44,7 @@ inside.warn = (w) => {
 test.beforeAll(async () => {
   const asked = readdirSync(path("../src"))
     .filter((f) => f.endsWith(".ts"))
-    .flatMap((f) => [...readFileSync(path(`../src/${f}`), "utf8").matchAll(/\{([^}]*)\} from "\.\/wasm\/comvoip_wasm\.js"/g)]);
+    .flatMap((f) => [...readFileSync(path(`../src/${f}`), "utf8").matchAll(/\{([^}]*)\} from "\.\/wasm\/moose_wasm\.js"/g)]);
   const names = new Set(asked.flatMap(([, list]) => list.split(",").flatMap((n) => n.trim() || [])));
   const made = readFileSync(path("./fake/engine.ts"), "utf8");
   const missing = [...names].filter((n) => !new RegExp(`export (const|class) ${n}\\b`).test(made));
@@ -60,8 +60,8 @@ test.beforeAll(async () => {
         name: "stand-in",
         enforce: "pre",
         resolveId(id) {
-          if (id.endsWith("/comvoip_wasm.js")) return path("./fake/engine.ts");
-          if (id.includes("comvoip_wasm_bg.wasm")) return "\0no-wasm";
+          if (id.endsWith("/moose_wasm.js")) return path("./fake/engine.ts");
+          if (id.includes("moose_wasm_bg.wasm")) return "\0no-wasm";
         },
         load: (id) => (id === "\0no-wasm" ? "export default ''" : undefined),
         transform(code, id) {

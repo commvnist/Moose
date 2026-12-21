@@ -3,8 +3,8 @@
 //! The box binds the channel and the sender, so a member can't copy another
 //! member's command into another channel or pass it off as their own.
 
-use comvoip_proto::Message;
-use comvoip_proto::v1 as pb;
+use moose_proto::Message;
+use moose_proto::v1 as pb;
 use zeroize::Zeroizing;
 
 use crate::community::Id;

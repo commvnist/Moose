@@ -1,7 +1,7 @@
 //! The ComVOIP core and client engine as a WebAssembly module, for the web
 //! app's worker.
 //!
-//! Build: `cargo build -p comvoip-wasm --release --target
+//! Build: `cargo build -p moose-wasm --release --target
 //! wasm32-unknown-unknown`, then `wasm-bindgen --target web` on the
 //! output.
 //!
@@ -13,23 +13,23 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{
+use moose_client::{
     Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Signing, Trust, Unsent,
     rich,
 };
-use comvoip_core::account::{Suite, VaultKey};
-use comvoip_core::address::{Address, Host, suggest_name as suggest};
-use comvoip_core::attachment;
-use comvoip_core::community::Id;
-use comvoip_core::encryption::HeldKey;
-use comvoip_core::identity::{
+use moose_core::account::{Suite, VaultKey};
+use moose_core::address::{Address, Host, suggest_name as suggest};
+use moose_core::attachment;
+use moose_core::community::Id;
+use moose_core::encryption::HeldKey;
+use moose_core::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
     revoke_device, sign_document, verify_document,
 };
-use comvoip_core::keys::{self, CodeCheck, PublicKey, SigningKey};
-use comvoip_core::permissions::Permissions;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, Signed};
+use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
+use moose_core::permissions::Permissions;
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, Signed};
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -222,7 +222,7 @@ fn signed(encoded: &str) -> Result<Signed, JsError> {
 /// `public`, unpadded base64url.
 #[wasm_bindgen]
 pub fn link_key() -> String {
-    let (secret, public) = comvoip_core::link::new_key();
+    let (secret, public) = moose_core::link::new_key();
     json!({ "secret": b64(&secret), "public": b64(&public) }).to_string()
 }
 
@@ -230,7 +230,7 @@ pub fn link_key() -> String {
 /// device's one-time public keys.
 #[wasm_bindgen]
 pub fn link_code(new_device: &str, signed_in: &str) -> Result<String, JsError> {
-    Ok(comvoip_core::link::code(
+    Ok(moose_core::link::code(
         &key32(new_device)?,
         &key32(signed_in)?,
     ))
@@ -239,7 +239,7 @@ pub fn link_code(new_device: &str, signed_in: &str) -> Result<String, JsError> {
 /// `text`, sealed by the new device to the signed-in device's one-time key.
 #[wasm_bindgen]
 pub fn link_seal_to_signed_in(signed_in: &str, text: &str) -> Result<String, JsError> {
-    Ok(b64(&comvoip_core::link::seal_to_signed_in(
+    Ok(b64(&moose_core::link::seal_to_signed_in(
         &key32(signed_in)?,
         text.as_bytes(),
     )))
@@ -249,14 +249,14 @@ pub fn link_seal_to_signed_in(signed_in: &str, text: &str) -> Result<String, JsE
 #[wasm_bindgen]
 pub fn link_open_as_signed_in(secret: &str, sealed: &str) -> Result<String, JsError> {
     let opened =
-        comvoip_core::link::open_as_signed_in(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
+        moose_core::link::open_as_signed_in(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
     String::from_utf8(opened.to_vec()).map_err(err)
 }
 
 /// `text`, sealed by the signed-in device to the new device's one-time key.
 #[wasm_bindgen]
 pub fn link_seal_to_new_device(new_device: &str, text: &str) -> Result<String, JsError> {
-    Ok(b64(&comvoip_core::link::seal_to_new_device(
+    Ok(b64(&moose_core::link::seal_to_new_device(
         &key32(new_device)?,
         text.as_bytes(),
     )))
@@ -266,7 +266,7 @@ pub fn link_seal_to_new_device(new_device: &str, text: &str) -> Result<String, J
 #[wasm_bindgen]
 pub fn link_open_as_new_device(secret: &str, sealed: &str) -> Result<String, JsError> {
     let opened =
-        comvoip_core::link::open_as_new_device(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
+        moose_core::link::open_as_new_device(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
     String::from_utf8(opened.to_vec()).map_err(err)
 }
 
@@ -275,8 +275,8 @@ pub fn link_open_as_new_device(secret: &str, sealed: &str) -> Result<String, JsE
 /// SHA-256, is what the server keeps.
 #[wasm_bindgen]
 pub fn attachment_keys() -> String {
-    let key: [u8; 32] = comvoip_core::keys::random_bytes();
-    let secret: [u8; 32] = comvoip_core::keys::random_bytes();
+    let key: [u8; 32] = moose_core::keys::random_bytes();
+    let secret: [u8; 32] = moose_core::keys::random_bytes();
     json!({
         "key": b64(&key),
         "secret": b64(&secret),
@@ -296,9 +296,9 @@ pub fn attachment_chunk() -> Vec<f64> {
 #[wasm_bindgen]
 pub fn open_community_name(key: &str, sealed: &str) -> Option<String> {
     let key = key32(key).ok()?;
-    comvoip_core::names::open_text(
+    moose_core::names::open_text(
         &key,
-        comvoip_core::names::Field::CommunityName,
+        moose_core::names::Field::CommunityName,
         &unb64(sealed).ok()?,
     )
 }
@@ -366,9 +366,7 @@ pub fn attachment_open_chunk(
 /// link another device opens.
 #[wasm_bindgen]
 pub fn qr_svg(text: &str) -> Result<String, JsError> {
-    Ok(comvoip_core::qr::encode(text.as_bytes())
-        .map_err(err)?
-        .svg())
+    Ok(moose_core::qr::encode(text.as_bytes()).map_err(err)?.svg())
 }
 
 // -- Contact verification ---------------------------------------------------
@@ -384,7 +382,7 @@ fn public_key(text: &str) -> Result<PublicKey, JsError> {
 #[wasm_bindgen]
 pub fn contact_check(mine: &str, theirs: &str) -> Result<String, JsError> {
     let (mine, theirs) = (public_key(mine)?, public_key(theirs)?);
-    let qr = comvoip_core::qr::encode(keys::verification_code(&mine, &theirs).as_bytes())
+    let qr = moose_core::qr::encode(keys::verification_code(&mine, &theirs).as_bytes())
         .map_err(err)?
         .svg();
     Ok(json!({ "number": keys::safety_number(&mine, &theirs), "qr": qr }).to_string())
@@ -512,7 +510,7 @@ pub fn take_back(
         .iter()
         .map(|k| public_key(k))
         .collect::<Result<Vec<_>, _>>()?;
-    let next = comvoip_core::identity::take_back(
+    let next = moose_core::identity::take_back(
         &signing_key(identity_seed)?,
         &signed(newest)?,
         &documents,
@@ -528,7 +526,7 @@ pub fn take_back(
 #[wasm_bindgen]
 pub fn fork_winner(a: &str, b: &str) -> Result<String, JsError> {
     let (a, b) = (signed(a)?, signed(b)?);
-    let winner = comvoip_core::identity::fork_winner(&a, &b).map_err(err)?;
+    let winner = moose_core::identity::fork_winner(&a, &b).map_err(err)?;
     Ok(if *winner == a { "a" } else { "b" }.into())
 }
 
@@ -536,7 +534,7 @@ pub fn fork_winner(a: &str, b: &str) -> Result<String, JsError> {
 /// identity: base64url.
 #[wasm_bindgen]
 pub fn merge_fork(identity_seed: &str, winner: &str, loser: &str) -> Result<String, JsError> {
-    let merged = comvoip_core::identity::merge_fork(
+    let merged = moose_core::identity::merge_fork(
         &signing_key(identity_seed)?,
         &signed(winner)?,
         &signed(loser)?,
@@ -556,7 +554,7 @@ pub fn move_proof(
     now_ms: f64,
 ) -> Result<String, JsError> {
     let host = Host::parse(host).map_err(err)?;
-    let signature = comvoip_core::account::sign_move_proof(
+    let signature = moose_core::account::sign_move_proof(
         &signing_key(identity_seed)?,
         &host,
         name,
@@ -581,13 +579,13 @@ pub fn member_move_proof(
 ) -> Result<String, JsError> {
     let member = signing_key(seed)?;
     let host = Host::parse(host).map_err(err)?;
-    let profile = comvoip_core::member::profile(
+    let profile = moose_core::member::profile(
         &signing_key(identity_seed)?,
         &signed(document)?,
         &member.public(),
     );
     let signature =
-        comvoip_core::account::sign_move_proof(&member, &host, name, (now_ms / 1000.0) as u64);
+        moose_core::account::sign_move_proof(&member, &host, name, (now_ms / 1000.0) as u64);
     Ok(json!({ "profile": b64(&profile), "signature": b64(&signature) }).to_string())
 }
 
@@ -612,7 +610,7 @@ pub fn change_keys(
     let device = SigningKey::generate();
     let now = (now_ms / 1000.0) as u64;
     let certificate = issue_device_certificate(&identity, device.public(), label, now);
-    let (statement, next) = comvoip_core::identity::rotate_identity(
+    let (statement, next) = moose_core::identity::rotate_identity(
         &recovery,
         &signed(document)?,
         &identity,
@@ -620,7 +618,7 @@ pub fn change_keys(
         now,
     )
     .map_err(|e| match e {
-        comvoip_core::identity::IdentityError::NotRecoveryKey => wrong(),
+        moose_core::identity::IdentityError::NotRecoveryKey => wrong(),
         other => err(other),
     })?;
     Ok(json!({
@@ -648,11 +646,11 @@ pub fn rotate_member(
 ) -> Result<String, JsError> {
     let wrong = || JsError::new("That isn't your recovery key.");
     let recovery = RecoveryKey::parse(recovery).map_err(|_| wrong())?;
-    let member_recovery = comvoip_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?)
-        .ok_or_else(wrong)?;
+    let member_recovery =
+        moose_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?).ok_or_else(wrong)?;
     let old = signing_key(seed)?;
     let new = SigningKey::generate();
-    let statement = comvoip_core::identity::sign_rotation(
+    let statement = moose_core::identity::sign_rotation(
         &member_recovery,
         old.public(),
         new.public(),
@@ -676,9 +674,9 @@ pub fn reseal_member(
 ) -> Result<String, JsError> {
     let recovery = RecoveryKey::parse(recovery).map_err(err)?;
     let identity = verify_document(&signed(document)?).map_err(err)?;
-    let member_recovery = comvoip_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?)
+    let member_recovery = moose_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?)
         .ok_or_else(|| JsError::new("That recovery key doesn't open this member key's."))?;
-    Ok(b64(&comvoip_core::member::seal_recovery(
+    Ok(b64(&moose_core::member::seal_recovery(
         &member_recovery,
         &identity.recovery.seal_key,
     )))
@@ -706,7 +704,7 @@ pub fn with_recovery(
     let wrong = || JsError::new("That isn't your recovery key.");
     let recovery = RecoveryKey::parse(recovery).map_err(|_| wrong())?;
     let new_recovery = RecoveryKey::parse(new_recovery).map_err(err)?;
-    let next = comvoip_core::identity::change_recovery(
+    let next = moose_core::identity::change_recovery(
         &signing_key(identity_seed)?,
         &signed(document)?,
         &recovery,
@@ -714,7 +712,7 @@ pub fn with_recovery(
         (now_ms / 1000.0) as u64,
     )
     .map_err(|e| match e {
-        comvoip_core::identity::IdentityError::NotRecoveryKey => wrong(),
+        moose_core::identity::IdentityError::NotRecoveryKey => wrong(),
         other => err(other),
     })?;
     Ok(b64(&next.encode_to_vec()))
@@ -751,7 +749,7 @@ pub fn rotated_away(document: &str, statement: &str, newer: &str) -> Result<bool
     } else {
         Some(signed(newer)?)
     };
-    Ok(comvoip_core::identity::rotated_away(
+    Ok(moose_core::identity::rotated_away(
         &signed(document)?,
         &signed(statement)?,
         newer.as_ref(),
@@ -830,7 +828,7 @@ pub fn recovery_public(recovery: &str) -> Result<String, JsError> {
 #[wasm_bindgen]
 pub fn new_member_keys(document: &str) -> Result<String, JsError> {
     let identity = verify_document(&signed(document)?).map_err(err)?;
-    let keys = comvoip_core::member::MemberKeys::generate();
+    let keys = moose_core::member::MemberKeys::generate();
     Ok(json!({
         "seed": b64(&keys.key.to_seed()),
         "recovery": b64(&keys.recovery.public().encode_to_vec()),
@@ -847,7 +845,7 @@ pub fn new_member_keys(document: &str) -> Result<String, JsError> {
 /// [`Session::set_member_profile`], base64url.
 #[wasm_bindgen]
 pub fn member_identity(seed: &str, recovery: &str, identity: &str) -> Result<String, JsError> {
-    use comvoip_core::member;
+    use moose_core::member;
     let member_key = signing_key(seed)?;
     let recovery = pb::RecoveryPublic::decode(unb64(recovery)?.as_slice()).map_err(err)?;
     let identity: Value = serde_json::from_str(identity).map_err(err)?;
@@ -980,15 +978,13 @@ pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
 /// A new invite code, base64url, that a join proves rather than reveals.
 #[wasm_bindgen]
 pub fn new_invite_code() -> String {
-    b64(&comvoip_core::community::new_invite_code())
+    b64(&moose_core::community::new_invite_code())
 }
 
 /// The id [`Session::invites`] gives the invite of `code` (base64url).
 #[wasm_bindgen]
 pub fn invite_id(code: &str) -> Result<String, JsError> {
-    Ok(b64(&comvoip_core::community::invite_code_hash(&unb64(
-        code,
-    )?)))
+    Ok(b64(&moose_core::community::invite_code_hash(&unb64(code)?)))
 }
 
 /// An account list (JSON) keyed on `key` with entry `id` added
@@ -1287,12 +1283,12 @@ impl Session {
     ) -> Result<Option<String>, JsError> {
         let candidates: Vec<String> = serde_json::from_str(candidates).map_err(err)?;
         let loads: Vec<Value> = serde_json::from_str(loads).map_err(err)?;
-        let loads: Vec<(String, comvoip_core::placement::Load)> = loads
+        let loads: Vec<(String, moose_core::placement::Load)> = loads
             .iter()
             .filter_map(|l| {
                 Some((
                     l.get("domain")?.as_str()?.to_owned(),
-                    comvoip_core::placement::Load {
+                    moose_core::placement::Load {
                         at: l.get("at")?.as_u64()?,
                         cpu_spare_pct: u32::try_from(l.get("cpuSparePct")?.as_u64()?).ok()?,
                     },
@@ -1504,7 +1500,7 @@ impl Session {
             let Some(named) = names.get(key.as_bytes().as_slice()) else {
                 continue;
             };
-            let nickname = comvoip_core::names::open_nickname(
+            let nickname = moose_core::names::open_nickname(
                 self.engine.names_key().as_ref(),
                 &named.nickname,
                 &named.sealed_nickname,
@@ -1604,11 +1600,11 @@ impl Session {
     pub fn mentions_me(&self, channel: f64, sender: &str, text: &str, now_ms: f64) -> bool {
         let (Some(c), Some(sender)) = (
             self.engine.community(),
-            comvoip_client::mentions::hex32(sender).and_then(|k| PublicKey::from_bytes(&k).ok()),
+            moose_client::mentions::hex32(sender).and_then(|k| PublicKey::from_bytes(&k).ok()),
         ) else {
             return false;
         };
-        comvoip_client::mentions::mentions_me(
+        moose_client::mentions::mentions_me(
             c,
             &self.engine.identity(),
             &sender,
@@ -2017,23 +2013,22 @@ impl Session {
         max_uses: f64,
         now_ms: f64,
     ) -> Result<String, JsError> {
-        let code = comvoip_core::community::new_invite_code();
+        let code = moose_core::community::new_invite_code();
         let expires_at = if hours > 0.0 {
             (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
         } else {
             0
         };
-        let change = comvoip_proto::v1::community_entry::Change::CreateInvite(
-            comvoip_proto::v1::CreateInvite {
-                code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
+        let change =
+            moose_proto::v1::community_entry::Change::CreateInvite(moose_proto::v1::CreateInvite {
+                code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
                 expires_at,
                 max_uses: max_uses as u32,
-                code_key: comvoip_core::community::invite_code_key(&code)
+                code_key: moose_core::community::invite_code_key(&code)
                     .public()
                     .to_vec(),
                 ..Default::default()
-            },
-        );
+            });
         if !self.changing().change(change, now_ms as u64) {
             return Err(JsError::new("The invite couldn't be made."));
         }
@@ -2050,8 +2045,8 @@ impl Session {
             .map(|c| c.revealing_invites((now_ms / 1000.0) as u64))
             .unwrap_or_default();
         hashes.into_iter().all(|hash| {
-            let change = comvoip_proto::v1::community_entry::Change::RevokeInvite(
-                comvoip_proto::v1::RevokeInvite {
+            let change = moose_proto::v1::community_entry::Change::RevokeInvite(
+                moose_proto::v1::RevokeInvite {
                     code_hash: hash.to_vec(),
                 },
             );
@@ -2061,8 +2056,7 @@ impl Session {
 
     /// The name the log last had for `identity` (hex), also once they left.
     pub fn name_of(&self, identity: &str) -> Option<String> {
-        let id =
-            comvoip_core::keys::PublicKey::from_bytes(&manage::key_hex(identity).ok()?).ok()?;
+        let id = moose_core::keys::PublicKey::from_bytes(&manage::key_hex(identity).ok()?).ok()?;
         match self.engine.member_profile(&id) {
             Some(behind) => Some(behind.display_name.clone()),
             None => self
@@ -2307,8 +2301,8 @@ impl Session {
                         "name": ch.name,
                         "topic": ch.topic,
                         "kind": match ch.kind {
-                            comvoip_core::community::ChannelKind::Text => "text",
-                            comvoip_core::community::ChannelKind::Voice => "voice",
+                            moose_core::community::ChannelKind::Text => "text",
+                            moose_core::community::ChannelKind::Voice => "voice",
                         },
                         "forum": ch.forum,
                         "category": ch.category,
@@ -2349,7 +2343,7 @@ impl Session {
                     // characters.
                     let behind = self.engine.member_profile(id);
                     let own = m.identity.document();
-                    let member_key = comvoip_core::member::is_member_address(&own.address);
+                    let member_key = moose_core::member::is_member_address(&own.address);
                     let document = behind.unwrap_or(own);
                     let name = if member_key && behind.is_none() {
                         member_name(own.address.name())
@@ -2391,9 +2385,9 @@ impl Session {
             json!({
                 "name": c.name,
                 "kind": match c.kind {
-                    comvoip_proto::v1::SpaceKind::Direct => "direct",
-                    comvoip_proto::v1::SpaceKind::Group => "group",
-                    comvoip_proto::v1::SpaceKind::Community => "community",
+                    moose_proto::v1::SpaceKind::Direct => "direct",
+                    moose_proto::v1::SpaceKind::Group => "group",
+                    moose_proto::v1::SpaceKind::Community => "community",
                 },
                 "root": b64(&c.root_hash),
                 // The names key, base64url, for invites to carry; null
@@ -2413,9 +2407,9 @@ impl Session {
                     .filter_map(|i| i.invitee.as_ref().map(hex))
                     .collect::<Vec<_>>(),
                 "verification": match c.verification {
-                    comvoip_core::community::Verification::None => "none",
-                    comvoip_core::community::Verification::Wait => "wait",
-                    comvoip_core::community::Verification::Approval => "approval",
+                    moose_core::community::Verification::None => "none",
+                    moose_core::community::Verification::Wait => "wait",
+                    moose_core::community::Verification::Approval => "approval",
                 },
                 "automod": manage::automod(c),
                 "verifyWait": self.engine.verification_wait(),
@@ -2444,7 +2438,7 @@ impl Session {
 /// may view it, every bot is granted View there and no overwrite denies
 /// View Channel to anyone, which spares checking each member in most
 /// channels.
-fn viewers(c: &comvoip_core::community::Community, channel: u64, now: u64) -> Value {
+fn viewers(c: &moose_core::community::Community, channel: u64, now: u64) -> Value {
     let restricted = !c.everyone_may_view(channel)
         || c.hides_from_a_bot(channel)
         || c.channels.get(&channel).is_some_and(|ch| {
@@ -2924,7 +2918,7 @@ fn event_json(event: &Event) -> Value {
 /// `{"entries":…,"joined_ms":…,"restored_ms":…}`.
 #[wasm_bindgen]
 pub fn benchmark_engine(members: usize, entries: usize) -> Result<String, JsError> {
-    let result = comvoip_client::benchmark_engine(members, entries, &js_sys::Date::now)
+    let result = moose_client::benchmark_engine(members, entries, &js_sys::Date::now)
         .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(format!(
         "{{\"entries\":{},\"joined_ms\":{:.1},\"restored_ms\":{:.1}}}",
@@ -2942,9 +2936,8 @@ pub fn benchmark_join(
     away: usize,
     mbit: f64,
 ) -> Result<String, JsError> {
-    let r =
-        comvoip_client::benchmark_join(members, entries, devices, away, mbit, &js_sys::Date::now)
-            .map_err(|e| JsError::new(&e.to_string()))?;
+    let r = moose_client::benchmark_join(members, entries, devices, away, mbit, &js_sys::Date::now)
+        .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(format!(
         "{{\"replay_ms\":{:.1},\"add_ms\":{:.1},\"upload_ms\":{:.1},\"download_ms\":{:.1},\"join_ms\":{:.1},\"apply_ms\":{:.1},\"add_bytes\":[{},{},{}],\"restore_ms\":{:.1},\"away_ms\":{:.1},\"away_download_ms\":{:.1},\"total_ms\":{:.1}}}",
         r.replay_ms,
@@ -2967,7 +2960,7 @@ pub fn benchmark_join(
 /// `{"entries":…,"members":…,"devices":…,"build_ms":…,"replay_ms":…,"tracked_ms":…,"joined_ms":…,"restored_ms":…}`.
 #[wasm_bindgen]
 pub fn benchmark_replay(members: usize, entries: usize) -> Result<String, JsError> {
-    let result = comvoip_core::community::benchmark_replay(members, entries, &js_sys::Date::now)
+    let result = moose_core::community::benchmark_replay(members, entries, &js_sys::Date::now)
         .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(format!(
         "{{\"entries\":{},\"members\":{},\"devices\":{},\"build_ms\":{:.1},\"replay_ms\":{:.1},\"tracked_ms\":{:.1},\"joined_ms\":{:.1},\"restored_ms\":{:.1}}}",
@@ -2986,7 +2979,7 @@ pub fn benchmark_replay(members: usize, entries: usize) -> Result<String, JsErro
 /// `{"size":…,"setup_ms":…,"remove_ms":…,"add_ms":…,"process_ms":…,"open_ms":…}`.
 #[wasm_bindgen]
 pub fn benchmark(size: usize) -> Result<String, JsError> {
-    let result = comvoip_core::encryption::benchmark(size, 0, &js_sys::Date::now)
+    let result = moose_core::encryption::benchmark(size, 0, &js_sys::Date::now)
         .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(format!(
         "{{\"size\":{},\"setup_ms\":{:.1},\"create_ms\":{:.1},\"create_bytes\":[{},{},{}],\"join_ms\":{:.1},\"remove_ms\":{:.1},\"add_ms\":{:.1},\"process_ms\":{:.1},\"open_ms\":{:.3}}}",
@@ -3007,7 +3000,7 @@ pub fn benchmark(size: usize) -> Result<String, JsError> {
 /// The cost a new PIN lock uses: `[memory in KiB, passes, lanes]`.
 #[wasm_bindgen]
 pub fn lock_pin_cost() -> Vec<u32> {
-    use comvoip_core::device_lock::{LANES, MEMORY_KIB, PASSES};
+    use moose_core::device_lock::{LANES, MEMORY_KIB, PASSES};
     vec![MEMORY_KIB, PASSES, LANES]
 }
 
@@ -3021,18 +3014,18 @@ pub fn lock_pin_secret(
     passes: u32,
     lanes: u32,
 ) -> Result<Vec<u8>, JsError> {
-    comvoip_core::device_lock::pin_secret(pin.as_bytes(), salt, memory_kib, passes, lanes)
+    moose_core::device_lock::pin_secret(pin.as_bytes(), salt, memory_kib, passes, lanes)
         .map(|s| s.to_vec())
         .map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// A message reference as JSON: `{id, hash}`, hash base64url.
-fn thread_json(t: &comvoip_client::ThreadRef) -> Value {
+fn thread_json(t: &moose_client::ThreadRef) -> Value {
     json!({"id": t.id, "hash": b64(&t.hash)})
 }
 
 /// Reads `{id, hash}` (hash base64url, 32 bytes).
-fn thread_ref(v: &Value) -> Result<comvoip_client::ThreadRef, JsError> {
+fn thread_ref(v: &Value) -> Result<moose_client::ThreadRef, JsError> {
     let id = v["id"]
         .as_u64()
         .filter(|&id| id != 0)
@@ -3040,7 +3033,7 @@ fn thread_ref(v: &Value) -> Result<comvoip_client::ThreadRef, JsError> {
     let hash = unb64(v["hash"].as_str().unwrap_or_default())?
         .try_into()
         .map_err(|_| JsError::new("a message reference's hash is 32 bytes"))?;
-    Ok(comvoip_client::ThreadRef { id, hash })
+    Ok(moose_client::ThreadRef { id, hash })
 }
 
 /// A bot card's name, identity and commands, from the code an admin

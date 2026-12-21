@@ -7,13 +7,13 @@
 //! entries are only decoded here.
 
 use crate::manage::{bot_of_card, key_change};
-use comvoip_core::community::{EVERYONE, invite_named};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::names::{Field, NamesKey, show};
-use comvoip_core::permissions::Permissions;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::community_entry::Change;
-use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, set_overwrite};
+use moose_core::community::{EVERYONE, invite_named};
+use moose_core::keys::PublicKey;
+use moose_core::names::{Field, NamesKey, show};
+use moose_core::permissions::Permissions;
+use moose_proto::Message as _;
+use moose_proto::v1::community_entry::Change;
+use moose_proto::v1::{self as pb, CommunityEntry, Signed, set_overwrite};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

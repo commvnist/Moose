@@ -10,14 +10,14 @@
 
 use std::collections::BTreeMap;
 
-use comvoip_core::community::{Community, Id, VERIFICATION_WAIT_SECONDS, Verification};
-use comvoip_core::encryption::{VerifiedSealed, verify_sealed};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::permissions::Permissions;
-use comvoip_core::report::{self, Listed, MAX_COMMENT, MAX_COPIES};
-use comvoip_core::wait;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, client_frame::Request};
+use moose_core::community::{Community, Id, VERIFICATION_WAIT_SECONDS, Verification};
+use moose_core::encryption::{VerifiedSealed, verify_sealed};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
+use moose_core::report::{self, Listed, MAX_COMMENT, MAX_COPIES};
+use moose_core::wait;
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, client_frame::Request};
 
 use crate::{Engine, Event, Pending};
 
@@ -403,7 +403,7 @@ impl Engine {
     /// or while they were a member: a report outlives a ban. The log was
     /// checked as it was applied, so its entries are only decoded here.
     fn ever_held(&self, identity: &PublicKey, device: &PublicKey) -> bool {
-        use comvoip_proto::v1::community_entry::Change;
+        use moose_proto::v1::community_entry::Change;
         let Some(c) = &self.community else {
             return false;
         };

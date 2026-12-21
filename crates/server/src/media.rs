@@ -25,12 +25,12 @@ use axum::extract::{ConnectInfo, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use comvoip_core::attachment::{padme, sealed_len};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::permissions::Permissions;
-use comvoip_core::wait;
-use comvoip_proto::v1::{self as pb, ErrorCode};
 use futures_util::StreamExt;
+use moose_core::attachment::{padme, sealed_len};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
+use moose_core::wait;
+use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tokio::io::AsyncWriteExt;
@@ -354,9 +354,9 @@ impl Media {
                         tokens,
                         community,
                         c.payment.as_ref(),
-                        comvoip_core::tokens::Class::Upload,
+                        moose_core::tokens::Class::Upload,
                         0,
-                        comvoip_core::tokens::tokens_for_upload(c.size),
+                        moose_core::tokens::tokens_for_upload(c.size),
                         now,
                     )
                     .await?,
@@ -720,7 +720,7 @@ impl Media {
         misses: &Limiter<String>,
         from: &String,
     ) -> Result<Readable, sqlx::Error> {
-        let read_hash = comvoip_core::attachment::read_hash(secret);
+        let read_hash = moose_core::attachment::read_hash(secret);
         if let Some(space) = space {
             let named: Option<Vec<u8>> = sqlx::query_scalar(
                 "SELECT id FROM blobs WHERE id IN ($1, $3) AND space = $4 AND read_hash = $2

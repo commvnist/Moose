@@ -577,15 +577,15 @@ fn carried_document(entry: &Signed) -> Option<Document> {
         }
         _ => None,
     };
-    comvoip_core::identity::verify_document(&document?).ok()
+    moose_core::identity::verify_document(&document?).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::{T0, engine};
-    use comvoip_core::address::Address;
-    use comvoip_core::identity::{
+    use moose_core::address::Address;
+    use moose_core::identity::{
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
     };
 

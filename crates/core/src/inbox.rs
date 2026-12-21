@@ -8,8 +8,8 @@
 //! shows belongs to that key. [`open_item`] does the first check; it does
 //! not judge the clock, which the server and app each hold.
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, Signed, inbox_item};
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, Signed, inbox_item};
 
 use crate::address::Host;
 use crate::identity::{Document, IdentityError, MAX_DOCUMENT_BYTES, verify_document};

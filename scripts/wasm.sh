@@ -7,16 +7,16 @@
 set -eu
 cd "$(dirname "$0")/.."
 out="${WASM_OUT:-target/wasm-pkg}"
-cargo build -p comvoip-wasm --profile wasm --target wasm32-unknown-unknown
+cargo build -p moose-wasm --profile wasm --target wasm32-unknown-unknown
 target="${WASM_TARGET:-web}"
 case "${1:-}" in bench*) target=nodejs ;; esac
 # Without the function names, which only a debugger reads: a sixth off the
 # compressed download. (The profile's `strip` would also drop the section
 # that tells wasm-bindgen which Wasm features the build uses.)
-wasm-bindgen --target "$target" --remove-name-section --out-dir "$out" "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/wasm/comvoip_wasm.wasm"
+wasm-bindgen --target "$target" --remove-name-section --out-dir "$out" "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/wasm/moose_wasm.wasm"
 if [ "${1:-}" = bench ]; then
-  node -e "console.log(require(require('path').resolve(process.argv[1], 'comvoip_wasm.js')).benchmark(Number(process.argv[2])))" "$out" "${2:-100}"
+  node -e "console.log(require(require('path').resolve(process.argv[1], 'moose_wasm.js')).benchmark(Number(process.argv[2])))" "$out" "${2:-100}"
 fi
 if [ "${1:-}" = bench-replay ]; then
-  node -e "console.log(require(require('path').resolve(process.argv[1], 'comvoip_wasm.js')).benchmark_replay(1000, 4000))" "$out"
+  node -e "console.log(require(require('path').resolve(process.argv[1], 'moose_wasm.js')).benchmark_replay(1000, 4000))" "$out"
 fi

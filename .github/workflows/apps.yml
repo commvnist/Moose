@@ -67,7 +67,7 @@ jobs:
       # Ubuntu 24.04 keeps unprivileged user namespaces from programs
       # without an AppArmor profile, and Chromium's sandbox needs them.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: cargo build --locked -p comvoip-server
+      - run: cargo build --locked -p moose-server
       - run: npm ci --ignore-scripts && npm run build
         working-directory: web
       - run: npm ci --ignore-scripts && node node_modules/electron/install.js

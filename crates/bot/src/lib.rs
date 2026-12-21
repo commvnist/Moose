@@ -14,19 +14,17 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
-use comvoip_core::address::{Address, suggest_name};
-use comvoip_core::bot_commands::{self, CommandSecret};
-use comvoip_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
-use comvoip_core::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
-};
-use comvoip_core::keys::{PublicKey, SigningKey, random_bytes};
-use comvoip_core::names;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::Signed;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
+use moose_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
+use moose_core::address::{Address, suggest_name};
+use moose_core::bot_commands::{self, CommandSecret};
+use moose_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
+use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
+use moose_core::keys::{PublicKey, SigningKey, random_bytes};
+use moose_core::names;
+use moose_proto::Message as _;
+use moose_proto::v1::Signed;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -301,7 +299,7 @@ impl State {
     pub fn set_commands(&mut self, commands: Vec<(String, String)>) -> Result<(), BotError> {
         let valid = commands.len() <= 25
             && commands.iter().all(|(name, description)| {
-                comvoip_core::community::valid_command_name(name) && description.len() <= 100
+                moose_core::community::valid_command_name(name) && description.len() <= 100
             });
         if !valid {
             return Err(BotError::BadCommand);
@@ -351,7 +349,7 @@ fn hex(bytes: &[u8]) -> String {
 pub fn parse_command(text: &str) -> Result<(String, String), BotError> {
     let (name, description) = text.split_once(':').unwrap_or((text, ""));
     let name = name.trim().trim_start_matches('/').to_owned();
-    if !comvoip_core::community::valid_command_name(&name) {
+    if !moose_core::community::valid_command_name(&name) {
         return Err(BotError::BadCommand);
     }
     Ok((name, description.trim().to_owned()))

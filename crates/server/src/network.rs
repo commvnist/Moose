@@ -32,10 +32,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_core::address::Host;
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1 as pb;
+use moose_core::address::Host;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_proto::Message as _;
+use moose_proto::v1 as pb;
 use sqlx::PgPool;
 
 use crate::account::Failure;

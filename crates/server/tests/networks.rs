@@ -11,10 +11,10 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_server::config::NetworkConfig;
-use comvoip_server::network::Invite;
-use comvoip_server::peer::{self, PullError};
+use moose_core::address::Host;
+use moose_server::config::NetworkConfig;
+use moose_server::network::Invite;
+use moose_server::peer::{self, PullError};
 
 const A: &str = "a.example";
 const B: &str = "b.example";
@@ -432,7 +432,7 @@ async fn redeem(
             ticket: Some(ticket),
             via: via.app.config.domain.to_string(),
             time: now(),
-            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+            nonce: moose_server::random_bytes::<16>().to_vec(),
         }
         .encode_to_vec(),
     );
@@ -455,7 +455,7 @@ async fn redeem(
 /// LiveKit need run.
 fn holds_calls(c: &mut Config) {
     c.federated_calls = true;
-    c.livekit = Some(comvoip_server::config::LiveKitConfig {
+    c.livekit = Some(moose_server::config::LiveKitConfig {
         public_url: format!("ws://{}.livekit.invalid", c.domain),
         api_url: "http://127.0.0.1:9".into(),
         api_key: "moose".into(),
@@ -754,7 +754,7 @@ async fn a_network_peers_copy_takes_no_file_of_this_servers_own_community() {
 fn keyed_invite(code: &[u8]) -> Change {
     Change::CreateInvite(pb::CreateInvite {
         code_hash: invite_code_hash(code).to_vec(),
-        code_key: comvoip_core::community::invite_code_key(code)
+        code_key: moose_core::community::invite_code_key(code)
             .public()
             .to_vec(),
         ..Default::default()
@@ -792,7 +792,7 @@ async fn start_account(
     admission: serde_json::Value,
 ) -> (u16, serde_json::Value) {
     use base64::Engine;
-    let registration = opaque_ke::ClientRegistration::<comvoip_core::account::Suite>::start(
+    let registration = opaque_ke::ClientRegistration::<moose_core::account::Suite>::start(
         &mut rand_core::OsRng,
         b"pw",
     )
@@ -831,7 +831,7 @@ fn member_admission(member: &Person, domain: &str, name: &str) -> serde_json::Va
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let time = now();
     let signature =
-        comvoip_core::account::sign_move_proof(&member.identity, &host(domain), name, time);
+        moose_core::account::sign_move_proof(&member.identity, &host(domain), name, time);
     serde_json::json!({ "member_proof": {
         "document": b64.encode(member.document(1, vec![]).encode_to_vec()),
         "signature": b64.encode(signature),
@@ -851,9 +851,9 @@ fn member_key_admission(
     use base64::Engine;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let current = person.document(1, vec![]);
-    let profile = comvoip_core::member::profile(&person.identity, &current, &key.id());
+    let profile = moose_core::member::profile(&person.identity, &current, &key.id());
     let mut admission = member_admission(person, domain, name);
-    let signature = comvoip_core::account::sign_move_proof(
+    let signature = moose_core::account::sign_move_proof(
         &key.identity,
         &host(domain),
         name,
@@ -1074,7 +1074,7 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
     let (mut at_b_carol, _) = Client::login(b, &carol).await;
     at_b_carol.open_space(copy).await.unwrap();
     let head = at_b_carol.head().await;
-    let proof = comvoip_core::community::invite_proof(
+    let proof = moose_core::community::invite_proof(
         b"old",
         &head.root_hash.clone().try_into().unwrap(),
         &carol.id(),

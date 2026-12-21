@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::*;
-use comvoip_core::encryption::{Commit, Device, Group, Readers};
-use comvoip_core::permissions::Permissions;
-use comvoip_server::config::LiveKitConfig;
+use moose_core::encryption::{Commit, Device, Group, Readers};
+use moose_core::permissions::Permissions;
+use moose_server::config::LiveKitConfig;
 use serde_json::json;
 
 fn device(person: &Person) -> Device {

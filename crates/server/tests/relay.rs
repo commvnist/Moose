@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::kept::*;
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_server::peer;
+use moose_core::address::Host;
+use moose_server::peer;
 
 const A: &str = "a.example";
 const B: &str = "b.example";
@@ -30,7 +30,7 @@ fn hub_request(
         space,
         frame: Some(frame),
         time,
-        nonce: comvoip_server::random_bytes::<16>().to_vec(),
+        nonce: moose_server::random_bytes::<16>().to_vec(),
         device_key: device.public().to_vec(),
     };
     device.sign(Purpose::HubRequest, request.encode_to_vec())
@@ -685,7 +685,7 @@ async fn a_member_who_spent_what_they_may_write_gets_no_more_through_their_home(
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
     at_b_bob.space = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
     let found = a.app.spaces.lookup(chat.space).await.unwrap();
-    let comvoip_server::spaces::Lookup::Served(hub) = found else {
+    let moose_server::spaces::Lookup::Served(hub) = found else {
         panic!("the conversation is hosted here")
     };
     let nickname = |n: usize| {
@@ -746,7 +746,7 @@ async fn few_relayed_requests_of_one_network_wait_for_large_replies() {
         channel: chat.channel,
         ..Default::default()
     });
-    let site = comvoip_server::community::site("127.0.0.1".parse().unwrap());
+    let site = moose_server::community::site("127.0.0.1".parse().unwrap());
     let mut waiting = Vec::new();
     while let Some(one) = a.app.relay_waits.take(site.clone()) {
         waiting.push(one);

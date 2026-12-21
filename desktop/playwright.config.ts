@@ -1,7 +1,7 @@
 import { defineConfig } from "@playwright/test";
 
 // The desktop app against a real server on a fresh database. Build first:
-// `npm run web` and `cargo build -p comvoip-server`.
+// `npm run web` and `cargo build -p moose-server`.
 export const PORT = Number(process.env.E2E_PORT ?? 8093);
 /// A second server, for an account on another server.
 export const PORT_B = PORT + 1;

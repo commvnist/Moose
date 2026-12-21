@@ -1,5 +1,5 @@
 [package]
-name = "comvoip-wasm"
+name = "moose-wasm"
 description = "The ComVOIP core and client engine compiled to WebAssembly for the web app's worker"
 edition.workspace = true
 rust-version.workspace = true
@@ -11,9 +11,9 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-comvoip-core.workspace = true
-comvoip-client.workspace = true
-comvoip-proto.workspace = true
+moose-core.workspace = true
+moose-client.workspace = true
+moose-proto.workspace = true
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 opaque-ke.workspace = true

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use comvoip_core::keys::PublicKey;
+use moose_core::keys::PublicKey;
 use sqlx::PgPool;
 
 use crate::error::ServerError;

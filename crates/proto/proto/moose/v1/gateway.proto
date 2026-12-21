@@ -11,11 +11,11 @@ syntax = "proto3";
 // A connection that sends nothing for 120 seconds is closed. Clients keep
 // it open with a WebSocket ping, or (browsers, which cannot send pings) a
 // GetHead, every 60 seconds.
-package comvoip.v1;
+package moose.v1;
 
-import "comvoip/v1/identity.proto";
-import "comvoip/v1/community.proto";
-import "comvoip/v1/servers.proto";
+import "moose/v1/identity.proto";
+import "moose/v1/community.proto";
+import "moose/v1/servers.proto";
 
 // Every frame names the space it is about: 0 is the server's community,
 // any other a conversation hosted beside it. A connection signs in once
@@ -166,7 +166,7 @@ message Ready {
 }
 
 // The side of a split of a conversation's log that won against this
-// server's copy, by the rule of failovers (comvoip-core
+// server's copy, by the rule of failovers (moose-core
 // `community::winning_side`): it is hosted at `domain` as `space`, and
 // `entries` are its entries after the split, as far as this server holds
 // them (the failover's move, or the old hub's entries). Each member's app
@@ -487,7 +487,7 @@ message SendMessage {
   // What lets this message's sender, and nobody else, have the server
   // delete it later: SHA-256("moose.v1 delete-tag" || secret), where
   // `secret` is made from the sender's identity key and the message's ref
-  // (comvoip-core `deletion`), so any device of theirs can make it again.
+  // (moose-core `deletion`), so any device of theirs can make it again.
   // It names no one and differs for every message. 32 bytes, or empty.
   // Servers give it to no reader, only to the space's other servers.
   bytes delete_tag = 60;
@@ -1111,7 +1111,7 @@ message VoiceChanged {
 // no record of who filed a report.
 
 // Publishes this device's report key: a ReportKey signed by the device key
-// (comvoip-core `report`). MALFORMED unless the connection's device signed
+// (moose-core `report`). MALFORMED unless the connection's device signed
 // it and names itself.
 message SetReportKey {
   Signed key = 1;

@@ -7,10 +7,10 @@ syntax = "proto3";
 // copies that shares a network with the answering server, or the hub).
 // Answers carry the stored bytes unchanged, so the receiver checks each
 // signature and hash itself, and a repeat returns the same bytes.
-package comvoip.v1;
+package moose.v1;
 
-import "comvoip/v1/identity.proto";
-import "comvoip/v1/gateway.proto";
+import "moose/v1/identity.proto";
+import "moose/v1/gateway.proto";
 
 // Signed by `from`'s server key for one request to `to`. Sent in the
 // `Moose-Peer` header as `{from} {time} {signature as base64url}`; the

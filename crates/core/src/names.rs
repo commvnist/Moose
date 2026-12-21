@@ -18,7 +18,7 @@
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use comvoip_proto::v1::{self as pb, community_entry::Change};
+use moose_proto::v1::{self as pb, community_entry::Change};
 use sha2::{Digest, Sha256};
 
 use hkdf::Hkdf;

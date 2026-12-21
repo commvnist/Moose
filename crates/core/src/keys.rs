@@ -3,8 +3,8 @@
 //! Every signature binds a fixed context string for its kind, so a signature
 //! made for one kind of message can never be replayed as another.
 
-use comvoip_proto::v1::Signed;
 use ed25519_dalek::{Signature, Signer};
+use moose_proto::v1::Signed;
 use rand_core::{OsRng, RngCore};
 
 /// What a signature is for. Each value fixes the context string that is

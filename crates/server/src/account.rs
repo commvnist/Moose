@@ -17,14 +17,14 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_core::account::Suite;
-use comvoip_core::address;
-use comvoip_core::community::{Hash, invite_code_hash};
-use comvoip_core::identity::{self, IdentityError, KnownIdentity};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::wait;
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
+use moose_core::account::Suite;
+use moose_core::address;
+use moose_core::community::{Hash, invite_code_hash};
+use moose_core::identity::{self, IdentityError, KnownIdentity};
+use moose_core::keys::PublicKey;
+use moose_core::wait;
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use opaque_ke::{
     CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload,
     ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
@@ -744,7 +744,7 @@ async fn admit_member(
         .map_err(|_| Failure::malformed())?;
     let document = identity::verify_document(&signed).map_err(|_| Failure::malformed())?;
     let signature = decode_b64(&proof.signature)?;
-    comvoip_core::account::verify_move_proof(
+    moose_core::account::verify_move_proof(
         &document.identity_key,
         &signature,
         &app.config.domain,
@@ -797,18 +797,17 @@ async fn admit_member(
 fn shown_member_key(
     app: &App,
     proof: &MemberProof,
-    document: &comvoip_core::identity::Document,
+    document: &moose_core::identity::Document,
     name: &str,
 ) -> Option<PublicKey> {
     let (Some(profile), Some(signature)) = (&proof.member_profile, &proof.member_signature) else {
         return None;
     };
-    let (member_key, behind) =
-        comvoip_core::member::read_profile(&decode_b64(profile).ok()?).ok()?;
+    let (member_key, behind) = moose_core::member::read_profile(&decode_b64(profile).ok()?).ok()?;
     if behind.identity_key != document.identity_key {
         return None;
     }
-    comvoip_core::account::verify_move_proof(
+    moose_core::account::verify_move_proof(
         &member_key,
         &decode_b64(signature).ok()?,
         &app.config.domain,

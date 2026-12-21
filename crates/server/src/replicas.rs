@@ -33,9 +33,9 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use comvoip_core::address::Host;
-use comvoip_core::community::Community;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use moose_core::address::Host;
+use moose_core::community::Community;
+use moose_proto::v1::{self as pb, ErrorCode};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
@@ -793,7 +793,7 @@ enum Next {
     /// A move named this copy: it becomes the hub.
     Land,
     /// The conversation moved to another hub, followed from now on.
-    Follow(comvoip_core::community::Hub),
+    Follow(moose_core::community::Hub),
 }
 
 /// Acts on what a replica's log now says: copies turned off, no member at

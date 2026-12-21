@@ -41,7 +41,7 @@ Non-goals:
   - Mo closes the report: it disappears for every moderator.
   - Bea names Eve's harmless message's id but hands over Dan's text: Mo's app shows the report as unverified, with no Delete button, because the server's record of that id names Eve's device.
   - Edge: the reporter isn't shown to moderators and the server keeps no record of who filed which report; a member files at most 10 reports an hour per community.
-- **R5. Only well-supported dependencies** (the owner, 2026-12-15: "I only want well supported dependencies"). This plan needs none: X25519 sealing, HKDF and Ed25519 are already in `comvoip-core`, and matching uses only the standard library.
+- **R5. Only well-supported dependencies** (the owner, 2026-12-15: "I only want well supported dependencies"). This plan needs none: X25519 sealing, HKDF and Ed25519 are already in `moose-core`, and matching uses only the standard library.
 - **R6. Older apps and servers keep working.** A log holding any of these settings still replays on 0.2.0 apps, servers and replicas, and on the previous server image after a rollback. Source: ADR 0004's accepted rule that stored data and the wire protocol stay additive after the first release.
   - A 0.2.0 desktop app opens a community whose log holds automod rules, a slow mode, a verification level and an approval: it replays, shows the community, and simply doesn't enforce the new settings (a server running this release still enforces slow mode and verification).
 
@@ -67,7 +67,7 @@ The decision record is [ADR 0012](../adr/0012-moderation-under-end-to-end-encryp
 
 ### Context
 
-All community state is a signed, hash-linked log that the server and every device replay with `comvoip_core::community`. Permissions come from `comvoip_core::permissions::in_channel`, called by the server's `may_send` and the client's `may_send` with the current time (timeouts already depend on it). A message is a `SealedBody` signed by the sending device key, sealed under the channel's epoch key; the server stores the envelope with the sending device and its own time.
+All community state is a signed, hash-linked log that the server and every device replay with `moose_core::community`. Permissions come from `moose_core::permissions::in_channel`, called by the server's `may_send` and the client's `may_send` with the current time (timeouts already depend on it). A message is a `SealedBody` signed by the sending device key, sealed under the channel's epoch key; the server stores the envelope with the sending device and its own time.
 
 ### Contracts
 
@@ -107,7 +107,7 @@ The new limits below are checked only where an entry is made: by the server when
 
 **Permissions.** `Evaluation` gains `unverified: bool`. A member is unverified when the community's level is Wait and `joined_at + 600 > now` (`joined_at` is the join entry's own time; the server also requires 600 s past the join entry's `governance_log.appended_at`, in `CommunityService::channel_permissions`, which decides both sending and what a member may publish in a call, so a backdated join gains nothing there; an app shows its countdown from `joined_at`), or Approval and they aren't approved, unless they are the owner or hold any role. An unverified member loses Send Messages, Speak, Video and Share Screen, as a timed-out member loses Send, Connect and Speak. View Channel never changes, so no encryption group changes.
 
-**Automod matching** (`comvoip_core::automod`, pure): `check(rules, channel, roles, text) -> Option<&str>` returns the first matching rule's name. Text and terms are lowercased (Unicode lowercase); words are runs of letters, digits and `'`; a term without `*` matches a whole word or a whole run of words; `*` at a term's start or end matches any letters on that side. A word or run that an allow-list term matches doesn't count. Links: a link starts at each `http://` or `https://` anywhere in the text, and at each `www.` not preceded by a letter or digit (case ignored), and runs to the next space; its host runs to the first `/`, `\`, `?`, `#` or `:` after that, trailing dots dropped. A link rule matches when any link's host isn't an allowed domain or a subdomain of one. Bare names such as `example.com` aren't links ("file.txt" and "node.js" stay untouched); a fixed list of top-level labels, or a public-suffix crate, would catch more at the cost of a list to keep current or a new dependency.
+**Automod matching** (`moose_core::automod`, pure): `check(rules, channel, roles, text) -> Option<&str>` returns the first matching rule's name. Text and terms are lowercased (Unicode lowercase); words are runs of letters, digits and `'`; a term without `*` matches a whole word or a whole run of words; `*` at a term's start or end matches any letters on that side. A word or run that an allow-list term matches doesn't count. Links: a link starts at each `http://` or `https://` anywhere in the text, and at each `www.` not preceded by a letter or digit (case ignored), and runs to the next space; its host runs to the first `/`, `\`, `?`, `#` or `:` after that, trailing dots dropped. A link rule matches when any link's host isn't an allowed domain or a subdomain of one. Bare names such as `example.com` aren't links ("file.txt" and "node.js" stay untouched); a fixed list of top-level labels, or a public-suffix crate, would catch more at the cost of a list to keep current or a new dependency.
 
 **Gateway** (`gateway.proto`, request numbers 60 to 63, event 60):
 
@@ -129,7 +129,7 @@ Migration `0100_moderation.sql`:
 
 ### Dependencies
 
-No new crates or npm packages: X25519 sealing, HKDF and Ed25519 are already in `comvoip-core`.
+No new crates or npm packages: X25519 sealing, HKDF and Ed25519 are already in `moose-core`.
 
 ## Risks and threat model
 

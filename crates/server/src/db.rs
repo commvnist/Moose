@@ -149,7 +149,7 @@ const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
 /// the backup: given out again, a step would have two keys, and whoever
 /// holds one can't read what is sealed with the other. Apps take a group
 /// whose step jumped this far for lost, keep its keys and start it again
-/// (comvoip-client's `restored`).
+/// (moose-client's `restored`).
 ///
 /// How far goes by the clock, 2^20 steps for each minute since 2026, so
 /// that the same backup put back twice repeats none either. The groups of
@@ -295,7 +295,7 @@ pub const DOMAIN: &str = "domain";
 /// was kept keeps the one it runs under now.
 pub async fn keep_domain(
     pool: &PgPool,
-    domain: &comvoip_core::address::Host,
+    domain: &moose_core::address::Host,
 ) -> Result<(), ServerError> {
     if let Some(stored) = setting(pool, DOMAIN).await? {
         let stored = String::from_utf8_lossy(&stored);

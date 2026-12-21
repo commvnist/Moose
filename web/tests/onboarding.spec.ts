@@ -6359,8 +6359,8 @@ interface Core {
 let loaded: Core | null = null;
 async function core(): Promise<Core> {
   if (!loaded) {
-    const wasm = (await import(pathToFileURL(`${process.cwd()}/src/wasm/comvoip_wasm.js`).href)) as Core;
-    wasm.initSync({ module: readFileSync(`${process.cwd()}/src/wasm/comvoip_wasm_bg.wasm`) });
+    const wasm = (await import(pathToFileURL(`${process.cwd()}/src/wasm/moose_wasm.js`).href)) as Core;
+    wasm.initSync({ module: readFileSync(`${process.cwd()}/src/wasm/moose_wasm_bg.wasm`) });
     loaded = wasm;
   }
   return loaded;

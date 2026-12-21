@@ -14,10 +14,10 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use comvoip_core::community::{Hash, Id, sign_vouch};
-use comvoip_core::gossip::{self, Heard, MemberChain, Need};
-use comvoip_core::keys::PublicKey;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
+use moose_core::community::{Hash, Id, sign_vouch};
+use moose_core::gossip::{self, Heard, MemberChain, Need};
+use moose_core::keys::PublicKey;
+use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::{Engine, Event, Notice, Outgoing, Pending};
 
@@ -562,6 +562,6 @@ impl Engine {
 /// Whether `entry` is dated further past the server's time `now` than the
 /// server takes.
 fn ahead(entry: &Signed, now: u64) -> bool {
-    comvoip_core::community::open_entry(entry)
+    moose_core::community::open_entry(entry)
         .is_ok_and(|(e, _)| e.created_at > now.saturating_add(MAX_AHEAD_SECONDS))
 }

@@ -46,10 +46,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use comvoip_core::keys::PublicKey;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1 as pb;
 use futures_util::StreamExt;
+use moose_core::keys::PublicKey;
+use moose_proto::Message as _;
+use moose_proto::v1 as pb;
 use redis::aio::ConnectionManager;
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -96,7 +96,7 @@ const HEADER: usize = 1 + 16 + 8;
 pub struct Events {
     local: broadcast::Sender<Arc<Outgoing>>,
     /// How spaces loaded in this process give text channels groups.
-    group_mode: std::sync::OnceLock<comvoip_core::encryption::GroupMode>,
+    group_mode: std::sync::OnceLock<moose_core::encryption::GroupMode>,
     /// Devices with a connection to this process that opened each space,
     /// counted per connection: who a `GroupBehind` here may rank.
     connected: std::sync::Mutex<
@@ -224,15 +224,15 @@ impl Events {
 
     /// Sets how spaces loaded from now on give text channels groups; once,
     /// before any is loaded. Per channel when never set.
-    pub fn set_group_mode(&self, mode: comvoip_core::encryption::GroupMode) {
+    pub fn set_group_mode(&self, mode: moose_core::encryption::GroupMode) {
         let _ = self.group_mode.set(mode);
     }
 
-    pub fn group_mode(&self) -> comvoip_core::encryption::GroupMode {
+    pub fn group_mode(&self) -> moose_core::encryption::GroupMode {
         self.group_mode
             .get()
             .copied()
-            .unwrap_or(comvoip_core::encryption::GroupMode::PerChannel)
+            .unwrap_or(moose_core::encryption::GroupMode::PerChannel)
     }
 
     /// A connection to this process opened `space` as `device`.

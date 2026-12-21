@@ -7,8 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use comvoip_core::address::Host;
-use comvoip_server::peer::{self, PullError};
+use moose_core::address::Host;
+use moose_server::peer::{self, PullError};
 
 const A: &str = "a.example";
 const B: &str = "b.example";
@@ -129,7 +129,7 @@ async fn a_request_signed_by_another_key_late_or_for_another_server_is_refused()
     let (space, _) = conversation_with_bob(a).await;
     let path = log_path(space);
     let to_a = Host::parse(A).unwrap();
-    let time = comvoip_server::gateway::now_seconds();
+    let time = moose_server::gateway::now_seconds();
 
     // Signed by Bob's home, as it is: answered.
     let header = peer::sign(&b.app, &to_a, "GET", &path, &[], time);
@@ -158,7 +158,7 @@ async fn a_request_signed_by_another_key_late_or_for_another_server_is_refused()
     // Signed more than 5 minutes ago, or ahead.
     let late = peer::sign(&b.app, &to_a, "GET", &path, &[], time - 301);
     assert_eq!(ask(a, &path, &late).await, (401, "PEER_CLOCK".into()));
-    let now = comvoip_server::gateway::now_seconds();
+    let now = moose_server::gateway::now_seconds();
     let early = peer::sign(&b.app, &to_a, "GET", &path, &[], now + 310);
     assert_eq!(ask(a, &path, &early).await, (401, "PEER_CLOCK".into()));
     // A server whose card can't be read is unknown.
@@ -195,7 +195,7 @@ async fn with_hub_moves_and_replicas_off_a_server_answers_no_peer() {
     })
     .await;
     let (space, _) = conversation_with_bob(&off).await;
-    let time = comvoip_server::gateway::now_seconds();
+    let time = moose_server::gateway::now_seconds();
     let header = peer::sign(
         &b.app,
         &Host::parse(A).unwrap(),
@@ -307,7 +307,7 @@ async fn a_member_home_pulls_a_conversations_groups_commits_messages_and_files_a
         "GET",
         &path,
         &[],
-        comvoip_server::gateway::now_seconds(),
+        moose_server::gateway::now_seconds(),
     );
     let file = reqwest::Client::new()
         .get(format!("http://{}{path}", a.addr))
@@ -325,7 +325,7 @@ async fn a_member_home_pulls_a_conversations_groups_commits_messages_and_files_a
         "GET",
         &path,
         &[],
-        comvoip_server::gateway::now_seconds(),
+        moose_server::gateway::now_seconds(),
     );
     let file = reqwest::Client::new()
         .get(format!("http://{}{path}", a.addr))

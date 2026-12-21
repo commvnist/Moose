@@ -142,7 +142,7 @@ Removing a device or ending its session (sign-out, key change, removal) deletes 
 
 - Push services: one HTTPS POST per push, 5 s timeout, no redirects, public addresses only (the resolver `servers.rs` uses for cards), no retry. When a push service is down, the device gets no push and catches up when opened.
 - Member homes: one HTTPS POST per batch, 5 s timeout, no redirects, public addresses only (or `MOOSE_PEER_ORIGINS` in tests), no retry.
-- Crates: `p256` 0.13 (ECDH, ECDSA), `hkdf` 0.12, `aes-gcm` 0.10, already in `Cargo.lock` (p256 and aes-gcm through OpenMLS's RustCrypto backend and hpke-rs, hkdf through opaque-ke and comvoip-core), now named by the server: no new crate enters the build. A Web Push crate (`web-push`) was weighed and lost: it brings its own HTTP client and `ece` with OpenSSL, crates the tree doesn't have, for about 150 lines of encryption RFC 8291's own example checks.
+- Crates: `p256` 0.13 (ECDH, ECDSA), `hkdf` 0.12, `aes-gcm` 0.10, already in `Cargo.lock` (p256 and aes-gcm through OpenMLS's RustCrypto backend and hpke-rs, hkdf through opaque-ke and moose-core), now named by the server: no new crate enters the build. A Web Push crate (`web-push`) was weighed and lost: it brings its own HTTP client and `ece` with OpenSSL, crates the tree doesn't have, for about 150 lines of encryption RFC 8291's own example checks.
 
 ## Risks and threat model
 

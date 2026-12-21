@@ -18,7 +18,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use comvoip_proto::v1::Signed;
+use moose_proto::v1::Signed;
 
 use crate::address::Host;
 use crate::identity::RecoveryKey;

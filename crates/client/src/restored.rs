@@ -5,9 +5,9 @@
 //! back, and takes its groups for lost, so that the slot's group is
 //! started again ([`Engine::outside`]).
 
-use comvoip_core::community::{Hash, entry_hash, sign_vouch};
-use comvoip_core::encryption::Group;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
+use moose_core::community::{Hash, entry_hash, sign_vouch};
+use moose_core::encryption::Group;
+use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::sealed::random_below;
 use crate::{
@@ -346,7 +346,7 @@ impl Engine {
                 .is_some_and(|last| entry_hash(last).as_slice() != e.previous_hash.as_slice()),
             _ => false,
         };
-        own && comvoip_core::community::open_entry(entry).is_ok()
+        own && moose_core::community::open_entry(entry).is_ok()
     }
 
     /// Whether the server lost the slot's group: `page`, its commits from

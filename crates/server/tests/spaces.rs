@@ -420,10 +420,10 @@ async fn the_sweep_waits_for_a_write_under_way_and_later_writes_find_the_space_g
 /// entry it submits as its own or by one it vouches for.
 #[tokio::test]
 async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
-    use comvoip_core::permissions::Permissions;
+    use moose_core::permissions::Permissions;
     let (_server, alice, mut a, bob, mut b, _space) = group_with_bob().await;
     let grant = Change::EditRole(pb::EditRole {
-        role: comvoip_core::community::EVERYONE,
+        role: moose_core::community::EVERYONE,
         permissions: Some(Permissions::EVERYONE_DEFAULT.0 | Permissions::MANAGE_SERVER.0),
         ..Default::default()
     });
@@ -444,7 +444,7 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
     let vouched = b.entry(&alice.identity, retention()).await;
     let relay = pb::Relay {
         attester: bob.id().to_vec(),
-        attestation: Some(comvoip_core::community::sign_vouch(
+        attestation: Some(moose_core::community::sign_vouch(
             &bob.identity,
             &state,
             state.head_sequence + 1,

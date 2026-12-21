@@ -113,7 +113,7 @@ folder with people's data, and the keychain entry, after that
 ## Tests
 
 ```sh
-cargo build -p comvoip-server
+cargo build -p moose-server
 MOOSE_TEST_DATABASE_URL=postgres://… npm test
 ```
 

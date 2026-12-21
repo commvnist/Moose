@@ -44,7 +44,7 @@ const KEPT = {
   "crates/server/src/network.rs": [`"moose-network:"`, `"/.well-known/moose/network"`],
   "crates/bot/src/lib.rs": [`"x-moose-signature"`],
   "crates/core/src/keys.rs": [`"moose-verify:1:"`],
-  "crates/proto/src/lib.rs": [`${N}.v1`],
+  "crates/proto/src/lib.rs": [`moose.v1`],
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
     .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs, and the notifications' names.

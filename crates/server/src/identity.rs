@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Instant;
 
-use comvoip_core::identity::{self, Document, IdentityError, KnownIdentity};
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use futures_util::TryStreamExt;
+use moose_core::identity::{self, Document, IdentityError, KnownIdentity};
+use moose_core::keys::{PublicKey, Purpose};
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use sqlx::PgPool;
 
 use crate::bus::Events;

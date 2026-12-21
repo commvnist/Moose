@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 // Browser tests against a real server on a fresh database, with LiveKit
 // for calls. Build first: `npm run build` and `cargo build -p
-// comvoip-server`; set MOOSE_TEST_LIVEKIT to a livekit-server binary.
+// moose-server`; set MOOSE_TEST_LIVEKIT to a livekit-server binary.
 export const PORT = Number(process.env.E2E_PORT ?? 8091);
 /// A second server, for joining a community hosted elsewhere.
 export const PORT_B = PORT + 1;

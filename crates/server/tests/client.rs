@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use comvoip_client::{
+use moose_client::{
     Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place,
     Restored, Signing, ThreadRef, Trust, rich,
 };
@@ -217,7 +217,7 @@ impl Double {
             *inner = altered(inner);
         }
         let hidden = |e: &Signed| {
-            let (entry, _) = comvoip_core::community::open_entry(e).unwrap();
+            let (entry, _) = moose_core::community::open_entry(e).unwrap();
             self.hide_from.is_some_and(|from| entry.sequence >= from)
         };
         if let Some(Frame::Response(pb::Response {
@@ -582,7 +582,7 @@ impl Peer {
                 Some(Request::SubmitCommit(c))
                     if c.call
                         && self.double.withhold_call_updates
-                        && comvoip_core::encryption::commit_frame(&c.commit)
+                        && moose_core::encryption::commit_frame(&c.commit)
                             .is_some_and(|(_, epoch)| epoch > 0) =>
                 {
                     self.engine
@@ -808,23 +808,23 @@ impl Peer {
 /// A server set up by its owner's engine from the setup link, with the
 /// invite code `welcome`, and its "#general" channel's id.
 async fn set_up() -> (TestServer, Person, Peer, u64) {
-    set_up_in(comvoip_core::encryption::GroupMode::Shared).await
+    set_up_in(moose_core::encryption::GroupMode::Shared).await
 }
 
 /// A community whose server gives each text channel a group of its own:
 /// for tests of the log's defences, whose withheld changes would otherwise
 /// move the channel's shared group too (covered apart).
 async fn set_up_per_channel() -> (TestServer, Person, Peer, u64) {
-    set_up_in(comvoip_core::encryption::GroupMode::PerChannel).await
+    set_up_in(moose_core::encryption::GroupMode::PerChannel).await
 }
 
-async fn set_up_in(mode: comvoip_core::encryption::GroupMode) -> (TestServer, Person, Peer, u64) {
+async fn set_up_in(mode: moose_core::encryption::GroupMode) -> (TestServer, Person, Peer, u64) {
     set_up_configured(|c| c.group_mode = mode).await
 }
 
 /// As `set_up`, with the server's configuration changed by `configure`.
 async fn set_up_configured(
-    configure: impl FnOnce(&mut comvoip_server::config::Config),
+    configure: impl FnOnce(&mut moose_server::config::Config),
 ) -> (TestServer, Person, Peer, u64) {
     let server = TestServer::start_configured(fresh_database().await, configure).await;
     let owner = Person::new();
@@ -851,7 +851,7 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     let (server, owner, mut owner_peer, general) = set_up().await;
     // From here on the server's name can't change, without waiting for its
     // next start.
-    let name = comvoip_server::db::setting(&server.pool, comvoip_server::db::DOMAIN).await;
+    let name = moose_server::db::setting(&server.pool, moose_server::db::DOMAIN).await;
     assert_eq!(
         name.unwrap(),
         Some(server.app.config.domain.to_string().into_bytes())
@@ -864,7 +864,7 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     assert!(
         held.channels
             .values()
-            .all(|ch| ch.name == comvoip_core::names::PLACEHOLDER)
+            .all(|ch| ch.name == moose_core::names::PLACEHOLDER)
     );
     let c = &owner_peer.engine.shown_community().unwrap();
     assert_eq!(c.name, "Friends");
@@ -877,11 +877,8 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     assert_eq!(
         kinds,
         [
-            ("general".into(), comvoip_core::community::ChannelKind::Text),
-            (
-                "General".into(),
-                comvoip_core::community::ChannelKind::Voice
-            ),
+            ("general".into(), moose_core::community::ChannelKind::Text),
+            ("General".into(), moose_core::community::ChannelKind::Voice),
         ]
     );
     owner_peer.send(general, "first").await;
@@ -1032,8 +1029,8 @@ async fn a_community_reopened_right_after_its_founding_still_gets_its_channels_a
     assert_eq!(
         kinds,
         [
-            ("general", comvoip_core::community::ChannelKind::Text),
-            ("General", comvoip_core::community::ChannelKind::Voice),
+            ("general", moose_core::community::ChannelKind::Text),
+            ("General", moose_core::community::ChannelKind::Voice),
         ]
     );
     assert_eq!(c.invites.len(), 1);
@@ -1865,7 +1862,7 @@ async fn a_challenge_from_another_server_is_not_signed() {
     };
     let err = engine.receive(&challenge, now_ms()).unwrap_err();
     assert!(
-        matches!(err, comvoip_client::ClientError::WrongServer { .. }),
+        matches!(err, moose_client::ClientError::WrongServer { .. }),
         "{err}"
     );
     assert!(engine.take().0.is_empty());
@@ -1929,7 +1926,7 @@ async fn text_for_a_voice_channel_is_refused() {
         .unwrap()
         .channels
         .iter()
-        .find(|(_, c)| c.kind == comvoip_core::community::ChannelKind::Voice)
+        .find(|(_, c)| c.kind == moose_core::community::ChannelKind::Voice)
         .unwrap()
         .0;
     owner_peer.engine.send_text(voice, "hello?", now_ms());
@@ -1940,7 +1937,7 @@ async fn text_for_a_voice_channel_is_refused() {
 
 #[tokio::test]
 async fn files_sent_with_a_message_reach_another_member_sealed() {
-    use comvoip_core::attachment;
+    use moose_core::attachment;
     use sha2::{Digest, Sha256};
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     let plain: Vec<u8> = (0..70_000u32).map(|i| (i * 7) as u8).collect();
@@ -2033,7 +2030,7 @@ async fn an_upload_asked_for_as_the_connection_drops_is_refused_rather_than_left
 
 #[tokio::test]
 async fn a_refused_send_gives_up_only_its_own_files() {
-    use comvoip_core::attachment;
+    use moose_core::attachment;
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     let key = [3u8; 32];
     let secret = [4u8; 32];
@@ -2284,7 +2281,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
                 target: Some(pb::set_overwrite::Target::Channel(second)),
                 subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
                 allow: 0,
-                deny: comvoip_core::permissions::Permissions::VIEW_CHANNEL.0,
+                deny: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
             }),
         )
         .await;
@@ -2330,10 +2327,10 @@ async fn a_member_who_may_read_but_not_send_still_gets_the_history() {
     let read_only = Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(general)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            comvoip_core::community::EVERYONE,
+            moose_core::community::EVERYONE,
         )),
         allow: 0,
-        deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+        deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
     });
     let entry = owner_client.entry(&owner.identity, read_only).await;
     owner_client.submit(entry).await.unwrap();
@@ -3040,10 +3037,10 @@ async fn after_a_week_without_a_moderator_sending_pauses_in_private_channels() {
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     // #general becomes private to the owner and Bob.
     let (mut admin, _) = Client::login(&server, &owner).await;
-    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     for (subject, allow, deny) in [
         (
-            pb::set_overwrite::Subject::Role(comvoip_core::community::EVERYONE),
+            pb::set_overwrite::Subject::Role(moose_core::community::EVERYONE),
             0,
             view,
         ),
@@ -3187,10 +3184,10 @@ async fn a_moderator_back_after_a_day_is_not_warned_about_their_own_absence() {
 /// Makes `channel` private to the owner and `member`.
 async fn make_private(server: &TestServer, owner: &Person, channel: u64, member: PublicKey) {
     let (mut admin, _) = Client::login(server, owner).await;
-    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     for (subject, allow, deny) in [
         (
-            pb::set_overwrite::Subject::Role(comvoip_core::community::EVERYONE),
+            pb::set_overwrite::Subject::Role(moose_core::community::EVERYONE),
             0,
             view,
         ),
@@ -3215,7 +3212,7 @@ async fn a_member_who_loses_view_while_online_says_nothing_and_reads_again_once_
     alongside(&mut owner_peer, bob_peer.text(general, "just us")).await;
     // A second overwrite on Bob takes his view away.
     let (mut admin, _) = Client::login(&server, &owner).await;
-    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     let change = Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(general)),
         subject: Some(pb::set_overwrite::Subject::Member(
@@ -3343,7 +3340,7 @@ async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
 /// As [`wedge`], for the shared group named `group` that carries
 /// `channel` (0: the channel's own group).
 async fn wedge_group(server: &TestServer, owner: &Person, channel: u64, group: u64) -> u64 {
-    use comvoip_core::encryption::{Device, Readers};
+    use moose_core::encryption::{Device, Readers};
     let (mut client, _) = Client::login(server, owner).await;
     let epoch = group_epoch(&mut client, channel).await;
     let entries = client.entries().await.unwrap();
@@ -3439,7 +3436,7 @@ async fn a_group_saved_while_its_replacement_is_unordered_is_restored_as_saved()
 
 #[tokio::test]
 async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
-    use comvoip_core::encryption::{Device, Readers};
+    use moose_core::encryption::{Device, Readers};
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     owner_peer.send(general, "before").await;
     alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
@@ -3489,7 +3486,7 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
     // While Bob is away, his view goes and comes back, each change
     // committed by the owner.
     let (mut admin, _) = Client::login(&server, &owner).await;
-    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     for (allow, deny, text) in [(0, view, "without bob"), (view, 0, "bob again")] {
         let change = Change::SetOverwrite(pb::SetOverwrite {
             target: Some(pb::set_overwrite::Target::Channel(general)),
@@ -3633,10 +3630,10 @@ async fn bob_comes_back(
     let no_history = Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(channel)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            comvoip_core::community::EVERYONE,
+            moose_core::community::EVERYONE,
         )),
         allow: 0,
-        deny: comvoip_core::permissions::Permissions::READ_MESSAGE_HISTORY.0,
+        deny: moose_core::permissions::Permissions::READ_MESSAGE_HISTORY.0,
     });
     let entry = admin.entry(&owner.identity, no_history).await;
     admin.submit(entry).await.unwrap();
@@ -3689,7 +3686,7 @@ async fn bob_comes_back(
 
 /// Every way out of a community, in each group mode, and of a group.
 async fn bob_comes_back_every_way(committed: bool) {
-    use comvoip_core::encryption::GroupMode;
+    use moose_core::encryption::GroupMode;
     for mode in [GroupMode::Shared, GroupMode::PerChannel] {
         for gone in [Gone::Kicked, Gone::Banned, Gone::Left] {
             println!("community, {mode:?}, {gone:?}, committed: {committed}");
@@ -3797,10 +3794,10 @@ async fn said_while_a_phone_waits(history: bool, reply: bool) -> (bool, bool) {
         let deny = Change::SetOverwrite(pb::SetOverwrite {
             target: Some(pb::set_overwrite::Target::Channel(general)),
             subject: Some(pb::set_overwrite::Subject::Role(
-                comvoip_core::community::EVERYONE,
+                moose_core::community::EVERYONE,
             )),
             allow: 0,
-            deny: comvoip_core::permissions::Permissions::READ_MESSAGE_HISTORY.0,
+            deny: moose_core::permissions::Permissions::READ_MESSAGE_HISTORY.0,
         });
         let entry = admin.entry(&owner.identity, deny).await;
         admin.submit(entry).await.unwrap();
@@ -3899,8 +3896,8 @@ async fn a_device_whose_packages_the_sweep_deleted_reads_again_once_its_member_i
 struct Meddler {
     id: PublicKey,
     raw: Client,
-    device: comvoip_core::encryption::Device,
-    group: Option<comvoip_core::encryption::Group>,
+    device: moose_core::encryption::Device,
+    group: Option<moose_core::encryption::Group>,
 }
 
 impl Meddler {
@@ -3951,7 +3948,7 @@ impl Meddler {
     async fn follow(&mut self, channel: u64) {
         let entries = self.raw.entries().await.unwrap();
         let readers =
-            |h: comvoip_core::encryption::Head| Ok(readers_at(&entries, channel, h.sequence));
+            |h: moose_core::encryption::Head| Ok(readers_at(&entries, channel, h.sequence));
         for c in self.commits(channel, 0).await.commits {
             if let Some(group) = &mut self.group {
                 if c.epoch == group.epoch() {
@@ -3969,7 +3966,7 @@ impl Meddler {
             let Ok(Reply::Welcome(w)) = self.raw.request(Request::GetWelcome(ask)).await else {
                 continue;
             };
-            let hint = comvoip_core::encryption::commit_head_hint(&c.commit);
+            let hint = moose_core::encryption::commit_head_hint(&c.commit);
             let shared = self
                 .device
                 .join_shared_at(&w.welcome, &w.tree, hint, readers);
@@ -4049,8 +4046,8 @@ impl Meddler {
             let group = self.group.as_mut().unwrap();
             let start = group.start();
             group.uncarry(channel);
-            let key = comvoip_core::keys::random_bytes();
-            let made_up = comvoip_core::encryption::HeldKey::confirmed(step, key);
+            let key = moose_core::keys::random_bytes();
+            let made_up = moose_core::encryption::HeldKey::confirmed(step, key);
             group.carry(channel, start, start, vec![made_up]);
             let Ok(request) = group.open(&m.envelope) else {
                 continue;
@@ -4091,7 +4088,7 @@ impl Meddler {
     async fn about_keys(
         &mut self,
         channel: u64,
-    ) -> Vec<(pb::StoredMessage, comvoip_core::encryption::Opened)> {
+    ) -> Vec<(pb::StoredMessage, moose_core::encryption::Opened)> {
         self.follow(channel).await;
         let ask = pb::GetHistory {
             channel,
@@ -4137,7 +4134,7 @@ impl Meddler {
         let epoch = self.commits(channel, 0).await.epoch;
         // The frame of a group's first commit, up to its empty content.
         let mut commit = vec![0, 1, 0, 2, 16];
-        commit.extend(comvoip_core::encryption::group_id(channel, epoch));
+        commit.extend(moose_core::encryption::group_id(channel, epoch));
         commit.extend(0u64.to_be_bytes());
         commit.extend([3, 0, 0, 0]);
         let submit = pb::SubmitCommit {
@@ -4603,7 +4600,7 @@ async fn copies_of_a_request_are_answered_once_by_an_app_that_connects_later() {
     meddler.renew(general, device, &packages[2], true).await;
     owner_peer.run_for(Duration::from_millis(1500)).await;
     let asked = meddler.about_keys(general).await;
-    let of_owner = |(_, o): &&(pb::StoredMessage, comvoip_core::encryption::Opened)| {
+    let of_owner = |(_, o): &&(pb::StoredMessage, moose_core::encryption::Opened)| {
         o.device == device && matches!(o.content.kind, Some(pb::content::Kind::KeyringRequest(_)))
     };
     let (request, _) = asked.iter().find(of_owner).expect("asked");
@@ -4735,7 +4732,7 @@ async fn a_text_refused_again_and_again_is_tried_ever_later_until_something_new_
 
 #[tokio::test]
 async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
-    use comvoip_core::encryption::{Device, Readers};
+    use moose_core::encryption::{Device, Readers};
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     owner_peer.send(general, "before").await;
     alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
@@ -5254,7 +5251,7 @@ async fn a_conversation_reopened_right_after_its_founding_still_invites_its_peop
 /// channel's id.
 async fn set_up_with_calls() -> (TestServer, Person, Peer, u64) {
     let server = TestServer::start_configured(fresh_database().await, |config| {
-        config.livekit = Some(comvoip_server::config::LiveKitConfig {
+        config.livekit = Some(moose_server::config::LiveKitConfig {
             public_url: "ws://127.0.0.1:9".into(),
             api_url: "http://127.0.0.1:9".into(),
             api_key: "moose".into(),
@@ -5280,7 +5277,7 @@ impl Peer {
         let c = self.engine.community().unwrap();
         *c.channels
             .iter()
-            .find(|(_, ch)| ch.kind == comvoip_core::community::ChannelKind::Voice)
+            .find(|(_, ch)| ch.kind == moose_core::community::ChannelKind::Voice)
             .unwrap()
             .0
     }
@@ -5380,7 +5377,7 @@ async fn a_device_the_room_does_not_list_is_never_added() {
     let carol_device = carol_peer.device_key();
     // Past the wait to be added: carol, whom LiveKit doesn't list, never
     // replaces the group the others share.
-    let run = Duration::from_millis(comvoip_client::ADD_WAIT_MS + 5_000);
+    let run = Duration::from_millis(moose_client::ADD_WAIT_MS + 5_000);
     alongside(
         &mut owner_peer,
         alongside(&mut bob_peer, carol_peer.run_for(run)),
@@ -5416,7 +5413,7 @@ async fn a_member_who_loses_connect_gets_no_key_for_later_epochs() {
                 target: Some(pb::set_overwrite::Target::Channel(voice)),
                 subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
                 allow: 0,
-                deny: comvoip_core::permissions::Permissions::CONNECT.0,
+                deny: moose_core::permissions::Permissions::CONNECT.0,
             }),
         )
         .await;
@@ -5469,7 +5466,7 @@ async fn a_removal_the_server_never_orders_makes_the_group_replaced() {
                 target: Some(pb::set_overwrite::Target::Channel(voice)),
                 subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
                 allow: 0,
-                deny: comvoip_core::permissions::Permissions::CONNECT.0,
+                deny: moose_core::permissions::Permissions::CONNECT.0,
             }),
         )
         .await;
@@ -5589,8 +5586,8 @@ async fn a_call_group_started_by_a_commit_whose_answer_was_lost_is_kept() {
     alongside(&mut owner_peer, bob_peer.keys_for(voice, &room)).await;
     // Five minutes on, the group moves by an empty update; the owner
     // follows it rather than taking it for a rival group.
-    owner_peer.clock_ahead_ms = comvoip_client::UPDATE_EVERY_MS + 1_000;
-    bob_peer.clock_ahead_ms = comvoip_client::UPDATE_EVERY_MS + 1_000;
+    owner_peer.clock_ahead_ms = moose_client::UPDATE_EVERY_MS + 1_000;
+    bob_peer.clock_ahead_ms = moose_client::UPDATE_EVERY_MS + 1_000;
     let next = alongside(&mut bob_peer, async {
         owner_peer
             .until(|e| {
@@ -5617,7 +5614,7 @@ async fn a_refused_call_commit_is_tried_again_only_after_a_pause() {
     // Every later commit is refused, and the 5-minute update is due.
     for peer in [&mut owner_peer, &mut bob_peer] {
         peer.double.withhold_call_updates = true;
-        peer.clock_ahead_ms = comvoip_client::UPDATE_EVERY_MS + 1_000;
+        peer.clock_ahead_ms = moose_client::UPDATE_EVERY_MS + 1_000;
         peer.events.clear();
     }
     let run = Duration::from_secs(10);
@@ -5630,7 +5627,7 @@ async fn a_refused_call_commit_is_tried_again_only_after_a_pause() {
             .count();
         // One try, then at most one every 3 s.
         assert!(
-            (1..=1 + 10_000 / comvoip_client::COMMIT_WAIT_MS as usize).contains(&refused),
+            (1..=1 + 10_000 / moose_client::COMMIT_WAIT_MS as usize).contains(&refused),
             "{refused} refused commits in 10 s"
         );
     }
@@ -5684,7 +5681,7 @@ fn changed_keys(alice: &Person) -> (Keys, Signed) {
     let identity = SigningKey::generate();
     let device = SigningKey::generate();
     let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
-    let (statement, document) = comvoip_core::identity::rotate_identity(
+    let (statement, document) = moose_core::identity::rotate_identity(
         &alice.recovery,
         &alice.document(1, vec![]),
         &identity,
@@ -5880,7 +5877,7 @@ async fn a_key_change_where_the_old_identity_is_no_member_is_refused() {
 /// with a second text channel "random" open to everyone.
 async fn set_up_shared() -> (TestServer, Person, Peer, u64, u64) {
     let server = TestServer::start_configured(fresh_database().await, |c| {
-        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+        c.group_mode = moose_core::encryption::GroupMode::Shared;
     })
     .await;
     let owner = Person::new();
@@ -5968,14 +5965,14 @@ async fn a_channel_closed_to_a_member_splits_off_and_joins_again_when_opened() {
 
     // Opened to everyone again, it merges back, and Bob reads there again.
     let (mut admin, _) = Client::login(&server, &owner).await;
-    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     let entry = admin
         .entry(
             &owner.identity,
             Change::SetOverwrite(pb::SetOverwrite {
                 target: Some(pb::set_overwrite::Target::Channel(random)),
                 subject: Some(pb::set_overwrite::Subject::Role(
-                    comvoip_core::community::EVERYONE,
+                    moose_core::community::EVERYONE,
                 )),
                 allow: view,
                 deny: 0,
@@ -6082,7 +6079,7 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
     let _ = server.stop.take().unwrap().send(());
     server.task.abort();
     let server = TestServer::start_configured(server.pool.clone(), |c| {
-        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+        c.group_mode = moose_core::encryption::GroupMode::Shared;
     })
     .await;
     let connect = |state: Vec<u8>| {
@@ -6186,7 +6183,7 @@ async fn a_channel_merging_into_a_group_a_member_is_not_in_waits_for_that_member
 
     // Bob may view #mods too: #staff's group merges into #mods' group,
     // which stands, so a member adds Bob there and he starts nothing.
-    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     let entry = admin
         .entry(
             &owner.identity,
@@ -6290,7 +6287,7 @@ async fn a_silent_first_choice_hands_the_commit_to_the_next_device_after_its_wai
     // SHA-256 over the group, that head and each device key.
     let head = owner_peer.engine.community().unwrap().head_sequence + 1;
     let order =
-        |p: &Peer| comvoip_core::encryption::committer_order(general, head, &p.engine.device_key());
+        |p: &Peer| moose_core::encryption::committer_order(general, head, &p.engine.device_key());
     let owner_first = order(&owner_peer) < order(&bob_peer);
     let (_silent, next) = if owner_first {
         (&mut owner_peer, &mut bob_peer)
@@ -6317,7 +6314,7 @@ async fn a_device_told_another_holds_the_change_leaves_it_to_that_device() {
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
     let head = owner_peer.engine.community().unwrap().head_sequence + 1;
     let order =
-        |p: &Peer| comvoip_core::encryption::committer_order(general, head, &p.engine.device_key());
+        |p: &Peer| moose_core::encryption::committer_order(general, head, &p.engine.device_key());
     let (first, next) = if order(&owner_peer) < order(&bob_peer) {
         (&mut owner_peer, &mut bob_peer)
     } else {
@@ -6354,7 +6351,7 @@ async fn a_reader_who_may_not_send_never_takes_a_turn_to_commit() {
                 target: Some(pb::set_overwrite::Target::Channel(general)),
                 subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
                 allow: 0,
-                deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+                deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
             }),
         )
         .await;
@@ -6395,7 +6392,7 @@ async fn a_reader_who_may_send_in_another_of_the_groups_channels_commits_there()
                 target: Some(pb::set_overwrite::Target::Channel(general)),
                 subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
                 allow: 0,
-                deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+                deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
             }),
         )
         .await;
@@ -6548,7 +6545,7 @@ impl Peer {
                 .await;
             match progress {
                 Event::MoveProgress {
-                    stage: comvoip_client::MoveStage::Ready,
+                    stage: moose_client::MoveStage::Ready,
                     to,
                     ..
                 } => return to,
@@ -6577,7 +6574,7 @@ impl Peer {
                 .await;
             match progress {
                 Event::ReplicaProgress {
-                    stage: comvoip_client::MoveStage::Ready,
+                    stage: moose_client::MoveStage::Ready,
                     to,
                     ..
                 } => return to,
@@ -7062,12 +7059,12 @@ async fn load_card(server: &TestServer, domain: &str) -> pb::LoadCard {
         .app
         .server
         .public()
-        .verify(comvoip_core::keys::Purpose::LoadCard, &signed)
+        .verify(moose_core::keys::Purpose::LoadCard, &signed)
         .expect("signed by the server key");
     let card = pb::LoadCard::decode(card).unwrap();
     assert_eq!(card.domain, domain);
     assert!(
-        card.at.abs_diff(now_ms() / 1000) <= comvoip_core::placement::CARD_FRESH,
+        card.at.abs_diff(now_ms() / 1000) <= moose_core::placement::CARD_FRESH,
         "{card:?}"
     );
     card
@@ -7130,7 +7127,7 @@ async fn round_trips_favouring_another_server_for_a_day_move_the_conversation_th
     let card = load_card(b, HOME_B).await;
     let loads = [(
         HOME_B.to_string(),
-        comvoip_core::placement::Load {
+        moose_core::placement::Load {
             at: card.at,
             cpu_spare_pct: 100,
         },
@@ -7288,7 +7285,7 @@ async fn a_shared_group_ended_while_its_key_package_claims_are_out_is_let_go() {
         })
     };
     let mut admin = Client::login(&server, &owner).await.0;
-    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
     let entry = admin.entry(&owner.identity, overwrite_on_carol(view)).await;
     admin.submit(entry).await.unwrap();
     owner_peer.send(random, "apart").await;
@@ -7389,7 +7386,7 @@ async fn history_shows_nothing_sealed_by_a_device_its_owner_revoked() {
 fn invites_and_joins(entries: &[Signed]) -> (Vec<pb::CreateInvite>, Vec<pb::Join>) {
     let (mut invites, mut joins) = (Vec::new(), Vec::new());
     for e in entries {
-        match comvoip_core::community::open_entry(e).unwrap().0.change {
+        match moose_core::community::open_entry(e).unwrap().0.change {
             Some(Change::CreateInvite(i)) => invites.push(i),
             Some(Change::Join(j)) => joins.push(j),
             _ => {}
@@ -7403,7 +7400,7 @@ async fn an_app_proves_an_invites_code_and_never_writes_it_into_the_log() {
     // Any member reads the log, and could hand on a code found there.
     let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
     let owner = Person::new();
-    let code = comvoip_core::community::new_invite_code();
+    let code = moose_core::community::new_invite_code();
     let intent = Intent::Found {
         claim_token: server.claim_token.clone().unwrap(),
         name: "Friends".into(),
@@ -7442,7 +7439,7 @@ async fn an_app_proves_an_invites_code_and_never_writes_it_into_the_log() {
 
 #[tokio::test]
 async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in_the_log() {
-    use comvoip_core::community::{invite_code_key, invite_proof, new_invite_code};
+    use moose_core::community::{invite_code_key, invite_proof, new_invite_code};
     let (server, owner, mut client) = founded().await;
     let code = new_invite_code();
     let keyed = Change::CreateInvite(pb::CreateInvite {
@@ -7667,7 +7664,7 @@ async fn a_pin_list_counts_only_while_its_sender_may_manage_messages() {
             deny: 0,
         })
     };
-    let manage = comvoip_core::permissions::Permissions::MANAGE_MESSAGES.0;
+    let manage = moose_core::permissions::Permissions::MANAGE_MESSAGES.0;
     assert!(owner_peer.engine.change(overwrite(manage), now_ms()));
     owner_peer.run_for(Duration::from_secs(1)).await;
     alongside(&mut owner_peer, alice_peer.run_for(Duration::from_secs(1))).await;
@@ -7949,7 +7946,7 @@ async fn set_up_with_bots() -> (TestServer, Person, Peer, u64) {
 fn add_bot(
     bot: &Person,
     channel: u64,
-    permissions: comvoip_core::permissions::Permissions,
+    permissions: moose_core::permissions::Permissions,
 ) -> Change {
     add_bot_with(bot, channel, permissions, [7; 32], &[])
 }
@@ -7958,11 +7955,11 @@ fn add_bot(
 fn add_bot_with(
     bot: &Person,
     channel: u64,
-    permissions: comvoip_core::permissions::Permissions,
+    permissions: moose_core::permissions::Permissions,
     command_key: [u8; 32],
     commands: &[(String, String)],
 ) -> Change {
-    let card = comvoip_core::community::sign_card(
+    let card = moose_core::community::sign_card(
         &bot.identity,
         bot.document_at("weather@bot.invalid", 1),
         "Weather",
@@ -7980,7 +7977,7 @@ fn add_bot_with(
 
 #[tokio::test]
 async fn a_bot_added_to_one_channel_reads_and_answers_there_and_nowhere_else() {
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     assert!(
         owner_peer
@@ -8034,7 +8031,7 @@ async fn a_bot_added_to_one_channel_reads_and_answers_there_and_nowhere_else() {
 
 #[tokio::test]
 async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let bot = Person::new();
     let keys = keys_for(&bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
@@ -8068,7 +8065,7 @@ async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
 
 #[tokio::test]
 async fn a_server_with_bots_off_refuses_adding_one() {
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (_server, _owner, mut owner_peer, general) = set_up().await;
     let bot = Person::new();
     assert!(
@@ -8224,10 +8221,10 @@ async fn bot_in(
     server: &TestServer,
     owner_peer: &mut Peer,
     channel: u64,
-) -> (Person, Peer, comvoip_core::bot_commands::CommandSecret) {
-    use comvoip_core::permissions::Permissions as P;
+) -> (Person, Peer, moose_core::bot_commands::CommandSecret) {
+    use moose_core::permissions::Permissions as P;
     let bot = Person::new();
-    let secret = comvoip_core::bot_commands::CommandSecret::generate();
+    let secret = moose_core::bot_commands::CommandSecret::generate();
     let keys = keys_for(&bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
     let mut bot_peer = Peer::connect(server, keys, Intent::SignIn).await;
     let grant = P::VIEW_CHANNEL
@@ -8293,7 +8290,7 @@ async fn a_webhook_takes_no_posts_while_its_maker_is_banned() {
     let mallory = Person::new();
     let (mut theirs, _) = Client::login(&server, &mallory).await;
     submitted(&mut theirs, &mallory, join(&mallory, b"welcome")).await;
-    let manage = comvoip_core::permissions::Permissions::MANAGE_CHANNELS.0;
+    let manage = moose_core::permissions::Permissions::MANAGE_CHANNELS.0;
     given_role(&mut admin, &owner, &mallory, manage).await;
     let hook = submitted(&mut theirs, &mallory, create_webhook(general, b"theirs")).await;
     let post = r#"{"content":"hi"}"#;
@@ -8361,7 +8358,7 @@ async fn a_command_opens_for_its_bot_with_its_channel_and_sender() {
     };
     assert_eq!(m.sender, owner.identity.public());
     let opened =
-        comvoip_core::bot_commands::open(&secret, m.command.as_ref().unwrap(), general, &m.sender);
+        moose_core::bot_commands::open(&secret, m.command.as_ref().unwrap(), general, &m.sender);
     assert_eq!(opened, Some(("weather".to_owned(), "paris".to_owned())));
     // A command the bot doesn't list is refused before anything is sent.
     owner_peer
@@ -8398,7 +8395,7 @@ async fn the_sweep_keeps_only_fresh_posts_of_live_webhooks() {
         .await
         .unwrap();
     }
-    comvoip_server::webhooks::expire(&server.app).await.unwrap();
+    moose_server::webhooks::expire(&server.app).await.unwrap();
     let left: Vec<String> =
         sqlx::query_scalar("SELECT content FROM webhook_posts ORDER BY content")
             .fetch_all(&server.pool)
@@ -8498,11 +8495,11 @@ async fn heard(
 #[tokio::test]
 async fn the_bot_runner_answers_a_command_and_forwards_it_signed() {
     use comvoip_bot::{Config, Incoming, Outgoing, State};
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let dir = std::env::temp_dir().join(format!(
         "comvoip-bot-{}",
-        comvoip_server::random_bytes::<8>()
+        moose_server::random_bytes::<8>()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
@@ -8633,11 +8630,11 @@ async fn the_bot_runner_answers_a_command_and_forwards_it_signed() {
 #[tokio::test]
 async fn a_bot_killed_at_any_moment_reads_on_after_a_restart() {
     use comvoip_bot::{Config, Incoming, State};
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let dir = std::env::temp_dir().join(format!(
         "comvoip-bot-{}",
-        comvoip_server::random_bytes::<8>()
+        moose_server::random_bytes::<8>()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
@@ -8715,7 +8712,7 @@ async fn a_bot_killed_at_any_moment_reads_on_after_a_restart() {
 fn fresh_bot() -> (std::path::PathBuf, comvoip_bot::State, Signed) {
     let dir = std::env::temp_dir().join(format!(
         "comvoip-bot-{}",
-        comvoip_server::random_bytes::<8>()
+        moose_server::random_bytes::<8>()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
@@ -8738,7 +8735,7 @@ async fn bot_reads(
     dir: &std::path::Path,
     card: Signed,
     channel: u64,
-    permissions: comvoip_core::permissions::Permissions,
+    permissions: moose_core::permissions::Permissions,
 ) {
     let add = Change::AddBot(pb::AddBot {
         card: Some(card),
@@ -8791,8 +8788,8 @@ async fn noted(dir: &std::path::Path, message: &comvoip_bot::Incoming) {
 /// A way to `server`'s gateway that keeps back each request for history,
 /// as if the connection ended before it was answered.
 async fn gateway_without_history(server: &TestServer) -> String {
-    use comvoip_proto::v1::client_frame::Request;
     use futures_util::{SinkExt as _, StreamExt as _};
+    use moose_proto::v1::client_frame::Request;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/gateway", listener.local_addr().unwrap());
     let gateway = format!("ws://{}/v1/gateway", server.addr);
@@ -8860,7 +8857,7 @@ async fn stored(server: &TestServer, peer: &mut Peer, channel: u64, text: &str) 
 #[tokio::test]
 async fn a_bot_hands_on_nothing_said_before_it_could_read_a_channel() {
     use comvoip_bot::Incoming;
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     for text in ["a", "b", "c"] {
         stored(&server, &mut owner_peer, general, text).await;
@@ -8905,7 +8902,7 @@ async fn a_bot_hands_on_nothing_said_before_it_could_read_a_channel() {
 #[tokio::test]
 async fn a_restarted_bot_hands_on_what_was_said_while_it_was_stopped_though_more_follows_at_once() {
     use comvoip_bot::Incoming;
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (dir, _state, card) = fresh_bot();
     let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
@@ -8952,7 +8949,7 @@ async fn a_restarted_bot_hands_on_what_was_said_while_it_was_stopped_though_more
 #[tokio::test]
 async fn a_bot_killed_before_it_read_what_it_missed_hands_it_on_at_the_next_start() {
     use comvoip_bot::{Config, Incoming};
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (dir, _state, card) = fresh_bot();
     let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
@@ -9013,7 +9010,7 @@ async fn a_bot_killed_before_it_read_what_it_missed_hands_it_on_at_the_next_star
 #[tokio::test]
 async fn a_bot_killed_before_its_reader_is_done_with_a_message_hands_it_on_again() {
     use comvoip_bot::Incoming;
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (dir, _state, card) = fresh_bot();
     let (task, mut incoming, _outgoing) = bot_runner(&server, &dir);
@@ -9036,7 +9033,7 @@ async fn a_bot_killed_before_its_reader_is_done_with_a_message_hands_it_on_again
     .await;
     // More replies to it are dealt with than a page of history holds
     // messages.
-    for n in 0..=comvoip_client::HISTORY_PAGE {
+    for n in 0..=moose_client::HISTORY_PAGE {
         let reply = format!("reply {n}");
         owner_peer
             .engine
@@ -9071,7 +9068,7 @@ async fn a_bot_killed_before_its_reader_is_done_with_a_message_hands_it_on_again
 #[tokio::test]
 async fn a_bot_killed_while_a_message_is_forwarded_forwards_it_at_the_next_start() {
     use comvoip_bot::{Config, Incoming};
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (dir, _state, card) = fresh_bot();
     let start = |forward: String| {
@@ -9122,7 +9119,7 @@ async fn a_bot_killed_while_a_message_is_forwarded_forwards_it_at_the_next_start
 #[tokio::test]
 async fn a_bot_stopped_before_it_handed_on_anything_hands_on_what_was_said_meanwhile() {
     use comvoip_bot::Incoming;
-    use comvoip_core::permissions::Permissions as P;
+    use moose_core::permissions::Permissions as P;
     // With history, its first read opens "a" to "c"; without, it opens
     // nothing. Either way that read only marks where the bot starts.
     for history in [true, false] {
@@ -9179,7 +9176,7 @@ async fn a_log_founded_before_sealed_names_gets_a_key_from_its_owner_and_seals_a
     }
     let held = owner_peer.engine.community().unwrap();
     let (id, channel) = held.channels.iter().next().unwrap();
-    assert_eq!(channel.name, comvoip_core::names::PLACEHOLDER);
+    assert_eq!(channel.name, moose_core::names::PLACEHOLDER);
     assert_eq!(
         owner_peer.engine.shown_community().unwrap().channels[id].name,
         "plans"
@@ -9206,7 +9203,7 @@ async fn a_sealed_nickname_set_twice_never_repeats_its_plain_placeholder() {
             .log()
             .iter()
             .filter_map(
-                |e| match comvoip_core::community::open_entry(e).ok()?.0.change {
+                |e| match moose_core::community::open_entry(e).ok()?.0.change {
                     Some(Change::SetNickname(n)) => Some(n.nickname),
                     _ => None,
                 },
@@ -9291,12 +9288,12 @@ async fn a_names_key_outlives_the_device_that_made_it() {
 /// (with member recovery key `recovery`), for the identity's `document`.
 fn member_keys_for(
     member: &SigningKey,
-    recovery: comvoip_proto::v1::RecoveryPublic,
+    recovery: moose_proto::v1::RecoveryPublic,
     document: &Signed,
     device: &SigningKey,
 ) -> Keys {
-    use comvoip_core::member;
-    let current = comvoip_core::identity::verify_document(document).unwrap();
+    use moose_core::member;
+    let current = moose_core::identity::verify_document(document).unwrap();
     let member_device = member::device_key(member, &device.public());
     Keys {
         identity: SigningKey::from_seed(&member.to_seed()),
@@ -9312,7 +9309,7 @@ fn member_keys_for(
 /// names key, and keeps knowing it after a reload.
 #[tokio::test]
 async fn a_member_key_shows_members_who_is_behind_it_and_the_server_only_the_key() {
-    use comvoip_core::member::{self, MemberKeys};
+    use moose_core::member::{self, MemberKeys};
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.send(general, "first").await;
 
@@ -9375,8 +9372,8 @@ async fn a_member_key_shows_members_who_is_behind_it_and_the_server_only_the_key
 /// opened, so the old member key, which her old devices held, is out.
 #[tokio::test]
 async fn a_key_change_moves_a_member_key_membership_to_a_new_member_key() {
-    use comvoip_core::identity::{rotate_identity, sign_rotation};
-    use comvoip_core::member::{self, MemberKeys};
+    use moose_core::identity::{rotate_identity, sign_rotation};
+    use moose_core::member::{self, MemberKeys};
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
     let identity_document = alice.document(1, vec![]);
@@ -9420,7 +9417,7 @@ async fn a_key_change_moves_a_member_key_membership_to_a_new_member_key() {
     // A statement the identity key alone could sign moves nothing.
     let thief = SigningKey::generate();
     let forged = sign_rotation(
-        &comvoip_core::identity::RecoveryKey::generate(),
+        &moose_core::identity::RecoveryKey::generate(),
         new.public(),
         thief.public(),
         3,
@@ -9784,8 +9781,8 @@ async fn given_role(admin: &mut Client, owner: &Person, member: &Person, permiss
 /// doesn't see one an older app sealed to them all the same.
 #[tokio::test]
 async fn a_moderator_who_changed_keys_doesnt_see_the_report_of_their_own_message() {
-    use comvoip_core::permissions::Permissions;
-    use comvoip_core::report;
+    use moose_core::permissions::Permissions;
+    use moose_core::report;
     let (server, owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
     let mut alice_peer = Peer::of(&server, &alice, joining()).await;
@@ -10003,7 +10000,7 @@ async fn reader_holding(
     server: &TestServer,
     owner_peer: &mut Peer,
     general: u64,
-    keys: Vec<comvoip_core::encryption::HeldKey>,
+    keys: Vec<moose_core::encryption::HeldKey>,
 ) -> Peer {
     let member = Person::new();
     let mut engine = Engine::new(
@@ -10025,7 +10022,7 @@ async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
     // Carol's device holds a wrong key for the epoch of "old", and passes
     // it on as any reader passes on the keys it holds.
-    let wrong = vec![comvoip_core::encryption::HeldKey::confirmed(
+    let wrong = vec![moose_core::encryption::HeldKey::confirmed(
         old_epoch, [7; 32],
     )];
     let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
@@ -10051,7 +10048,7 @@ async fn a_reader_that_claims_every_request_first_does_not_keep_out_the_right_ke
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     owner_peer.send(general, "old").await;
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
-    let wrong = vec![comvoip_core::encryption::HeldKey::confirmed(
+    let wrong = vec![moose_core::encryption::HeldKey::confirmed(
         old_epoch, [7; 32],
     )];
     let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
@@ -10077,7 +10074,7 @@ async fn a_request_asked_again_after_keys_fail_is_answered_by_two_other_readers_
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     owner_peer.send(general, "old").await;
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
-    let wrong = vec![comvoip_core::encryption::HeldKey::confirmed(
+    let wrong = vec![moose_core::encryption::HeldKey::confirmed(
         old_epoch, [7; 32],
     )];
     let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
@@ -10496,7 +10493,7 @@ async fn a_message_stored_with_its_files_keeps_them_when_sent_again_with_new_upl
 async fn uploaded(server: &TestServer, peer: &mut Peer, channel: u64, n: u8) -> pb::Attachment {
     use sha2::{Digest, Sha256};
     let (key, secret) = ([n; 32], [n + 100; 32]);
-    let sealed = comvoip_core::attachment::seal(&key, b"contents");
+    let sealed = moose_core::attachment::seal(&key, b"contents");
     let hash = Sha256::digest(secret).to_vec();
     let now = peer.clock();
     let handle = peer
@@ -10682,7 +10679,7 @@ async fn a_change_past_what_one_person_may_write_waits_and_holds_up_no_message()
         let submitted = log.submit(&id, &device, &entry, "", None, None, None, then);
         match submitted.await {
             Ok(_) => {}
-            Err(comvoip_server::community::Failure::Refused(e))
+            Err(moose_server::community::Failure::Refused(e))
                 if e.code == ErrorCode::RateLimited =>
             {
                 break;
@@ -11136,10 +11133,10 @@ async fn a_commit_received_is_saved_at_once_as_it_deleted_keys() {
     let read_only = Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(general)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            comvoip_core::community::EVERYONE,
+            moose_core::community::EVERYONE,
         )),
         allow: 0,
-        deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+        deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
     });
     let entry = owner_client.entry(&owner.identity, read_only).await;
     owner_client.submit(entry).await.unwrap();
@@ -11317,7 +11314,7 @@ async fn rows(server: &TestServer) -> Vec<i64> {
 
 fn deletes(event: &Event, target: &Text) -> bool {
     matches!(event, Event::Message(m)
-        if m.kind == comvoip_client::rich::Kind::Deletion { target: target.id }
+        if m.kind == moose_client::rich::Kind::Deletion { target: target.id }
             && m.sender == target.sender
             && m.target_ref == Some(target.reference))
 }
@@ -11380,10 +11377,10 @@ async fn read_only(
     let read_only = Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(channel)),
         subject: Some(pb::set_overwrite::Subject::Role(
-            comvoip_core::community::EVERYONE,
+            moose_core::community::EVERYONE,
         )),
         allow: 0,
-        deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+        deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
     });
     let entry = owner_client.entry(&owner.identity, read_only).await;
     let sequence = owner_client.submit(entry).await.unwrap().sequence;
@@ -11515,7 +11512,7 @@ async fn a_device_that_was_away_hears_of_every_deletion_however_far_back_or_deep
     let root = alongside(&mut owner_peer, bob_peer.text(general, "root")).await;
     owner_peer.send(general, "regretted").await;
     let text = alongside(&mut owner_peer, bob_peer.text(general, "regretted")).await;
-    let thread = comvoip_client::ThreadRef {
+    let thread = moose_client::ThreadRef {
         id: root.id,
         hash: root.hash,
     };
@@ -11870,8 +11867,8 @@ async fn a_member_let_back_into_a_channel_reads_what_was_said_meanwhile() {
     let entry = admin.entry(&owner.identity, create).await;
     let plans = admin.submit(entry).await.unwrap().sequence;
     tokio::join!(owner_peer.ready(plans), bob_peer.ready(plans));
-    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
-    let everyone = comvoip_core::community::EVERYONE;
+    let view = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let everyone = moose_core::community::EVERYONE;
     let bob = bob_peer.engine.identity().to_vec();
     let overwrite = |subject, allow, deny| {
         Change::SetOverwrite(pb::SetOverwrite {

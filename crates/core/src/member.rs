@@ -9,9 +9,9 @@
 //! member key from its profile: the identity's document and a binding the
 //! identity key signs, sealed under the community's names key.
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{MemberBinding, MemberProfile, RecoveryPublic, Signed};
 use hkdf::Hkdf;
+use moose_proto::Message;
+use moose_proto::v1::{MemberBinding, MemberProfile, RecoveryPublic, Signed};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 

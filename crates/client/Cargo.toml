@@ -1,5 +1,5 @@
 [package]
-name = "comvoip-client"
+name = "moose-client"
 description = "The ComVOIP client engine: one community connection's protocol, run by the web app's worker and by tests"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-comvoip-core.workspace = true
-comvoip-proto.workspace = true
+moose-core.workspace = true
+moose-proto.workspace = true
 thiserror.workspace = true

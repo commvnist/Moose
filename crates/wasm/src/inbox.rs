@@ -5,13 +5,13 @@
 //! Space ids are 63-bit, past what a JavaScript number holds exactly, so
 //! they cross as decimal strings.
 
-use comvoip_core::address::Host;
-use comvoip_core::identity::verify_document;
-use comvoip_core::inbox::{ID_BYTES, Item, Kind, open_item, sign_item};
-use comvoip_core::keys::{PublicKey, SigningKey};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1 as pb;
-use comvoip_proto::v1::Signed;
+use moose_core::address::Host;
+use moose_core::identity::verify_document;
+use moose_core::inbox::{ID_BYTES, Item, Kind, open_item, sign_item};
+use moose_core::keys::{PublicKey, SigningKey};
+use moose_proto::Message as _;
+use moose_proto::v1 as pb;
+use moose_proto::v1::Signed;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
@@ -144,7 +144,7 @@ pub fn open_inbox_item(item: &str) -> Result<String, JsError> {
 /// whether it keeps and serves copies of communities.
 #[wasm_bindgen]
 pub fn server_card(card: &[u8]) -> Result<String, JsError> {
-    use comvoip_core::keys::Purpose;
+    use moose_core::keys::Purpose;
     let signed = Signed::decode(card).map_err(err)?;
     let body = pb::ServerCard::decode(signed.body.as_slice()).map_err(err)?;
     let key = PublicKey::from_bytes(&body.server_key).map_err(err)?;
@@ -163,7 +163,7 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
 /// gives, as JSON `{domain, at, cpuSparePct}`.
 #[wasm_bindgen]
 pub fn load_card(card: &[u8], server_card: &[u8]) -> Result<String, JsError> {
-    use comvoip_core::keys::Purpose;
+    use moose_core::keys::Purpose;
     let signed_card = Signed::decode(server_card).map_err(err)?;
     let server = pb::ServerCard::decode(signed_card.body.as_slice()).map_err(err)?;
     let key = PublicKey::from_bytes(&server.server_key).map_err(err)?;

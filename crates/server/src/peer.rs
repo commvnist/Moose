@@ -30,10 +30,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_core::address::Host;
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use moose_core::address::Host;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -360,7 +360,7 @@ fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
 }
 
 /// A protobuf answer, which a repeat of the request gets again unchanged.
-pub(crate) fn answer(message: impl comvoip_proto::Message) -> Response {
+pub(crate) fn answer(message: impl moose_proto::Message) -> Response {
     answer_bytes(message.encode_to_vec())
 }
 
@@ -665,7 +665,7 @@ pub async fn messages(
             pins,
             delete_tag: delete_tag.unwrap_or_default(),
             deletes: deletes
-                .and_then(|d| <pb::Deletions as comvoip_proto::Message>::decode(d.as_slice()).ok())
+                .and_then(|d| <pb::Deletions as moose_proto::Message>::decode(d.as_slice()).ok())
                 .map(|d| d.deletions)
                 .unwrap_or_default(),
             deleted_hash: deleted_hash.unwrap_or_default(),
@@ -856,7 +856,7 @@ pub enum PullError {
 
 /// `GET path` at `domain`, signed by this server, decoded as `T`; within
 /// `timeout`, and refused past `max_bytes`.
-pub async fn pull<T: comvoip_proto::Message + Default>(
+pub async fn pull<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
     path: &str,
@@ -867,7 +867,7 @@ pub async fn pull<T: comvoip_proto::Message + Default>(
 }
 
 /// As [`pull`], carrying `grant` (a signed `CopyGrant`) when given.
-pub async fn pull_granted<T: comvoip_proto::Message + Default>(
+pub async fn pull_granted<T: moose_proto::Message + Default>(
     app: &App,
     domain: &Host,
     path: &str,

@@ -49,11 +49,11 @@ use std::time::{Duration, Instant};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use comvoip_core::address::Host;
-use comvoip_core::community::{self, Community, Effect, Hub};
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
+use moose_core::address::Host;
+use moose_core::community::{self, Community, Effect, Hub};
+use moose_core::keys::{PublicKey, Purpose};
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
@@ -1516,7 +1516,7 @@ pub(crate) async fn read_log(
     }
 }
 
-async fn pull<T: comvoip_proto::Message + Default>(
+async fn pull<T: moose_proto::Message + Default>(
     app: &App,
     source: &Source,
     path: &str,
@@ -1537,7 +1537,7 @@ async fn pull<T: comvoip_proto::Message + Default>(
 
 /// As [`pull`], for the copier: its lease renewed first, which the pull
 /// ends within.
-async fn pull_held<T: comvoip_proto::Message + Default>(
+async fn pull_held<T: moose_proto::Message + Default>(
     app: &App,
     source: &Source,
     copied: &Copied,
@@ -2457,7 +2457,7 @@ async fn store_messages(
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if !m.deletes.is_empty() && m.deletes.len() <= comvoip_core::deletion::MAX_DELETIONS {
+        if !m.deletes.is_empty() && m.deletes.len() <= moose_core::deletion::MAX_DELETIONS {
             crate::delivery::delete_own(
                 &mut tx,
                 i(source.id),

@@ -190,7 +190,7 @@ async fn a_relay_answers_404_once_five_minutes_old_and_is_deleted() {
     age(301).await.unwrap();
     assert_eq!(http.get(&id, 1).await.0, 404);
     assert_eq!(http.put(&id, 3, b"late").await.0, 404);
-    comvoip_server::link::expire(&server.pool).await.unwrap();
+    moose_server::link::expire(&server.pool).await.unwrap();
     let left: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM link_relays) + (SELECT count(*) FROM link_messages)",
     )

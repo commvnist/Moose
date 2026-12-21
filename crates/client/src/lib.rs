@@ -30,30 +30,30 @@ use sealed::{DeletionPlan, Pay};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use catch_up::Gossip;
-pub use comvoip_core::gossip::Trust;
 use missing_keys::{Answered, LateAnswers, MissingKeys};
 pub use moderation::{Report, Reported};
+pub use moose_core::gossip::Trust;
 pub use place::Place;
 use place::{Outside, Restarts};
 pub use restored::Restored;
 use restored::Restoring;
 use trust::Attestations;
 
-use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
-use comvoip_core::deletion::{self, MAX_DELETIONS};
-use comvoip_core::encryption::{
+use moose_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
+use moose_core::deletion::{self, MAX_DELETIONS};
+use moose_core::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
     KeyringSecret, Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
 };
-use comvoip_core::identity::Document;
-use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
-use comvoip_core::member;
-use comvoip_core::names::{self, NamesKey};
-use comvoip_core::permissions::Permissions;
-use comvoip_core::tokens::Class;
-use comvoip_proto::COMMIT_PART_BYTES;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{
+use moose_core::identity::Document;
+use moose_core::keys::{PublicKey, Purpose, SigningKey};
+use moose_core::member;
+use moose_core::names::{self, NamesKey};
+use moose_core::permissions::Permissions;
+use moose_core::tokens::Class;
+use moose_proto::COMMIT_PART_BYTES;
+use moose_proto::Message as _;
+use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
     response::Result as Reply, server_frame::Frame,
 };
@@ -197,7 +197,7 @@ impl Candidate {
         Some(Self {
             epoch: commit.epoch,
             group,
-            head: comvoip_core::encryption::commit_head_hint(&commit.commit),
+            head: moose_core::encryption::commit_head_hint(&commit.commit),
         })
     }
 }
@@ -544,7 +544,7 @@ pub struct Message {
     /// empty.
     pub profile_key: Vec<u8>,
     /// How a reply, reaction or edit names this message
-    /// (comvoip-core `message_ref`).
+    /// (moose-core `message_ref`).
     pub reference: [u8; 16],
     /// The server id of the message it replies to.
     pub reply_to: Option<u64>,
@@ -648,7 +648,7 @@ impl Message {
             device: at.device,
             sent_at: at.sent_at,
             server_time: at.server_time,
-            reference: comvoip_core::encryption::message_ref(&at.sender, &at.nonce),
+            reference: moose_core::encryption::message_ref(&at.sender, &at.nonce),
             kind: shown.kind,
             text: shown.text,
             attachments: shown.attachments,
@@ -947,7 +947,7 @@ impl Queued {
     fn placed(content: pb::Content, thread: Option<ThreadRef>) -> Self {
         Self {
             content,
-            send_id: comvoip_core::keys::random_bytes(),
+            send_id: moose_core::keys::random_bytes(),
             thread,
             relay: None,
             queued_at: 0,
@@ -1354,7 +1354,7 @@ pub struct Engine {
     /// The founding entry's hash the invite named: a server whose log
     /// starts anywhere else is serving another community, and nothing of
     /// it is taken.
-    pinned_root: Option<comvoip_core::community::Hash>,
+    pinned_root: Option<moose_core::community::Hash>,
     /// Names keys offered (made here, carried by a message, an invite or a
     /// link); the one whose id the log names opens its names.
     names_keys: Vec<NamesKey>,
@@ -1368,7 +1368,7 @@ pub struct Engine {
     /// deletions it heard of: it asks for all of them in each channel it
     /// has no record for.
     deletions_missed: bool,
-    /// This member's own profile (comvoip-core `member::profile`), when it
+    /// This member's own profile (moose-core `member::profile`), when it
     /// takes part under a member key: plain, sealed under the names key
     /// when sent.
     own_profile: Vec<u8>,
@@ -1661,13 +1661,13 @@ impl Engine {
 
     /// The hub this conversation's log names, if it isn't this engine's
     /// server and space (the ones left, while reading a replica).
-    fn moved_away(&self) -> Option<comvoip_core::community::Hub> {
+    fn moved_away(&self) -> Option<moose_core::community::Hub> {
         let hub = self.community.as_ref()?.hub.clone()?;
         let space = self
             .reading
             .as_ref()
             .map_or(self.space, |(_, space)| *space);
-        let here = comvoip_core::address::Host::parse(self.hub_name()).ok();
+        let here = moose_core::address::Host::parse(self.hub_name()).ok();
         (here.as_ref() != Some(&hub.domain) || hub.space != space).then_some(hub)
     }
 
@@ -1685,7 +1685,7 @@ impl Engine {
         if self.reading.is_some()
             || self.community.is_none()
             || self.moved_away().is_some()
-            || comvoip_core::address::Host::parse(server_name).is_err()
+            || moose_core::address::Host::parse(server_name).is_err()
         {
             return Err(ClientError::Malformed);
         }
@@ -1769,7 +1769,7 @@ impl Engine {
         &mut self,
         from: &str,
         space: u64,
-        root: comvoip_core::community::Hash,
+        root: moose_core::community::Hash,
         now_ms: u64,
     ) {
         self.set_time(now_ms);
@@ -1830,7 +1830,7 @@ impl Engine {
     /// for any other server or space, since only the log says where it is.
     pub fn move_to(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
         let hub = self.moved_away().ok_or(ClientError::Malformed)?;
-        let named = comvoip_core::address::Host::parse(server_name).ok();
+        let named = moose_core::address::Host::parse(server_name).ok();
         if named.as_ref() != Some(&hub.domain) || space != hub.space {
             return Err(ClientError::Malformed);
         }
@@ -1851,7 +1851,7 @@ impl Engine {
         &mut self,
         from: &str,
         space: u64,
-        root: comvoip_core::community::Hash,
+        root: moose_core::community::Hash,
         now_ms: u64,
     ) {
         self.set_time(now_ms);
@@ -1972,8 +1972,8 @@ impl Engine {
         self.community.is_some()
             && self.member
             && self.is_reading()
-            && comvoip_core::address::Host::parse(self.hub_name()).is_ok()
-            && self.now.saturating_sub(since) >= comvoip_core::community::FAILOVER_AFTER_SECONDS
+            && moose_core::address::Host::parse(self.hub_name()).is_ok()
+            && self.now.saturating_sub(since) >= moose_core::community::FAILOVER_AFTER_SECONDS
     }
 
     /// This member's report that the hub has been out of reach since
@@ -1983,8 +1983,8 @@ impl Engine {
             return None;
         }
         let c = self.community.as_ref()?;
-        let hub = comvoip_core::address::Host::parse(self.hub_name()).ok()?;
-        Some(comvoip_core::community::sign_reachability(
+        let hub = moose_core::address::Host::parse(self.hub_name()).ok()?;
+        Some(moose_core::community::sign_reachability(
             &self.keys.identity,
             c,
             &hub,
@@ -2009,7 +2009,7 @@ impl Engine {
         let me = self.keys.identity.public();
         let mut others: BTreeMap<PublicKey, (u64, Signed)> = BTreeMap::new();
         for signed in gathered {
-            let Ok(report) = comvoip_core::community::verify_reachability(&c, &signed) else {
+            let Ok(report) = moose_core::community::verify_reachability(&c, &signed) else {
                 continue;
             };
             if report.member == me || report.hub.to_string() != hub {
@@ -2123,12 +2123,12 @@ impl Engine {
     fn placing<T>(
         &self,
         candidates: &[String],
-        then: impl FnOnce(&comvoip_core::placement::Placement) -> T,
+        then: impl FnOnce(&moose_core::placement::Placement) -> T,
     ) -> Option<T> {
-        let hub = comvoip_core::address::Host::parse(self.hub_name()).ok()?;
+        let hub = moose_core::address::Host::parse(self.hub_name()).ok()?;
         let candidates: Vec<_> = candidates
             .iter()
-            .filter_map(|c| comvoip_core::address::Host::parse(c).ok())
+            .filter_map(|c| moose_core::address::Host::parse(c).ok())
             .collect();
         let last_moved_at = self
             .community
@@ -2137,7 +2137,7 @@ impl Engine {
             .and_then(|sequence| self.log.get(usize::try_from(sequence).ok()?))
             .and_then(|signed| pb::CommunityEntry::decode(signed.body.as_slice()).ok())
             .map(|entry| entry.created_at);
-        Some(then(&comvoip_core::placement::Placement {
+        Some(then(&moose_core::placement::Placement {
             hub: &hub,
             candidates: &candidates,
             measurements: self.measured.list(),
@@ -2163,17 +2163,17 @@ impl Engine {
     pub fn hub_choice(
         &self,
         candidates: &[String],
-        loads: &[(String, comvoip_core::placement::Load)],
+        loads: &[(String, moose_core::placement::Load)],
         now_ms: u64,
     ) -> Option<String> {
         let now = now_ms / 1000;
         let me = self.device.device_key();
-        if comvoip_core::placement::signer(self.measured.list(), now) != Some(me) {
+        if moose_core::placement::signer(self.measured.list(), now) != Some(me) {
             return None;
         }
         let loads = loads
             .iter()
-            .filter_map(|(d, l)| Some((comvoip_core::address::Host::parse(d).ok()?, *l)))
+            .filter_map(|(d, l)| Some((moose_core::address::Host::parse(d).ok()?, *l)))
             .collect();
         self.placing(candidates, |p| p.choose(&loads, now))
             .flatten()
@@ -2181,7 +2181,7 @@ impl Engine {
     }
 
     /// The founding entry's hash of this engine's log, once it has one.
-    pub fn root_hash(&self) -> Option<comvoip_core::community::Hash> {
+    pub fn root_hash(&self) -> Option<moose_core::community::Hash> {
         self.community.as_ref().map(|c| c.root_hash)
     }
 
@@ -2451,7 +2451,7 @@ impl Engine {
             self.community
                 .as_ref()
                 .and_then(|c| c.channels.get(channel))
-                .is_some_and(|ch| ch.kind == comvoip_core::community::ChannelKind::Text)
+                .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
         };
         // Voice channels hold no group (their calls' groups aren't kept).
         let groupless = self.tracker.readers.iter().any(|(channel, r)| {
@@ -2602,7 +2602,7 @@ impl Engine {
                 let carried = channels
                     .into_iter()
                     .map(|c| {
-                        Ok(comvoip_core::encryption::CarriedChannel {
+                        Ok(moose_core::encryption::CarriedChannel {
                             channel: c.channel,
                             channel_start: c.channel_start,
                             group_start: c.group_start,
@@ -2642,7 +2642,7 @@ impl Engine {
             let load = |start: u64| {
                 engine.device.load_group(
                     &group_id(g.channel, start),
-                    vec![comvoip_core::encryption::CarriedChannel {
+                    vec![moose_core::encryption::CarriedChannel {
                         channel: g.channel,
                         channel_start: start,
                         group_start: start,
@@ -2693,7 +2693,7 @@ impl Engine {
                                 .send_id
                                 .clone()
                                 .try_into()
-                                .unwrap_or_else(|_| comvoip_core::keys::random_bytes());
+                                .unwrap_or_else(|_| moose_core::keys::random_bytes());
                             Queued::restored(q, send_id)
                         }))
                         .map(Outgoing::Text)
@@ -3036,7 +3036,7 @@ impl Engine {
             .channels
             .iter()
             .filter(|(id, ch)| {
-                ch.kind == comvoip_core::community::ChannelKind::Text
+                ch.kind == moose_core::community::ChannelKind::Text
                     && c.channel_permissions(&me, **id, self.now)
                         .contains(Permissions::VIEW_CHANNEL)
             })
@@ -3277,7 +3277,7 @@ impl Engine {
 
     /// The reference `queued` has as a message of this identity's.
     fn reference_of(&self, queued: &Queued) -> [u8; 16] {
-        comvoip_core::encryption::message_ref(&self.identity(), &queued.send_id)
+        moose_core::encryption::message_ref(&self.identity(), &queued.send_id)
     }
 
     /// The texts a person wrote here that their servers haven't taken yet,
@@ -3405,13 +3405,13 @@ impl Engine {
                 .channel_permissions(bot, channel, self.now)
                 .contains(Permissions::VIEW_CHANNEL);
             (reads && card.commands.contains_key(name)).then(|| {
-                comvoip_core::bot_commands::seal(bot, &card.command_key, name, args, channel, &me)
+                moose_core::bot_commands::seal(bot, &card.command_key, name, args, channel, &me)
             })
         });
         let Some(command) = sealed else {
             return self.fail(Some(channel), "That bot has no such command here.");
         };
-        if args.len() > comvoip_core::bot_commands::MAX_ARGS {
+        if args.len() > moose_core::bot_commands::MAX_ARGS {
             return self.fail(Some(channel), "That command is too long to send.");
         }
         self.queue_text(
@@ -4251,7 +4251,7 @@ impl Engine {
                     request: Some(request.clone()),
                 }),
                 time: self.now,
-                nonce: comvoip_core::keys::random_bytes::<16>().to_vec(),
+                nonce: moose_core::keys::random_bytes::<16>().to_vec(),
                 device_key: self.keys.device.public().to_vec(),
             }
             .encode_to_vec(),
@@ -5176,7 +5176,7 @@ impl Engine {
     fn head_request(&self) -> pb::GetHead {
         match &self.intent {
             Intent::Join { invite_code } if !invite_code.is_empty() => pb::GetHead {
-                invite_code_hash: comvoip_core::community::invite_code_hash(invite_code).to_vec(),
+                invite_code_hash: moose_core::community::invite_code_hash(invite_code).to_vec(),
             },
             _ => pb::GetHead::default(),
         }
@@ -5184,7 +5184,7 @@ impl Engine {
 
     /// Takes only a community whose founding entry hashes to `root`, as
     /// the invite link (or the saved server list) named it.
-    pub fn pin_root(&mut self, root: comvoip_core::community::Hash) {
+    pub fn pin_root(&mut self, root: moose_core::community::Hash) {
         self.pinned_root = Some(root);
     }
 
@@ -5217,13 +5217,13 @@ impl Engine {
             // shown, as apps before 0.3.0 need (they read no proof).
             Intent::Join { invite_code } if head.invite_keyed && !invite_code.is_empty() => {
                 Change::Join(pb::Join {
-                    code_proof: comvoip_core::community::invite_proof(
+                    code_proof: moose_core::community::invite_proof(
                         &invite_code,
                         &root,
                         &self.keys.identity.public(),
                         &previous,
                     ),
-                    code_hash: comvoip_core::community::invite_code_hash(&invite_code).to_vec(),
+                    code_hash: moose_core::community::invite_code_hash(&invite_code).to_vec(),
                     identity_document: Some(self.keys.document.clone()),
                     ..Default::default()
                 })
@@ -5494,8 +5494,8 @@ impl Engine {
             }
             None => {
                 if !lost.is_empty()
-                    && comvoip_core::community::winning_side(&at_fork, &lost, &side.entries)
-                        != Some(comvoip_core::community::Side::Theirs)
+                    && moose_core::community::winning_side(&at_fork, &lost, &side.entries)
+                        != Some(moose_core::community::Side::Theirs)
                 {
                     return false;
                 }
@@ -5602,7 +5602,7 @@ impl Engine {
         };
         m.reason == pb::MoveReason::Failover as i32
             && m.space == self.hub_space()
-            && comvoip_core::address::Host::parse(&m.to_domain)
+            && moose_core::address::Host::parse(&m.to_domain)
                 .is_ok_and(|to| to.to_string() == self.hub_name())
     }
 
@@ -5741,7 +5741,7 @@ impl Engine {
     /// restart cut off part way gets only what is missing. Empty for any
     /// other intent, or before the log is known.
     fn setup_missing(&self, intent: &Intent) -> Vec<Change> {
-        use comvoip_core::community::{
+        use moose_core::community::{
             ChannelKind, invite_code_hash, invite_code_key, is_proven_code,
         };
         let Some(c) = &self.community else {
@@ -5885,7 +5885,7 @@ impl Engine {
 
     /// The version of this device's own document.
     fn document_version(&self) -> u64 {
-        comvoip_core::identity::verify_document(&self.keys.document).map_or(0, |d| d.version)
+        moose_core::identity::verify_document(&self.keys.document).map_or(0, |d| d.version)
     }
 
     /// Sets the profile key sent with each text from now on: 32 bytes, or
@@ -5903,7 +5903,7 @@ impl Engine {
     /// lists this device, is ignored.
     pub fn set_document(&mut self, document: Signed, now_ms: u64) {
         self.set_time(now_ms);
-        let newer = comvoip_core::identity::verify_document(&document).is_ok_and(|d| {
+        let newer = moose_core::identity::verify_document(&document).is_ok_and(|d| {
             d.identity_key == self.keys.identity.public()
                 && d.version > self.document_version()
                 && d.device(&self.keys.device.public()).is_ok()
@@ -5984,7 +5984,7 @@ impl Engine {
             Ok(effect) => effect,
             // Not tied to its author (no valid key, or its signature
             // fails): dropped, as a made-up entry stops no one.
-            Err(_) if comvoip_core::community::open_entry(entry).is_err() => return Vec::new(),
+            Err(_) if moose_core::community::open_entry(entry).is_err() => return Vec::new(),
             Err(e) => {
                 self.refused_entry(e);
                 return Vec::new();
@@ -6093,7 +6093,7 @@ impl Engine {
 
     /// [`Self::offer_logged_document`], for a document from anywhere.
     fn offer_document(&mut self, document: Signed) {
-        let Ok(d) = comvoip_core::identity::verify_document(&document) else {
+        let Ok(d) = moose_core::identity::verify_document(&document) else {
             return;
         };
         if d.identity_key != self.keys.identity.public() {
@@ -6258,7 +6258,7 @@ impl Engine {
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
             Some(E::IdentityUpdated(document)) => {
-                let own = comvoip_core::identity::verify_document(&document)
+                let own = moose_core::identity::verify_document(&document)
                     .is_ok_and(|d| d.identity_key == self.keys.identity.public());
                 if own {
                     self.events.push(Event::OwnDocument { document });
@@ -6378,7 +6378,7 @@ impl Engine {
             self.community
                 .as_ref()
                 .and_then(|c| c.channels.get(channel))
-                .is_some_and(|ch| ch.kind == comvoip_core::community::ChannelKind::Text)
+                .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
         };
         let channels = self.slot_channels(slot);
         if !channels.iter().any(text) {
@@ -6734,7 +6734,7 @@ impl Engine {
             Some(r) => TURN_WAIT_MS + TURN_STEP_MS * r as u64,
             None => {
                 let order =
-                    |d: &PublicKey| comvoip_core::encryption::committer_order(slot, newest, d);
+                    |d: &PublicKey| moose_core::encryption::committer_order(slot, newest, d);
                 let mine = order(&me);
                 let place = readers.devices.keys().filter(|d| order(d) < mine).count();
                 TURN_WAIT_MS + TURN_STEP_MS * place as u64
@@ -7454,7 +7454,7 @@ impl Engine {
                 if text.deletes.is_empty() && text.relay.is_none() && !text.untagged =>
             {
                 let me = &self.keys.identity;
-                let own = comvoip_core::encryption::message_ref(&me.public(), &text.send_id);
+                let own = moose_core::encryption::message_ref(&me.public(), &text.send_id);
                 let secret = deletion::secret(me, &own);
                 (deletion::tag(&secret).to_vec(), vec![])
             }
@@ -7514,7 +7514,7 @@ impl Engine {
             }
             Err(e) => return Err(e.into()),
         };
-        let hash = comvoip_core::encryption::envelope_hash(&envelope);
+        let hash = moose_core::encryption::envelope_hash(&envelope);
         // One too long for the tokens held goes signed in.
         let payment = seal.and_then(|class| self.pay(channel, class, envelope.len()));
         if deletion.is_some() && seal.is_some() && payment.is_none() {
@@ -8207,7 +8207,7 @@ impl Engine {
     fn forget_sent(&mut self, channel: Id, reference: &[u8; 16]) {
         let me = self.identity();
         let named =
-            |send_id: &[u8; 16]| comvoip_core::encryption::message_ref(&me, send_id) == *reference;
+            |send_id: &[u8; 16]| moose_core::encryption::message_ref(&me, send_id) == *reference;
         self.sent.retain(|t| !named(&t.text.send_id));
         let sending = self
             .slot_of(channel)
@@ -8332,7 +8332,7 @@ pub(crate) fn said(content: &pb::Content) -> &str {
 }
 
 fn open_change(entry: &Signed) -> Option<Change> {
-    comvoip_core::community::open_entry(entry)
+    moose_core::community::open_entry(entry)
         .ok()
         .and_then(|(e, _)| e.change)
 }
@@ -8351,7 +8351,7 @@ pub struct EngineBenchmark {
 }
 
 /// Times [`Engine::restore`] (the fastest of three) on the log of
-/// [`comvoip_core::community::benchmark_replay`] for `members` and
+/// [`moose_core::community::benchmark_replay`] for `members` and
 /// `entries`, as the device of the person who joins at its end.
 #[doc(hidden)]
 pub fn benchmark_engine(
@@ -8359,7 +8359,7 @@ pub fn benchmark_engine(
     entries: usize,
     now_ms: &dyn Fn() -> f64,
 ) -> Result<EngineBenchmark, ClientError> {
-    let built = comvoip_core::community::benchmark_log(members, entries)
+    let built = moose_core::community::benchmark_log(members, entries)
         .expect("the benchmark's log follows the community's rules");
     let state = |replay_from: u64| {
         pb::ClientState {
@@ -8446,7 +8446,7 @@ pub fn benchmark_join(
     now_ms: &dyn Fn() -> f64,
 ) -> Result<JoinBenchmark, ClientError> {
     let replay = benchmark_engine(members, entries, now_ms)?;
-    let group = comvoip_core::encryption::benchmark(devices, away, now_ms)?;
+    let group = moose_core::encryption::benchmark(devices, away, now_ms)?;
     let transfer = |bytes: usize| bytes as f64 * 8.0 / (mbit * 1_000_000.0) * 1000.0;
     let [commit, welcome, tree] = group.add_bytes;
     Ok(JoinBenchmark {
@@ -8472,7 +8472,7 @@ fn is_failover(entry: &Signed) -> bool {
 /// The hub a failover move, `entry`, left, as its signer's own report
 /// names it.
 fn left_by_failover(entry: &Signed) -> Option<String> {
-    let (e, author) = comvoip_core::community::open_entry(entry).ok()?;
+    let (e, author) = moose_core::community::open_entry(entry).ok()?;
     let Some(Change::HubMove(m)) = e.change else {
         return None;
     };
@@ -8481,7 +8481,7 @@ fn left_by_failover(entry: &Signed) -> Option<String> {
     }
     m.reachability.iter().find_map(|r| {
         let report = pb::Reachability::decode(r.body.as_slice()).ok()?;
-        let hub = comvoip_core::address::Host::parse(&report.hub).ok()?;
+        let hub = moose_core::address::Host::parse(&report.hub).ok()?;
         (report.member == author.to_vec()).then(|| hub.to_string())
     })
 }
@@ -8489,7 +8489,7 @@ fn left_by_failover(entry: &Signed) -> Option<String> {
 /// An entry's content, decoded without checking its signature: only for
 /// an entry the community's replay checks before anything acts on it.
 fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
-    if entry.body.len() > comvoip_core::community::MAX_ENTRY_BYTES {
+    if entry.body.len() > moose_core::community::MAX_ENTRY_BYTES {
         return None;
     }
     pb::CommunityEntry::decode(entry.body.as_slice()).ok()
@@ -8499,7 +8499,7 @@ fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
 mod tests {
     use super::*;
 
-    /// `cargo test --release -p comvoip-client engine_benchmark -- --ignored --nocapture`
+    /// `cargo test --release -p moose-client engine_benchmark -- --ignored --nocapture`
     #[test]
     #[ignore = "run by hand with --release"]
     fn engine_benchmark_a_year_of_a_1000_member_community() {
@@ -8515,7 +8515,7 @@ mod tests {
 
     #[test]
     fn an_entry_not_tied_to_its_author_is_dropped_without_failing() {
-        let built = comvoip_core::community::benchmark_log(3, 400).unwrap();
+        let built = moose_core::community::benchmark_log(3, 400).unwrap();
         let mut log = built.log.clone();
         let last = log.pop().unwrap();
         let state = pb::ClientState {
@@ -8556,14 +8556,14 @@ mod tests {
 
     #[test]
     fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
-        use comvoip_core::address::Address;
-        use comvoip_core::community::{invite_code_hash, sign_entry};
-        use comvoip_core::identity::{
+        use moose_core::address::Address;
+        use moose_core::community::{invite_code_hash, sign_entry};
+        use moose_core::identity::{
             DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
         };
-        use comvoip_core::keys::{Purpose, SigningKey};
-        use comvoip_core::report;
-        let built = comvoip_core::community::benchmark_log(3, 10).unwrap();
+        use moose_core::keys::{Purpose, SigningKey};
+        use moose_core::report;
+        let built = moose_core::community::benchmark_log(3, 10).unwrap();
         // The author joins last, with a device whose key is known here.
         let (author, device) = (SigningKey::generate(), &SigningKey::generate());
         let (mut log, mut state) = (built.log.clone(), built.state.clone());
@@ -8677,10 +8677,10 @@ mod tests {
 
     #[test]
     fn the_view_is_shown_again_when_the_verification_wait_ends() {
-        let built = comvoip_core::community::benchmark_log(3, 10).unwrap();
+        let built = moose_core::community::benchmark_log(3, 10).unwrap();
         let mut log = built.log.clone();
         let joined = built.state.members[&built.newcomer.public()].joined_at;
-        log.push(comvoip_core::community::sign_entry(
+        log.push(moose_core::community::sign_entry(
             &built.owner,
             built.state.head_sequence + 1,
             Some(built.state.head_hash),
@@ -8717,7 +8717,7 @@ mod tests {
         assert!(!engine.take_log_moved());
     }
 
-    /// `cargo test --release -p comvoip-client join_benchmark -- --ignored --nocapture`
+    /// `cargo test --release -p moose-client join_benchmark -- --ignored --nocapture`
     #[test]
     #[ignore = "takes a minute; run by hand with --release"]
     fn join_benchmark_a_1000_member_community_of_3000_devices() {
@@ -8777,8 +8777,8 @@ mod tests {
         let result = benchmark_engine(3, 400, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
         assert_eq!(result.entries, 402);
     }
-    use comvoip_core::address::Address;
-    use comvoip_core::identity::{
+    use moose_core::address::Address;
+    use moose_core::identity::{
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
     };
 
@@ -8857,7 +8857,7 @@ mod tests {
 
     #[test]
     fn a_join_proves_a_keyed_invites_code_and_shows_any_other() {
-        use comvoip_core::community::{invite_code_hash, invite_proof, new_invite_code};
+        use moose_core::community::{invite_code_hash, invite_proof, new_invite_code};
         let code = new_invite_code();
         for keyed in [true, false] {
             let mut e = engine();
@@ -9721,11 +9721,11 @@ mod tests {
             ..Default::default()
         });
         let lost = sign_entry(me, 1, Some(entry_hash(&found)), at + 1, channel);
-        let report = comvoip_core::community::sign_reachability(
+        let report = moose_core::community::sign_reachability(
             me,
             &at_fork,
-            &comvoip_core::address::Host::parse("chat.example").unwrap(),
-            at - comvoip_core::community::FAILOVER_AFTER_SECONDS,
+            &moose_core::address::Host::parse("chat.example").unwrap(),
+            at - moose_core::community::FAILOVER_AFTER_SECONDS,
             at + 1,
         );
         let moved = sign_entry(
@@ -9812,11 +9812,11 @@ mod tests {
         );
         let (at_fork, _) = Community::found(&found).unwrap();
         let failover = |signed_at: u64| {
-            let report = comvoip_core::community::sign_reachability(
+            let report = moose_core::community::sign_reachability(
                 me,
                 &at_fork,
-                &comvoip_core::address::Host::parse("a.example").unwrap(),
-                at - comvoip_core::community::FAILOVER_AFTER_SECONDS,
+                &moose_core::address::Host::parse("a.example").unwrap(),
+                at - moose_core::community::FAILOVER_AFTER_SECONDS,
                 signed_at,
             );
             sign_entry(
@@ -9970,11 +9970,11 @@ mod tests {
         };
         let first = channel(1, &found, "first");
         let second = channel(2, &first, "second");
-        let report = comvoip_core::community::sign_reachability(
+        let report = moose_core::community::sign_reachability(
             me,
             &at_fork,
-            &comvoip_core::address::Host::parse("chat.example").unwrap(),
-            at - comvoip_core::community::FAILOVER_AFTER_SECONDS,
+            &moose_core::address::Host::parse("chat.example").unwrap(),
+            at - moose_core::community::FAILOVER_AFTER_SECONDS,
             at,
         );
         let moved = sign_entry(
@@ -10063,7 +10063,7 @@ mod tests {
         e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         e.member = true;
         let now = T0 + 1000;
-        let since = now - comvoip_core::community::FAILOVER_AFTER_SECONDS * 1000;
+        let since = now - moose_core::community::FAILOVER_AFTER_SECONDS * 1000;
         // Not while reaching the hub.
         assert!(!e.fail_over(since, now));
         e.read_at("home.example", 9).unwrap();
@@ -10093,10 +10093,10 @@ mod tests {
                     sealed_name: Default::default(),
                 }),
             );
-            comvoip_core::community::sign_reachability(
+            moose_core::community::sign_reachability(
                 &e.keys.identity,
                 &Community::found(&other).unwrap().0,
-                &comvoip_core::address::Host::parse("chat.example").unwrap(),
+                &moose_core::address::Host::parse("chat.example").unwrap(),
                 since / 1000,
                 now / 1000,
             )
@@ -10133,8 +10133,8 @@ mod tests {
         c.apply(&submitted.1).unwrap();
         assert_eq!(
             c.hub,
-            Some(comvoip_core::community::Hub {
-                domain: comvoip_core::address::Host::parse("home.example").unwrap(),
+            Some(moose_core::community::Hub {
+                domain: moose_core::address::Host::parse("home.example").unwrap(),
                 space: 9,
             })
         );
@@ -10164,7 +10164,7 @@ mod tests {
                 (
                     &e.keys.identity,
                     Change::CreateInvite(pb::CreateInvite {
-                        code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
+                        code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
                         ..Default::default()
                     }),
                 ),
@@ -10187,7 +10187,7 @@ mod tests {
         e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         e.member = true;
         let now = T0 + 10_000;
-        let since = now - comvoip_core::community::FAILOVER_AFTER_SECONDS * 1000;
+        let since = now - moose_core::community::FAILOVER_AFTER_SECONDS * 1000;
         e.read_at("home.example", 9).unwrap();
         e.take();
         assert!(e.fail_over(since, now));
@@ -10198,13 +10198,13 @@ mod tests {
             .find(|f| matches!(f.request, Some(Request::GatherReports(_))))
             .expect("reports are gathered first");
         let c = e.community.clone().unwrap();
-        let hub = comvoip_core::address::Host::parse("chat.example").unwrap();
+        let hub = moose_core::address::Host::parse("chat.example").unwrap();
         let report = |keys: &Keys, at: u64| {
-            comvoip_core::community::sign_reachability(
+            moose_core::community::sign_reachability(
                 &keys.identity,
                 &c,
                 &hub,
-                at - comvoip_core::community::FAILOVER_AFTER_SECONDS,
+                at - moose_core::community::FAILOVER_AFTER_SECONDS,
                 at,
             )
         };
@@ -10241,7 +10241,7 @@ mod tests {
             .reachability
             .iter()
             .map(|r| {
-                comvoip_core::community::verify_reachability(&c, r)
+                moose_core::community::verify_reachability(&c, r)
                     .unwrap()
                     .member
             })

@@ -4,9 +4,9 @@ syntax = "proto3";
 // everything inside them is visible only to holders of the channel's key
 // for the epoch, which members derive from the group's MLS epoch key and
 // hand to new readers as keyrings.
-package comvoip.v1;
+package moose.v1;
 
-import "comvoip/v1/identity.proto";
+import "moose/v1/identity.proto";
 
 // What the server sees: the channel (`group_id`, its id, 8 bytes
 // big-endian), the channel epoch whose key sealed it, and
@@ -40,11 +40,11 @@ message SealedBody {
   // accepted, so readers learn of changes the server might hide.
   Signed gossip = 5;
   bytes nonce = 6; // 16 random bytes: tells two identical sends apart
-  // The log's names key (comvoip-core `names`), so another device of a
+  // The log's names key (moose-core `names`), so another device of a
   // reader, or a member who joined without it, learns it. Taken only when
   // the log names its id.
   bytes names_key = 30;
-  // The sender's member profile (comvoip-core `member`), sealed under the
+  // The sender's member profile (moose-core `member`), sealed under the
   // names key, in its first text to a channel at each epoch; empty
   // otherwise and for senders who are their identity.
   bytes profile = 31;
@@ -53,7 +53,7 @@ message SealedBody {
   // telling members apart. Empty when sent signed in.
   bytes token_key = 32;
   // HKDF-Expand(the channel key sealed under, "moose.v1 key-commitment",
-  // 32) (comvoip-core `key_commitment`): the signature covers which key
+  // 32) (moose-core `key_commitment`): the signature covers which key
   // the message was sealed under, so a member can't seal another member's
   // signed body again under a wrong key and have it confirm that key.
   // Empty from 0.4.0 and earlier, whose messages confirm no key. Numbered
@@ -97,7 +97,7 @@ message PinnedMessage {
 // servers it may move to, sent as a control message at most hourly while
 // the device is active, so only the conversation's members learn which
 // servers each can reach. Each device keeps those of the last 7 days and
-// places the hub by them (comvoip-core `placement`).
+// places the hub by them (moose-core `placement`).
 message Measurements {
   uint64 at = 1;                   // Unix seconds, by the device's clock
   repeated RoundTrip round_trips = 2;
@@ -127,7 +127,7 @@ message EntriesDelivery {
 }
 
 // A person's message. Its body is Markdown as the apps show it
-// (web/src/markdown.ts); limits on the rest are comvoip-client `rich`.
+// (web/src/markdown.ts); limits on the rest are moose-client `rich`.
 message Text {
   string body = 1;
   // The server id of the message replied to, 8 bytes big-endian (as
@@ -143,7 +143,7 @@ message Text {
   // What the sender's device saw at links in the body, so readers never
   // fetch them.
   repeated LinkPreview previews = 6;
-  // The replied-to message's ref (comvoip-core `message_ref`: its
+  // The replied-to message's ref (moose-core `message_ref`: its
   // sender's identity and sealed nonce), 16 bytes: readers show the reply
   // only on the message with that ref, whatever the server answers for
   // `reply_to`.
@@ -299,7 +299,7 @@ message EpochKey {
 // -- Reports --------------------------------------------------------------
 
 // A device's key for receiving reports, signed by the device key: X25519,
-// derived from the device key's seed (comvoip-core `report`).
+// derived from the device key's seed (moose-core `report`).
 message ReportKey {
   bytes device_key = 1;
   bytes seal_key = 2; // 32 bytes

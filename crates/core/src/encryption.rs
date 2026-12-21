@@ -43,8 +43,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, Signed};
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, Signed};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;

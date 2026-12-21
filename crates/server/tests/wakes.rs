@@ -14,8 +14,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::kept::*;
 use common::*;
-use comvoip_core::encryption::GroupMode;
 use hkdf::Hkdf;
+use moose_core::encryption::GroupMode;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -97,7 +97,7 @@ impl Browser {
 /// subscription to a fresh stand-in push service; its browser and a new
 /// wake token.
 async fn subscribed(home: &TestServer, name: &str) -> (Browser, Vec<u8>) {
-    let session: [u8; 32] = comvoip_server::random_bytes();
+    let session: [u8; 32] = moose_server::random_bytes();
     sqlx::query(
         "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
     )
@@ -109,7 +109,7 @@ async fn subscribed(home: &TestServer, name: &str) -> (Browser, Vec<u8>) {
     let (endpoint, pushes) = push_service().await;
     let browser = Browser {
         secret: p256::SecretKey::random(&mut rand_core::OsRng),
-        auth: comvoip_server::random_bytes(),
+        auth: moose_server::random_bytes(),
         pushes,
     };
     let http = reqwest::Client::new();
@@ -523,7 +523,7 @@ async fn through_home(
             space: hub_space,
             frame: Some(inner),
             time: now(),
-            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+            nonce: moose_server::random_bytes::<16>().to_vec(),
             device_key: person.device.public().to_vec(),
         }
         .encode_to_vec(),

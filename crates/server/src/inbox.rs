@@ -16,11 +16,11 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_core::address;
-use comvoip_core::inbox::{Kind, open_item};
-use comvoip_core::keys::PublicKey;
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
+use moose_core::address;
+use moose_core::inbox::{Kind, open_item};
+use moose_core::keys::PublicKey;
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::{Deserialize, Serialize};
 
 use crate::account::{Failure, decode_b64, signed_in};
@@ -45,7 +45,7 @@ const KEEP_DAYS: i32 = 30;
 /// 7 days of retries, the item's 30 days in the inbox, the answer's 7.
 pub const ASKED_DAYS: i32 = 44;
 /// The largest post: an item in base64 inside JSON.
-pub const MAX_POST_BYTES: usize = comvoip_core::inbox::MAX_ITEM_BYTES * 3 / 2;
+pub const MAX_POST_BYTES: usize = moose_core::inbox::MAX_ITEM_BYTES * 3 / 2;
 /// Contacts one account may keep.
 const MAX_CONTACTS: i64 = 10_000;
 /// New items from strangers at one client site that one recipient takes
@@ -147,15 +147,15 @@ pub async fn post(
     let signed = Signed::decode(decode_b64(&body.item)?.as_slice())
         .map_err(|_| Failure::bad_request("That isn't an inbox item."))?;
     let item = open_item(&signed).map_err(|e| match e {
-        comvoip_core::inbox::InboxError::TooLarge => {
+        moose_core::inbox::InboxError::TooLarge => {
             refused(ErrorCode::TooLarge, "That item is too large.")
         }
-        comvoip_core::inbox::InboxError::Signature(_)
-        | comvoip_core::inbox::InboxError::Document(_) => refused(
+        moose_core::inbox::InboxError::Signature(_)
+        | moose_core::inbox::InboxError::Document(_) => refused(
             ErrorCode::BadSignature,
             "That item isn't signed by the identity it names.",
         ),
-        comvoip_core::inbox::InboxError::Malformed => {
+        moose_core::inbox::InboxError::Malformed => {
             Failure::bad_request("That isn't an inbox item.")
         }
     })?;
@@ -343,7 +343,7 @@ pub async fn delete(
     )
     .bind(id)
     .bind(&name)
-    .bind(comvoip_core::keys::random_bytes::<32>().as_slice())
+    .bind(moose_core::keys::random_bytes::<32>().as_slice())
     .fetch_optional(&app.pool)
     .await?;
     if let Some(identity) = changed.and_then(|k| PublicKey::from_bytes(&k).ok()) {

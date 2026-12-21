@@ -56,7 +56,7 @@ pub struct FrameKey {
     pub device: PublicKey,
     /// LiveKit's key slot for it: the epoch's low 4 bits.
     pub key_index: u8,
-    pub key: [u8; comvoip_core::call_keys::KEY_BYTES],
+    pub key: [u8; moose_core::call_keys::KEY_BYTES],
 }
 
 /// One call this device is in.
@@ -247,7 +247,7 @@ impl Engine {
             .as_ref()
             .and_then(|c| c.channels.get(&channel))
             .is_some_and(|ch| {
-                self.space != 0 || ch.kind == comvoip_core::community::ChannelKind::Voice
+                self.space != 0 || ch.kind == moose_core::community::ChannelKind::Voice
             })
     }
 
@@ -307,7 +307,7 @@ impl Engine {
         if via == self.server_name {
             return true;
         }
-        let Ok(via) = comvoip_core::address::Host::parse(via) else {
+        let Ok(via) = moose_core::address::Host::parse(via) else {
             return false;
         };
         self.community.as_ref().is_some_and(|c| {
@@ -497,7 +497,7 @@ impl Engine {
                     ticket: Some(ticket),
                     via: issued.via.clone(),
                     time: self.now,
-                    nonce: comvoip_core::keys::random_bytes::<16>().to_vec(),
+                    nonce: moose_core::keys::random_bytes::<16>().to_vec(),
                 };
                 let redeem = pb::RedeemTicket {
                     presentation: Some(
@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn a_group_nobody_joined_yet_has_no_update_due() {
         let e = engine();
-        let head = comvoip_core::encryption::Head {
+        let head = moose_core::encryption::Head {
             sequence: 0,
             hash: [0; 32],
         };

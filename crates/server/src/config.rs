@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use comvoip_core::address::Host;
+use moose_core::address::Host;
 use webauthn_rs::prelude::Url;
 
 #[derive(Clone, Debug)]
@@ -32,7 +32,7 @@ pub struct Config {
     /// How text channels are given MLS groups: one per set of readers
     /// (`MOOSE_GROUP_MODE=shared`, the default), or one each
     /// (`per-channel`, the way back if sharing must be turned off).
-    pub group_mode: comvoip_core::encryption::GroupMode,
+    pub group_mode: moose_core::encryption::GroupMode,
     /// Where the web app runs; passkeys are bound to its host. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
@@ -258,8 +258,8 @@ impl Config {
         let max_file_mb = positive(&lookup, "MOOSE_MAX_FILE_MB", 100)?;
         let media_max_gb = positive(&lookup, "MOOSE_MEDIA_MAX_GB", 20)?;
         let group_mode = match lookup("MOOSE_GROUP_MODE").as_deref() {
-            None | Some("") | Some("shared") => comvoip_core::encryption::GroupMode::Shared,
-            Some("per-channel") => comvoip_core::encryption::GroupMode::PerChannel,
+            None | Some("") | Some("shared") => moose_core::encryption::GroupMode::Shared,
+            Some("per-channel") => moose_core::encryption::GroupMode::PerChannel,
             Some(other) => {
                 return Err(ConfigError::Invalid(
                     "MOOSE_GROUP_MODE",
@@ -286,7 +286,7 @@ impl Config {
             failover,
             bots,
             failover_after: std::time::Duration::from_secs(
-                comvoip_core::community::FAILOVER_AFTER_SECONDS,
+                moose_core::community::FAILOVER_AFTER_SECONDS,
             ),
             network,
             network_every: std::time::Duration::from_secs(30),
@@ -303,7 +303,7 @@ impl Config {
             idle_timeout: std::time::Duration::from_secs(120),
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,
-            commit_part_bytes: comvoip_proto::COMMIT_PART_BYTES,
+            commit_part_bytes: moose_proto::COMMIT_PART_BYTES,
             group_mode,
         })
     }
@@ -500,10 +500,7 @@ mod tests {
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.media_max_gb, 20);
         assert_eq!(config.media_dir.to_str(), Some("/var/lib/moose/media"));
-        assert_eq!(
-            config.group_mode,
-            comvoip_core::encryption::GroupMode::Shared
-        );
+        assert_eq!(config.group_mode, moose_core::encryption::GroupMode::Shared);
     }
 
     #[test]
@@ -535,7 +532,7 @@ mod tests {
                 ("MOOSE_GROUP_MODE", value),
             ]))
         };
-        use comvoip_core::encryption::GroupMode;
+        use moose_core::encryption::GroupMode;
         assert_eq!(with("shared").unwrap().group_mode, GroupMode::Shared);
         assert_eq!(with("").unwrap().group_mode, GroupMode::Shared);
         assert_eq!(

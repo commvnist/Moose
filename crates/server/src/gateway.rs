@@ -9,9 +9,9 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request, response::Result as Reply};
 use futures_util::{SinkExt, StreamExt};
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request, response::Result as Reply};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::App;
@@ -21,9 +21,9 @@ use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::random_bytes;
 use crate::spaces::Lookup;
-use comvoip_core::address::Host;
-use comvoip_core::keys::PublicKey;
-use comvoip_core::wait;
+use moose_core::address::Host;
+use moose_core::keys::PublicKey;
+use moose_core::wait;
 
 /// A frame's largest size, in both directions: the 16 MiB that WebSocket
 /// clients accept by default, which holds a commit with its welcome.
@@ -517,7 +517,7 @@ pub async fn upgrade(
     };
     let Some(allowance) = app.allowances.of(&peer) else {
         tracing::error!(
-            "gateway connection has no read allowance: serve the router with comvoip_server::serve"
+            "gateway connection has no read allowance: serve the router with moose_server::serve"
         );
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -806,7 +806,7 @@ pub(crate) async fn opened_ready(
         member,
         head: community.head().await,
         needs_founding: !community.is_founded().await,
-        shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
+        shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
         superseded: community.superseded().filter(|_| member),
         lost_branch: community.lost_side_to_carry().filter(|_| member),
         last_resort_held,
@@ -818,8 +818,8 @@ pub(crate) async fn opened_ready(
 /// which a server takes only with `MOOSE_BOTS` on; removing either is
 /// always taken.
 fn adds_bots(entry: &pb::Signed) -> bool {
-    use comvoip_proto::v1::community_entry::Change;
-    comvoip_proto::v1::CommunityEntry::decode(entry.body.as_slice()).is_ok_and(|e| {
+    use moose_proto::v1::community_entry::Change;
+    moose_proto::v1::CommunityEntry::decode(entry.body.as_slice()).is_ok_and(|e| {
         matches!(
             e.change,
             Some(
@@ -924,7 +924,7 @@ async fn run(
     let known = match auth
         .identity_document
         .as_ref()
-        .and_then(|d| comvoip_core::identity::verify_document(d).ok())
+        .and_then(|d| moose_core::identity::verify_document(d).ok())
     {
         Some(d) => app.community.member_identity(&d.identity_key).await,
         None => None,
@@ -1012,7 +1012,7 @@ async fn run(
         member,
         head: app.community.head().await,
         needs_founding: !app.community.is_founded().await,
-        shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
+        shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
         // A failover of this server's own community that won against it,
         // told only to members, as for a conversation (`opened_ready`).
         superseded: app.community.superseded().filter(|_| member),
@@ -1317,7 +1317,7 @@ async fn run(
 /// failing) counts as removed: the client reconnects and signs in again.
 async fn still_listed(app: &App, session: &Session) -> bool {
     match identity::stored_document(&app.pool, &session.identity).await {
-        Ok(Some(signed)) => comvoip_core::identity::verify_document(&signed)
+        Ok(Some(signed)) => moose_core::identity::verify_document(&signed)
             .is_ok_and(|document| document.device(&session.device).is_ok()),
         Ok(None) => true,
         Err(e) => {

@@ -7,7 +7,7 @@
 //! `comvoipd healthcheck` exits 0 when the running server answers its
 //! health check (for container health checks); `comvoipd help` lists these.
 
-use comvoip_server::config::Config;
+use moose_server::config::Config;
 
 const USAGE: &str = "\
 usage: comvoipd [command]
@@ -60,7 +60,7 @@ async fn main() -> std::process::ExitCode {
         Some("network-invite") => network_invite(&config).await,
         Some("check-config") => check_config(&config),
         Some("status") => {
-            if comvoip_server::health::status(&config).await {
+            if moose_server::health::status(&config).await {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE
@@ -75,9 +75,9 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn serve(config: Config) -> std::process::ExitCode {
-    comvoip_server::open_files::raise_limit();
+    moose_server::open_files::raise_limit();
     let listen = config.listen;
-    let started = match comvoip_server::start(config).await {
+    let started = match moose_server::start(config).await {
         Ok(started) => started,
         Err(e) => {
             tracing::error!(error = %e, "could not start");
@@ -97,7 +97,7 @@ async fn serve(config: Config) -> std::process::ExitCode {
         }
     };
     tracing::info!(%listen, "serving");
-    match comvoip_server::serve(listener, started.app, stop_signal()).await {
+    match moose_server::serve(listener, started.app, stop_signal()).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "server stopped");
@@ -132,7 +132,7 @@ async fn stop_signal() {
 
 /// Each setting read by itself by now, this asks whether they work together.
 fn check_config(config: &Config) -> std::process::ExitCode {
-    match comvoip_server::media::limits(config.max_file_mb, config.media_max_gb) {
+    match moose_server::media::limits(config.max_file_mb, config.media_max_gb) {
         Ok(_) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("comvoipd: {e}");
@@ -142,7 +142,7 @@ fn check_config(config: &Config) -> std::process::ExitCode {
 }
 
 async fn claim_link(config: &Config) -> std::process::ExitCode {
-    match comvoip_server::new_claim_link(config).await {
+    match moose_server::new_claim_link(config).await {
         Ok(Some(link)) => {
             println!("{link}");
             std::process::ExitCode::SUCCESS
@@ -159,7 +159,7 @@ async fn claim_link(config: &Config) -> std::process::ExitCode {
 }
 
 async fn network_invite(config: &Config) -> std::process::ExitCode {
-    match comvoip_server::network::invite(config).await {
+    match moose_server::network::invite(config).await {
         Ok(Some(invite)) => {
             println!("{invite}");
             std::process::ExitCode::SUCCESS

@@ -34,10 +34,10 @@ use axum::extract::ws::Message as WsMessage;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use comvoip_core::address::Host;
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request, server_frame::Frame};
+use moose_core::address::Host;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request, server_frame::Frame};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::account::Failure;
@@ -359,7 +359,7 @@ async fn relayed(
     let presented = relay
         .identity_document
         .ok_or_else(|| Failure::bad_request("A relayed request carried no identity."))?;
-    let claimed = comvoip_core::identity::verify_document(&presented)
+    let claimed = moose_core::identity::verify_document(&presented)
         .map_err(|_| unsigned("a relayed request with an identity that doesn't verify"))?;
     if service.home_of(&claimed.identity_key).await.as_ref() != Some(&peer) {
         return Err(peer::not_named(
@@ -1280,7 +1280,7 @@ mod tests {
 
     #[test]
     fn a_server_holds_at_most_its_limit_of_streams() {
-        let device = |seed| comvoip_core::keys::SigningKey::from_seed(&[seed; 32]).public();
+        let device = |seed| moose_core::keys::SigningKey::from_seed(&[seed; 32]).public();
         let home = Host::parse("home.example").unwrap();
         let other = Host::parse("other.example").unwrap();
         let mut streams = Streams::default();

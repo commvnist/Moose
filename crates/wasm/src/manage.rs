@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use comvoip_core::community::{Community, Subject, invite_named};
-use comvoip_core::keys::PublicKey;
-use comvoip_core::permissions::Permissions;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
+use moose_core::community::{Community, Subject, invite_named};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::Permissions;
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
 use serde_json::{Value, json};
 use wasm_bindgen::JsError;
 
@@ -373,15 +373,15 @@ fn token(action: &Value) -> Result<Vec<u8>, JsError> {
     if token.len() < 16 {
         return Err(bad("token"));
     }
-    Ok(comvoip_core::community::hash_token(&token).to_vec())
+    Ok(moose_core::community::hash_token(&token).to_vec())
 }
 
 /// A bot card's name and commands, from its code, before it is added:
 /// `{id, name, commands: [{name, description}]}`.
 pub fn card_preview(code: &str) -> Result<Value, JsError> {
     let card = card(&json!({ "card": code }))?;
-    let opened = comvoip_core::community::open_card(&card).map_err(|e| match e {
-        comvoip_core::community::EntryError::Limit(what) => {
+    let opened = moose_core::community::open_card(&card).map_err(|e| match e {
+        moose_core::community::EntryError::Limit(what) => {
             JsError::new(&format!("over the limit: {what}"))
         }
         _ => bad("card"),
@@ -507,7 +507,7 @@ pub fn roles(c: &Community) -> Vec<Value> {
                 "name": role.name,
                 "color": role.color,
                 "permissions": role.permissions.0,
-                "everyone": *id == comvoip_core::community::EVERYONE,
+                "everyone": *id == moose_core::community::EVERYONE,
                 "hoist": role.hoist,
                 "mentionable": role.mentionable,
             }))
@@ -646,8 +646,8 @@ pub fn add_names(names: &mut Names, entries: &[Signed]) {
         {
             let named = names.entry(d.identity_key).or_default();
             named.name = card.unwrap_or(d.display_name);
-            named.member_key = comvoip_core::address::Address::parse(&d.address)
-                .is_ok_and(|a| comvoip_core::member::is_member_address(&a));
+            named.member_key = moose_core::address::Address::parse(&d.address)
+                .is_ok_and(|a| moose_core::member::is_member_address(&a));
             named.address = d.address;
         }
     }
@@ -726,7 +726,7 @@ mod tests {
     use super::*;
 
     fn key() -> PublicKey {
-        comvoip_core::keys::SigningKey::generate().public()
+        moose_core::keys::SigningKey::generate().public()
     }
 
     fn entry(change: Change) -> Signed {

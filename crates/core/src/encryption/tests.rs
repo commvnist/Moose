@@ -2,7 +2,7 @@ use super::*;
 use crate::address::Address;
 use crate::community::{Applied, sign_entry};
 use crate::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
-use comvoip_proto::v1::community_entry::Change;
+use moose_proto::v1::community_entry::Change;
 
 /// A person with one device.
 struct Person {
@@ -1564,7 +1564,7 @@ fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
     assert_eq!(group.members().len(), 2);
 }
 
-/// `cargo test --release -p comvoip-core benchmark_3000_leaves -- --ignored --nocapture`
+/// `cargo test --release -p moose-core benchmark_3000_leaves -- --ignored --nocapture`
 #[test]
 #[ignore = "takes minutes; run by hand with --release"]
 fn benchmark_3000_leaves() {

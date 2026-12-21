@@ -24,8 +24,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
 use sha2::{Digest, Sha256};
 
 use crate::address::Host;

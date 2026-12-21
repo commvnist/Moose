@@ -22,13 +22,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use comvoip_core::address::Host;
-use comvoip_core::community::Id;
-use comvoip_core::keys::{PublicKey, Purpose};
-use comvoip_core::permissions::Permissions;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, ErrorCode};
 use hmac::{Hmac, Mac};
+use moose_core::address::Host;
+use moose_core::community::Id;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_core::permissions::Permissions;
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 

@@ -4,11 +4,11 @@
 
 use std::collections::BTreeSet;
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{
+use hkdf::Hkdf;
+use moose_proto::Message;
+use moose_proto::v1::{
     DeviceCertificate, IdentityDocument, RecoveryChange, RecoveryPublic, RotationStatement, Signed,
 };
-use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 

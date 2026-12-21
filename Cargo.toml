@@ -9,9 +9,9 @@ version = "0.7.0"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
-comvoip-proto = { path = "crates/proto" }
-comvoip-core = { path = "crates/core" }
-comvoip-client = { path = "crates/client" }
+moose-proto = { path = "crates/proto" }
+moose-core = { path = "crates/core" }
+moose-client = { path = "crates/client" }
 comvoip-bot = { path = "crates/bot" }
 ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }

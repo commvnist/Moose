@@ -5,25 +5,25 @@
 pub use std::net::SocketAddr;
 pub use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use comvoip_core::address::Address;
-pub use comvoip_core::community::{
+pub use futures_util::{SinkExt, StreamExt};
+pub use moose_core::address::Address;
+pub use moose_core::community::{
     Community, entry_hash, invite_code_hash, sign_attestation, sign_entry,
 };
-pub use comvoip_core::identity::{
+pub use moose_core::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
 };
-pub use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
-pub use comvoip_proto::Message;
-pub use comvoip_proto::v1::{
+pub use moose_core::keys::{PublicKey, Purpose, SigningKey};
+pub use moose_proto::Message;
+pub use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
     response::Result as Reply, server_frame::Frame,
 };
-pub use comvoip_server::config::Config;
-pub use futures_util::{SinkExt, StreamExt};
+pub use moose_server::config::Config;
 pub use sqlx::PgPool;
 pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-pub use comvoip_core::encryption::{Device, Group, Head, Readers};
+pub use moose_core::encryption::{Device, Group, Head, Readers};
 
 pub mod kept;
 
@@ -42,7 +42,7 @@ pub struct TestServer {
     pub addr: SocketAddr,
     pub pool: PgPool,
     pub claim_token: Option<String>,
-    pub app: std::sync::Arc<comvoip_server::App>,
+    pub app: std::sync::Arc<moose_server::App>,
     pub stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub task: tokio::task::JoinHandle<()>,
 }
@@ -52,14 +52,14 @@ pub struct TestServer {
 pub fn media_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "comvoip_media_{:016x}",
-        u64::from_le_bytes(comvoip_server::random_bytes())
+        u64::from_le_bytes(moose_server::random_bytes())
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 pub async fn fresh_database() -> PgPool {
-    comvoip_server::db::connect(&empty_database().await)
+    moose_server::db::connect(&empty_database().await)
         .await
         .unwrap()
 }
@@ -73,7 +73,7 @@ pub async fn empty_database() -> String {
         .expect("connect to the test database server");
     let name = format!(
         "comvoip_test_{:016x}",
-        u64::from_le_bytes(comvoip_server::random_bytes())
+        u64::from_le_bytes(moose_server::random_bytes())
     );
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&admin)
@@ -144,7 +144,7 @@ impl TestServer {
         .unwrap();
         config.media_dir = media_dir();
         configure(&mut config);
-        let started = comvoip_server::start_with_pool(config, pool.clone())
+        let started = moose_server::start_with_pool(config, pool.clone())
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
@@ -154,7 +154,7 @@ impl TestServer {
             if go.wait_for(|go| *go).await.is_err() {
                 return;
             }
-            comvoip_server::serve(listener, app, async {
+            moose_server::serve(listener, app, async {
                 let _ = stopped.await;
             })
             .await
@@ -183,7 +183,7 @@ impl TestServer {
         config.media_dir = made.clone();
         configure(&mut config);
         let dir = config.media_dir.clone();
-        let started = comvoip_server::start_with_pool(config, fresh_database().await)
+        let started = moose_server::start_with_pool(config, fresh_database().await)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string());
@@ -555,7 +555,7 @@ pub async fn founded() -> (TestServer, Person, Client) {
 /// tests that build channel groups by hand, one per channel.
 #[allow(dead_code)]
 pub async fn founded_per_channel() -> (TestServer, Person, Client) {
-    founded_with(|c| c.group_mode = comvoip_core::encryption::GroupMode::PerChannel).await
+    founded_with(|c| c.group_mode = moose_core::encryption::GroupMode::PerChannel).await
 }
 
 /// A founded server, configured by `configure`, with its owner signed in.
@@ -598,13 +598,13 @@ pub async fn servers_each(
     for _ in domains {
         listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
-    let origins: Vec<(comvoip_core::address::Host, webauthn_rs::prelude::Url)> = domains
+    let origins: Vec<(moose_core::address::Host, webauthn_rs::prelude::Url)> = domains
         .iter()
         .zip(&listeners)
         .map(|(d, l)| {
             let origin = format!("http://{}", l.local_addr().unwrap());
             (
-                comvoip_core::address::Host::parse(d).unwrap(),
+                moose_core::address::Host::parse(d).unwrap(),
                 origin.parse().unwrap(),
             )
         })
@@ -620,7 +620,7 @@ pub async fn servers_each(
             listener,
             fresh_database().await,
             |c| {
-                c.domain = comvoip_core::address::Host::parse(domain).unwrap();
+                c.domain = moose_core::address::Host::parse(domain).unwrap();
                 c.hub_moves = true;
                 c.peer_origins = origins.into_iter().collect();
                 configure(i, &started, c);

@@ -98,7 +98,7 @@ A space's hub does what a host does today. Replicas pull from the hub or from ea
 
 ### Contracts
 
-All new messages join `comvoip.v1` as added fields and messages; nothing is renumbered.
+All new messages join `moose.v1` as added fields and messages; nothing is renumbered.
 
 1. **Server card** `GET /.well-known/moose/server` → `ServerCard { domain, server_key, version, networks: [network_id], accepts: {hosting, replicas, calls}, signature }`. Public, cacheable 1 hour. The key changes only by a card signed by the old key (rotation), or by the operator's reset, which peers show as a warning.
 2. **Load card** `GET /.well-known/moose/load` → `LoadCard { cpu_spare_pct, connections, connections_max, egress_spare_mbps, livekit: {rooms, participants, participants_max}, at, signature }`. Updated each minute, cacheable 60 s. A card older than 5 minutes counts as "full".

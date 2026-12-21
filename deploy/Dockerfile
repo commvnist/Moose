@@ -18,7 +18,7 @@ RUN --mount=type=secret,id=cacert,required=false \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     if [ -f /run/secrets/cacert ]; then export CARGO_HTTP_CAINFO=/run/secrets/cacert; fi; \
-    cargo build --release --locked -p comvoip-server \
+    cargo build --release --locked -p moose-server \
     && cp target/release/comvoipd /comvoipd
 
 # The engine as WebAssembly for the web app, with the wasm-bindgen CLI at

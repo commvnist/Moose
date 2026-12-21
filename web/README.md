@@ -11,7 +11,7 @@ Needs Node 22, the `wasm32-unknown-unknown` Rust target and
 ```sh
 npm ci --ignore-scripts
 npm run build                       # engine to WebAssembly, type check, bundle into dist/
-cargo build -p comvoip-server       # the server the tests run
+cargo build -p moose-server       # the server the tests run
 MOOSE_TEST_DATABASE_URL=postgres://… MOOSE_TEST_LIVEKIT=/path/to/livekit-server npm test
 ```
 

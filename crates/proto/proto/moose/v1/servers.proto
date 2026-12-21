@@ -3,9 +3,9 @@ syntax = "proto3";
 // What servers say of themselves, and the tickets one server signs for a
 // call held on another. Every signed structure travels as `Signed` (the
 // exact bytes signed plus the signature), as in identity.proto.
-package comvoip.v1;
+package moose.v1;
 
-import "comvoip/v1/identity.proto";
+import "moose/v1/identity.proto";
 
 // GET https://{domain}/.well-known/moose/server answers a `Signed`
 // ServerCard, signed by its own `server_key`. The card's key is trusted

@@ -8,9 +8,9 @@
 //! signature ([`crate::encryption::verify_sealed`]) and that it is the
 //! message the server lists for the report ([`verify`]).
 
-use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, Signed};
 use hkdf::Hkdf;
+use moose_proto::Message;
+use moose_proto::v1::{self as pb, Signed};
 use sha2::Sha256;
 
 use crate::community::Id;

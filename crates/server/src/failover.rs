@@ -57,11 +57,11 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use comvoip_core::address::Host;
-use comvoip_core::community::{self, Community, Side};
-use comvoip_core::keys::PublicKey;
-use comvoip_proto::Message as _;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
+use moose_core::address::Host;
+use moose_core::community::{self, Community, Side};
+use moose_core::keys::PublicKey;
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use tokio::sync::OnceCell;
 
 use crate::App;
