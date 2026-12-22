@@ -5205,3 +5205,88 @@ fn a_document_no_changes_lead_to_is_refused_when_made_though_logs_that_took_one_
         assert_eq!(replayed.head_hash, older.state.head_hash);
     }
 }
+
+fn set_timer(seconds: u32) -> PbChange {
+    PbChange::SetCommunity(pb::SetCommunity {
+        message_timer_seconds: Some(seconds),
+        ..Default::default()
+    })
+}
+
+/// A log holds what a server from before the timer let through: it reads as
+/// it does there, but for the timer.
+#[test]
+fn a_timer_out_of_bounds_is_refused_when_made_and_skipped_in_replay() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    for seconds in [86_400, 31_536_000, 0, 86_400] {
+        let signed = log.next(&owner.key, set_timer(seconds));
+        assert_eq!(log.state.check_new(&signed), Ok(()));
+        log.state.apply(&signed).unwrap();
+        log.entries.push(signed);
+        assert_eq!(log.state.message_timer, seconds);
+    }
+    for seconds in [1, 86_399, 31_536_001, u32::MAX] {
+        let signed = log.next(&owner.key, set_timer(seconds));
+        assert!(log.state.check_new(&signed).is_err(), "{seconds}");
+        log.state.apply(&signed).unwrap();
+        log.entries.push(signed);
+        assert_eq!(log.state.message_timer, 86_400);
+    }
+    let replayed = Community::replay(&log.entries).unwrap();
+    assert_eq!(replayed.head_hash, log.state.head_hash);
+    assert_eq!(replayed.message_timer, 86_400);
+}
+
+/// Everybody in a group may hold Manage Server, to name it.
+#[test]
+fn a_groups_owner_sets_its_timer_and_either_person_that_of_a_direct_chat() {
+    for (kind, either) in [
+        (pb::SpaceKind::Group, false),
+        (pb::SpaceKind::Direct, true),
+        (pb::SpaceKind::Community, true),
+    ] {
+        let (owner, bob) = (Person::new(), Person::new());
+        let mut log = Log::found_kind(&owner, kind);
+        log.admit(&owner, &bob);
+        assert!(!log.state.may_set_timer(&bob.id()));
+        let signed = log.next(&bob.key, set_timer(86_400));
+        assert!(log.state.clone().apply(&signed).is_err());
+        let everyone = log.state.roles[&EVERYONE].permissions;
+        let edit = PbChange::EditRole(pb::EditRole {
+            role: EVERYONE,
+            permissions: Some(everyone.union(Permissions::MANAGE_SERVER).0),
+            ..Default::default()
+        });
+        log.by(&owner, edit);
+        assert_eq!(log.state.may_set_timer(&bob.id()), either);
+        assert!(log.state.may_set_timer(&owner.id()));
+        let signed = log.next(&bob.key, set_timer(86_400));
+        assert_eq!(log.state.check_new(&signed).is_ok(), either);
+        log.state.apply(&signed).unwrap();
+        assert_eq!(log.state.message_timer != 0, either);
+        log.entries.push(signed);
+        let signed = log.next(&owner.key, set_timer(172_800));
+        assert_eq!(log.state.check_new(&signed), Ok(()));
+        log.state.apply(&signed).unwrap();
+        assert_eq!(log.state.message_timer, 172_800);
+    }
+}
+
+#[test]
+fn messages_sent_under_a_timer_may_be_here_until_its_length_after_it_ended() {
+    let day = 86_400;
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    assert!(!log.state.has_timed_messages(log.time));
+    log.by(&owner, set_timer(30 * day));
+    assert!(log.state.has_timed_messages(u64::MAX));
+    log.by(&owner, set_timer(7 * day));
+    let shortened = log.time;
+    log.by(&owner, set_timer(0));
+    let last = shortened + 30 * u64::from(day);
+    assert!(log.state.has_timed_messages(last - 1));
+    assert!(!log.state.has_timed_messages(last));
+    log.by(&owner, set_timer(0));
+    assert!(!log.state.has_timed_messages(last));
+}

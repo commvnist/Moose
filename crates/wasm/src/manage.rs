@@ -318,6 +318,12 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             } as i32),
             ..Default::default()
         }),
+        "setMessageTimer" => Change::SetCommunity(pb::SetCommunity {
+            message_timer_seconds: Some(
+                u32::try_from(number(action, "seconds")?).map_err(|_| bad("seconds"))?,
+            ),
+            ..Default::default()
+        }),
         "setAutomod" => Change::SetCommunity(pb::SetCommunity {
             automod: Some(pb::AutomodRules {
                 rules: action["rules"]

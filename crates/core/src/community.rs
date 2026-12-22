@@ -53,6 +53,9 @@ const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
 const MAX_MEMBERS: usize = 10_000;
 /// The longest slow mode: one text per member every 6 hours.
 pub const MAX_SLOWMODE_SECONDS: u32 = 6 * 3600;
+/// How long a message that disappears may stay, in seconds: a day to a year.
+/// Of any other length it is taken to stay for good.
+pub const MESSAGE_TIMER: std::ops::RangeInclusive<u32> = 86_400..=31_536_000;
 /// How long a member waits after joining under [`Verification::Wait`].
 pub const VERIFICATION_WAIT_SECONDS: u64 = 600;
 /// How far (seconds) an entry's own date may lie from the server's.
@@ -340,6 +343,12 @@ pub struct Community {
     pub icon: Vec<u8>,
     pub join_policy: JoinPolicy,
     pub retention_days: u32,
+    /// How long apps say that what they send from now on stays, in seconds;
+    /// 0: for good.
+    pub message_timer: u32,
+    /// When the last message sent under a timer set before the current one
+    /// is due, Unix seconds.
+    pub timed_until: u64,
     pub verification: Verification,
     /// The automod rules every member's app applies ([`crate::automod`]).
     pub automod: Vec<pb::AutomodRule>,
@@ -666,6 +675,8 @@ impl Community {
             icon: Vec::new(),
             join_policy: JoinPolicy::InviteOnly,
             retention_days: 0,
+            message_timer: 0,
+            timed_until: 0,
             verification: Verification::None,
             automod: Vec::new(),
             owner: author,
@@ -834,6 +845,25 @@ impl Community {
 
     pub fn is_member(&self, identity: &PublicKey) -> bool {
         self.members.contains_key(identity)
+    }
+
+    /// Whether messages sent under a timer may be here still at `now` (Unix
+    /// seconds), so that nothing is sent by an app that knows no timers. Of
+    /// the log alone, whatever single messages say.
+    pub fn has_timed_messages(&self, now: u64) -> bool {
+        self.message_timer != 0 || now < self.timed_until
+    }
+
+    /// Whether `who` may set how long messages stay.
+    pub fn may_set_timer(&self, who: &PublicKey) -> bool {
+        self.sets_timer(who, 0) && self.require(who, Permissions::MANAGE_SERVER).is_ok()
+    }
+
+    /// Whether the message timer an entry of `author` sets counts: off, or
+    /// in its limits, and in a group its owner's.
+    fn sets_timer(&self, author: &PublicKey, seconds: u32) -> bool {
+        (seconds == 0 || MESSAGE_TIMER.contains(&seconds))
+            && (self.kind != pb::SpaceKind::Group || self.acts_as_owner(author))
     }
 
     /// Whether this key holds the owner's powers. A disputed owner keeps
@@ -1108,13 +1138,25 @@ impl Community {
                         name: c.name.clone(),
                         sealed_name: c.sealed_name.clone(),
                         names_key_id: c.names_key_id.clone(),
+                        message_timer_seconds: c.message_timer_seconds,
                         ..Default::default()
                     };
                     if *c != naming {
                         return Err(EntryError::Invalid(
-                            "only a community has settings besides its name",
+                            "only a community has settings besides its name and message timer",
                         ));
                     }
+                }
+                if let Some(seconds) = c.message_timer_seconds
+                    && !self.sets_timer(&author, seconds)
+                {
+                    return Err(EntryError::Invalid(
+                        if seconds == 0 || MESSAGE_TIMER.contains(&seconds) {
+                            "only the group's owner sets how long messages stay"
+                        } else {
+                            "messages disappear after a day at the least, a year at the most"
+                        },
+                    ));
                 }
                 if c.verification_level.is_some_and(|l| level_of(l).is_none()) {
                     return Err(EntryError::Invalid("unknown verification level"));
@@ -1660,6 +1702,15 @@ impl Community {
                     self.retention_days = days;
                 }
                 // Fields that break their limits are skipped (check_new).
+                if let Some(seconds) = c.message_timer_seconds
+                    && self.sets_timer(&author, seconds)
+                {
+                    if self.message_timer != 0 {
+                        let last = cx.time.saturating_add(self.message_timer.into());
+                        self.timed_until = self.timed_until.max(last);
+                    }
+                    self.message_timer = seconds;
+                }
                 if let Some(level) = c.verification_level.and_then(level_of)
                     && !self.is_conversation()
                 {

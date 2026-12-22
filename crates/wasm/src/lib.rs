@@ -2494,6 +2494,9 @@ impl Session {
                 },
                 "automod": manage::automod(c),
                 "verifyWait": self.engine.verification_wait(),
+                // Seconds what is sent from now on stays; 0: for good.
+                "messageTimer": c.message_timer,
+                "mayChangeTimer": c.may_set_timer(&me),
                 "moderates": self.engine.moderates(),
                 "replicasOnHomes": c.replicas_on_homes,
                 "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),

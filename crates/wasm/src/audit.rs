@@ -7,7 +7,7 @@
 //! entries are only decoded here.
 
 use crate::manage::{bot_of_card, key_change};
-use moose_core::community::{EVERYONE, decode_entry, invite_named};
+use moose_core::community::{EVERYONE, MESSAGE_TIMER, decode_entry, invite_named};
 use moose_core::keys::PublicKey;
 use moose_core::names::{Field, NamesKeys, show};
 use moose_core::permissions::Permissions;
@@ -225,6 +225,16 @@ pub fn read(
     json!({"entries": found, "more": more})
 }
 
+/// A message timer's length in words: "7 days", or in hours where it is no
+/// whole number of days.
+fn lasting(seconds: u32) -> String {
+    let (count, unit) = match seconds {
+        s if s % 86_400 == 0 => (s / 86_400, "day"),
+        s => (s.div_ceil(3_600), "hour"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
 #[allow(clippy::too_many_lines)] // one arm for each kind of entry
 fn describe(
     then: &mut Then,
@@ -263,6 +273,17 @@ fn describe(
                     "set messages to be deleted after {days} days"
                 ))]),
                 None => {}
+            }
+            match c.message_timer_seconds {
+                Some(0) => said.push(vec![say("turned off disappearing messages")]),
+                Some(seconds) if MESSAGE_TIMER.contains(&seconds) => {
+                    said.push(vec![Text(format!(
+                        "set messages to disappear after {}",
+                        lasting(seconds)
+                    ))]);
+                }
+                // It doesn't count.
+                _ => {}
             }
             match c.verification_level {
                 Some(l) if l == pb::VerificationLevel::Approval as i32 => {
@@ -864,5 +885,32 @@ mod tests {
             limit: 1,
         };
         assert_eq!(sentences(changes, &bens), ["people: left"]);
+    }
+
+    #[test]
+    fn a_message_timer_is_told_by_its_length_unless_it_does_not_count() {
+        let set = |seconds| {
+            let settings = pb::SetCommunity {
+                message_timer_seconds: Some(seconds),
+                ..Default::default()
+            };
+            (ANA, Change::SetCommunity(settings))
+        };
+        let all = Query {
+            person: vec![],
+            kind: None,
+            limit: 10,
+        };
+        let changes = [0, 60, 90_000, 604_800, 86_400].map(set).to_vec();
+        assert_eq!(
+            sentences(changes, &all),
+            [
+                "community: set messages to disappear after 1 day",
+                "community: set messages to disappear after 7 days",
+                "community: set messages to disappear after 25 hours",
+                "community: changed how the community works",
+                "community: turned off disappearing messages",
+            ]
+        );
     }
 }
