@@ -163,6 +163,13 @@ message Ready {
   // server before this field) and how many others are left.
   bytes last_resort_held = 8;
   uint32 key_packages_held = 9;
+  // This server deletes messages by SendMessage.disappears_after.
+  bool message_timer = 20;
+  // Its clock, Unix seconds.
+  uint64 server_time = 21;
+  // For members of a private server: the secret path its addresses start
+  // with. Empty anywhere else.
+  string door = 22;
 }
 
 // The side of a split of a conversation's log that won against this
@@ -513,6 +520,10 @@ message SendMessage {
   // It shows nothing (it only carries a key), so it wakes no device. A
   // server from before this wakes them as for any message.
   bool quiet = 52;
+  // As SealedBody.disappears_after, so the server deletes its copy then
+  // too; 0: it stays. Other values are refused MALFORMED, and one on a
+  // control message, a pin list or a deletion is ignored.
+  uint32 disappears_after = 70;
 }
 
 // One message to delete, shown to be the sender's by the secret its

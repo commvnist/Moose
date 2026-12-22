@@ -52,6 +52,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             automod: _,
             offer_to,
             offer_order,
+            message_timer_seconds: _,
             names_key_id,
             sealed_name,
         }) => {

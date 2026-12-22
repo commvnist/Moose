@@ -663,6 +663,7 @@ async fn a_copy_whose_log_is_too_many_bytes_is_refused() {
                 author: chat.alice.identity.public().to_vec(),
                 created_at: now(),
                 change: Some(invite(&sequence.to_be_bytes())),
+                ..Default::default()
             };
             let mut body = entry.encode_to_vec();
             body.extend_from_slice(&unknown_field);

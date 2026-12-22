@@ -53,6 +53,24 @@ message CommunityEntry {
     RotateWebhook rotate_webhook = 84;
     DeleteWebhook delete_webhook = 85;
   }
+  // Names written from this entry on, its own included, are sealed under
+  // this key. A step that breaks its rules, or whose author isn't a member
+  // before and after the entry, is refused when made and skipped in replay.
+  NamesKeyStep names_key = 90;
+}
+
+// A new names key (moose-core `names`), named with the first name written
+// after someone who holds the key before is gone. It changes no right and
+// decides no entry, so releases that skip it agree on everything but what
+// they can read.
+message NamesKeyStep {
+  bytes key_id = 1;            // 16 bytes, as Found.names_key_id
+  repeated OlderKey older = 2; // at most 4
+}
+
+message OlderKey {
+  bytes key_id = 1; // 16 bytes: one this log named before
+  bytes sealed = 2; // that key, sealed under the new one
 }
 
 enum JoinPolicy {
@@ -109,8 +127,13 @@ message SetCommunity {
   // where one is taken back. Whoever only got at the owner's sign-in then
   // can't give the community away, which a key change couldn't undo.
   optional Signed offer_order = 23;
-  // Names the log's names key where Found named none; ignored once one is
-  // named (the key never changes) or when not 16 bytes.
+  // How long messages sent from now on stay, in seconds; 0 keeps them. It
+  // only tells apps what to put on what they send
+  // (SealedBody.disappears_after), so it changes no message there is.
+  optional uint32 message_timer_seconds = 24;
+  // Names the log's first names key where Found named none; ignored once
+  // one is named (CommunityEntry.names_key replaces it) or when not 16
+  // bytes.
   optional bytes names_key_id = 30;
   // Sealed under the names key (moose-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.

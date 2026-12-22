@@ -62,6 +62,20 @@ message ClientState {
   // `deletions` is whole. Unset in a state an app before 0.9 saved, which
   // forgot it as it restored one: every deletion is asked for once more.
   bool deletions_whole = 62;
+  // The id of the newest names key this device told others or heard from
+  // them, 16 bytes; empty: none since the log's first.
+  bytes names_key_told = 63;
+  // The log sequence after which this device judges by the rules for new
+  // entries what a live entry opens; 0: not set yet.
+  uint64 judges_from = 64;
+  // Where the person chose to send although an entry opened the channel
+  // against those rules.
+  repeated OpenedAnyway opened_anyway = 65;
+}
+
+message OpenedAnyway {
+  uint64 channel = 1;
+  uint64 sequence = 2; // of the entry that opened it
 }
 
 message HeardDeletions {
@@ -86,6 +100,8 @@ message SentText {
   uint64 id = 3;      // the message's id there
   uint64 channel = 4;
   QueuedText text = 5;
+  // When the hub stored it, Unix seconds; 0 where an older app kept it.
+  uint64 server_time = 6;
 }
 
 message KeptMeasurements {
@@ -236,6 +252,8 @@ message QueuedText {
   uint64 thread = 10;
   bytes thread_hash = 11;
   string title = 12;
+  // As SealedBody.disappears_after, fixed when it was queued.
+  uint32 disappears_after = 13;
   // A webhook post it relays (its webhook, and the post's id), or 0.
   uint64 webhook = 40;
   uint64 webhook_post = 41;

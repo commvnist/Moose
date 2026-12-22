@@ -526,6 +526,7 @@ pub fn sign_entry(
         author: author.public().to_vec(),
         created_at,
         change: Some(change),
+        names_key: None,
     };
     author.sign(Purpose::CommunityEntry, entry.encode_to_vec())
 }
