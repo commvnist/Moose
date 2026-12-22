@@ -2,7 +2,7 @@
 # Runs the checks a change must pass, the same ones CI runs on every push
 # and release.sh on the commit it releases.
 #
-#   scripts/check.sh [rust | web | desktop | android | install | advisories]...
+#   scripts/check.sh [rust | fuzz | web | desktop | android | install | advisories]...
 #
 # Without a name it runs them all, one after another, and stops at the first
 # that fails. Needs what README.md, "Build and test from source" lists, for
@@ -12,7 +12,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
-all="rust web desktop android install advisories"
+all="rust fuzz web desktop android install advisories"
 for name in "$@"; do
     case " $all " in *" $name "*) ;; *) echo "There's no check $name, only: $all" >&2; exit 1 ;; esac
 done
@@ -124,6 +124,62 @@ install() {
     [ -n "${MOOSE_TEST_IMAGE:-}" ] || cargo build --release --locked -p moose-server
     if [ "$(id -u)" = 0 ]; then sh scripts/install-test.sh
     else sudo env "PATH=$PATH" "HOME=$HOME" "MOOSE_TEST_IMAGE=${MOOSE_TEST_IMAGE:-}" sh scripts/install-test.sh; fi
+}
+
+# Changed input for everything that reads what others send (fuzz/), each target
+# for MOOSE_FUZZ_SECONDS (20). An input that breaks one is a weakness until it is
+# fixed: it stays in target/fuzz/found, and where the output is for others to
+# read (CI), only the target and the seed to find it again are named.
+fuzz() {
+    want=0.13.2
+    seconds="${MOOSE_FUZZ_SECONDS:-20}"
+    case "$seconds" in "" | *[!0-9]*) seconds=0 ;; esac
+    [ "$seconds" -ge 1 ] && [ "$seconds" -le 600 ] || { echo "MOOSE_FUZZ_SECONDS is 1 to 600" >&2; exit 1; }
+    # Fuzzed with what ships: a crate both name has a version the root's has.
+    crates() { awk '$1 == "name" { name = $3 } $1 == "version" && name { print name, $3 }' "$1"; }
+    mkdir -p target/fuzz
+    crates Cargo.lock > target/fuzz/shipped
+    other="$(crates fuzz/Cargo.lock | awk 'NR == FNR { has[$1]; pair[$0]; next } ($1 in has) && !($0 in pair)' target/fuzz/shipped -)"
+    [ -z "$other" ] || { echo "fuzz/Cargo.lock holds other versions than Cargo.lock; fuzz/Cargo.toml says how to update it:" "$other" >&2; exit 1; }
+    cargo metadata -q --locked --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null
+    [ "$(cargo fuzz --version 2>/dev/null)" = "cargo-fuzz $want" ] || cargo install --locked cargo-fuzz --version "$want"
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    # Without a sanitizer, a stable compiler builds it.
+    cargo fuzz build --sanitizer none --no-cfg-fuzzing --target "$host" --target-dir "$PWD/target/fuzz/build"
+    built="target/fuzz/build/$host/release"
+    seed="$(($(od -An -N3 -tu4 /dev/urandom) + 1))"
+    rm -rf target/fuzz/corpus target/fuzz/log
+    mkdir -p target/fuzz/found target/fuzz/log
+    failed=""
+    running=""
+    collect() {
+        for one in $running; do wait "${one#*:}" || failed="$failed ${one%%:*}"; done
+        running=""
+    }
+    grep -v '^#' fuzz/targets > target/fuzz/list
+    while read -r target longest; do
+        mkdir -p "target/fuzz/corpus/$target"
+        # It runs every seed first, and writes only to the first folder.
+        "$built/$target" -seed="$seed" -max_total_time="$seconds" -timeout=10 -rss_limit_mb=2048 \
+            -max_len="$longest" -artifact_prefix="target/fuzz/found/$target-" \
+            "target/fuzz/corpus/$target" "fuzz/seeds/$target" > "target/fuzz/log/$target" 2>&1 &
+        running="$running $target:$!"
+        set -- $running
+        [ "$#" -lt 4 ] || collect
+    done < target/fuzz/list
+    collect
+    rm -rf target/fuzz/corpus
+    if [ -n "$failed" ]; then
+        for target in $failed; do
+            echo "check.sh: the fuzz target $target failed (seed $seed)" >&2
+            [ -z "${CI:-}" ] || continue
+            tail -n 40 "target/fuzz/log/$target" >&2
+            for input in target/fuzz/found/"$target"-*; do echo "Again: $built/$target $input" >&2; done
+        done
+        exit 1
+    fi
+    # Several gigabytes, which only a failure needs again.
+    rm -rf target/fuzz/build
 }
 
 # Known vulnerabilities in what the project is built from (deny.toml,

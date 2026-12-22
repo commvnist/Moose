@@ -1,5 +1,8 @@
 [workspace]
 resolver = "3"
+# Built and run by scripts/check.sh fuzz alone: it needs Linux and a C++
+# compiler, which nothing shipped does.
+exclude = ["fuzz"]
 members = ["crates/proto", "crates/core", "crates/client", "crates/server", "crates/wasm", "crates/bot"]
 
 [workspace.package]

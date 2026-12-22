@@ -1,0 +1,30 @@
+# Feeds the readers of what others send with changed input and watches for
+# panics and broken promises (scripts/check.sh fuzz). Nothing here ships.
+#
+# Cargo.lock keeps every crate at the version the root's Cargo.lock has. After
+# that one changed:
+#   cp Cargo.lock fuzz/Cargo.lock && cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null
+[package]
+name = "moose-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+moose-core = { path = "../crates/core" }
+moose-proto = { path = "../crates/proto" }
+sha2 = "0.10"
+
+[[bin]]
+name = "log_entry"
+path = "fuzz_targets/log_entry.rs"
+test = false
+doc = false
+bench = false

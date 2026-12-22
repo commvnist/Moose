@@ -1,0 +1,2 @@
+# Each target of scripts/check.sh fuzz, and the longest input it is fed.
+log_entry 16384
