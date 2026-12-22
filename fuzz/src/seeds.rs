@@ -1,5 +1,6 @@
 //! The inputs the targets start from (examples/seeds.rs writes them).
 
+mod engine;
 mod identities;
 mod items;
 mod log;
@@ -23,6 +24,7 @@ pub fn all() -> Vec<(&'static str, Seeds)> {
         ("keyring", messages::keyring()),
         ("sealed", seals::sealed()),
         ("items", items::items()),
+        ("engine", engine::engine()),
     ]
 }
 

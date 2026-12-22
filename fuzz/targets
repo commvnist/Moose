@@ -8,3 +8,4 @@ message_open 8192
 keyring 8192
 sealed 4096
 items 16384
+engine 16384

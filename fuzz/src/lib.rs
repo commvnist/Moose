@@ -4,6 +4,7 @@
 //! first check, so most targets take the bytes as the content and sign or
 //! seal it themselves, with fixed keys.
 
+pub mod engine;
 pub mod group;
 pub mod identities;
 pub mod items;
