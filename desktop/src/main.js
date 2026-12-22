@@ -37,7 +37,8 @@ import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, mayNavigate, pageOf
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
-import { browserName, checkServer, LATE_MS, MOST_BYTES, MOST_IN_ALL, serverAt } from "./webcheck.js";
+import { visit } from "./visitor.js";
+import { checkServer, LATE_MS, MOST_BYTES, serverAt, TooLong, WAY, WHOLE_MS } from "./webcheck.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /// The app's id on Windows, the same as the installer's (electron-builder.yml
@@ -288,83 +289,99 @@ function newestRelease() {
 const signersPath = () => (app.isPackaged ? path.join(here, "..", "release-signers") : path.join(here, "..", "..", "deploy", "release-signers"));
 
 /// One answer from the network for the website check, whole, unpacked as a
-/// page's would be, and within the check's limits. In a session apart that
-/// keeps nothing; `onward` follows a redirect to another HTTPS address.
+/// page's would be, and within the check's limits. It comes to this process
+/// and no page. With `onward`, a redirect to another HTTPS address is followed.
 /** @returns {Promise<import("./webcheck.js").Answer>} */
 function askFor(
-  /** @type {string} */ url,
-  /** @type {Record<string, string>} */ headers,
-  /** @type {{ left: number }} */ budget,
+  /** @type {Electron.ClientRequestConstructorOptions} */ options,
+  /** @type {[string, string][]} */ headers,
   /** @type {AbortSignal} */ ended,
   onward = false,
 ) {
   return new Promise((resolve, reject) => {
-    const request = net.request({
-      url,
-      session: session.fromPartition("webcheck", { cache: false }),
-      credentials: "omit",
-      cache: "no-store",
-      redirect: "manual",
-    });
-    for (const [name, value] of Object.entries(headers)) request.setHeader(name, value);
+    const request = net.request({ cache: "no-store", ...options, redirect: "manual" });
+    for (const [name, value] of headers) request.setHeader(name, value);
+    let over = false;
     const end = (/** @type {() => void} */ settle) => {
+      over = true;
       clearTimeout(late);
       ended.removeEventListener("abort", stopped);
       settle();
     };
-    const fail = (/** @type {string} */ why) => {
-      end(() => reject(new Error(`${url} ${why}`)));
+    const fail = (/** @type {Error} */ error) => {
+      end(() => reject(error));
       request.abort();
     };
-    const stopped = () => fail("was asked for no longer");
-    const late = setTimeout(() => fail("didn't answer in time"), LATE_MS);
+    const stopped = () => fail(new Error("asked for no longer"));
+    const late = setTimeout(() => fail(new Error("no answer in time")), LATE_MS);
     ended.addEventListener("abort", stopped);
     let hops = 0;
     request.on("redirect", (status, _method, to) => {
       if (!onward) end(() => resolve({ status, headers: [], body: new Uint8Array() }));
       else if (to.startsWith("https://") && ++hops <= 5) request.followRedirect();
-      else fail("leads elsewhere");
+      else fail(new Error("leads elsewhere"));
     });
     request.on("response", (response) => {
       /** @type {Buffer[]} */
       const parts = [];
       let size = 0;
       response.on("data", (part) => {
+        if (over) return;
+        late.refresh();
         parts.push(part);
         size += part.length;
-        budget.left -= part.length;
-        if (size > MOST_BYTES || budget.left < 0) fail("is too long");
+        if (size > MOST_BYTES) fail(new TooLong());
       });
       response.on("end", () => {
         const raw = response.rawHeaders;
         const sent = raw.flatMap((name, i) => (i % 2 ? [] : [/** @type {[string, string]} */ ([name, raw[i + 1]])]));
         end(() => resolve({ status: response.statusCode, headers: sent, body: Buffer.concat(parts) }));
       });
-      response.on("error", (/** @type {Error} */ error) => fail(String(error)));
+      response.on("error", fail);
     });
-    request.on("error", (error) => fail(String(error)));
+    request.on("error", fail);
     if (ended.aborted) stopped();
     else request.end();
   });
 }
 
-/// Compares the website of `origin` with the releases (webcheck.js).
-async function checkWebsite(/** @type {string} */ origin, /** @type {AbortSignal} */ ended) {
-  const budget = { left: MOST_IN_ALL };
-  const releases = { left: MOST_IN_ALL };
-  const browser = { "User-Agent": browserName(process.platform, process.versions.chrome), "Accept-Language": "en-US,en;q=0.9" };
+/// Compares a server's website with the releases (webcheck.js), as a visitor
+/// who comes for the first time: in a session apart, emptied before.
+async function checkWebsite(
+  /** @type {{ origin: string, door: string | null }} */ { origin, door },
+  /** @type {AbortSignal} */ closed,
+) {
+  const ended = AbortSignal.any([closed, AbortSignal.timeout(WHOLE_MS)]);
+  const visitor = session.fromPartition("webcheck", { cache: false });
+  await visitor.clearStorageData();
+  await visitor.closeAllConnections();
+  if (door) await visitor.cookies.set({ url: origin, name: WAY, value: door, path: "/", secure: true, httpOnly: true, sameSite: "lax" });
+  const as = { platform: process.platform, chrome: process.versions.chrome };
   return checkServer({
-    origin,
     current: app.getVersion(),
     signers: await readFile(signersPath(), "utf8"),
-    get: (url, headers) => askFor(url, { ...browser, ...headers }, budget, ended),
+    get: (path, packed) => {
+      const { headers, priority, incremental } = visit(origin, path, { ...as, packed });
+      const page = headers.some(([, value]) => value === "navigate");
+      // Chromium takes a visit's headers only of a request with credentials.
+      return askFor(
+        { url: origin + path, session: visitor, credentials: "include", ...(page ? {} : { origin }), priority, priorityIncremental: incremental },
+        headers,
+        ended,
+      );
+    },
     newest: async () => {
       const version = versionAt(await newestRelease());
       if (!version) throw new Error("the releases page names no version");
       return version;
     },
     fetch: async (version, file) => {
-      const answer = await askFor(releaseFile(version, file), { "User-Agent": APP, "Accept-Language": "en" }, releases, ended, true);
+      const answer = await askFor(
+        { url: releaseFile(version, file), session: session.fromPartition("updates"), credentials: "omit" },
+        [["User-Agent", APP], ["Accept-Language", "en"]],
+        ended,
+        true,
+      );
       if (answer.status !== 200) throw new Error(`answered ${answer.status}`);
       return answer.body;
     },
@@ -399,9 +416,9 @@ function openCheck() {
   window.removeMenu();
   window.webContents.ipc.handle("servers", () => servers.map((origin) => new URL(origin).host));
   window.webContents.ipc.handle("check", async (_event, /** @type {unknown} */ typed) => {
-    const origin = typeof typed === "string" ? serverAt(typed) : null;
-    if (!origin) return { kind: "address" };
-    return { host: new URL(origin).host, ...(await checkWebsite(origin, closed.signal)) };
+    const server = typeof typed === "string" ? serverAt(typed) : null;
+    if (!server) return { kind: "address" };
+    return { host: new URL(server.origin).host, ...(await checkWebsite(server, closed.signal)) };
   });
   window.once("ready-to-show", () => window.show());
   window.on("closed", () => {

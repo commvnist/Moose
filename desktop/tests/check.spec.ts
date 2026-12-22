@@ -30,14 +30,12 @@ test.beforeAll(async () => {
     ({ session }, { origin, signers }) => {
       // GitHub's pages, the test's certificate, and the test's key.
       const github = "https://github.com/commvnist/Moose/releases/";
-      session.fromPartition("updates").webRequest.onBeforeRequest({ urls: ["https://github.com/*"] }, (_, answer) =>
-        answer({ redirectURL: `${github}tag/v0.10.0` }),
-      );
-      const checks = session.fromPartition("webcheck");
-      checks.webRequest.onBeforeRequest({ urls: ["https://github.com/*"] }, ({ url }, answer) =>
-        answer({ redirectURL: `${origin}/releases/${url.slice(`${github}download/v`.length)}` }),
-      );
-      checks.setCertificateVerifyProc((_, trust) => trust(0));
+      const updates = session.fromPartition("updates");
+      updates.webRequest.onBeforeRequest({ urls: ["https://github.com/*"] }, ({ url }, answer) => {
+        const file = url.startsWith(`${github}download/v`) && url.slice(`${github}download/v`.length);
+        answer({ redirectURL: file ? `${origin}/releases/${file}` : `${github}tag/v0.10.0` });
+      });
+      for (const its of [updates, session.fromPartition("webcheck")]) its.setCertificateVerifyProc((_, trust) => trust(0));
       const files = process.getBuiltinModule("node:fs").promises;
       const read = files.readFile;
       files.readFile = ((file: string, ...rest: []) => (String(file).endsWith("release-signers") ? Promise.resolve(signers) : read(file, ...rest))) as typeof read;
@@ -71,7 +69,7 @@ test("an untouched server matches, asked as a browser would", async () => {
   change = () => undefined;
   const said = await check(new URL(site.origin).host);
   await expect(said).toContainText(`${new URL(site.origin).host} sent this computer exactly the code of Moose 0.10.0, released on 20 Jan 2027 and signed by the project.`);
-  await expect(said).toContainText("It could send something else to someone else.");
+  await expect(said).toContainText("A server can recognise this check and answer it differently, or send something else to someone else.");
   const ways = new Set(site.asked.filter((a) => a.path === "/sw.js").map((a) => a.headers["accept-encoding"]));
   expect([...ways].sort()).toEqual(["gzip, deflate, br, zstd", "identity"]);
   for (const { headers } of site.asked) {
@@ -100,17 +98,19 @@ test("a change is named, also one in the compressed copy or a header alone", asy
   await expect((await check()).getByRole("listitem")).toHaveText(["/sw.js"]);
 });
 
-test("an answer that breaks off, is too long or never comes is neither a match nor a change", async () => {
+test("an answer that breaks off or never comes is neither a match nor a change, one that is too long is a change", async () => {
   const huge = gzipSync(Buffer.alloc(21 * 1024 * 1024));
   const cut: Change = (at, reply) => (at === "/icon.png" ? "cut" : reply);
   const long: Change = (at, reply, packed) => {
     const headers = reply.headers.filter(([n]) => n !== "Content-Encoding");
     return at === "/icon.png" && packed ? { ...reply, headers: [...headers, ["Content-Encoding", "gzip"]], body: huge } : reply;
   };
-  for (const how of [cut, long]) {
-    change = how;
-    await expect(await check()).toContainText("didn't answer everything it was asked");
-  }
+  change = cut;
+  await expect(await check()).toContainText("didn't answer everything it was asked");
+  await expect(page.getByRole("status")).toContainText("a server can cause it on purpose");
+  // No file of a release is so long.
+  change = long;
+  await expect((await check()).getByRole("listitem")).toHaveText(["/icon.png"]);
   // Half a minute, made short.
   await app.evaluate(() => {
     const wait = globalThis.setTimeout;
@@ -118,7 +118,80 @@ test("an answer that breaks off, is too long or never comes is neither a match n
   });
   change = (at, reply) => (at === "/icon.png" ? "hang" : reply);
   await expect(await check()).toContainText("didn't answer everything it was asked");
+  // A slow one that goes on is waited for, longer than that.
+  change = (at, reply, packed) => (at === "/icon.png" && !packed ? "slow" : reply);
+  await expect(await check()).toContainText("The website is the released one");
   change = () => undefined;
+});
+
+test("a private server's link with its door is checked past the blank page, and an error page is told", async () => {
+  const door = "0123456789abcdef0123456789abcdef";
+  change = (at, reply, _packed, headers) =>
+    headers.cookie === `__Host-way=${door}` ? reply : { status: at === "/" ? 200 : 404, headers: [], body: "" };
+  await expect(await check()).toContainText("sent a blank page");
+  await expect(await check(`${site.origin}/${door}/`)).toContainText("The website is the released one");
+  // Not kept from one check to the next.
+  await expect(await check()).toContainText("sent a blank page");
+  change = (at, reply) => (at === "/invite" ? { ...reply, status: 503 } : reply);
+  const said = await check();
+  await expect(said).toContainText("The server sent an error page");
+  await expect(said.getByRole("listitem")).toHaveText(["/invite"]);
+  change = () => undefined;
+});
+
+test("the check asks as a page that Chromium itself loads", async () => {
+  const paths = ["/", "/assets/a.css", "/assets/a.js", "/assets/b.js", "/assets/f.woff2", "/icon.png", "/assets/x.wasm", "/assets/worker-1.js", "/sw.js"];
+  const files: Record<string, string> = {
+    "/": '<!doctype html><link rel="stylesheet" href="/assets/a.css"><script type="module" src="/assets/a.js"></script><img src="/icon.png"><p style="font-family:F">x',
+    "/assets/a.css": "@font-face{font-family:F;src:url(/assets/f.woff2)}",
+    "/assets/a.js": 'import("/assets/b.js");new Worker("/assets/worker-1.js",{type:"module"});fetch("/assets/x.wasm");navigator.serviceWorker.register("/sw.js");',
+  };
+  const { createSecureServer } = await import("node:http2");
+  const asked: { path: string; headers: string[] }[] = [];
+  const server = createSecureServer(signing.tls, (request, response) => {
+    const headers = request.rawHeaders.flatMap((name, i) => (i % 2 || name.startsWith(":") ? [] : [`${name}: ${request.rawHeaders[i + 1]}`]));
+    asked.push({ path: request.url, headers });
+    const type = { css: "text/css", js: "text/javascript", png: "image/png" }[request.url.split(".")[1] ?? ""] ?? "text/html";
+    response.writeHead(200, { "content-type": type, "referrer-policy": "no-referrer" }).end(files[request.url] ?? "");
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  const origin = `https://localhost:${(server.address() as { port: number }).port}`;
+  const loaded = async (expected: number) => {
+    await expect.poll(() => new Set(asked.map((a) => a.path)).size, { timeout: 15_000 }).toBeGreaterThanOrEqual(expected);
+    return Object.fromEntries(asked.splice(0).map(({ path, headers }) => [path, headers]));
+  };
+  const { visit, brands } = await import("../src/visitor.js");
+  const versions = await app.evaluate(({ BrowserWindow, session }, { origin, agent }) => {
+    const its = session.fromPartition("visitor");
+    its.setCertificateVerifyProc((_, trust) => trust(0));
+    its.setUserAgent(agent, "en-US,en");
+    const window = new BrowserWindow({ show: false, webPreferences: { session: its } });
+    void window.loadURL(`${origin}/`);
+    return { platform: process.platform, chrome: process.versions.chrome };
+  }, { origin, agent: new Map(visit("https://a.example", "/", { platform: process.platform, chrome: await app.evaluate(() => process.versions.chrome), packed: true }).headers).get("User-Agent")! });
+  const real = await loaded(paths.length);
+  await app.evaluate(async ({ net, session }, { origin, requests }) => {
+    const its = session.fromPartition("webcheck");
+    for (const { path, headers, priority, incremental } of requests) {
+      await new Promise((done, failed) => {
+        const page = path === "/";
+        const request = net.request({ url: origin + path, session: its, credentials: "include", cache: "no-store", redirect: "manual", ...(page ? {} : { origin }), priority, priorityIncremental: incremental });
+        for (const [name, value] of headers) request.setHeader(name, value);
+        request.on("response", (response) => (response.on("data", () => {}), response.on("end", () => done(null))));
+        request.on("error", failed);
+        request.end();
+      });
+    }
+  }, { origin, requests: paths.map((path) => ({ path, ...visit(origin, path, { ...versions, packed: true }) })) });
+  const ours = await loaded(paths.length);
+  server.close();
+  const version = Number(versions.chrome.split(".")[0]);
+  for (const path of paths) {
+    // What Electron alone does otherwise than Chrome: it names no Google
+    // Chrome, and on a visit no brand at all.
+    const chromium = ours[path].map((h) => h.replace(brands(version), brands(version, false))).filter((h) => path !== "/" || !h.startsWith("sec-ch-ua"));
+    expect(chromium, path).toEqual(real[path]);
+  }
 });
 
 test("a wrong address is said, and what the window is told is shown as text alone", async () => {

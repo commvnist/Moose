@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import https from "node:https";
 import { checkServer, headersOf, listOf, serverAt } from "../src/webcheck.js";
+import { visit } from "../src/visitor.js";
 import { get as ask } from "../scripts/webcheck.mjs";
 import { keys, release, serve, webFiles } from "./website.js";
 
@@ -36,10 +37,9 @@ async function checked(
   const site = await serve(signing.tls, served, change);
   try {
     const result = await checkServer({
-      origin: site.origin,
       signers: signing.signers,
       current,
-      get: (url, headers) => ask(url, headers),
+      get: (path, packed) => ask(site.origin, path, packed),
       newest: async () => newest,
       fetch: async (version, file) => {
         const text = releases[version]?.[file];
@@ -80,6 +80,8 @@ test("a change is found and named, wherever it is", async () => {
     ["a file that's gone", (at, r) => (at === "/icon.png" ? { ...r, status: 404 } : r), ["/icon.png"]],
     ["a file sent from elsewhere", (at, r) => (at === "/sw.js" ? { status: 302, headers: [["Location", "/icon.png"]], body: "" } : r), ["/sw.js"]],
     ["no content policy", (at, r) => (at === "/" ? { ...r, headers: r.headers.filter(([n]) => n !== "content-security-policy") } : r), ["/"]],
+    ["the same content policy twice", (at, r) => (at === "/" ? { ...r, headers: [...r.headers, r.headers[0]] } : r), ["/"]],
+    ["another word on types beside it", (at, r) => (at === "/" ? { ...r, headers: [...r.headers, ["X-Content-Type-Options", "sniff"]] } : r), ["/"]],
     ["another content policy beside it", (at, r) => (at === "/" ? { ...r, headers: [...r.headers, ["Content-Security-Policy", "script-src *"]] } : r), ["/"]],
     ["another type", (at, r) => (at === "/invite" ? { ...r, headers: r.headers.map(([n, v]) => [n, n === "Content-Type" ? "text/html; charset=utf-7" : v]) } : r), ["/invite"]],
     ...["Refresh", "Link", "Location", "Content-Location", "Speculation-Rules", "Service-Worker-Allowed"].map(
@@ -140,12 +142,75 @@ test("a release that isn't signed as it should be is never compared with", async
   assert.deepEqual(await said(undefined, { releases: { "0.10.0": missing } }), { kind: "unchecked", why: "releases" });
 });
 
+test("what a proxy in front says a second time changes nothing", async () => {
+  assert.deepEqual(await said((_, r) => ({ ...r, headers: [...r.headers, ["X-Content-Type-Options", "nosniff"]] })), MATCH);
+});
+
+test("a server can't hide a change by failing elsewhere, nor by making it long", async () => {
+  const plain = (/** @type {import("./website.js").Reply} */ r) => r.headers.filter(([n]) => n !== "Content-Encoding");
+  const evil = (/** @type {import("./website.js").Reply} */ r, body = "evil()") => ({ ...r, headers: plain(r), body });
+  const page = (/** @type {string} */ at) => EVERYWHERE.includes(at);
+  /** @type {[string, import("./website.js").Change, string[]][]} */
+  const hidden = [
+    ["a changed page, the icon 503", (at, r) => (at === "/icon.png" ? { ...r, status: 503 } : page(at) ? evil(r) : r), EVERYWHERE],
+    ["a changed file, the worker 429", (at, r) => (at === "/sw.js" ? { ...r, status: 429 } : at === "/assets/engine-1.wasm" ? evil(r) : r), ["/assets/engine-1.wasm"]],
+    ["a changed file, another cut off", (at, r) => (at === "/icon.png" ? "cut" : at === "/sw.js" ? evil(r) : r), ["/sw.js"]],
+    ["a changed file, a page 503", (at, r) => (at === "/link" ? { ...r, status: 503 } : at === "/sw.js" ? evil(r) : r), ["/sw.js"]],
+    ["a changed file made too long", (at, r) => (at === "/sw.js" ? evil(r, "evil()".padEnd(21 * 1024 * 1024)) : r), ["/sw.js"]],
+    ["the page made too long", (at, r) => (page(at) ? evil(r, "<p>".padEnd(21 * 1024 * 1024)) : r), EVERYWHERE],
+    ["too long only once unpacked", (at, r, packed) => (at === "/sw.js" && packed ? { ...r, headers: [...plain(r), ["Content-Encoding", "gzip"]], body: gzipSync(Buffer.alloc(21 * 1024 * 1024)) } : r), ["/sw.js"]],
+  ];
+  for (const [what, change, where] of hidden) assert.deepEqual(await said(change), changed(...where), what);
+});
+
+test("an error page is told as one, wherever the server sends it", async () => {
+  const error = (/** @type {string[]} */ ...where) => /** @type {import("./website.js").Change} */ ((at, r) => (where.includes(at) ? { ...r, status: 503, body: "<script>evil()</script>" } : r));
+  assert.deepEqual(await said(error(...EVERYWHERE)), { kind: "error", what: EVERYWHERE });
+  assert.deepEqual(await said(error("/invite")), { kind: "error", what: ["/invite"] });
+  assert.deepEqual(await said(() => ({ status: 502, headers: [], body: "" })), { kind: "error", what: ["/"] });
+  // Only while it starts.
+  let first = true;
+  assert.deepEqual(await said((at, r) => (at === "/" && first ? ((first = false), { ...r, status: 503 }) : r)), MATCH);
+});
+
+test("a private server's blank page asks for its link, and with the door it is checked as any", async () => {
+  const door = "0123456789abcdef0123456789abcdef";
+  const site = await serve(signing.tls, web);
+  const gate = await serve(signing.tls, web, (at) => (at === "/" ? { status: 200, headers: [], body: "" } : { status: 404, headers: [], body: "" }));
+  try {
+    const from = {
+      signers: signing.signers,
+      newest: async () => "0.10.0",
+      fetch: async (/** @type {string} */ _, /** @type {string} */ file) => Buffer.from(release0[file]),
+    };
+    const release0 = release(signing, { version: "0.10.0", web });
+    assert.deepEqual(await checkServer({ ...from, get: (path, packed) => ask(gate.origin, path, packed) }), { kind: "unchecked", why: "closed" });
+    assert.deepEqual(await checkServer({ ...from, get: (path, packed) => ask(site.origin, path, packed, door) }), MATCH);
+    assert.ok(site.asked.every((a) => a.headers.cookie === `__Host-way=${door}` && !a.path.includes(door)));
+  } finally {
+    gate.stop();
+    site.stop();
+  }
+});
+
+test("the server is asked in the order of a visit, and plainly only at the end", async () => {
+  const { asked } = await checked(undefined);
+  assert.equal(asked[0].path, "/");
+  assert.equal(asked[1].path.startsWith("/assets/"), true);
+  const plain = asked.findIndex((a) => a.headers["accept-encoding"] === "identity");
+  assert.ok(asked.slice(plain).every((a) => a.headers["accept-encoding"] === "identity"));
+  assert.equal(asked.filter((a) => a.path === "/").length, 2);
+  // The brands of Chrome 120 and 131, as those sent them.
+  const named = (/** @type {string} */ chrome) => Object.fromEntries(visit("https://a.example", "/", { platform: "win32", chrome, packed: true }).headers)["sec-ch-ua"];
+  assert.equal(named("120.0.1"), '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"');
+  assert.equal(named("131.0.1"), '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"');
+});
+
 test("a server that doesn't answer in full is never said to match, nor accused", async () => {
   for (const change of /** @type {import("./website.js").Change[]} */ ([
     (at, r) => (at === "/sw.js" ? "cut" : r),
     (at, r) => (at === APP ? { ...r, status: 503 } : r),
     (at, r, packed) => (at === APP && packed ? { ...r, body: "not packed at all" } : r),
-    (at, r, packed) => (at === APP && packed ? { ...r, body: gzipSync(Buffer.alloc(21 * 1024 * 1024)) } : r),
     () => "cut",
   ])) {
     assert.deepEqual(await said(change), { kind: "unchecked", why: "server" });
@@ -162,7 +227,9 @@ test("lists and addresses are read strictly", () => {
     assert.equal(listOf(`${line}\n`), null, line);
   }
   for (const list of ["/ content-type text/html", "a b: c", "/  a: b", "* a: b", "/ A: b", "/ a: b\n/ a: c", ""]) assert.equal(headersOf(`${list}\n`), null, list);
-  for (const typed of ["chat.example", " https://chat.example/invite#abc ", "https://chat.example:443"]) assert.equal(serverAt(typed), "https://chat.example", typed);
+  for (const typed of ["chat.example", " https://chat.example/invite#abc ", "https://chat.example:443"]) assert.deepEqual(serverAt(typed), { origin: "https://chat.example", door: null }, typed);
+  const door = "0123456789abcdef0123456789abcdef";
+  for (const typed of [`chat.example/${door}`, `https://chat.example/${door}/invite#abc`, `https://chat.example/invite#abc!${door}`]) assert.deepEqual(serverAt(typed), { origin: "https://chat.example", door }, typed);
   for (const typed of ["", "http://chat.example", "moose://chat.example/invite#a", "https://a@chat.example", "a b"]) assert.equal(serverAt(typed), null, typed);
 });
 

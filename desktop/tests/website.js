@@ -12,7 +12,7 @@ import path from "node:path";
 import { brotliCompressSync, gzipSync, zstdCompressSync } from "node:zlib";
 
 /** @typedef {{ status: number, headers: [string, string][], body: Buffer | string }} Reply */
-/** @typedef {(path: string, reply: Reply, packed: boolean) => Reply | "hang" | "cut" | void} Change */
+/** @typedef {(path: string, reply: Reply, packed: boolean, headers: import("node:http").IncomingHttpHeaders) => Reply | "hang" | "cut" | "slow" | void} Change `slow`: the reply, over 2 seconds */
 
 const sha256 = (/** @type {string | Buffer} */ bytes) => createHash("sha256").update(bytes).digest("hex");
 const TYPES = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", png: "image/png" };
@@ -130,8 +130,15 @@ export async function serve(
       };
       if (packed) reply.headers.push(["Content-Encoding", kept || !takes.includes("zstd") ? "gzip" : "zstd"]);
     }
-    const answer = change(at, reply, takes.includes("gzip")) ?? reply;
+    const answer = change(at, reply, takes.includes("gzip"), request.headers) ?? reply;
     if (answer === "hang") return;
+    if (answer === "slow") {
+      const body = Buffer.from(reply.body);
+      const part = Math.ceil(body.length / 5);
+      response.writeHead(reply.status, reply.headers.flat());
+      for (let i = 0; i < 5; i++) setTimeout(() => (i < 4 ? response.write(body.subarray(i * part, (i + 1) * part)) : response.end(body.subarray(4 * part))), 500 * i);
+      return;
+    }
     response.writeHead(answer === "cut" ? 200 : answer.status, (answer === "cut" ? [...reply.headers, ["Content-Length", "100000"]] : answer.headers).flat());
     if (answer === "cut") response.write("the beginning", () => response.destroy());
     else response.end(answer.body);

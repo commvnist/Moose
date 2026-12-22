@@ -7,21 +7,22 @@
 
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { isNewer } from "./update.js";
+import { PAGES } from "./visitor.js";
 
 /** @typedef {{ status: number, headers: [string, string][], body: Uint8Array }} Answer the body unpacked, headers as they came */
-/** @typedef {(url: string, headers: Record<string, string>) => Promise<Answer>} Get one request, no redirect followed; rejects where no whole answer came */
+/** @typedef {(path: string, packed: boolean) => Promise<Answer>} Get one request to the server (visitor.js), no redirect followed; rejects where no whole answer came, with TooLong for one over MOST_BYTES */
 /** @typedef {(version: string, file: string) => Promise<Uint8Array>} Fetch a file of a release; rejects where there is none */
 /** @typedef {{ version: string, date: string, previous: string | null, files: Map<string, string> | null, headers: Map<string, Map<string, string>> }} Release `files` is null before 0.10.0 */
 /**
  * @typedef {{ kind: "match", version: string, date: string, newest: string }
  *   | { kind: "changed", version: string, date: string, newest: string, what: string[] }
  *   | { kind: "unknown" }
- *   | { kind: "unchecked", why: "server" | "releases" | "signature" }} Result
+ *   | { kind: "error", what: string[] }
+ *   | { kind: "unchecked", why: "server" | "closed" | "releases" | "signature" }} Result
+ *   `error`: pages the server answered with an error of its own; `closed`: the
+ *   blank page of a private server
  */
 
-/// The addresses the app answers with its page (App.tsx `route()`). A server
-/// could change it at one of them alone.
-const PAGES = ["/", "/invite", "/claim", "/join", "/link", "/move"];
 /// Headers that take the browser elsewhere or have it load more. No server
 /// of a release sends them with these files.
 const CARRIES_CODE = new Set(["refresh", "link", "location", "content-location", "speculation-rules", "service-worker-allowed"]);
@@ -30,38 +31,38 @@ const CARRIES_CODE = new Set(["refresh", "link", "location", "content-location",
 const COMPARED = ["content-type", "content-security-policy", "x-content-type-options", "referrer-policy", "permissions-policy"];
 const RELEASES_BACK = 10;
 const AT_ONCE = 6;
-/// What a browser asks for a page and for the rest with, and how it takes them.
-const AS_PAGE = { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", "Upgrade-Insecure-Requests": "1" };
-const AS_FILE = { Accept: "*/*" };
-const PACKED = { "Accept-Encoding": "gzip, deflate, br, zstd" };
-const PLAIN = { "Accept-Encoding": "identity" };
+/// What a server answers while it starts, or is asked too much.
+const BUSY = [429, 502, 503, 504];
 
-/// Limits on one answer, and on all of one check's.
+/// Limits: on the time until an answer goes on, on that of a whole check, and
+/// on an answer's size. No file of a release comes near the last.
 export const LATE_MS = 30_000;
+export const WHOLE_MS = 15 * 60_000;
 export const MOST_BYTES = 20 * 1024 * 1024;
-export const MOST_IN_ALL = 60 * 1024 * 1024;
 
-/// How Chrome names itself on `platform`, so that a server can't tell the
-/// check from a visitor by it.
-export function browserName(/** @type {string} */ platform, /** @type {string} */ chrome) {
-  const system = { win32: "Windows NT 10.0; Win64; x64", darwin: "Macintosh; Intel Mac OS X 10_15_7" }[platform] ?? "X11; Linux x86_64";
-  return `Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome.split(".")[0]}.0.0.0 Safari/537.36`;
-}
+/// An answer over MOST_BYTES: whatever it is, it isn't a release's.
+export class TooLong extends Error {}
 
-/// The address of the server someone names, by its name or any link to it,
-/// or null.
+/// The server someone names, by its name or any link to it, and the door of
+/// a private one where the link has it (setup/routes.js); or null.
+/** @returns {{ origin: string, door: string | null } | null} */
 export function serverAt(/** @type {string} */ typed) {
   try {
     const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(typed.trim()) ? typed.trim() : `https://${typed.trim()}`);
-    return url.protocol === "https:" && !url.username && !url.password ? url.origin : null;
+    if (url.protocol !== "https:" || url.username || url.password) return null;
+    const door = /^\/([0-9a-f]{32})(?:\/|$)/.exec(url.pathname)?.[1] ?? /!([0-9a-f]{32})$/.exec(url.hash)?.[1];
+    return { origin: url.origin, door: door ?? null };
   } catch {
     return null;
   }
 }
 
+/// The cookie by which a private server knows a browser that has its door.
+export const WAY = "__Host-way";
+
 /// The check can't be made, whatever the server sent.
 class Unchecked extends Error {
-  /** @param {"server" | "releases" | "signature"} why @param {string} [detail] */
+  /** @param {"releases" | "signature"} why @param {string} [detail] */
   constructor(why, detail) {
     super(detail ?? why);
     this.why = why;
@@ -70,113 +71,143 @@ class Unchecked extends Error {
 
 const sha256 = (/** @type {Uint8Array} */ bytes) => createHash("sha256").update(bytes).digest("hex");
 const text = (/** @type {Uint8Array} */ bytes) => Buffer.from(bytes).toString("utf8");
-const isPage = (/** @type {string} */ path) => PAGES.includes(path);
 
 /**
- * Checks the server at `origin` against the newest release, or an older one
- * whose page it sends.
- * @param {{ origin: string, get: Get, newest: () => Promise<string>, fetch: Fetch, signers: string, current?: string }} from
+ * Checks a server against the newest release, or an older one whose page it
+ * sends. What differs is said whatever else goes wrong, or a server could
+ * hide a change by breaking off something else.
+ * @param {{ get: Get, newest: () => Promise<string>, fetch: Fetch, signers: string, current?: string }} from
  *   `signers`: deploy/release-signers. `current`: this app's own version.
  * @returns {Promise<Result>}
  */
-export async function checkServer({ origin, get, newest, fetch, signers, current }) {
+export async function checkServer({ get, newest, fetch, signers, current }) {
   try {
-    const ask = asker(origin, get);
-    const page = sha256((await ask("/", PACKED)).body);
     let version = await newest().catch((error) => {
       throw new Unchecked("releases", String(error));
     });
     // A page that offers an older release than this app's hides a newer one.
     const latest = current && isNewer(current, version) ? current : version;
+    let release = await readRelease(version, fetch, signers);
+    const ask = asker(get);
+    const front = await ask("/", true);
+    if (front.status === 200 && front.body.length === 0 && !front.failed) return { kind: "unchecked", why: "closed" };
+    const page = front.status === 200 && !front.failed ? sha256(front.body) : null;
     /** @type {Release[]} */
     const known = [];
     let its;
-    for (let n = 0; n <= RELEASES_BACK; n++) {
-      const release = await readRelease(version, fetch, signers);
-      if (!release.files) break;
+    for (let n = 0; release.files; n++) {
       known.push(release);
       if (release.files.get("index.html") === page) {
         its = release;
         break;
       }
-      if (!release.previous || !isNewer(version, release.previous)) break;
+      if (n === RELEASES_BACK || !release.previous || !isNewer(version, release.previous)) break;
       version = release.previous;
+      release = await readRelease(version, fetch, signers);
     }
     // The page is none of theirs, but the app beside it is: the page was changed.
-    for (const release of known) its ??= (await sendsAppOf(release, ask)) ? release : undefined;
-    if (!its) return { kind: "unknown" };
-    const what = await differences(its, ask);
-    const { date } = its;
-    return what.length
-      ? { kind: "changed", version: its.version, date, newest: latest, what }
-      : { kind: "match", version: its.version, date, newest: latest };
+    for (const other of known) its ??= (await sendsAppOf(other, ask)) ? other : undefined;
+    if (!its) {
+      if (front.failed) return { kind: "unchecked", why: "server" };
+      return BUSY.includes(front.status) ? { kind: "error", what: ["/"] } : { kind: "unknown" };
+    }
+    const { changed, busy, failed } = await compare(its, ask);
+    if (changed.length) return { kind: "changed", version: its.version, date: its.date, newest: latest, what: changed };
+    if (busy.length) return { kind: "error", what: busy };
+    if (failed) return { kind: "unchecked", why: "server" };
+    return { kind: "match", version: its.version, date: its.date, newest: latest };
   } catch (error) {
     if (error instanceof Unchecked) return { kind: "unchecked", why: error.why };
     throw error;
   }
 }
 
-/// Asks `origin` for a path, once more where no answer came.
-/** @returns {(path: string, encoding: Record<string, string>) => Promise<Answer>} */
-function asker(/** @type {string} */ origin, /** @type {Get} */ get) {
-  return async (path, encoding) => {
-    const headers = { ...(isPage(path) ? AS_PAGE : AS_FILE), ...encoding };
-    const once = async () => {
-      const answer = await get(origin + path, headers);
-      // Being restarted, or asked too much: nothing of what it serves.
-      if ([429, 502, 503, 504].includes(answer.status)) throw new Error(`${path} answered ${answer.status}`);
-      return answer;
-    };
-    return once()
-      .catch(once)
-      .catch((error) => {
-        throw new Unchecked("server", String(error));
-      });
+/** @typedef {(path: string, packed: boolean) => Promise<Answer & { failed?: boolean }>} Ask */
+
+const NOTHING = { status: 0, headers: [], body: new Uint8Array() };
+
+/// Asks the server for a path, a second time where no answer came or it was
+/// busy, and never for what it has answered. `failed`: no whole answer.
+/** @returns {Ask} */
+function asker(/** @type {Get} */ get) {
+  /** @type {Map<string, ReturnType<Ask>>} */
+  const asked = new Map();
+  const once = async (/** @type {string} */ path, /** @type {boolean} */ packed) => {
+    try {
+      return await get(path, packed);
+    } catch (error) {
+      // Its hash is none of a release's.
+      return error instanceof TooLong ? NOTHING : { ...NOTHING, failed: true };
+    }
+  };
+  const twice = async (/** @type {string} */ path, /** @type {boolean} */ packed) => {
+    /** @type {Awaited<ReturnType<Ask>>} */
+    const answer = await once(path, packed);
+    return answer.failed || BUSY.includes(answer.status) ? once(path, packed) : answer;
+  };
+  return (path, packed) => {
+    const key = `${packed} ${path}`;
+    const known = asked.get(key) ?? twice(path, packed);
+    asked.set(key, known);
+    return known;
   };
 }
 
 /// Whether the server sends the script that is the app itself in `release`,
 /// whatever its page says. A build of someone's own has another.
-async function sendsAppOf(/** @type {Release} */ release, /** @type {ReturnType<typeof asker>} */ ask) {
+async function sendsAppOf(/** @type {Release} */ release, /** @type {Ask} */ ask) {
   for (const [file, hash] of release.files ?? []) {
     if (!/^assets\/index-[\w-]+\.js$/.test(file)) continue;
-    const answer = await ask(`/${file}`, PACKED);
+    const answer = await ask(`/${file}`, true);
     if (answer.status === 200 && sha256(answer.body) === hash) return true;
   }
   return false;
 }
 
-/// The paths at which the server sends something else than `release` does.
-async function differences(/** @type {Release} */ release, /** @type {ReturnType<typeof asker>} */ ask) {
+/// The paths at which the server sends something else than `release` does,
+/// the pages it answered with an error, and whether another answer is missing.
+async function compare(/** @type {Release} */ release, /** @type {Ask} */ ask) {
   const files = release.files ?? new Map();
-  const paths = [...PAGES, ...[...files.keys()].filter((f) => f !== "index.html" && !f.endsWith(".gz")).map((f) => `/${f}`)];
+  const others = [...files.keys()].filter((f) => f !== "index.html" && !f.endsWith(".gz")).map((f) => `/${f}`);
+  // In the order of a visit: the page and what it loads, then the rest.
+  const paths = ["/", ...others.filter((p) => p.startsWith("/assets/")), ...others.filter((p) => !p.startsWith("/assets/")), ...PAGES.slice(1)];
   /** @type {Set<string>} */
-  const wrong = new Set();
+  const changed = new Set();
+  /** @type {Set<string>} */
+  const busy = new Set();
+  let failed = false;
   // Compressed and not: the server keeps a compressed copy of some files,
-  // and could change one of the two alone.
-  const left = paths.flatMap((path) => [PACKED, PLAIN].map((encoding) => ({ path, encoding })));
-  const work = async () => {
-    for (let next = left.shift(); next; next = left.shift()) {
-      const { path, encoding } = next;
-      const answer = await ask(path, encoding);
-      const hash = files.get(isPage(path) ? "index.html" : path.slice(1));
-      if (answer.status !== 200 || sha256(answer.body) !== hash || !headersAre(release, path, answer.headers)) wrong.add(path);
+  // and could change one of the two alone. No visitor asks for the plain
+  // one, so those come last.
+  const work = async (/** @type {string[]} */ left, /** @type {boolean} */ packed) => {
+    for (let path = left.shift(); path; path = left.shift()) {
+      const answer = await ask(path, packed);
+      const hash = files.get(PAGES.includes(path) ? "index.html" : path.slice(1));
+      if (answer.failed) failed = true;
+      else if (BUSY.includes(answer.status)) PAGES.includes(path) ? busy.add(path) : (failed = true);
+      else if (answer.status !== 200 || sha256(answer.body) !== hash || !headersAre(release, path, answer.headers)) changed.add(path);
     }
   };
-  await Promise.all(Array.from({ length: AT_ONCE }, work));
-  return paths.filter((path) => wrong.has(path));
+  for (const packed of [true, false]) {
+    const left = [...paths];
+    await Promise.all(Array.from({ length: AT_ONCE }, () => work(left, packed)));
+  }
+  const inOrder = (/** @type {Set<string>} */ found) => [...PAGES, ...others].filter((path) => found.has(path));
+  return { changed: inOrder(changed), busy: inOrder(busy), failed };
 }
 
 /// Whether `sent` holds the COMPARED headers as `release` sends them at
-/// `path`, each once, and none that carries code.
+/// `path`, and none that carries code. The same said twice (by a proxy in front,
+/// say) is said once; of the content policy, which browsers join, no second.
 function headersAre(/** @type {Release} */ release, /** @type {string} */ path, /** @type {[string, string][]} */ sent) {
-  const wanted = release.headers.get(isPage(path) ? "/" : path) ?? new Map();
+  const wanted = release.headers.get(PAGES.includes(path) ? "/" : path) ?? new Map();
   /** @type {Map<string, string>} */
   const got = new Map();
   for (const [name, value] of sent) {
     const key = name.toLowerCase();
     const before = got.get(key);
-    got.set(key, before === undefined ? value.trim() : `${before}, ${value.trim()}`);
+    const again = before === value.trim() && key !== "content-security-policy";
+    got.set(key, before === undefined || again ? value.trim() : `${before}, ${value.trim()}`);
   }
   return COMPARED.every((name) => got.get(name) === wanted.get(name)) && ![...got.keys()].some((name) => CARRIES_CODE.has(name));
 }

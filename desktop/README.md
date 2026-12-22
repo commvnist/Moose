@@ -104,20 +104,29 @@ started is used only after the app was quit and opened again.
 
 Someone who uses Moose in a browser runs the code their server sends them.
 File › Check a Server's Website… compares that code with a release's
-(`src/webcheck.js`): it asks the server for every web file as Chrome does,
-compressed and not, and for the page at each address the app has, and
-compares them, and the headers that keep the page to its own code, with the
-lists the project signed. The newest release is asked for at `github.com`,
-then up to 10 before it. The keys that may sign are packed in the app
-(`deploy/release-signers`). Nothing the server sends is run.
+(`src/webcheck.js`): it asks the server for the page at each address the app
+has and for every web file, compressed and not, and compares them, and the
+headers that keep the page to its own code, with the lists the project
+signed. The newest release is asked for at `github.com`, then up to 10 before
+it. The keys that may sign are packed in the app (`deploy/release-signers`).
+What the server sends comes to the app's main process alone: no page gets it,
+and nothing of it is run. For a private server, give its link with the door.
 
-It shows what the server sent to this computer, just now. A server can send
-something else to someone else, or later, and one that looks closely can tell
-this check from a visitor. A service that stands between the
-server and its visitors and rewrites pages shows as a change. A server older
-than 0.10.0, or one its owner built, can't be told from a changed one, and
-the app says so. The server sees your IP address, as when you open its
-website; `github.com` isn't told which server you check.
+It asks as Chrome does for a first visit, header for header
+(`src/visitor.js`; a test compares it with a page Chromium loads itself).
+A server can still recognise it: it runs nothing, so it never goes on to sign
+in or connect, and it asks for more than a visitor does. So this shows what
+the server sent to this computer, just now. A server can answer the check
+differently, or send something else to someone else, or later.
+
+What differs is said whatever else goes wrong. A page the server answers with
+an error of its own (while it starts, say) is told as that, and an answer that
+breaks off as "couldn't be checked"; a server can cause both on purpose. A
+service that stands between the server and its visitors and rewrites pages
+shows as a change. A server older than 0.10.0, or one its owner built, can't
+be told from a changed one, and the app says so. The server sees your IP
+address, as when you open its website; `github.com` isn't told which server
+you check.
 
 `node scripts/webcheck.mjs` makes the same check from a terminal, against a
 release in a folder.
