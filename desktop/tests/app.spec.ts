@@ -239,7 +239,9 @@ test.describe.serial("the desktop app", () => {
     const bytes = Buffer.alloc(150_000);
     for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 13 + (i >> 9)) & 0xff;
     await owner.page.locator('input[type="file"]').setInputFiles({ name: "minutes.pdf", mimeType: "application/pdf", buffer: bytes });
-    await expect(owner.page.getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    const chips = owner.page.getByRole("list", { name: "Files to send" });
+    await expect(chips.getByRole("listitem")).toHaveCount(1);
+    await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
     await send(owner.page, "minutes attached");
 
     const target = path.join(mkdtempSync(path.join(tmpdir(), "moose-save-")), "picked.pdf");
@@ -311,7 +313,9 @@ test.describe.serial("the desktop app", () => {
     await box.press("Enter");
     const card = log(erin.page).locator(".link-preview", { hasText: "Chapter one notes" });
     await expect(card).toBeVisible({ timeout: 30_000 });
-    await expect(card).toContainText("Club wiki");
+    // The site the link opens, not the name the page gives itself.
+    await expect(card).toContainText("93.184.215.14");
+    await expect(card).not.toContainText("Club wiki");
     expect(await erin.app.evaluate(() => (globalThis as unknown as { fetched: string[] }).fetched)).toEqual([]);
   });
 
