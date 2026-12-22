@@ -7076,6 +7076,8 @@ test("a device given an older copy of a saved list puts the newer one back, and 
       .poll(async () => ((await keptAccount(phone)).blocked as { name: string }[]).map((b) => b.name).sort(), { timeout: 30_000 })
       .toEqual(["Mallory", "Trudy"]);
     await expect(await devices(phone)).toHaveCount(2);
+    await expect(phone.getByText(/^Your saved lists last changed today at /)).toBeVisible();
+    await screen(phone, "62-lists-changed");
   } finally {
     await end();
   }

@@ -5,7 +5,7 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
-import { date, time } from "./dates";
+import { date, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
@@ -547,6 +547,9 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
         </>
       )}
       {error && <Notice kind="error">{error}</Notice>}
+      {home.listsChangedAt !== null && (
+        <p className="muted">{sentence(`Your saved lists last changed ${when(home.listsChangedAt / 1000)}`)}</p>
+      )}
       <Setting name="Link a device" about='On the new device, open this site and choose "Use a signed-in device".'>
         <button type="button" aria-label="Link a device…" onClick={() => setLinking(true)}>
           Link…

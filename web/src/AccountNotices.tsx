@@ -3,16 +3,12 @@
 // done it.
 
 import { useState } from "react";
-import { clock, full, sameDay, time } from "./dates";
+import { full, sentence, when } from "./dates";
 import type { AccountChange } from "./protocol";
 import { client } from "./session";
 import { ChangeKeys, openSettings } from "./Settings";
 import { say } from "./ui/Notice";
 
-/// A time may end in a stop of its own ("7:02 a.m.").
-const sentence = (text: string) => (text.endsWith(".") ? text : `${text}.`);
-
-const when = (at: number) => (sameDay(at, Date.now() / 1000) ? `today at ${clock(at)}` : `on ${time(at)}`);
 const seen = (ids: number[]) =>
   client.request({ op: "noticesSeen", ids }).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
 
