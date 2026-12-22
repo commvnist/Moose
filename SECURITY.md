@@ -27,6 +27,5 @@ self-hosted server gets a fix by building `main` again and updating to it
 building it again. How releases will be signed is in
 [docs/releases.md](docs/releases.md).
 
-The project's own review of its security, with the
-issues it knows of and has not fixed, is in
-[docs/security](docs/security/).
+The project has reviewed its own security. Fixes are listed under
+Security in [CHANGELOG.md](CHANGELOG.md); some findings are still open.

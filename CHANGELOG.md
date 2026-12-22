@@ -1729,17 +1729,17 @@ as they are.
 
 ### Security
 
-- **An internal security audit** (docs/security/2026-12-internal-audit.md)
-  and its fixes: servers now limit what a visitor can send before signing
-  in and how many connections one network or site holds; wrong passwords,
-  key-package claims, strangers' inbox messages and relayed bodies are
-  limited per network; a session ends 90 days after it began; servers
-  check a failover notice's premises, bound copied message ids and logs,
-  and read a large relayed body only once the server its header names is
-  known, one at a time per network (the relaying server's signature is
-  still checked with the body). The app shows a
-  message only in the channel its sealed envelope names, takes no history
-  from a removed device, and refuses malformed key material.
+- **An internal security audit** and its fixes: servers now limit what a
+  visitor can send before signing in and how many connections one
+  network or site holds; wrong passwords, key-package claims, strangers'
+  inbox messages and relayed bodies are limited per network; a session
+  ends 90 days after it began; servers check a failover notice's
+  premises, bound copied message ids and logs, and read a large relayed
+  body only once the server its header names is known, one at a time per
+  network (the relaying server's signature is still checked with the
+  body). The app shows a message only in the channel its sealed envelope
+  names, takes no history from a removed device, and refuses malformed
+  key material.
 - **Invites carry a proof** instead of the raw code (readers first): this
   release reads the new form; apps write it from a later release, so older
   apps keep joining.
