@@ -45,7 +45,7 @@ async function launch(home: string, env: Record<string, string> = {}, basic = fa
 
 /// Opens an app page of `origin` from the setup page.
 async function enter(page: Page, origin = ORIGIN) {
-  await page.getByLabel("Invite or setup link").fill(`${origin}/invite#nothing`);
+  await page.getByLabel("Invite, server or setup link").fill(`${origin}/invite#nothing`);
   await page.getByRole("button", { name: "Continue" }).click();
   await page.waitForURL(`${origin}/**`);
 }

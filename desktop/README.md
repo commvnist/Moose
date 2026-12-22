@@ -16,7 +16,8 @@ server (docs/adr/0001-technology-stack.md). That holds for a release's app
 (below), and for one you built from source or got from someone you trust to
 have done so.
 
-On first start the app asks for an invite link or a server's setup link.
+On first start the app asks for an invite link, a private server's link or a
+server's setup link.
 Once a link has done its job, the app remembers that server and opens it on
 the next start. File › Open Invite Link… (Ctrl+O, ⌘O) opens another link,
 and File lists every server the app holds an account on, to switch between
@@ -24,10 +25,16 @@ them. Web links open in the browser.
 
 Links of the form `moose://chat.example/invite#…` (or `…/claim#…`)
 open the app at that invite or setup link: the app registers the scheme
-with the system when installed, and takes only invite and setup links
-that way
+with the system when installed, and takes only invite and setup links and
+a private server's own that way
 (`src/setup/routes.js` `linkFromAppLink`). Over a page of the app, such
 as a call, it asks before leaving it.
+
+A private server's links have its door, 32 characters, first in the path:
+`https://chat.example/<door>/`, `…/<door>/invite#…`, `…/<door>/claim#…`. The
+app opens these at the page's own address with the door at the end of the
+part after the `#` (`pageOf`), so no request for the page holds it, and logs
+name a link's server alone.
 
 On Windows, closing the window keeps the app running in the tray, so a
 call goes on and notifications still come; the tray's menu opens the app,

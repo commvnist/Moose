@@ -15,14 +15,16 @@ with the phone and a USB cable can read the app's data from.
 API, other servers and the WebSocket go to the network unchanged. Web links open in the browser.
 
 On first start the app shows a setup page (shared with the desktop app):
-paste an invite link or your server's setup link, or share an invite
-link to Moose from another app. A `moose://chat.example/invite#…`
+paste an invite link, a private server's link or your server's setup link, or
+share one to Moose from another app. A `moose://chat.example/invite#…`
 (or `…/claim#…`) link from a browser or another app opens the app at
 that link too
 (`Routes.linkFromAppLink`); over a page of the app, such as a call, it
 asks before leaving it, as it does for an invite link in a message. Once a link has done its job, the app opens that
 server at each start. Long-press the app icon for "Servers and invites"
 to open another link or switch to another server you have an account on.
+A private server's link has its door first in the path; the app opens it at the
+page's own address, as the desktop app does (desktop/README.md).
 
 The app signs in with a password (OPAQUE: the server never learns it).
 Passkeys in an Android app need each server to publish a Digital Asset

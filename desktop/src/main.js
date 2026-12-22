@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 import { APP } from "./name.js";
 import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
-import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
+import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, mayNavigate, pageOf } from "./setup/routes.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
@@ -411,21 +411,47 @@ function openCheck() {
   window.loadURL("moose-app://check/index.html").catch((error) => console.error(`couldn't open the website check: ${error}`));
 }
 
+// Electron warns of a page that didn't load by its whole address, which on
+// Linux ends in the system's log. `guard` tells of it instead.
+process.removeAllListeners("warning");
+process.on("warning", (warning) => {
+  if (!warning.message.includes("Failed to load URL")) console.warn(`${warning.name}: ${warning.message}`);
+});
+
+/// A page left for another before it loaded.
+const ABORTED = -3;
+
+/// Loads `url`. What goes wrong is told by `guard`.
+function load(/** @type {Electron.WebContents} */ contents, /** @type {string} */ url) {
+  contents.loadURL(url).catch(() => {});
+}
+
 function guard(/** @type {Electron.WebContents} */ contents) {
   contents.setWindowOpenHandler(({ url }) => {
     openOutside(url);
     return { action: "deny" };
   });
   contents.on("will-attach-webview", (event) => event.preventDefault());
+  // A link holds secrets, so only its server is named.
+  contents.on("did-fail-load", (_event, code, reason, href, isMainFrame) => {
+    if (isMainFrame && code !== ABORTED) console.error(`couldn't open a page of ${URL.parse(href)?.host}: ${reason || code}`);
+  });
   const check = (/** @type {Electron.Event<Electron.WebContentsWillNavigateEventParams>} */ event, outside = true) => {
-    let allowed = false;
+    /** @type {URL | null} */
+    let to = null;
     try {
-      allowed = mayNavigate(new URL(contents.getURL()), new URL(event.url));
+      const page = pageOf(new URL(event.url));
+      if (mayNavigate(new URL(contents.getURL()), page)) to = page;
     } catch {
-      allowed = false;
+      to = null;
     }
-    if (allowed) {
-      appOrigins.add(new URL(event.url).origin);
+    if (to) {
+      appOrigins.add(to.origin);
+      // Behind a door: opened at the page's own address, never asked of the server.
+      if (to.href !== new URL(event.url).href) {
+        event.preventDefault();
+        load(contents, to.href);
+      }
     } else {
       event.preventDefault();
       if (outside) openOutside(event.url);
@@ -436,7 +462,7 @@ function guard(/** @type {Electron.WebContents} */ contents) {
   contents.on("did-navigate-in-page", (_event, href) => {
     const url = new URL(href);
     // The app moves to "/" once a link has done its job (App.tsx `forgetLink`).
-    if (isAppPage(url) && url.pathname === "/") rememberServer(url.origin);
+    if (isAppRoot(url)) rememberServer(url.origin);
   });
 }
 
@@ -715,7 +741,7 @@ function settingItems() {
   ];
 }
 
-/// The invite or setup link among a launch's arguments (a moose:// link
+/// The link (setup/routes.js `linkToOpen`) among a launch's arguments (a moose:// link
 /// the system passes on Windows and Linux), or null.
 function linkIn(/** @type {readonly string[]} */ argv) {
   for (const arg of argv) {
@@ -776,9 +802,9 @@ if (!app.requestSingleInstanceLock()) {
     // below), so the tray doesn't hold the session open.
     win.on("session-end", () => (quitting = true));
     win.on("closed", () => (win = null));
-    win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`));
+    load(win.webContents, url);
   };
-  show = (url) => (win ? win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`)) : open(url));
+  show = (url) => (win ? load(win.webContents, url) : open(url));
   const start = () => (servers.length ? `${servers[0]}/` : SETUP_URL);
   reveal = () => {
     if (!win) return open(start());
@@ -831,7 +857,7 @@ if (!app.requestSingleInstanceLock()) {
       .catch((error) => console.error(`couldn't tell of version ${version}: ${error}`));
   };
 
-  /// Opens an invite or setup link the system handed the app. Over a
+  /// Opens a link the system handed the app. Over a
   /// page of the app (a call, say), only once the person agrees.
   const openLink = async (/** @type {URL} */ link) => {
     let onApp = false;

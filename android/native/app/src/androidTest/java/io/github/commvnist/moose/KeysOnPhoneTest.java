@@ -116,6 +116,24 @@ public class KeysOnPhoneTest {
         }
     }
 
+    /** On a server that is new to the view, and then on one it knows. */
+    @Test
+    public void aLinkWithADoorOpensAtThePagesOwnAddress() throws Exception {
+        String door = "0123456789abcdef0123456789abcdef";
+        Intent servers = new Intent(MainActivity.ACTION_SERVERS, null, context, MainActivity.class);
+        try (ActivityScenario<MainActivity> app = ActivityScenario.launch(servers)) {
+            at(app, Routes.SETUP_ORIGIN + "/");
+            String origin = "https://d" + System.nanoTime() + ".example";
+            run(app, "location.assign('" + origin + "/" + door + "/invite#nothing')");
+            at(app, origin + "/invite");
+            assertEquals("\"#nothing!" + door + "\"", run(app, "location.hash"));
+            run(app, "location.assign('" + origin + "/" + door + "/claim#nothing')");
+            at(app, origin + "/claim");
+            assertEquals("\"#nothing!" + door + "\"", run(app, "location.hash"));
+            app.onActivity(a -> assertFalse(new Servers(a).list().contains(origin)));
+        }
+    }
+
     /** What `script` gives in the page, as JSON. */
     private static String run(ActivityScenario<MainActivity> app, String script) throws InterruptedException {
         ArrayBlockingQueue<String> answer = new ArrayBlockingQueue<>(1);

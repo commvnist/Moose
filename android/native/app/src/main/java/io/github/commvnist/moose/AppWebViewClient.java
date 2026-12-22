@@ -132,13 +132,15 @@ final class AppWebViewClient extends BridgeWebViewClient {
 
     @Override
     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-        String to = request.getUrl().toString();
+        String asked = request.getUrl().toString();
+        // Behind a door: opened at the page's own address, never asked of the server.
+        String to = Routes.pageOf(asked);
         if (request.isForMainFrame() && Routes.mayNavigate(view.getUrl(), to, servers.list())) {
             if (Routes.asksFirst(view.getUrl(), to)) {
                 askToLeave(context, to, () -> open(view, to));
                 return true;
             }
-            if (appOrigins.contains(Routes.appOrigin(to))) return false;
+            if (to.equals(asked) && appOrigins.contains(Routes.appOrigin(to))) return false;
             // Not left to the view, which is already on its way there.
             view.post(() -> open(view, to));
             return true;
