@@ -212,7 +212,7 @@ async fn signed_form(pool: &PgPool, document: &Document) -> Result<Option<Signed
     while let Some(entry) = entries.try_next().await? {
         let carried = Signed::decode(entry.as_slice())
             .ok()
-            .and_then(|s| pb::CommunityEntry::decode(s.body.as_slice()).ok())
+            .and_then(|s| moose_core::community::decode_entry(&s.body))
             .and_then(|e| match e.change {
                 Some(Change::UpdateIdentity(u)) => u.document,
                 Some(Change::Join(j)) => j.identity_document,

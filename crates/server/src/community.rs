@@ -423,9 +423,9 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
 /// Whether a stored entry is a `TakeOver`, or carries one from the losing
 /// side of a split: a release from before it refuses both.
 fn holds_take_over(entry: &Signed) -> bool {
-    match pb::CommunityEntry::decode(entry.body.as_slice()).map(|e| e.change) {
-        Ok(Some(Change::TakeOver(_))) => true,
-        Ok(Some(Change::LostBranch(lost))) => lost.entries.iter().any(holds_take_over),
+    match community::decode_entry(&entry.body).and_then(|e| e.change) {
+        Some(Change::TakeOver(_)) => true,
+        Some(Change::LostBranch(lost)) => lost.entries.iter().any(holds_take_over),
         _ => false,
     }
 }
@@ -3397,6 +3397,32 @@ fn vouches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field added since 0.9.2 that doesn't decode hides nothing.
+    #[test]
+    fn a_take_over_is_told_by_what_every_release_reads() {
+        // Field 90, a message, as a number.
+        const MALFORMED: [u8; 3] = [0xd0, 0x05, 7];
+        let entry = |change| {
+            let entry = pb::CommunityEntry {
+                change: Some(change),
+                ..Default::default()
+            };
+            Signed {
+                body: [entry.encode_to_vec(), MALFORMED.to_vec()].concat(),
+                signature: vec![],
+            }
+        };
+        let taken = entry(Change::TakeOver(Default::default()));
+        assert!(pb::CommunityEntry::decode(taken.body.as_slice()).is_err());
+        assert!(holds_take_over(&taken));
+        assert!(holds_take_over(&entry(Change::LostBranch(
+            pb::LostBranch {
+                entries: vec![taken],
+            }
+        ))));
+        assert!(!holds_take_over(&entry(Change::Leave(Default::default()))));
+    }
 
     #[test]
     fn a_prefix_is_the_ipv4_address_or_the_ipv6_slash_64() {

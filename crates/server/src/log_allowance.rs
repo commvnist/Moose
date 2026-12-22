@@ -32,7 +32,7 @@
 
 use std::collections::HashMap;
 
-use moose_core::community::{Community, EVERYONE, Effect, Member, Subject};
+use moose_core::community::{Community, EVERYONE, Effect, Member, Subject, decode_entry};
 use moose_core::identity::verify_document;
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
@@ -534,7 +534,7 @@ impl LogAllowance {
         now: u64,
     ) {
         let bytes = signed.encoded_len();
-        let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
+        let Some(entry) = decode_entry(&signed.body) else {
             return;
         };
         let Ok(signer) = PublicKey::from_bytes(&entry.author) else {
@@ -561,7 +561,7 @@ impl LogAllowance {
         if ago < TOGETHER.seconds as u64 {
             self.count(state, signed, None, stored_at.min(now));
         } else if ago < FIRST_AGAIN_SECONDS
-            && let Ok(entry) = CommunityEntry::decode(signed.body.as_slice())
+            && let Some(entry) = decode_entry(&signed.body)
             && let Ok(signer) = PublicKey::from_bytes(&entry.author)
         {
             self.note_recovery(&Counted::new(state, &entry, signer), stored_at);
@@ -692,6 +692,24 @@ mod tests {
         // Years of entries a move just stored hold no one up.
         assert_eq!(waits(now - 30 * DAY, now, now, true), None);
     }
+
+    /// Nobody writes past what they may by a field that doesn't decode.
+    #[test]
+    fn an_entry_counts_whatever_its_later_fields_hold() {
+        let now = 100 * DAY;
+        let (bob, log, state) = busy(now);
+        let mut last = log.last().unwrap().clone();
+        let entry = CommunityEntry::decode(last.body.as_slice()).unwrap();
+        // Field 90, a message, as a number.
+        last.body.extend([0xd0, 0x05, 7]);
+        let mut allowance = LogAllowance::default();
+        for _ in 0..10_000 {
+            allowance.count(&state, &last, None, now);
+        }
+        let over = allowance.check(&state, &entry, bob.public(), None, 300, now);
+        assert!(over.is_err());
+    }
+
     #[test]
     fn the_first_refusal_of_a_spell_names_who_spent_most() {
         let now = 100 * DAY;

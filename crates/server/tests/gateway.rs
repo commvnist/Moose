@@ -770,6 +770,48 @@ async fn an_append_stored_without_its_acknowledgement_is_picked_up_from_the_tabl
     assert_eq!(owner_client.submit(next).await.unwrap().sequence, 2);
 }
 
+/// A field added since 0.9.2 is skipped there whatever it holds, so an entry
+/// a server took before its update can hold one that doesn't decode.
+#[tokio::test]
+async fn a_log_kept_from_before_the_update_is_read_as_it_was_then() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client.entry(&owner.identity, invite(b"in")).await;
+    owner_client.submit(entry).await.unwrap();
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"in"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+    // Alice removes this device from another of hers.
+    let newest = alice.document(2, vec![alice.device.public()]);
+    let update = Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(newest.clone()),
+    });
+    let mut body = alice_client.entry(&alice.identity, update).await.body;
+    // Field 90, a message, as a number.
+    body.extend([0xd0, 0x05, 7]);
+    let stored = alice.identity.sign(Purpose::CommunityEntry, body);
+    let pool = server.pool.clone();
+    drop((owner_client, alice_client, server));
+    sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES (3, $1, $2)")
+        .bind(moose_core::community::entry_hash(&stored).as_slice())
+        .bind(stored.encode_to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let server = TestServer::start_on(pool).await;
+    let (_, refused) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::DeviceRevoked);
+    assert_eq!(refused.newest_document, Some(newest));
+    let (mut owner_client, _) = Client::login(&server, &owner).await;
+    assert_eq!(owner_client.entries().await.unwrap()[3], stored);
+    let next = owner_client.entry(&owner.identity, invite(b"next")).await;
+    assert_eq!(owner_client.submit(next).await.unwrap().sequence, 4);
+}
+
 #[tokio::test]
 async fn an_entry_whose_commit_landed_unacknowledged_is_accepted_and_announced() {
     let (server, owner, mut owner_client) = founded().await;
