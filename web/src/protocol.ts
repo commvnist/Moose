@@ -394,8 +394,14 @@ export type Request =
   | { op: "signOutHere"; anyway: boolean }
   /// Puts password `next` in place of `current`.
   | { op: "changePassword"; current: string; next: string }
-  /// This device's answer to password changes: they were the person's own.
-  | { op: "passwordChangeSeen"; ids: number[] }
+  /// This device's answer to password changes and sign-ins: they were the
+  /// person's own.
+  | { op: "noticesSeen"; ids: number[] }
+  /// Answers where the account is signed in (`SignedIn[]`), or null where
+  /// its home, of an older version, doesn't say.
+  | { op: "signIns" }
+  /// Ends one that `signIns` answered.
+  | { op: "endSignIn"; id: number }
   /// A device already off the account is to delete what it kept.
   | { op: "eraseOther"; device: string }
   /// The person changed the keys this device heard were changed: it deletes
@@ -1300,6 +1306,27 @@ export const PROFILE_ABOUT_MAX = 600;
 export const PROFILE_PICTURE_MAX = 24 * 1024;
 export const PROFILE_PICTURE_TYPES = ["image/webp", "image/png", "image/jpeg"];
 
+/// Something done to the account, once or more: the last one's time and
+/// device, by the name that device gave itself (empty: none; null: it isn't
+/// on the account's list).
+export interface AccountChange {
+  ids: number[];
+  at: number;
+  device: string | null;
+}
+
+/// Where the account is signed in, as its home says. `device`, where that
+/// sign-in showed that it is this one; else it only `claims` to be one of
+/// the account's devices, or names none that is. Times in seconds.
+export interface SignedIn {
+  id: number;
+  device: string | null;
+  claims: string | null;
+  current: boolean;
+  created: number;
+  used: number;
+}
+
 export interface HomeScreen {
   friends: Friend[];
   requests: FriendRequest[];
@@ -1321,9 +1348,10 @@ export interface HomeScreen {
   /// signed-in device said so, so the person is asked.
   moved: { address: string; host: string; untold: boolean; unsure: boolean } | null;
   /// The password changes another device made that this one hasn't
-  /// answered: the last one's time and device, by the name that device gave
-  /// itself (empty: none; null: it isn't on the account's list).
-  passwordChanged: { ids: number[]; at: number; device: string | null } | null;
+  /// answered.
+  passwordChanged: AccountChange | null;
+  /// The sign-ins since this device's own that it hasn't answered.
+  newSignIns: AccountChange | null;
   /// A change this device heard of and its home has no word of: the person
   /// is asked. `address`, where it moves the account; `removed`, that it
   /// takes this device off the account.

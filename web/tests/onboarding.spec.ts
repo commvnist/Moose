@@ -69,6 +69,12 @@ async function settingsOf(page: Page, section: string): Promise<Locator> {
   return dialog.getByRole("region", { name: section, exact: true });
 }
 
+/// The account's devices in its settings `section` "Devices", without the
+/// sign-ins listed after them.
+function devicesIn(section: Locator): Locator {
+  return section.getByRole("list", { name: "Your devices" }).getByRole("listitem");
+}
+
 /// Closes the settings that `settingsOf` opened.
 async function closeSettings(page: Page) {
   await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Close" }).click();
@@ -2212,9 +2218,9 @@ test.describe.serial("a community from its setup link", () => {
     await rail.getByRole("button", { name: /^Home/ }).click();
     await expect(bea2.getByRole("region", { name: "Your friends" })).toContainText("Erin", { timeout: 30_000 });
     const devices = await settingsOf(bea2, "Devices");
-    await expect(devices.getByRole("listitem")).toHaveCount(3, { timeout: 30_000 });
-    await expect(devices.getByRole("listitem").filter({ hasText: "This device" })).toHaveCount(1);
-    await expect(devices.getByRole("listitem").first()).not.toContainText("This device");
+    await expect(devicesIn(devices)).toHaveCount(3, { timeout: 30_000 });
+    await expect(devicesIn(devices).filter({ hasText: "This device" })).toHaveCount(1);
+    await expect(devicesIn(devices).first()).not.toContainText("This device");
     await closeSettings(bea2);
     await bea2.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Erin/ }).click({ timeout: 30_000 });
     const chat = bea2.getByRole("log", { name: "Messages in Erin" });
@@ -2233,8 +2239,8 @@ test.describe.serial("a community from its setup link", () => {
     // Her first browser learns of the new devices without a reload.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     const first = await settingsOf(bea, "Devices");
-    await expect(first.getByRole("listitem")).toHaveCount(3, { timeout: 30_000 });
-    await expect(first.getByRole("listitem").first()).toContainText("This device");
+    await expect(devicesIn(first)).toHaveCount(3, { timeout: 30_000 });
+    await expect(devicesIn(first).first()).toContainText("This device");
     await closeSettings(bea);
     await laptop.close();
 
@@ -2288,7 +2294,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect.poll(() => keptMessages(phone)).toBeGreaterThan(0);
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     const devices = await settingsOf(bea, "Devices");
-    await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
+    await expect(devicesIn(devices)).toHaveCount(5, { timeout: 30_000 });
     const sql = (db: string, query: string) => execFileSync("psql", [databaseUrl(db), "-tAc", query]).toString().trim();
     const beaKey = sql(
       `${DB}_b`,
@@ -2304,9 +2310,9 @@ test.describe.serial("a community from its setup link", () => {
       (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
     });
     for (let i = 0; i < 2; i++) {
-      await devices.getByRole("listitem").last().getByRole("button", { name: /^Remove/ }).click();
+      await devicesIn(devices).last().getByRole("button", { name: /^Remove/ }).click();
       await agree(bea);
-      await expect(devices.getByRole("listitem")).toHaveCount(4 - i, { timeout: 30_000 });
+      await expect(devicesIn(devices)).toHaveCount(4 - i, { timeout: 30_000 });
     }
     expect(Number(version(`${DB}_b`))).toBe(before + 2);
     await closeSettings(bea);
@@ -2354,7 +2360,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(tablet).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await settingsOf(bea, "Devices");
-    await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await expect(devicesIn(devices)).toHaveCount(4, { timeout: 30_000 });
     await closeSettings(bea);
     await dialogGone(bea);
     await phoneContext.close();
@@ -2380,7 +2386,7 @@ test.describe.serial("a community from its setup link", () => {
     // Bea pastes it on her first browser; three wrong codes end the link
     // with nothing sent, and the new device stays signed out.
     const devices = await settingsOf(bea, "Devices");
-    await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await expect(devicesIn(devices)).toHaveCount(4, { timeout: 30_000 });
     await devices.getByRole("button", { name: "Link a device…" }).click();
     let dialog = bea.getByRole("dialog", { name: "Link a device" });
     // A link to sign in at another server than her home is refused.
@@ -2405,7 +2411,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByLabel("Code shown on the new device")).toHaveCount(0);
     await dialog.getByRole("button", { name: "Close" }).click();
     await expect(fresh.getByRole("status").filter({ hasText: "Waiting for your other device…" })).toBeVisible();
-    await expect(devices.getByRole("listitem")).toHaveCount(4);
+    await expect(devicesIn(devices)).toHaveCount(4);
 
     // A new link, opened on her first browser as a scanned QR code would
     // open it: the right code signs the new device in.
@@ -2452,10 +2458,10 @@ test.describe.serial("a community from its setup link", () => {
     await bea.reload();
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await settingsOf(bea, "Devices");
-    await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
-    await devices.getByRole("listitem").last().getByRole("button", { name: /^Remove/ }).click();
+    await expect(devicesIn(devices)).toHaveCount(5, { timeout: 30_000 });
+    await devicesIn(devices).last().getByRole("button", { name: /^Remove/ }).click();
     await agree(bea);
-    await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await expect(devicesIn(devices)).toHaveCount(4, { timeout: 30_000 });
     await closeSettings(bea);
     await fresh.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(fresh.getByRole("alert")).toContainText("That sign-in has ended.", { timeout: 30_000 });
@@ -2493,7 +2499,7 @@ test.describe.serial("a community from its setup link", () => {
     await screen(fresh, "14-linked-device");
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await settingsOf(bea, "Devices");
-    await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
+    await expect(devicesIn(devices)).toHaveCount(5, { timeout: 30_000 });
     await closeSettings(bea);
     await context.close();
   });
@@ -2925,8 +2931,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(bea.getByText("Your keys were changed.")).toBeVisible();
     await closeSettings(bea);
     const devices = await settingsOf(bea, "Devices");
-    await expect(devices.getByRole("listitem")).toHaveCount(1);
-    await expect(devices.getByRole("listitem")).toContainText("This device");
+    await expect(devicesIn(devices)).toHaveCount(1);
+    await expect(devicesIn(devices)).toContainText("This device");
     await screen(bea, "18-keys-changed");
     await closeSettings(bea);
 
@@ -3038,7 +3044,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(tablet).getByText("first stone")).toBeVisible({ timeout: 60_000 });
     await home(bea);
     await settingsOf(bea, "Devices");
-    await expect(devices.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await expect(devicesIn(devices)).toHaveCount(2, { timeout: 30_000 });
     await closeSettings(bea);
     await dialogGone(bea);
     await phoneContext.close();
@@ -3302,7 +3308,7 @@ test.describe.serial("a community from its setup link", () => {
       await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(laptop.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
       const devices = await settingsOf(laptop, "Devices");
-      await expect(devices.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      await expect(devicesIn(devices)).toHaveCount(2, { timeout: 30_000 });
       await laptop.close();
 
       // Her home goes down and she moves it to the first server.
@@ -3334,12 +3340,12 @@ test.describe.serial("a community from its setup link", () => {
       await expect(await settingsOf(laptop, "Account")).toContainText("eve@e.localhost");
       await closeSettings(laptop);
       const left = await settingsOf(laptop, "Devices");
-      await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      await expect(devicesIn(left)).toHaveCount(2, { timeout: 30_000 });
       await left.getByRole("button", { name: /^Remove/ }).click();
       await agree(laptop);
       // The browser was on the account before the laptop, so it's only
       // signed out, and stays shown as that.
-      const listed = left.getByRole("listitem").filter({ hasNotText: "Signed out." });
+      const listed = devicesIn(left).filter({ hasNotText: "Signed out." });
       await expect(listed).toHaveCount(1, { timeout: 30_000 });
       await expect.poll(() => document(atE), { timeout: 30_000 }).toContain("eve@e.localhost");
       const removal = await served(atE);
@@ -3383,7 +3389,7 @@ test.describe.serial("a community from its setup link", () => {
       // The page at the new home takes it too, and her new home serves it.
       const here = await context.newPage();
       await here.goto(ORIGIN);
-      await expect((await settingsOf(here, "Devices")).getByRole("listitem")).toHaveCount(2, {
+      await expect(devicesIn(await settingsOf(here, "Devices"))).toHaveCount(2, {
         timeout: 60_000,
       });
       await here.reload();
@@ -3462,7 +3468,7 @@ test.describe.serial("a community from its setup link", () => {
       // Her page knows of the laptop before it goes off, as a move starts
       // from the newest document.
       await friendsOf(uma);
-      await expect((await settingsOf(uma, "Devices")).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      await expect(devicesIn(await settingsOf(uma, "Devices"))).toHaveCount(2, { timeout: 30_000 });
       await closeSettings(uma);
       await laptop.close();
 
@@ -6010,7 +6016,7 @@ async function startedMove(
     await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
 
-    await expect((await settingsOf(page, "Devices")).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await expect(devicesIn(await settingsOf(page, "Devices"))).toHaveCount(2, { timeout: 30_000 });
     await closeSettings(page);
     if (ended) execFileSync("psql", [databaseUrl(x.db), "-qc", "UPDATE account_sessions SET expires_at = now() - interval '1 minute'"]);
     await (await settingsOf(page, "Account")).getByRole("button", { name: "Move home…" }).click();
@@ -6179,7 +6185,7 @@ test("a refused move stays refused when this device changed the account meanwhil
     await devices.getByRole("button", { name: /^Remove/ }).click();
     await agree(laptop);
     // The one it signed out was on the account before it.
-    await expect(devices.getByRole("listitem").filter({ hasText: "Signed out." })).toHaveCount(1, { timeout: 30_000 });
+    await expect(devicesIn(devices).filter({ hasText: "Signed out." })).toHaveCount(1, { timeout: 30_000 });
     await closeSettings(laptop);
 
     await laptop.unroute(ENGINE_WORKER);
@@ -6256,7 +6262,7 @@ test("a removal no signed-in device made deletes nothing, and refusing it brings
     await laptop.getByRole("button", { name: "Keep it here" }).click();
     await laptop.getByRole("dialog", { name: "Your account stays" }).getByRole("button", { name: "Later" }).click({ timeout: 30_000 });
     await expect(asked).toHaveCount(0);
-    await expect((await settingsOf(laptop, "Devices")).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await expect(devicesIn(await settingsOf(laptop, "Devices"))).toHaveCount(2, { timeout: 30_000 });
     await closeSettings(laptop);
     await expect(laptop.locator("footer.me")).toContainText("Quinn");
     await expect(laptop.locator("footer.me")).toContainText(here);
@@ -6269,7 +6275,7 @@ test("a removal no signed-in device made deletes nothing, and refusing it brings
     await page.close();
     await moving.getByRole("button", { name: "Move here" }).click();
     await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
-    const theirs = (await settingsOf(moving, "Devices")).getByRole("listitem");
+    const theirs = devicesIn(await settingsOf(moving, "Devices"));
     for (let left = await theirs.count(); left > 1; left--) {
       await theirs.filter({ hasNotText: "This device" }).first().getByRole("button", { name: /^Remove/ }).click();
       await agree(moving);
@@ -6290,7 +6296,7 @@ test("a removal no signed-in device made deletes nothing, and refusing it brings
     execFileSync("psql", [db, "-qc", "CREATE TABLE signed_in AS SELECT * FROM account_sessions"]);
     const home = await page.context().newPage();
     await home.goto(address);
-    const devices = (await settingsOf(home, "Devices")).getByRole("listitem");
+    const devices = devicesIn(await settingsOf(home, "Devices"));
     // Its app hears only afterwards who removed the laptop, and shows it as
     // signed out until it is back.
     let removed = false;
@@ -6433,7 +6439,7 @@ async function oneHome(browser: Browser, port: number, name: string) {
     // The page's devices, in its settings, opened anew.
     const devices = async (p: Page) => {
       if (await p.getByRole("dialog", { name: "Settings", exact: true }).isVisible()) await closeSettings(p);
-      return (await settingsOf(p, "Devices")).getByRole("listitem");
+      return devicesIn(await settingsOf(p, "Devices"));
     };
     const keys = async (p: Page) => JSON.parse((await keptAccount(p)).identity as string) as { identitySeed: string; deviceSeed: string };
     return { page, origin, here, signIn, sql, document, store, devices, keys, end };
@@ -6633,6 +6639,35 @@ test("a device added later signs an earlier one out, and says that it keeps its 
     await laptop.reload();
     await expect(laptop.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
     await expect(log(laptop).getByText("from the laptop")).toBeVisible();
+  } finally {
+    await end();
+  }
+});
+
+test("a sign-in is told on the account's other devices, and one of no known device is ended there", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page: laptop, signIn, sql, end } = await oneHome(browser, 93, "qs");
+  try {
+    const phone = await signIn();
+    const told = laptop.getByRole("region", { name: "New sign-in" });
+    await expect(told).toContainText("signed in to on another device today", { timeout: 30_000 });
+    await expect(phone.getByRole("region", { name: "New sign-in" })).toHaveCount(0);
+    // As of someone who only knows the password, with an app of their own
+    // that names no device.
+    await expect.poll(() => sql("SELECT count(*) FROM account_sessions WHERE proved_device IS NOT NULL")).toBe("2");
+    sql(
+      "UPDATE account_sessions SET device_key = NULL, proved_device = NULL WHERE id = (SELECT max(id) FROM account_sessions)",
+    );
+    await told.getByRole("button", { name: "Devices…" }).click();
+    const others = laptop.getByRole("list", { name: "Other sign-ins" });
+    await expect(others.getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
+    await expect(others).toContainText("Unknown device");
+    await others.getByRole("button", { name: /^End the sign-in/ }).click();
+    await expect(others).toHaveCount(0, { timeout: 30_000 });
+    expect(sql("SELECT count(*) FROM account_sessions")).toBe("1");
+    await closeSettings(laptop);
+    await told.getByRole("button", { name: "It was me" }).click();
+    await expect(told).toHaveCount(0);
   } finally {
     await end();
   }

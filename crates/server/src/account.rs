@@ -1518,7 +1518,8 @@ async fn account_document(
 pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
     let name: Option<String> = sqlx::query_scalar(
         "UPDATE account_sessions
-         SET expires_at = LEAST(now() + make_interval(days => $2),
+         SET used_at = now(),
+             expires_at = LEAST(now() + make_interval(days => $2),
                                 created_at + make_interval(days => $3))
          WHERE token_hash = $1 AND expires_at > now()
            AND created_at > now() - make_interval(days => $3)
@@ -1586,6 +1587,11 @@ pub(crate) fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(Failure::not_signed_in)?;
+    token_hash(token)
+}
+
+/// What the store keeps of a session's token.
+fn token_hash(token: &str) -> Result<Vec<u8>, Failure> {
     let token = B64.decode(token).map_err(|_| Failure::not_signed_in())?;
     Ok(Sha256::digest(&token).to_vec())
 }
@@ -1795,7 +1801,10 @@ pub async fn passkey_login_finish(
             .await?;
     }
     let token = new_session(&mut tx, &name, device).await?;
+    let session = token_hash(&token)?;
+    note_sign_in(&mut tx, &name, &session, device).await?;
     tx.commit().await?;
+    tell_sign_in(&app, &name, &session).await;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -1982,7 +1991,10 @@ async fn password_finish(
         _ => return Err(Failure::sign_in_failed()),
     }
     let token = new_session(&mut tx, name, device).await?;
+    let session = token_hash(&token)?;
+    note_sign_in(&mut tx, name, &session, device).await?;
     tx.commit().await?;
+    tell_sign_in(app, name, &session).await;
     Ok(Json(SessionBody {
         token,
         name: name.to_owned(),
@@ -2095,14 +2107,16 @@ pub async fn password_change_finish(
 
 // -- Notices ---------------------------------------------------------------
 
-/// Notices one answer lists, the newest first.
+/// Notices of one kind that one answer lists, the newest first, and
+/// sign-ins kept: so many sign-ins never hide a changed password.
 const NOTICES_LISTED: i64 = 20;
 
 /// Something done to the account that its other sessions are told of.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AccountNotice {
     pub id: i64,
-    /// `password`: it was changed.
+    /// `password`: it was changed. `sign-in`: someone signed in, or a
+    /// device was linked. An app leaves out a kind it doesn't know.
     pub kind: String,
     /// The device that did it, as its sign-in named itself: a claim, which
     /// nothing proved.
@@ -2156,6 +2170,58 @@ async fn note_password_change(
     Ok(())
 }
 
+/// Tells the sessions `name` has now that `device` signed in, or was
+/// linked, as `session` had it done. That one isn't told, nor is a later
+/// one, whose person would be told of what was there before.
+async fn note_sign_in(
+    tx: &mut sqlx::PgConnection,
+    name: &str,
+    session: &[u8],
+    device: Option<PublicKey>,
+) -> Result<(), Failure> {
+    sqlx::query(
+        "INSERT INTO account_notices (name, kind, session, device_key)
+         VALUES ($1, 'sign-in', $2, $3)",
+    )
+    .bind(name)
+    .bind(session)
+    .bind(device.map(|d| d.to_vec()))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM account_notices WHERE id IN (
+             SELECT id FROM account_notices WHERE name = $1 AND kind = 'sign-in'
+             ORDER BY id DESC OFFSET $2)",
+    )
+    .bind(name)
+    .bind(NOTICES_LISTED)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Has the account's other devices read its notices again: those connected
+/// now, and those closed through a notification.
+async fn tell_sign_in(app: &App, name: &str, session: &[u8]) {
+    let identity: Result<Option<Vec<u8>>, _> =
+        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+            .bind(name)
+            .fetch_optional(&app.pool)
+            .await;
+    match identity {
+        Ok(identity) => {
+            if let Some(identity) = identity.and_then(|k| PublicKey::from_bytes(&k).ok()) {
+                account_changed(app, identity);
+            }
+        }
+        // Signed in all the same; the others read it when they next look.
+        Err(e) => tracing::warn!(error = %e, "reading whom to tell of a sign-in failed"),
+    }
+    app.push
+        .wake_account_but(&app.pool, name, crate::push::Kind::SignIn, session)
+        .await;
+}
+
 /// `GET /v1/account/notices`: what this session has yet to answer.
 pub async fn notices(
     State(app): State<Arc<App>>,
@@ -2163,12 +2229,15 @@ pub async fn notices(
 ) -> Result<Json<AccountNotices>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let rows: Vec<(i64, String, Option<Vec<u8>>, i64)> = sqlx::query_as(
-        "SELECT n.id, n.kind, n.device_key, extract(epoch FROM n.at)::bigint
-         FROM account_notices n
-         WHERE n.name = $1 AND n.session <> $2 AND n.at > now() - make_interval(days => $3)
-           AND NOT EXISTS (SELECT 1 FROM account_notices_seen s
-                           WHERE s.notice = n.id AND s.session = $2)
-         ORDER BY n.id DESC LIMIT $4",
+        "SELECT id, kind, device_key, at FROM (
+             SELECT n.id, n.kind, n.device_key, extract(epoch FROM n.at)::bigint AS at,
+                    row_number() OVER (PARTITION BY n.kind ORDER BY n.id DESC) AS nth
+             FROM account_notices n JOIN account_sessions own ON own.token_hash = $2
+             WHERE n.name = $1 AND n.session <> $2 AND n.at > now() - make_interval(days => $3)
+               AND (n.kind <> 'sign-in' OR n.at > own.created_at)
+               AND NOT EXISTS (SELECT 1 FROM account_notices_seen s
+                               WHERE s.notice = n.id AND s.session = $2)) unanswered
+         WHERE nth <= $4 ORDER BY id DESC",
     )
     .bind(&name)
     .bind(bearer_hash(&headers)?)
@@ -2197,7 +2266,7 @@ pub async fn notices_seen(
     Json(body): Json<NoticesSeen>,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    if body.ids.len() > NOTICES_LISTED as usize {
+    if body.ids.len() > 2 * NOTICES_LISTED as usize {
         return Err(Failure::malformed());
     }
     sqlx::query(
@@ -2380,7 +2449,7 @@ pub async fn session_prove(
     headers: HeaderMap,
     Json(body): Json<SessionProof>,
 ) -> Result<StatusCode, Failure> {
-    signed_in(&app.pool, &headers).await?;
+    let name = signed_in(&app.pool, &headers).await?;
     let session = bearer_hash(&headers)?;
     let signature = decode_b64(&body.signature)?;
     let not_shown = || {
@@ -2410,7 +2479,63 @@ pub async fn session_prove(
     if proved.rows_affected() == 0 {
         return Err(not_shown());
     }
+    // A sign-in cut short leaves a session of this device's that never
+    // showed its key and that the device forgot, which would look like
+    // someone else's. Ended, not hidden: it may be theirs. Only the holder
+    // of the device's key ends one so, and none that showed the key, so
+    // someone who learned the password ends or hides nothing of the
+    // person's; what they made is still told (`settle_own_sign_in`).
+    sqlx::query(
+        "DELETE FROM account_sessions
+         WHERE name = $1 AND device_key = $2 AND proved_device IS DISTINCT FROM $2
+           AND id < (SELECT id FROM account_sessions WHERE token_hash = $3)",
+    )
+    .bind(&name)
+    .bind(device.to_vec())
+    .bind(&session)
+    .execute(&app.pool)
+    .await?;
+    settle_own_sign_in(&app, &name, &session, &device).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes back the notice of `session`'s sign-in once it showed the key of a
+/// device that is on the account and has been for as long as a notice is
+/// kept: the person's own, signing in again. A newer one is still told, or
+/// someone who added theirs by a sign-in could sign in until the notice of
+/// the first was pushed out, and take back the rest.
+async fn settle_own_sign_in(
+    app: &App,
+    name: &str,
+    session: &[u8],
+    device: &PublicKey,
+) -> Result<(), Failure> {
+    let mut conn = app.pool.acquire().await?;
+    let Some(document) = account_document(&mut conn, name).await? else {
+        return Ok(());
+    };
+    if !on_account(&mut conn, &document, &device.to_vec()).await? {
+        return Ok(());
+    }
+    let settled = sqlx::query(
+        "DELETE FROM account_notices n USING listed_devices l
+         WHERE n.name = $1 AND n.kind = 'sign-in' AND n.session = $2 AND n.device_key = $3
+           AND l.identity_key = $4 AND l.device_key = $3
+           AND l.listed_at < n.at - make_interval(days => $5)",
+    )
+    .bind(name)
+    .bind(session)
+    .bind(device.to_vec())
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(SESSION_MAX_DAYS)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    drop(conn);
+    if settled > 0 {
+        account_changed(app, document.identity_key);
+    }
+    Ok(())
 }
 
 /// The device of the asking session, where the session showed that it holds
@@ -2716,6 +2841,116 @@ pub async fn devices(
     }))
 }
 
+/// A session of the account, as its person sees it.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct AccountSession {
+    pub id: i64,
+    /// The device its sign-in named, if any: a claim, unless `proved`.
+    pub device_key: Option<String>,
+    /// Whether it showed that it holds that device's key. Apps up to 0.8.0
+    /// never do.
+    pub proved: bool,
+    /// Whether it is the one asking.
+    pub current: bool,
+    /// When it signed in and was last used, in seconds since 1970.
+    pub created: i64,
+    pub used: i64,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct AccountSessions {
+    pub sessions: Vec<AccountSession>,
+}
+
+/// `GET /v1/account/sessions`: the account's live sessions, the last used
+/// first.
+pub async fn sessions(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<AccountSessions>, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    type Row = (i64, Option<Vec<u8>>, bool, bool, i64, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, device_key, coalesce(proved_device = device_key, false), token_hash = $2,
+                extract(epoch FROM created_at)::bigint, extract(epoch FROM used_at)::bigint
+         FROM account_sessions
+         WHERE name = $1 AND expires_at > now()
+           AND created_at > now() - make_interval(days => $3)
+         ORDER BY used_at DESC, id DESC",
+    )
+    .bind(&name)
+    .bind(bearer_hash(&headers)?)
+    .bind(SESSION_MAX_DAYS)
+    .fetch_all(&app.pool)
+    .await?;
+    let sessions = rows
+        .into_iter()
+        .map(
+            |(id, device, proved, current, created, used)| AccountSession {
+                id,
+                device_key: device.map(|d| B64.encode(d)),
+                proved,
+                current,
+                created,
+                used,
+            },
+        )
+        .collect();
+    Ok(Json(AccountSessions { sessions }))
+}
+
+/// `DELETE /v1/account/sessions/{id}`: ends one, as a device says that is on
+/// the account and showed it holds its key. A sign-in that showed the key of
+/// a device listed before the asking one stays: whoever learned the password
+/// can add a device, which so doesn't sign the person's out unseen. Ending
+/// it again changes nothing. It takes no device off the account
+/// (`remove_device`).
+pub async fn session_end(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let Some(asking) = proved_device(&mut tx, &name, &headers).await? else {
+        return Err(not_a_proved_device("end another sign-in"));
+    };
+    let earlier: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM account_sessions s JOIN home_accounts h ON h.name = s.name
+             JOIN listed_devices t ON t.identity_key = h.identity_key
+                 AND t.device_key = s.proved_device
+             JOIN listed_devices a ON a.identity_key = h.identity_key AND a.device_key = $3
+             WHERE s.id = $1 AND s.name = $2 AND t.turn < a.turn)",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(asking)
+    .fetch_one(&mut *tx)
+    .await?;
+    if earlier {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "That device was on your account before this one. Remove it under Devices instead.",
+        ));
+    }
+    let ended: Option<bool> = sqlx::query_scalar(
+        "DELETE FROM account_sessions WHERE id = $1 AND name = $2 RETURNING token_hash = $3",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(bearer_hash(&headers)?)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if ended == Some(true) {
+        return Err(Failure::bad_request("This is the device you're using."));
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Where an account's home is, by its document of this version.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Move {
@@ -3018,7 +3253,10 @@ pub async fn session_for_device(
         ));
     }
     let token = new_session(&mut tx, &name, device).await?;
+    let session = bearer_hash(&headers)?;
+    note_sign_in(&mut tx, &name, &session, device).await?;
     tx.commit().await?;
+    tell_sign_in(&app, &name, &session).await;
     Ok(Json(SessionBody { token, name }))
 }
 

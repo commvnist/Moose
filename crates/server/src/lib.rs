@@ -519,7 +519,11 @@ pub fn router(app: Arc<App>) -> Router {
                 account::MAX_ROTATE_BYTES,
             )),
         )
-        .route("/v1/account/sessions", post(account::session_for_device))
+        .route(
+            "/v1/account/sessions",
+            get(account::sessions).post(account::session_for_device),
+        )
+        .route("/v1/account/sessions/{id}", delete(account::session_end))
         .route("/v1/account/device-lock", put(device_lock::put))
         .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
         .route("/v1/device-lock/open", post(device_lock::open))

@@ -6,6 +6,17 @@ Notable changes to Moose, newest first. Versions follow
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
+## [Unreleased]
+
+### Added
+
+- **See where your account is signed in, and end a sign-in you don't
+  know.** Settings › Devices says when each device was last used, and lists
+  apart from them every sign-in that hasn't shown that it is one of your
+  devices. "End" signs it out.
+- **A new sign-in is told on your other devices** at once, and by a
+  notification where those are on, until each has answered "It was me".
+
 ## [0.8.1] - 2026-12-21
 
 First look under Settings › Devices, and remove any device you don't know:

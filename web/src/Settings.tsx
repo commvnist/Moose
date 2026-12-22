@@ -5,7 +5,7 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
-import { date } from "./dates";
+import { date, time } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
@@ -19,7 +19,7 @@ import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { canPreview, setPreviewSetting, usePreviewSetting } from "./previews";
 import { NewRecoveryKey, ProfileSettings } from "./profiles";
-import type { HomeScreen, LockState, Screen, ServerTab } from "./protocol";
+import type { HomeScreen, LockState, Screen, ServerTab, SignedIn } from "./protocol";
 import { client, profiles } from "./session";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { ask } from "./ui/ask";
@@ -409,6 +409,24 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [leaving, setLeaving] = useState(false);
   const [linking, setLinking] = useState(false);
   const { busy, error, run } = useRun();
+  const [signIns, setSignIns] = useState<SignedIn[] | null>(null);
+  const read = () => client.request<SignedIn[] | null>({ op: "signIns" }).then(setSignIns);
+  // Again whenever the account's devices change or a sign-in is told, and
+  // while this is open: a device shows its key a moment after it signs in.
+  const listed = home.devices.map((d) => d.device).join();
+  useEffect(() => {
+    // Out of reach, the list below stands without them.
+    const again = () => void read().catch((e: unknown) => console.warn("moose: where the account is signed in wasn't read:", e));
+    again();
+    const timer = setInterval(again, 10_000);
+    return () => clearInterval(timer);
+  }, [listed, home.newSignIns?.at]);
+  /// The last use of a device's sign-ins, for one that has any.
+  const lastUsed = (device: string) => {
+    const used = (signIns ?? []).filter((s) => s.device === device).map((s) => s.used);
+    return used.length > 0 ? ` · Last used ${time(Math.max(...used))}` : "";
+  };
+  const others = (signIns ?? []).filter((s) => s.device === null && !s.current);
   return (
     <>
       <ul className="people" aria-label="Your devices">
@@ -418,7 +436,7 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
               <strong>{claimedName(d.label) || "Unnamed device"}</strong>
               <small className="muted">
                 Added {date(d.issuedAt)}
-                {d.current ? " · This device" : ""}
+                {d.current ? " · This device" : lastUsed(d.device)}
               </small>
             </span>
             {d.current && (
@@ -474,6 +492,40 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
           </li>
         ))}
       </ul>
+      {others.length > 0 && (
+        <>
+          <h3>Other sign-ins</h3>
+          <p className="muted">
+            These haven't shown that they are one of the devices above. An app that wasn't updated yet doesn't. If you
+            don't know one, change your keys under Account: ending it here only signs it out.
+          </p>
+          <ul className="people" aria-label="Other sign-ins">
+            {others.map((s) => (
+              <li key={s.id}>
+                <span className="who">
+                  <strong>{s.claims === null ? "Unknown device" : `Says it is ${s.claims || "an unnamed device"}`}</strong>
+                  <small className="muted">
+                    Signed in {time(s.created)} · Last used {time(s.used)}
+                  </small>
+                </span>
+                <button
+                  className="small"
+                  aria-label={`End the sign-in of ${time(s.created)}`}
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      await client.request({ op: "endSignIn", id: s.id });
+                      await read();
+                    })
+                  }
+                >
+                  End
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       {error && <Notice kind="error">{error}</Notice>}
       <Setting name="Link a device" about='On the new device, open this site and choose "Use a signed-in device".'>
         <button type="button" aria-label="Link a device…" onClick={() => setLinking(true)}>

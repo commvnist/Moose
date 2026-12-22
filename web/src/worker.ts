@@ -81,6 +81,7 @@ import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
+  AccountChange,
   AuditEntry,
   AuditPage,
   RoleSees,
@@ -116,6 +117,7 @@ import type {
   LockPasskey,
   LockState,
   LockedWays,
+  SignedIn,
   PendingMessage,
   Profile,
   ThreadRef,
@@ -5575,7 +5577,8 @@ function homeScreen(): HomeScreen | null {
     address: info(keysOf(saved).document).address,
     displayName: info(keysOf(saved).document).displayName,
     moved: movedScreen(),
-    passwordChanged: passwordChanged(saved),
+    passwordChanged: accountChange(saved, "password"),
+    newSignIns: accountChange(saved, "sign-in"),
     heardMove: heardScreen(),
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
@@ -8610,15 +8613,15 @@ async function readNotices() {
   }
 }
 
-function passwordChanged(state: Saved): HomeScreen["passwordChanged"] {
-  const changes = accountNotices.filter((n) => n.kind === "password" && !answeredNotices.has(n.id));
+function accountChange(state: Saved, kind: "password" | "sign-in"): AccountChange | null {
+  const changes = accountNotices.filter((n) => n.kind === kind && !answeredNotices.has(n.id));
   if (changes.length === 0) return null;
   const [last] = changes;
   const by = devices(state).find((d) => d.device === last.device_key);
   return { ids: changes.map((n) => n.id), at: last.at, device: by ? claimedName(by.label) : null };
 }
 
-async function passwordChangeSeen(ids: number[]) {
+async function noticesSeen(ids: number[]) {
   for (const id of ids) answeredNotices.add(id);
   push();
   try {
@@ -8628,6 +8631,26 @@ async function passwordChangeSeen(ids: number[]) {
     push();
     throw error;
   }
+}
+
+/// Where the account is signed in, the last used first. A device that isn't
+/// on the account's list isn't told apart from none.
+async function signIns(): Promise<SignedIn[] | null> {
+  if (!saved?.token || movedTo()) return null;
+  await proveSession();
+  const response = await account("GET", "/v1/account/sessions");
+  // A home up to 0.8.1 only takes a POST there.
+  if (response.status === 404 || response.status === 405) return null;
+  await refusal(response);
+  const { sessions } = (await response.json()) as {
+    sessions: { id: number; device_key: string | null; proved: boolean; current: boolean; created: number; used: number }[];
+  };
+  const listed = saved ? devices(saved) : [];
+  return sessions.map(({ id, device_key, proved, current, created, used }) => {
+    const device = listed.find((d) => d.device === device_key);
+    const shown = device && (proved || current) ? device.device : null;
+    return { id, device: shown, claims: device && !shown ? claimedName(device.label) : null, current, created, used };
+  });
 }
 
 // -- Changing keys ------------------------------------------------------------
@@ -11451,8 +11474,15 @@ async function serve(request: Request): Promise<unknown> {
     case "changePassword":
       await changePassword(request.current, request.next);
       return null;
-    case "passwordChangeSeen":
-      await passwordChangeSeen(request.ids);
+    case "noticesSeen":
+      await noticesSeen(request.ids);
+      return null;
+    case "signIns":
+      return signIns();
+    case "endSignIn":
+      // A home takes this from a device that showed its key.
+      await proveSession();
+      await refusal(await account("DELETE", `/v1/account/sessions/${request.id}`));
       return null;
     case "removeDevice": {
       if (!saved) return null;

@@ -104,6 +104,15 @@ impl Http {
         .await
     }
 
+    async fn delete_as(&self, path: &str, token: &str) -> HttpReply {
+        self.send(
+            self.client
+                .delete(format!("{}{path}", self.base))
+                .bearer_auth(token),
+        )
+        .await
+    }
+
     async fn put_as(&self, path: &str, token: &str, body: Value) -> HttpReply {
         self.send(
             self.client
@@ -4727,6 +4736,15 @@ async fn a_password_changes_only_with_the_current_one_and_its_wrapped_key_with_i
     assert_eq!(password_login(&http, "ada", "old").await.status, 401);
 }
 
+/// What the session of `token` has yet to answer, of `kind`.
+async fn notices(http: &Http, token: &str, kind: &str) -> Vec<Value> {
+    let reply = http.get_as("/v1/account/notices", token).await;
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let mut told = reply.body["notices"].as_array().unwrap().clone();
+    told.retain(|n| n["kind"] == kind);
+    told
+}
+
 /// Whoever learned a password can change it: every other session hears of
 /// it until it answers for itself, however many others answered.
 #[tokio::test]
@@ -4740,11 +4758,7 @@ async fn a_password_change_is_told_to_each_other_session_until_that_one_answers(
     assert_eq!(prove(&http, hers, &person.device).await, 204);
     let thief = password_login(&http, "ada", "old").await;
     let thiefs = thief.body["token"].as_str().unwrap();
-    let told = async |token: &str| {
-        let reply = http.get_as("/v1/account/notices", token).await;
-        assert_eq!(reply.status, 200, "{:?}", reply.body);
-        reply.body["notices"].as_array().unwrap().clone()
-    };
+    let told = async |token: &str| notices(&http, token, "password").await;
     let seen = async |token: &str, id: &Value| {
         let ids = json!({ "ids": [id] });
         let reply = http
@@ -4773,6 +4787,130 @@ async fn a_password_change_is_told_to_each_other_session_until_that_one_answers(
     assert_eq!(told(hers).await.len(), 1);
     seen(hers, &notice[0]["id"]).await;
     assert!(told(hers).await.is_empty());
+}
+
+/// Whoever learned a password signs in without a word to the person it
+/// belongs to, unless their devices are told, can see it and can end it.
+#[tokio::test]
+async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "old", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+    let told = async |token: &str| notices(&http, token, "sign-in").await;
+    let sessions = async |token: &str| {
+        let reply = http.get_as("/v1/account/sessions", token).await;
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        reply.body["sessions"].as_array().unwrap().clone()
+    };
+    let end = async |token: &str, id: &Value| {
+        let path = format!("/v1/account/sessions/{id}");
+        http.delete_as(&path, token).await.status
+    };
+
+    // It claims to be the laptop, whose key it doesn't hold.
+    let claimed = B64.encode(owner.device.public().to_vec());
+    let thief = password_login_naming(&http, "owner", "old", Some(claimed.clone())).await;
+    let thief = token_of(&thief);
+    let notice = told(&laptop).await;
+    assert_eq!(notice.len(), 1);
+    assert!(told(&thief).await.is_empty(), "what it did, or came before");
+    let listed = sessions(&laptop).await;
+    assert_eq!(listed.len(), 2);
+    let of = |current: bool| listed.iter().find(|s| s["current"] == current).unwrap();
+    assert_eq!(of(true)["proved"], true);
+    assert_eq!(of(false)["proved"], false);
+    assert_eq!(of(false)["device_key"], json!(claimed));
+
+    assert_eq!(end(&thief, &of(true)["id"]).await, 403, "a password alone");
+    assert_eq!(end(&laptop, &of(true)["id"]).await, 400, "its own");
+    assert_eq!(end(&laptop, &of(false)["id"]).await, 204);
+    let me = async |token: &str| http.get_as("/v1/account/me", token).await.status;
+    assert_eq!((me(&laptop).await, me(&thief).await), (200, 401));
+
+    // The person's own laptop signs in again: told until it shows its key.
+    let again = password_login_naming(&http, "owner", "old", Some(claimed)).await;
+    let again = token_of(&again);
+    assert_eq!(told(&laptop).await.len(), 2);
+    assert_eq!(prove(&http, &again, &owner.device).await, 204);
+    assert_eq!(told(&laptop).await.len(), 1, "the thief's alone");
+
+    // A device added since is told however often it signs in, and signs no
+    // earlier one out.
+    let phone = SigningKey::generate();
+    let address = format!("owner@{DOMAIN}");
+    let listing = document_listing(&owner, &address, 2, &[phone.public()], &owner.recovery);
+    assert_eq!(put_identity(&http, &again, &listing).await.status, 204);
+    let named = Some(B64.encode(phone.public().to_vec()));
+    let phones = token_of(&password_login_naming(&http, "owner", "old", named).await);
+    assert_eq!(prove(&http, &phones, &phone).await, 204);
+    assert_eq!(told(&laptop).await.len(), 2, "the phone too");
+    for session in sessions(&phones).await {
+        if session["proved"] == true && session["current"] == false {
+            assert_eq!(end(&phones, &session["id"]).await, 403, "the laptop's");
+        }
+    }
+    // As a laptop that was taken off the account and is signed in to by
+    // whoever has it now.
+    let kept = sqlx::query("INSERT INTO removed_devices (identity_key, device_key) VALUES ($1, $2)")
+        .bind(owner.id().to_vec())
+        .bind(owner.device.public().to_vec());
+    kept.execute(&server.pool).await.unwrap();
+    let named = Some(B64.encode(owner.device.public().to_vec()));
+    let found = token_of(&password_login_naming(&http, "owner", "old", named).await);
+    assert_eq!(prove(&http, &found, &owner.device).await, 204);
+    assert_eq!(told(&phones).await.len(), 1, "the lost laptop");
+    sqlx::query("DELETE FROM removed_devices")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    // However often someone signs in, a changed password is still told.
+    let changed = password_change(&http, &again, "owner", "old", "new").await;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    sqlx::query(
+        "INSERT INTO account_notices (name, kind, session)
+         SELECT 'owner', 'sign-in', 'x' FROM generate_series(1, 21)",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(told(&laptop).await.len(), 20);
+    assert_eq!(notices(&http, &laptop, "password").await.len(), 1);
+}
+
+/// A sign-in cut short leaves a session of the person's own device that
+/// never showed its key, which would look like a stranger's from then on.
+#[tokio::test]
+async fn a_device_that_shows_its_key_ends_its_own_earlier_sign_ins_that_did_not() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let laptop = token_of(&made);
+    assert_eq!(prove(&http, &laptop, &owner.device).await, 204);
+    let phone = SigningKey::generate();
+    let named = async |device: &SigningKey| {
+        let device = Some(B64.encode(device.public().to_vec()));
+        token_of(&password_login_naming(&http, "owner", "pw", device).await)
+    };
+    let me = async |token: &str| http.get_as("/v1/account/me", token).await.status;
+
+    let cut_short = named(&phone).await;
+    let phones = named(&phone).await;
+    assert_eq!(me(&cut_short).await, 200, "a name alone ends nothing");
+    assert_eq!(prove(&http, &phones, &phone).await, 204);
+    assert_eq!(me(&cut_short).await, 401);
+    assert_eq!((me(&phones).await, me(&laptop).await), (200, 200));
+
+    // Someone who knows the password names the phone after it.
+    let later = named(&phone).await;
+    assert_eq!(prove(&http, &phones, &phone).await, 204);
+    assert_eq!(me(&later).await, 200, "left for the person to see and end");
+    let reply = http.get_as("/v1/account/sessions", &laptop).await;
+    assert_eq!(reply.body["sessions"].as_array().unwrap().len(), 3);
 }
 
 /// The new password is to be rid of whoever learned the old one: of the
@@ -4851,6 +4989,5 @@ async fn a_password_change_is_told_though_the_session_that_made_it_signs_out_mea
     assert_eq!(out.status, 204, "{:?}", out.body);
     hold.commit().await.unwrap();
     assert_eq!(changing.await.unwrap().status, 204);
-    let told = http.get_as("/v1/account/notices", hers).await;
-    assert_eq!(told.body["notices"].as_array().unwrap().len(), 1);
+    assert_eq!(notices(&http, hers, "password").await.len(), 1);
 }
