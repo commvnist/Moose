@@ -18,6 +18,7 @@ pub mod records;
 pub mod sealing;
 pub mod seals;
 pub mod seeds;
+pub mod server;
 pub mod texts;
 
 /// A target's whole program: how its input is built ([`mutate::Shape`]) and

@@ -7,6 +7,7 @@ mod log;
 mod messages;
 mod raw;
 mod seals;
+mod server;
 
 use crate::records::push;
 
@@ -25,6 +26,8 @@ pub fn all() -> Vec<(&'static str, Seeds)> {
         ("sealed", seals::sealed()),
         ("items", items::items()),
         ("engine", engine::engine()),
+        ("peer", server::peer()),
+        ("http_in", server::http_in()),
     ]
 }
 

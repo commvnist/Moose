@@ -17,12 +17,15 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+base64 = "0.22"
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 libfuzzer-sys = "=0.4.13"
 moose-core = { path = "../crates/core" }
 moose-client = { path = "../crates/client" }
 moose-proto = { path = "../crates/proto" }
+moose-server = { path = "../crates/server", features = ["fuzzing"] }
+serde_json = "1"
 sha2 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
@@ -92,6 +95,20 @@ bench = false
 [[bin]]
 name = "engine"
 path = "fuzz_targets/engine.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer"
+path = "fuzz_targets/peer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_in"
+path = "fuzz_targets/http_in.rs"
 test = false
 doc = false
 bench = false

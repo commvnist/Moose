@@ -9,3 +9,5 @@ keyring 8192
 sealed 4096
 items 16384
 engine 16384
+peer 8192
+http_in 8192

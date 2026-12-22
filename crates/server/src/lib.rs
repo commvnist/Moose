@@ -17,6 +17,9 @@ pub mod delivery;
 pub mod device_lock;
 pub mod error;
 pub mod failover;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod gateway;
 pub mod health;
 pub mod identity;
