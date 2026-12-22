@@ -72,7 +72,7 @@ const screen: Screen = {
   home: {
     friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: false, devices: [],
     address: "ada@here.example", displayName: "Ada", moved: null, notice: null,
-    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, signedOut: [],
+    passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false, listsChangedAt: null, signedOut: [],
   },
 };
 

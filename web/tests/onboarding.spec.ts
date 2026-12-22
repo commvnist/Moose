@@ -6602,6 +6602,8 @@ interface Core {
   with_address(seed: string, document: string, address: string): string;
   without_device(seed: string, document: string, device: string): string;
   new_recovery_key(): string;
+  vault_open(key: string, item: string, sealed: string): Uint8Array;
+  vault_seal(key: string, item: string, text: Uint8Array): string;
 }
 let loaded: Core | null = null;
 async function core(): Promise<Core> {
@@ -6987,6 +6989,154 @@ test("the recovery key alone signs in and sets a new password, and deletes the a
     await expect(asked.getByRole("alert")).toContainText("You own a community on this server.", { timeout: 30_000 });
   } finally {
     for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+/// The vault of the account `oneHome` made, as its database holds it, opened
+/// with the key `page`'s device has: `read` and `write` an item's text, and
+/// `copy` its rows, which the function it gives has the home give again, as
+/// one that hides what was saved since would.
+async function vaultOf(page: Page, sql: (query: string) => string) {
+  const wasm = await core();
+  const key = async () => (await keptAccount(page)).vaultKey as string;
+  const cipher = (item: string) => sql(`SELECT encode(ciphertext, 'hex') FROM vault_items WHERE item = '${item}'`);
+  const read = async <T,>(item: string): Promise<T | null> => {
+    const held = cipher(item);
+    if (!held) return null;
+    return JSON.parse(new TextDecoder().decode(wasm.vault_open(await key(), item, Buffer.from(held, "hex").toString("base64url")))) as T;
+  };
+  const write = async (item: string, value: unknown) => {
+    const sealed = wasm.vault_seal(await key(), item, new TextEncoder().encode(JSON.stringify(value)));
+    sql(`INSERT INTO vault_items (name, item, ciphertext, version)
+         VALUES ('quinn', '${item}', decode('${Buffer.from(sealed, "base64url").toString("hex")}', 'hex'), 1)
+         ON CONFLICT (name, item) DO UPDATE SET ciphertext = excluded.ciphertext, version = vault_items.version + 1`);
+  };
+  const copy = (name: string, items = "") => {
+    sql(`DROP TABLE IF EXISTS ${name}; CREATE TABLE ${name} AS SELECT * FROM vault_items${items && ` WHERE item IN (${items})`}`);
+    return () => sql(`DELETE FROM vault_items v USING ${name} c WHERE v.item = c.item; INSERT INTO vault_items SELECT * FROM ${name}`);
+  };
+  const names = async (item: string) => ((await read<{ name?: string }[]>(item)) ?? []).flatMap((e) => e.name ?? []);
+  const index = () => read<{ items: Record<string, number>; apps: Record<string, number> }>("index");
+  return { read, write, copy, names, index };
+}
+
+/// Someone blocked, as the vault's list has them.
+const blockedAs = (name: string) => ({ identity: Buffer.from(name.padEnd(32)).toString("hex"), name, addedAt: 1_700_000_000_000 });
+const LISTS_WARNING = "Your server gave this device an older copy of your saved lists";
+
+test("a device given an older copy of a saved list puts the newer one back, and says so once until it is read", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, signIn, devices, end } = await oneHome(browser, 66, "ol");
+  try {
+    const vault = await vaultOf(page, sql);
+    const warning = page.getByRole("region", { name: "Warning" });
+    await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(1);
+    const older = vault.copy("before", "'blocked'");
+    await vault.write("blocked", [blockedAs("Mallory"), blockedAs("Trudy"), { vault: { n: 2 } }]);
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(2);
+    await expect(warning).toHaveCount(0);
+
+    // Told also where the app was closed since it saw the newer one.
+    await page.goto("about:blank");
+    older();
+    await page.goBack();
+    await expect(warning).toContainText(LISTS_WARNING, { timeout: 30_000 });
+    await expect(warning).toContainText("The newer ones were put back.");
+    expect((await vault.names("blocked")).sort()).toEqual(["Mallory", "Trudy"]);
+    await screen(page, "60-older-lists");
+    await phones(page, warning, "60-phone-older-lists");
+    await page.reload();
+    await expect(warning).toContainText(LISTS_WARNING, { timeout: 30_000 });
+    await warning.getByRole("button", { name: "OK" }).click();
+    await expect(warning).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect(warning).toHaveCount(0);
+
+    // A home that takes no newer one: said so, on another day.
+    await page.route("**/v1/account/vault/blocked", (route) =>
+      route.fulfill({ status: 409, json: { code: "STALE_HEAD", message: "changed", current: null } }),
+    );
+    older();
+    await changeKept(page, { drop: ["olderLists"] });
+    await expect(warning).toContainText("the newest ones may not be back there yet", { timeout: 30_000 });
+    await screen(page, "61-older-lists-there");
+    await page.unroute("**/v1/account/vault/blocked");
+    await page.reload();
+    await expect.poll(async () => (await vault.names("blocked")).sort(), { timeout: 30_000 }).toEqual(["Mallory", "Trudy"]);
+
+    // A new device finds nothing wrong then.
+    const phone = await signIn();
+    await expect(phone.getByRole("region", { name: "Warning" })).toHaveCount(0);
+    await expect
+      .poll(async () => ((await keptAccount(phone)).blocked as { name: string }[]).map((b) => b.name).sort(), { timeout: 30_000 })
+      .toEqual(["Mallory", "Trudy"]);
+    await expect(await devices(phone)).toHaveCount(2);
+  } finally {
+    await end();
+  }
+});
+
+test("after its server went back to a backup, a device in use puts the newer lists back, and a new one signs in to them", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, signIn, end } = await oneHome(browser, 70, "rl");
+  try {
+    const vault = await vaultOf(page, sql);
+    await expect.poll(async () => Object.keys((await vault.index())?.apps ?? {}).length, { timeout: 30_000 }).toBe(1);
+    const backup = vault.copy("backup");
+    await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(1);
+    await page.goto("about:blank");
+    sql("DELETE FROM vault_items");
+    backup();
+    expect(await vault.read("blocked")).toBeNull();
+    await page.goBack();
+    await expect(page.getByRole("region", { name: "Warning" })).toContainText("The newer ones were put back.", { timeout: 30_000 });
+    await expect.poll(() => vault.names("blocked"), { timeout: 30_000 }).toEqual(["Mallory"]);
+    const phone = await signIn();
+    await expect.poll(async () => ((await keptAccount(phone)).blocked as unknown[]).length, { timeout: 30_000 }).toBe(1);
+    await expect(phone.getByRole("region", { name: "Warning" })).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
+
+test("a vault from an app that knew no counters gets them at the first start, and a new device signs in with nothing said", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, origin, sql, signIn, end } = await oneHome(browser, 71, "fl");
+  try {
+    const vault = await vaultOf(page, sql);
+    // As such an app leaves it, with a field this one doesn't know.
+    await page.route("**/*.js", (route) => route.abort());
+    await page.goto(origin);
+    const { n: _, ...identity } = (await vault.read<Record<string, unknown>>("identity"))!;
+    await vault.write("identity", { ...identity, later: 1 });
+    await vault.write("servers", (await vault.read<{ server?: string }[]>("servers"))!.filter((e) => e.server));
+    await vault.write("blocked", [blockedAs("Mallory")]);
+    sql("DELETE FROM vault_items WHERE item = 'index'");
+    // While a change of its keys isn't settled, the vault's copy of them stays
+    // as it is, and the device isn't one that writes every counter.
+    await keptAccount(page, { set: { keyChange: { statement: "unsettled" } }, drop: ["vaultSeen"] });
+    await page.unroute("**/*.js");
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked ?? 0, { timeout: 30_000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(1_000);
+    expect(await vault.read("identity")).toEqual({ ...identity, later: 1 });
+    expect((await vault.index())!.apps).toEqual({});
+    await changeKept(page, { drop: ["keyChange"] });
+    await expect.poll(async () => Object.keys((await vault.index())?.apps ?? {}).length, { timeout: 30_000 }).toBe(1);
+    expect(Object.keys((await vault.index())!.items).sort()).toEqual(["blocked", "identity", "servers"]);
+    expect(await vault.read("identity")).toMatchObject({ ...identity, later: 1 });
+    const phone = await signIn();
+    for (const p of [page, phone]) await expect(p.getByRole("region", { name: "Warning" })).toHaveCount(0);
+    await expect.poll(async () => ((await keptAccount(phone)).blocked as unknown[]).length, { timeout: 30_000 }).toBe(1);
+    await expect.poll(async () => Object.keys((await vault.index())!.apps).length, { timeout: 30_000 }).toBe(2);
+  } finally {
     await end();
   }
 });

@@ -2987,6 +2987,13 @@ function AccountBanner({ screen }: { screen: Screen }) {
           <p role="status" ref={line}>
             {screen.warning}
           </p>
+          {screen.warningEnds && (
+            <div className="row">
+              <button type="button" onClick={() => void client.request({ op: "warningDone" })}>
+                OK
+              </button>
+            </div>
+          )}
           {signIn && (
             <div className="row">
               <button type="button" onClick={() => setOpen(signIn)}>

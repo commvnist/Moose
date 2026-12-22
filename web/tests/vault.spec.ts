@@ -1,42 +1,534 @@
+// Keeping the lists in the vault, between devices of one account that save
+// at once, stop halfway, or run an app that knows no counters, and a home
+// that gives back what it had before. The seal and the merging are the app's
+// own; the home is one in memory.
+
 import { expect, test } from "@playwright/test";
-import { VaultSync, type VaultItem } from "../src/vault";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { counterOf, indexOf, listingOf, lostFrom, olderIn, VaultSync, withCounter, wholeVault, type VaultItem, type VaultSeen } from "../src/vault";
 import { watchConsole } from "./console";
 
 watchConsole();
 
-/// A device whose lists are names, with a vault that answers as `save` says.
-function device(vault: VaultItem[], own: string[], save: (v: VaultItem) => "taken" | "conflict" | "gone") {
-  const sync = new VaultSync<"blocked">({
-    read: async () => vault,
-    save: async (item, list, over) => {
-      const said = save({ item, ciphertext: list, version: over + 1 });
-      if (said === "gone") throw new TypeError("fetch failed");
-      if (said === "conflict") return { current: vault[0] };
-      vault[0] = { item, ciphertext: list, version: over + 1 };
-      return { version: over + 1 };
-    },
-    open: (_item, ciphertext) => ciphertext,
-    merge: (_item, a, b) => JSON.stringify([...new Set([...JSON.parse(a), ...JSON.parse(b)])].sort()),
-    own: () => JSON.stringify(own),
-    take: async (_item, merged) => void own.splice(0, own.length, ...JSON.parse(merged)),
-  });
-  return sync;
+interface Core {
+  initSync(input: { module: Buffer }): unknown;
+  vault_key(): string;
+  vault_seal(key: string, item: string, text: Uint8Array): string;
+  vault_open(key: string, item: string, sealed: string): Uint8Array;
+  merge_entries(a: string, b: string, key: string): string;
+  mark_entry(list: string, key: string, id: string, present: boolean, now: number, extra: string): string;
 }
+let wasm: Core;
+let KEY: string;
+test.beforeAll(async () => {
+  wasm = (await import(pathToFileURL(`${process.cwd()}/src/wasm/moose_wasm.js`).href)) as Core;
+  wasm.initSync({ module: readFileSync(`${process.cwd()}/src/wasm/moose_wasm_bg.wasm`) });
+  KEY = wasm.vault_key();
+});
+
+const seal = (item: string, text: string) => wasm.vault_seal(KEY, item, new TextEncoder().encode(text));
+const open = (item: string, sealed: string) => new TextDecoder().decode(wasm.vault_open(KEY, item, sealed));
+
+type List = "members" | "friends" | "blocked";
+const LISTS: List[] = ["members", "friends", "blocked"];
+const merge = (a: string, b: string) => wasm.merge_entries(a, b, "id");
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/// Thrown where a device stops.
+class Stops extends Error {
+  stack = undefined;
+}
+
+class Home {
+  items = new Map<string, VaultItem>();
+  version = 1;
+  devices: string[] = [];
+  /// How long an answer may take, each way.
+  slow = 0;
+  /// Told of each item saved.
+  saved: (() => void)[] = [];
+
+  private lag = () => (this.slow ? wait(Math.random() * this.slow) : Promise.resolve());
+  async list(): Promise<VaultItem[]> {
+    await this.lag();
+    const items = [...this.items.values()];
+    await this.lag();
+    return items;
+  }
+  async put(item: string, ciphertext: string, over: number): Promise<VaultItem | null> {
+    await this.lag();
+    const taken = (this.items.get(item)?.version ?? 0) === over;
+    const next = { item, ciphertext, version: over + 1 };
+    if (taken) {
+      this.items.set(item, next);
+      for (const tell of this.saved) tell();
+    }
+    await this.lag();
+    return taken ? next : null;
+  }
+  join(device: string) {
+    this.devices = [...this.devices, device];
+    this.version += 1;
+  }
+  leave(device: string) {
+    this.devices = this.devices.filter((d) => d !== device);
+    this.version += 1;
+  }
+  text = (item: string) => open(item, this.items.get(item)!.ciphertext);
+  ids = (item: string) => (JSON.parse(this.text(item)) as { id?: string }[]).flatMap((e) => e.id ?? []).sort();
+  index = () => indexOf(this.text("index"))!;
+  copy = () => new Map(this.items);
+}
+
+const SEED = "the account's seed";
+/// What a device keeps when it is closed.
+interface Kept {
+  lists: Record<List, string>;
+  seen: VaultSeen;
+  profileKey: string | null;
+}
+const fresh = (seen?: VaultSeen): Kept => ({ lists: { members: "[]", friends: "[]", blocked: "[]" }, seen: seen ?? { of: "", n: 0, items: {} }, profileKey: null });
+
+class Device {
+  /// Each time the person would be told, and whether the newest came back.
+  told: boolean[] = [];
+  /// How many more items it saves before it stops, and whether the last one
+  /// still arrives.
+  stops: { after: number; arrives: boolean } | null = null;
+  sync: VaultSync<List>;
+  private reading: Promise<void> | null = null;
+  private again = false;
+
+  constructor(
+    readonly home: Home,
+    readonly name: string,
+    public kept = fresh(),
+  ) {
+    this.sync = this.started();
+  }
+
+  private started() {
+    return new VaultSync<List>({
+      names: LISTS,
+      read: () => this.home.list(),
+      save: async (item, text, over) => {
+        if (this.stops) {
+          if (this.stops.after === 0) throw new Stops();
+          this.stops.after -= 1;
+          if (this.stops.after === 0) {
+            if (this.stops.arrives) await this.home.put(item, seal(item, text), over);
+            throw new Stops();
+          }
+        }
+        return this.home.put(item, seal(item, text), over);
+      },
+      open,
+      merge: (_, a, b) => merge(a, b),
+      own: (item) => this.kept.lists[item],
+      take: async (item, merged) => void (this.kept.lists[item] = merged),
+      kept: {
+        identity: (held) => (held && held.identitySeed !== SEED ? null : { document: "", ...held, identitySeed: SEED }),
+        profile: (held) => held ?? (this.kept.profileKey ? { key: this.kept.profileKey } : null),
+      },
+      me: () => ({ device: this.name, version: this.home.version, devices: this.home.devices }),
+      seen: async () => this.kept.seen,
+      keepSeen: async () => undefined,
+      older: async (back) => void this.told.push(back),
+      changed: () => undefined,
+    });
+  }
+
+  /// Closed and opened again with what it kept.
+  restart() {
+    this.stops = null;
+    this.kept = JSON.parse(JSON.stringify(this.kept)) as Kept;
+    this.sync = this.started();
+  }
+  /// As the app's: one at a time, and once more where asked meanwhile.
+  read(): Promise<void> {
+    if (this.reading) {
+      this.again = true;
+      return this.reading;
+    }
+    this.reading = this.sync.readAll().finally(() => {
+      this.reading = null;
+      if (this.again) {
+        this.again = false;
+        void this.read();
+      }
+    });
+    return this.reading;
+  }
+  async quiet() {
+    while (this.reading) await this.reading;
+    await this.sync.idle;
+  }
+  mark(item: List, id: string, present = true) {
+    this.kept.lists[item] = wasm.mark_entry(this.kept.lists[item], "id", id, present, Date.now(), "{}");
+    return this.sync.sync(item);
+  }
+  ids = (item: List) => (JSON.parse(this.kept.lists[item]) as { id: string }[]).map((e) => e.id).sort();
+}
+
+/// An app up to 0.9.x: it merges and saves, and knows no counters.
+class OldDevice {
+  lists: Record<List, string> = { members: "[]", friends: "[]", blocked: "[]" };
+  constructor(readonly home: Home) {}
+  async sync(item: List) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = (await this.home.list()).find((i) => i.item === item);
+      const remote = current ? open(item, current.ciphertext) : "[]";
+      this.lists[item] = merge(this.lists[item], remote);
+      if (this.lists[item] === merge(remote, "[]")) return;
+      if (await this.home.put(item, seal(item, this.lists[item]), current?.version ?? 0)) return;
+    }
+  }
+  mark(item: List, id: string) {
+    this.lists[item] = wasm.mark_entry(this.lists[item], "id", id, true, Date.now(), "{}");
+    return this.sync(item);
+  }
+}
+
+/// What a new device finds missing or older as it signs in: with `seen`,
+/// linked by one that saw that.
+async function missing(home: Home, seen?: VaultSeen): Promise<string[]> {
+  const since = seen ?? { of: "", n: 0, items: {} };
+  return olderIn(listingOf(await home.list(), open, since, { device: "new", version: home.version, devices: home.devices }));
+}
+
+/// An account made with an app up to 0.9.x, whose vault holds a friend, a
+/// blocked person, a member key and a profile.
+function oldHome(...devices: string[]): Home {
+  const home = new Home();
+  home.devices = devices;
+  const put = (item: string, value: unknown) => home.items.set(item, { item, ciphertext: seal(item, JSON.stringify(value)), version: 3 });
+  put("identity", { identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+  put("profile", { key: "the profile's" });
+  put("friends", [{ id: "fay", addedAt: 1 }]);
+  put("blocked", [{ id: "mallory", addedAt: 1 }]);
+  put("members", [{ id: "club", addedAt: 1, seed: "a member key" }]);
+  put("wrap/password", "not to be opened");
+  return home;
+}
+
+/// A home with one device up to date, which has seen everything there.
+async function settled(): Promise<{ home: Home; one: Device }> {
+  const home = oldHome("one");
+  const one = new Device(home, "one");
+  await one.read();
+  return { home, one };
+}
+
+test("an account from an earlier app gets a counter in each item and an index, says nothing, and a new device signs in", async () => {
+  const { home, one } = await settled();
+  for (const item of ["identity", "profile", ...LISTS]) {
+    expect(counterOf(home.text(item)), item).toBeGreaterThan(0);
+    expect(home.index().items[item], item).toBe(counterOf(home.text(item)));
+  }
+  expect(home.index().apps).toEqual({ one: 1 });
+  expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+  expect(one.told).toEqual([]);
+  expect(await missing(home)).toEqual([]);
+  // Nothing is left to do: the next reading saves nothing.
+  const before = [...home.items.values()].map((i) => i.version);
+  one.restart();
+  await one.read();
+  expect([...home.items.values()].map((i) => i.version)).toEqual(before);
+});
+
+for (const arrives of [false, true]) {
+  test(`a first run stopped after any of its saves (the last ${arrives ? "arrives" : "is lost"}) loses nothing, and the next start ends it without a word`, async () => {
+    let stopped = 0;
+    for (let after = 1; after < 20; after++) {
+      const home = oldHome("one");
+      const one = new Device(home, "one");
+      one.stops = { after, arrives };
+      await one.read();
+      await one.quiet();
+      if (one.stops.after === 0) stopped += 1;
+      // As it is left, the seed opens and a new device can sign in.
+      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+      expect(await missing(home), `after ${after}`).toEqual([]);
+      one.restart();
+      await one.read();
+      await one.quiet();
+      expect(JSON.parse(home.text("identity"))).toMatchObject({ identitySeed: SEED, document: "the first", changedAt: 5, later: { kept: true } });
+      expect(home.index().apps).toEqual({ one: 1 });
+      expect(await missing(home)).toEqual([]);
+      expect(one.told).toEqual([]);
+      expect([one.ids("friends"), one.ids("blocked"), one.ids("members")]).toEqual([["fay"], ["mallory"], ["club"]]);
+    }
+    // Each save of a first run was the last one in turn.
+    expect(stopped).toBeGreaterThanOrEqual(6);
+  });
+}
+
+test("an identity of another seed is never written over", async () => {
+  const home = oldHome("one");
+  home.items.set("identity", { item: "identity", ciphertext: seal("identity", JSON.stringify({ identitySeed: "another" })), version: 4 });
+  const one = new Device(home, "one");
+  await one.read();
+  expect(JSON.parse(home.text("identity"))).toEqual({ identitySeed: "another" });
+  // It isn't on the list of those that write counters, as not all have one.
+  expect(home.index().apps).toEqual({});
+});
+
+for (const restarted of [false, true]) {
+  test(`a device in use given an older list puts the newer one back and says so once${restarted ? ", after a restart too" : ""}`, async () => {
+    const { home, one } = await settled();
+    const before = home.items.get("blocked")!;
+    await one.mark("blocked", "trudy");
+    await one.quiet();
+    const newer = counterOf(home.text("blocked"));
+    if (restarted) one.restart();
+    home.items.set("blocked", before);
+    await one.read();
+    expect(home.ids("blocked")).toEqual(["mallory", "trudy"]);
+    expect(counterOf(home.text("blocked"))).toBeGreaterThan(newer);
+    expect(one.told).toEqual([true]);
+    await one.read();
+    expect(one.told).toEqual([true]);
+  });
+}
+
+test("a list, the profile or the identity left out is put back by a device that has it", async () => {
+  for (const item of ["members", "identity", "profile"]) {
+    const { home, one } = await settled();
+    one.kept.profileKey = "the profile's";
+    const had = home.text(item);
+    home.items.delete(item);
+    expect(await missing(home)).toEqual([item]);
+    one.restart();
+    await one.read();
+    expect(one.told, item).toEqual([true]);
+    expect(await missing(home)).toEqual([]);
+    if (item === "identity") expect(JSON.parse(home.text(item)).identitySeed).toBe(SEED);
+    else expect(home.text(item).replace(/"n":\d+/, "")).toBe(had.replace(/"n":\d+/, ""));
+  }
+});
+
+test("a home that gives an older list and takes no newer one is told of", async () => {
+  const { home, one } = await settled();
+  const before = home.items.get("blocked")!;
+  await one.mark("blocked", "trudy");
+  await one.quiet();
+  home.items.set("blocked", before);
+  const { put } = home;
+  home.put = async (item, ...rest) => (item === "blocked" ? null : put.call(home, item, ...rest));
+  await one.read();
+  expect(one.told).toEqual([false]);
+  expect(one.ids("blocked")).toEqual(["mallory", "trudy"]);
+});
+
+test("a list the home goes on giving as it was, though another device saved it since, is told of", async () => {
+  const { home, one } = await settled();
+  home.join("two");
+  const two = new Device(home, "two");
+  await two.read();
+  await one.read();
+  const before = home.items.get("blocked")!;
+  await two.mark("blocked", "trudy");
+  await two.quiet();
+  // The same copy this device already has, beside an index that names a later.
+  home.items.set("blocked", before);
+  await one.read();
+  expect(one.told).toEqual([false]);
+  await two.read();
+  expect(home.ids("blocked")).toEqual(["mallory", "trudy"]);
+});
+
+test("a new device finds what is older, left out, or without a counter where every device writes them, and the index left out", async () => {
+  const { home, one } = await settled();
+  const unmarked = seal("blocked", JSON.stringify([{ id: "mallory", addedAt: 1 }]));
+  const before = home.copy();
+  await one.mark("blocked", "trudy");
+  await one.quiet();
+  const newest = home.copy();
+  const linked = JSON.parse(JSON.stringify(one.kept.seen)) as VaultSeen;
+
+  home.items.set("blocked", before.get("blocked")!);
+  expect(await missing(home)).toEqual(["blocked"]);
+  home.items.set("blocked", { item: "blocked", ciphertext: unmarked, version: 9 });
+  expect(await missing(home)).toEqual(["blocked"]);
+  home.items = new Map(newest);
+  home.items.delete("members");
+  expect(await missing(home)).toEqual(["members"]);
+  home.items = new Map(newest);
+  home.items.delete("index");
+  expect(await missing(home)).toEqual(["index"]);
+  // A whole older vault is found by a device that another one linked.
+  home.items = new Map(before);
+  expect(await missing(home)).toEqual([]);
+  expect(await missing(home, linked)).toEqual(["blocked"]);
+  home.items = oldHome().items;
+  expect(await missing(home, linked)).toEqual(["index"]);
+});
+
+test("a copy without a counter is no sign of anything while a device may be on an earlier app, or was since", async () => {
+  const { home, one } = await settled();
+  home.join("old");
+  const old = new OldDevice(home);
+  await one.read();
+  await old.mark("blocked", "trudy");
+  expect(counterOf(home.text("blocked"))).toBe(0);
+  expect(await missing(home)).toEqual([]);
+  // The one with the earlier app is signed out before another device looks.
+  home.leave("old");
+  expect(await missing(home)).toEqual([]);
+  await one.read();
+  await one.quiet();
+  expect(home.ids("blocked")).toEqual(["mallory", "trudy"]);
+  expect(home.index().document).toBe(home.version);
+  expect(await missing(home)).toEqual([]);
+  expect(one.told).toEqual([]);
+});
+
+test("after a restore each device in use puts the newer lists back, says so, and a new one signs in", async () => {
+  const { home, one } = await settled();
+  home.join("two");
+  const two = new Device(home, "two");
+  await two.read();
+  await one.read();
+  const backup = home.copy();
+  await one.mark("friends", "gus");
+  await two.mark("blocked", "trudy");
+  await one.read();
+  await two.read();
+  await one.quiet();
+  await two.quiet();
+  home.items = new Map(backup);
+  one.restart();
+  expect(await missing(home)).toEqual([]);
+  await one.read();
+  await two.read();
+  await one.quiet();
+  expect(home.ids("friends")).toEqual(["fay", "gus"]);
+  expect(home.ids("blocked")).toEqual(["mallory", "trudy"]);
+  expect(one.told.length).toBeGreaterThan(0);
+  expect(await missing(home)).toEqual([]);
+});
+
+test("an item this app doesn't know is counted in the index, and one the home left out is found by a new device alone", async () => {
+  const { home, one } = await settled();
+  const item = "device-key/00ff";
+  home.items.set(item, { item, ciphertext: seal(item, withCounter(JSON.stringify({ key: "sealed" }), 4)), version: 1 });
+  await one.read();
+  expect(home.index().items[item]).toBe(4);
+  const linked = JSON.parse(JSON.stringify(one.kept.seen)) as VaultSeen;
+  home.items.delete(item);
+  expect(await missing(home)).toEqual([item]);
+  expect(await missing(home, linked)).toEqual([item]);
+  const listing = listingOf(await home.list(), open, linked, null);
+  expect(lostFrom(listing, (i) => i !== item)).toEqual([item]);
+  await one.read();
+  // This device can't put it back, so it says nothing of having done so.
+  expect(one.told).toEqual([]);
+});
+
+test("a vault made anew goes on from the counters seen", async () => {
+  const made = wholeVault({ blocked: "[]", identity: "{}" }, { device: "one", version: 7 }, { n: 9, items: { blocked: 5 } }, { "device-key/a": 3 });
+  expect(counterOf(made.blocked)).toBe(6);
+  expect(counterOf(made.identity)).toBe(1);
+  expect(indexOf(made.index)).toMatchObject({ n: 10, items: { blocked: 6, identity: 1, "device-key/a": 3 }, apps: { one: 1 }, document: 7 });
+});
+
+/// Has devices save `each` times at once in a slow home, each reading again
+/// whenever it is told, and waits until none has anything left to do.
+async function atOnce(home: Home, devices: Device[], work: (() => Promise<unknown>)[]) {
+  home.slow = 3;
+  home.saved = devices.map((d) => () => void d.read());
+  await Promise.all(work.map((w) => w()));
+  for (let quiet = 0, before = ""; quiet < 3; ) {
+    for (const d of devices) await d.quiet();
+    await wait(8);
+    const now = [...home.items.values()].map((i) => i.version).join();
+    quiet = now === before ? quiet + 1 : 0;
+    before = now;
+  }
+  home.slow = 0;
+  home.saved = [];
+  for (const d of devices) {
+    await d.read();
+    await d.quiet();
+  }
+}
+const names = (who: string, n: number) => Array.from({ length: n }, (_, i) => `${who}${i}`);
+const saving = (mark: (item: List, id: string) => Promise<unknown>, who: string, n: number) => async () => {
+  for (const id of names(who, n)) {
+    await wait(Math.random() * 6);
+    // Not waited for, as the app doesn't.
+    void mark(Math.random() < 0.5 ? "blocked" : "friends", id);
+  }
+  await wait(10);
+};
+const all = (home: Home) => [...home.ids("blocked"), ...home.ids("friends")].sort();
+
+test("two devices saving 20 times each at once say nothing and lose nothing", async () => {
+  const { home, one } = await settled();
+  home.join("two");
+  const two = new Device(home, "two");
+  await atOnce(home, [one, two], [saving((i, id) => one.mark(i, id), "a", 20), saving((i, id) => two.mark(i, id), "b", 20)]);
+  expect(all(home)).toEqual(["fay", "mallory", ...names("a", 20), ...names("b", 20)].sort());
+  expect([...one.told, ...two.told]).toEqual([]);
+  expect(await missing(home, one.kept.seen)).toEqual([]);
+  expect(await missing(home, two.kept.seen)).toEqual([]);
+  expect(Object.keys(home.index().apps).sort()).toEqual(["one", "two"]);
+});
+
+test("a counter lost to an earlier app before the index had it warns no one, however far it had come", async () => {
+  const { home, one } = await settled();
+  home.join("old");
+  const [old, two] = [new OldDevice(home), new Device(home, "two", JSON.parse(JSON.stringify(one.kept)) as Kept)];
+  // Closed in the moment after a save, before the index had its counter.
+  const { put } = home;
+  home.put = async (item, ...rest) => (item === "index" ? Promise.reject(new Stops()) : put.call(home, item, ...rest));
+  for (const id of names("a", 5)) await one.mark("blocked", id);
+  await one.quiet();
+  home.put = put;
+  await old.mark("blocked", "trudy");
+  await two.read();
+  home.leave("old");
+  await two.read();
+  await two.quiet();
+  expect(await missing(home)).toEqual([]);
+  expect(await missing(home, one.kept.seen)).toEqual([]);
+  one.restart();
+  await one.read();
+  await one.quiet();
+  expect([...one.told, ...two.told]).toEqual([]);
+  expect(home.ids("blocked")).toEqual(["mallory", "trudy", ...names("a", 5)].sort());
+});
+
+test("two devices saving at once with one on an earlier app say nothing and lose nothing", async () => {
+  const { home, one } = await settled();
+  home.join("two");
+  home.join("old");
+  const [two, old] = [new Device(home, "two"), new OldDevice(home)];
+  await atOnce(
+    home,
+    [one, two],
+    [saving((i, id) => one.mark(i, id), "a", 12), saving((i, id) => two.mark(i, id), "b", 12), saving((i, id) => old.mark(i, id), "c", 12)],
+  );
+  for (const list of ["blocked", "friends"] as const) await old.sync(list);
+  await one.read();
+  await one.quiet();
+  expect(all(home)).toEqual(["fay", "mallory", ...names("a", 12), ...names("b", 12), ...names("c", 12)].sort());
+  expect([...one.told, ...two.told]).toEqual([]);
+  expect(await missing(home, one.kept.seen)).toEqual([]);
+  expect(await missing(home, two.kept.seen)).toEqual([]);
+});
 
 for (const failure of ["gone", "conflict"] as const) {
   test(`a list that couldn't be saved (${failure}) is saved at the next reading, though the vault didn't change`, async () => {
-    const vault: VaultItem[] = [];
-    let said: "taken" | typeof failure = "taken";
-    const own = ["eve"];
-    const sync = device(vault, own, () => said);
-    expect(await sync.sync("blocked")).toBe(true);
-    expect(sync.stale("blocked", vault)).toBe(false);
-    own.push("mallory");
-    said = failure;
-    expect(await sync.sync("blocked")).toBe(false);
-    said = "taken";
-    expect(sync.stale("blocked", vault)).toBe(true);
-    expect(await sync.sync("blocked", vault[0])).toBe(true);
-    expect(JSON.parse(vault[0].ciphertext)).toEqual(["eve", "mallory"]);
+    const { home, one } = await settled();
+    const { put } = home;
+    home.put = failure === "gone" ? () => Promise.reject(new TypeError("fetch failed")) : async () => null;
+    expect(await one.mark("blocked", "trudy")).toBe(false);
+    home.put = put;
+    await one.read();
+    await one.quiet();
+    expect(home.ids("blocked")).toEqual(["mallory", "trudy"]);
+    expect(one.told).toEqual([]);
   });
 }

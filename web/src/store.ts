@@ -16,6 +16,7 @@ import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
+import type { VaultSeen } from "./vault";
 
 const DB = "moose";
 const STORE = "kv";
@@ -325,6 +326,11 @@ export interface Saved {
   };
   /// Member keys, as the vault item `members` last merged here.
   members?: MemberEntry[];
+  /// The highest counters this device saw in the vault (vault.ts).
+  vaultSeen?: VaultSeen;
+  /// When the home last gave this device an older copy of the lists;
+  /// `back`: the newer ones were put back; `done`: the person has read so.
+  olderLists?: { at: number; back: boolean; done?: true };
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
   notify?: SavedNotify;

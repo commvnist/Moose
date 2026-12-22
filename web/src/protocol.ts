@@ -306,6 +306,8 @@ export type Request =
   | { op: "viewing"; place: string | null; channel: number | null; visible: boolean }
   /// The account's warning came on screen.
   | { op: "warningSeen"; warning: string }
+  /// The person has read the warning that `warningEnds` says ends so.
+  | { op: "warningDone" }
   /// Changes this device's notification settings.
   | { op: "notify"; on?: boolean; text?: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
@@ -1101,6 +1103,8 @@ export interface Screen {
   /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
+  /// `warning` tells of something that is over, and goes once read.
+  warningEnds: boolean;
   /// What ends `warning`: signing in to the account on this device, or
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;
@@ -1395,6 +1399,9 @@ export interface HomeScreen {
   /// is asked. `address`, where it moves the account; `removed`, that it
   /// takes this device off the account.
   heardMove: { address: string | null; removed: boolean } | null;
+  /// When the account's saved lists last changed, on any device (Unix ms);
+  /// null until its home has said.
+  listsChangedAt: number | null;
   /// This device heard that the account's keys were changed, and no home of
   /// the account has word of it: the person is asked.
   heardKeys: boolean;
