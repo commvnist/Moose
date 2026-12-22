@@ -88,6 +88,8 @@ pub enum EntryError {
     NotPermitted,
     #[error("this would change who can see the channel, which needs the Manage Roles permission")]
     OpensChannel,
+    #[error("this would let people into a channel you can't see")]
+    OpensHiddenChannel,
     #[error("the author's highest role is not above the target")]
     Hierarchy,
     #[error("no such {0}")]
@@ -524,6 +526,7 @@ pub fn sign_entry(
         author: author.public().to_vec(),
         created_at,
         change: Some(change),
+        names_key: None,
     };
     author.sign(Purpose::CommunityEntry, entry.encode_to_vec())
 }
@@ -849,7 +852,19 @@ impl Community {
                 granted
             };
         }
-        let overwrites = self.overwrites_of(c);
+        self.member_permissions(member, self.overwrites_of(c), now)
+    }
+
+    /// A person's permissions wherever `overwrites` apply, at time `now`.
+    fn member_permissions(
+        &self,
+        member: &PublicKey,
+        overwrites: &BTreeMap<Subject, Overwrite>,
+        now: u64,
+    ) -> Permissions {
+        let Some(m) = self.members.get(member) else {
+            return Permissions::NONE;
+        };
         let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
         permissions::in_channel(&Evaluation {
             is_owner: self.acts_as_owner(member),
@@ -871,10 +886,20 @@ impl Community {
     /// What a member holding `role` and no other could do in one channel,
     /// with nothing set for them alone.
     pub fn role_permissions(&self, role: Id, channel: Id) -> Permissions {
-        let (Some(r), Some(c)) = (self.roles.get(&role), self.channels.get(&channel)) else {
+        self.channels.get(&channel).map_or(Permissions::NONE, |c| {
+            self.lone_role_permissions(role, self.overwrites_of(c))
+        })
+    }
+
+    /// The same wherever `overwrites` apply.
+    fn lone_role_permissions(
+        &self,
+        role: Id,
+        overwrites: &BTreeMap<Subject, Overwrite>,
+    ) -> Permissions {
+        let Some(r) = self.roles.get(&role) else {
             return Permissions::NONE;
         };
-        let overwrites = self.overwrites_of(c);
         let get = |id| overwrites.get(&Subject::Role(id)).copied();
         let held = role != EVERYONE;
         permissions::in_channel(&Evaluation {
@@ -1004,7 +1029,7 @@ impl Community {
             _ => {}
         }
         self.check_timeout(&author, entry.created_at, entry.change.as_ref())?;
-        self.check_standing(&author, entry.change.as_ref())
+        self.check_standing(&author, &author, entry.change.as_ref())
     }
 
     /// Whether `member` is timed out at `time`; nobody holds the owner back.
@@ -1094,7 +1119,7 @@ impl Community {
                     && self.require_above(voucher, &author).is_ok();
                 if lifts { Ok(()) } else { Err(e) }
             })?;
-        self.check_standing(&author, change).or_else(|e| {
+        self.check_standing(&author, &author, change).or_else(|e| {
             if *voucher == author {
                 return Err(e);
             }
@@ -1104,7 +1129,14 @@ impl Community {
             if matches!(change, Some(PbChange::RotateIdentity(_))) && self.acts_as_owner(voucher) {
                 return Ok(());
             }
-            self.check_standing(voucher, change)
+            // Seeing the channel isn't enough to let others in: whoever
+            // vouches for that could have done it.
+            if e == EntryError::OpensHiddenChannel
+                && change.is_none_or(|c| self.with_change(voucher, c).is_err())
+            {
+                return Err(e);
+            }
+            self.check_standing(voucher, &author, change)
         })
     }
 
@@ -1122,8 +1154,8 @@ impl Community {
         self.check_vouched(signed, voucher)
     }
 
-    /// Whether `who` may let people in as `change` does, by rules the
-    /// replay doesn't know. They bind an entry where it is made (by the
+    /// Whether `who` may let people in as `author`'s `change` does (their
+    /// own, or one `who` vouches for), by rules the replay doesn't know. They bind an entry where it is made (by the
     /// server taking it, and the app before signing it): an app or server
     /// from before a rule replays entries that break it, so refusing one
     /// in the replay would part it from those that hold it.
@@ -1136,7 +1168,14 @@ impl Community {
     /// categories, or setting it to follow its category, changes who can see it
     /// as setting its overwrites does, and needs the same: Manage Roles, a
     /// place above each role and member it touches, and what it changes held.
-    fn check_standing(&self, who: &PublicKey, change: Option<&PbChange>) -> Result<(), EntryError> {
+    /// Whatever changes who can see a channel lets nobody new into one that
+    /// `who` can't see.
+    fn check_standing(
+        &self,
+        who: &PublicKey,
+        author: &PublicKey,
+        change: Option<&PbChange>,
+    ) -> Result<(), EntryError> {
         match change {
             Some(PbChange::RotateIdentity(c)) => {
                 let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
@@ -1222,10 +1261,113 @@ impl Community {
                         Subject::Member(member) => self.require_above(who, member)?,
                     }
                 }
-                Ok(())
+                self.check_hidden(who, author, change)
             }
+            Some(
+                PbChange::SetOverwrite(_)
+                | PbChange::SetMemberRoles(_)
+                | PbChange::EditRole(_)
+                | PbChange::DeleteRole(_),
+            ) => self.check_hidden(who, author, change),
             _ => Ok(()),
         }
+    }
+
+    /// This state after `change` by `author`, made next.
+    fn with_change(&self, author: &PublicKey, change: &PbChange) -> Result<Self, EntryError> {
+        let mut after = self.clone();
+        let context = Context {
+            author: *author,
+            sequence: self.head_sequence + 1,
+            time: self.head_time,
+        };
+        after.change(&context, change.clone())?;
+        Ok(after)
+    }
+
+    /// Refuses `author`'s `change` where it lets into a channel or category
+    /// that `who` can't see a member who can't see it now, or a role that by
+    /// itself couldn't: nobody may hold it yet. A category counts by its own
+    /// overwrites, since channels made in it later take them. A change the
+    /// replay refuses anyway is left to it.
+    fn check_hidden(
+        &self,
+        who: &PublicKey,
+        author: &PublicKey,
+        change: Option<&PbChange>,
+    ) -> Result<(), EntryError> {
+        let views = |p: Permissions| p.contains(Permissions::VIEW_CHANNEL);
+        let hidden =
+            |overwrites: &_| !views(self.member_permissions(who, overwrites, self.head_time));
+        let channels = self.channels.values().map(|c| self.overwrites_of(c));
+        let categories = self.categories.values().map(|c| &c.overwrites);
+        if !channels.chain(categories).any(hidden) {
+            return Ok(());
+        }
+        let Some(Ok(after)) = change.map(|c| self.with_change(author, c)) else {
+            return Ok(());
+        };
+        // The overwrites of each place now and then, the same ones once.
+        let mut places: Vec<(&BTreeMap<_, _>, &BTreeMap<_, _>)> = Vec::new();
+        let channels = self.channels.iter().filter_map(|(id, c)| {
+            let then = after.channels.get(id)?;
+            Some((self.overwrites_of(c), after.overwrites_of(then)))
+        });
+        let categories = self.categories.iter().filter_map(|(id, c)| {
+            let then = after.categories.get(id)?;
+            Some((&c.overwrites, &then.overwrites))
+        });
+        for place in channels.chain(categories) {
+            if hidden(place.0) && !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        // Members holding the same roles see the same, but for those with
+        // overwrites of their own.
+        let named: BTreeSet<&PublicKey> = places
+            .iter()
+            .flat_map(|(now, then)| now.keys().chain(then.keys()))
+            .filter_map(|subject| match subject {
+                Subject::Member(member) => Some(member),
+                Subject::Role(_) => None,
+            })
+            .collect();
+        let mut alike = BTreeMap::new();
+        let mut members = Vec::new();
+        for (key, member) in self.members.iter().filter(|(_, m)| m.bot.is_none()) {
+            let roles = (&member.roles, &after.members[key].roles);
+            if named.contains(key) || self.acts_as_owner(key) {
+                members.push((key, roles.0 != roles.1));
+            } else {
+                alike.entry(roles).or_insert(key);
+            }
+        }
+        members.extend(
+            alike
+                .into_iter()
+                .map(|((now, then), key)| (key, now != then)),
+        );
+        let powers = self.roles.iter().any(|(id, role)| {
+            let then = after.roles.get(id);
+            then.is_some_and(|then| then.permissions != role.permissions)
+        });
+        for (now, then) in places {
+            let same = now == then && !powers;
+            let lets_in = members.iter().any(|&(member, moved)| {
+                (moved || !same)
+                    && views(after.member_permissions(member, then, self.head_time))
+                    && !views(self.member_permissions(member, now, self.head_time))
+            });
+            let opens_to_role = !same
+                && after.roles.keys().any(|&role| {
+                    views(after.lone_role_permissions(role, then))
+                        && !views(self.lone_role_permissions(role, now))
+                });
+            if lets_in || opens_to_role {
+                return Err(EntryError::OpensHiddenChannel);
+            }
+        }
+        Ok(())
     }
 
     /// Whether whoever made `invite` is banned from this community: it

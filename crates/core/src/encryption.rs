@@ -1264,6 +1264,8 @@ impl Device {
             profile: self.profile.clone(),
             token_key: self.token_key.map(|k| k.to_vec()).unwrap_or_default(),
             key_commitment: key_commitment(key).to_vec(),
+            newest_names_key: Vec::new(),
+            disappears_after: 0,
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),

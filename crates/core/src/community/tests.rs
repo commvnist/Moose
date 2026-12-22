@@ -4151,9 +4151,19 @@ fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_sti
         older.entries.push(signed);
         assert!(sees(&Community::replay(&older.entries).unwrap()));
 
-        // Who manages roles may, as they may by its permissions.
-        let signed = log.next(&keeper.key, way);
-        assert_eq!(log.state.check_new(&signed), Ok(()));
+        // Who manages roles may once they see it, not before.
+        let signed = log.next(&keeper.key, way.clone());
+        assert_eq!(
+            log.state.check_new(&signed),
+            Err(EntryError::OpensHiddenChannel)
+        );
+        let mut seen = log.clone();
+        let keeper_sees = Subject::Member(keeper.id());
+        for to in [Target::Category(closed), Target::Category(open)] {
+            seen.by(&owner, overwrite(to, keeper_sees, VIEW, Permissions::NONE));
+        }
+        let signed = seen.next(&keeper.key, way);
+        assert_eq!(seen.state.check_new(&signed), Ok(()));
     }
     // What doesn't change who sees it needs Manage Channels alone.
     let renamed = edit(&|e| e.name = Some("lounge".into()));
@@ -4163,4 +4173,224 @@ fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_sti
     log.by(&owner, hide(Target::Category(second)));
     let signed = log.next(&mallory.key, edit(&|e| e.category = Some(second)));
     assert_eq!(log.state.check_new(&signed), Ok(()));
+}
+
+/// A community with places Mallory, who manages roles and channels, can't
+/// see, and Kim, who does too from a higher role, can. @everyone holds no
+/// View Channels; Bob has it from a role, Dave holds no role.
+struct Hidden {
+    log: Log,
+    owner: Person,
+    kim: Person,
+    mallory: Person,
+    bob: Person,
+    /// Let into every place, and allowed nothing else.
+    sara: Person,
+    /// Each change that opens one, and whether that lets a member into a
+    /// channel (or only a role nobody holds, or into an empty category).
+    ways: Vec<(&'static str, PbChange, bool)>,
+    den: Id,
+    idle: Id,
+    staff: Id,
+}
+
+fn hidden_places() -> Hidden {
+    use pb::set_overwrite::Target;
+    let [owner, kim, mallory, bob, sara, dave] = std::array::from_fn(|_| Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&kim, &mallory, &bob, &sara, &dave] {
+        log.admit(&owner, person);
+    }
+    let manages = Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | VIEW;
+    // Each new role is the lowest.
+    let mut add = |name, permissions| log.by(&owner, role(name, permissions)).sequence;
+    let heads = add("Heads", manages);
+    let keepers = add("Keepers", manages);
+    let staff = add("Staff", Permissions::NONE);
+    let muted = add("Muted", Permissions::NONE);
+    let readers = add("Readers", VIEW);
+    let guests = add("Guests", Permissions::NONE);
+    let idle = add("Idle", Permissions::NONE);
+    log.by(&owner, set_roles(&kim, &[heads, staff]));
+    log.by(&owner, set_roles(&mallory, &[keepers, muted]));
+    log.by(&owner, set_roles(&bob, &[readers, muted]));
+    log.by(&owner, set_roles(&sara, &[staff]));
+    let allowed = |role, permissions: Permissions| {
+        PbChange::EditRole(pb::EditRole {
+            role,
+            permissions: Some(permissions.0),
+            ..Default::default()
+        })
+    };
+    let unseeing = Permissions::EVERYONE_DEFAULT.minus(VIEW);
+    log.by(&owner, allowed(EVERYONE, unseeing));
+
+    let none = Permissions::NONE;
+    let set = |log: &mut Log, to: Target, role, allow, deny| {
+        log.by(&owner, overwrite(to, Subject::Role(role), allow, deny));
+    };
+    let close = |log: &mut Log, to: Target| {
+        set(log, to, EVERYONE, none, VIEW);
+        set(log, to, staff, VIEW, none);
+    };
+    let closed = log.by(&owner, category("Staff")).sequence;
+    let vault = log.by(&owner, category("Vault")).sequence;
+    let open = log.by(&owner, category("Open")).sequence;
+    close(&mut log, Target::Category(closed));
+    close(&mut log, Target::Category(vault));
+    let room = log.by(&owner, channel("room", closed)).sequence;
+    let den = log.by(&owner, channel("den", 0)).sequence;
+    close(&mut log, Target::Channel(den));
+    // Closed to one role, whose holders would see it without.
+    let club = log.by(&owner, channel("club", 0)).sequence;
+    set(&mut log, Target::Channel(club), muted, none, VIEW);
+    let attic = log.by(&owner, channel("attic", 0)).sequence;
+    set(&mut log, Target::Channel(attic), keepers, none, VIEW);
+    for to in [club, attic] {
+        set(&mut log, Target::Channel(to), staff, VIEW, none);
+    }
+
+    let mut ways = Vec::new();
+    for subject in [
+        Subject::Member(mallory.id()),
+        Subject::Member(bob.id()),
+        Subject::Role(idle),
+        Subject::Role(EVERYONE),
+    ] {
+        for (to, held) in [
+            (Target::Channel(room), true),
+            (Target::Channel(den), true),
+            (Target::Category(closed), true),
+            (Target::Category(vault), false),
+        ] {
+            let lets_in = held && subject != Subject::Role(idle);
+            ways.push(("an overwrite", overwrite(to, subject, VIEW, none), lets_in));
+        }
+    }
+    let given = [
+        ("a role to oneself", &mallory, vec![keepers, muted, staff]),
+        ("a role to another", &bob, vec![readers, muted, staff]),
+        ("a role off oneself", &mallory, vec![keepers]),
+        ("a role off another", &bob, vec![readers]),
+    ];
+    for (way, who, roles) in given {
+        ways.push((way, set_roles(who, &roles), true));
+    }
+    let delete = PbChange::DeleteRole(pb::DeleteRole { role: muted });
+    let edit = |category, synced_with_category| {
+        PbChange::EditChannel(pb::EditChannel {
+            channel: room,
+            category,
+            synced_with_category,
+            ..Default::default()
+        })
+    };
+    ways.extend([
+        ("a role deleted", delete, true),
+        ("a role nobody holds may view", allowed(guests, VIEW), false),
+        (
+            "everyone may view",
+            allowed(EVERYONE, unseeing | VIEW),
+            true,
+        ),
+        ("into an open category", edit(Some(open), None), true),
+        ("out of its category", edit(Some(0), None), true),
+        ("following none", edit(None, Some(false)), true),
+    ]);
+    Hidden {
+        log,
+        owner,
+        kim,
+        mallory,
+        bob,
+        sara,
+        ways,
+        den,
+        idle,
+        staff,
+    }
+}
+
+#[test]
+fn who_cannot_see_a_channel_opens_it_to_nobody_though_older_logs_that_did_still_replay() {
+    let mut h = hidden_places();
+    let refused = Err(EntryError::OpensHiddenChannel);
+    let viewers = |c: &Community| -> Vec<_> {
+        let channels = c.channels.keys();
+        channels.map(|&id| (id, c.channel_viewers(id))).collect()
+    };
+    for (way, change, lets_in) in h.ways {
+        let signed = h.log.next(&h.mallory.key, change);
+        let c = &h.log.state;
+        assert_eq!(c.check_new(&signed), refused, "{way}");
+        assert_eq!(c.check_vouched(&signed, &h.mallory.id()), refused, "{way}");
+        // Seeing it without being able to do this isn't enough.
+        assert_eq!(c.check_vouched(&signed, &h.sara.id()), refused, "{way}");
+        assert_eq!(c.check_vouched(&signed, &h.kim.id()), Ok(()), "{way}");
+        assert_eq!(c.check_vouched(&signed, &h.owner.id()), Ok(()), "{way}");
+
+        let mut older = h.log.clone();
+        older.state.apply(&signed).unwrap();
+        older.entries.push(signed);
+        let replayed = Community::replay(&older.entries).unwrap();
+        assert_eq!(replayed.head_hash, older.state.head_hash);
+        assert_eq!(viewers(&replayed), viewers(&older.state));
+        assert_eq!(viewers(&replayed) != viewers(c), lets_in, "{way}");
+    }
+}
+
+#[test]
+fn who_sees_a_channel_still_manages_who_does() {
+    use pb::set_overwrite::Target;
+    let mut h = hidden_places();
+    for (way, change, _) in h.ways {
+        for author in [&h.kim, &h.owner] {
+            let signed = h.log.next(&author.key, change.clone());
+            assert_eq!(h.log.state.check_new(&signed), Ok(()), "{way}");
+            h.log.state.clone().apply(&signed).unwrap();
+        }
+    }
+    // Mallory makes a channel private and public again, as the app does it.
+    let (log, mallory) = (&mut h.log, &h.mallory);
+    let own = log.by(mallory, channel("own", 0)).sequence;
+    let everyone = Subject::Role(EVERYONE);
+    let none = Permissions::NONE;
+    for (subject, allow, deny) in [
+        (Subject::Member(mallory.id()), VIEW, none),
+        (everyone, none, VIEW),
+        (Subject::Member(h.bob.id()), VIEW, none),
+        (everyone, none, none),
+    ] {
+        let change = overwrite(Target::Channel(own), subject, allow, deny);
+        let signed = log.next(&mallory.key, change);
+        assert_eq!(log.state.check_new(&signed), Ok(()));
+        log.state.apply(&signed).unwrap();
+    }
+}
+
+#[test]
+fn a_channel_one_cannot_see_may_be_closed_further_and_its_readers_roles_changed() {
+    use pb::set_overwrite::Target;
+    let mut h = hidden_places();
+    let den = Target::Channel(h.den);
+    let none = Permissions::NONE;
+    let renamed = pb::EditRole {
+        role: h.staff,
+        name: Some("Crew".into()),
+        permissions: Some(none.0),
+        ..Default::default()
+    };
+    for change in [
+        overwrite(den, Subject::Role(h.staff), none, VIEW),
+        overwrite(den, Subject::Role(h.staff), none, none),
+        overwrite(den, Subject::Member(h.sara.id()), none, VIEW),
+        set_roles(&h.sara, &[]),
+        PbChange::EditRole(renamed),
+        PbChange::DeleteRole(pb::DeleteRole { role: h.staff }),
+        // One the member sees already by another.
+        set_roles(&h.sara, &[h.staff, h.idle]),
+    ] {
+        let signed = h.log.next(&h.mallory.key, change);
+        assert_eq!(h.log.state.check_new(&signed), Ok(()));
+    }
 }

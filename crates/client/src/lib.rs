@@ -169,6 +169,9 @@ fn change_refused(e: &EntryError) -> String {
             "That would change who can see the channel, which needs the “Manage roles” permission."
                 .into()
         }
+        EntryError::OpensHiddenChannel => {
+            "That would let people into a channel you can't see. Ask someone who can see it.".into()
+        }
         EntryError::Hierarchy => {
             "Your highest role has to be above theirs (and above any role you give or take).".into()
         }
@@ -1093,6 +1096,8 @@ impl Queued {
             thread: self.thread().map_or(0, |t| t.id),
             thread_hash: self.thread().map_or_else(Vec::new, |t| t.hash.to_vec()),
             title: self.title().to_owned(),
+            disappears_after: 0,
+            target_time: 0,
             content: Some(self.content.clone()),
             webhook: self.relay.map_or(0, |(w, _)| w),
             webhook_post: self.relay.map_or(0, |(_, p)| p),
@@ -2479,6 +2484,9 @@ impl Engine {
                 .collect(),
             deletions_kept: !self.deletions_missed,
             deletions_whole: true,
+            names_key_told: Vec::new(),
+            judges_from: 0,
+            opened_anyway: Vec::new(),
             sent: self
                 .sent
                 .iter()
@@ -2488,6 +2496,7 @@ impl Engine {
                     id: t.id,
                     channel: t.channel,
                     text: Some(t.text.saved()),
+                    server_time: 0,
                 })
                 .collect(),
             opened: self
@@ -7927,6 +7936,7 @@ impl Engine {
                 attach_secrets: Vec::new(),
                 delete_tag,
                 deletes,
+                disappears_after: None,
             }),
         );
         Ok(())
