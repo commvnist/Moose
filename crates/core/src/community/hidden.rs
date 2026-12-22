@@ -198,8 +198,24 @@ impl Community {
         author: &PublicKey,
         change: &PbChange,
     ) -> Result<(), EntryError> {
+        if self.opens_hidden(who, author, change, false).is_empty() {
+            Ok(())
+        } else {
+            Err(EntryError::OpensHiddenChannel)
+        }
+    }
+
+    /// The places [`Community::check_hidden`] refuses `change` for: channels
+    /// by their id, a category as none. Only the first unless `all`.
+    pub(super) fn opens_hidden(
+        &self,
+        who: &PublicKey,
+        author: &PublicKey,
+        change: &PbChange,
+        all: bool,
+    ) -> Vec<Option<Id>> {
         if self.leaves_views(change) {
-            return Ok(());
+            return Vec::new();
         }
         let hidden = |overwrites: &Overwrites| {
             let permissions = self.member_permissions(who, overwrites, self.head_time);
@@ -213,25 +229,26 @@ impl Community {
         let categories = self.categories.iter().map(|(id, c)| (id, &c.overwrites));
         let categories: Vec<_> = categories.filter(|(_, now)| hidden(now)).collect();
         if channels.is_empty() && categories.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         let Ok(after) = self.with_change(author, change) else {
-            return Ok(());
+            return Vec::new();
         };
         // The overwrites of each place now and then.
         let channels = channels.into_iter().filter_map(|(id, now)| {
             let then = after.channels.get(id)?;
-            Some((now, after.overwrites_of(then)))
+            Some((Some(*id), now, after.overwrites_of(then)))
         });
         let categories = categories.into_iter().filter_map(|(id, now)| {
             let then = after.categories.get(id)?;
-            Some((now, &then.overwrites))
+            Some((None, now, &then.overwrites))
         });
-        let places: Vec<(&Overwrites, &Overwrites)> = channels.chain(categories).collect();
+        let places: Vec<(Option<Id>, &Overwrites, &Overwrites)> =
+            channels.chain(categories).collect();
 
         let named = places
             .iter()
-            .flat_map(|(now, then)| now.iter().chain(*then));
+            .flat_map(|(_, now, then)| now.iter().chain(*then));
         let gone: BTreeSet<&PublicKey> = named
             .filter(|(_, overwrite)| decides(**overwrite).is_some())
             .filter_map(|(subject, _)| match subject {
@@ -257,14 +274,12 @@ impl Community {
             Views::with(&after, &people, now.holders.clone())
         };
         let same = !moved && now.base == then.base && now.administrators == then.administrators;
-        let opens = places.into_iter().any(|(before, after)| {
+        let opened = places.into_iter().filter(|(_, before, after)| {
             let same = same && before == after;
             !same && !then.viewers(after).within(&now.viewers(before))
         });
-        if opens {
-            return Err(EntryError::OpensHiddenChannel);
-        }
-        Ok(())
+        let most = if all { usize::MAX } else { 1 };
+        opened.map(|(place, ..)| place).take(most).collect()
     }
 
     /// Whether `change` plainly moves nobody's sight of anything: one that

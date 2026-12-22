@@ -1929,6 +1929,13 @@ impl Session {
         Ok(())
     }
 
+    /// The person chose to send in `channel` though the entry `entry`
+    /// opened it (its `opened`): what waits there goes out.
+    pub fn send_anyway(&mut self, channel: f64, entry: f64, now_ms: f64) {
+        let (channel, entry) = (channel as Id, entry as u64);
+        self.engine.send_anyway(channel, entry, now_ms as u64);
+    }
+
     /// Whether a deletion in `channel` may go without telling the server
     /// who sends it ([`Engine::seals_deletions`]).
     pub fn seals_deletions(&self, channel: f64) -> bool {
@@ -2412,6 +2419,14 @@ impl Session {
                         "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
                         "slowmode": ch.slowmode_seconds,
                         "slowWait": self.engine.slowmode_wait(*id),
+                        // Who opened it against the rules, and by which
+                        // entry: what is written there waits for the
+                        // person (`send_anyway`), or for someone who
+                        // manages it to set who sees it. Else null.
+                        "opened": self.engine.opening(*id).map(|o| json!({
+                            "by": hex(&o.by),
+                            "entry": o.sequence,
+                        })),
                         "voice": self.engine.voice().get(id).into_iter().flatten().map(|(identity, device)| json!({
                             "identity": hex(identity),
                             "device": b64(device.as_bytes()),

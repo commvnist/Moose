@@ -15,6 +15,7 @@ mod catch_up;
 pub mod mentions;
 mod missing_keys;
 mod moderation;
+mod opened;
 mod place;
 mod placement;
 mod restored;
@@ -35,6 +36,8 @@ use catch_up::Gossip;
 use missing_keys::{Answered, LateAnswers, MissingKeys};
 pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
+pub use opened::Opening;
+use opened::Openings;
 pub use place::Place;
 use place::{Outside, Restarts};
 pub use restored::Restored;
@@ -1637,6 +1640,7 @@ pub struct Engine {
     sent: VecDeque<SentText>,
     /// As this server's last Ready said.
     hub_clears: bool,
+    openings: Openings,
     server_clock: ServerClock,
     /// The messages opened lately, by channel and body id, newest last, at
     /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
@@ -1755,6 +1759,7 @@ impl Engine {
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
             hub_clears: false,
+            openings: Openings::default(),
             server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
             lost_branch: Vec::new(),
@@ -2591,8 +2596,8 @@ impl Engine {
             deletions_kept: !self.deletions_missed,
             deletions_whole: true,
             names_key_told: self.names_keys_told.iter().map(|id| id.to_vec()).collect(),
-            judges_from: 0,
-            opened_anyway: Vec::new(),
+            judges_from: self.openings.judges_from,
+            opened_anyway: self.openings.saved(),
             introduced: false,
             sent: self
                 .sent
@@ -2707,6 +2712,8 @@ impl Engine {
         engine
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
+        // The log says again what it opened since this device judges it.
+        engine.openings = Openings::restored(state.judges_from, &state.opened_anyway);
         for entry in &state.log {
             let _ = engine.take_entry(entry);
         }
@@ -4310,6 +4317,7 @@ impl Engine {
                 .webhooks
                 .get(&post.webhook)
                 .is_some_and(|w| w.channel == post.channel)
+                && self.openings.of(post.channel).is_none()
                 && community.may_relay(&me, post.webhook, self.now);
             let ch = self.channels.entry(post.channel).or_default();
             let queued = ch.outbox.iter().any(
@@ -6253,6 +6261,9 @@ impl Engine {
             return false;
         };
         state.log.truncate(base + 1);
+        // What the winning side holds is new here.
+        state.judges_from = state.judges_from.min(base as u64 + 1);
+        state.opened_anyway.retain(|o| o.sequence <= base as u64);
         state.log.extend(side.entries.iter().cloned());
         if !lost.is_empty() {
             state.replay_from = state.replay_from.min(base as u64);
@@ -6415,6 +6426,7 @@ impl Engine {
             return self.all_outside_ended();
         }
         self.removed = false;
+        self.openings.start(c.head_sequence);
         self.carry_lost_branch();
         // The join or founding is done; a later sign-in only signs in. A
         // founding goes on to what the log lacks of its setup, judged on
@@ -6701,6 +6713,7 @@ impl Engine {
             self.fetch_entries();
             return Vec::new();
         }
+        let opened = self.judge_opening(next, entry);
         let applied = match &mut self.community {
             None => match Community::found(entry) {
                 Ok((c, _)) if self.wrong_root(&c.root_hash) => {
@@ -6728,6 +6741,7 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        let settled = self.openings_after(&decoded, opened);
         let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
             self.moved_on(slot);
@@ -6795,6 +6809,8 @@ impl Engine {
             }
         }
         self.events.push(Event::CommunityChanged);
+        // What waited there goes on.
+        changed.extend(settled);
         changed
     }
 
@@ -8051,7 +8067,11 @@ impl Engine {
         let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
         let queued = self.slot_channels(slot).into_iter().find(|c| {
             group.is_some_and(|g| g.channel_epoch(*c).is_some())
-                && self.channels.get(c).is_some_and(|ch| !ch.outbox.is_empty())
+                && self
+                    .channels
+                    .get(c)
+                    .and_then(|ch| ch.outbox.front())
+                    .is_some_and(|next| !self.waits_for_person(*c, next))
         });
         let Some(channel) = queued else {
             self.idle(slot);
@@ -8658,6 +8678,7 @@ impl Engine {
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
+        let let_in = self.openings.let_in(channel, &opened.identity);
         let group = self
             .slot_of(channel)
             .and_then(|slot| self.slots.get_mut(&slot))
@@ -8671,7 +8692,7 @@ impl Engine {
         }
         match &opened.content.kind {
             Some(pb::content::Kind::KeyringRequest(_))
-                if opened.device != mine && !ch.keyring_claimed.contains(&id) =>
+                if opened.device != mine && !let_in && !ch.keyring_claimed.contains(&id) =>
             {
                 // Not entitled, behind the log, or named as a member whose
                 // keys failed: another reader answers, or the requester

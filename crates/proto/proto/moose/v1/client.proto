@@ -66,8 +66,8 @@ message ClientState {
   // 16 bytes each, of those no other key it holds opens; the log's first is
   // never among them.
   repeated bytes names_key_told = 63;
-  // The log sequence after which this device judges by the rules for new
-  // entries what a live entry opens; 0: not set yet.
+  // The log sequence from which this device judges by the rules for new
+  // entries what an entry opens; 0: not set yet.
   uint64 judges_from = 64;
   // Where the person chose to send although an entry opened the channel
   // against those rules.

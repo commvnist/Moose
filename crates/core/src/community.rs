@@ -1485,6 +1485,24 @@ impl Community {
         Ok(after)
     }
 
+    /// The channels `signed`, the next entry, opens to someone against the
+    /// rules for new entries. A server that keeps them never gives an app
+    /// such an entry; one that doesn't, or an older one, may.
+    pub fn opened_against_rules(&self, signed: &Signed) -> Vec<Id> {
+        let Ok((entry, author)) = open_entry(signed) else {
+            return Vec::new();
+        };
+        let change = entry.change.as_ref();
+        match (self.check_standing(&author, &author, change), change) {
+            (Err(EntryError::OpensChannel), Some(PbChange::EditChannel(c))) => vec![c.channel],
+            (Err(EntryError::OpensHiddenChannel), Some(change)) => {
+                let places = self.opens_hidden(&author, &author, change, true);
+                places.into_iter().flatten().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether whoever made `invite` is banned from this community: it
     /// lets nobody in then. A group's invites name who they are for, whom
     /// its owner keeps out apart from who asked them in.
