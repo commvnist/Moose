@@ -50,6 +50,10 @@ by hand.
   its data, your keys and the messages kept on the phone included
   ([android/README.md](android/README.md#install-and-update)).
 
+### Fixed
+
+- **The Android app opens again.** It closed at once whenever it was started.
+
 ## [0.8.1] - 2026-12-21
 
 First look under Settings › Devices, and remove any device you don't know:

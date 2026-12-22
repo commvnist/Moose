@@ -44,6 +44,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // Capacitor also calls this while it makes the activity, before the
+        // rest of onCreate, which opens the intent itself.
+        if (client == null) return;
         // Over a page of the app (a call, say), a link opens only once the
         // person agrees, as in the desktop app.
         String link = linkIn(intent);
