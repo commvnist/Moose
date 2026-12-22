@@ -276,13 +276,29 @@ fn stored_send_id(sender_device: &[u8], m: &pb::SendMessage) -> Option<Vec<u8>> 
     if m.send_id.is_empty() {
         None
     } else if sender_device.is_empty() {
-        let mut hash = Sha256::new_with_prefix(b"moose.v1 sealed-send-id");
-        hash.update(&m.send_id);
-        hash.update(&m.delete_tag);
-        Some(hash.finalize()[..16].to_vec())
+        Some(sealed_send_id(&m.send_id, &m.delete_tag))
     } else {
         Some(m.send_id.clone())
     }
+}
+
+/// What a row with no sender device holds as its send id
+/// ([`stored_send_id`]).
+pub(crate) fn sealed_send_id(send_id: &[u8], delete_tag: &[u8]) -> Vec<u8> {
+    let mut hash = Sha256::new_with_prefix(b"moose.v1 sealed-send-id");
+    hash.update(send_id);
+    hash.update(delete_tag);
+    hash.finalize()[..16].to_vec()
+}
+
+/// Whether a message of a conversation keeps its sending device where it is
+/// stored. The sender is judged and charged by it as the message arrives;
+/// after that only slow mode (`slow`: on in its channel) still asks who
+/// sent it, and a deletion of a text with no `delete_tag`, which nothing
+/// else shows to be its sender's. `showing`: a text, not a control message,
+/// a pin list or a deletion, which nobody deletes by a tag.
+pub(crate) fn keeps_sender(slow: bool, showing: bool, delete_tag: &[u8]) -> bool {
+    slow || (showing && delete_tag.len() != 32)
 }
 
 /// The acceptance of a message stored with `m`'s send id and deletion tag in
@@ -1430,7 +1446,7 @@ impl Delivery {
         if !(m.send_id.is_empty() || m.send_id.len() == 16) {
             return Err(ApiError::malformed().into());
         }
-        // A sealed message is stored with no sender device, attaches only
+        // A sealed message comes with no sender device, attaches only
         // uploads whose secrets it shows, and pays in tokens; pins and
         // slow mode are judged by who sends, so those go signed in.
         let (sender_device, uploaders) = match sender {
@@ -1787,6 +1803,18 @@ impl Delivery {
             }
             gone.ids
         };
+        // From here on a conversation's message is stored and passed on
+        // without its sender.
+        let stored_device = if community.is_conversation()
+            && !keeps_sender(
+                community.slowmode_on(m.channel).await,
+                !m.control && !m.pins && m.deletes.is_empty(),
+                &m.delete_tag,
+            ) {
+            &[]
+        } else {
+            sender_device
+        };
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes)
              VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12)
@@ -1794,13 +1822,13 @@ impl Delivery {
              RETURNING id",
         )
         .bind(i(m.channel))
-        .bind(sender_device)
+        .bind(stored_device)
         .bind(i(epoch))
         .bind(&m.envelope)
         .bind(i(now))
         .bind(m.control)
         .bind(sp(community))
-        .bind(stored_send_id(sender_device, m))
+        .bind(stored_send_id(stored_device, m))
         .bind(i(m.thread))
         .bind(m.pins)
         .bind((!m.delete_tag.is_empty()).then_some(m.delete_tag.as_slice()))
@@ -1849,7 +1877,7 @@ impl Delivery {
         let stored = pb::StoredMessage {
             id: u(id),
             channel: m.channel,
-            sender_device: sender_device.to_vec(),
+            sender_device: stored_device.to_vec(),
             epoch,
             envelope: m.envelope.clone(),
             server_time: now,
@@ -1883,8 +1911,9 @@ impl Delivery {
     }
 
     /// The acceptance of the message already stored here with `m`'s send id
-    /// by this device (empty where `m` is sealed) or by a sealed sender, if
-    /// any: a message sent sealed, its answer lost, may come again signed.
+    /// by this device (empty where `m` is sealed) or with no sender, if any:
+    /// a message sent sealed, its answer lost, may come again signed, and a
+    /// conversation's is stored without its sender ([`keeps_sender`]).
     /// A sealed one is by the same sender, which the deletion tag shows
     /// ([`stored_send_id`]), or was stored before there were tags: an app
     /// updated between two tries sends the second with one. One a 0.6 app

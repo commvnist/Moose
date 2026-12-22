@@ -243,6 +243,73 @@ async fn a_copy_given_up_leaves_another_space_only_the_files_it_took_from_there(
     }
 }
 
+/// A hub from before 0.10 says who sent each message of a conversation and
+/// each file: a copy keeps neither, and every message, also where two from
+/// different devices come to one send id.
+#[tokio::test]
+async fn a_copy_keeps_no_sender_its_hub_names() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let secret = pb::Deletions {
+        deletions: vec![pb::Deletion {
+            id: 1,
+            secret: vec![1; 32],
+        }],
+    };
+    let tag = Some(vec![4u8; 32]);
+    // Id, device, whether it is a control message, tag, what it deletes.
+    let rows = [
+        (101i64, 1u8, false, tag.clone(), None),
+        (102, 2, false, tag.clone(), None),
+        (103, 1, true, None, None),
+        (104, 1, false, None, Some(secret.encode_to_vec())),
+        (105, 1, false, None, None),
+    ];
+    for (id, device, control, tag, deletes) in rows {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control,
+                                   send_id, delete_tag, deletes)
+             VALUES ($1, $2, $3, $4, 0, '\\x01', 1700000000, $5, $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(chat.space as i64)
+        .bind(chat.channel as i64)
+        .bind(vec![device; 32])
+        .bind(control)
+        .bind(vec![if id < 103 { 7u8 } else { id as u8 }; 16])
+        .bind(tag)
+        .bind(deletes)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    }
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let copy = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let kept: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT id, sender_device, send_id FROM messages WHERE space = $1 AND id > 100 ORDER BY id",
+    )
+    .bind(copy as i64)
+    .fetch_all(&b.pool)
+    .await
+    .unwrap();
+    // As the hub makes them itself for a message it stores with no sender.
+    let sealed = |id: u8, tag: &[u8]| {
+        let all = [b"moose.v1 sealed-send-id", &[id; 16][..], tag].concat();
+        Some(<sha2::Sha256 as sha2::Digest>::digest(all)[..16].to_vec())
+    };
+    assert_eq!(
+        kept,
+        [
+            (101, vec![], sealed(7, &[4; 32])),
+            (102, vec![], None),
+            (103, vec![], sealed(103, &[])),
+            (104, vec![], sealed(104, &[])),
+            (105, vec![1; 32], Some(vec![105; 16])),
+        ]
+    );
+}
+
 /// `MoveSpace` until the copy is complete; its id.
 async fn until_ready(client: &mut Client, from: &str, space: u64, root: &[u8]) -> u64 {
     let started = std::time::Instant::now();

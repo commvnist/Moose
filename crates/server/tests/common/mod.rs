@@ -839,6 +839,36 @@ pub fn device(person: &Person) -> Device {
     .unwrap()
 }
 
+/// Starts `channel`'s group as `owner`, committed at the server; the
+/// channel's epoch after.
+pub async fn start_group(client: &mut Client, owner: &Person, channel: u64) -> u64 {
+    let me = device(owner);
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
+    let mut group = me
+        .create_group(channel, 0, readers_at(&entries, channel, 0).head)
+        .unwrap();
+    let commit = me
+        .reconcile(&mut group, &readers, &|_| None, false)
+        .unwrap()
+        .expect("the group needs a commit");
+    let submit = pb::SubmitCommit {
+        group: 0,
+        channel,
+        epoch: group.epoch(),
+        commit: commit.commit,
+        welcome: commit.welcome.unwrap_or_default(),
+        head_sequence: readers.head.sequence,
+        call: false,
+        tree: commit.tree.unwrap_or_default(),
+    };
+    let reply = client.request(Request::SubmitCommit(submit)).await.unwrap();
+    let Reply::CommitAccepted(accepted) = reply else {
+        panic!("unexpected reply {reply:?}")
+    };
+    accepted.epoch
+}
+
 /// Who may read `channel` at log sequence `through`, replayed from the
 /// server's entries, as a client computes it.
 pub fn readers_at(entries: &[Signed], channel: u64, through: u64) -> Readers {

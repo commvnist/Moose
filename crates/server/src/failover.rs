@@ -1323,7 +1323,8 @@ async fn reached_meanwhile(
 /// Whether a member of `at_fork`, the state at the split, other than
 /// `signer` reached the copy `service` within `window` (Unix seconds,
 /// exclusive start, inclusive end): an entry after the split signed by
-/// anyone else, a message from a device not the signer's, or a span of
+/// anyone else, a message not from a device on record as the signer's
+/// (a conversation's are stored without their sender), or a span of
 /// contact from the home of a member other than the signer (not
 /// `signer_home`, the server that took the failover, nor this one); for a
 /// community, from another server its log names to keep copies, which
@@ -1425,10 +1426,11 @@ async fn server_reached(
 
 /// Whether `member` of `at_fork`, the state at the split, wrote to the copy
 /// `service` after `after` (Unix seconds): an entry after the split they
-/// signed, a message from one of their devices, or one stored sealed, with
-/// no device on record, which may be theirs, until `signed_by` (the
-/// failover's time and the margin): sealed writes after it are other
-/// members' while the old hub hasn't heard of the failover yet.
+/// signed, a message from one of their devices, or one stored with no
+/// device on record, as a conversation's are and a community's sealed
+/// texts, which may be theirs, until `signed_by` (the failover's time and
+/// the margin): such writes after it are other members' while the old hub
+/// hasn't heard of the failover yet.
 async fn wrote_after(
     app: &App,
     service: &CommunityService,

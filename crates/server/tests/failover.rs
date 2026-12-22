@@ -450,25 +450,36 @@ async fn a_failover_by_a_member_kicked_on_the_cut_off_side_gives_way_to_that_sid
     .await;
 }
 
-/// A message from Bob's device that a took just now, in `chat`: sealed,
-/// with no sending device on record, where `sealed`.
-async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation, sealed: bool) {
+/// A message from Bob's device that a took just now, in `chat`, stored with
+/// the device, as before 0.10.
+async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation) {
     sqlx::query(
         "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
          VALUES (1000000, $1, $2, $3, 0, $4, $5, false)",
     )
     .bind(chat.space as i64)
     .bind(chat.channel as i64)
-    .bind(if sealed {
-        vec![]
-    } else {
-        chat.bob.device.public().to_vec()
-    })
+    .bind(chat.bob.device.public().to_vec())
     .bind(vec![1u8])
     .bind(now() as i64)
     .execute(&a.pool)
     .await
     .unwrap();
+}
+
+/// A text of Alice's that a takes now, as her app sends one.
+async fn alice_writes_to_a(chat: &mut Conversation) {
+    let epoch = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    let text = pb::SendMessage {
+        channel: chat.channel,
+        epoch,
+        envelope: vec![1; 32],
+        send_id: vec![7; 16],
+        delete_tag: moose_core::deletion::tag(&[7; 32]).to_vec(),
+        ..Default::default()
+    };
+    let sent = chat.at_a_alice.request(Request::SendMessage(text)).await;
+    assert!(matches!(sent, Ok(Reply::MessageAccepted(_))), "{sent:?}");
 }
 
 /// A reachable old hub doesn't take a failover a member whose report says
@@ -481,15 +492,15 @@ async fn an_old_hub_refuses_a_failover_whose_reporter_wrote_to_it_since() {
     refuses_a_failover_after_a_message_since(false).await;
 }
 
-/// A message stored sealed (here a conversation's row standing in for a
-/// community's, where sealed texts are stored) may be any member's, the
-/// reporter's included, so it refuses the failover too.
+/// A conversation's messages are stored without their sender, so one that
+/// another member, who still reached the old hub, wrote there may be the
+/// reporter's: it refuses the failover too, and nothing said there is lost.
 #[tokio::test]
-async fn an_old_hub_refuses_a_failover_once_anyone_wrote_to_it_sealed_since() {
+async fn an_old_hub_refuses_a_failover_once_anyone_wrote_to_it_since() {
     refuses_a_failover_after_a_message_since(true).await;
 }
 
-async fn refuses_a_failover_after_a_message_since(sealed: bool) {
+async fn refuses_a_failover_after_a_message_since(anyone: bool) {
     let (all, cut) = three_linking(&[B]).await;
     let (a, b, c) = (&all[0], &all[1], &all[2]);
     let Split {
@@ -501,7 +512,11 @@ async fn refuses_a_failover_after_a_message_since(sealed: bool) {
     } = split_conversation(&all).await;
 
     cut.send_replace(true);
-    bob_wrote_to_a(a, &chat, sealed).await;
+    if anyone {
+        alice_writes_to_a(&mut chat).await;
+    } else {
+        bob_wrote_to_a(a, &chat).await;
+    }
     at_b_bob.open_space(at_b).await.unwrap();
     until_out_of_reach(b, at_b).await;
     let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
@@ -527,6 +542,12 @@ async fn refuses_a_failover_after_a_message_since(sealed: bool) {
         .entry(&chat.alice.identity, invite(b"still here"))
         .await;
     chat.at_a_alice.submit(entry).await.unwrap();
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE space = $1")
+        .bind(chat.space as i64)
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(held, 1, "the message written meanwhile");
 }
 
 /// A replica that followed a failover the old hub then refused (here
@@ -545,7 +566,7 @@ async fn a_replica_that_followed_a_failover_the_old_hub_refused_is_deleted() {
     } = split_conversation(&all).await;
 
     cut.send_replace(true);
-    bob_wrote_to_a(a, &chat, false).await;
+    bob_wrote_to_a(a, &chat).await;
     at_b_bob.open_space(at_b).await.unwrap();
     until_out_of_reach(b, at_b).await;
     until_out_of_reach(c, at_c).await;

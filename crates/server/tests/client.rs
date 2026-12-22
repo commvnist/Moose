@@ -5498,6 +5498,92 @@ async fn a_group_conversation_carries_texts_apart_from_the_community() {
     assert!(!bob_peer.engine.is_member());
 }
 
+/// The server gives a conversation's messages out without their sender:
+/// readers know it from inside each, live and in history, and each person
+/// deletes their own, from any of their devices, and nobody else's.
+#[tokio::test]
+async fn a_conversation_s_readers_know_who_wrote_what_comes_with_no_sender() {
+    let (server, owner, mut owner_peer, _general, mut bob_peer, space, chat) =
+        group_conversation().await;
+    let now = owner_peer.clock();
+    owner_peer.in_space(space).send_text(chat, "from her", now);
+    let hers = alongside(&mut owner_peer, bob_peer.text_in(space, chat, "from her")).await;
+    assert_eq!(hers.sender, owner.id());
+    let now = bob_peer.clock();
+    bob_peer.in_space(space).send_text(chat, "from him", now);
+    let his = alongside(&mut bob_peer, owner_peer.text_in(space, chat, "from him")).await;
+    assert_ne!(his.sender, owner.id());
+    let answers = [
+        pb::content::Kind::Reaction(pb::Reaction {
+            target: hers.id,
+            emoji: "👍".into(),
+            target_ref: hers.reference.to_vec(),
+            ..Default::default()
+        }),
+        pb::content::Kind::Edit(pb::Edit {
+            target: his.id,
+            target_ref: his.reference.to_vec(),
+            body: "from him, edited".into(),
+            ..Default::default()
+        }),
+    ];
+    for kind in answers {
+        let content = pb::Content { kind: Some(kind) };
+        let now = bob_peer.clock();
+        bob_peer
+            .in_space(space)
+            .send_content(chat, content, None, now);
+    }
+    let edited = |e: &Event| matches!(e, Event::Message(m) if m.text == "from him, edited" && m.sender == his.sender);
+    alongside(&mut bob_peer, owner_peer.until_in(space, edited)).await;
+
+    // Her other device reads it all from what is stored.
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&owner, &[&owner.device, &phone_key], 2);
+    let keys = || keys_for(&owner, &phone_key, document.clone());
+    let mut phone = Peer::connect(&server, keys(), Intent::SignIn).await;
+    let mut engine = Engine::in_space(keys(), DOMAIN, space, Intent::SignIn).unwrap();
+    engine.open_space(phone.clock());
+    phone.spaces.push(engine);
+    for (text, sender) in [("from her", hers.sender), ("from him", his.sender)] {
+        let read = alongside(&mut owner_peer, phone.text_in(space, chat, text)).await;
+        assert_eq!(read.sender, sender);
+    }
+
+    // It can't delete his, and deletes hers for everyone.
+    for text in [&his, &hers] {
+        let named = [(text.id, text.reference)];
+        let now = phone.clock();
+        phone
+            .in_space(space)
+            .delete_message(chat, &named, None, Signing::Known, now);
+    }
+    phone
+        .until_in(
+            space,
+            |e| matches!(e, Event::DeletionRefused { id, .. } if *id == his.id),
+        )
+        .await;
+    alongside(&mut phone, bob_peer.until_in(space, |e| deletes(e, &hers))).await;
+    let left: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM messages WHERE space = $1 AND id = ANY($2)")
+            .bind(space as i64)
+            .bind([hers.id as i64, his.id as i64])
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, [his.id as i64]);
+
+    let named: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE space = $1 AND sender_device <> ''",
+    )
+    .bind(space as i64)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(named, 0, "messages stored with their sender");
+}
+
 #[tokio::test]
 async fn a_conversation_invite_admits_only_the_invitee() {
     let (server, _owner, mut owner_peer, _general, _bob_peer, space, _chat) =

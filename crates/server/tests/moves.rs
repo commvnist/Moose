@@ -212,6 +212,16 @@ async fn messages(server: &TestServer, space: u64) -> Vec<MessageRow> {
     .unwrap()
 }
 
+/// What a copy of `space`'s messages at `server` holds: all of them, but
+/// not who sent those whose sender nothing needs, here the control message.
+async fn copied(server: &TestServer, space: u64) -> Vec<MessageRow> {
+    let mut rows = messages(server, space).await;
+    for row in rows.iter_mut().filter(|row| row.6) {
+        row.2.clear();
+    }
+    rows
+}
+
 type CommitRow = (i64, i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64);
 
 async fn commits(server: &TestServer, space: u64) -> Vec<CommitRow> {
@@ -265,7 +275,7 @@ async fn a_conversation_moves_to_a_members_home_with_its_history_and_members() {
     assert!(ready.member);
     let old_log = chat.at_a_alice.entries().await.unwrap();
     assert_eq!(at_b_bob.entries().await.unwrap(), old_log);
-    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
     assert_eq!(messages(b, id).await.len(), 3);
     assert_eq!(commits(b, id).await, commits(a, chat.space).await);
     let file: Vec<u8> =
@@ -775,7 +785,7 @@ async fn a_conversation_opens_where_it_moved_though_its_old_server_is_gone() {
     }
     cut.send_replace(true);
     landed(b, id).await;
-    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
     open_once_landed(&mut at_b_bob, id).await;
     let entry = at_b_bob
         .entry(&chat.bob.identity, invite(b"after the move"))
@@ -943,7 +953,7 @@ async fn the_sweep_resumes_a_copy_whose_copier_stopped() {
     moose_server::moves::sweep(&b.app).await.unwrap();
     landed(b, id).await;
     assert!(at_b_bob.open_space(id).await.unwrap().member);
-    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
 }
 
 /// A copier whose copy another copier took over while it waited on the
@@ -1502,7 +1512,7 @@ async fn a_conversation_lands_while_other_copies_take_every_place() {
     chat.at_a_bob.submit(moved).await.unwrap();
 
     landed(b, id).await;
-    assert_eq!(messages(b, id).await, messages(a, chat.space).await);
+    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
     assert_eq!(b.app.media.lacking(id).await.unwrap().0, 0);
 }
 

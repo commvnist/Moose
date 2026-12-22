@@ -554,3 +554,156 @@ async fn one_conversation_the_sweep_fails_on_holds_up_no_other() {
     unfounded.sort();
     assert_eq!(left, unfounded, "{last} is deleted");
 }
+
+/// Alice's text channel in the conversation she has open, with slow mode of
+/// `slowmode_seconds`.
+async fn text_channel(a: &mut Client, alice: &Person, slowmode_seconds: u32) -> u64 {
+    let create = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "chat".into(),
+        slowmode_seconds,
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, create).await;
+    a.submit(entry).await.unwrap().sequence
+}
+
+/// As [`text_channel`], with its group started; and the group's epoch.
+async fn channel_in(a: &mut Client, alice: &Person, slowmode_seconds: u32) -> (u64, u64) {
+    let channel = text_channel(a, alice, slowmode_seconds).await;
+    (channel, start_group(a, alice, channel).await)
+}
+
+async fn sent(client: &mut Client, m: pb::SendMessage) -> Result<pb::MessageAccepted, pb::Error> {
+    match client.request(Request::SendMessage(m)).await? {
+        Reply::MessageAccepted(accepted) => Ok(accepted),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+/// The device a message is stored with.
+async fn stored_device(server: &TestServer, id: u64) -> Option<Vec<u8>> {
+    sqlx::query_scalar("SELECT sender_device FROM messages WHERE id = $1")
+        .bind(id as i64)
+        .fetch_optional(&server.pool)
+        .await
+        .unwrap()
+}
+
+fn deletion(id: u64, secret: [u8; 32]) -> Vec<pb::Deletion> {
+    vec![pb::Deletion {
+        id,
+        secret: secret.to_vec(),
+    }]
+}
+
+#[tokio::test]
+async fn a_conversation_s_messages_are_kept_and_passed_on_without_their_sender() {
+    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    let (channel, epoch) = channel_in(&mut a, &alice, 0).await;
+    let of = |n: u8| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 32],
+        send_id: vec![n; 16],
+        ..Default::default()
+    };
+    let text = pb::SendMessage {
+        delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
+        ..of(1)
+    };
+    let keys = pb::SendMessage {
+        control: true,
+        ..of(2)
+    };
+    // As an app from before 0.7 sends one: nothing else shows it to be his.
+    let untagged = of(3);
+    let his = bob.device.public().to_vec();
+    let mut ids = Vec::new();
+    for (m, device) in [(&text, vec![]), (&keys, vec![]), (&untagged, his.clone())] {
+        let id = sent(&mut b, m.clone()).await.unwrap().id;
+        assert_eq!(stored_device(&server, id).await, Some(device.clone()));
+        let told = a
+            .event_where(|e| match e {
+                pb::event::Event::Message(m) if m.id == id => Some(m),
+                _ => None,
+            })
+            .await;
+        assert_eq!(told.sender_device, device);
+        ids.push((id, device));
+    }
+    let history = Request::GetHistory(pb::GetHistory {
+        channel,
+        ..Default::default()
+    });
+    let Reply::Messages(read) = a.request(history).await.unwrap() else {
+        panic!("no history")
+    };
+    let mut read: Vec<_> = read
+        .messages
+        .into_iter()
+        .map(|m| (m.id, m.sender_device))
+        .collect();
+    read.sort();
+    assert_eq!(read, ids);
+
+    // Each comes again, its answer lost: the one stored answers, also where
+    // it was stored with its sender, as before 0.10.
+    for (m, (id, _)) in [&text, &keys, &untagged].into_iter().zip(&ids) {
+        assert_eq!(sent(&mut b, m.clone()).await.unwrap().id, *id);
+    }
+    sqlx::query("UPDATE messages SET sender_device = $1, send_id = $2 WHERE id = $3")
+        .bind(&his)
+        .bind(&text.send_id)
+        .bind(ids[0].0 as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(sent(&mut b, text.clone()).await.unwrap().id, ids[0].0);
+    sqlx::query("UPDATE messages SET sender_device = '' WHERE id = $1")
+        .bind(ids[0].0 as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    // Bob deletes his own and Alice can't; nor does a deletion say whose.
+    for (n, id) in [(1, ids[0].0), (3, ids[2].0)] {
+        let hers = pb::SendMessage {
+            deletes: deletion(id, [9; 32]),
+            ..of(10 + n)
+        };
+        let refused = sent(&mut a, hers).await.unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::NotPermitted);
+        let own = pb::SendMessage {
+            deletes: deletion(id, [n; 32]),
+            ..of(20 + n)
+        };
+        let accepted = sent(&mut b, own.clone()).await.unwrap();
+        assert_eq!(accepted.deleted, [id]);
+        assert_eq!(stored_device(&server, id).await, None);
+        assert_eq!(stored_device(&server, accepted.id).await, Some(vec![]));
+        assert_eq!(sent(&mut b, own).await.unwrap(), accepted);
+    }
+    // The text, sent once more, is told of as deleted, not stored again.
+    assert_eq!(sent(&mut b, text).await.unwrap().deleted, [ids[0].0]);
+}
+
+/// Slow mode goes by who sent what is stored, so there the sender stays.
+#[tokio::test]
+async fn slow_mode_holds_a_conversation_s_member_back() {
+    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    let (channel, epoch) = channel_in(&mut a, &alice, 3600).await;
+    let text = |n: u8| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 32],
+        send_id: vec![n; 16],
+        delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
+        ..Default::default()
+    };
+    let first = sent(&mut b, text(1)).await.unwrap();
+    let device = bob.device.public().to_vec();
+    assert_eq!(stored_device(&server, first.id).await, Some(device));
+    let refused = sent(&mut b, text(2)).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited);
+}

@@ -517,6 +517,13 @@ impl CommunityService {
         self.space
     }
 
+    /// Whether this is a direct or group conversation, not a community or
+    /// a copy of one.
+    pub fn is_conversation(&self) -> bool {
+        self.creator
+            .is_some_and(|(_, kind)| kind != pb::SpaceKind::Community)
+    }
+
     fn sql_space(&self) -> i64 {
         self.space as i64
     }

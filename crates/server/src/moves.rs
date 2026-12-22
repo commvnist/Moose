@@ -2747,21 +2747,45 @@ async fn store_messages(
         )));
     }
     for m in &page.messages {
+        // A hub from before 0.10 names the senders of a conversation's
+        // messages: they aren't kept here either.
+        let nameless = copied.state.is_conversation()
+            && !m.sender_device.is_empty()
+            && !crate::delivery::keeps_sender(
+                copied
+                    .state
+                    .channels
+                    .get(&m.channel)
+                    .is_some_and(|c| c.slowmode_seconds > 0),
+                !m.control && !m.pins && m.deletes.is_empty(),
+                &m.delete_tag,
+            );
+        let (sender_device, send_id) = if nameless {
+            let id = crate::delivery::sealed_send_id(&m.send_id, &m.delete_tag);
+            (&[][..], id)
+        } else {
+            (m.sender_device.as_slice(), m.send_id.clone())
+        };
+        // Two devices' messages may come to one send id once neither names
+        // its sender: the first keeps it, and both are stored.
         let stored = sqlx::query(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
                                    delete_tag, deletes, deleted_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                     CASE WHEN $4 <> '' OR NOT EXISTS (SELECT 1 FROM messages
+                               WHERE space = $1 AND sender_device = '' AND send_id = $9) THEN $9 END,
+                     $10, $11, $12, $13, $14)
              ON CONFLICT (space, id) DO NOTHING",
         )
         .bind(i(source.id))
         .bind(i(m.id))
         .bind(i(m.channel))
-        .bind(&m.sender_device)
+        .bind(sender_device)
         .bind(i(m.epoch))
         .bind(&m.envelope)
         .bind(i(m.server_time))
         .bind(m.control)
-        .bind((!m.send_id.is_empty()).then_some(&m.send_id))
+        .bind((!m.send_id.is_empty()).then_some(send_id))
         .bind(i(m.thread))
         .bind(m.pins)
         .bind((m.delete_tag.len() == 32).then_some(&m.delete_tag))
