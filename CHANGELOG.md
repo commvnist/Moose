@@ -8,8 +8,9 @@ doesn't exist.
 
 ## [0.8.1] - 2026-12-21
 
-Update the server first, then the apps soon after. Then look under Settings ›
-Devices, and remove any device you don't know.
+First look under Settings › Devices, and remove any device you don't know:
+every device still listed when the server is updated counts as one of your
+oldest. Then update the server, and the apps soon after.
 
 ### Changed
 
@@ -135,10 +136,11 @@ Devices, and remove any device you don't know.
   server, the app names it and says what the people who run it could then
   do. The new server's page names the address the account comes from, and
   takes nothing until you say you started the move there.
-- **A device you remove or erase keeps nothing.** Signing out cleared
-  everything. Removing the device from another one, or erasing it at its
-  lock, left this browser's own settings, its subscription to
-  notifications or the names they show. All three now leave nothing.
+- **A device told to delete what it keeps leaves nothing.** Signing out
+  cleared everything. Removing the device from another one that may have
+  it erased (see below), or erasing it at its lock, left this browser's
+  own settings, its subscription to notifications or the names they show.
+  All three now leave nothing.
 - **Another server's answer about notifications is read only as far as
   such an answer goes,** so a server someone runs can't use up this one's
   memory.

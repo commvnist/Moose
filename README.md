@@ -263,8 +263,9 @@ interrupted test left.
   messages it received, sealed under a key the browser won't export, so
   it still shows them when their server is gone. Leaving a community
   or a group, removing a replaced conversation, or a group that is gone
-  or that you aren't in, from the list, or removing the device deletes
-  them.
+  or that you aren't in, from the list, deletes them. So does removing
+  the device, unless it was on the account before the one that removes
+  it: then it is only signed out.
 - **Who can read** is decided by a log of community changes that members
   sign, which the server and every app replay with the same code. A server
   can't make itself or anyone else a reader, and apps detect a server that
