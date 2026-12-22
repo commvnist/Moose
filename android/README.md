@@ -43,6 +43,9 @@ keeps none of it. The page reaches this through a message listener
 (`KeyBridge.java`), which answers the app's own page and no frame within it.
 A WebView too old for such a listener has no key store. The key goes when the
 app is uninstalled or its data is cleared.
+Before Android 12 a Keystore that fails can't be told from one without the key,
+so the app remembers that it made one, and makes no other. A key that failed in
+5 runs in a row is told as lost, and kept.
 
 ## Install and update
 

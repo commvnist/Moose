@@ -28,6 +28,22 @@ final class SystemKey {
 
         /** Whether `e` says that the key can never be used again. */
         boolean isDead(Exception e);
+
+        /** Whether `find` is sure where it says there is no key: before Android 12, a Keystore that fails says that too. */
+        boolean isSure();
+    }
+
+    /** What the app remembers of its key beside the Keystore. */
+    interface Notes {
+        /** Whether a key was made or found before. */
+        boolean made();
+
+        void setMade();
+
+        /** In how many runs in a row the key failed, never having worked since. */
+        int failedRuns();
+
+        void setFailedRuns(int runs);
     }
 
     /** Why there is no answer: the words the page knows them by. */
@@ -46,28 +62,54 @@ final class SystemKey {
     private static final int TAG = 16;
     private static final int MOST = 4096;
 
-    private final Keys keys;
+    /** A key that failed in this many runs in a row is told as lost. It is kept all the same. */
+    static final int GIVEN_UP = 5;
 
-    SystemKey(Keys keys) {
+    private final Keys keys;
+    private final Notes notes;
+    /** Whether this run is counted among those the key failed in. */
+    private boolean counted;
+
+    SystemKey(Keys keys, Notes notes) {
         this.keys = keys;
+        this.notes = notes;
+    }
+
+    /** The key, or null where there surely is none. */
+    private SecretKey find() throws GeneralSecurityException {
+        SecretKey key = keys.find();
+        if (key == null && notes.made() && !keys.isSure()) throw new GeneralSecurityException("the key isn't there now");
+        if (key != null && !notes.made()) notes.setMade();
+        return key;
+    }
+
+    private void worked() {
+        counted = false;
+        if (notes.failedRuns() != 0) notes.setFailedRuns(0);
     }
 
     /**
-     * Makes the key where there is none, or where Android says that the one
-     * there is dead. One that only failed stays: other secrets need it.
+     * Makes the key where there surely is none, or where Android says that the
+     * one there is dead. One that only failed stays: other secrets need it.
      */
     byte[] seal(String origin, byte[] secret) throws Refusal {
         if (secret.length != SECRET) throw new Refusal(REFUSED);
         try {
-            SecretKey key = keys.find();
+            SecretKey key = find();
             if (key != null) {
                 try {
-                    return seal(key, origin, secret);
+                    byte[] blob = seal(key, origin, secret);
+                    worked();
+                    return blob;
                 } catch (GeneralSecurityException | ProviderException e) {
                     if (!keys.isDead(e)) throw e;
                 }
             }
-            return seal(keys.make(), origin, secret);
+            key = keys.make();
+            notes.setMade();
+            byte[] blob = seal(key, origin, secret);
+            worked();
+            return blob;
         } catch (GeneralSecurityException | ProviderException e) {
             throw new Refusal(LATER);
         }
@@ -90,16 +132,21 @@ final class SystemKey {
         if (blob.length == 0 || blob.length > MOST) throw new Refusal(REFUSED);
         if (blob.length != IV + SECRET + TAG) throw new Refusal(LOST);
         try {
-            SecretKey key = keys.find();
+            SecretKey key = find();
             if (key == null) throw new Refusal(LOST);
             Cipher cipher = cipher();
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(8 * TAG, blob, 0, IV));
             cipher.updateAAD(bytes(origin));
-            return cipher.doFinal(blob, IV, blob.length - IV);
+            byte[] secret = cipher.doFinal(blob, IV, blob.length - IV);
+            worked();
+            return secret;
         } catch (AEADBadTagException e) {
             throw new Refusal(LOST);
         } catch (GeneralSecurityException | ProviderException e) {
-            throw new Refusal(keys.isDead(e) ? LOST : LATER);
+            if (keys.isDead(e)) throw new Refusal(LOST);
+            if (!counted) notes.setFailedRuns(notes.failedRuns() + 1);
+            counted = true;
+            throw new Refusal(notes.failedRuns() >= GIVEN_UP ? LOST : LATER);
         }
     }
 

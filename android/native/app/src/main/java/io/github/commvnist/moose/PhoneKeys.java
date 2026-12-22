@@ -1,6 +1,7 @@
 package io.github.commvnist.moose;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
@@ -18,14 +19,19 @@ import javax.crypto.SecretKey;
  * The app's one key in the Android Keystore. It asks for no fingerprint or
  * screen lock: such a key is destroyed when those change.
  */
-final class PhoneKeys implements SystemKey.Keys {
+final class PhoneKeys implements SystemKey.Keys, SystemKey.Notes {
     private static final String STORE = "AndroidKeyStore";
     /** Another name is another key, and what this one sealed is lost. */
     private static final String ALIAS = "moose-device-key";
 
+    private static final String MADE = "deviceKeyMade";
+    private static final String FAILED = "deviceKeyFailedRuns";
+
     private final boolean strongBox;
+    private final SharedPreferences prefs;
 
     PhoneKeys(Context context) {
+        prefs = context.getSharedPreferences("moose", Context.MODE_PRIVATE);
         strongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                 && context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
     }
@@ -56,6 +62,32 @@ final class PhoneKeys implements SystemKey.Keys {
             if (t instanceof KeyPermanentlyInvalidatedException) return true;
         }
         return false;
+    }
+
+    @Override
+    public boolean isSure() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S;
+    }
+
+    @Override
+    public boolean made() {
+        return prefs.getBoolean(MADE, false);
+    }
+
+    /** Written before anything is sealed with the key. */
+    @Override
+    public void setMade() {
+        prefs.edit().putBoolean(MADE, true).commit();
+    }
+
+    @Override
+    public int failedRuns() {
+        return prefs.getInt(FAILED, 0);
+    }
+
+    @Override
+    public void setFailedRuns(int runs) {
+        prefs.edit().putInt(FAILED, runs).apply();
     }
 
     private static KeyGenParameterSpec.Builder spec() {

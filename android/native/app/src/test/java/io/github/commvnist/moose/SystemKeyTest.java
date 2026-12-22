@@ -26,7 +26,7 @@ public class SystemKeyTest {
         for (int i = 0; i < SECRET.length; i++) SECRET[i] = (byte) (i * 7);
     }
 
-    static final class Memory implements SystemKey.Keys {
+    static final class Memory implements SystemKey.Keys, SystemKey.Notes {
         SecretKey key;
         int made;
         /** What finding the key fails with, once a test sets it. */
@@ -34,8 +34,43 @@ public class SystemKeyTest {
         /** Whether that means the key is dead. */
         boolean dead;
 
+        /** How often finding the key gives none although it is there. */
+        int hidden;
+        boolean sure = true;
+        boolean noted;
+        int failedRuns;
+
+        @Override
+        public boolean isSure() {
+            return sure;
+        }
+
+        @Override
+        public boolean made() {
+            return noted;
+        }
+
+        @Override
+        public void setMade() {
+            noted = true;
+        }
+
+        @Override
+        public int failedRuns() {
+            return failedRuns;
+        }
+
+        @Override
+        public void setFailedRuns(int runs) {
+            failedRuns = runs;
+        }
+
         @Override
         public SecretKey find() throws GeneralSecurityException {
+            if (hidden > 0) {
+                hidden--;
+                return null;
+            }
             if (fails instanceof ProviderException) throw (ProviderException) fails;
             if (fails != null && !dead) throw (GeneralSecurityException) fails;
             // Android hands a dead key out, and refuses its use.
@@ -58,7 +93,7 @@ public class SystemKeyTest {
     }
 
     private final Memory keys = new Memory();
-    private final SystemKey system = new SystemKey(keys);
+    private final SystemKey system = new SystemKey(keys, keys);
 
     private static void refused(String word, org.junit.function.ThrowingRunnable run) {
         assertEquals(word, assertThrows(SystemKey.Refusal.class, run).getMessage());
@@ -103,6 +138,41 @@ public class SystemKeyTest {
         keys.key = kept;
         assertEquals(1, keys.made);
         assertArrayEquals(SECRET, system.open(ORIGIN, blob));
+    }
+
+    /** Before Android 12 a Keystore that fails says that there is no key. */
+    @Test
+    public void aKeyThatWasMadeAndIsntFoundIsNeitherLostNorReplaced() throws Exception {
+        keys.sure = false;
+        byte[] blob = system.seal(ORIGIN, SECRET);
+        keys.hidden = 1;
+        refused("later", () -> system.open(ORIGIN, blob));
+        assertArrayEquals(SECRET, system.open(ORIGIN, blob));
+        keys.hidden = 1;
+        refused("later", () -> system.seal(ORIGIN, SECRET));
+        assertEquals(1, keys.made);
+        assertArrayEquals(SECRET, system.open(ORIGIN, blob));
+        // One from before this was noted is noted when found.
+        keys.noted = false;
+        assertArrayEquals(SECRET, system.open(ORIGIN, blob));
+        assertTrue(keys.noted);
+    }
+
+    @Test
+    public void aKeyThatFailsInRunAfterRunIsToldAsLostAndStillKept() throws Exception {
+        byte[] blob = system.seal(ORIGIN, SECRET);
+        keys.fails = new GeneralSecurityException("broken");
+        for (int run = 1; run <= SystemKey.GIVEN_UP; run++) {
+            String word = run < SystemKey.GIVEN_UP ? "later" : "lost";
+            SystemKey its = new SystemKey(keys, keys);
+            for (int again = 0; again < 7; again++) refused(word, () -> its.open(ORIGIN, blob));
+            refused("later", () -> its.seal(ORIGIN, SECRET));
+        }
+        assertEquals(1, keys.made);
+        // Once it works again, all is as before.
+        keys.fails = null;
+        assertArrayEquals(SECRET, new SystemKey(keys, keys).open(ORIGIN, blob));
+        assertEquals(0, keys.failedRuns);
     }
 
     @Test
