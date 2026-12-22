@@ -1712,6 +1712,53 @@ async fn a_message_waits_for_a_commit_another_process_is_storing_and_then_is_sta
     assert_eq!(code(&sent.unwrap_err()), ErrorCode::StaleEpoch);
 }
 
+/// A change being stored in one conversation holds up nobody elsewhere,
+/// however long it takes.
+#[tokio::test]
+async fn a_conversation_that_waits_for_its_change_holds_up_no_other() {
+    let (server, owner, mut elsewhere) = founded().await;
+    let (general, _me, group, _head) = channel_with_group(&owner, &mut elsewhere).await;
+    let epoch = group.epoch();
+    make_home_account(&server, &owner, "owner").await;
+    let (mut busy, _) = Client::login(&server, &owner).await;
+    let space = busy.create_space(pb::SpaceKind::Group).await.unwrap();
+    busy.open_space(space).await.unwrap();
+    busy.submit(found_conversation(&owner, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let (channel, _me, group, _head) = channel_with_group(&owner, &mut busy).await;
+    // Its group is held, as while a change to it is stored.
+    let mut change = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT epoch FROM groups WHERE space = $1 AND channel = $2 FOR UPDATE")
+        .bind(space as i64)
+        .bind(channel as i64)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    let waiting = tokio::spawn(async move {
+        let epoch = group.epoch();
+        busy.send(channel, epoch, vec![0xAB; 64]).await
+    });
+    let waits = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock')";
+    while !sqlx::query_scalar::<_, bool>(waits)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+    {
+        assert!(!waiting.is_finished(), "the change held nothing up");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let sent = elsewhere.send(general, epoch, vec![0xAB; 64]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), sent)
+        .await
+        .expect("a message in the community waited for the conversation")
+        .unwrap();
+    assert!(!waiting.is_finished());
+    change.commit().await.unwrap();
+    waiting.await.unwrap().unwrap();
+}
+
 // -- Attachments ------------------------------------------------------------
 
 use moose_core::attachment;

@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
 
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::Outgoing;
 use crate::bus::Events;
@@ -257,6 +257,9 @@ pub struct CommunityService {
     /// the sweep's delete, so no such write lands in a deleted space.
     /// Taken before the state lock wherever both are held.
     writes: RwLock<()>,
+    /// Held while a commit or message here is stored and its event sent
+    /// (delivery.rs), so both go in one order.
+    pub(crate) order: Mutex<()>,
     /// Set once what writes here stored for a space another process
     /// deleted is gone too.
     purged: std::sync::atomic::AtomicBool,
@@ -490,6 +493,7 @@ impl CommunityService {
             purged: std::sync::atomic::AtomicBool::new(false),
             landed: std::sync::atomic::AtomicBool::new(landed),
             writes: RwLock::new(()),
+            order: Mutex::new(()),
             superseded: std::sync::RwLock::new(superseded),
             lost_side: std::sync::RwLock::new(lost_side),
             stored_at: Default::default(),

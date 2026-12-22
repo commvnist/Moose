@@ -8,6 +8,13 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Changed
+
+- **Conversations no longer wait for each other on the server.** A large
+  change in one, such as adding hundreds of devices, held up messages in
+  every other until it was stored. Now it holds up only its own
+  conversation, or the community where it is in the community.
+
 ### Fixed
 
 - **Other people's wrong passwords no longer keep you out at home.** Someone
