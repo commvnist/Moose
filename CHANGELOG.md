@@ -174,6 +174,8 @@ oldest. Then update the server, and the apps soon after.
   call tickets, notifications and anonymous messages.
 - **Your device deletes its messages only on the word of a server your
   account lives on,** not of one that is merely said to be its next home.
+- **Releases are signed with a new key,** the one in deploy/release-signers.
+  No release was signed with the key listed there before: don't trust it.
 
 ## [0.8.0] - 2026-12-21
 

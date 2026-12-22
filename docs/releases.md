@@ -85,16 +85,18 @@ diff -r web-release web-image && echo "The same web app."
 
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
    Android, `sdk/bot`) and dates the changelog's section. Push it.
-2. On the machine holding the release key (`~/.ssh/moose-release`), which
-   needs what `scripts/check.sh` needs and no Moose server on it:
+2. On the machine holding the private half of the key in
+   `deploy/release-signers`, which needs what `scripts/check.sh` needs and
+   no Moose server on it:
 
    ```sh
    git switch --detach <release commit>
-   scripts/release.sh vX.Y.Z
+   scripts/release.sh vX.Y.Z path/to/key
    git push origin vX.Y.Z
    ```
 
-   This stops unless the commit is on `main` at GitHub, the versions agree,
+   Without a path, the script looks for the key at `~/.ssh/moose-release`.
+   It stops unless the commit is on `main` at GitHub, the versions agree,
    the changelog has a dated section for it, and every check passes
    (`scripts/check.sh`). Then it builds the files into
    `dist/release/vX.Y.Z/`, signs `SHA256SUMS` and makes the signed tag.
