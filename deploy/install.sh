@@ -45,6 +45,9 @@
 
 set -eu
 
+# The version this script is released with: from there it can always get what
+# it needs by itself.
+OWN_VERSION=0.10.0
 DIR="${MOOSE_DIR:-/opt/moose}"
 SOURCE="${MOOSE_SOURCE:-}"
 IMAGE="${MOOSE_IMAGE:-}"
@@ -58,6 +61,18 @@ releases@moose namespaces="git,moose-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AA
 '
 # The server image among a release's files.
 IMAGE_FILE=moose-image-linux-amd64.tar.gz
+# age (https://age-encryption.org), which encrypts backups and opens them,
+# and the file of a release that holds it.
+AGE_DIR="$DIR/.age"
+AGE="$AGE_DIR/age"
+AGE_KEYGEN="$AGE_DIR/age-keygen"
+AGE_FILE=moose-age.tar.gz
+# Keys, the settings a backup holds, and how the terminal was before a key was
+# typed. No key is ever in a file, an argument or the environment: a name that
+# came from the environment would go on to each program, so it's unset first.
+unset BACKUP_KEY SETTINGS TYPING
+BACKUP_KEY="" SETTINGS="" TYPING=""
+KEY_FILE=""
 NEXT="$DIR/next"
 GOOD="$DIR/good"
 LOG="$DIR/last.log"
@@ -97,7 +112,7 @@ warn() { clear_line; say " ! $*"; }
 fail() { clear_line; printf '\n ✗ %s\n' "$*" >&2 || :; exit 1; }
 
 # The last line of what a command said, without colours.
-last_line() { sed 's/\x1b\[[0-9;]*m//g' | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c 1-300; }
+last_line() { sed 's/\x1b\[[0-9;]*m//g' | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
 
 ask() { # ask <question>: the answer typed at the terminal, or fails without one
     local answer
@@ -105,6 +120,32 @@ ask() { # ask <question>: the answer typed at the terminal, or fails without one
     read -r answer < /dev/tty || return 1
     printf '%s' "$answer"
 }
+
+# Not with `:`, whose failed redirection would end this script.
+has_terminal() { { true > /dev/tty; } 2>/dev/null; }
+
+# A line from the terminal. Fails after 5 minutes: nobody may be there.
+typed() { timeout --foreground 300 head -n 1 < /dev/tty; }
+
+# Sets BACKUP_KEY to what is typed at the terminal, which doesn't show it.
+# Fails without a terminal or a key, or once `typed` gives up.
+ask_key() { # ask_key <question>
+    BACKUP_KEY=""
+    TYPING="$({ stty -g < /dev/tty; } 2>/dev/null)" || return 1
+    { stty -echo < /dev/tty && printf '%s ' "$1" > /dev/tty; } 2>/dev/null || return 1
+    BACKUP_KEY="$(typed | tr -d '[:space:]')"
+    restore_terminal
+    [ -n "$BACKUP_KEY" ]
+}
+restore_terminal() {
+    [ -n "$TYPING" ] || return 0
+    stty "$TYPING" < /dev/tty 2>/dev/null || :
+    TYPING=""
+    { echo > /dev/tty; } 2>/dev/null || :
+}
+
+# The keys among the lines of a file age-keygen wrote, say.
+keys_in() { sed -n 's/^[[:space:]]*\(AGE-SECRET-KEY-[0-9A-Za-z-]*\).*/\1/p'; }
 
 # ---- Docker ----
 
@@ -147,7 +188,7 @@ version_of() { # version_of <image>: 0.8.0, say
     printf '%s' "${v:-an unknown version}"
 }
 
-# A setting's value in .env, or in the file named.
+# A setting's value in .env, or in the file named (-: what comes in).
 setting() { sed -n "s/^$1=//p" "${2:-$DIR/.env}" 2>/dev/null | tail -n 1 | sed "s/^\(['\"]\)\(.*\)\1\$/\2/"; }
 
 # ---- Starting and stopping this script ----
@@ -187,19 +228,21 @@ begin() { # begin [<seconds to wait for another run>]
     forget_loaded
 }
 
-let_interrupt() { trap 'clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP; }
+let_interrupt() { trap 'restore_terminal; clear_line; say "Stopped. $SAFE"; exit 130' INT TERM HUP; }
 # From here it goes on to its end, also when the terminal goes away or
 # Ctrl-C is pressed.
 no_interrupt() { trap '' INT TERM HUP; }
 
 tidy_up() {
     local f
+    restore_terminal
     forget_loaded
-    rm -rf "${NEXT:?}" "${DIR:?}/backups/"*.part
+    rm -rf "${NEXT:?}" "${AGE_DIR:?}.part" "${DIR:?}/backups/"*.part
     docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
         for f in $MADE last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
+        rm -rf "${AGE_DIR:?}"
         rmdir "$DIR" 2>/dev/null || :
     fi
 }
@@ -643,6 +686,14 @@ is_handed_over() { [ "${MOOSE_HANDED_OVER:-}" = 2 ]; }
 hand_over() { # hand_over <command> [<argument>...]
     [ "${MOOSE_HANDED_OVER:-}" = 1 ] || ! cmp -s "$NEXT/install.sh" "$0" || return 0
     [ -z "$IMAGE" ] || export MOOSE_IMAGE="$IMAGE"
+    if [ -n "$BACKUP_KEY" ]; then
+        # Through a pipe: others can read an argument, and a file stays on
+        # the disk.
+        set -- "$@" --key-file -
+        mkfifo -m 600 "$NEXT/.key" || fail "Couldn't hand the key on to the newest script. $SAFE"
+        printf '%s\n' "$BACKUP_KEY" > "$NEXT/.key" &
+        exec < "$NEXT/.key"
+    fi
     MOOSE_HANDED_OVER=2 MOOSE_DIR="$DIR" exec sh "$NEXT/install.sh" "$@"
 }
 
@@ -670,6 +721,49 @@ get_image() {
     rm -f "${NEXT:?}/${IMAGE_FILE:?}"
     image_id "moose-release:$VERSION" >/dev/null || fail "The release's image isn't called moose-release:$VERSION, so it wasn't used. $SAFE"
     ok "Downloaded the server $VERSION ($mb MB), signed with the release key"
+}
+
+age_works() { "$AGE" --version && "$AGE_KEYGEN" --version; } >/dev/null 2>&1
+
+# Puts the age an image on this machine has beside the one in use.
+age_of() { # age_of <image>
+    rm -rf "${AGE_DIR:?}.part"
+    mkdir -m 755 "$AGE_DIR.part" 2>> "$LOG" || return 1
+    [ -z "$1" ] || docker run --rm --pull never --network none --entrypoint tar "$1" -C /usr/local/bin -cf - age age-keygen 2>> "$LOG" \
+        | tar -xf - --no-same-owner -C "$AGE_DIR.part" 2>> "$LOG" || :
+    [ -s "$AGE_DIR.part/age" ] && [ -s "$AGE_DIR.part/age-keygen" ]
+}
+
+# After an update, uses the age of its image where one is in use. That stays
+# if the image has none that runs here.
+renew_age() {
+    [ -d "$AGE_DIR" ] || return 0
+    if age_of "$(setting MOOSE_IMAGE)" && ! { cmp -s "$AGE_DIR.part/age" "$AGE" && cmp -s "$AGE_DIR.part/age-keygen" "$AGE_KEYGEN"; } \
+        && { "$AGE_DIR.part/age" --version && "$AGE_DIR.part/age-keygen" --version; } >/dev/null 2>&1; then
+        { rm -rf "${AGE_DIR:?}" && mv "$AGE_DIR.part" "$AGE_DIR"; } 2>> "$LOG" || warn "Couldn't write $AGE_DIR. The next backup gets age again"
+    fi
+    rm -rf "${AGE_DIR:?}.part"
+}
+
+# Gets age if it isn't there or doesn't run: from the server image on this
+# machine, or else, as a server held at a version before 0.10.0 or a new
+# machine has none with it, from the signed release this script is part of.
+ensure_age() {
+    ! age_works || return 0
+    doing "Getting age, which encrypts backups and opens them"
+    if ! age_of "${IMAGE:-$(setting MOOSE_IMAGE)}"; then
+        # Apart from what next/ is being filled with.
+        (
+            NEXT="$NEXT/age" SOURCE=""
+            # A folder or page the owner names may have another version.
+            get_release "$([ -n "${MOOSE_RELEASE:-}" ] && echo newest || echo "$OWN_VERSION")"
+            fetch "$AGE_FILE"
+            tar -xzf "$NEXT/$AGE_FILE" --no-same-owner -C "$AGE_DIR.part" 2>> "$LOG" || fail "Couldn't unpack $AGE_FILE. $(last_line < "$LOG") $SAFE"
+        ) || exit 1
+    fi
+    { rm -rf "${AGE_DIR:?}" && mv "$AGE_DIR.part" "$AGE_DIR"; } 2>> "$LOG" || fail "Couldn't write $AGE_DIR. $(last_line < "$LOG") $SAFE"
+    age_works || fail "The program age, which encrypts backups and opens them, doesn't run here: $("$AGE" --version 2>&1 | last_line) $SAFE"
+    clear_line
 }
 
 # Whether an image has a name only this machine gives, so no registry has it.
@@ -920,13 +1014,30 @@ recover() {
 # backup links to those the volume or the last backup has where it can, and
 # takes next to no room until members delete some. An older one whose files/
 # was deleted to save room has the file files-not-kept.
+#
+# An encrypted one has postgres.dump.age and env.age in place of the first and
+# .env, and key: when the key that opens it was made, and its id. The key is
+# with the owner alone. Members' files are encrypted by the apps already.
 
 # Complete ones, oldest first. One being made is called <time>.part.
 backups() {
     local b
     for b in "$DIR/backups/"*Z; do
-        [ ! -s "$b/postgres.dump" ] || basename "$b"
+        [ ! -s "$b/postgres.dump" ] && [ ! -s "$b/postgres.dump.age" ] || basename "$b"
     done | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort
+}
+
+# Where a backup has both kinds, as when encrypting it was cut off, what its
+# sums name counts.
+is_encrypted() { # is_encrypted <the backup's folder>
+    [ ! -s "$1/postgres.dump" ] || grep -qsx '[0-9a-f]\{64\}  postgres\.dump\.age' "$1/SHA256SUMS"
+}
+
+# "made on 22 Dec 2026, id 4f21a0c3", or nothing if the file doesn't say.
+say_key() { # say_key <file whose first line has the date and id>
+    local said
+    said="$(sed -n '1s/^\(# \)\{0,1\}\([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\) \([0-9a-f]\{8\}\)$/\2 \3/p' "$1" 2>/dev/null)" || :
+    [ -z "$said" ] || printf 'made on %s, id %s' "$(date -u -d "${said% *}" '+%-d %b %Y' 2>/dev/null)" "${said#* }"
 }
 
 # The image a backup holds to go back to: only one that ran well has any. A
@@ -1146,11 +1257,54 @@ forget_loaded() {
     ! drop_database moose_restore 2>/dev/null || rm -f "${DIR:?}/.loading"
 }
 
-load_database() { # load_database <postgres.dump>
-    local need size free said numbered
+# What age opens with the key at hand, or another.
+opened() { printf '%s\n' "${2:-$BACKUP_KEY}" | "$AGE" -d -i - "$1"; } # opened <file> [<key>]
+
+# A backup's database, as pg_dump wrote it.
+dump_of() { # dump_of <the backup's folder>
+    if is_encrypted "$1"; then opened "$1/postgres.dump.age"; else cat "$1/postgres.dump"; fi
+}
+
+# A setting of the backup that open_backup opened.
+backup_setting() { printf '%s\n' "$SETTINGS" | setting "$1" -; }
+
+# Reads a backup's settings into SETTINGS. An encrypted one's key is asked
+# for, once, and kept in BACKUP_KEY for its database.
+open_backup() { # open_backup <the backup's folder>
+    local which asked
+    if is_encrypted "$1"; then
+        ensure_age
+        clear_line
+        which="$(say_key "$1/key")" asked=0
+        if [ -n "$KEY_FILE" ] && [ "$KEY_FILE" != - ]; then
+            [ -r "$KEY_FILE" ] || fail "Couldn't read $KEY_FILE. $SAFE"
+            BACKUP_KEY="$(keys_in < "$KEY_FILE")"
+        fi
+        [ -z "$KEY_FILE" ] || [ -n "$BACKUP_KEY" ] || fail "There's no key in what --key-file names: a line that starts with AGE-SECRET-KEY-. $SAFE"
+        while :; do
+            if [ -z "$KEY_FILE" ]; then
+                asked=$((asked + 1))
+                ask_key "This backup is encrypted. Paste its key${which:+ ($which)}:" \
+                    || fail "This backup is encrypted, and only its key${which:+ ($which)} opens it: paste it at a terminal, or name a file that holds it with --key-file. $SAFE"
+            fi
+            ! SETTINGS="$(opened "$1/env.age" 2>/dev/null)" || break
+            BACKUP_KEY=""
+            [ -z "$KEY_FILE" ] && [ "$asked" -lt 3 ] || fail "That key doesn't open this backup.${which:+ It needs the one $which.} $SAFE"
+            warn "That key doesn't open this backup"
+        done
+    else
+        SETTINGS="$(cat "$1/.env")"
+    fi
+    [ -n "$(backup_setting MOOSE_DOMAIN)" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"
+}
+
+load_database() { # load_database <the backup's folder>
+    local need size free said numbered dump
     # The server's own database must not run out of room meanwhile. A dump
     # is packed: unpacked it's a few times its size.
-    need=$(($(du -k "$1" | cut -f 1) * 5))
+    dump="$1/postgres.dump"
+    ! is_encrypted "$1" || dump="$dump.age"
+    need=$(($(du -k "$dump" | cut -f 1) * 5))
     size="$(query "SELECT pg_database_size('moose') / 1024" 2>/dev/null)" && [ "$size" -le "$need" ] || need="${size:-$need}"
     free="$(free_kb "$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres 2>/dev/null)")"
     [ -z "$free" ] || [ "$free" -gt $((need + 1048576)) ] \
@@ -1159,9 +1313,12 @@ load_database() { # load_database <postgres.dump>
     numbered="$(query "SELECT coalesce(max(last_value), 0) FROM pg_sequences WHERE sequencename = 'messages_id_seq'")" \
         || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
     : > "$DIR/.loading"
+    rm -f "${NEXT:?}/.read"
+    # A pipe says only how its last part ended: .read says all was read.
     drop_database moose_restore && query "CREATE DATABASE moose_restore" postgres \
-        && postgres pg_restore -U moose -d moose_restore --no-owner --exit-on-error < "$1" 2>> "$LOG" \
-        && postgres psql -U moose -d moose_restore -v ON_ERROR_STOP=1 -q -c "SET moose.backup_made = '$(made_at "$(dirname "$1")")'" -c "SET moose.numbered = '$numbered'" -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
+        && { dump_of "$1" 2>> "$LOG" && : > "$NEXT/.read"; } | postgres pg_restore -U moose -d moose_restore --no-owner --exit-on-error 2>> "$LOG" \
+        && [ -f "$NEXT/.read" ] \
+        && postgres psql -U moose -d moose_restore -v ON_ERROR_STOP=1 -q -c "SET moose.backup_made = '$(made_at "$1")'" -c "SET moose.numbered = '$numbered'" -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
     said="$(grep -i 'error:' "$LOG" | last_line)"
     fail "The backup's database couldn't be loaded: ${said:-$(last_line < "$LOG")}. $SAFE"
 }
@@ -1207,8 +1364,11 @@ put_files_back() { # put_files_back <the backup's folder>
 # NO_FILES if members' files were taken out of it to save room. A copy made
 # elsewhere before that still has them, whatever its mark says.
 check_backup() { # check_backup <its folder>
-    [ -s "$1/postgres.dump" ] && [ -s "$1/.env" ] || fail "$1 isn't a backup of a server: it has no postgres.dump or .env. Copied with scp or rsync, names that start with a dot may have stayed behind. $SAFE"
-    [ -n "$(setting MOOSE_DOMAIN "$1/.env")" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"
+    if is_encrypted "$1"; then
+        [ -s "$1/postgres.dump.age" ] && [ -s "$1/env.age" ] || fail "$1 isn't a whole backup of a server: it has neither postgres.dump and .env nor, encrypted, postgres.dump.age and env.age. $SAFE"
+    else
+        [ -s "$1/.env" ] || fail "$1 isn't a whole backup of a server: it has no .env. Copied with scp or rsync, names that start with a dot may have stayed behind. $SAFE"
+    fi
     [ ! -f "$1/SHA256SUMS" ] || (cd "$1" && sha256sum -c --quiet SHA256SUMS) >> "$LOG" 2>&1 \
         || fail "The backup $1 is damaged: its files aren't what they were when it was made. Use another one. $SAFE"
     NO_FILES=""
@@ -1565,7 +1725,7 @@ update() { # update [--newest] [--releases]
         { cp "$0" "$DIR/install.sh.new" && chmod 644 "$DIR/install.sh.new" && mv "$DIR/install.sh.new" "$DIR/install.sh"; } 2>> "$LOG" || fail "Couldn't write $DIR/install.sh. $SAFE"
         ok "The script you ran is now the server's own: $DIR/install.sh"
     fi
-    is_held || { rm -f "${DIR:?}/.held"; drop_old_releases; }
+    is_held || { rm -f "${DIR:?}/.held"; drop_old_releases; renew_age; }
     drop_old_backups
     add_command
     back_up_nightly
@@ -1606,11 +1766,19 @@ prepare_version() { # prepare_version <backup>
     TO="$(version_of "$image")"
 }
 
-rollback() { # rollback [<backup>] [--with-data] [--yes]
-    local from with_data yes a domain was
+need_key_file() { [ "$1" -gt 1 ] || fail "--key-file takes the name of the file with the backup's key after it (- to read the key from standard input). Nothing was changed."; }
+
+rollback() { # rollback [<backup>] [--with-data] [--yes] [--key-file <file>]
+    local from with_data yes domain was
     from="" with_data="" yes=""
-    for a in "$@"; do
-        case "$a" in --with-data) with_data=1 ;; --yes) yes=1 ;; *) from="$(basename "$a")" ;; esac
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --with-data) with_data=1 ;;
+            --yes) yes=1 ;;
+            --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
+            *) from="$(basename "$1")" ;;
+        esac
+        shift
     done
     begin
     untouched
@@ -1626,11 +1794,15 @@ rollback() { # rollback [<backup>] [--with-data] [--yes]
     fi
     backups | grep -qxF "$from" || no_such_backup "$from"
     was="$(cat "$GOOD/version")"
+    if [ -n "$with_data" ]; then
+        # The settings stay those of now: only its key and database are used.
+        check_backup "$DIR/backups/$from"
+        open_backup "$DIR/backups/$from"
+        get_after_restore
+    fi
     prepare_version "$from"
     clear_line
     if [ -n "$with_data" ]; then
-        check_backup "$DIR/backups/$from"
-        get_after_restore
         say "Going back from $was to $TO, with the messages and accounts of then."
         restore_here "$DIR/backups/$from"
     else
@@ -1724,11 +1896,18 @@ is_our_nightly() {
 
 # Puts a backup's messages, accounts and files back, on the version that
 # runs here now; on a new machine, sets the server up again from it.
-restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check] [--releases]
-    local which yes a folder domain installed to_releases
+restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--skip-dns-check] [--releases]
+    local which yes folder domain installed to_releases
     which=latest yes="" to_releases=""
-    for a in "$@"; do
-        case "$a" in --yes) yes=1 ;; --skip-dns-check) SKIP_DNS_CHECK=1 ;; --releases) to_releases=1 ;; *) which="$a" ;; esac
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1 ;;
+            --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
+            --skip-dns-check) SKIP_DNS_CHECK=1 ;;
+            --releases) to_releases=1 ;;
+            *) which="$1" ;;
+        esac
+        shift
     done
     case "$which" in */*) which="$(cd "$which" 2>/dev/null && pwd)" || fail "There's no folder $which. Nothing was changed." ;; esac
     begin
@@ -1743,7 +1922,8 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check] [--rel
     doing "Checking the backup"
     check_backup "$folder"
     ok "The backup${NO_FILES:+'s database} is whole: $(backup_time "$folder")"
-    domain="$(setting MOOSE_DOMAIN "$folder/.env")"
+    open_backup "$folder"
+    domain="$(backup_setting MOOSE_DOMAIN)"
     installed="$(setting MOOSE_DOMAIN)"
     [ -z "$installed" ] || [ "$domain" = "$installed" ] || fail "This backup is of $domain, and the server here is $installed. $SAFE"
     [ -z "$installed" ] || keep_domain "$domain"
@@ -1764,11 +1944,12 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check] [--rel
 
 # When a backup was made: by its name, else by its file.
 made_at() { # made_at <folder>: in seconds since 1970
-    local name
-    name="$(basename "$1")"
+    local name dump
+    name="$(basename "$1")" dump="$1/postgres.dump"
+    [ -f "$dump" ] || dump="$dump.age"
     case "$name" in
         [0-9]*T[0-9]*Z) date -u -d "$(printf '%s' "$name" | sed 's/^\(....\)\(..\)\(..\)T\(..\)\(..\)\(..\)Z$/\1-\2-\3 \4:\5:\6/')" +%s ;;
-        *) date -u -r "$1/postgres.dump" +%s ;;
+        *) date -u -r "$dump" +%s ;;
     esac
 }
 backup_time() { date -u -d "@$(made_at "$1")" '+%-d %b %Y at %H:%M UTC'; } # backup_time <folder>
@@ -1789,7 +1970,7 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as moose_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U moose --force moose_before. $SAFE"
     check_settings
     doing "Loading the backup beside the database in use"
-    load_database "$1/postgres.dump"
+    load_database "$1"
     ok "The backup is loaded; the server still runs on what it had"
     say_what_goes "$1"
     if [ -z "$yes" ]; then
@@ -1885,17 +2066,16 @@ say_restored() { # say_restored <folder>
 # a new one, or this one after its disk was lost. It runs the newest version
 # unless the server kept to one.
 restore_new() { # restore_new <folder>
-    local f from was now image follows held keeps ran
+    local f was now image follows held keeps ran
+    held="$1/.held"
     # A folder copied whole from the old machine has the settings already,
     # and they may be newer than the backup's.
-    from="$1/.env"
-    [ ! -f "$DIR/.env" ] || from="$DIR/.env"
-    TLS="${MOOSE_TLS:-$(setting MOOSE_TLS "$from")}"
+    if [ -f "$DIR/.env" ]; then SETTINGS="$(cat "$DIR/.env")" held="$DIR/.held"; fi
+    TLS="${MOOSE_TLS:-$(backup_setting MOOSE_TLS)}"
     TLS="${TLS:-public}"
     SAFE="Nothing was changed."
     is_half_restored || [ -f "$DIR/.env" ] || refuse_second_server
-    image="$(setting MOOSE_IMAGE "$from")" follows="$image" keeps=""
-    held="$(dirname "$from")/.held"
+    image="$(backup_setting MOOSE_IMAGE)" follows="$image" keeps=""
     if [ -n "$to_releases" ]; then
         follows=""
     elif [ -f "$held" ]; then
@@ -1941,9 +2121,9 @@ restore_new() { # restore_new <folder>
     SAFE="Nothing is lost: the backup is untouched. Run the same command again to finish."
     echo new > "$DIR/.restoring"
     rm -rf "${GOOD:?}" "${DIR:?}/.changing"
-    was="$(setting MOOSE_PUBLIC_IP "$from")"
+    was="$(backup_setting MOOSE_PUBLIC_IP)"
     # Both are this machine's own.
-    (umask 077; sed -e '/^MOOSE_PUBLIC_IP=/d' -e '/^MOOSE_MEMORY_MB=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
+    (umask 077; printf '%s\n' "$SETTINGS" | sed -e '/^MOOSE_PUBLIC_IP=/d' -e '/^MOOSE_MEMORY_MB=/d' > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
     ensure_env "$domain" "$DIR/.env" "$IMAGE"
     now="$(setting MOOSE_PUBLIC_IP)"
     [ -z "$was" ] || [ "$was" = "$now" ] || ok "Calls go to $now from now on, not to $was"
@@ -1957,7 +2137,7 @@ restore_new() { # restore_new <folder>
         || fail "The database doesn't start. $(why_not) $SAFE"
     doing "Loading the backup"
     AFTER_RESTORE="$DIR/after-restore.sql"
-    load_database "$1/postgres.dump"
+    load_database "$1"
     { drop_database moose_before && rename_databases moose moose_before moose_restore moose && drop_database moose_before; } \
         || fail "The database couldn't be put in place. $(last_line < "$LOG") $SAFE"
     put_files_back "$1" || fail "Members' files couldn't be put back. $(last_line < "$LOG") $SAFE"
@@ -2470,6 +2650,8 @@ use() { # use <command> [<what it does>]
 # off part way (curl ... | sh) runs nothing.
 main() {
     local command
+    # A key that comes in is read before nothing more does.
+    case " $* " in *' --key-file - '*) BACKUP_KEY="$(keys_in)" ;; esac
     # What runs this script may have more to read than this script.
     exec < /dev/null
     # Nor does it stop where no one reads what it says.

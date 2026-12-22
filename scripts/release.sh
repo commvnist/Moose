@@ -69,6 +69,7 @@ says() { # says <file> <the version in it>
 }
 says Cargo.toml "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 for f in desktop/package.json sdk/bot/package.json; do says "$f" "$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$f")"; done
+says deploy/install.sh "$(sed -n 's/^OWN_VERSION=\(.*\)$/\1/p' deploy/install.sh)"
 says android/native/app/build.gradle "$(sed -n 's/^ *versionName "\(.*\)"$/\1/p' android/native/app/build.gradle)"
 # Android goes by the versionCode, not the version, and refuses a lower one.
 code_at() { git show "$1:android/native/app/build.gradle" | sed -n 's/^ *versionCode \([0-9]*\)$/\1/p'; }

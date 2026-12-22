@@ -182,8 +182,8 @@ and changes the version and date here.
 ## Making a release (maintainers)
 
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
-   Android with a higher `versionCode`, `sdk/bot`) and dates the changelog's
-   section. Push it.
+   Android with a higher `versionCode`, `sdk/bot`, `OWN_VERSION` in
+   `deploy/install.sh`) and dates the changelog's section. Push it.
 2. On the machine holding the private half of the key in
    `deploy/release-signers`, which needs what `scripts/check.sh` needs and
    no Moose server on it. The apps also need wine (on Ubuntu,
