@@ -1170,3 +1170,68 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
         .unwrap_err();
     assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
 }
+
+/// The keys kept outlast a restart, as the owner's server is updated and a
+/// name taken over in between; a server only somebody named isn't told of.
+#[tokio::test]
+async fn an_owner_is_told_which_server_they_deal_with_changed_its_key() {
+    async fn told(a: &TestServer) -> Vec<String> {
+        for domain in [B, C] {
+            a.app.peers.key(&host(domain), false).await.unwrap();
+        }
+        moose_server::servers::note_keys(&a.app).await.unwrap();
+        sqlx::query_scalar(moose_server::servers::CHANGED_KEYS)
+            .fetch_one(&a.pool)
+            .await
+            .unwrap()
+    }
+    let mut all = network().await;
+    assert!(told(&all[0]).await.is_empty(), "the first key known");
+    // `b` is out of reach for long, as is one not dealt with.
+    for long_ago in [
+        "INSERT INTO peers (domain, server_key, read_at) VALUES ('gone.example', '', now())",
+        "UPDATE peers SET read_at = now() - interval '91 days'",
+    ] {
+        sqlx::query(long_ago).execute(&all[0].pool).await.unwrap();
+    }
+    moose_server::servers::expire(&all[0].app).await.unwrap();
+    let kept: Vec<String> = sqlx::query_scalar("SELECT domain FROM peers ORDER BY domain")
+        .fetch_all(&all[0].pool)
+        .await
+        .unwrap();
+    let is_kept = |domain: &str| kept.iter().any(|k| k == domain);
+    assert!(is_kept(B) && !is_kept("gone.example"), "{kept:?}");
+    // `b` and `c` are set up anew, each with a key of its own.
+    for i in [1, 2] {
+        sqlx::query("DELETE FROM server_key")
+            .execute(&all[i].pool)
+            .await
+            .unwrap();
+        let anew = all.remove(i).restart_with(|_| {}).await;
+        all.insert(i, anew);
+    }
+    let a = all.remove(0).restart_with(|_| {}).await;
+    assert_eq!(told(&a).await, [B]);
+    // Told once more only for another change.
+    sqlx::query("UPDATE peers SET changed_at = now() - interval '15 days'")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let a = a.restart_with(|_| {}).await;
+    assert!(told(&a).await.is_empty(), "the same key as before");
+    // `c` comes to keep a copy after its card was read and passed over.
+    let (space, ..) = conversation(&a).await;
+    sqlx::query("INSERT INTO space_replicas (space, domain) VALUES ($1, $2)")
+        .bind(space as i64)
+        .bind(C)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    moose_server::servers::note_keys(&a.app).await.unwrap();
+    let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM peers WHERE domain = $1)")
+        .bind(C)
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert!(known, "the key in a card read before");
+}

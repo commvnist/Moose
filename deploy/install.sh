@@ -1902,7 +1902,7 @@ look_at_server() {
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
     if is_held; then attention "It runs $value and stays on it, since a rollback" "For the newest version: sudo $MOOSE update --newest"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
-    for name in database conversations valkey calls; do
+    for name in database conversations valkey calls servers; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
         case "$name/$value" in
             database/ok*) ok "The database answers: ${value#ok, }" ;;
@@ -1914,6 +1914,9 @@ look_at_server() {
             calls/ok) ok "The call server answers" ;;
             calls/off) attention "Calls aren't set up" "To add them: sudo $MOOSE update" ;;
             calls/*) ! is_healthy "$(container livekit)" || wrong "Calls don't work, messages do: $value" "See: sudo $MOOSE logs livekit" ;;
+            servers/[1-9]*)
+                attention "Other servers yours works with: $value" \
+                    "Which, and what to ask their owners: sudo $MOOSE logs | grep 'changed its key'" ;;
             valkey/failed*) ! is_healthy "$(container valkey)" || wrong "The server processes can't reach each other: $value" "See: sudo $MOOSE logs valkey" ;;
         esac
     done

@@ -315,6 +315,7 @@ can show it to someone who helps.
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
+| `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
 | You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. |
 

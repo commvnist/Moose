@@ -776,6 +776,9 @@ pub async fn serve(
             if let Err(e) = account::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
             }
+            if let Err(e) = servers::expire(&expiring).await {
+                tracing::warn!(error = %e, "forgetting servers not met any more failed; retrying in an hour");
+            }
             if let Err(e) = link::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring link relays failed; retrying in an hour");
             }
@@ -886,6 +889,7 @@ pub async fn serve(
     });
     let files = tokio::spawn(open_files::watch());
     let watching = tokio::spawn(health::watch(app.clone()));
+    let reading = tokio::spawn(servers::read_keys(app.clone()));
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -914,6 +918,7 @@ pub async fn serve(
     networking.abort();
     load.abort();
     watching.abort();
+    reading.abort();
     pushing.abort();
     waking.abort();
     files.abort();

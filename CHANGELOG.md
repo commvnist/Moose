@@ -8,6 +8,13 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Added
+
+- **Owners are told when another server's key changed.** Servers know each
+  other by a key each publishes under its own name. When a server yours
+  deals with has another key than before, `sudo moose doctor` says so for
+  14 days, and the server's log names it once a day with what to do.
+
 ### Changed
 
 - **Conversations no longer wait for each other on the server.** A large

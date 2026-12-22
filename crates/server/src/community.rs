@@ -1718,6 +1718,18 @@ impl CommunityService {
             .is_some_and(|c| names_member_home(c, host))
     }
 
+    /// Adds the homes of this space's members to `hosts`.
+    pub async fn add_homes(&self, hosts: &mut std::collections::BTreeSet<Host>) {
+        if let Some(c) = self.state.read().await.as_ref() {
+            for member in c.members.values() {
+                let home = member.identity.document().address.host();
+                if !hosts.contains(home) {
+                    hosts.insert(home.clone());
+                }
+            }
+        }
+    }
+
     /// The entry that stopped the log naming `host` as a member's home,
     /// where entry `after` still named it so; `None` where it didn't, or no
     /// entry since stopped naming it. Read from the spans kept as the log
