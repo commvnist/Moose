@@ -117,6 +117,8 @@ by hand.
   a new place can still be refused while someone guesses, and your home is
   one once your provider gives it another IPv4 address. A passkey still
   signs in there, and devices already signed in stay so.
+- **A profile you just saved stays as you saved it.** For up to ten minutes
+  the app could show it, and its form, as they were before.
 - **The Android app opens again.** It closed at once whenever it was started.
 - **An edit made offline shows at once, and isn't lost.** The message kept
   its old text until the server was back, and an edit the server then

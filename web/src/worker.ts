@@ -10268,6 +10268,7 @@ async function readProfile(address: string) {
   const domain = domainOf(address);
   if (at <= 0 || !domain) return;
   profileReads.add(address);
+  const before = profiles.get(address);
   try {
     const response = await fetch(
       `${originOf(domain)}/.well-known/moose/profile/${encodeURIComponent(address.slice(0, at))}`,
@@ -10276,6 +10277,8 @@ async function readProfile(address: string) {
     if (response.status !== 200 && response.status !== 404) return;
     const profile =
       response.status === 200 ? openProfile(key, address, new Uint8Array(await response.arrayBuffer())) : null;
+    // Saved, or its key replaced, since this was asked: the answer is older.
+    if (profiles.get(address) !== before) return;
     profiles.set(address, { at: Date.now(), profile });
     pushProfiles();
   } catch {

@@ -30,7 +30,7 @@ globalThis.WebSocket = class {
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, accountWarning, keepOpen, kept: () => history, store: () => store };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, accountWarning, keepOpen, profiles, readProfile, storeProfile, kept: () => history, store: () => store };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1308,4 +1308,23 @@ test("signing out again after its deletion failed deletes the account", async ({
   await one.page.close();
   const next = await loaded(context);
   expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false });
+});
+
+test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const status = await app.worker.evaluate(async () => {
+    const { inside } = globalThis as any;
+    const saved = inside.saved();
+    saved.token = "t";
+    let answer = (_: Response) => {};
+    globalThis.fetch = (_path, options) =>
+      options?.method === "PUT" ? Promise.resolve(new Response()) : new Promise((resolve) => (answer = resolve));
+    const read = inside.readProfile("ada@here.example");
+    await inside.storeProfile({ status: "Out sailing", about: "", picture: null, pictureType: null });
+    answer(new Response(null, { status: 404 }));
+    await read;
+    return inside.profiles.get("ada@here.example")?.profile?.status;
+  });
+  expect(status).toBe("Out sailing");
 });

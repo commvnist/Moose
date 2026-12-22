@@ -208,5 +208,6 @@ export const document_info = () =>
   JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "" });
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
+export const vault_seal = () => "AA";
 export const merge_servers = (list: string) => list;
 export const merge_entries = (_kind: string, list: string) => list;
