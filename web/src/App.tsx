@@ -85,6 +85,7 @@ import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
 import { SetupCard } from "./Setup";
+import { SignInRecovery } from "./SignIn";
 import { RemoveDialog, deleting } from "./Moderate";
 import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
@@ -424,6 +425,7 @@ function SignIn({
   // a passkey where this browser likely has one.
   const [password, setPassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   const [name, setName] = useState(own ?? "");
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -476,6 +478,12 @@ function SignIn({
   }
 
   if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} />;
+  if (recovering) return <SignInRecovery name={name} fixed={!!own} inviteCode={inviteCode} onDone={onDone} onBack={() => setRecovering(false)} />;
+  const lostAll = busy === null && (
+    <button type="button" className="link" onClick={() => setRecovering(true)}>
+      Use your recovery key
+    </button>
+  );
   const fromDevice = busy === null && own === undefined && (
     <button type="button" className="link" onClick={() => setLinkingHere(true)}>
       Use a signed-in device
@@ -496,6 +504,7 @@ function SignIn({
           </button>
         )}
         {fromDevice}
+        {lostAll}
       </div>
     );
   }
@@ -534,6 +543,7 @@ function SignIn({
         </button>
       )}
       {fromDevice}
+      {lostAll}
     </form>
   );
 }

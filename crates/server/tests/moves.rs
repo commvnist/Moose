@@ -11,6 +11,7 @@ use common::kept::{at_home, bring, servers_linking_with, stored_file, until_kept
 use common::*;
 use moose_core::address::Host;
 use moose_server::media::{CopiedFile, Noted};
+use moose_server::operator;
 use moose_server::peer::{self, PullError};
 
 const A: &str = "a.example";
@@ -1128,6 +1129,15 @@ async fn a_server_all_members_belong_to_hosts_their_conversation_if_its_operator
         "a grant to another server"
     );
     assert!(pulled(grant_to(C).unwrap()).await.is_ok());
+    // Nor by one of a member whose account at a.example is suspended.
+    let of_alice = || copy_grant(&chat.alice, A, chat.space, C);
+    assert!(pulled(of_alice()).await.is_ok());
+    operator::suspend(&a.pool, "alice").await.unwrap();
+    match pulled(of_alice()).await {
+        Err(PullError::Refused { code, .. }) => assert_eq!(code, "PEER_NOT_NAMED"),
+        other => panic!("expected PEER_NOT_NAMED, got {other:?}"),
+    }
+    operator::resume(&a.pool, "alice").await.unwrap();
 
     // With it, c.example copies the conversation for Bob, and a.example
     // takes the move there.
@@ -1170,6 +1180,9 @@ async fn a_server_all_members_belong_to_hosts_their_conversation_if_its_operator
     let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, C, id).await;
     chat.at_a_bob.submit(moved).await.unwrap();
     assert!(open_once_landed(&mut at_c_bob, id).await.member);
+    // What c.example may still lack is everyone's, whoever granted the copy.
+    operator::suspend(&a.pool, "alice").await.unwrap();
+    assert!(pulled(of_alice()).await.is_ok());
 }
 
 /// A file whose message went in one conversation is never attached

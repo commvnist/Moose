@@ -420,6 +420,14 @@ rm -rf "$WORK/stack" && mv "$WORK/new" "$WORK/stack"
 if MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/stack/install.sh" uninstall --delete-data > "$WORK/out9" 2>&1 < /dev/null; then
     echo "FAIL data deleted without an answer"; exit 1
 fi
+moose_here accounts > "$WORK/outa" 2>&1 || { cat "$WORK/outa"; exit 1; }
+check "the accounts are listed" "grep -q 'last used' '$WORK/outa'"
+if moose_here accounts suspend nobody > "$WORK/outa" 2>&1; then echo "FAIL an account that isn't there was suspended"; exit 1; fi
+check "an account that isn't there is said" "grep -q 'No account here is named nobody' '$WORK/outa'"
+if MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/stack/install.sh" accounts delete nobody > "$WORK/outa" 2>&1 < /dev/null; then
+    echo "FAIL an account deleted without an answer"; exit 1
+fi
+check "deleting an account needs an answer at a terminal" "grep -q 'needs an answer typed at a terminal' '$WORK/outa'"
 check "deleting the data needs an answer at a terminal" "grep -q 'needs an answer typed at a terminal' '$WORK/out9'"
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" uninstall > "$WORK/out9b" 2>&1 || { cat "$WORK/out9b"; exit 1; }
 check "uninstall stops the server and keeps its data" "[ -z \"\$(docker ps -aq --filter label=com.docker.compose.project=moose)\" ] && docker volume inspect moose_postgres moose_media >/dev/null && [ -s '$WORK/stack/.env' ]"

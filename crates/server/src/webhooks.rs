@@ -106,11 +106,11 @@ pub async fn post(
             let w = c.webhooks.get(&webhook)?;
             // One whose maker is banned takes nothing, like their invites.
             (same_hash(&w.token_hash, &hash) && !c.bans.contains_key(&w.maker))
-                .then(|| (w.channel, c.relayers(webhook, now)))
+                .then(|| (w.channel, c.relayers(webhook, now), w.maker))
         })
         .await
         .flatten();
-    let Some((channel, relayers)) = found else {
+    let Some((channel, relayers, maker)) = found else {
         return not_found();
     };
     // Once the community moved, its members' apps write at its new hub,
@@ -143,6 +143,21 @@ pub async fn post(
     }
     if let Err(wait) = app.webhook_posts.take(&webhook, Instant::now()) {
         return limited(wait);
+    }
+    // One whose maker's account here is suspended takes nothing either, until
+    // it is resumed.
+    let known = app.community.member_identity(&maker).await;
+    let keys = crate::operator::keys_of(&maker, known.as_ref());
+    match crate::operator::shut_out(&app.pool, &keys).await {
+        Ok(Some(why)) if why.code == pb::ErrorCode::NotPermitted => return not_found(),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::error!(error = %e, webhook, "looking up a webhook's maker failed");
+            return status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The server couldn't take that post. Try again later.",
+            );
+        }
     }
     match queue(&app.pool, webhook, channel, content, now).await {
         Ok(true) => {}

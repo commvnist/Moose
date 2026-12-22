@@ -6390,6 +6390,7 @@ interface Core {
   merge_fork(seed: string, winner: string, loser: string): string;
   with_address(seed: string, document: string, address: string): string;
   without_device(seed: string, document: string, device: string): string;
+  new_recovery_key(): string;
 }
 let loaded: Core | null = null;
 async function core(): Promise<Core> {
@@ -6686,6 +6687,95 @@ test("a sign-in is told on the account's other devices, and one of no known devi
     await told.getByRole("button", { name: "It was me" }).click();
     await expect(told).toHaveCount(0);
   } finally {
+    await end();
+  }
+});
+
+test("the recovery key alone signs in and sets a new password, and deletes the account from every device", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: owner, origin, sql, end } = await oneHome(browser, 96, "qu");
+  const contexts: BrowserContext[] = [];
+  const at = async () => {
+    const { context, page } = await person(browser);
+    contexts.push(context);
+    await page.goto(origin);
+    await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+    await page.getByLabel("Your name here").fill("wren");
+    return page;
+  };
+  try {
+    await owner.getByRole("button", { name: "Invite people" }).click();
+    const invite = await owner.getByLabel("Community invite link").inputValue();
+    await owner.getByRole("button", { name: "Close" }).click();
+    const { context, page: laptop } = await person(browser);
+    contexts.push(context);
+    await laptop.goto(invite);
+    await laptop.getByLabel("What should people call you?").fill("Wren");
+    await laptop.getByLabel("Choose a password").fill("correct horse battery");
+    await laptop.getByRole("button", { name: "Join Quilting" }).click();
+    const members = owner.getByRole("complementary", { name: "Members" });
+    await expect(members.getByText("Wren")).toBeVisible({ timeout: 60_000 });
+    await send(laptop, "from the laptop");
+    await expect(log(laptop).locator(".message:not(.pending)", { hasText: "from the laptop" })).toBeVisible({ timeout: 60_000 });
+    const recovery = (await keptAccount(laptop)).recovery as string;
+    const phone = await at();
+    await phone.getByRole("button", { name: "Use your recovery key" }).click();
+    await expect(phone.getByLabel("Your name here")).toHaveValue("wren");
+    await phone.getByLabel("Recovery key").fill((await core()).new_recovery_key());
+    await phone.getByLabel("New password").fill("a horse of another colour");
+    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(phone.getByRole("alert")).toContainText("don't match an account here", { timeout: 30_000 });
+    await phones(phone, phone.locator("form.sign-in"), "61-phone-recovery-sign-in");
+    await phone.getByLabel("Recovery key").fill(recovery);
+    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    const tablet = await at();
+    await tablet.getByLabel("Password").fill("a horse of another colour");
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+
+    await settingsOf(phone, "Account");
+    await phone.getByRole("button", { name: "Delete account…" }).click();
+    const sure = phone.getByRole("dialog", { name: "Delete your account?" });
+    await expect(sure.getByRole("button", { name: "Delete account" })).toBeDisabled();
+    await sure.getByLabel("Recovery key").fill("not my recovery key");
+    await sure.getByRole("button", { name: "Delete account" }).click();
+    await expect(sure.getByRole("alert")).toContainText("That isn't your recovery key.");
+    await phones(phone, sure, "62-phone-delete-account");
+    await sure.getByLabel("Recovery key").fill(recovery);
+    // Asked about each community out of its reach, also one that the laptop
+    // joined since it was asked about the first.
+    const joinsUnread = async (server: string) => {
+      const list = (await keptAccount(laptop)).list as { server: string }[];
+      await changeKept(laptop, { set: { list: [...list, { ...list[0], server }] } });
+      await expect.poll(async () => JSON.stringify((await keptAccount(phone)).list), { timeout: 60_000 }).toContain(server);
+    };
+    await joinsUnread("one.invalid");
+    await sure.getByRole("button", { name: "Delete account" }).click();
+    await expect(sure.getByRole("alert")).toContainText("can't read one.invalid now", { timeout: 30_000 });
+    await joinsUnread("two.invalid");
+    await sure.getByRole("button", { name: "Delete anyway" }).click();
+    await expect(sure.getByRole("alert")).toContainText("two.invalid", { timeout: 30_000 });
+    await sure.getByRole("button", { name: "Delete anyway" }).click();
+    const gone = phone.getByRole("dialog", { name: "Your account is deleted" });
+    await expect(gone).toBeVisible({ timeout: 60_000 });
+    await gone.getByRole("button", { name: "Done" }).click();
+    await expect(phone.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+    expect(sql("SELECT name FROM home_accounts")).toBe("quinn");
+    for (const other of [laptop, tablet]) {
+      await expect(other.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({ timeout: 60_000 });
+    }
+    // She left the community first, which its owner can't.
+    await expect(members.getByText("Wren")).toHaveCount(0, { timeout: 30_000 });
+    const quinns = (await keptAccount(owner)).recovery as string;
+    await settingsOf(owner, "Account");
+    await owner.getByRole("button", { name: "Delete account…" }).click();
+    const asked = owner.getByRole("dialog", { name: "Delete your account?" });
+    await asked.getByLabel("Recovery key").fill(quinns);
+    await asked.getByRole("button", { name: "Delete account" }).click();
+    await expect(asked.getByRole("alert")).toContainText("You own a community on this server.", { timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
     await end();
   }
 });

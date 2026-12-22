@@ -139,8 +139,16 @@ pub fn verify(secret: &str, key: &str, token: &str, now: u64) -> Option<Value> {
     Some(claims)
 }
 
-/// A space whose rooms (or one channel's) are to be read again.
-type Recheck = (u64, Option<Id>);
+/// Calls to be read again and checked.
+#[derive(Debug)]
+enum Recheck {
+    /// Of a space, or only one channel's.
+    Space(u64, Option<Id>),
+    /// A room here for another server's call, by name.
+    Outside(String),
+    /// Every call that this server checks.
+    All,
+}
 
 /// What joining a call gives a device: a token for this server's LiveKit,
 /// or a ticket for the server the call is held on.
@@ -656,11 +664,23 @@ impl Calls {
     /// on joining a call, and on LiveKit's webhook. Never waits; a full queue
     /// drops the ask with a warning, and the next sweep covers it.
     pub fn recheck(&self, space: u64, channel: Option<Id>) {
+        self.ask(Recheck::Space(space, channel));
+    }
+
+    /// Asks for every call to be checked, as [`Self::recheck`] does.
+    pub(crate) fn recheck_all(&self) {
+        self.ask(Recheck::All);
+    }
+
+    fn ask(&self, what: Recheck) {
         if self.watched()
-            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                self.rechecks.try_send((space, channel))
+            && let Err(tokio::sync::mpsc::error::TrySendError::Full(what)) =
+                self.rechecks.try_send(what)
         {
-            tracing::warn!(space, channel = ?channel, "call rechecks are backed up; this one waits for the next sweep");
+            tracing::warn!(
+                ?what,
+                "call rechecks are backed up; this one waits for the next sweep"
+            );
         }
     }
 
@@ -771,6 +791,12 @@ impl Calls {
                 continue;
             }
             let participant = read_participant(value);
+            let ended = match &participant {
+                Some(p) => shut_out(&mut tx, community, &p.identity)
+                    .await
+                    .map_err(db)?,
+                None => false,
+            };
             let permissions = match &participant {
                 Some(p) if community.is_member_device_of(&p.identity, &p.device).await => {
                     community
@@ -780,7 +806,7 @@ impl Calls {
                 _ => Permissions::NONE,
             };
             let name = value["identity"].as_str().unwrap_or_default();
-            if !entitled(permissions) || !community.is_call_channel(channel).await {
+            if ended || !entitled(permissions) || !community.is_call_channel(channel).await {
                 tracing::info!(
                     room,
                     participant = name,
@@ -881,6 +907,33 @@ impl Calls {
         done
     }
 
+    /// Takes out of `room`, a call held here for another server, whose
+    /// account here is suspended or was deleted. Who else may be in it is
+    /// that server's to say, by the tickets it gives.
+    async fn refresh_outside_room(&self, app: &App, room: &str) -> Result<(), CallError> {
+        let listed = self
+            .api("ListParticipants", Some(room), json!({ "room": room }))
+            .await?;
+        for value in listed["participants"].as_array().into_iter().flatten() {
+            let Some(participant) = read_participant(value) else {
+                continue;
+            };
+            let keys = crate::operator::keys_anywhere(app, &participant.identity).await;
+            let why = crate::operator::shut_out(&app.pool, &keys)
+                .await
+                .map_err(|e| CallError(format!("checking room {room}: {e}")))?;
+            if why.is_some() {
+                self.api(
+                    "RemoveParticipant",
+                    Some(room),
+                    json!({ "room": room, "identity": participant.name }),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads every room LiveKit has, and forgets stored rooms it no longer
     /// has. One that fails holds up none of the others; the first failure is
     /// returned.
@@ -895,7 +948,9 @@ impl Calls {
         let mut live = std::collections::BTreeSet::new();
         let mut done = Ok(());
         for room in listed["rooms"].as_array().into_iter().flatten() {
-            let Some((space, channel)) = room["name"].as_str().and_then(parse_room) else {
+            let name = room["name"].as_str().unwrap_or_default();
+            let Some((space, channel)) = parse_room(name) else {
+                done = done.and(self.refresh_outside_room(app, name).await);
                 continue;
             };
             live.insert(room_name(space, channel));
@@ -966,13 +1021,20 @@ impl Calls {
         }
         let rechecking = app.clone();
         let recheck = tokio::spawn(async move {
-            while let Some((space, channel)) = waiting.recv().await {
-                if let Err(e) = rechecking
-                    .calls
-                    .recheck_space(&rechecking, space, channel)
-                    .await
-                {
-                    tracing::warn!(error = %e, space, channel = ?channel, "checking calls against the log failed; the next sweep retries");
+            let calls = &rechecking.calls;
+            while let Some(what) = waiting.recv().await {
+                let checked = match &what {
+                    Recheck::Space(space, channel) => {
+                        calls.recheck_space(&rechecking, *space, *channel).await
+                    }
+                    Recheck::Outside(room) => calls.refresh_outside_room(&rechecking, room).await,
+                    Recheck::All => {
+                        let swept = calls.sweep(&rechecking).await;
+                        swept.and(calls.settle(&rechecking).await)
+                    }
+                };
+                if let Err(e) = checked {
+                    tracing::warn!(error = %e, ?what, "checking calls failed; the next sweep retries");
                 }
             }
         });
@@ -1094,6 +1156,19 @@ async fn end_call_group(
     Ok(())
 }
 
+/// Whether `identity`'s account here is suspended or was deleted, by any key
+/// `community` knows it had.
+async fn shut_out(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    community: &CommunityService,
+    identity: &PublicKey,
+) -> Result<bool, sqlx::Error> {
+    let known = community.member_identity(identity).await;
+    let keys = crate::operator::keys_of(identity, known.as_ref());
+    let why = crate::operator::shut_out(&mut **tx, &keys).await?;
+    Ok(why.is_some())
+}
+
 /// Brings `channel`'s call, held on `held`, up to date from its devices'
 /// presence: forgets devices gone quiet or no longer entitled, keeps who is
 /// left as the call's room, and once no one has been in it since it was
@@ -1134,6 +1209,7 @@ async fn settle_elsewhere(
             Some((identity, device)) if community.is_member_device_of(&identity, &device).await => {
                 entitled(community.channel_permissions(&identity, channel, now).await)
                     && community.is_call_channel(channel).await
+                    && !shut_out(tx, community, &identity).await?
             }
             _ => false,
         };
@@ -1274,13 +1350,19 @@ pub async fn webhook(
     let Ok(event) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    let Some((space, channel)) = event["room"]["name"].as_str().and_then(parse_room) else {
-        // Not one of this server's rooms, or no room: nothing to do.
-        return StatusCode::OK;
-    };
     // Read by the one worker that reads rooms, so a burst of webhooks
     // holds no more database connections than one.
-    app.calls.recheck(space, Some(channel));
+    match event["room"]["name"].as_str() {
+        None => {}
+        Some(room) => match parse_room(room) {
+            Some((space, channel)) => app.calls.recheck(space, Some(channel)),
+            // Another server's call: all to see is who came in.
+            None if app.calls.federated && event["event"] == "participant_joined" => {
+                app.calls.ask(Recheck::Outside(room.into()));
+            }
+            None => {}
+        },
+    }
     StatusCode::OK
 }
 

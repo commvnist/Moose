@@ -30,6 +30,7 @@ pub mod metered;
 pub mod moves;
 pub mod network;
 pub mod open_files;
+pub mod operator;
 pub mod peer;
 pub mod profile;
 pub mod push;
@@ -523,6 +524,15 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/account/sessions",
             get(account::sessions).post(account::session_for_device),
         )
+        .route(
+            "/v1/account/recovery/login/start",
+            post(account::recovery_login_start),
+        )
+        .route(
+            "/v1/account/recovery/login/finish",
+            post(account::recovery_login_finish),
+        )
+        .route("/v1/account/delete", post(account::delete))
         .route("/v1/account/sessions/{id}", delete(account::session_end))
         .route("/v1/account/device-lock", put(device_lock::put))
         .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
@@ -767,6 +777,8 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let bus = bus::spawn(app.clone());
     let calls = calls::Calls::spawn(app.clone());
+    let watching = app.clone();
+    let ended = tokio::spawn(async move { operator::watch(&watching).await });
     let app_for_leave = app.clone();
     let expiring = app.clone();
     let expiry = tokio::spawn(async move {
@@ -910,6 +922,7 @@ pub async fn serve(
     .await;
     bus::leave(&app_for_leave).await;
     expiry.abort();
+    ended.abort();
     emptied.abort();
     copies.abort();
     lacking.abort();

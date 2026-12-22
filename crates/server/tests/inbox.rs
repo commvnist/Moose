@@ -252,6 +252,17 @@ async fn an_item_is_refused_unless_signed_by_its_sender_for_this_account_and_rec
     let (_bob_client, bob_token) = home(&server, &bob, "bob").await;
     let http = Http::new(&server);
 
+    // Nor taken from someone whose account here is suspended.
+    home(&server, &alice, "alice").await;
+    moose_server::operator::suspend(&server.pool, "alice")
+        .await
+        .unwrap();
+    let reply = http.post_item("bob", &request(&alice, &bob, 1)).await;
+    assert_eq!((reply.status, reply.code()), (403, "NOT_PERMITTED"));
+    moose_server::operator::resume(&server.pool, "alice")
+        .await
+        .unwrap();
+
     let mut forged = request(&alice, &bob, 1);
     forged.signature = carol
         .identity

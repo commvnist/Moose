@@ -580,8 +580,11 @@ pub fn session_proof(device_seed: &str, host: &str, token: &str) -> Result<Strin
 
 /// The order `order` signed by the recovery key `recovery` (as shown or
 /// typed), for the session of `token` at `host` to send. `erase`: the
-/// device `subject` deletes what it kept. All but the order, the key and
-/// the host unpadded base64url.
+/// device `subject` deletes what it kept. `password`: the OPAQUE upload
+/// `subject` becomes the account's password. `delete`: the account of the
+/// identity key `subject` is deleted. `sign-in`: `subject` is the server's
+/// challenge, and `token` the account's name as it is written. All else but
+/// the order, the key and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn recovery_order(
     recovery: &str,
@@ -591,19 +594,21 @@ pub fn recovery_order(
     token: &str,
 ) -> Result<String, JsError> {
     use moose_core::account::RecoveryOrder;
-    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?.signing_key();
     let host = Host::parse(host).map_err(err)?;
     let subject = unb64(subject)?;
-    let session = Sha256::digest(unb64(token)?);
-    let key;
-    let order = match order {
-        "erase" => {
-            key = PublicKey::from_bytes(&subject).map_err(err)?;
-            RecoveryOrder::Erase(&key)
+    let key = || PublicKey::from_bytes(&subject).map_err(err);
+    let signed = |order: RecoveryOrder, token: &[u8]| b64(&order.sign(&recovery, &host, token));
+    Ok(match order {
+        "erase" => signed(RecoveryOrder::Erase(&key()?), &unb64(token)?),
+        "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
+        "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
+        "sign-in" => {
+            let challenge = subject.as_slice().try_into().map_err(err)?;
+            signed(RecoveryOrder::SignIn(&challenge), token.as_bytes())
         }
         _ => return Err(JsError::new("no such order")),
-    };
-    Ok(b64(&order.sign(&recovery.signing_key(), &host, &session)))
+    })
 }
 
 /// The member part of a move proof ([`move_proof`]) by an identity that

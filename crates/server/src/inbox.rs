@@ -177,6 +177,8 @@ pub async fn post(
         .by_sender
         .take(&(sender, name.clone()), Instant::now())
         .map_err(Failure::limited)?;
+    let known = app.community.member_identity(&sender).await;
+    crate::account::not_shut_out(&app, &sender, known.as_ref()).await?;
 
     let mut tx = app.pool.begin().await?;
     // One post per recipient at a time, so the counts below hold.

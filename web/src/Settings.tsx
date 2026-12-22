@@ -28,7 +28,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { Notice, say } from "./ui/Notice";
 import { CheckRecoveryKey, RecoverySetting } from "./recovery";
 import { SaveRecoveryKey } from "./Setup";
-import { ChangePassword, SignOut } from "./SignIn";
+import { ChangePassword, DeleteAccount, SignOut } from "./SignIn";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Choice, VoiceSettingsSection } from "./VoiceSettings";
@@ -129,7 +129,7 @@ export function useRun() {
 // -- Account --------------------------------------------------------------------
 
 function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen }) {
-  const [open, setOpen] = useState<"save" | "check" | "recovery" | "keys" | "move" | "password" | "out" | null>(null);
+  const [open, setOpen] = useState<"save" | "check" | "recovery" | "keys" | "move" | "password" | "out" | "delete" | null>(null);
   const copying = useCopy(home.address, "address");
   const close = () => setOpen(null);
   return (
@@ -171,11 +171,18 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
           Sign out…
         </button>
       </Setting>
+      <h4 className="dialog-section">Your account</h4>
+      <Setting name="Delete account" about="Deletes it from its server and every device, for good.">
+        <button type="button" aria-label="Delete account…" onClick={() => setOpen("delete")}>
+          Delete…
+        </button>
+      </Setting>
       {open === "recovery" && <NewRecoveryKey client={client} holdsCurrent={screen.recovery != null} onMade={() => setOpen("save")} onClose={close} />}
       {open === "save" && screen.recovery && <SaveRecoveryKey recovery={screen.recovery} until={screen.recoveryUntil} onClose={close} />}
       {open === "check" && <CheckRecoveryKey client={client} onClose={close} />}
       {open === "keys" && <ChangeKeys onClose={close} />}
       {open === "password" && <ChangePassword home={home} onClose={close} />}
+      {open === "delete" && <DeleteAccount home={home} onClose={close} />}
       {open === "out" && <SignOut home={home} screen={screen} onClose={close} />}
       {open === "move" && <MoveHome address={home.address} servers={screen.servers} onClose={close} />}
     </>

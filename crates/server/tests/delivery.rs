@@ -2049,6 +2049,20 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
 }
 
 #[tokio::test]
+async fn an_upload_begun_before_its_account_was_suspended_takes_no_file_meanwhile() {
+    use moose_server::operator;
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
+    make_home_account(&server, &owner, "owner").await;
+    let file = File::of(&[5; 1000]);
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    operator::suspend(&server.pool, "owner").await.unwrap();
+    assert_eq!(put(&server, &ready, file.sealed.clone()).await, 403);
+    operator::resume(&server.pool, "owner").await.unwrap();
+    assert_eq!(put(&server, &ready, file.sealed.clone()).await, 204);
+}
+
+#[tokio::test]
 async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_attached() {
     let (server, owner, mut client) = founded_per_channel().await;
     let (channel, me, mut group, _) = channel_with_group(&owner, &mut client).await;

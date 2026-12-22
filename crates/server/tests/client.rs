@@ -2715,6 +2715,101 @@ async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending(
     bob_peer.send(general, "and here").await;
 }
 
+/// A member names a key change of someone whose account here the operator
+/// suspended, which only this server knows, so its refusal mustn't seem to
+/// Bob's app, giving it back, to hide changes.
+#[tokio::test]
+async fn a_members_app_giving_back_a_suspended_persons_new_keys_goes_on_sending() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let ada = Person::new();
+    let mut ada_peer = Peer::of(&server, &ada, joining()).await;
+    alongside(&mut owner_peer, ada_peer.ready(general)).await;
+    make_home_account(&server, &ada, "ada").await;
+    moose_server::operator::suspend(&server.pool, "ada")
+        .await
+        .unwrap();
+    let renewed = Person {
+        recovery: RecoveryKey::parse(&ada.recovery.to_display()).unwrap(),
+        ..Person::new()
+    };
+    let (from, to, at) = (ada.id(), renewed.id(), now_ms() / 1000);
+    let statement = moose_core::identity::sign_rotation(&ada.recovery, from, to, at);
+    let rotation = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(statement),
+        new_document: Some(document_listing(&renewed, &[&renewed.device], 1)),
+    });
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let c = bob_peer.engine.community().unwrap();
+    let (next, before) = (c.head_sequence + 1, Some(c.head_hash));
+    let entry = sign_entry(&renewed.identity, next, before, at, rotation);
+    meddler.pass_on(&mut bob_peer, general, entry).await;
+    bob_peer.run_for(Duration::from_secs(20)).await;
+    assert_eq!(notices(&bob_peer), Vec::<&Notice>::new());
+
+    bob_peer.send(general, "still here").await;
+    // The log goes on without it, and Bob's app with the log.
+    let mut admin = Client::login(&server, &owner).await.0;
+    assert_eq!(admin.head().await.sequence, next - 1);
+    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
+    bob_peer.send(general, "and here").await;
+}
+
+/// Nor does the refusal of what someone suspended signs since, whom the log
+/// still lets make invites and roles and remove members.
+#[tokio::test]
+async fn a_members_app_giving_back_what_a_suspended_admin_signs_goes_on_sending() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let (ada, cy) = (Person::new(), Person::new());
+    for person in [&ada, &cy] {
+        let mut client = Client::login(&server, person).await.0;
+        submitted(&mut client, person, join(person, b"welcome")).await;
+    }
+    let all = moose_core::permissions::Permissions::ADMINISTRATOR.0;
+    let mut head = given_role(&mut admin, &owner, &ada, all).await;
+    make_home_account(&server, &ada, "ada").await;
+    moose_server::operator::suspend(&server.pool, "ada")
+        .await
+        .unwrap();
+    let role = pb::CreateRole {
+        name: "helpers".into(),
+        ..Default::default()
+    };
+    let kick = pb::Kick {
+        member: cy.id().to_vec(),
+        ..Default::default()
+    };
+    for (case, change) in [
+        ("invite", invite(b"more")),
+        ("role", Change::CreateRole(role)),
+        ("removal", Change::Kick(kick)),
+    ] {
+        println!("{case}");
+        alongside(&mut owner_peer, bob_peer.at_head(head)).await;
+        // Its commit takes in who can read the channel by now.
+        alongside(&mut bob_peer, owner_peer.at_head(head)).await;
+        owner_peer.send(general, "hello").await;
+        bob_peer.double.relays = 0;
+        let c = bob_peer.engine.community().unwrap();
+        let (next, before) = (c.head_sequence + 1, Some(c.head_hash));
+        let entry = sign_entry(&ada.identity, next, before, now_ms() / 1000, change);
+        meddler.pass_on(&mut bob_peer, general, entry).await;
+        alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(5))).await;
+        assert!(!notices(&bob_peer).contains(&&Notice::HidingChanges));
+        assert_eq!(admin.head().await.sequence, head);
+        bob_peer.send(general, case).await;
+        // The log goes on without it, and Bob's app with the log.
+        head = submitted(&mut admin, &owner, create_channel(case)).await;
+        alongside(&mut owner_peer, bob_peer.channel_after(case)).await;
+        bob_peer.send(general, "and on").await;
+        assert!(!notices(&bob_peer).contains(&&Notice::HidingChanges));
+    }
+}
+
 /// Entries that replay, but which an honest server refuses by rules of its
 /// own, or as the member who passes them on can't vouch for them.
 #[tokio::test]
@@ -8577,6 +8672,20 @@ async fn a_webhook_takes_posts_only_with_its_current_token() {
         statuses.push(post_hook(&server, id, b"second token", r#"{"content":"spam"}"#).await);
     }
     assert!(statuses.contains(&429), "{statuses:?}");
+}
+
+/// Whoever made a webhook knows its address, so it is a way in for them.
+#[tokio::test]
+async fn a_webhook_takes_nothing_while_its_makers_account_is_suspended() {
+    use moose_server::operator;
+    let (server, owner, mut owner_peer, general) = set_up_with_bots().await;
+    let id = made_webhook(&mut owner_peer, general, b"token").await;
+    make_home_account(&server, &owner, "owner").await;
+    let post = async || post_hook(&server, id, b"token", r#"{"content":"x"}"#).await;
+    operator::suspend(&server.pool, "owner").await.unwrap();
+    assert_eq!(post().await, 404);
+    operator::resume(&server.pool, "owner").await.unwrap();
+    assert_eq!(post().await, 204);
 }
 
 #[tokio::test]

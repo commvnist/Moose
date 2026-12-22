@@ -1312,6 +1312,10 @@ async fn put_identity(http: &Http, token: &str, document: &pb::Signed) -> HttpRe
 }
 
 async fn served_document(http: &Http, name: &str) -> moose_core::identity::Document {
+    moose_core::identity::verify_document(&signed_document(http, name).await).unwrap()
+}
+
+async fn signed_document(http: &Http, name: &str) -> pb::Signed {
     let bytes = http
         .client
         .get(format!("{}/.well-known/moose/id/{name}", http.base))
@@ -1321,7 +1325,7 @@ async fn served_document(http: &Http, name: &str) -> moose_core::identity::Docum
         .bytes()
         .await
         .unwrap();
-    moose_core::identity::verify_document(&pb::Signed::decode(bytes.as_ref()).unwrap()).unwrap()
+    pb::Signed::decode(bytes.as_ref()).unwrap()
 }
 
 #[tokio::test]
@@ -3312,13 +3316,13 @@ async fn removal_ordered(
     recovery: &RecoveryKey,
     named: &PublicKey,
 ) -> HttpReply {
-    let order = moose_core::account::RecoveryOrder::Erase(named).sign(
-        &recovery.signing_key(),
-        &moose_core::address::Host::parse(DOMAIN).unwrap(),
-        &<sha2::Sha256 as sha2::Digest>::digest(B64.decode(token).unwrap()),
+    let order = ordered(
+        recovery,
+        moose_core::account::RecoveryOrder::Erase(named),
+        token,
     );
     let device = B64.encode(device.to_vec());
-    let body = json!({ "device_key": device, "recovery": B64.encode(order) });
+    let body = json!({ "device_key": device, "recovery": order });
     http.post_json_as("/v1/account/remove-device", token, body)
         .await
 }
@@ -4708,6 +4712,589 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
     assert_eq!(made.status, 200, "{made:?}");
     let served = served_document(&http, "alice").await;
     assert_eq!((served.version, served.identity_key), (2, alice.id()));
+}
+
+/// `order` signed by `recovery` for the session of `token`.
+fn ordered(
+    recovery: &RecoveryKey,
+    order: moose_core::account::RecoveryOrder,
+    token: &str,
+) -> String {
+    let host = moose_core::address::Host::parse(DOMAIN).unwrap();
+    B64.encode(order.sign(&recovery.signing_key(), &host, &B64.decode(token).unwrap()))
+}
+
+/// Signs in to `name` here with a recovery key.
+async fn recovery_login(http: &Http, name: &str, recovery: &RecoveryKey) -> HttpReply {
+    let path = "/v1/account/recovery/login";
+    let started = http
+        .post(&format!("{path}/start"), json!({ "name": name }))
+        .await;
+    assert_eq!(started.status, 200, "{:?}", started.body);
+    let challenge = B64
+        .decode(started.body["challenge"].as_str().unwrap())
+        .unwrap();
+    let challenge = challenge.as_slice().try_into().unwrap();
+    let signature = moose_core::account::RecoveryOrder::SignIn(challenge).sign(
+        &recovery.signing_key(),
+        &moose_core::address::Host::parse(DOMAIN).unwrap(),
+        name.as_bytes(),
+    );
+    let body = json!({ "ceremony": started.body["ceremony"], "signature": B64.encode(signature) });
+    http.post(&format!("{path}/finish"), body).await
+}
+
+/// Someone who lost every other way in signs in with the recovery key and
+/// sets a password with it; nobody without it does either.
+#[tokio::test]
+async fn the_recovery_key_signs_in_and_sets_a_new_password() {
+    use moose_core::account::RecoveryOrder;
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "lost", &owner, claim(&server)).await;
+    assert_eq!(made.status, 200, "{:?}", made.body);
+
+    let other = RecoveryKey::generate();
+    assert_eq!(recovery_login(&http, "owner", &other).await.status, 401);
+    assert_eq!(recovery_login(&http, "nobody", &other).await.status, 401);
+    let token = token_of(&recovery_login(&http, "owner", &owner.recovery).await);
+
+    let change = async |signer: &RecoveryKey, ordered_for: Option<&[u8]>| {
+        let mut rng = rand_core::OsRng;
+        let client = ClientRegistration::<Suite>::start(&mut rng, b"new").unwrap();
+        let request = json!({ "request": B64.encode(client.message.serialize()) });
+        let started = http
+            .post_json_as("/v1/account/password/change/start", &token, request)
+            .await;
+        let response = B64
+            .decode(started.body["response"].as_str().unwrap())
+            .unwrap();
+        let finished = client
+            .state
+            .finish(
+                &mut rng,
+                b"new",
+                RegistrationResponse::<Suite>::deserialize(&response).unwrap(),
+                ClientRegistrationFinishParameters::default(),
+            )
+            .unwrap();
+        let upload = finished.message.serialize();
+        let named = ordered_for.unwrap_or(&upload);
+        let body = json!({
+            "ceremony": started.body["ceremony"],
+            "upload": B64.encode(upload),
+            "wrapped": B64.encode("wrapped anew"),
+            "recovery": ordered(signer, RecoveryOrder::Password(named), &token),
+        });
+        http.post_json_as("/v1/account/password/change/finish", &token, body)
+            .await
+            .status
+    };
+    assert_eq!(change(&other, None).await, 403);
+    let another_upload = change(&owner.recovery, Some(b"another upload")).await;
+    assert_eq!(another_upload, 403);
+    assert_eq!(password_login(&http, "owner", "new").await.status, 401);
+    assert_eq!(change(&owner.recovery, None).await, 204);
+    assert_eq!(password_login(&http, "owner", "new").await.status, 200);
+    assert_eq!(password_login(&http, "owner", "lost").await.status, 401);
+}
+
+/// A connection that the server closes within ten seconds.
+async fn closes(mut client: Client) -> bool {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let closed = async {
+        loop {
+            match client.socket.next().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    };
+    let within = std::time::Duration::from_secs(10);
+    tokio::time::timeout(within, closed).await.is_ok()
+}
+
+#[tokio::test]
+async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
+    use moose_server::operator;
+    let (server, _owner, mut owner_client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    let invited = || json!({ "invite_code": B64.encode(b"code") });
+    let ada = Person::new();
+    let made = password_register(&http, "ada", "pw", &ada, invited()).await;
+    let token = token_of(&made);
+    joins(&server, &ada, signed_document(&http, "ada").await).await;
+    let sign_in = async || {
+        let document = signed_document(&http, "ada").await;
+        Client::login_with(&server, &ada, document).await
+    };
+    let (open, ready) = sign_in().await;
+    ready.unwrap();
+
+    operator::suspend(&server.pool, "ada").await.unwrap();
+    assert!(closes(open).await, "its connection");
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
+    let refused = password_login(&http, "ada", "pw").await;
+    assert_eq!(refused.status, 403, "{:?}", refused.body);
+    let refused = recovery_login(&http, "ada", &ada.recovery).await;
+    assert_eq!(refused.status, 403, "{:?}", refused.body);
+    let refused = sign_in().await.1.unwrap_err();
+    assert!(refused.message.contains("suspended"), "{refused:?}");
+    // Nor by a new key put in the community's log in place of the old.
+    let renewed = Person {
+        recovery: RecoveryKey::parse(&ada.recovery.to_display()).unwrap(),
+        ..Person::new()
+    };
+    let away = document_listing(&renewed, "ada@elsewhere.example", 1, &[], &renewed.recovery);
+    let (mut stranger, ready) = Client::login_with(&server, &renewed, away.clone()).await;
+    ready.unwrap();
+    let statement =
+        moose_core::identity::sign_rotation(&ada.recovery, ada.id(), renewed.id(), now());
+    let rotate = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(statement),
+        new_document: Some(away),
+    });
+    let entry = owner_client.entry(&renewed.identity, rotate.clone()).await;
+    let refused = stranger.submit(entry).await.unwrap_err();
+    assert!(refused.message.contains("suspended"), "{refused:?}");
+
+    operator::resume(&server.pool, "ada").await.unwrap();
+    let made = password_login(&http, "ada", "pw").await;
+    let token = token_of(&made);
+    sign_in().await.1.unwrap();
+
+    // Suspended while the server can't hear of it, as when the database was
+    // out of its reach: it looks once it can again.
+    let (open, ready) = sign_in().await;
+    ready.unwrap();
+    sqlx::query("UPDATE home_accounts SET suspended_at = now() WHERE name = 'ada'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let cut: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname = current_database() AND query LIKE 'LISTEN%moose_account_ended%'",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(cut, [true]);
+    assert!(closes(open).await, "its connection");
+    // Its session is still there, as one is that 0.8.1 made meanwhile.
+    assert_eq!(sessions_of(&server, "ada").await, 1);
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
+    moose_server::account::expire(&server.pool).await.unwrap();
+    assert_eq!(sessions_of(&server, "ada").await, 0);
+    // Changed in the community's log alone, a key is still hers.
+    operator::resume(&server.pool, "ada").await.unwrap();
+    let entry = owner_client.entry(&renewed.identity, rotate).await;
+    stranger.submit(entry).await.unwrap();
+    operator::suspend(&server.pool, "ada").await.unwrap();
+    assert!(closes(stranger).await, "the new key's connection");
+    owner_client.head().await;
+    let unknown = operator::suspend(&server.pool, "nobody").await;
+    assert!(matches!(unknown, Err(operator::Refusal::Unknown(_))));
+}
+
+/// What an account's person signs once it is suspended or deleted here
+/// doesn't come in by way of another member, by a key only the community's
+/// log says is theirs, or by a clock that runs ahead. What they signed before
+/// goes back, as after a restore.
+#[tokio::test]
+async fn what_a_suspended_or_deleted_account_signs_is_not_passed_on() {
+    use moose_core::community::entry_hash;
+    use moose_proto::Message as _;
+    use moose_server::operator;
+    let (server, first, mut client) = founded_with_invite(b"code", 0).await;
+    let (bob, cy) = (Person::new(), Person::new());
+    for person in [&bob, &cy] {
+        joins(&server, person, person.document(1, vec![])).await;
+    }
+    let root = entry_hash(&client.entries().await.unwrap()[0]).to_vec();
+    make_home_account(&server, &first, "owner").await;
+    // At home here, as their document says.
+    let address = format!("owner@{DOMAIN}");
+    sqlx::query("UPDATE identities SET address = $2 WHERE identity_key = $1")
+        .bind(first.id().to_vec())
+        .bind(&address)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let owner = Person {
+        recovery: RecoveryKey::parse(&first.recovery.to_display()).unwrap(),
+        ..Person::new()
+    };
+    let document = document_listing(&owner, &address, 1, &[], &owner.recovery);
+    let (mut renewed, _) = Client::login_with(&server, &owner, document.clone()).await;
+    let statement =
+        moose_core::identity::sign_rotation(&first.recovery, first.id(), owner.id(), now());
+    let rotate = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(statement),
+        new_document: Some(document),
+    });
+    let entry = client.entry(&owner.identity, rotate).await;
+    renewed.submit(entry).await.unwrap();
+
+    let (mut passing, _) = Client::login(&server, &bob).await;
+    let head = passing.head().await;
+    let signed = |head: &pb::Head, at: u64, change: Change| {
+        let before = Some(head.hash.clone().try_into().unwrap());
+        sign_entry(&owner.identity, head.sequence + 1, before, at, change)
+    };
+    let relay = |entry: &Signed, sequence: u64| {
+        let attestation = pb::Attestation {
+            root_hash: root.clone(),
+            head_sequence: sequence,
+            head_hash: entry_hash(entry).to_vec(),
+            created_at: now(),
+        };
+        let attestation = attestation.encode_to_vec();
+        pb::Relay {
+            attester: bob.id().to_vec(),
+            attestation: Some(bob.identity.sign(Purpose::Vouch, attestation)),
+        }
+    };
+    let before = signed(&head, now(), invite(b"before"));
+    let next_second = || tokio::time::sleep(std::time::Duration::from_millis(1100));
+    next_second().await;
+    operator::suspend(&server.pool, "owner").await.unwrap();
+    let role = pb::CreateRole {
+        name: "Helpers".into(),
+        ..Default::default()
+    };
+    let kick = pb::Kick {
+        member: cy.id().to_vec(),
+        ..Default::default()
+    };
+    for (case, at, change) in [
+        ("an invite", now(), invite(b"since")),
+        ("an invite, dated ahead", now() + 200, invite(b"ahead")),
+        ("a role", now(), Change::CreateRole(role)),
+        ("a removal", now(), Change::Kick(kick)),
+    ] {
+        let entry = signed(&head, at, change);
+        let vouched = relay(&entry, head.sequence + 1);
+        let refused = passing.relay(entry, vouched).await;
+        let refused = refused.expect_err(case);
+        // Apps take any other refusal of it for a server hiding changes.
+        assert_eq!(code(&refused), ErrorCode::RateLimited, "{case}");
+        assert_eq!(passing.head().await.sequence, head.sequence, "{case}");
+    }
+    let vouched = relay(&before, head.sequence + 1);
+    passing.relay(before, vouched).await.unwrap();
+
+    // Resumed, they are taken at their word again, for the time before too.
+    let head = passing.head().await;
+    let meanwhile = signed(&head, now(), invite(b"meanwhile"));
+    operator::resume(&server.pool, "owner").await.unwrap();
+    let vouched = relay(&meanwhile, head.sequence + 1);
+    passing.relay(meanwhile, vouched).await.unwrap();
+
+    let head = passing.head().await;
+    let before = signed(&head, now(), invite(b"before it went"));
+    next_second().await;
+    let here = &server.app.config.domain;
+    operator::delete(&server.pool, here, "owner", true)
+        .await
+        .unwrap();
+    let since = signed(&head, now(), invite(b"since it went"));
+    let vouched = relay(&since, head.sequence + 1);
+    let refused = passing.relay(since, vouched).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited);
+    let vouched = relay(&before, head.sequence + 1);
+    passing.relay(before, vouched).await.unwrap();
+}
+
+/// Has `person` join the community by the invite "code".
+async fn joins(server: &TestServer, person: &Person, document: Signed) {
+    let (mut client, ready) = Client::login_with(server, person, document.clone()).await;
+    ready.unwrap();
+    let join = Change::Join(pb::Join {
+        invite_code: b"code".to_vec(),
+        identity_document: Some(document),
+        ..Default::default()
+    });
+    let entry = client.entry(&person.identity, join).await;
+    client.submit(entry).await.unwrap();
+}
+
+/// The tables in which any column holds `key`.
+async fn tables_holding(pool: &sqlx::PgPool, key: &PublicKey) -> Vec<String> {
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text FROM information_schema.columns
+         JOIN information_schema.tables USING (table_schema, table_name)
+         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut holding = std::collections::BTreeSet::new();
+    let (hex, b64) = (key.to_vec(), B64.encode(key.to_vec()));
+    let hex: String = hex.iter().map(|b| format!("{b:02x}")).collect();
+    for (table, column) in columns {
+        let query = format!(
+            "SELECT EXISTS (SELECT 1 FROM \"{table}\"
+             WHERE position($1 IN \"{column}\"::text) > 0
+                OR position($2 IN \"{column}\"::text) > 0)"
+        );
+        let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .bind(&hex)
+            .bind(&b64)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        if held {
+            holding.insert(table);
+        }
+    }
+    holding.into_iter().collect()
+}
+
+/// Deleted, an account's keys, also those from before a key change, stand
+/// only in the word to its devices: to each where its person deleted it, by
+/// the operator to those alone that the person had erased. In a community, its log keeps them,
+/// and with it the document. Its name goes to nobody else, and nobody makes
+/// an account with its keys again, a member of the community included.
+#[tokio::test]
+async fn a_deleted_account_leaves_its_keys_nowhere_else() {
+    use moose_core::account::RecoveryOrder;
+    let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    let invited = || json!({ "invite_code": B64.encode(b"code") });
+    let (ada, bob, cy) = (Person::new(), Person::new(), Person::new());
+    let made = password_register(&http, "ada", "pw", &ada, invited()).await;
+    let token = token_of(&made);
+    // A phone was off as she changed her keys from the other device.
+    let phone = SigningKey::generate().public();
+    let at = |name: &str| format!("{name}@{DOMAIN}");
+    let listing = document_listing(&ada, &at("ada"), 2, &[phone], &ada.recovery);
+    assert_eq!(put_identity(&http, &token, &listing).await.status, 204);
+    let renewed = Person {
+        recovery: RecoveryKey::parse(&ada.recovery.to_display()).unwrap(),
+        ..Person::new()
+    };
+    let change = key_change(&ada, &renewed, &at("ada"), &ada.recovery, None);
+    let (finished, _) = rotate(&http, &token, &change).await;
+    assert_eq!(finished.status, 204, "{:?}", finished.body);
+    let (before, ada) = (ada, renewed);
+    // As of an account from before the devices were noted.
+    sqlx::query("DELETE FROM listed_devices WHERE identity_key = $1")
+        .bind(ada.id().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let made = password_register(&http, "bob", "pw", &bob, invited()).await;
+    let bobs = token_of(&made);
+    let made = password_register(&http, "cy", "pw", &cy, invited()).await;
+    assert_eq!(made.status, 200, "{:?}", made.body);
+    // Bob had a stolen phone erased, which was off since.
+    let stolen = SigningKey::generate().public();
+    let listing = document_listing(&bob, &at("bob"), 2, &[stolen], &bob.recovery);
+    assert_eq!(put_identity(&http, &bobs, &listing).await.status, 204);
+    assert_eq!(prove(&http, &bobs, &bob.device).await, 204);
+    let ordered_off = removal(&http, &bobs, &stolen).await;
+    assert_eq!(ordered_off.body["erases"], true, "{:?}", ordered_off.body);
+    // Two of the devices open what they keep by a share here.
+    for (token, id) in [(&token, 1), (&bobs, 2)] {
+        let share = lock_put(id, &[7], None);
+        let put = http.put_as("/v1/account/device-lock", token, share).await;
+        assert_eq!(put.status, 204, "{:?}", put.body);
+    }
+    let of_cy = signed_document(&http, "cy").await;
+    joins(&server, &cy, of_cy.clone()).await;
+    // What a member's device leaves ready, and where it was last seen.
+    for kept in [
+        "INSERT INTO key_packages (device_key, package) VALUES ($1, '')",
+        "INSERT INTO member_presence (identity_key, prefix) VALUES ($2, 'x')",
+        "INSERT INTO attestations (signer, head_sequence, created_at, attestation)
+         VALUES ($2, 1, 1, '')",
+    ] {
+        let kept = format!("WITH keys AS (SELECT $1::bytea, $2::bytea) {kept}");
+        sqlx::query(sqlx::AssertSqlSafe(kept))
+            .bind(cy.device.public().to_vec())
+            .bind(cy.id().to_vec())
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    }
+    let held = tables_holding(&server.pool, &ada.id()).await;
+    assert!(held.contains(&"home_accounts".into()), "{held:?}");
+    let document = signed_document(&http, "ada").await;
+    let (open, ready) = Client::login_with(&server, &ada, document.clone()).await;
+    ready.unwrap();
+
+    let delete = async |signer: &RecoveryKey, of: &PublicKey, check: bool| {
+        let order = ordered(signer, RecoveryOrder::Delete(of), &token);
+        let body = json!({ "recovery": order, "check": check });
+        let answer = http.post_json_as("/v1/account/delete", &token, body);
+        answer.await.status
+    };
+    assert_eq!(delete(&bob.recovery, &ada.id(), false).await, 403);
+    assert_eq!(delete(&ada.recovery, &bob.id(), false).await, 403);
+    assert_eq!(delete(&bob.recovery, &ada.id(), true).await, 403);
+    assert_eq!(delete(&ada.recovery, &ada.id(), true).await, 204);
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
+    assert_eq!(delete(&ada.recovery, &ada.id(), false).await, 204);
+    assert!(closes(open).await, "its connection");
+    assert!(word(&http, &ada, &ada.device.public()).await.removed);
+    assert!(word(&http, &before, &phone).await.removed);
+    assert_eq!(lock_open(&http, 1, 7).await.status, 404);
+    let refused = Client::login_with(&server, &ada, document.clone()).await.1;
+    assert!(refused.unwrap_err().message.contains("deleted"));
+    let here = server.app.config.domain.clone();
+    for name in ["bob", "cy"] {
+        moose_server::operator::delete(&server.pool, &here, name, false)
+            .await
+            .unwrap();
+    }
+    // As the hourly upkeep does.
+    moose_server::forget_unlisted(&server.app).await.unwrap();
+    for key in [
+        ada.id(),
+        ada.device.public(),
+        before.id(),
+        phone,
+        bob.id(),
+        stolen,
+    ] {
+        assert_eq!(
+            tables_holding(&server.pool, &key).await,
+            ["removed_devices"]
+        );
+    }
+    let held = tables_holding(&server.pool, &bob.device.public()).await;
+    assert!(held.is_empty(), "{held:?}");
+    assert!(word(&http, &bob, &stolen).await.removed);
+    assert_eq!(lock_open(&http, 2, 7).await.status, 200, "still his");
+    let lasting: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM removed_devices WHERE lapses_at IS NULL")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(lasting, 0, "for good");
+    for key in [cy.id(), cy.device.public()] {
+        let held = tables_holding(&server.pool, &key).await;
+        assert_eq!(held, ["governance_log", "identities"]);
+    }
+
+    for person in [&ada, &bob] {
+        let again = password_register(&http, "again", "pw", person, invited()).await;
+        assert_eq!(again.status, 403, "{:?}", again.body);
+    }
+    let member = move_proof(&cy, &of_cy, "again", now());
+    let again = password_register(&http, "again", "pw", &cy, member).await;
+    assert_eq!(again.status, 403, "{:?}", again.body);
+    assert!(word(&http, &cy, &cy.device.public()).await.closed);
+    let again = password_register(&http, "ada", "pw", &Person::new(), invited()).await;
+    assert_eq!(again.status, 409, "{:?}", again.body);
+}
+
+/// Without its owner, nobody could manage a community here.
+#[tokio::test]
+async fn the_owner_of_a_community_here_is_deleted_only_by_the_operator_who_insists() {
+    use moose_core::account::RecoveryOrder;
+    use moose_server::operator;
+    let (server, owner, _client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    make_home_account(&server, &owner, "owner").await;
+    let made = recovery_login(&http, "owner", &owner.recovery).await;
+    let token = token_of(&made);
+    let order = ordered(&owner.recovery, RecoveryOrder::Delete(&owner.id()), &token);
+    let refused = http
+        .post_json_as("/v1/account/delete", &token, json!({ "recovery": order }))
+        .await;
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    let here = &server.app.config.domain;
+    let refused = operator::delete(&server.pool, here, "owner", false).await;
+    assert!(matches!(refused, Err(operator::Refusal::Owner(_))));
+    operator::delete(&server.pool, here, "owner", true)
+        .await
+        .unwrap();
+}
+
+/// Someone who made this server their home still takes part here under the
+/// member key they had: what the operator does to the account goes for it.
+#[tokio::test]
+async fn what_the_operator_does_to_an_account_goes_for_its_member_key() {
+    use moose_server::operator;
+    let (server, member, _client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    let alice = Person::new();
+    let current = alice.document(1, vec![]);
+    let profile = moose_core::member::profile(&alice.identity, &current, &member.id());
+    let next = document_listing(&alice, &format!("alice@{DOMAIN}"), 2, &[], &alice.recovery);
+    let made = password_register_with(
+        &http,
+        "alice",
+        "pw",
+        member_key_proof(&alice, &current, &profile, Some(&member.identity), now()),
+        moved_account(&next, "keys/vault"),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{made:?}");
+
+    let (open, ready) = Client::login(&server, &member).await;
+    assert!(ready.member);
+    operator::suspend(&server.pool, "alice").await.unwrap();
+    assert!(closes(open).await, "the member key's connection");
+    let sign_in = async || Client::login_with(&server, &member, member.document(1, vec![])).await;
+    let refused = sign_in().await.1.unwrap_err();
+    assert!(refused.message.contains("suspended"), "{refused:?}");
+    operator::resume(&server.pool, "alice").await.unwrap();
+    sign_in().await.1.unwrap();
+
+    let here = &server.app.config.domain;
+    let refused = operator::delete(&server.pool, here, "alice", false).await;
+    assert!(matches!(refused, Err(operator::Refusal::Owner(_))));
+    operator::delete(&server.pool, here, "alice", true)
+        .await
+        .unwrap();
+    let refused = sign_in().await.1.unwrap_err();
+    assert!(refused.message.contains("deleted"), "{refused:?}");
+}
+
+/// Deleting what someone left behind who made another server their home
+/// doesn't shut them out of the community here.
+#[tokio::test]
+async fn deleting_an_account_left_behind_leaves_its_person_a_member() {
+    use moose_server::operator;
+    let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    let bob = Person::new();
+    let invited = json!({ "invite_code": B64.encode(b"code") });
+    let made = password_register(&http, "bob", "pw", &bob, invited).await;
+    let token = token_of(&made);
+    let put = http
+        .put_as("/v1/account/device-lock", &token, lock_put(1, &[7], None))
+        .await;
+    assert_eq!(put.status, 204, "{:?}", put.body);
+    joins(&server, &bob, signed_document(&http, "bob").await).await;
+    let away = document_listing(&bob, "bob@elsewhere.example", 9, &[], &bob.recovery);
+    Client::login_with(&server, &bob, away.clone())
+        .await
+        .1
+        .unwrap();
+    assert_eq!(prove(&http, &token, &bob.device).await, 204);
+    let said = json!({ "address": "bob@elsewhere.example", "version": 9 });
+    let said = http.put_as("/v1/account/move", &token, said).await;
+    assert_eq!(said.status, 204, "{:?}", said.body);
+    let here = &server.app.config.domain;
+    let listed = operator::list(&server.pool, here).await.unwrap();
+    let moved = listed.iter().find(|a| a.name == "bob").unwrap();
+    assert_eq!(moved.moved.as_deref(), Some("elsewhere.example"));
+
+    operator::delete(&server.pool, here, "bob", false)
+        .await
+        .unwrap();
+    assert!(operator::list(&server.pool, here).await.unwrap().is_empty());
+    let (_client, ready) = Client::login_with(&server, &bob, away).await;
+    assert!(ready.unwrap().member);
+    // A device that was off opens what it keeps, and hears where he went.
+    assert_eq!(lock_open(&http, 1, 7).await.status, 200);
+    let said = word(&http, &bob, &bob.device.public()).await;
+    assert_eq!(said.moved_to.as_deref(), Some("bob@elsewhere.example"));
 }
 
 /// Changes the password of the account `token` signs in, proving

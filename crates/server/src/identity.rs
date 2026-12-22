@@ -143,6 +143,11 @@ pub async fn login(
     }
     let claimed =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    // Before anything of it is stored.
+    let keys = crate::operator::keys_of(&claimed.identity_key, known.as_ref());
+    if let Some(why) = crate::operator::shut_out(pool, &keys).await? {
+        return Err(LoginError::Api(why));
+    }
     let new = known.is_none()
         && stored_document(pool, &claimed.identity_key)
             .await?

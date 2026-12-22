@@ -243,6 +243,8 @@ export type Request =
       inviteCode?: string;
     }
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
+  /// Signs in with the recovery key, as typed, and sets `password`.
+  | { op: "signInRecovery"; name: string; recovery: string; password: string; inviteCode?: string }
   /// Makes this device's account again, with the same keys, at a home that
   /// went back to before it was made. Answers its new address where its
   /// name was taken.
@@ -399,6 +401,9 @@ export type Request =
   /// This device's answer to password changes and sign-ins: they were the
   /// person's own.
   | { op: "noticesSeen"; ids: number[] }
+  /// Leaves what it can reach, then deletes the account by the recovery key,
+  /// as typed (`Deleted`).
+  | { op: "deleteAccount"; recovery: string; confirmed: string[] }
   /// Answers where the account is signed in (`SignedIn[]`), or null where
   /// its home, of an older version, doesn't say.
   | { op: "signIns" }
@@ -1316,6 +1321,11 @@ export interface AccountChange {
   at: number;
   device: string | null;
 }
+
+/// What became of `deleteAccount`: the communities and groups that go on
+/// listing the account, or, with nothing done, the servers whose community
+/// this device can't read now.
+export type Deleted = { deleted: true; listing: string[] } | { deleted: false; unread: string[] };
 
 /// Where the account is signed in, as its home says. `device`, where that
 /// sign-in showed that it is this one; else it only `claims` to be one of
