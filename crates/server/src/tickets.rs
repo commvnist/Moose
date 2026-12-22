@@ -42,11 +42,11 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::App;
 use crate::account::Failure;
 use crate::calls::{self, TOKEN_SECONDS};
 use crate::gateway::client_ip;
 use crate::servers::NoKey;
-use crate::{App, community};
 
 /// How far a presentation's time may be from this server's clock.
 pub const PRESENTED_WITHIN: u64 = 300;
@@ -120,7 +120,7 @@ pub async fn redeem(
 ) -> Result<Json<Token>, Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
     app.ticket_limits
-        .take(&community::prefix(ip), Instant::now())
+        .take(ip, Instant::now())
         .map_err(Failure::limited)?;
     let Some(livekit) = app
         .calls

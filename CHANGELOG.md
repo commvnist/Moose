@@ -122,6 +122,9 @@ doesn't exist.
   kept for one server.
 - A server a conversation left while it was out of reach tells more reliably
   whether it was still reached meanwhile, before it lets the new one take over.
+- **A direct message notifies you though another community did a moment
+  before.** One notification held back those of every other place for 30
+  seconds; now each place waits for its own only.
 
 ### Security
 
@@ -133,6 +136,36 @@ doesn't exist.
   everything. Removing the device from another one, or erasing it at its
   lock, left this browser's own settings, its subscription to
   notifications or the names they show. All three now leave nothing.
+- **Another server's answer about notifications is read only as far as
+  such an answer goes,** so a server someone runs can't use up this one's
+  memory.
+- **A notification that fails no longer writes the device's push address
+  to the server's log.** The push service's host is still named.
+- **Removing a device takes another device of yours, not only your
+  password.** A device now shows its server that it holds its own key.
+  Apps from before this can't remove a device, or tell your other devices
+  that your account moved, until they are updated.
+- **Only a device that was on your account before another can make that
+  one delete its messages, or move your account.** A newer one signs it
+  out, and the app says that it keeps its messages, which it still opens
+  with remote wipe on. If you lost your oldest device, change your keys:
+  that leaves it behind for good.
+- **Someone who only knows your password can no longer push your devices
+  off your account by signing in over and over.** A device that showed its
+  server it holds its own key stays signed in, unless they add a device of
+  their own: remove any you don't know under Settings › Devices.
+- **Changing your password signs out everyone who got in with the old one,
+  except on devices they added to your account.** Look under Settings ›
+  Devices first and remove any you don't know; if you find one, change your
+  keys too. Your own devices stay signed in once their app is updated; one
+  that isn't asks you to sign in again.
+- **One network that keeps guessing your password can no longer keep you
+  from signing in with it.** It gets 20 wrong tries an hour on a name.
+- **A connection with many IPv6 networks gets no more tries than a few of
+  them would** at signing in, linking devices, unlocking with remote wipe,
+  call tickets, notifications and anonymous messages.
+- **Your device deletes its messages only on the word of a server your
+  account lives on,** not of one that is merely said to be its next home.
 
 ## [0.8.0] - 2026-12-21
 

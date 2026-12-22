@@ -63,7 +63,7 @@ use crate::account::Accounts;
 use crate::community::CommunityService;
 use crate::config::Config;
 use crate::error::ServerError;
-use crate::limits::{Limiter, Places};
+use crate::limits::{ClientLimiter, Limiter, Places};
 
 /// Bytes from the operating system's random source.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -237,10 +237,10 @@ pub struct App {
     pub sockets: gateway::SocketPlaces,
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
-    pub ticket_limits: Limiter<String>,
+    pub ticket_limits: ClientLimiter,
     /// Remote-wipe unlock attempts per client network: 60 an hour. The
     /// per-share count of wrong proofs is what bounds guessing.
-    pub device_lock_limits: Limiter<String>,
+    pub device_lock_limits: ClientLimiter,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
@@ -414,8 +414,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         allowances: Arc::default(),
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
-        ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
-        device_lock_limits: Limiter::new(60.0 / 3600.0, 60.0),
+        ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
+        device_lock_limits: ClientLimiter::new(60.0 / 3600.0, 60.0),
         probe_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
@@ -508,6 +508,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
         .route("/v1/account/session", put(account::session_put))
+        .route("/v1/account/session/proof", put(account::session_prove))
         .route("/v1/account/move", put(account::move_put))
         .route("/v1/account/devices", get(account::devices))
         .route("/v1/account/remove-device", post(account::remove_device))

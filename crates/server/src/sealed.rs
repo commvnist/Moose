@@ -57,7 +57,7 @@ pub struct Tokens {
     /// another process gives the free batches again.
     free: Mutex<HashMap<FreeKey, (u64, u32)>>,
     /// Sealed requests per client network.
-    pub limits: crate::limits::Limiter<String>,
+    pub limits: crate::limits::ClientLimiter,
 }
 
 impl Tokens {
@@ -82,7 +82,7 @@ impl Tokens {
             key: Arc::new(key),
             public,
             free: Mutex::new(HashMap::new()),
-            limits: crate::limits::Limiter::new(PER_SECOND, BURST),
+            limits: crate::limits::ClientLimiter::new(PER_SECOND, BURST),
         })
     }
 
@@ -381,11 +381,7 @@ pub async fn post(
 ) -> Response {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
     let to = To(0);
-    if let Err(wait) = app
-        .tokens
-        .limits
-        .take(&crate::community::prefix(ip), Instant::now())
-    {
+    if let Err(wait) = app.tokens.limits.take(ip, Instant::now()) {
         return answer(to.error(
             0,
             &ApiError::new(

@@ -35,6 +35,7 @@ pub enum Purpose {
     ReportKey,
     BotCard,
     MemberBinding,
+    SessionProof,
 }
 
 impl Purpose {
@@ -66,6 +67,7 @@ impl Purpose {
             Purpose::MemberBinding => b"moose.v1 member-binding",
             Purpose::ReportKey => b"moose.v1 report-key",
             Purpose::BotCard => b"moose.v1 bot-card",
+            Purpose::SessionProof => b"moose.v1 session-proof",
         }
     }
 

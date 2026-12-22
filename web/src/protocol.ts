@@ -202,6 +202,9 @@ export type Request =
   /// Whether this device can tell its home of a move: false once its
   /// sign-in there has ended.
   | { op: "canTellHome" }
+  /// Whether this device may move the account: false where its home knows
+  /// another that was on the account before it.
+  | { op: "mayMove" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
   /// one this device made and still shows.
@@ -383,6 +386,9 @@ export type Request =
   | { op: "block"; identity: string; name: string; address?: string }
   | { op: "unblock"; identity: string }
   | { op: "removeDevice"; device: string }
+  /// Whether removing that device also has it delete what it kept, or only
+  /// signs it out, as one that was on the account before this one.
+  | { op: "removalErases"; device: string }
   /// Takes this device off the account and deletes all it kept; `anyway`:
   /// even where the home can't be told, which then still lists it.
   | { op: "signOutHere"; anyway: boolean }

@@ -21,7 +21,7 @@ use crate::account::{Failure, decode_b64};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::json::Json;
-use crate::limits::{Limiter, Places};
+use crate::limits::{ClientLimiter, Places};
 use crate::{App, community, random_bytes};
 
 /// How long a relay lives from its making.
@@ -44,7 +44,7 @@ const WAITING: usize = 1024;
 
 pub struct Relay {
     /// Relays made per client network: 30 an hour.
-    by_network: Limiter<String>,
+    by_client: ClientLimiter,
     /// Waiting GETs per client network, and in all.
     waiting: Arc<Places<String>>,
     /// Waiting GETs per client site (`community::site`).
@@ -58,7 +58,7 @@ pub struct Relay {
 impl Default for Relay {
     fn default() -> Self {
         Self {
-            by_network: Limiter::new(30.0 / 3600.0, 10.0),
+            by_client: ClientLimiter::new(30.0 / 3600.0, 10.0),
             waiting: Places::new(WAITING_PER_NETWORK, WAITING),
             waiting_by_site: Places::new(WAITING_PER_SITE, WAITING),
             waited: Places::new(1, WAITING),
@@ -112,8 +112,8 @@ pub async fn make(
 ) -> Result<Json<Made>, Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
     app.link
-        .by_network
-        .take(&community::prefix(ip), Instant::now())
+        .by_client
+        .take(ip, Instant::now())
         .map_err(Failure::limited)?;
     let id: [u8; 16] = random_bytes();
     sqlx::query("INSERT INTO link_relays (id) VALUES ($1)")
