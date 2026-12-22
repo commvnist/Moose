@@ -25,7 +25,7 @@ impl Read {
         Self::of(e, owner)
     }
 
-    fn joined() -> Self {
+    pub(crate) fn joined() -> Self {
         let mut read = Self::of(engine(), SigningKey::generate());
         let me = SigningKey::from_seed(&read.e.keys.identity.to_seed());
         read.admit(&me);
@@ -57,6 +57,16 @@ impl Read {
         read.write(&by, channel("general"), None);
         read.channel = read.log().head_sequence;
         read
+    }
+
+    /// The same place, read by `e`.
+    pub(crate) fn beside(&self, e: Engine) -> Self {
+        Self {
+            e,
+            owner: self.owner_key(),
+            first: self.first,
+            channel: self.channel,
+        }
     }
 
     pub(crate) fn owner_key(&self) -> SigningKey {
@@ -129,7 +139,7 @@ impl Read {
             .collect()
     }
 
-    fn requests(&mut self) -> Vec<(u64, Request)> {
+    pub(crate) fn requests(&mut self) -> Vec<(u64, Request)> {
         let frames = self.e.take().0;
         frames
             .iter()

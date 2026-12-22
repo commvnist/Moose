@@ -21,13 +21,17 @@ mod placement;
 mod restored;
 pub mod rich;
 mod sealed;
+mod status;
 mod timer;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
+pub use moose_core::status::Status;
 pub use sealed::Signing;
 use sealed::{DeletionPlan, Pay};
+use status::Statuses;
+pub use status::Wish;
 pub use timer::{Lasting, ServerClock};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -304,6 +308,12 @@ pub enum Event {
     /// This identity's home inbox changed (an item arrived or another
     /// device cleared one): fetch it again.
     InboxChanged,
+    /// What members say of themselves changed, or its time ended
+    /// ([`Engine::status_of`]).
+    StatusesChanged,
+    /// Whether any device of this account is in use
+    /// ([`Engine::set_idle`]).
+    AccountActivity { active: bool },
     /// A server pushed a document of this device's own identity, or the
     /// log holds a newer one than this device's, which another device
     /// changed (a device added, say): the app keeps the highest version
@@ -811,6 +821,19 @@ enum Pending {
     Attestations,
     Attest(Signed),
     Presence,
+    /// The statuses after one key through another, of which `held` were
+    /// named as held.
+    Statuses {
+        after: Vec<u8>,
+        through: Vec<u8>,
+        held: Vec<PublicKey>,
+    },
+    /// This member's own status, and whether they appear offline.
+    Status {
+        sealed: Option<Vec<u8>>,
+        hidden: Option<bool>,
+    },
+    Idle,
     Voice,
     Publish,
     /// This identity's newest document, sent for the server to push.
@@ -1271,6 +1294,9 @@ fn kept_for(request: &Request) -> Keep {
         | Request::GetHistory(_)
         | Request::GetPresence(_)
         | Request::GetVoice(_)
+        | Request::GetStatuses(_)
+        | Request::SetStatus(_)
+        | Request::SetIdle(_)
         | Request::GetSendTokens(_)
         | Request::GetWebhookPosts(_)
         | Request::PreviewInvite(_)
@@ -1642,6 +1668,7 @@ pub struct Engine {
     hub_clears: bool,
     door: String,
     openings: Openings,
+    statuses: Statuses,
     server_clock: ServerClock,
     /// The messages opened lately, by channel and body id, newest last, at
     /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
@@ -1762,6 +1789,7 @@ impl Engine {
             hub_clears: false,
             door: String::new(),
             openings: Openings::default(),
+            statuses: Statuses::default(),
             server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
             lost_branch: Vec::new(),
@@ -2600,7 +2628,7 @@ impl Engine {
             names_key_told: self.names_keys_told.iter().map(|id| id.to_vec()).collect(),
             judges_from: self.openings.judges_from,
             opened_anyway: self.openings.saved(),
-            introduced: false,
+            introduced: self.statuses.introduced,
             sent: self
                 .sent
                 .iter()
@@ -2715,6 +2743,7 @@ impl Engine {
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
         // The log says again what it opened since this device judges it.
+        engine.statuses.introduced = state.introduced;
         engine.openings = Openings::restored(state.judges_from, &state.opened_anyway);
         for entry in &state.log {
             let _ = engine.take_entry(entry);
@@ -3035,6 +3064,7 @@ impl Engine {
             self.names_keys_waiting.push(key);
         }
         self.carry_names_key();
+        self.statuses.reopen();
         true
     }
 
@@ -3201,6 +3231,7 @@ impl Engine {
             }
         }
         self.names_moved = true;
+        self.statuses.reopen();
         self.carry_names_key();
     }
 
@@ -3352,6 +3383,7 @@ impl Engine {
         // Heads are heard again from the next messages.
         self.gossip = Gossip::default();
         self.attestations.reconnected();
+        self.statuses.disconnected();
         self.calls_disconnected();
         self.restoring.disconnected();
         for slot in self.slots.values_mut() {
@@ -4555,6 +4587,7 @@ impl Engine {
             .chain(self.restoring_wakeup())
             .chain(self.missing_keys_wakeup())
             .chain(self.trust_wakeup())
+            .chain(self.statuses_wakeup())
             .chain(self.calls_wakeup())
             .chain(self.names_retry_at)
             .chain(self.slots.values().filter_map(|s| s.turn_at))
@@ -4684,7 +4717,9 @@ impl Engine {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
                             && (!matches!(pending, Pending::Auth) || self.opens_own_space())
-                            && !self.refusal_stands(&request) =>
+                            && !self.refusal_stands(&request)
+                            // Made anew: there may be a newer one by then.
+                            && !matches!(request, Request::SetStatus(_)) =>
                     {
                         // Sent again once the server's allowance refills; an
                         // upload in parts waits longer each time no place is
@@ -4749,6 +4784,7 @@ impl Engine {
                     | Request::GetHistory(_)
                     | Request::GetPresence(_)
                     | Request::GetVoice(_)
+                    | Request::GetStatuses(_)
                     | Request::GatherReports(_)
                     | Request::LeaveReport(_)
             )
@@ -4766,6 +4802,7 @@ impl Engine {
 
     /// Sends queued requests, oldest first, as the rate allows.
     fn pump(&mut self) {
+        self.statuses_due();
         self.sealing_tick();
         let elapsed = self.now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
@@ -4944,7 +4981,7 @@ impl Engine {
                 identity_document: Some(self.keys.document.clone()),
                 device_key: self.keys.device.public().to_vec(),
                 challenge_signature: Some(signature),
-                hidden: pb::Hidden::NotKnown.into(),
+                hidden: self.hidden_said().into(),
             }),
         );
         Ok(())
@@ -5022,6 +5059,18 @@ impl Engine {
                 self.online_changed();
                 self.events.push(Event::CommunityChanged);
             }
+            (
+                Pending::Statuses {
+                    after,
+                    through,
+                    held,
+                },
+                Reply::Statuses(s),
+            ) => self.statuses_read(after, through, held, s),
+            (Pending::Status { sealed, hidden }, Reply::StatusKept(kept)) => {
+                self.status_kept(sealed, hidden, kept);
+            }
+            (Pending::Idle, Reply::Ok(_)) => {}
             (Pending::Voice, Reply::Voice(v)) => {
                 // As for presence: events before the answer are in it.
                 self.voice.clear();
@@ -5180,6 +5229,7 @@ impl Engine {
                                 message.command.clone_from(&t.command);
                             }
                         }
+                        self.seen_from(&message.sender);
                         self.events.push(Event::Message(Box::new(message)));
                     }
                     if deleted {
@@ -5487,6 +5537,10 @@ impl Engine {
             Pending::Attest(_) => self.attest_failed(),
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
+            Pending::Statuses { .. } => self.statuses_refused(code),
+            Pending::Status { .. } => self.status_refused(code),
+            // Told again when it changes, or on the next connection.
+            Pending::Idle => {}
             // Shown as empty until the next connection asks again.
             Pending::Voice => {}
             // Each server also takes the document at sign-in and from the
@@ -5669,6 +5723,7 @@ impl Engine {
     // -- Signing in and the log ---------------------------------------------
 
     fn ready(&mut self, ready: pb::Ready) {
+        self.statuses_ready(ready.statuses, ready.hidden);
         if self.only_signs_in {
             self.signed_in = true;
             self.events.push(Event::SignedIn { member: false });
@@ -6753,6 +6808,7 @@ impl Engine {
         };
         self.log.push(entry.clone());
         let settled = self.openings_after(&decoded, opened);
+        self.statuses_after(&decoded);
         let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
             self.moved_on(slot);
@@ -7022,6 +7078,15 @@ impl Engine {
             }
             Some(E::Message(m)) => self.arrived(m, true),
             Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),
+            Some(E::StatusChanged(s)) => {
+                if let Some(row) = s.row {
+                    self.status_changed(row);
+                }
+            }
+            Some(E::AccountActivity(a)) => {
+                self.events
+                    .push(Event::AccountActivity { active: a.active });
+            }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
             Some(E::IdentityUpdated(document)) => {
@@ -8640,6 +8705,7 @@ impl Engine {
                         &message.title,
                         &message.text,
                     );
+                    self.seen_from(&message.sender);
                     self.events.push(Event::Message(Box::new(message)));
                 }
             }
@@ -8950,6 +9016,7 @@ impl Engine {
                 }
                 message.held =
                     self.automod_hold_post(&message.sender, channel, &message.title, &message.text);
+                self.seen_from(&message.sender);
                 self.events.push(Event::Message(Box::new(message)));
             }
         }

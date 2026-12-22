@@ -41,6 +41,7 @@ mod audit;
 mod inbox;
 mod manage;
 mod servers;
+mod status;
 
 fn b64(bytes: &[u8]) -> String {
     B64.encode(bytes)
@@ -1936,6 +1937,52 @@ impl Session {
         self.engine.send_anyway(channel, entry, now_ms as u64);
     }
 
+    /// This app shows and sets statuses. Call it before connecting.
+    pub fn use_statuses(&mut self) {
+        self.engine.use_statuses();
+    }
+
+    /// What this member shows here, as JSON: `{status: {changedAt (Unix ms),
+    /// state ("online", "away" or "dnd"), stateUntil, emoji, text,
+    /// textUntil, ownText} or null for nothing, hidden, automatic}`, times
+    /// in Unix seconds, 0 for until changed. `chosen`: the person has just
+    /// chosen it on this device; else it was read, on this connection, from
+    /// what their devices share. Refuses one that doesn't fit.
+    pub fn set_status(&mut self, wish: &str, chosen: bool, now_ms: f64) -> Result<(), JsError> {
+        let wish = status::wish(wish).ok_or_else(|| JsError::new("That status is too long."))?;
+        self.engine.set_status(wish, chosen, now_ms as u64);
+        Ok(())
+    }
+
+    /// Whether this device is used, for the session in space 0 of the
+    /// account's home, which answers all of the account's with
+    /// `accountActivity`.
+    pub fn set_idle(&mut self, idle: bool, now_ms: f64) {
+        self.engine.set_idle(idle, now_ms as u64);
+    }
+
+    /// `{served, hidden}` as JSON: whether this server keeps statuses, and
+    /// whether it says this member is offline (null before it told).
+    pub fn status_kept(&self) -> String {
+        json!({
+            "served": self.engine.statuses_served(),
+            "hidden": self.engine.status_hidden(),
+        })
+        .to_string()
+    }
+
+    /// What members say of themselves now, as JSON: `{<member id>: {state,
+    /// stateUntil, emoji, text, textUntil, ownText}}`, of those who say
+    /// something. Read it again at `statusesChanged`.
+    pub fn statuses(&self) -> String {
+        let members = self.engine.community().into_iter();
+        let all = members.flat_map(|c| c.members.keys()).filter_map(|id| {
+            let status = self.engine.status_of(id)?;
+            Some((hex(id), status::shown(&status)))
+        });
+        Value::Object(all.collect()).to_string()
+    }
+
     /// The secret path a private server's addresses start with, for members
     /// who signed in there; else undefined. Never logged.
     pub fn door(&self) -> Option<String> {
@@ -2927,6 +2974,10 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "admissionRefused", "message": message})
         }
         Event::InboxChanged => json!({"type": "inboxChanged"}),
+        Event::StatusesChanged => json!({"type": "statusesChanged"}),
+        Event::AccountActivity { active } => {
+            json!({"type": "accountActivity", "active": active})
+        }
         Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
         Event::MemberKeysChanged { old, new } => json!({
             "type": "memberKeysChanged",
