@@ -2737,7 +2737,13 @@ pub async fn move_put(
     let version = i64::try_from(body.version).map_err(|_| Failure::malformed())?;
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
-    if *address.host() != app.config.domain {
+    let own = format!("{name}@{}", app.config.domain);
+    if address.to_string() != own {
+        if *address.host() == app.config.domain {
+            return Err(Failure::bad_request(&format!(
+                "Your account here is {own}."
+            )));
+        }
         check_move(&mut tx, &name, &headers).await?;
     }
     announce(&mut *tx, &name, &address, version).await?;

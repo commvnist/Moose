@@ -3709,6 +3709,12 @@ async fn only_a_device_listed_before_the_others_moves_the_account_elsewhere() {
         let refused = put_identity(&http, token, &at(there, 3)).await;
         assert_eq!(refused.status, 403, "{:?}", refused.body);
     }
+    // Nor to another name here, which is another account's.
+    for token in [&newer, &password_only] {
+        let body = json!({ "address": format!("other@{DOMAIN}"), "version": 50 });
+        let refused = http.put_as("/v1/account/move", token, body).await;
+        assert_eq!(refused.status, 400, "{:?}", refused.body);
+    }
     by_gateway(at(there, 3)).await;
     assert_eq!(served().await, here);
     // The laptop's document moves it, and the newer device brings it back.
