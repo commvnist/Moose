@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { describePage, isPrivateAddress, makePreview, makePublicLookup, pinnedFetch, previewable } from "../src/preview.js";
+import { fuzz, mutated, quickest } from "../../scripts/mutate.mjs";
 
 test("only public web addresses on default ports are previewed", () => {
   for (const link of ["https://example.com/a?b#c", "http://news.example.org/", "https://93.184.215.14/x", "https://[2606:4700::1]/"]) {
@@ -169,4 +170,54 @@ test("a status no fetch can hold is answered as a failed fetch, not thrown", { t
   } finally {
     server.close();
   }
+});
+
+test("a page changed at random is described in no time, within the limits", () => {
+  const pages = [
+    `<html><head><title>Fallback</title><meta property="og:title" content="Tom &amp; Jerry&#39;s &#x1F600;">
+      <meta name='description' content='A long &quot;text&quot;'><meta property="og:image" content="/cover.png"></head>`,
+    `<META NAME=twitter:title CONTENT=Short><meta content="https://cdn.example.com/a.png" property="twitter:image">`,
+    `<title>${"word ".repeat(200)}</title><meta property="og:site_name" content="${"name ".repeat(100)}">`,
+    `<meta property="og:description" content="${"long ".repeat(400)}"><meta property="og:image" content="http://192.168.0.1/x.png">`,
+  ];
+  const at = new URL("https://www.example.com/show");
+  fuzz((next) => {
+    // Now and then as long as the longest page read.
+    const page = mutated(next, pages, next(50) === 0 ? 512 * 1024 : 16 * 1024);
+    const took = quickest(() => describePage(page, at), 200);
+    assert.ok(took < 200, `took ${Math.round(took)} ms`);
+    const { title, description, site, image } = describePage(page, at);
+    for (const [text, most] of /** @type {const} */ ([[title, 300], [description, 1000], [site, 100]])) {
+      assert.ok([...text].length <= most, `a text of ${[...text].length} characters, more than ${most}`);
+    }
+    assert.ok(image === null || ["http:", "https:"].includes(image.protocol));
+  });
+});
+
+test("an address is private or not, however it is written", () => {
+  const edges = [0, 10, 100, 127, 169, 172, 192, 198, 203, 224, 254, 255, 88, 51, 64, 16, 31, 168, 18];
+  const starts = [0, 0x64, 0x100, 0x2001, 0x2002, 0x2606, 0xfc00, 0xfd00, 0xfe80, 0xfec0, 0xff02, 0xdb8, 0xffff];
+  const hex = (/** @type {number} */ n) => n.toString(16);
+  fuzz((next) => {
+    const [a, b, c, d] = Array.from({ length: 4 }, () => (next(3) === 0 ? next(256) : edges[next(edges.length)]));
+    const v4 = `${a}.${b}.${c}.${d}`;
+    const [high, low] = [hex((a << 8) | b), hex((c << 8) | d)];
+    const answer = isPrivateAddress(v4);
+    for (const same of [`::ffff:${v4}`, `::FFFF:${v4}`, `::ffff:${high}:${low}`, `0:0:0:0:0:ffff:${v4}`, `2002:${high}:${low}::1`]) {
+      assert.equal(isPrivateAddress(same), answer, `${same} and ${v4}`);
+    }
+    const whole = ((a << 24) | (b << 16) | (c << 8) | d) >>> 0;
+    for (const host of [v4, `${whole}`, `0x${hex(whole)}`, `0${whole.toString(8)}`, `${a}.${b}.${(c << 8) | d}`, `[::ffff:${v4}]`]) {
+      assert.equal(previewable(`http://${host}/`) === null, answer, `${host} and ${v4}`);
+    }
+
+    const groups = Array.from({ length: 8 }, () => (next(2) === 0 ? 0 : next(2) === 0 ? starts[next(starts.length)] : next(0x10000)));
+    const long = groups.map((g) => hex(g).padStart(4, "0")).join(":");
+    const short = new URL(`http://[${long}]/`).hostname.slice(1, -1);
+    const dotted = `${groups.slice(0, 6).map(hex).join(":")}:${groups[6] >> 8}.${groups[6] & 255}.${groups[7] >> 8}.${groups[7] & 255}`;
+    for (const same of [short, long.toUpperCase(), dotted]) {
+      assert.equal(isPrivateAddress(same), isPrivateAddress(long), `${same} and ${long}`);
+    }
+    assert.equal(previewable(`http://[${long}]/`) === null, isPrivateAddress(long), long);
+  });
 });
