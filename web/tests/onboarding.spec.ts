@@ -75,6 +75,12 @@ function devicesIn(section: Locator): Locator {
   return section.getByRole("list", { name: "Your devices" }).getByRole("listitem");
 }
 
+/// Agrees to take off a device that was on the account before this one, and
+/// not to erase it.
+async function signOutEarlier(page: Page) {
+  await page.getByRole("dialog", { name: /^Remove .* from your account\?$/ }).getByRole("button", { name: "Remove", exact: true }).click();
+}
+
 /// Closes the settings that `settingsOf` opened.
 async function closeSettings(page: Page) {
   await page.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Close" }).click();
@@ -3342,7 +3348,7 @@ test.describe.serial("a community from its setup link", () => {
       const left = await settingsOf(laptop, "Devices");
       await expect(devicesIn(left)).toHaveCount(2, { timeout: 30_000 });
       await left.getByRole("button", { name: /^Remove/ }).click();
-      await agree(laptop);
+      await signOutEarlier(laptop);
       // The browser was on the account before the laptop, so it's only
       // signed out, and stays shown as that.
       const listed = devicesIn(left).filter({ hasNotText: "Signed out." });
@@ -6183,7 +6189,7 @@ test("a refused move stays refused when this device changed the account meanwhil
     await expect(moving.getByRole("heading", { name: "Yarn" })).toBeVisible({ timeout: 30_000 });
     const devices = await settingsOf(laptop, "Devices");
     await devices.getByRole("button", { name: /^Remove/ }).click();
-    await agree(laptop);
+    await signOutEarlier(laptop);
     // The one it signed out was on the account before it.
     await expect(devicesIn(devices).filter({ hasText: "Signed out." })).toHaveCount(1, { timeout: 30_000 });
     await closeSettings(laptop);
@@ -6621,7 +6627,7 @@ test("a server only named as the account's next home makes no device delete what
   }
 });
 
-test("a device added later signs an earlier one out, and says that it keeps its messages", async ({ browser }) => {
+test("a device added later signs an earlier one out, and erases it with the recovery key", async ({ browser }) => {
   test.setTimeout(180_000);
   const { page: laptop, signIn, devices, end } = await oneHome(browser, 90, "qx");
   try {
@@ -6629,16 +6635,27 @@ test("a device added later signs an earlier one out, and says that it keeps its 
     await expect(log(laptop).locator(".message:not(.pending)", { hasText: "from the laptop" })).toBeVisible({ timeout: 60_000 });
     const phone = await signIn();
     await (await devices(phone)).getByRole("button", { name: /^Remove/ }).click();
-    await expect(phone.getByRole("alertdialog")).toContainText("so it keeps the messages it has");
-    await agree(phone);
+    const removing = phone.getByRole("dialog", { name: /^Remove .* from your account\?$/ });
+    await expect(removing).toContainText("so it keeps the messages it has");
+    await removing.getByRole("button", { name: "Remove", exact: true }).click();
     const out = (await devices(phone)).filter({ hasText: "Signed out. It may still hold messages." });
     await expect(out).toHaveCount(1, { timeout: 30_000 });
     await out.getByRole("button", { name: /^Erase/ }).click();
     await agree(phone);
-    await expect(phone.getByRole("alert")).toContainText("this one can't erase it", { timeout: 30_000 });
+    const erasing = phone.getByRole("dialog", { name: /^Erase / });
+    await expect(erasing.getByRole("button", { name: "Erase" })).toBeDisabled();
     await laptop.reload();
     await expect(laptop.getByRole("region", { name: "Did you remove this device?" })).toBeVisible({ timeout: 60_000 });
     await expect(log(laptop).getByText("from the laptop")).toBeVisible();
+    const recovery = (await keptAccount(laptop)).recovery as string;
+    await erasing.getByLabel("Recovery key").fill("not my recovery key");
+    await erasing.getByRole("button", { name: "Erase" }).click();
+    await expect(erasing.getByRole("alert")).toContainText("That isn't your recovery key.", { timeout: 30_000 });
+    await erasing.getByLabel("Recovery key").fill(recovery);
+    await erasing.getByRole("button", { name: "Erase" }).click();
+    await expect(out).toHaveCount(0, { timeout: 30_000 });
+    await laptop.reload();
+    await expect(laptop.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({ timeout: 60_000 });
   } finally {
     await end();
   }

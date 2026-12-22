@@ -113,6 +113,54 @@ pub fn verify_session_proof(
     device.verify(Purpose::SessionProof, &signed).map(|_| ())
 }
 
+/// What an account's recovery key orders its home to do, and to what.
+#[derive(Clone, Copy, Debug)]
+pub enum RecoveryOrder<'a> {
+    /// The device with this key deletes what it kept.
+    Erase(&'a PublicKey),
+}
+
+impl RecoveryOrder<'_> {
+    /// The order at `server` for the session whose bearer token has the
+    /// SHA-256 `session`: no other server, session or subject can use it.
+    /// The host and the order's name hold no NUL and the rest is of fixed
+    /// length.
+    fn body(self, server: &Host, session: &[u8]) -> Vec<u8> {
+        let (name, subject) = match self {
+            Self::Erase(device) => ("erase", device.as_bytes()),
+        };
+        let mut body = server.as_str().as_bytes().to_vec();
+        body.push(0);
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(subject);
+        body.extend_from_slice(session);
+        body
+    }
+
+    /// The 64-byte signature of `recovery`, the recovery key's signing key.
+    pub fn sign(self, recovery: &SigningKey, server: &Host, session: &[u8]) -> Vec<u8> {
+        let body = self.body(server, session);
+        recovery.sign(Purpose::RecoveryOrder, body).signature
+    }
+
+    pub fn verify(
+        self,
+        recovery: &PublicKey,
+        signature: &[u8],
+        server: &Host,
+        session: &[u8],
+    ) -> Result<(), KeyError> {
+        let signed = Signed {
+            body: self.body(server, session),
+            signature: signature.to_vec(),
+        };
+        recovery
+            .verify(Purpose::RecoveryOrder, &signed)
+            .map(|_| ())
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum VaultError {
     #[error("the sealed data is malformed")]

@@ -10,3 +10,9 @@ SET used_at = GREATEST(created_at, LEAST(now(), expires_at - interval '30 days')
 -- it is the person's own. Those from before this column count as old.
 ALTER TABLE listed_devices ADD COLUMN listed_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity';
 ALTER TABLE listed_devices ALTER COLUMN listed_at SET DEFAULT now();
+
+-- The device whose key the answering session had shown. Its answer counts
+-- for it when it signs in again, so it outlasts the session, until the
+-- notice goes.
+ALTER TABLE account_notices_seen ADD COLUMN device_key BYTEA;
+ALTER TABLE account_notices_seen DROP CONSTRAINT account_notices_seen_session_fkey;

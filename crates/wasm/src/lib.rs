@@ -578,6 +578,34 @@ pub fn session_proof(device_seed: &str, host: &str, token: &str) -> Result<Strin
     )))
 }
 
+/// The order `order` signed by the recovery key `recovery` (as shown or
+/// typed), for the session of `token` at `host` to send. `erase`: the
+/// device `subject` deletes what it kept. All but the order, the key and
+/// the host unpadded base64url.
+#[wasm_bindgen]
+pub fn recovery_order(
+    recovery: &str,
+    host: &str,
+    order: &str,
+    subject: &str,
+    token: &str,
+) -> Result<String, JsError> {
+    use moose_core::account::RecoveryOrder;
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let host = Host::parse(host).map_err(err)?;
+    let subject = unb64(subject)?;
+    let session = Sha256::digest(unb64(token)?);
+    let key;
+    let order = match order {
+        "erase" => {
+            key = PublicKey::from_bytes(&subject).map_err(err)?;
+            RecoveryOrder::Erase(&key)
+        }
+        _ => return Err(JsError::new("no such order")),
+    };
+    Ok(b64(&order.sign(&recovery.signing_key(), &host, &session)))
+}
+
 /// The member part of a move proof ([`move_proof`]) by an identity that
 /// took part in the new home's community under the member key `seed`: JSON
 /// `{profile, signature}`, the profile binding the member key to the

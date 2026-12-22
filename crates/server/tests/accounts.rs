@@ -1267,6 +1267,17 @@ fn document_listing(
     more: &[PublicKey],
     recovery: &RecoveryKey,
 ) -> pb::Signed {
+    let content = document_content(person, address, version, more, recovery);
+    sign_document(&person.identity, &content)
+}
+
+fn document_content(
+    person: &Person,
+    address: &str,
+    version: u64,
+    more: &[PublicKey],
+    recovery: &RecoveryKey,
+) -> DocumentContent {
     let mut devices = vec![issue_device_certificate(
         &person.identity,
         person.device.public(),
@@ -1281,17 +1292,14 @@ fn document_listing(
             2 + i as u64,
         ));
     }
-    sign_document(
-        &person.identity,
-        &DocumentContent {
-            recovery: recovery.public(),
-            address: Address::parse(address).unwrap(),
-            display_name: "Someone".into(),
-            devices,
-            revoked: vec![],
-            version,
-        },
-    )
+    DocumentContent {
+        recovery: recovery.public(),
+        address: Address::parse(address).unwrap(),
+        display_name: "Someone".into(),
+        devices,
+        revoked: vec![],
+        version,
+    }
 }
 
 async fn put_identity(http: &Http, token: &str, document: &pb::Signed) -> HttpReply {
@@ -3295,6 +3303,26 @@ async fn removal(http: &Http, token: &str, device: &PublicKey) -> HttpReply {
     http.send(request).await
 }
 
+/// As [`removal`], with the order of the recovery key `recovery` for the
+/// device `named`.
+async fn removal_ordered(
+    http: &Http,
+    token: &str,
+    device: &PublicKey,
+    recovery: &RecoveryKey,
+    named: &PublicKey,
+) -> HttpReply {
+    let order = moose_core::account::RecoveryOrder::Erase(named).sign(
+        &recovery.signing_key(),
+        &moose_core::address::Host::parse(DOMAIN).unwrap(),
+        &<sha2::Sha256 as sha2::Digest>::digest(B64.decode(token).unwrap()),
+    );
+    let device = B64.encode(device.to_vec());
+    let body = json!({ "device_key": device, "recovery": B64.encode(order) });
+    http.post_json_as("/v1/account/remove-device", token, body)
+        .await
+}
+
 async fn remove_device(http: &Http, token: &str, device: &PublicKey) -> u16 {
     removal(http, token, device).await.status
 }
@@ -3535,6 +3563,37 @@ async fn a_device_listed_later_signs_an_earlier_one_out_and_erases_nothing_there
         remove_device(&http, &again, &laptop_key.public()).await,
         403
     );
+}
+
+/// Whoever is left with a newer device alone has a lost older one erased by
+/// the recovery key, whose order counts for that device alone.
+#[tokio::test]
+async fn the_recovery_key_has_an_earlier_device_erased() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    assert_eq!(made.status, 200, "{:?}", made.body);
+    let account = Devices { http: &http, owner };
+    let owner = &account.owner;
+    let lost = owner.device.public();
+    let phone_key = SigningKey::generate();
+    let phone = account.sign_in(&phone_key).await;
+    account
+        .put(&phone, &account.listing(2, &[&phone_key]))
+        .await;
+
+    let order = async |recovery: &RecoveryKey, named: &PublicKey| {
+        removal_ordered(&http, &phone, &lost, recovery, named).await
+    };
+    let other = SigningKey::generate().public();
+    assert_eq!(order(&RecoveryKey::generate(), &lost).await.status, 403);
+    assert_eq!(order(&owner.recovery, &other).await.status, 403);
+    assert!(!word(&http, owner, &lost).await.removed);
+    let ordered = order(&owner.recovery, &lost).await;
+    assert_eq!(ordered.status, 200, "{:?}", ordered.body);
+    assert_eq!(ordered.body["erases"], true);
+    assert!(word(&http, owner, &lost).await.removed);
 }
 
 /// Without its share a device with remote wipe on can't open what it keeps,
@@ -4852,20 +4911,53 @@ async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
             assert_eq!(end(&phones, &session["id"]).await, 403, "the laptop's");
         }
     }
-    // As a laptop that was taken off the account and is signed in to by
-    // whoever has it now.
-    let kept = sqlx::query("INSERT INTO removed_devices (identity_key, device_key) VALUES ($1, $2)")
-        .bind(owner.id().to_vec())
-        .bind(owner.device.public().to_vec());
-    kept.execute(&server.pool).await.unwrap();
+    // The laptop, taken off the account but not erased, signed in to by
+    // whoever has it now: told, also once they list it again, and ended by
+    // the phone while it is off.
+    let mut without = document_content(&owner, &address, 3, &[phone.public()], &owner.recovery);
+    without.devices.remove(0);
+    without.revoked.push(owner.device.public());
+    let without = sign_document(&owner.identity, &without);
+    let taken = json!({ "device_key": B64.encode(owner.device.public().to_vec()) });
+    let taken = http
+        .post_json_as("/v1/account/remove-device", &phones, taken)
+        .await;
+    assert_eq!(taken.body["erases"], false, "{:?}", taken.body);
+    assert_eq!(put_identity(&http, &phones, &without).await.status, 204);
     let named = Some(B64.encode(owner.device.public().to_vec()));
-    let found = token_of(&password_login_naming(&http, "owner", "old", named).await);
-    assert_eq!(prove(&http, &found, &owner.device).await, 204);
-    assert_eq!(told(&phones).await.len(), 1, "the lost laptop");
-    sqlx::query("DELETE FROM removed_devices")
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    let found = async || {
+        let made = password_login_naming(&http, "owner", "old", named.clone()).await;
+        token_of(&made)
+    };
+    let first = found().await;
+    assert_eq!(prove(&http, &first, &owner.device).await, 204);
+    let listed = sessions(&phones).await;
+    let of_laptop = listed.iter().find(|s| s["current"] == false).unwrap();
+    assert_eq!(end(&phones, &of_laptop["id"]).await, 204);
+    let listing = document_listing(&owner, &address, 4, &[phone.public()], &owner.recovery);
+    assert_eq!(put_identity(&http, &phones, &listing).await.status, 204);
+    let again = found().await;
+    assert_eq!(prove(&http, &again, &owner.device).await, 204);
+    let ids = told(&phones).await;
+    assert_eq!(ids.len(), 2, "both sign-ins of the lost laptop");
+
+    // Signed out meanwhile, the phone still hears of them, until it answers.
+    let named = Some(B64.encode(phone.public().to_vec()));
+    let phone_again = async || {
+        let made = password_login_naming(&http, "owner", "old", named.clone()).await;
+        let token = token_of(&made);
+        assert_eq!(prove(&http, &token, &phone).await, 204);
+        token
+    };
+    let phones = phone_again().await;
+    assert_eq!(told(&phones).await.len(), 2);
+    let seen = json!({ "ids": ids.iter().map(|n| n["id"].clone()).collect::<Vec<_>>() });
+    let seen = http
+        .post_json_as("/v1/account/notices/seen", &phones, seen)
+        .await;
+    assert_eq!(seen.status, 204);
+    let phones = phone_again().await;
+    assert!(told(&phones).await.is_empty());
 
     // However often someone signs in, a changed password is still told.
     let changed = password_change(&http, &again, "owner", "old", "new").await;
@@ -4877,8 +4969,8 @@ async fn a_sign_in_is_told_to_the_others_and_ended_by_a_proved_device() {
     .execute(&server.pool)
     .await
     .unwrap();
-    assert_eq!(told(&laptop).await.len(), 20);
-    assert_eq!(notices(&http, &laptop, "password").await.len(), 1);
+    assert_eq!(told(&phones).await.len(), 20);
+    assert_eq!(notices(&http, &phones, "password").await.len(), 1);
 }
 
 /// A sign-in cut short leaves a session of the person's own device that

@@ -16,6 +16,9 @@ doesn't exist.
   devices. "End" signs it out.
 - **A new sign-in is told on your other devices** at once, and by a
   notification where those are on, until each has answered "It was me".
+- **Your recovery key erases a lost device** that was on your account before
+  the one you're using. Without it, such a device is only signed out, as
+  before. Both the server and the app need this version.
 
 ## [0.8.1] - 2026-12-21
 

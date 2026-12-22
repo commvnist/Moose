@@ -37,6 +37,7 @@ import init, {
   merge_fork,
   move_proof,
   session_proof,
+  recovery_order,
   moved_document,
   new_device,
   new_identity,
@@ -8253,6 +8254,8 @@ function proveSession(): Promise<boolean> {
     try {
       const signature = session_proof(deviceSeed, location.hostname, token);
       const said = await authed(token, "PUT", "/v1/account/session/proof", { signature });
+      // Now it hears of sign-ins from before its own, too.
+      if (said.ok) void readNotices();
       if (said.ok || said.status === 404 || said.status === 405) return true;
       console.warn(`moose: the home didn't take this device's proof: ${said.status}`);
     } catch (error) {
@@ -8310,16 +8313,29 @@ async function lookAtSignedOut() {
 
 /// Tells the home that the person removes `device`, which then deletes
 /// what it kept, unless it was on the account before this one: that is
-/// only signed out. Returns false for that.
-async function sayRemoved(token: string, device: string): Promise<boolean> {
+/// only signed out, without the recovery key's order (`typed`). Returns
+/// false for that.
+async function sayRemoved(token: string, device: string, typed?: string): Promise<boolean> {
+  let recovery: string | undefined;
+  if (typed?.trim()) {
+    try {
+      recovery = recovery_order(typed.trim(), location.hostname, "erase", device, token);
+    } catch {
+      throw new Problem("That isn't your recovery key.");
+    }
+  }
   await proveSession();
-  const said = await authed(token, "POST", "/v1/account/remove-device", { device_key: device });
+  const said = await authed(token, "POST", "/v1/account/remove-device", { device_key: device, recovery });
   // A home up to 0.6.2 takes no such word, and has no such path.
   if (said.status === 404 || said.status === 405) return true;
   await refusal(said);
   // One up to 0.8.0 answers nothing, and has every device delete.
   return said.status !== 200 || ((await said.json()) as { erases: boolean }).erases;
 }
+
+/// From a home up to 0.8.1.
+const ORDER_UNKNOWN =
+  "Your server is too old to have it erased with your recovery key. Ask its owner to update it, or change your keys: that shuts the device out for good.";
 
 /// Whether this device's sign-in at its home holds: false only once the
 /// home says that it has ended. Learns the account's name there on the way,
@@ -11494,19 +11510,22 @@ async function serve(request: Request): Promise<unknown> {
       // First, so the device deletes what it kept whatever becomes of the
       // rest, or if the account leaves it out already. One only signed out
       // is listed so once it is off the account.
-      await sayRemoved(saved.token, request.device);
+      const erases = await sayRemoved(saved.token, request.device, request.recovery);
       const current = (await homeDocument(homeName(saved))) ?? keys.document;
       const first = remove(current);
       // Another device may change the account meanwhile: remove it from that.
       await adopt(first === null ? current : await storeDocument(saved.token, first, remove));
       void lockToRecovery();
+      if (request.recovery?.trim() && !erases) throw new Problem(`It was signed out. ${ORDER_UNKNOWN}`);
       return null;
     }
     case "eraseOther":
       if (!saved?.token) throw new Problem("Sign in again on this device to change your devices.");
-      if (!(await sayRemoved(saved.token, request.device))) {
+      if (!(await sayRemoved(saved.token, request.device, request.recovery))) {
         throw new Problem(
-          "That device was on your account before this one, so this one can't erase it. Erase it from a device you've had longer, or change your keys: that shuts it out for good.",
+          request.recovery?.trim()
+            ? ORDER_UNKNOWN
+            : "That device was on your account before this one, so this one can't erase it without your recovery key.",
         );
       }
       await lookAtSignedOut();

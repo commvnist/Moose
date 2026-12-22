@@ -385,7 +385,9 @@ export type Request =
   /// `identity` is a hex key they are known by. They aren't told.
   | { op: "block"; identity: string; name: string; address?: string }
   | { op: "unblock"; identity: string }
-  | { op: "removeDevice"; device: string }
+  /// With `recovery`, the recovery key as typed, it also deletes what it
+  /// kept where it was on the account before this one.
+  | { op: "removeDevice"; device: string; recovery?: string }
   /// Whether removing that device also has it delete what it kept, or only
   /// signs it out, as one that was on the account before this one.
   | { op: "removalErases"; device: string }
@@ -403,7 +405,7 @@ export type Request =
   /// Ends one that `signIns` answered.
   | { op: "endSignIn"; id: number }
   /// A device already off the account is to delete what it kept.
-  | { op: "eraseOther"; device: string }
+  | { op: "eraseOther"; device: string; recovery?: string }
   /// The person changed the keys this device heard were changed: it deletes
   /// what it kept.
   | { op: "followKeys" }

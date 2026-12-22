@@ -408,6 +408,8 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
 function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [leaving, setLeaving] = useState(false);
   const [linking, setLinking] = useState(false);
+  /// The earlier device being taken off, or already off and to be erased.
+  const [earlier, setEarlier] = useState<{ device: string; name: string; off: boolean } | null>(null);
   const { busy, error, run } = useRun();
   const [signIns, setSignIns] = useState<SignedIn[] | null>(null);
   const read = () => client.request<SignedIn[] | null>({ op: "signIns" }).then(setSignIns);
@@ -451,12 +453,15 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 title="Remove device"
                 disabled={busy}
                 onClick={async () => {
+                  const name = claimedName(d.label) || "Unnamed device";
                   const erases = await client.request<boolean>({ op: "removalErases", device: d.device }).catch(() => true);
+                  if (!erases) {
+                    setEarlier({ device: d.device, name, off: false });
+                    return;
+                  }
                   const yes = await ask({
-                    title: `Remove ${claimedName(d.label) || "Unnamed device"} from your account?`,
-                    about: erases
-                      ? "It's signed out everywhere and deletes what it kept."
-                      : "It's signed out everywhere. It was on your account before this device, so it keeps the messages it has.",
+                    title: `Remove ${name} from your account?`,
+                    about: "It's signed out everywhere and deletes what it kept.",
                     act: "Remove",
                   });
                   if (yes) void run(() => client.request({ op: "removeDevice", device: d.device }));
@@ -484,7 +489,10 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
                     "This device was signed out but not told to delete its messages. If it's yours and you didn't sign it out, someone has your account's keys: keep it, and change your keys.",
                   act: "Erase",
                 });
-                if (yes) void run(() => client.request({ op: "eraseOther", device: d.device }));
+                if (!yes) return;
+                const erases = await client.request<boolean>({ op: "removalErases", device: d.device }).catch(() => true);
+                if (erases) void run(() => client.request({ op: "eraseOther", device: d.device }));
+                else setEarlier({ device: d.device, name: d.label || "Unnamed device", off: true });
               }}
             >
               Erase it
@@ -533,8 +541,57 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
         </button>
       </Setting>
       {linking && <LinkDevice onClose={() => setLinking(false)} />}
+      {earlier && <RemoveEarlier {...earlier} onClose={() => setEarlier(null)} />}
       {leaving && <SignOut home={home} screen={screen} onClose={() => setLeaving(false)} />}
     </>
+  );
+}
+
+/// Takes a device off that was on the account before this one, or erases
+/// one already `off`: only the recovery key has it delete what it kept,
+/// since whoever learned the password could be on this one.
+function RemoveEarlier({ device, name, off, onClose }: { device: string; name: string; off: boolean; onClose: () => void }) {
+  const [recovery, setRecovery] = useState("");
+  const { busy, error, run } = useRun();
+  const erases = off || recovery.trim() !== "";
+  return (
+    <Dialog title={off ? `Erase ${name}?` : `Remove ${name} from your account?`} onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void run(async () => {
+            await client.request({ op: off ? "eraseOther" : "removeDevice", device, recovery });
+            onClose();
+          });
+        }}
+      >
+        <p>
+          {off
+            ? "It was on your account before this device, so erasing it takes your recovery key."
+            : "It's signed out everywhere. It was on your account before this device, so it keeps the messages it has, unless you enter your recovery key: then it deletes them the next time it's online."}
+        </p>
+        <label>
+          <span>{off ? "Recovery key" : "Recovery key (only to erase it too)"}</span>
+          <input
+            value={recovery}
+            onChange={(e) => setRecovery(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
+            autoFocus data-autofocus
+          />
+        </label>
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd
+          action={off ? "Erase" : erases ? "Remove and erase" : "Remove"}
+          danger
+          busy={busy && (erases ? "Erasing…" : "Removing…")}
+          disabled={off && !recovery.trim()}
+          onCancel={onClose}
+        />
+      </form>
+    </Dialog>
   );
 }
 
