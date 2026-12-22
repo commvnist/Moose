@@ -1482,10 +1482,11 @@ impl CommunityService {
     /// Who a message from `sender` in `channel` mentions, by the wake
     /// hints it carries (design 0011): the identities named, members of
     /// the roles named that are mentionable or that `sender` may mention,
-    /// and everyone when `sender` may mention @everyone there; a sealed
-    /// message (no `sender`) mentions only mentionable roles and names. Readers are
-    /// not checked here; the caller wakes readers only. `None` for a
-    /// conversation, whose every message wakes.
+    /// and everyone when `sender` may mention @everyone there. A sealed
+    /// message (no `sender`) mentions no one here: apps from 0.9 send
+    /// one that names people signed in. Readers are not checked here; the
+    /// caller wakes readers only. `None` for a conversation, whose every
+    /// message wakes.
     pub async fn mentioned(
         &self,
         sender: Option<&PublicKey>,
@@ -1499,11 +1500,12 @@ impl CommunityService {
         if c.is_conversation() {
             return None;
         }
-        // A sealed sender (none named) may mention only what anyone may.
-        let may = sender.is_some_and(|sender| {
-            c.channel_permissions(sender, channel, now)
-                .contains(Permissions::MENTION_EVERYONE)
-        });
+        let Some(sender) = sender else {
+            return Some(Mentioned::These(Default::default()));
+        };
+        let may = c
+            .channel_permissions(sender, channel, now)
+            .contains(Permissions::MENTION_EVERYONE);
         if wake.everyone && may {
             return Some(Mentioned::Everyone);
         }

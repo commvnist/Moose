@@ -59,6 +59,9 @@ test("a reply shows the newest text of the message it names, or that it isn't lo
   expect(shown[1].replied).toEqual({ message: list[0], text: "first!" });
   expect(shown[2].replied).toBeNull();
   expect(shown[0].replied).toBeUndefined();
+  // One's own edit on its way is quoted as its message shows it.
+  list[0].saving = { text: "first of all", emoji: [], previews: [] };
+  expect(fold(list, ALICE, false)[1].replied).toEqual({ message: list[0], text: "first of all" });
 });
 
 test("an edit an automod rule holds hides the message, and a reply quoting it, until shown", () => {

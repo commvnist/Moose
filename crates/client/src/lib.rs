@@ -156,6 +156,8 @@ const PAUSED: &str =
     "Sending is paused here until the owner or two other moderators have been online.";
 /// What a person is told before a deletion goes signed in.
 const TELLS_SERVER: &str = "Deleting it now tells the server that you wrote it, which it may not know. Delete it again if that's all right.";
+/// Why an edit wasn't saved whose message was then deleted, but stayed.
+const EDIT_HELD: &str = "You deleted the message before it was sent, and the message wasn't deleted. To delete it after all, cancel this first.";
 /// What a person is told when a server's community isn't the one their
 /// invite named.
 const WRONG_COMMUNITY: &str = "This server isn't serving the community your invite is for, so nothing was joined. Ask for a new invite.";
@@ -409,9 +411,16 @@ pub enum Event {
         /// message: asked for again with [`Signing::IfNeeded`], it goes.
         ask: bool,
     },
+    /// This member's edit won't be sent, `message` saying why: the message
+    /// it names stands as it was.
+    EditRefused {
+        edit: Box<UnsentEdit>,
+        message: String,
+    },
     /// The deletion of message `id` went out and every app drops it, but
     /// the server still stores it, sealed: it can't tell it is this
-    /// member's, or knows no deletions.
+    /// member's, or knows no deletions. Or it may store an edit of it that
+    /// this device sent and another device's deletion couldn't name.
     DeletionKept { channel: Id, id: u64 },
     /// This identity's join or founding won't happen while it is not a
     /// member: the server refused the entry (a join beaten by another
@@ -601,6 +610,14 @@ pub struct Unsent {
     pub text: pb::Text,
 }
 
+/// An edit of this member's that its server hasn't taken: one queued
+/// ([`Engine::edits_queued`]), or one given up ([`Event::EditRefused`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnsentEdit {
+    pub channel: Id,
+    pub edit: pb::Edit,
+}
+
 /// A message named by its server id and the SHA-256 of its envelope: a
 /// thread's root, or a pinned message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -769,6 +786,8 @@ enum Pending {
         sealed: bool,
         /// An earlier try of it may be what the server has stored.
         repeat: bool,
+        /// It says nothing: an edit whose message was deleted.
+        emptied: bool,
     },
     Segments {
         slot: Id,
@@ -928,6 +947,10 @@ struct Queued {
     /// The messages a deletion deletes, by id and ref, the one its content
     /// names first; none for anything else.
     deletes: Vec<(u64, [u8; 16])>,
+    /// For a deletion: the newest edit of its message that waited here as
+    /// it was queued. The person is given its words back should the
+    /// deletion not go through.
+    edit: Option<Box<pb::Edit>>,
     /// For a deletion: what it may tell the server, and what it is paid
     /// with next (not kept over a restart, which tries again from the
     /// start).
@@ -957,6 +980,7 @@ impl Queued {
             tried: false,
             signed: false,
             deletes: Vec::new(),
+            edit: None,
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
@@ -988,6 +1012,7 @@ impl Queued {
             tried: false,
             signed: false,
             deletes: Vec::new(),
+            edit: None,
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
@@ -1010,6 +1035,27 @@ impl Queued {
         match &self.content.kind {
             Some(pb::content::Kind::Text(t)) => &t.body,
             _ => "",
+        }
+    }
+
+    /// The edit it is, if it is one that isn't a deletion.
+    fn as_edit(&self, channel: Id) -> Option<UnsentEdit> {
+        match &self.content.kind {
+            Some(pb::content::Kind::Edit(edit)) if !edit.deleted => Some(UnsentEdit {
+                channel,
+                edit: edit.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The message it edits, by id and ref, if it is an edit.
+    fn edits(&self) -> Option<(Id, [u8; 16])> {
+        match &self.content.kind {
+            Some(pb::content::Kind::Edit(edit)) if !edit.deleted => {
+                Some((edit.target, edit.target_ref.as_slice().try_into().ok()?))
+            }
+            _ => None,
         }
     }
 
@@ -1062,6 +1108,7 @@ impl Queued {
                 })
                 .collect(),
             signing: self.signing.saved(),
+            edit: self.edit.as_deref().cloned(),
         }
     }
 
@@ -1103,6 +1150,7 @@ impl Queued {
                 .iter()
                 .filter_map(|d| Some((d.id, d.message_ref.as_slice().try_into().ok()?)))
                 .collect(),
+            edit: q.edit.map(Box::new),
             quiet: false,
             untagged: older,
         }
@@ -1319,6 +1367,9 @@ struct Channel {
     /// It heard of them all on this connection, so each that arrives moves
     /// `heard_deletions` on.
     deletions_caught_up: bool,
+    /// The deletions made while this device was away are asked for: an edit
+    /// waits for them, as its message may be among those deleted.
+    asking_deletions: bool,
 }
 
 pub struct Engine {
@@ -2427,6 +2478,7 @@ impl Engine {
                 })
                 .collect(),
             deletions_kept: !self.deletions_missed,
+            deletions_whole: true,
             sent: self
                 .sent
                 .iter()
@@ -2561,12 +2613,7 @@ impl Engine {
             .collect();
         engine.requests.clear();
         engine.queue.clear();
-        engine.deletions_missed = !state.deletions_kept;
-        for heard in state.deletions {
-            let ch = engine.channels.entry(heard.channel).or_default();
-            ch.heard_deletions = Some(heard.up_to);
-            ch.deletions_from = heard.from;
-        }
+        engine.deletions_missed = !(state.deletions_kept && state.deletions_whole);
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         engine.carry_names_key();
@@ -2716,6 +2763,12 @@ impl Engine {
             );
         }
         // After the channels the loop above makes anew.
+        let whole = state.deletions_whole;
+        for heard in state.deletions.into_iter().filter(|_| whole) {
+            let ch = engine.channels.entry(heard.channel).or_default();
+            ch.heard_deletions = Some(heard.up_to);
+            ch.deletions_from = heard.from;
+        }
         for o in state.opened.into_iter().rev().take(OPENED_KEPT).rev() {
             let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {
                 continue;
@@ -3123,6 +3176,7 @@ impl Engine {
             // change goes as made: the whole list, sent again.
             channel.ready = false;
             channel.deletions_caught_up = false;
+            channel.asking_deletions = false;
             channel
                 .outbox
                 .retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
@@ -3327,6 +3381,21 @@ impl Engine {
         })
     }
 
+    /// The edits a person made here that their servers haven't taken yet, in
+    /// the order they go, those of an earlier run too. Not a deletion, nor
+    /// an edit of a message whose deletion waits behind it.
+    pub fn edits_queued(&self) -> Vec<UnsentEdit> {
+        self.channels
+            .iter()
+            .flat_map(|(&channel, ch)| ch.outbox.iter().map(move |o| (channel, o)))
+            .filter_map(|(channel, o)| match o {
+                Outgoing::Text(text) if self.deletion_waits(channel, text) => None,
+                Outgoing::Text(text) => text.as_edit(channel),
+                Outgoing::Control(_) | Outgoing::Pins(_) => None,
+            })
+            .collect()
+    }
+
     /// Sends `content`, which shows nothing, for what every sealed message
     /// carries (the names key): no device is woken for it.
     /// Returns its reference.
@@ -3382,6 +3451,205 @@ impl Engine {
         queued.signing = signing;
         queued.pay = Pay::first(signing);
         self.queue_text(channel, queued);
+    }
+
+    /// Whether `edit` edits a message whose deletion waits to be sent.
+    fn deletion_waits(&self, channel: Id, edit: &Queued) -> bool {
+        let Some(named) = edit.edits() else {
+            return false;
+        };
+        self.channels.get(&channel).is_some_and(|ch| {
+            ch.outbox
+                .iter()
+                .any(|o| matches!(o, Outgoing::Text(t) if t.deletes.first() == Some(&named)))
+        })
+    }
+
+    /// Whether the oldest item queued in `channel` is with the server.
+    fn with_server(&self, channel: Id) -> bool {
+        self.requests
+            .values()
+            .map(|(p, _)| p)
+            .chain(self.queue.iter().map(|(_, p, _)| p))
+            .any(|p| matches!(p, Pending::Send { channel: c, .. } if *c == channel))
+    }
+
+    /// This member deletes a message: its edits that never went out don't.
+    /// One that did may be stored, so it stays before the deletion, which
+    /// then names it too ([`Engine::name_in_deletion`]). Answers the newest,
+    /// for the deletion to keep.
+    fn drop_new_edits(&mut self, channel: Id, named: (Id, [u8; 16])) -> Option<pb::Edit> {
+        let outbox = self.channels.get(&channel).map(|ch| &ch.outbox);
+        let newest = outbox.into_iter().flatten().rev().find_map(|o| match o {
+            Outgoing::Text(t) if t.edits() == Some(named) => t.as_edit(channel),
+            _ => None,
+        });
+        self.recall(channel, |t| t.edits() == Some(named));
+        self.drop_queued(channel, |t| t.edits() == Some(named) && !t.tried);
+        newest.map(|e| e.edit)
+    }
+
+    /// Takes back the oldest item queued in `channel`, where `which` picks
+    /// it and its request waits here to go out or to go again: it is sealed
+    /// anew, or dropped, as things now stand. Answers whether it did; the
+    /// slot is then to go on.
+    fn recall(&mut self, channel: Id, which: impl Fn(&Queued) -> bool) -> bool {
+        let Some(Outgoing::Text(front)) = self
+            .channels
+            .get_mut(&channel)
+            .and_then(|ch| ch.outbox.front_mut())
+            .filter(|o| matches!(o, Outgoing::Text(t) if which(t)))
+        else {
+            return false;
+        };
+        let Some(at) = self
+            .queue
+            .iter()
+            .position(|(_, p, _)| matches!(p, Pending::Send { channel: c, .. } if *c == channel))
+        else {
+            return false;
+        };
+        let (not_before, pending, _) = self.queue.remove(at).expect("found above");
+        let Pending::Send { slot, repeat, .. } = pending else {
+            return false;
+        };
+        if not_before == 0 {
+            // This try never left.
+            front.tried = repeat;
+        }
+        self.slots.entry(slot).or_default().busy = false;
+        true
+    }
+
+    /// Whether the oldest item queued in `channel` is an edit of a message
+    /// deleted since. It says nothing then: it goes only to learn what
+    /// became of an earlier try, whose id the deletion behind it names.
+    fn taken_back(&self, channel: Id) -> bool {
+        let front = self.channels.get(&channel).and_then(|ch| ch.outbox.front());
+        matches!(front, Some(Outgoing::Text(t))
+            if t.content.kind.is_none() || self.deletion_waits(channel, t))
+    }
+
+    /// Whether the send `pending`, to go again, carries an edit's words
+    /// though its message was deleted since: it doesn't, and what is queued
+    /// goes on without it.
+    fn taken_back_since(&mut self, pending: &Pending) -> bool {
+        let Pending::Send {
+            channel,
+            slot,
+            emptied: false,
+            ..
+        } = *pending
+        else {
+            return false;
+        };
+        if !self.taken_back(channel) {
+            return false;
+        }
+        self.slots.entry(slot).or_default().busy = false;
+        self.sync_slot(slot);
+        true
+    }
+
+    /// A message is gone, by its log or its sender: no edit of it that
+    /// `named` picks goes out any more. One with the server now stays in
+    /// the queue for its answer, saying nothing should it go again. Answers
+    /// whether the server may keep one no deletion waiting here names.
+    fn drop_edits(&mut self, channel: Id, named: impl Fn(&Queued) -> bool) -> bool {
+        let named = |t: &Queued| t.edits().is_some() && named(t);
+        // Nor should a split that dropped one have it sent again.
+        self.sent
+            .retain(|t| t.channel != channel || !named(&t.text));
+        let recalled = self.recall(channel, named);
+        let mut left = false;
+        let sending = self.with_server(channel);
+        let mut waited_for = BTreeSet::new();
+        for o in self.channels.get(&channel).iter().flat_map(|ch| &ch.outbox) {
+            if let Outgoing::Text(t) = o
+                && named(t)
+                && t.tried
+            {
+                if self.deletion_waits(channel, t) {
+                    waited_for.insert(t.send_id);
+                } else {
+                    left = true;
+                }
+            }
+        }
+        if sending
+            && let Some(Outgoing::Text(t)) = self
+                .channels
+                .get_mut(&channel)
+                .and_then(|ch| ch.outbox.front_mut())
+            && named(t)
+            && !waited_for.contains(&t.send_id)
+        {
+            t.content = pb::Content::default();
+            let text = t.saved();
+            self.keep_queued(channel, text);
+        }
+        self.drop_queued(channel, |t| named(t) && !waited_for.contains(&t.send_id));
+        if recalled && let Some(slot) = self.slot_of(channel) {
+            self.sync_slot(slot);
+        }
+        left
+    }
+
+    /// Drops the texts queued in `channel` that `which` picks, but for one
+    /// with the server now, and has the app keep that they are gone.
+    fn drop_queued(&mut self, channel: Id, which: impl Fn(&Queued) -> bool) {
+        let mut first = self.with_server(channel);
+        let Some(ch) = self.channels.get_mut(&channel) else {
+            return;
+        };
+        let mut gone = Vec::new();
+        ch.outbox.retain(|o| match o {
+            _ if std::mem::take(&mut first) => true,
+            Outgoing::Text(t) if which(t) => {
+                gone.push(no_longer_queued(channel, &t.send_id));
+                false
+            }
+            _ => true,
+        });
+        if !gone.is_empty() {
+            self.queued.append(&mut gone);
+            self.keep(Keep::Queued);
+        }
+    }
+
+    /// The server stores `edit` as message `id`: a deletion of the message
+    /// it edits that waits here takes it back too. `sealed`: the server
+    /// wasn't told who sent it, so nor may that deletion say so unasked.
+    /// `said`: it is stored with its words, which stand should the deletion
+    /// not go through.
+    fn name_in_deletion(&mut self, channel: Id, edit: &Queued, id: Id, sealed: bool, said: bool) {
+        let Some(named) = edit.edits() else { return };
+        let reference = self.reference_of(edit);
+        let outbox = self.channels.get_mut(&channel).map(|ch| &mut ch.outbox);
+        let Some(deletion) = outbox.into_iter().flatten().find_map(|o| match o {
+            Outgoing::Text(t) if t.deletes.first() == Some(&named) => Some(t),
+            _ => None,
+        }) else {
+            return;
+        };
+        if said && deletion.edit.as_deref() == edit.as_edit(channel).map(|e| e.edit).as_ref() {
+            deletion.edit = None;
+        }
+        if deletion.deletes.iter().any(|(named, _)| *named == id) {
+            let text = deletion.saved();
+            return self.keep_queued(channel, text);
+        }
+        if deletion.deletes.len() >= MAX_DELETIONS {
+            // The oldest edit: it names a message no app shows.
+            deletion.deletes.remove(1);
+        }
+        deletion.deletes.push((id, reference));
+        if sealed && deletion.signing == Signing::Known {
+            deletion.signing = Signing::Never;
+            deletion.pay = Pay::first(Signing::Never);
+        }
+        let text = deletion.saved();
+        self.keep_queued(channel, text);
     }
 
     /// The messages whose deletion ([`Engine::delete_message`]) still waits
@@ -3460,6 +3728,9 @@ impl Engine {
         };
         if let Some(why) = refused {
             return self.give_up_text(channel, &text, why);
+        }
+        if let Some(&named) = text.deletes.first() {
+            text.edit = self.drop_new_edits(channel, named).map(Box::new);
         }
         text.queued_at = self.now;
         self.keep_queued(channel, text.saved());
@@ -3621,6 +3892,7 @@ impl Engine {
             ch.heard_deletions.get_or_insert(0);
         }
         if let Some(heard) = ch.heard_deletions {
+            ch.asking_deletions = true;
             let after = heard.saturating_sub(DELETIONS_OVERLAP);
             self.ask_deletions_after(channel, after, 0, None);
         }
@@ -3711,7 +3983,21 @@ impl Engine {
         let ch = self.channels.entry(channel).or_default();
         match last {
             Some(last) if full => self.ask_deletions_after(channel, last, stuck, None),
-            _ => ch.deletions_caught_up = stuck == 0,
+            _ => {
+                ch.deletions_caught_up = stuck == 0;
+                self.deletions_answered(channel);
+            }
+        }
+    }
+
+    /// No more deletions are to come of those asked for: an edit that
+    /// waited for them goes.
+    fn deletions_answered(&mut self, channel: Id) {
+        let ch = self.channels.entry(channel).or_default();
+        let waited = std::mem::take(&mut ch.asking_deletions);
+        let edit = matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.edits().is_some());
+        if waited && edit {
+            self.send_waiting(channel);
         }
     }
 
@@ -3842,14 +4128,19 @@ impl Engine {
     }
 
     /// Says that a text won't be sent, with the text where it is a message
-    /// of its own; for a deletion, which message stands.
+    /// of its own or an edit; for a deletion, which message stands.
     fn unsent(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
-        if let Some(&(id, _)) = text.deletes.first() {
-            return self.events.push(Event::DeletionRefused {
-                channel,
-                id,
+        if !text.deletes.is_empty() {
+            return self.undeleted(channel, text, why, false);
+        }
+        // An edit of a message deleted since: its words went with it.
+        if text.content.kind.is_none() || self.deletion_waits(channel, text) {
+            return;
+        }
+        if let Some(edit) = text.as_edit(channel) {
+            return self.events.push(Event::EditRefused {
+                edit: Box::new(edit),
                 message: why.into(),
-                ask: false,
             });
         }
         let unsent = self.as_unsent(channel, text).map(Box::new);
@@ -3857,6 +4148,24 @@ impl Engine {
             channel: Some(channel),
             message: why.into(),
             unsent,
+        });
+    }
+
+    /// Says that `deletion` didn't go through, and gives back the edit it
+    /// kept from going out.
+    fn undeleted(&mut self, channel: Id, deletion: &Queued, why: impl Into<String>, ask: bool) {
+        if let Some(edit) = &deletion.edit {
+            let edit = pb::Edit::clone(edit);
+            self.events.push(Event::EditRefused {
+                edit: Box::new(UnsentEdit { channel, edit }),
+                message: EDIT_HELD.into(),
+            });
+        }
+        self.events.push(Event::DeletionRefused {
+            channel,
+            id: deletion.deletes[0].0,
+            message: why.into(),
+            ask,
         });
     }
 
@@ -4141,7 +4450,9 @@ impl Engine {
                             RATE_LIMITED_WAIT_MS
                         };
                         let at = self.now_ms + wait;
-                        self.queue.push_back((at, pending, request));
+                        if !self.taken_back_since(&pending) {
+                            self.queue.push_back((at, pending, request));
+                        }
                         Ok(())
                     }
                     Some(Reply::Error(e)) => self.failed(pending, e),
@@ -4513,6 +4824,7 @@ impl Engine {
                     hash,
                     sealed,
                     repeat,
+                    ..
                 },
                 Reply::MessageAccepted(a),
             ) => {
@@ -4536,6 +4848,9 @@ impl Engine {
                 let sent = ch.outbox.pop_front();
                 if let Some(Outgoing::Text(text)) = &sent {
                     self.done_with(channel, text);
+                    if !a.deleted.contains(&a.id) {
+                        self.name_in_deletion(channel, text, a.id, sealed, !repeat);
+                    }
                 }
                 let ch = self.channels.entry(channel).or_default();
                 if let Some(Outgoing::Pins(content)) = &sent
@@ -4896,7 +5211,12 @@ impl Engine {
                 self.fail(Some(channel), e.message);
             }
             // Asked for again on the next connection.
-            Pending::PinLists { .. } | Pending::Deletions { .. } => {}
+            Pending::PinLists { .. } => {}
+            Pending::Deletions { channel, from, .. } => {
+                if from.is_none() {
+                    self.deletions_answered(channel);
+                }
+            }
             Pending::Welcome { slot, rest, .. } => self.try_welcomes(slot, rest),
             Pending::Relay(entry) => self.relay_refused(&entry, code),
             Pending::GiveBack => self.give_back_refused(code),
@@ -6038,10 +6358,12 @@ impl Engine {
         } = &effect
             && let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice())
         {
-            self.events.push(Event::MessageDeleted {
-                channel: *channel,
-                id: u64::from_be_bytes(id),
+            let (channel, id) = (*channel, u64::from_be_bytes(id));
+            // A thread's root takes its replies with it.
+            self.drop_edits(channel, |t| {
+                t.edits().is_some_and(|(of, _)| of == id) || t.thread.is_some_and(|t| t.id == id)
             });
+            self.events.push(Event::MessageDeleted { channel, id });
         }
         if let Effect::HubMoved(_) = &effect
             && let Some(hub) = self.moved_away()
@@ -7339,8 +7661,24 @@ impl Engine {
             self.idle(slot);
             return Ok(());
         }
+        let ch = &self.channels[&channel];
+        if ch.asking_deletions
+            && matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.edits().is_some())
+        {
+            // Its message may have been deleted on another device.
+            self.idle(slot);
+            return Ok(());
+        }
+        let taken_back = self.taken_back(channel);
         let refused = match self.channels[&channel].outbox.front() {
-            Some(Outgoing::Text(text)) if text.deletes.is_empty() => {
+            Some(Outgoing::Text(text))
+                if taken_back && (!text.tried || text.content.kind.is_none()) =>
+            {
+                // The server refused the only try, or no deletion here
+                // waits to name it.
+                Some(String::new())
+            }
+            Some(Outgoing::Text(text)) if text.deletes.is_empty() && !taken_back => {
                 // A forum post's title is judged on its own, so no term
                 // matches across it and the body.
                 self.automod_refusal(channel, text.title())
@@ -7361,13 +7699,13 @@ impl Engine {
         // A text with no files goes sealed where the wallet pays for it;
         // one waiting for tokens goes once they come. A relayed webhook
         // post goes signed in: the server checks who may relay it. So does
-        // an @everyone or a mention of a role not everyone may mention:
-        // the server wakes for those only from a sender it knows may.
+        // one that mentions anyone, @here too: the server knows who calls
+        // people, and wakes for a mention only from a sender it knows.
         let plain = matches!(self.channels[&channel].outbox.front(),
             Some(Outgoing::Text(t)) if t.files().is_empty()
                 && t.relay.is_none()
                 && !t.signed
-                && !self.mentions_need_sender(t));
+                && !mentions::mentions_anyone(t.body()));
         let deletion = match self.channels[&channel].outbox.front() {
             // One that went signed in stays so, as a text does.
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() && t.signed => {
@@ -7393,12 +7731,7 @@ impl Engine {
                 }
                 DeletionPlan::Ask => {
                     if let Some(Outgoing::Text(t)) = outbox.pop_front() {
-                        self.events.push(Event::DeletionRefused {
-                            channel,
-                            id: t.deletes[0].0,
-                            message: TELLS_SERVER.into(),
-                            ask: true,
-                        });
+                        self.undeleted(channel, &t, TELLS_SERVER, true);
                         self.done_with(channel, &t);
                     }
                     return self.send_next(slot);
@@ -7442,14 +7775,18 @@ impl Engine {
         }
         let control = matches!(next, Outgoing::Control(_));
         let pins = matches!(next, Outgoing::Pins(_));
-        let quiet = matches!(next, Outgoing::Text(text) if text.quiet);
+        let quiet = taken_back || matches!(next, Outgoing::Text(text) if text.quiet);
         let thread = match next {
             Outgoing::Text(text) => text.thread().map_or(0, |t| t.id),
             _ => 0,
         };
         let (content, send_id, webhook_post) = match next {
             Outgoing::Text(text) => {
-                let mut content = text.content.clone();
+                let mut content = if taken_back {
+                    pb::Content::default()
+                } else {
+                    text.content.clone()
+                };
                 // The profile key goes on as each try is sealed, so a text
                 // queued before a new key carries the new one.
                 if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
@@ -7571,6 +7908,7 @@ impl Engine {
                 hash,
                 sealed,
                 repeat,
+                emptied: taken_back,
             },
             Request::SendMessage(pb::SendMessage {
                 pins,
@@ -8188,7 +8526,14 @@ impl Engine {
         let shown = rich::shown(&o.content)?;
         match (&shown.kind, shown.target_ref) {
             (rich::Kind::Deletion { .. }, Some(reference)) if o.identity == self.identity() => {
-                self.forget_sent(m.channel, &reference);
+                if self.forget_sent(m.channel, &reference)
+                    && let rich::Kind::Deletion { target } = shown.kind
+                {
+                    self.events.push(Event::DeletionKept {
+                        channel: m.channel,
+                        id: target,
+                    });
+                }
             }
             (rich::Kind::Deletion { .. }, _) => {}
             // The server takes a message that deletes from those who may
@@ -8231,32 +8576,26 @@ impl Engine {
     /// This member deleted the message with ref `reference`, here or on
     /// another device: no try of it still queued here goes out, nor again
     /// after a split that dropped it. One already on its way goes; every
-    /// app that saw the deletion knows it by its ref.
-    fn forget_sent(&mut self, channel: Id, reference: &[u8; 16]) {
+    /// app that saw the deletion knows it by its ref. Nor does an edit of
+    /// it: answers whether the server may keep one ([`Engine::drop_edits`]).
+    fn forget_sent(&mut self, channel: Id, reference: &[u8; 16]) -> bool {
         let me = self.identity();
         let named =
             |send_id: &[u8; 16]| moose_core::encryption::message_ref(&me, send_id) == *reference;
         self.sent.retain(|t| !named(&t.text.send_id));
-        let sending = self
-            .slot_of(channel)
-            .and_then(|s| self.slots.get(&s))
-            .is_some_and(|s| s.busy);
-        if let Some(ch) = self.channels.get_mut(&channel) {
-            let mut first = sending;
-            let mut gone = Vec::new();
-            ch.outbox.retain(|o| match o {
-                _ if std::mem::take(&mut first) => true,
-                Outgoing::Text(t) if named(&t.send_id) => {
-                    gone.push(no_longer_queued(channel, &t.send_id));
-                    false
-                }
-                _ => true,
-            });
-            if !gone.is_empty() {
-                self.queued.append(&mut gone);
-                self.keep(Keep::Queued);
-            }
+        self.drop_queued(channel, |t| named(&t.send_id));
+        let edits = |t: &Queued| t.edits().is_some_and(|(_, of)| of == *reference);
+        let left = self.drop_edits(channel, edits);
+        // A deletion of it alone that waits here has nothing left to do.
+        let ch = self.channels.get(&channel);
+        let waits = |o: &Outgoing| matches!(o, Outgoing::Text(t) if edits(t));
+        if ch.is_some_and(|ch| !ch.outbox.iter().any(waits)) {
+            self.drop_queued(
+                channel,
+                |t| matches!(t.deletes[..], [(_, of)] if of == *reference),
+            );
         }
+        left
     }
 
     /// Takes in pin list `id` from `sender`: shown when its sender may
@@ -10305,6 +10644,7 @@ mod tests {
                 hash: [0; 32],
                 sealed: false,
                 repeat: false,
+                emptied: false,
             },
             Request::GetHead(pb::GetHead::default()),
         );
@@ -10327,6 +10667,101 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_with_the_server_as_its_message_goes_says_nothing_should_it_go_again() {
+        let edit = |target, body: &str| {
+            Outgoing::Text(Queued::new(pb::Content {
+                kind: Some(pb::content::Kind::Edit(pb::Edit {
+                    target,
+                    target_ref: vec![target as u8; 16],
+                    body: body.into(),
+                    ..Default::default()
+                })),
+            }))
+        };
+        let mut e = engine();
+        e.channels.entry(1).or_default().outbox.extend([
+            edit(4, "with the server"),
+            edit(4, "queued"),
+            edit(5, "of another"),
+        ]);
+        if let Some(Outgoing::Text(t)) = e.channels.get_mut(&1).unwrap().outbox.front_mut() {
+            t.tried = true;
+        }
+        e.request(
+            Pending::Send {
+                channel: 1,
+                slot: 1,
+                hash: [0; 32],
+                sealed: false,
+                repeat: false,
+                emptied: false,
+            },
+            Request::GetHead(pb::GetHead::default()),
+        );
+        e.pump();
+        // One the server has, to go again should a split drop it.
+        let Outgoing::Text(text) = edit(4, "had") else {
+            panic!("an edit is a text");
+        };
+        e.sent.push_back(SentText {
+            hub: "chat.example".into(),
+            space: 0,
+            id: 9,
+            channel: 1,
+            text,
+        });
+        // Another device's deletion; the server may keep the first edit.
+        assert!(e.forget_sent(1, &[4; 16]));
+        let left = |e: &Engine| -> Vec<String> {
+            let queued = e.channels[&1].outbox.iter();
+            queued
+                .map(|o| match o {
+                    Outgoing::Text(t) => t.said().to_owned(),
+                    _ => panic!("no text"),
+                })
+                .collect()
+        };
+        assert_eq!(left(&e), ["", "of another"]);
+        assert!(e.sent.is_empty());
+        let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
+        assert_eq!(left(&restored), ["", "of another"]);
+        // Nor does the same request go again, words and all, as the server
+        // was only busy.
+        let request_id = *e.requests.keys().next().expect("the send is in flight");
+        let busy = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id,
+                result: Some(Reply::Error(pb::Error {
+                    code: ErrorCode::RateLimited as i32,
+                    ..Default::default()
+                })),
+            })),
+            ..Default::default()
+        };
+        e.receive(&busy.encode_to_vec(), T0).unwrap();
+        assert!(!e.with_server(1));
+    }
+
+    #[test]
+    fn a_deletion_that_is_refused_gives_back_the_edit_it_kept_from_going() {
+        let mut e = engine();
+        let mut deletion = Queued::new(pb::Content::default());
+        deletion.deletes = vec![(4, [4; 16])];
+        let edit = pb::Edit {
+            target: 4,
+            target_ref: vec![4; 16],
+            body: "words".into(),
+            ..Default::default()
+        };
+        deletion.edit = Some(Box::new(edit.clone()));
+        let deletion = Queued::restored(deletion.saved(), deletion.send_id);
+        e.give_up_text(1, &deletion, "Not now.");
+        let refused =
+            |event: &Event| matches!(event, Event::EditRefused { edit: e, .. } if e.edit == edit);
+        assert!(e.take().1.iter().any(refused));
+    }
+
+    #[test]
     fn a_refused_control_message_is_dropped_and_the_texts_behind_it_still_go() {
         let mut e = engine();
         e.channels.entry(1).or_default().outbox.extend([
@@ -10340,6 +10775,7 @@ mod tests {
                 hash: [0; 32],
                 sealed: false,
                 repeat: false,
+                emptied: false,
             },
             Request::GetHead(pb::GetHead::default()),
         );

@@ -59,6 +59,16 @@ by hand.
   folder on a machine that can't download.
 - Whoever makes a release needs wine and the Android key too
   ([docs/releases.md](docs/releases.md#making-a-release-maintainers)).
+- **A message that mentions someone tells the server who sent it.** In a
+  community's channels the app sends plain texts without their sender, so a
+  member could notify many people and not even the server could say who it
+  was. A message that mentions a member, a role, @everyone or @here now goes
+  with its sender, as one with files does; the server keeps that with the
+  message. Texts that mention nobody go as before. With an app from before
+  0.9 on an updated server, a text that mentions a member, or a role anyone
+  may mention, still arrives and shows, but no longer notifies them while
+  their app is closed, unless they asked for every message: update the apps
+  too.
 
 ### Fixed
 
@@ -73,6 +83,26 @@ by hand.
   one once your provider gives it another IPv4 address. A passkey still
   signs in there, and devices already signed in stay so.
 - **The Android app opens again.** It closed at once whenever it was started.
+- **An edit made offline shows at once, and isn't lost.** The message kept
+  its old text until the server was back, and an edit the server then
+  refused was gone, with only a notice. It now shows its new text, marked as
+  waiting or being sent; if it is refused, its editor opens again with what
+  was written and why, also after a restart, to save again or cancel. The
+  same goes for one still waiting as its tab closes while another is open,
+  or as your account gets new keys.
+- **A deleted message's edits are deleted with it.** An edit still waiting
+  to be sent went out although its message had been deleted meanwhile, here,
+  in another tab, on another device or by a moderator, so others received
+  its words and the server kept it, sealed. It is no longer sent, and one
+  already on its way is deleted with the message; where the app can't be
+  sure of that, it says that the server may keep a copy. If the message
+  can't be deleted, you get the words of its edit back.
+- **A device hears of every deletion made while it was closed** that it has
+  the keys to read. After a restart it could miss some, and went on showing
+  those messages. The first start of this version asks for all of them again,
+  so those missed before go too; in a channel with ten thousand deletions
+  that takes some seconds. In a channel whose earlier messages you can't
+  read, each start asks for about a thousand of them again.
 
 ### Security
 

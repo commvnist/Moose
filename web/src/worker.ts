@@ -609,6 +609,7 @@ interface Conn extends Wakeful {
   /// Copies asked for, for a move here, answered in order.
   moving: ((answer: MoveAnswer) => void)[];
   keptFor: Session | null;
+  marked?: boolean;
   dropped: Set<string>;
   /// Signed in with a member key (its community's), so it hosts no
   /// conversations: those go on a connection signed in with the identity.
@@ -666,6 +667,7 @@ interface Space extends Wakeful {
     | "people"
   > & { failures: number };
   keptFor: Session | null;
+  marked?: boolean;
   dropped: Set<string>;
   /// The intent its session began with: null for one restored, which only
   /// signs in.
@@ -1523,6 +1525,17 @@ type Unsent = Pick<ChatMessage, "channel" | "text"> & {
   previews: LinkPreview[];
 };
 
+/// An edit the engine has not sent, as it gives it: of message `target`,
+/// whose ref is `targetRef`.
+interface UnsentEdit {
+  channel: number;
+  target: number;
+  targetRef: string;
+  text: string;
+  emoji: CustomEmoji[];
+  previews: LinkPreview[];
+}
+
 type EngineEvent =
   | { type: "signedIn"; member: boolean }
   | { type: "spaceCreated"; space: string }
@@ -1563,6 +1576,7 @@ type EngineEvent =
   | { type: "deleted"; channel: number; id: number }
   | { type: "deletedRoot"; channel: number; id: number; hash: string; serverTime: number; replies: number; lastReplyAt: number }
   | { type: "deletionRefused"; channel: number; id: number; message: string; ask: boolean }
+  | { type: "editRefused"; edit: UnsentEdit; message: string }
   | { type: "deletionKept"; channel: number; id: number }
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
   /// gives them.
@@ -1750,6 +1764,7 @@ const COMMUNITY_EVENTS = new Set([
   "deleted",
   "deletedRoot",
   "deletionRefused",
+  "editRefused",
   "deletionKept",
   "ready",
   "changed",
@@ -1992,6 +2007,10 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         screen.failures += 1;
         changed = true;
         break;
+      case "editRefused":
+        editRefused(c.host, c, event.edit, event.message);
+        changed = true;
+        break;
       case "failed":
         if (!c.signedIn && PASSING.test(event.message)) c.turnedAway = true;
         if (c.joining && !c.reached) {
@@ -2018,6 +2037,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   }
   reached.delete(events);
   const engine = engineOf(c);
+  // The answer to a send tells nothing where the message came first.
+  if (!changed && c.marked && markQueued(c.host, c)) push();
   if (!changed || !engine) return;
   const wasOut = screen.view?.removed === true;
   screen.view = views.after(engine, screen.view);
@@ -2029,7 +2050,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   wakeDue(c.host, c.community ?? c, false);
   showKept(c.host, c);
   judgeHeld(c);
-  markDeleting(c);
+  markQueued(c.host, c);
   nameFormer(c);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept?.intent) {
@@ -2294,8 +2315,9 @@ interface Keeper extends Wakeful {
   /// The session whose kept messages were shown, so a new one shows them
   /// again.
   keptFor: Session | null;
-  /// Some shown message's deletion waits to be sent.
-  deleting?: boolean;
+  /// Some shown message's deletion or edit waits to be sent, or an edit
+  /// wasn't taken.
+  marked?: boolean;
   /// Messages deleted for everyone while kept ones were being read, as
   /// `channel:id`, which the reading mustn't show again.
   dropped: Set<string>;
@@ -2410,6 +2432,11 @@ function received(
     showBeside(where, { loaded }, m);
     return null;
   }
+  // One of this member's own arrived, whichever tab sent it.
+  if (m.edit && m.sender === k.screen.view?.me) {
+    const key = editKey(where, m.channel, m.edit.target);
+    if (m.ref && keptEdits.get(key)?.sent === m.ref) keepEdit(key, null);
+  }
   // An edit of a deleted message would show what it said, and isn't kept.
   if (m.edit && m.targetRef && isDeleted(m.sender, m.targetRef)) return null;
   // The text an edit gives its message goes with that message too, here
@@ -2517,6 +2544,9 @@ function takeDeletion(where: string, k: Emptying, channel: number, id: number, s
 function empty(where: string, k: Emptying, channel: number, id: number, sender: string, ref: string, hidden: boolean) {
   const what = hidden ? "hidden" : "deleted";
   const key = deletionKey(sender, ref);
+  const edited = editKey(where, channel, id);
+  // One still to go to the server is forgotten once its engine drops it.
+  if (keptEdits.get(edited)?.ref === ref && keptEdits.get(edited)!.why) keepEdit(edited, null);
   // Before it leaves the screen, so that what goes wrong there leaves no
   // text behind.
   const into = history ?? held;
@@ -2549,7 +2579,7 @@ function deletionEvent(
 ) {
   if (event.type === "deletionKept") {
     k.screen.notice =
-      "Your message goes from everyone's app as it connects, but the server keeps its copy, which it can't read: it couldn't tell that the message is yours.";
+      "Your message goes from everyone's app as it connects, but the server may keep its copy of it or of an edit, which it can't read: it couldn't tell that they are yours.";
     return;
   }
   if (event.type === "deletionRefused") {
@@ -2584,21 +2614,165 @@ function sessionIn(k: Keeper): Session | null {
   return "community" in k ? engineOf(k as Conn) : k.session;
 }
 
-/// Marks the messages whose deletion waits to be sent, as the engine's
-/// queue has it: a refused one shows again.
-function markDeleting(k: Emptying) {
+/// Marks the messages whose deletion or edit waits to be sent, as the
+/// engine's queue has it, and those with an edit that wasn't taken: a
+/// refused deletion's message shows again. Answers whether that changed any.
+function markQueued(where: string, k: Emptying): boolean {
   const session = sessionIn(k);
-  if (!session) return;
-  const queued = JSON.parse(session.deletions_queued()) as [number, number][];
-  if (queued.length === 0 && !k.deleting) return;
-  k.deleting = queued.length > 0;
+  if (!session) return false;
+  let changed = false;
+  const deletions = JSON.parse(session.deletions_queued()) as [number, number][];
+  const edits = JSON.parse(session.edits_queued()) as UnsentEdit[];
+  let refused = false;
+  for (const [key, edit] of [...keptEdits]) {
+    if (placeOfKey(key) !== where) continue;
+    // The server took it, or its message is gone.
+    if (!edit.why && edit.tab === TAB && !holds(edits, where, key, edit)) keepEdit(key, null);
+    refused ||= !!edit.why;
+  }
+  const any = deletions.length > 0 || edits.length > 0 || refused;
+  if (!any && !k.marked) return false;
+  k.marked = any;
+  const same = (a: unknown, b: unknown) => a === b || (!!a && !!b && JSON.stringify(a) === JSON.stringify(b));
   for (const lists of [k.screen.messages, k.screen.loaded]) {
-    for (const [channel, list] of Object.entries(lists ?? {})) {
+    for (const [of, list] of Object.entries(lists ?? {})) {
+      const channel = Number(of);
       list.forEach((m, at) => {
-        const deleting = queued.some(([c, id]) => c === Number(channel) && id === m.id);
-        if (deleting !== !!m.deleting) changeAt(list, at, { deleting });
+        const deleting = deletions.some(([c, id]) => c === channel && id === m.id);
+        // Of several, the last to go is the one that will show.
+        const edit = edits.findLast((e) => e.channel === channel && e.target === m.id && e.targetRef === m.ref);
+        const saving = edit && { text: edit.text, emoji: edit.emoji, previews: edit.previews };
+        const key = editKey(where, channel, m.id);
+        // By its ref too: a server may answer the id with another message.
+        const refused = keptEdits.get(key);
+        const its = refused?.why && refused.ref === m.ref ? { text: refused.text, why: refused.why } : undefined;
+        // Its words went with the message.
+        if (its && m.deleted) keepEdit(key, null);
+        const kept = its && !saving && !m.deleted ? its : undefined;
+        if (deleting !== !!m.deleting || !same(saving, m.saving) || !same(kept, m.unsaved)) {
+          changeAt(list, at, { deleting, saving, unsaved: kept });
+          changed = true;
+        }
       });
     }
+  }
+  return changed;
+}
+
+/// This member's edits not taken yet (each with the tab whose engine sends
+/// it) or not at all (with `why`), by `editKey`, each with its message's ref,
+/// the id it goes under and, as `sent`, the ref it has once sent: kept with
+/// the drafts so that their words are there after a restart, a closed tab or
+/// a key change too.
+interface KeptEdit {
+  text: string;
+  ref: string;
+  sent?: string;
+  sendId?: string;
+  why?: string;
+  tab?: string;
+}
+const keptEdits = new Map<string, KeptEdit>();
+const editKey = (where: string, channel: number, id: number) => `${where}\u0000${channel}\u0000edit ${id}`;
+const placeOfKey = (key: string) => key.slice(0, key.indexOf("\u0000"));
+
+const EDIT_NOT_SENT = "Your edit wasn't sent. Save it again, or cancel.";
+const EDIT_OLD_KEYS = "Your edit wasn't sent: your account has new keys, and only the old ones can change this message. Copy your words to a new one.";
+/// `edit`, which nothing sends any more.
+const notSent = ({ tab: _, ...edit }: KeptEdit, why = EDIT_NOT_SENT): KeptEdit => ({ ...edit, why });
+
+const editsIn = (session: Session | null) => JSON.parse(session?.edits_queued() ?? "[]") as UnsentEdit[];
+/// Whether `queued`, the edits of an engine at `where`, hold one of the
+/// message that `edit`, kept under `key`, is of.
+const holds = (queued: UnsentEdit[], where: string, key: string, edit: KeptEdit) =>
+  queued.some((q) => editKey(where, q.channel, q.target) === key && q.targetRef === edit.ref);
+
+/// The community or conversation known by `where`, as the page names it.
+const placeKnown = (where: string) => (where.includes("/") ? findSpace(where) : conns.get(where));
+
+/// Keeps `edit` under `key`, or forgets the one there: on the device too
+/// where this tab holds none, as another tab may have kept it since. One this
+/// tab doesn't send that is given up, made again or gone with its message
+/// isn't sent once more from what another tab saved.
+function keepEdit(key: string, edit: KeptEdit | null) {
+  const was = keptEdits.get(key);
+  if (was?.sendId && was.tab !== TAB && was.sendId !== edit?.sendId) became(was.sendId, "removed");
+  if (edit) keptEdits.set(key, edit);
+  else keptEdits.delete(key);
+  along.drafts[key] = edit;
+  keepSoon();
+}
+
+/// An edit won't be sent: says why, and keeps its words, unless a newer one
+/// of the same message is on its way or the message is gone.
+function editRefused(
+  where: string,
+  k: Emptying & { screen: { notice: string | null; failures: number } },
+  { channel, target, targetRef, text }: UnsentEdit,
+  message: string,
+) {
+  // The engine says so of any text.
+  const why = `Your edit wasn't saved. ${message.replace(/^This message wasn't sent: it/, "It")}`;
+  k.screen.notice = why;
+  k.screen.failures += 1;
+  const key = editKey(where, channel, target);
+  if (editedGone(where, key, targetRef)) keepEdit(key, null);
+  else if (!holds(editsIn(sessionIn(k)), where, key, { text, ref: targetRef })) keepEdit(key, { text, why, ref: targetRef });
+}
+
+/// Whether the message with ref `ref` that the edit under `key` is of was
+/// deleted, as far as this tab heard: its words went with it.
+function editedGone(where: string, key: string, ref: string): boolean {
+  const k = placeKnown(where);
+  const me = k?.screen.view?.me;
+  return !!k?.dropped.has(key.slice(where.length + 1).replace("\u0000edit ", ":")) || (!!me && isDeleted(me, ref));
+}
+
+/// This tab's engine sends `edit`, which another tab was to.
+function goOn(key: string, { why: _, ...edit }: KeptEdit) {
+  keepEdit(key, { ...edit, tab: TAB });
+}
+
+/// As `session` starts at `where`: an edit it still sends goes on, one
+/// another tab sends does until that tab ends (`ended`), and one that nobody
+/// sends any more is there to save again.
+function showEdits(where: string, screen: { notice: string | null }, session: Session) {
+  const queued = editsIn(session);
+  for (const [key, edit] of [...keptEdits]) {
+    if (placeOfKey(key) !== where) continue;
+    if (editedGone(where, key, edit.ref) && (edit.why || !edit.tab || edit.tab === TAB)) {
+      keepEdit(key, null);
+      continue;
+    }
+    if (edit.why === EDIT_NOT_SENT && holds(queued, where, key, edit)) goOn(key, edit);
+    if (edit.why) continue;
+    if (edit.tab && edit.tab !== TAB) watch(edit.tab);
+    else if (!holds(queued, where, key, edit)) {
+      keepEdit(key, notSent(edit));
+      screen.notice = EDIT_NOT_SENT;
+    }
+  }
+}
+
+/// Takes in what `kept`, the drafts on the device, now say of the edits
+/// under `keys`, which a tab that has closed was sending. Where this tab's
+/// engine has one too, it goes on from here.
+function editsLeft(keys: string[], kept: Record<string, Draft>) {
+  for (const key of keys) {
+    const where = placeOfKey(key);
+    const k = placeKnown(where);
+    const edit = kept[key] as KeptEdit | undefined;
+    if (!edit) keptEdits.delete(key);
+    else if (edit.why && editedGone(where, key, edit.ref)) {
+      keptEdits.set(key, edit);
+      keepEdit(key, null);
+    } else if (edit.why === EDIT_NOT_SENT && k && holds(editsIn(sessionIn(k)), where, key, edit)) goOn(key, edit);
+    else {
+      keptEdits.set(key, edit);
+      if (edit.tab && edit.tab !== TAB) watch(edit.tab);
+      else if (edit.why && k) k.screen.notice = edit.why;
+    }
+    if (k) markQueued(where, k);
   }
 }
 
@@ -2630,14 +2804,57 @@ function deleteMessage(where: string, k: Emptying, channel: number, id: number, 
   if (!m?.ref || m.deleted) throw new Problem("That message can't be deleted from here.");
   if (hide) {
     empty(where, k, channel, id, m.sender, m.ref, true);
+    markQueued(where, k);
     return;
   }
-  const session = sessionIn(k);
-  if (m.deleting || !session) return;
+  if (m.deleting) return;
+  sendDeletion(where, k, channel, own, agreed);
+  deletingChannel.postMessage({ where, channel, id, ref: m.ref, agreed });
+}
+
+/// Has the engine at `where` delete this member's own message and its edits
+/// (`own`, as `withEdits` gives them).
+function sendDeletion(where: string, k: Emptying, channel: number, own: ChatMessage[], agreed: boolean) {
   const named = own.map((x) => ({ id: x.id, ref: x.ref! }));
   const signing = own.every((x) => x.known) ? "known" : agreed ? "agreed" : "";
-  session.delete_message(channel, JSON.stringify(named), m.thread ? JSON.stringify(m.thread) : "", signing, Date.now());
-  markDeleting(k);
+  const thread = own[0].thread ? JSON.stringify(own[0].thread) : "";
+  sessionIn(k)?.delete_message(channel, JSON.stringify(named), thread, signing, Date.now());
+  markQueued(where, k);
+}
+
+/// A message this member deletes in one tab, for the others: each has an
+/// engine of its own, and one that still sends an edit of it deletes it too,
+/// which takes the edit along.
+interface Deleting {
+  where: string;
+  channel: number;
+  id: number;
+  ref: string;
+  agreed: boolean;
+}
+const deletingChannel = new BroadcastChannel("moose-deletions");
+deletingChannel.onmessage = ({ data: { where, channel, id, ref, agreed } }: MessageEvent<Deleting>) => {
+  const k = placeKnown(where);
+  if (!k || !holds(editsIn(sessionIn(k)), where, editKey(where, channel, id), { text: "", ref })) return;
+  const own = withEdits(k, channel, id);
+  // Not shown here, where only its edit went on after a restart.
+  const alone = { id, ref } as ChatMessage;
+  sendDeletion(where, k, channel, own[0]?.ref === ref ? own : [alone], agreed);
+  sessionOf(where)?.flush();
+  push();
+};
+
+/// Tells the other tabs once more of the deletions waiting here of the
+/// messages that the edits under `keys`, which one of them now sends, are of.
+function tellDeleting(keys: string[]) {
+  for (const key of keys) {
+    const where = placeOfKey(key);
+    const k = placeKnown(where);
+    const waiting = JSON.parse((k && sessionIn(k)?.deletions_queued()) ?? "[]") as [number, number][];
+    const of = waiting.find(([channel, id]) => editKey(where, channel, id) === key);
+    const ref = k && of && withEdits(k, ...of)[0]?.ref;
+    if (ref) deletingChannel.postMessage({ where, channel: of[0], id: of[1], ref, agreed: false });
+  }
 }
 
 /// What a message carries beyond its text and files, leaving out what it
@@ -2693,6 +2910,7 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
   const loaded = k.screen.loaded;
   if (loaded?.[channel]) loaded[channel] = loaded[channel].filter((m) => !gone.includes(m.id));
   for (const x of gone) readings.get(k.screen.messages)?.get(channel)?.forget(x);
+  for (const x of new Set([id, ...removed.map((m) => m.id)])) keepEdit(editKey(where, channel, x), null);
 }
 
 /// Keeps message `id` again as it is now shown: marked, say.
@@ -2705,7 +2923,7 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
     const secret = fileSecrets.get(where, channel, id, index);
     return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key, paddedSize: secret.paddedSize ?? 0 }] : [];
   });
-  const { sentKey: _, ...kept } = m;
+  const { sentKey: _, saving: _s, unsaved: _u, ...kept } = m;
   into!.keep(place, { ...kept, attachments });
 }
 
@@ -2723,7 +2941,7 @@ function showKept(where: string, k: Keeper) {
       for (const m of messages) addKept(where, k, m);
       k.screen.earlier = earlier;
       judgeHeld(k);
-      markDeleting(k);
+      markQueued(where, k);
       push();
       countViewed();
     },
@@ -2784,7 +3002,7 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
         k.screen.spans[channel] = span;
         k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(span.before > 0 ? [channel] : []);
         judgeHeld(k);
-        markDeleting(k);
+        markQueued(where, k);
         push();
       },
     },
@@ -2979,7 +3197,10 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.screen.earlier = [];
   c.screen.spans = {};
   c.screen.view = viewOf(session);
-  if (!c.community) showUnsent(c.host, c.screen, session);
+  if (!c.community) {
+    showUnsent(c.host, c.screen, session);
+    showEdits(c.host, c.screen, session);
+  }
   showKept(c.host, c);
   if (c.socket) {
     const old = c.socket;
@@ -3548,6 +3769,9 @@ async function notSentBy(was: string): Promise<Required<WrittenChanges>> {
     const row = sessionOf(kept.where)?.screen.pending.find((p) => p.key === key);
     if (row) Object.assign(row, now.pending);
   }
+  for (const [key, edit] of Object.entries(written.drafts)) {
+    if (edit.ref && edit.tab) written.drafts[key] = notSent(edit as KeptEdit, EDIT_OLD_KEYS);
+  }
   return written;
 }
 
@@ -3576,17 +3800,53 @@ async function keepNow(): Promise<void> {
 
 /// The drafts as this tab last kept them. A channel has one for all tabs,
 /// so sending from one erases what another is writing there: told of it,
-/// that one keeps its own again.
+/// that one keeps its own again, as it does an edit it still sends. An edit
+/// that wasn't taken is one for all tabs too: made again or given up in one,
+/// it is forgotten in each.
 const typed = new Map<string, Draft>();
 const erasedChannel = new BroadcastChannel("moose-drafts");
 erasedChannel.onmessage = ({ data: keys }: MessageEvent<string[]>) => {
-  const mine = keys.flatMap((key) => (typed.has(key) ? [[key, typed.get(key)!] as const] : []));
+  const mine = keys.flatMap((key) => {
+    const own = typed.get(key) ?? ownEdit(key);
+    return own ? [[key, own] as const] : [];
+  });
   if (mine.length > 0) void keepDrafts(Object.fromEntries(mine));
+  forgetRefused(keys);
 };
+
+/// Tells the other tabs the keys of the edits this one now sends, so they
+/// see to it that none is lost should this one close.
+const editsChannel = new BroadcastChannel("moose-edits");
+editsChannel.onmessage = ({ data }: MessageEvent<{ tab: string; keys: string[] }>) => {
+  forgetRefused(data.keys);
+  watch(data.tab);
+  tellDeleting(data.keys);
+};
+
+/// The edit under `key` that this tab sends.
+function ownEdit(key: string): KeptEdit | undefined {
+  const edit = keptEdits.get(key);
+  return edit?.tab === TAB ? edit : undefined;
+}
+
+function forgetRefused(keys: string[]) {
+  let shown = false;
+  for (const key of keys) {
+    if (ownEdit(key) || !keptEdits.delete(key)) continue;
+    delete along.drafts[key];
+    delete carried.drafts[key];
+    const where = placeOfKey(key);
+    const k = placeKnown(where);
+    if (k && markQueued(where, k)) shown = true;
+  }
+  if (shown) push();
+}
 
 function tellErased({ drafts = {} }: WrittenChanges) {
   const keys = Object.keys(drafts).filter((key) => drafts[key] === null);
   if (keys.length > 0) erasedChannel.postMessage(keys);
+  const edits = Object.keys(drafts).filter((key) => drafts[key]?.tab === TAB);
+  if (edits.length > 0) editsChannel.postMessage({ tab: TAB, keys: edits });
 }
 
 function keepDrafts(drafts: Record<string, Draft | null>): Promise<void> {
@@ -3617,7 +3877,7 @@ function forgetKept(place: string) {
   for (const key of Object.keys(along.drafts)) if (here(key)) along.drafts[key] = null;
   for (const [key, x] of Object.entries(along.unsent)) if (x?.where === place) along.unsent[key] = null;
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
-  for (const key of typed.keys()) if (key.startsWith(`${place}\u0000`)) typed.delete(key);
+  for (const written of [typed, keptEdits]) for (const key of written.keys()) if (here(key)) written.delete(key);
   (history ?? held)?.forget(place);
   if (saved?.read) delete saved.read[place];
   if (saved?.notify) delete saved.notify.tokens[place];
@@ -4123,6 +4383,13 @@ function keepUnsent(where: string, pending: PendingMessage, { files: _, draft, .
   keepSoon();
 }
 
+/// Keeps what became of what went, or was to go, as `sendId`.
+function became(sendId: string, how: Gone) {
+  gone.set(sendId, how);
+  along.gone[sendId] = how;
+  keepSoon();
+}
+
 /// Forgets what was kept of message `key`: it arrived, or was removed. An
 /// arrival is kept in the same write as the engine's own record of it.
 function settled(key: string, how: Gone) {
@@ -4132,10 +4399,7 @@ function settled(key: string, how: Gone) {
   unsent.delete(key);
   along.unsent[key] = null;
   const id = kept.request.sendId;
-  if (id) {
-    gone.set(id, how);
-    along.gone[id] = how;
-  }
+  if (id) became(id, how);
   keepSoon();
 }
 
@@ -4194,10 +4458,20 @@ async function ended(tab: string) {
   const of = me?.identity;
   if (!store || !of) return;
   await keepNow();
-  const now = await store.changeUnsent(of, (all) => {
+  const edits = [...keptEdits].flatMap(([key, edit]) => (edit.tab === tab ? [key] : []));
+  const { unsent: now, drafts } = await store.changeUnsent(of, (all, drafts) => {
     for (const [key, kept] of Object.entries(all)) if (kept.tab === tab) all[key] = failed(kept);
-    return all;
+    for (const [key, edit] of Object.entries(drafts)) {
+      if (edit.tab !== tab) continue;
+      edits.push(key);
+      if (arrivedHere(key, edit.sent)) {
+        delete drafts[key];
+        if (edit.sendId) became(edit.sendId, "arrived");
+      } else drafts[key] = notSent(edit as KeptEdit);
+    }
+    return { unsent: all, drafts };
   });
+  editsLeft([...new Set(edits)], drafts);
   for (const [key, was] of [...unsent]) {
     if (was.tab !== tab) continue;
     const kept = now[key];
@@ -4218,6 +4492,13 @@ async function ended(tab: string) {
     if (kept.tab) watch(kept.tab);
   }
   push();
+}
+
+/// Whether the edit with ref `sent`, kept under `key`, is among the messages
+/// this tab was given.
+function arrivedHere(key: string, sent: string | undefined): boolean {
+  const lists = Object.values(placeKnown(placeOfKey(key))?.screen.messages ?? {});
+  return !!sent && lists.some((list) => list.some((m) => m.ref === sent));
 }
 
 function failed({ tab: _, ...kept }: KeptUnsent): KeptUnsent {
@@ -4713,7 +4994,9 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.spans = {};
   s.screen.view = viewOf(s.session);
   notePeople(s);
-  showUnsent(s.key, s.of === null ? s.screen : (conns.get(s.of)?.screen ?? s.screen), s.session);
+  const screen = s.of === null ? s.screen : (conns.get(s.of)?.screen ?? s.screen);
+  showUnsent(s.key, screen, s.session);
+  showEdits(s.key, screen, s.session);
   showKept(s.key, s);
   if (c.signedIn) {
     s.session.open_space(Date.now());
@@ -4899,6 +5182,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         s.moving?.({ message: event.message, again: event.again });
         s.moving = null;
         break;
+      case "editRefused":
+        editRefused(s.key, s, event.edit, (isGroup(s) && groupWords(event.message, false)) || event.message);
+        changed = true;
+        break;
       case "failed":
       case "admissionRefused":
         if (event.type === "admissionRefused" && JOIN_AGAIN.test(event.message) && joinAgain(c, s)) break;
@@ -4925,6 +5212,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     }
   }
   reached.delete(events);
+  if (!changed && s.marked && markQueued(s.key, s)) push();
   if (!changed || !s.session || !saved || !kept) return;
   const wasOut = screen.view?.removed === true;
   screen.view = views.after(s.session, screen.view);
@@ -4933,7 +5221,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   wakeDue(s.key, s, true);
   showKept(s.key, s);
   judgeHeld(s);
-  markDeleting(s);
+  markQueued(s.key, s);
   askReplica(s);
   learnAddresses(screen.view.community?.members ?? []);
   // Kept until the server has answered: an invite that came while it
@@ -8892,9 +9180,15 @@ async function takeNewKeys(change: KeptKeyChange) {
   whoAmI(s);
   confirmed.clear();
   if (was && KEEP_HISTORY) writtenAs = was;
+  const edits = [...keptEdits].filter(([, edit]) => edit.tab);
+  for (const [key, edit] of edits) keepEdit(key, notSent(edit, EDIT_OLD_KEYS));
   await persist();
   for (const host of Object.keys(s.servers)) open(host);
   for (const key of Object.keys(s.spaces)) openSpace(key);
+  for (const [key] of edits) {
+    const k = placeKnown(placeOfKey(key));
+    if (k) k.screen.notice = EDIT_OLD_KEYS;
+  }
   push();
   // The home's session names the new device now.
   void proveSession();
@@ -10501,6 +10795,7 @@ async function openAccount(step?: string): Promise<Opened> {
   postMessage({ type: "emoji", used: saved.emoji ?? [] } satisfies Push);
   unsent.clear();
   typed.clear();
+  keptEdits.clear();
   gone.clear();
   opened = false;
   writtenAs = null;
@@ -10510,6 +10805,7 @@ async function openAccount(step?: string): Promise<Opened> {
     const written = await store.written(me!.identity);
     for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
     for (const [id, how] of Object.entries(written.gone)) gone.set(id, how);
+    for (const [key, edit] of Object.entries(written.drafts)) if (edit.ref) keptEdits.set(key, edit as KeptEdit);
     postMessage({ type: "drafts", drafts: written.drafts } satisfies Push);
   }
   store.onAside = () => void lookForAside();
@@ -11046,8 +11342,13 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "react":
     case "edit": {
-      const target = sessionOf(request.conversation ?? active);
+      const where = request.conversation ?? active;
+      const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
+      const k = placeKnown(where);
+      const old = request.op === "edit" && k ? withEdits(k, request.channel, request.target)[0] : undefined;
+      if (old && old.sender !== k?.screen.view?.me) throw new Problem(EDIT_OLD_KEYS);
+      if (old?.deleted || old?.deleting) throw new Problem("That message was deleted.");
       const message =
         request.op === "react"
           ? {
@@ -11068,9 +11369,23 @@ async function serve(request: Request): Promise<unknown> {
             };
       const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
       orRefused(target.screen, () => {
-        target.session.send_content(request.channel, JSON.stringify({ ...message, thread }), Date.now());
+        const sendId = request.op === "edit" ? b64(crypto.getRandomValues(new Uint8Array(16))) : undefined;
+        const sent = target.session.send_content(request.channel, JSON.stringify({ ...message, thread, sendId }), Date.now());
+        // In place of one that wasn't taken before.
+        if (request.op === "edit") {
+          keepEdit(editKey(where, request.channel, request.target), { text: request.text.trim(), ref: request.targetRef, sent, sendId, tab: TAB });
+        }
         target.flush();
       });
+      if (k) markQueued(where, k);
+      push();
+      return null;
+    }
+    case "dropEdit": {
+      const where = request.conversation ?? active;
+      const k = placeKnown(where);
+      keepEdit(editKey(where, request.channel, request.id), null);
+      if (k) markQueued(where, k);
       push();
       return null;
     }
@@ -11081,7 +11396,7 @@ async function serve(request: Request): Promise<unknown> {
     case "deleteMessage": {
       const where = request.conversation ?? active;
       const target = sessionOf(where);
-      const k = where.includes("/") ? findSpace(where) : conns.get(where);
+      const k = placeKnown(where);
       if (!target || !k) throw new Problem("Not connected yet.");
       target.screen.notice = null;
       deleteMessage(where, k, request.channel, request.id, request.hide === true, request.agreed === true);

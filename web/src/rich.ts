@@ -99,13 +99,15 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
       return { message: m, current: m, text: "", emoji: [], previews: [], edited: false, held: null, reactions: [], gone: true };
     }
     const now = current(m);
+    // One's own edit shows before it is sent, as a message does.
+    const says = m.saving ?? now;
     const shown: Shown = {
       message: m,
       current: now,
-      text: now.text,
-      emoji: now.emoji ?? [],
-      previews: now.previews ?? [],
-      edited: now !== m,
+      text: says.text,
+      emoji: says.emoji ?? [],
+      previews: says.previews ?? [],
+      edited: says !== m,
       // An edit changes only the body: a forum post's title stays judged.
       held: now.held ?? (now !== m ? m.titleHeld : null) ?? null,
       reactions: [...(reactions.get(m.id) ?? new Map()).entries()].map(([key, r]) => ({
@@ -120,7 +122,7 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
     if (m.replyTo !== undefined) {
       const target = named(m.replyTo, m.targetRef);
       const quoted = target && current(target);
-      shown.replied = target && gone(target) ? (target.hidden ? null : "deleted") : target && quoted ? { message: target, text: quoted.held || blocked.has(target.sender) ? "(hidden)" : quoted.text } : null;
+      shown.replied = target && gone(target) ? (target.hidden ? null : "deleted") : target && quoted ? { message: target, text: quoted.held || blocked.has(target.sender) ? "(hidden)" : (target.saving ?? quoted).text } : null;
     }
     return shown;
   });

@@ -459,7 +459,8 @@ message SendMessage {
   // Needs Attach Files as well as Send Messages.
   repeated bytes attachments = 6;
   // Whom the text mentions, so the server can wake their devices (SetWake).
-  // Not stored or logged. A non-control message only.
+  // Not stored or logged. A non-control message only. Sent signed in: a
+  // sealed message is stored whatever it names, but wakes no one by it.
   Wake wake = 20;
   // Server-side indexes, so a thread or the pin lists list with one
   // GetHistory. Readers place messages by their sealed content alone.
@@ -528,6 +529,7 @@ message Deletions {
 // The mentions a message's text names (design 0011). Identities and roles
 // that can't read the channel are ignored; roles that aren't mentionable,
 // and `everyone`, count only when the sender has Mention @everyone there.
+// None count in a sealed message, whose sender the server doesn't know.
 message Wake {
   repeated bytes identities = 1; // ≤ 100, 32 bytes each
   repeated uint64 roles = 2;     // ≤ 100

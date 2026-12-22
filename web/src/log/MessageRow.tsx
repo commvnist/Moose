@@ -42,7 +42,11 @@ export interface RowActions {
   react(m: Shown, emoji: string, custom: CustomEmoji | undefined, remove: boolean): void;
   reply(m: Shown): void;
   openThread(id: number): void;
-  edit(key: string | null): void;
+  edit(key: string): void;
+  /// Closes the row's editor.
+  stopEdit(key: string): void;
+  /// Gives up an edit that wasn't taken.
+  dropEdit(m: ChatMessage): void;
   saveEdit(m: Shown, text: string, previews: LinkPreview[]): Promise<void>;
   pin(m: ChatMessage): void;
   report(m: Shown, name: string): void;
@@ -102,13 +106,19 @@ export interface RowProps {
   /// Its tools show; "react" with the emoji to choose from, "delete" with
   /// the ways to delete it.
   tools: boolean | "react" | "delete";
+  /// The person is editing it.
   editing: boolean;
+  /// Its editor stands open with an edit that wasn't taken.
+  reopened?: boolean;
   state?: State;
+  /// Its edit is on its way, and how that stands.
+  saving?: Going;
   actions: RowActions;
 }
 
 /// How a message on its way stands.
-export type State = "sending" | "waiting" | Failure;
+export type Going = "sending" | "waiting";
+export type State = Going | Failure;
 
 /// How a message that wasn't sent stands: one "lost" hasn't got its files at
 /// hand any more, one "unsure" may have arrived all the same.
@@ -133,6 +143,7 @@ const apart = (names: string) => (names ? names.split(BETWEEN) : []);
 export const MessageRow = memo(function MessageRow(props: RowProps) {
   const { k, shown, name, mark, relayedBy, grouped, where, may, replies, pinned, state, actions, tools, editing } = props;
   const message = shown.message;
+  const open = editing || !!props.reopened;
   const emoji = useMemo(() => emojiMap(shown.emoji), [shown.emoji]);
   const mentions = useMemo(() => mentionsShown(shown.text, apart(props.mentioned)), [shown.text, props.mentioned]);
   const [revealed, setRevealed] = useState(false);
@@ -220,11 +231,16 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
           </div>
         )}
         <div className="said" id={`${id}-said`}>
-          {editing ? (
+          {open ? (
             <EditBox
               shown={shown}
+              asked={editing}
               onSave={(text, previews) => actions.saveEdit(shown, text, previews)}
-              onCancel={() => actions.edit(null)}
+              onDone={() => actions.stopEdit(k)}
+              onCancel={() => {
+                if (message.unsaved) actions.dropEdit(message);
+                actions.stopEdit(k);
+              }}
             />
           ) : line ? (
             line
@@ -246,7 +262,12 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
               {!hidden && shown.text && (
                 <div className={onlyEmoji(shown.text, emoji) ? "text jumbo" : "text"} dir="auto">
                   <Markdown text={shown.text} emoji={emoji} mentions={mentions} />
-                  {shown.edited && <small className="muted edited"> (edited)</small>}
+                  {shown.edited && (
+                    <small className="muted edited">
+                      {" "}
+                      {props.saving ? (props.saving === "waiting" ? "(edited, waiting for a connection)" : "(edited, sending…)") : "(edited)"}
+                    </small>
+                  )}
                 </div>
               )}
             </>
@@ -287,7 +308,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
           <NotSent how={failure} tabIndex={-1} onRemove={() => actions.discard(k)} onRetry={() => actions.retry(k)} />
         )}
       </div>
-      {!state && !editing && may !== 0 && may !== MAY.person && (
+      {!state && !open && may !== 0 && may !== MAY.person && (
         tools ? (
           <RowTools {...props} open={tools === true ? undefined : tools} />
         ) : (

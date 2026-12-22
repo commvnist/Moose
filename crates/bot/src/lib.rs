@@ -804,7 +804,9 @@ impl Session<'_> {
             Event::SignedIn { member } => {
                 let _ = self.incoming.send(Incoming::Ready { member }.into());
             }
-            Event::Failed { message, .. } => self.tell(message),
+            Event::Failed { message, .. } | Event::EditRefused { message, .. } => {
+                self.tell(message)
+            }
             // Nothing said: a program would take it for a text.
             Event::Message(m) if matches!(m.kind, rich::Kind::Deletion { .. }) => {}
             Event::Message(m) if m.sender != self.me => {

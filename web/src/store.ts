@@ -1515,13 +1515,13 @@ export class Store {
     );
   }
 
-  /// Changes the messages `of` hasn't sent as `act` does, no other tab
+  /// Changes the messages and drafts `of` hasn't sent as `act` does, no other tab
   /// between its reading and its writing, and answers what it answers.
-  async changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>) => T): Promise<T> {
+  async changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>, drafts: Record<string, Draft>) => T): Promise<T> {
     let answer!: T;
     await this.changing(
       of,
-      (written) => (answer = act(written.unsent)),
+      (written) => (answer = act(written.unsent, written.drafts)),
       (written) => (written ? this.write(() => DRAFTS[this.lock ? 1 : 0], written) : this.eraseDrafts()),
     );
     return answer;
