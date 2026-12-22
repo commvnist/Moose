@@ -320,6 +320,97 @@ async fn a_copy_keeps_no_sender_its_hub_names() {
     }
 }
 
+/// A copy keeps what its hub keeps for as long, and nothing of a message
+/// whose time is over, though a hub that doesn't delete it still gives it.
+#[tokio::test]
+async fn a_copy_keeps_each_message_as_long_as_its_sender_said() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    // Message 90 carries a file.
+    stored_traffic(a, chat.space, 90, 8).await;
+    let hour = i64::try_from(moose_server::gateway::now_seconds() / 3600 * 3600).unwrap();
+    sqlx::query("UPDATE messages SET expires_at = $1 WHERE id = 90")
+        .bind(hour)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    // Id, the thread it is in, when it goes: a root with a reply, an edit
+    // made in its message's last hour, a message for a year.
+    let year = hour + 31_536_000 + 3600;
+    let rows = [
+        (101i64, 0i64, Some(hour)),
+        (102, 101, None),
+        (103, 0, Some(hour + 3600)),
+        (104, 0, Some(year)),
+    ];
+    for (id, thread, expires_at) in rows {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control,
+                                   send_id, thread, expires_at)
+             VALUES ($1, $2, $3, '', 0, '\\x01', $4, false, decode(repeat('07', 15), 'hex') || $7, $5, $6)",
+        )
+        .bind(id)
+        .bind(chat.space as i64)
+        .bind(chat.channel as i64)
+        .bind(hour - 60)
+        .bind(thread)
+        .bind(expires_at)
+        .bind(vec![id as u8])
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    }
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let copy = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let held = async || -> Vec<(i64, bool, bool, Option<i64>)> {
+        sqlx::query_as(
+            "SELECT id, envelope = '', deleted_hash = sha256('\\x01'), expires_at FROM messages
+             WHERE space = $1 AND id > 100 ORDER BY id",
+        )
+        .bind(copy as i64)
+        .fetch_all(&b.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(
+            |(id, empty, marked, at): (i64, bool, Option<bool>, Option<i64>)| {
+                (id, empty, marked.unwrap_or(false), at)
+            },
+        )
+        .collect()
+    };
+    let kept = [
+        (101, true, true, Some(hour)),
+        (102, false, false, None),
+        (103, false, false, Some(hour + 3600)),
+        (104, false, false, Some(year)),
+    ];
+    assert_eq!(held().await, kept);
+    let of = |sql: &'static str| {
+        sqlx::query_scalar::<_, i64>(sql)
+            .bind(copy as i64)
+            .fetch_one(&b.pool)
+    };
+    let files = of("SELECT count(*) FROM blobs WHERE space = $1").await;
+    assert_eq!(files.unwrap(), 0, "a file nobody can open");
+    let marks = of("SELECT count(*) FROM deleted_sends WHERE space = $1").await;
+    assert_eq!(marks.unwrap(), 2, "sent again, they would be stored again");
+
+    // The copy's own sweep clears them, but for the root of a thread.
+    sqlx::query("UPDATE messages SET expires_at = $1 WHERE space = $2 AND id = 103")
+        .bind(hour)
+        .bind(copy as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    let now = moose_server::gateway::now_seconds();
+    moose_server::expiry::sweep(&b.app, now).await.unwrap();
+    assert_eq!(held().await, [kept[0], kept[1], kept[3]]);
+    let first = of("SELECT min(id) FROM messages WHERE space = $1").await;
+    assert_eq!(first.unwrap(), 91);
+}
+
 /// `MoveSpace` until the copy is complete; its id.
 async fn until_ready(client: &mut Client, from: &str, space: u64, root: &[u8]) -> u64 {
     let started = std::time::Instant::now();

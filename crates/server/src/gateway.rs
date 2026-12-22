@@ -812,6 +812,8 @@ pub(crate) async fn opened_ready(
         lost_branch: community.lost_side_to_carry().filter(|_| member),
         last_resort_held,
         key_packages_held,
+        message_timer: true,
+        server_time: now_seconds(),
         ..Default::default()
     }
 }
@@ -1003,6 +1005,8 @@ async fn run(
         lost_branch: None,
         last_resort_held,
         key_packages_held,
+        message_timer: true,
+        server_time: now_seconds(),
         ..Default::default()
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))

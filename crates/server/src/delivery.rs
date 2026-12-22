@@ -116,6 +116,7 @@ pub struct Delivery {
     /// Told when a message its sender deleted may have left files to
     /// delete.
     pub deleted: tokio::sync::Notify,
+    pub(crate) clock: crate::expiry::Clock,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -247,23 +248,35 @@ pub(crate) async fn delete_own(
         .await
         .map_err(ServerError::from)?
         .rows_affected();
-        sqlx::query(
-            "INSERT INTO deleted_sends (space, mark, message, server_time)
-             SELECT space, sha256(int8send(channel) || send_id || coalesce(delete_tag, '')), id, server_time
-             FROM messages
-             WHERE space = $1 AND id = $2 AND deleted_hash IS NOT NULL AND send_id IS NOT NULL
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(space)
-        .bind(i(d.id))
-        .execute(&mut *conn)
-        .await
-        .map_err(ServerError::from)?;
+        mark_deleted(&mut *conn, space, &[i(d.id)])
+            .await
+            .map_err(ServerError::from)?;
         clear_deleted(&mut *conn, space, i(d.id))
             .await
             .map_err(ServerError::from)?;
     }
     Ok(gone)
+}
+
+/// Notes the send ids of messages `ids` of `space`, where they were deleted,
+/// so that one its sender's app sends again isn't stored again.
+pub(crate) async fn mark_deleted(
+    conn: &mut sqlx::PgConnection,
+    space: i64,
+    ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO deleted_sends (space, mark, message, server_time)
+         SELECT space, sha256(int8send(channel) || send_id || coalesce(delete_tag, '')), id, server_time
+         FROM messages
+         WHERE space = $1 AND id = ANY($2) AND deleted_hash IS NOT NULL AND send_id IS NOT NULL
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(space)
+    .bind(ids)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// What the row of `m` holds as its send id, which a unique index keeps to
@@ -377,11 +390,12 @@ fn not_yours() -> ApiError {
     )
 }
 
-/// Removes what is left of the messages their senders deleted in `space`:
-/// message `id`, or every one for 0. The envelope and files go, except
-/// while a report of the message is open, whose evidence they are; the row
-/// goes too, unless it roots a thread with replies. Closed reports of such
-/// a message go first: they would list it with nothing left to show.
+/// Removes what is left of the messages their senders deleted in `space`,
+/// or whose time is over: message `id`, or every one for 0. The envelope and
+/// files go, except while a report of the message is open, whose evidence
+/// they are; the row goes too, unless it roots a thread with replies. Closed
+/// reports of such a message go first: they would list it with nothing left
+/// to show.
 pub(crate) async fn clear_deleted(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -523,6 +537,7 @@ impl Delivery {
             timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
             timed_out_refused: Episodes::default(),
             deleted: tokio::sync::Notify::new(),
+            clock: Default::default(),
         }
     }
 
@@ -1496,6 +1511,10 @@ impl Delivery {
         {
             return Err(ApiError::malformed().into());
         }
+        let ordinary = !m.control && !m.pins && m.deletes.is_empty();
+        if ordinary && m.disappears_after.unwrap_or(0) > crate::expiry::LONGEST_SECONDS {
+            return Err(ApiError::malformed().into());
+        }
         let _gate = community.write_gate().await?;
         community.catch_up().await?;
         // A retry of a message stored before is answered before its tokens
@@ -1803,12 +1822,13 @@ impl Delivery {
             }
             gone.ids
         };
+        let ordinary = !m.control && !m.pins && m.deletes.is_empty();
         // From here on a conversation's message is stored and passed on
         // without its sender.
         let stored_device = if community.is_conversation()
             && !keeps_sender(
                 community.slowmode_on(m.channel).await,
-                !m.control && !m.pins && m.deletes.is_empty(),
+                ordinary,
                 &m.delete_tag,
             ) {
             &[]
@@ -1816,8 +1836,8 @@ impl Delivery {
             sender_device
         };
         let id: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes)
-             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12)
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at)
+             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
              RETURNING id",
         )
@@ -1833,6 +1853,11 @@ impl Delivery {
         .bind(m.pins)
         .bind((!m.delete_tag.is_empty()).then_some(m.delete_tag.as_slice()))
         .bind(stored_deletes(&m.deletes))
+        .bind(
+            m.disappears_after
+                .filter(|_| ordinary)
+                .and_then(|after| crate::expiry::expires_at(now, after)),
+        )
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;

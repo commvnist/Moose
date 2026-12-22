@@ -58,6 +58,7 @@ use moose_core::keys::{PublicKey, Purpose};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::App;
@@ -2746,7 +2747,21 @@ async fn store_messages(
             page.through
         )));
     }
+    let now = crate::gateway::now_seconds();
+    // Messages whose time was over before they came: only their places are
+    // kept, for the sweep here to clear like any.
+    let mut over: HashSet<u64> = HashSet::new();
     for m in &page.messages {
+        let ordinary = !m.control && !m.pins && m.deletes.is_empty();
+        let expires_at =
+            crate::expiry::expires_at(m.server_time, m.disappears_after).filter(|_| ordinary);
+        let mut envelope = m.envelope.as_slice();
+        let mut deleted_hash = (m.deleted_hash.len() == 32).then(|| m.deleted_hash.clone());
+        if app.delivery.clock.over(expires_at, now) {
+            over.insert(m.id);
+            deleted_hash.get_or_insert_with(|| Sha256::digest(envelope).to_vec());
+            envelope = &[];
+        }
         // A hub from before 0.10 names the senders of a conversation's
         // messages: they aren't kept here either.
         let nameless = copied.state.is_conversation()
@@ -2757,7 +2772,7 @@ async fn store_messages(
                     .channels
                     .get(&m.channel)
                     .is_some_and(|c| c.slowmode_seconds > 0),
-                !m.control && !m.pins && m.deletes.is_empty(),
+                ordinary,
                 &m.delete_tag,
             );
         let (sender_device, send_id) = if nameless {
@@ -2770,11 +2785,11 @@ async fn store_messages(
         // its sender: the first keeps it, and both are stored.
         let stored = sqlx::query(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
-                                   delete_tag, deletes, deleted_hash)
+                                   delete_tag, deletes, deleted_hash, expires_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
                      CASE WHEN $4 <> '' OR NOT EXISTS (SELECT 1 FROM messages
                                WHERE space = $1 AND sender_device = '' AND send_id = $9) THEN $9 END,
-                     $10, $11, $12, $13, $14)
+                     $10, $11, $12, $13, $14, $15)
              ON CONFLICT (space, id) DO NOTHING",
         )
         .bind(i(source.id))
@@ -2782,7 +2797,7 @@ async fn store_messages(
         .bind(i(m.channel))
         .bind(sender_device)
         .bind(i(m.epoch))
-        .bind(&m.envelope)
+        .bind(envelope)
         .bind(i(m.server_time))
         .bind(m.control)
         .bind((!m.send_id.is_empty()).then_some(send_id))
@@ -2790,7 +2805,8 @@ async fn store_messages(
         .bind(m.pins)
         .bind((m.delete_tag.len() == 32).then_some(&m.delete_tag))
         .bind(crate::delivery::stored_deletes(&m.deletes))
-        .bind((m.deleted_hash.len() == 32).then_some(&m.deleted_hash))
+        .bind(deleted_hash)
+        .bind(expires_at)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -2805,9 +2821,13 @@ async fn store_messages(
             .await
             .map_err(|e| Copying::Refused(format!("a deletion couldn't be copied: {e:?}")))?;
         }
-        held = copied.charge(held, max_bytes, m.envelope.len() as u64 * stored, stored)?;
+        held = copied.charge(held, max_bytes, envelope.len() as u64 * stored, stored)?;
     }
-    for blob in &page.blobs {
+    if !over.is_empty() {
+        let over: Vec<i64> = over.iter().map(|id| i(*id)).collect();
+        crate::delivery::mark_deleted(&mut tx, i(source.id), &over).await?;
+    }
+    for blob in page.blobs.iter().filter(|b| !over.contains(&b.message)) {
         let nameless;
         let blob = if copied.state.is_conversation() {
             nameless = pb::PeerBlob {

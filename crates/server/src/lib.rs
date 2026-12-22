@@ -16,6 +16,7 @@ pub mod db;
 pub mod delivery;
 pub mod device_lock;
 pub mod error;
+pub mod expiry;
 pub mod failover;
 pub mod gateway;
 pub mod health;
@@ -825,6 +826,9 @@ pub async fn serve(
             }
             if let Err(e) = reports::expire(&expiring.pool, gateway::now_seconds()).await {
                 tracing::warn!(error = %e, "expiring old reports failed; retrying in an hour");
+            }
+            if let Err(e) = expiry::sweep(&expiring, gateway::now_seconds()).await {
+                tracing::warn!(error = %e, "deleting messages that disappear failed; retrying in an hour");
             }
             if let Err(e) = expiring.delivery.expire(&expiring.community).await {
                 tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");

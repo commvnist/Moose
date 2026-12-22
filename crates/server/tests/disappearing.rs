@@ -1,0 +1,198 @@
+//! Messages that disappear: how long the server keeps its copy of each, as
+//! its sender says, against a real PostgreSQL (MOOSE_TEST_DATABASE_URL, as
+//! for the gateway tests).
+
+mod common;
+
+use common::*;
+use moose_server::expiry;
+use moose_server::gateway::now_seconds;
+
+const DAY: u32 = 86_400;
+
+/// Alice's client in the community she founded, or in a conversation of
+/// hers, with a channel of it and that channel's epoch.
+async fn chat(conversation: bool) -> (TestServer, Person, Client, u64, u64) {
+    let (server, alice, mut a) = founded().await;
+    if conversation {
+        found(&server, &alice, &mut a).await;
+    }
+    let create = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "chat".into(),
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, create).await;
+    let channel = a.submit(entry).await.unwrap().sequence;
+    let epoch = start_group(&mut a, &alice, channel).await;
+    (server, alice, a, channel, epoch)
+}
+
+async fn found(server: &TestServer, alice: &Person, a: &mut Client) {
+    make_home_account(server, alice, "alice").await;
+    let space = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    assert!(a.open_space(space).await.unwrap().message_timer);
+    a.submit(found_conversation(alice, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+}
+
+async fn sent(client: &mut Client, m: &pb::SendMessage) -> Result<pb::MessageAccepted, pb::Error> {
+    match client.request(Request::SendMessage(m.clone())).await? {
+        Reply::MessageAccepted(accepted) => Ok(accepted),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+/// What is stored under `id`: its envelope, whether it is marked deleted,
+/// and when it goes.
+async fn stored(server: &TestServer, id: u64) -> Option<(Vec<u8>, bool, Option<i64>)> {
+    sqlx::query_as(
+        "SELECT envelope, deleted_hash IS NOT NULL, expires_at FROM messages WHERE id = $1",
+    )
+    .bind(id as i64)
+    .fetch_optional(&server.pool)
+    .await
+    .unwrap()
+}
+
+/// The channel's messages as a device reads them, oldest first.
+async fn read(client: &mut Client, channel: u64, deleted_roots: bool) -> Vec<(u64, Vec<u8>)> {
+    let history = Request::GetHistory(pb::GetHistory {
+        channel,
+        deleted_roots,
+        ..Default::default()
+    });
+    let Reply::Messages(page) = client.request(history).await.unwrap() else {
+        panic!("no history")
+    };
+    let mut read: Vec<_> = page
+        .messages
+        .into_iter()
+        .map(|m| (m.id, m.envelope))
+        .collect();
+    read.sort();
+    read
+}
+
+#[tokio::test]
+async fn messages_go_from_the_server_when_their_time_is_over_and_no_others() {
+    let (server, _, mut a, channel, epoch) = chat(false).await;
+    let of = |n: u8, disappears_after| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 32],
+        send_id: vec![n; 16],
+        delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
+        disappears_after,
+        ..Default::default()
+    };
+    let upload = pb::CreateUpload {
+        channel,
+        size: 4,
+        read_hash: vec![1; 32],
+        payment: None,
+    };
+    let Reply::UploadReady(ready) = a.request(Request::CreateUpload(upload)).await.unwrap() else {
+        panic!("no upload")
+    };
+    sqlx::query("UPDATE blobs SET complete = true")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    let with_file = pb::SendMessage {
+        attachments: vec![ready.blob],
+        ..of(1, Some(DAY))
+    };
+    let timed = sent(&mut a, &with_file).await.unwrap();
+    let root = sent(&mut a, &of(2, Some(DAY))).await.unwrap().id;
+    let plain = sent(&mut a, &of(3, Some(0))).await.unwrap().id;
+    // An app from before 0.10 states nothing.
+    let older = sent(&mut a, &of(4, None)).await.unwrap().id;
+    // What is left of a message, for an edit of it.
+    let edit = sent(&mut a, &of(5, Some(1))).await.unwrap();
+    let keys = pb::SendMessage {
+        control: true,
+        ..of(6, Some(DAY))
+    };
+    let keys = sent(&mut a, &keys).await.unwrap().id;
+    let reply = pb::SendMessage {
+        thread: root,
+        ..of(7, Some(0))
+    };
+    let reply = sent(&mut a, &reply).await.unwrap().id;
+    let too_long = of(8, Some(expiry::LONGEST_SECONDS + 1));
+    let refused = sent(&mut a, &too_long).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Malformed);
+
+    // At the first full hour that isn't too early.
+    for (m, after) in [(&timed, DAY), (&edit, 1)] {
+        let at = stored(&server, m.id).await.unwrap().2.unwrap() as u64;
+        let exact = m.server_time + u64::from(after);
+        assert!(at.is_multiple_of(3600) && (exact..exact + 3600).contains(&at));
+    }
+    for id in [plain, older, keys, reply] {
+        assert_eq!(stored(&server, id).await.unwrap().2, None);
+    }
+
+    // Not a second before.
+    let before = read(&mut a, channel, false).await;
+    expiry::sweep(&server.app, now_seconds()).await.unwrap();
+    assert_eq!(read(&mut a, channel, false).await, before);
+
+    sqlx::query("UPDATE messages SET expires_at = $1 WHERE expires_at IS NOT NULL")
+        .bind(now_seconds() as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    expiry::sweep(&server.app, now_seconds()).await.unwrap();
+    assert_eq!(stored(&server, timed.id).await, None);
+    assert_eq!(stored(&server, edit.id).await, None);
+    let left = [plain, older, keys].map(|id| {
+        before
+            .iter()
+            .find(|(b, _)| *b == id)
+            .expect("read before")
+            .clone()
+    });
+    assert_eq!(read(&mut a, channel, false).await, left);
+    // The root's place stays for the reply, with nothing it said.
+    assert!(
+        read(&mut a, channel, true)
+            .await
+            .contains(&(root, Vec::new()))
+    );
+    assert_eq!(stored(&server, root).await.unwrap().0, Vec::<u8>::new());
+    let file: Option<i64> = sqlx::query_scalar("SELECT message FROM blobs")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(file, None, "its file is left to be deleted");
+
+    // An app that missed the answer sends it again: it isn't stored again.
+    let again = sent(&mut a, &of(1, Some(DAY))).await.unwrap();
+    assert_eq!((again.id, again.deleted), (timed.id, vec![timed.id]));
+    assert_eq!(read(&mut a, channel, false).await, left);
+}
+
+/// Set ahead by mistake, the clock deletes nothing for an hour, in which its
+/// owner can put it right.
+#[tokio::test]
+async fn a_clock_that_jumps_ahead_deletes_nothing_at_first() {
+    let (server, _, mut a, channel, epoch) = chat(true).await;
+    let text = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        disappears_after: Some(DAY),
+        ..Default::default()
+    };
+    let id = sent(&mut a, &text).await.unwrap().id;
+    sent(&mut a, &text).await.unwrap();
+    let ahead = now_seconds() + 2 * u64::from(DAY);
+    expiry::sweep(&server.app, ahead).await.unwrap();
+    assert!(!stored(&server, id).await.unwrap().1, "deleted by it");
+    expiry::sweep(&server.app, ahead).await.unwrap();
+    assert_eq!(stored(&server, id).await, None);
+}
