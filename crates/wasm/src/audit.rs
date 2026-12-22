@@ -7,13 +7,12 @@
 //! entries are only decoded here.
 
 use crate::manage::{bot_of_card, key_change};
-use moose_core::community::{EVERYONE, invite_named};
+use moose_core::community::{EVERYONE, decode_entry, invite_named};
 use moose_core::keys::PublicKey;
 use moose_core::names::{Field, NamesKey, show};
 use moose_core::permissions::Permissions;
-use moose_proto::Message as _;
 use moose_proto::v1::community_entry::Change;
-use moose_proto::v1::{self as pb, CommunityEntry, Signed, set_overwrite};
+use moose_proto::v1::{self as pb, Signed, set_overwrite};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -157,7 +156,7 @@ pub fn read(
     let mut found: VecDeque<Value> = VecDeque::new();
     let mut more = false;
     for signed in log {
-        let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
+        let Some(entry) = decode_entry(&signed.body) else {
             continue;
         };
         let Some(change) = entry.change else { continue };
@@ -737,6 +736,8 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moose_proto::Message as _;
+    use moose_proto::v1::CommunityEntry;
 
     const ANA: [u8; 32] = [1; 32];
     const BEN: [u8; 32] = [2; 32];

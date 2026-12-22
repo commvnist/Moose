@@ -2204,7 +2204,7 @@ impl Engine {
             .as_ref()?
             .hub_moved_at
             .and_then(|sequence| self.log.get(usize::try_from(sequence).ok()?))
-            .and_then(|signed| pb::CommunityEntry::decode(signed.body.as_slice()).ok())
+            .and_then(decode_entry)
             .map(|entry| entry.created_at);
         Some(then(&moose_core::placement::Placement {
             hub: &hub,
@@ -8867,7 +8867,7 @@ fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
     if entry.body.len() > moose_core::community::MAX_ENTRY_BYTES {
         return None;
     }
-    pb::CommunityEntry::decode(entry.body.as_slice()).ok()
+    moose_core::community::decode_entry(&entry.body)
 }
 
 #[cfg(test)]

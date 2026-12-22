@@ -3,6 +3,7 @@ use crate::address::Address;
 use crate::identity::{
     DocumentContent, RecoveryKey, sign_document, sign_recovery_change, sign_rotation,
 };
+use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
 struct Person {
     key: SigningKey,
@@ -4731,5 +4732,101 @@ fn measure_hidden_channels_with_10_000_members() {
             slowest = slowest.max(begun.elapsed());
         }
         println!("{what}: {slowest:?} at most, {result:?}");
+    }
+}
+
+/// Raw fields put after an entry's own, as their bytes on the wire.
+fn with_fields(entry: &CommunityEntry, author: &SigningKey, fields: &[u8]) -> Signed {
+    let mut body = entry.encode_to_vec();
+    body.extend_from_slice(fields);
+    author.sign(Purpose::CommunityEntry, body)
+}
+
+fn field(number: u32, wire: WireType, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_key(number, wire, &mut out);
+    if wire == WireType::LengthDelimited {
+        encode_varint(value.len() as u64, &mut out);
+    }
+    out.extend_from_slice(value);
+    if wire == WireType::StartGroup {
+        encode_key(number, WireType::EndGroup, &mut out);
+    }
+    out
+}
+
+/// Releases from before a field skip whatever it holds.
+#[test]
+fn a_later_field_that_does_not_decode_counts_as_absent_in_replay_and_is_refused_when_made() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let named = PbChange::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    let settings = pb::SetCommunity {
+        retention_days: Some(7),
+        ..Default::default()
+    };
+    let nicknamed = open_entry(&log.next(&bob.key, named)).unwrap().0;
+    let set = PbChange::SetCommunity(settings.clone());
+    let set = open_entry(&log.next(&owner.key, set)).unwrap().0;
+    let within = |fields: &[u8]| field(11, WireType::LengthDelimited, fields);
+
+    let mut group = field(5, WireType::Varint, &[1]);
+    group.extend(field(6, WireType::StartGroup, &[]));
+    let mut cases: Vec<(&str, Signed, Signed)> = Vec::new();
+    let mut add = |what, entry: &CommunityEntry, author, bad: &dyn Fn(u32) -> Vec<u8>, number| {
+        let known = with_fields(entry, author, &bad(number));
+        let skipped = with_fields(entry, author, &bad(1000));
+        cases.push((what, known, skipped));
+    };
+    let own: [(&str, WireType, &[u8]); 6] = [
+        ("a number", WireType::Varint, &[7]),
+        ("8 bytes", WireType::SixtyFourBit, &[1; 8]),
+        ("4 bytes", WireType::ThirtyTwoBit, &[1; 4]),
+        ("a group", WireType::StartGroup, &group),
+        ("no message", WireType::LengthDelimited, &[0xff; 5]),
+        ("a wrong type inside", WireType::LengthDelimited, &[0x08, 1]),
+    ];
+    for (what, wire, value) in own {
+        add(what, &nicknamed, &bob.key, &|n| field(n, wire, value), 90);
+    }
+    let inner: [(&str, WireType, &[u8]); 3] = [
+        ("a timer of bytes", WireType::LengthDelimited, &[1, 2]),
+        ("a timer of 4 bytes", WireType::ThirtyTwoBit, &[1; 4]),
+        ("a timer that is a group", WireType::StartGroup, &group),
+    ];
+    for (what, wire, value) in inner {
+        let timer = |n| within(&field(n, wire, value));
+        add(what, &set, &owner.key, &timer, 24);
+    }
+    for (what, known, skipped) in cases {
+        let refused = Err(EntryError::Malformed);
+        assert_eq!(log.state.check_new(&known), refused, "{what}");
+        assert_eq!(log.state.check_new(&skipped), Ok(()), "{what}");
+        let mut states = [known, skipped].map(|entry| {
+            let mut entries = log.entries.clone();
+            entries.push(entry);
+            Community::replay(&entries).expect(what)
+        });
+        states[1].head_hash = states[0].head_hash;
+        let [read, before] = states;
+        assert_eq!(format!("{read:?}"), format!("{before:?}"), "{what}");
+        assert_eq!(read.head_sequence, log.state.head_sequence + 1);
+    }
+
+    // What no release can read stays refused by all.
+    let mut other_end = field(90, WireType::StartGroup, &[]);
+    other_end.truncate(2);
+    encode_key(91, WireType::EndGroup, &mut other_end);
+    let mut cut = field(90, WireType::LengthDelimited, &[1; 9]);
+    cut.pop();
+    for broken in [other_end, cut, vec![0xff; 3]] {
+        let entry = with_fields(&nicknamed, &bob.key, &broken);
+        let refused = log.state.clone().apply(&entry);
+        assert_eq!(refused.unwrap_err(), EntryError::Malformed);
     }
 }

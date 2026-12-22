@@ -500,8 +500,7 @@ pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryE
     if signed.body.len() > MAX_ENTRY_BYTES {
         return Err(EntryError::TooLarge);
     }
-    let entry =
-        CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
+    let entry = decode_entry(&signed.body).ok_or(EntryError::Malformed)?;
     let author = key(&entry.author)?;
     author
         .verify(Purpose::CommunityEntry, signed)
@@ -510,6 +509,13 @@ pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryE
             _ => EntryError::BadSignature,
         })?;
     Ok((entry, author))
+}
+
+/// The entry `body` holds. A field that releases before it skip and that
+/// doesn't decode counts as absent, as it does for them, so that every
+/// release replays the log alike.
+pub fn decode_entry(body: &[u8]) -> Option<CommunityEntry> {
+    later_fields::decode(body)
 }
 
 /// Builds and signs an entry.
@@ -956,6 +962,8 @@ impl Community {
     /// version agrees on which entries stand, whichever version stored
     /// them. Everything else about the entry is [`Community::apply`]'s.
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
+        // Every field, those too that replay would pass over.
+        CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
         let (entry, author) = open_entry(signed)?;
         match &entry.change {
             Some(PbChange::SetCommunity(c)) => {
@@ -3292,6 +3300,7 @@ pub struct ReplayBenchmark {
 }
 
 mod hidden;
+mod later_fields;
 mod lengths;
 pub use lengths::check_lengths;
 
