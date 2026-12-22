@@ -79,6 +79,11 @@ function microphoneOptions(): AudioCaptureOptions {
     autoGainControl: true,
     noiseSuppression: standard,
     voiceIsolation: standard,
+    // An audio interface with a microphone on one of its two inputs is a
+    // stereo device silent on one side, and Firefox captures it so. Of a
+    // track with two channels LiveKit makes a stereo one, whatever
+    // forceStereo says, and others would hear the voice in one ear.
+    channelCount: 1,
     // A device id alone is a preference: a microphone since unplugged
     // falls back to the system's default.
     ...(microphone ? { deviceId: microphone } : {}),

@@ -67,7 +67,7 @@ const worker = `
 /// and while `lk.again` is set it changes the microphone only once that is
 /// over, as LiveKit does while it gets its connection back.
 const livekit = `
-  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, joins: 0, there: [] });
+  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [] });
   export const RoomEvent = new Proxy({}, { get: (_, name) => name });
   export const Track = { Source: { Microphone: "microphone", Camera: "camera", ScreenShare: "screen_share", ScreenShareAudio: "screen_share_audio" }, Kind: { Audio: "audio", Video: "video" } };
   export const DisconnectReason = { CLIENT_INITIATED: 1, 1: "CLIENT_INITIATED", SIGNAL_CLOSE: 9, 9: "SIGNAL_CLOSE" };
@@ -75,7 +75,8 @@ const livekit = `
   export class VideoPreset {}
   export class BaseKeyProvider { onSetEncryptionKey() {} }
   export const createKeyMaterialFromBuffer = async (bytes) => bytes;
-  export async function createLocalAudioTrack() {
+  export async function createLocalAudioTrack(options) {
+    lk.asked = options;
     const track = new AudioContext().createMediaStreamDestination().stream.getAudioTracks()[0];
     const microphone = {
       mediaStreamTrack: track, isMuted: false, stop() { track.stop(); }, getProcessor() {}, async getSenderStats() {}, async stopProcessor() {},
@@ -246,6 +247,12 @@ test("mute and deafen hold from the press on, whatever the connection does", asy
   await page.clock.runFor(1_000);
   await expect(mute).toHaveAttribute("aria-pressed", "true");
   expect(await heard(app), "still muted once joined again").toBe(false);
+});
+
+test("a voice is captured in mono, so a microphone on one side of a stereo device is heard in both ears", async ({ page }) => {
+  const app = await open(page);
+  await ringing(app);
+  expect(await app.lk((lk) => lk.asked)).toMatchObject({ echoCancellation: true, channelCount: 1 });
 });
 
 test("a caller waits for someone who answers at the last moment, and no longer for no one", async ({ page }) => {

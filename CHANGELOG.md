@@ -8,6 +8,14 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A voice is no longer heard in one ear only.** With a microphone on one
+  input of an audio interface, such as a Focusrite Scarlett, someone calling
+  from Firefox or a browser built on it was heard on that input's side
+  alone. The microphone is now captured in mono. Who speaks needs the new
+  version, not who listens.
+
 ## [0.9.1] - 2026-12-22
 
 ### Fixed
