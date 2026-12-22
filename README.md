@@ -292,10 +292,17 @@ interrupted test left.
   woken by one, and an open app still shows a mention that an older or
   changed app sent so. An edit goes as a plain text does, whatever it
   names, and its mentions notify nobody. The server is also told the
-  sender of a message with files, of any text in a channel with slow
-  mode, and of every message in direct and group conversations. By the
-  time and the network address, whoever runs a server can often tell the
-  sender of the others too.
+  sender of a message with files and of any text in a channel with slow
+  mode. By the time and the network address, whoever runs a server can
+  often tell the sender of the others too.
+
+  In direct and group conversations the server sees who sends each
+  message as it arrives, and uses that to check that they may. It doesn't
+  keep it: the stored message, the copies other servers hold and new
+  backups don't say who wrote it. Someone who controls the server while
+  you write can still see it, and so can a server running a version
+  before 0.10. A channel in slow mode is the exception, and so is a
+  message from an app older than 0.7: there the sender is kept with it.
 
 The design and its threat model are in
 [docs/design/0001-architecture-services-and-ux.md](docs/design/0001-architecture-services-and-ux.md),
