@@ -560,6 +560,38 @@ async fn a_message_stored_out_of_id_order_is_copied() {
     assert_eq!(ids(messages(b, id).await), [low, high]);
 }
 
+/// Where every message of a conversation is gone, a server that gave out
+/// fewer ids than the old hub goes on from there all the same: a device
+/// takes a message with a lower id for one it read.
+#[tokio::test]
+async fn ids_go_on_where_a_conversation_moves_with_no_message_left() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a).await;
+    stored_traffic(a, chat.space, 5_000, 7).await;
+    sqlx::query("UPDATE messages SET expires_at = 1 WHERE space = $1")
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let now = moose_server::gateway::now_seconds();
+    moose_server::expiry::sweep(&a.app, now).await.unwrap();
+    let left = messages(a, chat.space).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].0, left[0].4.len()), (5_002, 0));
+
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
+    chat.at_a_bob.submit(moved).await.unwrap();
+    open_once_landed(&mut at_b_bob, id).await;
+    let next: i64 = sqlx::query_scalar("SELECT nextval('messages_id_seq')")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert!(next > 5_002, "{next}");
+}
+
 /// A copy stops at this server's bounds, and asking again is answered
 /// with why rather than copied again.
 #[tokio::test]

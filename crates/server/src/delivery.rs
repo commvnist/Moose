@@ -143,6 +143,7 @@ fn not_found(what: &str) -> ApiError {
 
 /// Deletes message `id` of `channel` in `space`, and the replies in the
 /// thread it roots: what a DeleteMessage entry deletes, live or replayed.
+/// The space's newest message stays, emptied, as [`clear_deleted`] has it.
 pub(crate) async fn delete_message(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -159,12 +160,23 @@ pub(crate) async fn delete_message(
         .execute(&mut *conn)
         .await?;
     sqlx::query(
-        "WITH gone AS (
+        "WITH newest AS (SELECT max(id) AS id FROM messages WHERE space = $1),
+         kept AS (
+             UPDATE messages SET deleted_hash = coalesce(deleted_hash, sha256(envelope)), envelope = ''
+             WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
+               AND id = (SELECT id FROM newest)
+             RETURNING id, send_id, delete_tag, server_time),
+         files AS (
+             UPDATE blobs SET message = NULL WHERE space = $1 AND message = (SELECT id FROM kept)),
+         reported AS (
+             DELETE FROM reports WHERE space = $1 AND message = (SELECT id FROM kept)),
+         gone AS (
              DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
+               AND id <> (SELECT id FROM newest)
              RETURNING id, send_id, delete_tag, server_time)
          INSERT INTO deleted_sends (space, mark, message, server_time)
          SELECT $1, sha256(int8send($2) || send_id || coalesce(delete_tag, '')), id, server_time
-         FROM gone WHERE send_id IS NOT NULL
+         FROM (SELECT * FROM gone UNION ALL SELECT * FROM kept) WHERE send_id IS NOT NULL
          ON CONFLICT DO NOTHING",
     )
     .bind(space)
@@ -393,9 +405,10 @@ fn not_yours() -> ApiError {
 /// Removes what is left of the messages their senders deleted in `space`,
 /// or whose time is over: message `id`, or every one for 0. The envelope and
 /// files go, except while a report of the message is open, whose evidence
-/// they are; the row goes too, unless it roots a thread with replies. Closed
-/// reports of such a message go first: they would list it with nothing left
-/// to show.
+/// they are; the row goes too, unless it roots a thread with replies, or is
+/// the space's newest: wherever the space moves, ids go on from there, and
+/// none is given twice. Closed reports of such a message go first: they
+/// would list it with nothing left to show.
 pub(crate) async fn clear_deleted(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -408,6 +421,7 @@ pub(crate) async fn clear_deleted(
         "DELETE FROM messages m
          WHERE m.space = $1 AND ($2 = 0 OR m.id = $2) AND m.deleted_hash IS NOT NULL
            AND NOT HELD
+           AND m.id <> (SELECT max(id) FROM messages WHERE space = $1)
            AND NOT EXISTS (SELECT 1 FROM messages t WHERE t.space = m.space AND t.channel = m.channel
                            AND t.thread = m.id AND t.thread <> 0
                            AND t.deletes IS NULL AND t.deleted_hash IS NULL)",
@@ -1869,6 +1883,12 @@ impl Delivery {
                 .await?
                 .ok_or_else(|| ServerError::Corrupt("a repeated message vanished".into()).into());
         };
+        // Was it the newest until now, it stayed.
+        if let Some(newest) = deleted.iter().max() {
+            clear_deleted(&mut tx, sp(community), i(*newest))
+                .await
+                .map_err(ServerError::from)?;
+        }
         if !files.is_empty() {
             crate::media::Media::attach(
                 &mut tx,

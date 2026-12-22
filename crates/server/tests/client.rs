@@ -10989,11 +10989,14 @@ async fn a_text_an_older_app_posted_sealed_and_deleted_since_stays_deleted_after
     assert_eq!(stored_as(&server, id).await, 0, "back after its deletion");
 }
 
+/// How many texts are stored under `send_id`: the newest of a space stays
+/// emptied when a moderator deletes it.
 async fn stored_as(server: &TestServer, send_id: [u8; 16]) -> i64 {
     // A sealed one is stored under a hash of it and its deletion tag.
     let sealed = "sha256('moose.v1 sealed-send-id'::bytea || $1 || coalesce(delete_tag, ''))";
-    let count =
-        format!("SELECT count(*) FROM messages WHERE send_id IN ($1, substring({sealed} FOR 16))");
+    let count = format!(
+        "SELECT count(*) FROM messages WHERE envelope <> '' AND send_id IN ($1, substring({sealed} FOR 16))"
+    );
     sqlx::query_scalar(sqlx::AssertSqlSafe(count))
         .bind(send_id.as_slice())
         .fetch_one(&server.pool)
@@ -11949,10 +11952,11 @@ async fn a_text_deleted_after_the_app_closed_is_not_sent_again() {
     let mut bob_peer = Peer::connect_engine(&server, engine, Double::default()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
     alongside(&mut owner_peer, bob_peer.send(general, "after")).await;
-    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control")
-        .fetch_one(&server.pool)
-        .await
-        .unwrap();
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control AND envelope <> ''")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
     assert_eq!(stored, 2, "before and after");
 }
 
@@ -12368,7 +12372,7 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
     let others = alongside(&mut laptop, phone.ready(general));
     alongside(&mut owner_peer, others).await;
     let texts = async || -> i64 {
-        sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control AND deletes IS NULL")
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control AND deletes IS NULL AND envelope <> ''")
             .fetch_one(&server.pool)
             .await
             .unwrap()

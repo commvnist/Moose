@@ -3993,12 +3993,13 @@ async fn a_reply_stored_while_its_root_is_deleted_is_deleted_with_it() {
         }),
     );
     tokio::join!(delete, store_reply);
-    let left: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 OR thread = $1")
-            .bind(root as i64)
-            .fetch_one(&server.pool)
-            .await
-            .unwrap();
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE (id = $1 OR thread = $1) AND envelope <> ''",
+    )
+    .bind(root as i64)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
     assert_eq!(left, 0);
 }
 

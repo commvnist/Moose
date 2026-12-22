@@ -196,3 +196,60 @@ async fn a_clock_that_jumps_ahead_deletes_nothing_at_first() {
     expiry::sweep(&server.app, ahead).await.unwrap();
     assert_eq!(stored(&server, id).await, None);
 }
+
+/// The newest message's row stays, emptied, until there is a newer one, also
+/// where a moderator deletes it, so that its id is never given again.
+#[tokio::test]
+async fn the_newest_message_keeps_its_place_when_it_is_deleted() {
+    for by_moderator in [true, false] {
+        let (server, alice, mut a, channel, epoch) = chat(true).await;
+        let text = |n: u8| pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![n; 32],
+            send_id: vec![n; 16],
+            delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
+            disappears_after: Some(DAY),
+            ..Default::default()
+        };
+        let first = sent(&mut a, &text(1)).await.unwrap().id;
+        let newest = sent(&mut a, &text(2)).await.unwrap().id;
+        if by_moderator {
+            for id in [first, newest] {
+                let delete = Change::DeleteMessage(pb::DeleteMessage {
+                    channel,
+                    message_id: id.to_be_bytes().to_vec(),
+                });
+                let entry = a.entry(&alice.identity, delete).await;
+                a.submit(entry).await.unwrap();
+            }
+        } else {
+            sqlx::query("UPDATE messages SET expires_at = 1")
+                .execute(&server.pool)
+                .await
+                .unwrap();
+            expiry::sweep(&server.app, now_seconds()).await.unwrap();
+        }
+        assert_eq!(stored(&server, first).await, None);
+        let (envelope, deleted, _) = stored(&server, newest).await.unwrap();
+        assert!(envelope.is_empty() && deleted, "{by_moderator}");
+        assert_eq!(read(&mut a, channel, true).await, []);
+        let again = sent(&mut a, &text(2)).await.unwrap();
+        assert_eq!(again.deleted, [newest]);
+
+        // One its sender deletes goes at once: the deletion is newer.
+        let own = sent(&mut a, &text(3)).await.unwrap().id;
+        let deletion = pb::SendMessage {
+            deletes: vec![pb::Deletion {
+                id: own,
+                secret: vec![3; 32],
+            }],
+            ..text(4)
+        };
+        sent(&mut a, &deletion).await.unwrap();
+        assert_eq!(stored(&server, own).await, None);
+        let service = server.app.spaces.get(a.space).await.unwrap().unwrap();
+        server.app.delivery.expire(&service).await.unwrap();
+        assert_eq!(stored(&server, newest).await, None);
+    }
+}
