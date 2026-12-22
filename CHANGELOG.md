@@ -35,6 +35,8 @@ by hand.
   image you built stops its update and says so.
 - `MOOSE_RELEASE` names another place to take a release from, such as a
   folder on a machine that can't download.
+- Whoever makes a release needs wine and the Android key too
+  ([docs/releases.md](docs/releases.md#making-a-release-maintainers)).
 
 ### Added
 
@@ -49,6 +51,10 @@ by hand.
   to it:** Android makes you uninstall the old app first, and that deletes
   its data, your keys and the messages kept on the phone included
   ([android/README.md](android/README.md#install-and-update)).
+- **The desktop app to download.** Releases have it for Windows and Linux.
+  Windows warns that the maker is unknown, as the installer has no
+  certificate; [docs/releases.md](docs/releases.md#checking-an-app-you-downloaded)
+  says how to check it. For macOS, build it from source.
 
 ### Fixed
 

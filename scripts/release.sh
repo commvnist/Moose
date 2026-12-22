@@ -7,15 +7,16 @@
 # key is the private half of an SSH key listed in deploy/release-signers
 # (default ~/.ssh/moose-release). Needs git, docker with buildx,
 # ssh-keygen, and what scripts/check.sh needs: every check passes here, on
-# the commit released, before anything is signed. The files go to
+# the commit released, before anything is signed; and what
+# scripts/release-apps.sh needs. The files go to
 # dist/release/<version>/:
-#   what scripts/release-build.sh builds
+#   what scripts/release-build.sh and scripts/release-apps.sh build
 #   RELEASE                the version, commit and date, and each file's size
 #   SHA256SUMS             the SHA-256 of each file above
 #   SHA256SUMS.sig         SHA256SUMS signed with the release key
 # docs/releases.md says what each is. Anyone can check them with
-# scripts/verify-release.sh, and rebuild them to the same bytes with its
-# --rebuild.
+# scripts/verify-release.sh, and rebuild all but the apps to the same bytes
+# with its --rebuild.
 set -eu
 version="${1:?usage: scripts/release.sh <version, e.g. v0.4.0> [key]}"
 key="${2:-$HOME/.ssh/moose-release}"
@@ -40,6 +41,15 @@ keys() { grep '^releases@moose ' "$1"; }
     echo "deploy/install.sh and deploy/release-signers list different keys." >&2
     exit 1
 }
+# What scripts/release-apps.sh needs beyond the checks, looked at here
+# rather than after them. Nothing else is given the Android key.
+android_key="${MOOSE_ANDROID_KEY:-}"
+android_password="${MOOSE_ANDROID_KEY_PASSWORD:-}"
+unset MOOSE_ANDROID_KEY MOOSE_ANDROID_KEY_PASSWORD
+release_apps() {
+    MOOSE_ANDROID_KEY="$android_key" MOOSE_ANDROID_KEY_PASSWORD="$android_password" sh scripts/release-apps.sh "$@"
+}
+release_apps --check
 # Files git doesn't know count too: the checks would see them.
 same_as_commit() {
     [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$commit" ] || {
@@ -60,6 +70,14 @@ says() { # says <file> <the version in it>
 says Cargo.toml "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 for f in desktop/package.json sdk/bot/package.json; do says "$f" "$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$f")"; done
 says android/native/app/build.gradle "$(sed -n 's/^ *versionName "\(.*\)"$/\1/p' android/native/app/build.gradle)"
+# Android goes by the versionCode, not the version, and refuses a lower one.
+code_at() { git show "$1:android/native/app/build.gradle" | sed -n 's/^ *versionCode \([0-9]*\)$/\1/p'; }
+git fetch -q --tags origin
+previous="$({ git tag --list 'v[0-9]*'; echo "$version"; } | sort -uV | awk -v v="$version" '$0 == v { exit } { p = $0 } END { print p }')"
+[ -z "$previous" ] || [ "$(code_at "$commit")" -gt "$(code_at "$previous")" ] || {
+    echo "android/native/app/build.gradle needs a versionCode above $previous's, $(code_at "$previous")." >&2
+    exit 1
+}
 date="$(sed -n "s/^## \[$(printf '%s' "${version#v}" | sed 's/\./\\./g')\] - \([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\)\$/\1/p" CHANGELOG.md)"
 [ -n "$date" ] || {
     echo "CHANGELOG.md has no section with a date for ${version#v}." >&2
@@ -79,6 +97,7 @@ docker load -q -i "$out/moose-image-linux-amd64.tar.gz"
 said="$(docker run --rm --network none "$image" version)" || said="nothing: it doesn't start"
 docker rmi "$image" >/dev/null || :
 [ "$said" = "moosed ${version#v}" ] || { echo "The image $image should say it is moosed ${version#v}, and says $said." >&2; exit 1; }
+release_apps "$commit" "$out"
 # Whatever is in the folder by now is part of the release.
 (
     cd "$out"

@@ -61,6 +61,10 @@ keys and the messages kept on the phone.** So before you uninstall it:
    Settings › Account. You sign in again with the password; messages that no
    other device keeps are gone.
 
+An app that closes as soon as it opens, as builds of 0.8.1 do, can't link a
+device or show the recovery key any more: you need your password, or another
+device that is still signed in.
+
 Then uninstall the old app, install the release, sign in, and remove the
 phone's old entry under Settings › Devices.
 
@@ -98,7 +102,9 @@ keytool -genkeypair -keystore moose-android.p12 -storetype PKCS12 -alias moose \
   -keyalg RSA -keysize 4096 -validity 18250 -dname "CN=Moose"
 ```
 
-`keytool` comes with Java. It asks for a password, which protects the file:
+`keytool` comes with Java. On a machine with Docker and no Java, put
+`docker run --rm -it -v "$PWD:/key" -w /key eclipse-temurin:21-jdk` before
+`keytool`, here and below. It asks for a password, which protects the file:
 use a long, random one. Keep a copy of the file and of the password offline,
 apart from each other, and check that the copy opens (this shows the key's
 SHA-256 fingerprint, which is no secret):
@@ -131,5 +137,5 @@ To make a release build of your own, make a key of your own with the command
 above, and set `MOOSE_ANDROID_OWN_KEY=1` beside the two variables. It doesn't
 install over a release, nor a release over it ("Install and update").
 
-Raise `versionCode` in `native/app/build.gradle` with every release: Android
-refuses to go back to a lower one.
+Raise `versionCode` in `native/app/build.gradle` with every release, which
+`scripts/release.sh` checks: Android refuses to go back to a lower one.

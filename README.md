@@ -138,8 +138,8 @@ is wrong, and every setting.
   [android/README.md](android/README.md).
 
 The desktop and Android apps sign in with a password; passkeys are web
-only for now. Neither is published yet: build them from source as their
-READMEs describe.
+only for now. Releases from 0.9 on have both, except for macOS; their READMEs
+say how to install them, and how to build them from source.
 
 ## Build and test from source
 
