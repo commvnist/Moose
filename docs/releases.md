@@ -20,6 +20,7 @@ release of that tag and made by `scripts/release.sh`:
 | `SHA256SUMS.sig` | `SHA256SUMS` signed with the release key |
 | `moose-image-linux-amd64.tar.gz` | the server image, for `docker load`: what a server downloads |
 | `install.sh`, `compose.yaml`, `Caddyfile`, `livekit.yaml`, `after-restore.sql` | what installs a server and runs it, from `deploy/` |
+| `moose-age.tar.gz` | [age](https://age-encryption.org) 1.4.0, which encrypts backups and opens them, as it is in the image ([below](#the-copy-of-age)) |
 | `moosed-linux-amd64` | the server alone, as it is in the image |
 | `moose-web.tar.gz` | the web app alone, as it is in the image |
 | `moose-windows-x64.exe` | the desktop app's installer for Windows |
@@ -152,6 +153,31 @@ docker cp "$id:/usr/share/moose/web/." web-image
 docker rm "$id"
 diff -r web-release web-image && echo "The same web app."
 ```
+
+## The copy of age
+
+`moose-age.tar.gz` holds the two programs `age` and `age-keygen` and their
+licence (BSD-3-Clause), byte for byte as in the archive their maker published.
+`deploy/Dockerfile` takes that archive by its SHA-256. The one for 1.4.0 was
+checked on 22 December 2026, for amd64 and arm64: the hashes are those its
+release page gives, and its [Sigsum](https://www.sigsum.org) proofs are valid,
+so its maker signed these files and that is on public record. To check again,
+with Go installed:
+
+```sh
+u=https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz
+curl -fLO "$u" && curl -fLO "$u.proof"
+printf '%s\n' \
+  'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM1WpnEswJLPzvXJDiswowy48U+G+G1kmgwUE2eaRHZG' \
+  'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAz2WM5CyPLqiNjk7CLl4roDXwKhQ0QExXLebukZEZFS' > age-keys
+go run sigsum.org/sigsum-go/cmd/sigsum-verify@v0.13.1 -k age-keys -P sigsum-generic-2025-1 \
+  "${u##*/}.proof" < "${u##*/}" && sha256sum "${u##*/}"
+```
+
+The keys are those in age's own
+[SIGSUM.md](https://github.com/FiloSottile/age/blob/v1.4.0/SIGSUM.md). Whoever
+moves the Dockerfile to another version does this first, for both archives,
+and changes the version and date here.
 
 ## Making a release (maintainers)
 

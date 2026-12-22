@@ -19,7 +19,7 @@ signers="$(pwd)/deploy/release-signers"
 ssh-keygen -Y verify -f "$signers" -I releases@moose -n moose-release \
     -s "$dir/SHA256SUMS.sig" < "$dir/SHA256SUMS"
 (cd "$dir" && sha256sum --strict -c SHA256SUMS)
-built="moosed-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql"
+built="moosed-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz moose-age.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql"
 # As install.sh looks for it.
 listed() { awk -v f="$1" 'substr($0, 65) == "  " f { n = 1 } END { exit !n }' "$dir/SHA256SUMS"; }
 for f in RELEASE $built; do
