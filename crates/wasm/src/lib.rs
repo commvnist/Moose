@@ -1936,6 +1936,12 @@ impl Session {
         self.engine.send_anyway(channel, entry, now_ms as u64);
     }
 
+    /// The secret path a private server's addresses start with, for members
+    /// who signed in there; else undefined. Never logged.
+    pub fn door(&self) -> Option<String> {
+        self.engine.door().map(str::to_owned)
+    }
+
     /// Whether a deletion in `channel` may go without telling the server
     /// who sends it ([`Engine::seals_deletions`]).
     pub fn seals_deletions(&self, channel: f64) -> bool {

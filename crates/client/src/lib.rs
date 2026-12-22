@@ -1640,6 +1640,7 @@ pub struct Engine {
     sent: VecDeque<SentText>,
     /// As this server's last Ready said.
     hub_clears: bool,
+    door: String,
     openings: Openings,
     server_clock: ServerClock,
     /// The messages opened lately, by channel and body id, newest last, at
@@ -1759,6 +1760,7 @@ impl Engine {
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
             hub_clears: false,
+            door: String::new(),
             openings: Openings::default(),
             server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
@@ -3334,6 +3336,7 @@ impl Engine {
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.signed_in = false;
+        self.door.clear();
         self.online.clear();
         self.voice.clear();
         self.voice_known = false;
@@ -3538,6 +3541,13 @@ impl Engine {
     /// this device signed in.
     pub fn hub_clears(&self) -> bool {
         self.hub_clears
+    }
+
+    /// The secret path a private server's addresses start with, as it said
+    /// when this device signed in; none anywhere else. Kept out of logs and
+    /// of this engine's saved state.
+    pub fn door(&self) -> Option<&str> {
+        Some(self.door.as_str()).filter(|door| !door.is_empty())
     }
 
     /// What is known here of the server's clock.
@@ -5675,6 +5685,7 @@ impl Engine {
         }
         self.signed_in = true;
         self.hub_clears = ready.message_timer;
+        self.door = ready.door;
         self.server_clock.heard(ready.server_time, self.now);
         self.sealing_reached();
         self.compare_heads(ready.head.as_ref());
