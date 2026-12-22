@@ -2536,6 +2536,7 @@ impl Engine {
             names_key_told: self.names_keys_told.iter().map(|id| id.to_vec()).collect(),
             judges_from: 0,
             opened_anyway: Vec::new(),
+            introduced: false,
             sent: self
                 .sent
                 .iter()
@@ -4814,6 +4815,7 @@ impl Engine {
                 identity_document: Some(self.keys.document.clone()),
                 device_key: self.keys.device.public().to_vec(),
                 challenge_signature: Some(signature),
+                hidden: pb::Hidden::NotKnown.into(),
             }),
         );
         Ok(())

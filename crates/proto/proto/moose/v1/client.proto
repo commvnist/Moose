@@ -72,6 +72,9 @@ message ClientState {
   // Where the person chose to send although an entry opened the channel
   // against those rules.
   repeated OpenedAnyway opened_anyway = 65;
+  // A text of this member's own was seen here, so the others know who they
+  // are and may be shown their status.
+  bool introduced = 66;
 }
 
 message OpenedAnyway {

@@ -869,6 +869,7 @@ pub async fn heads(
                         start_epoch: 0,
                     })
                     .collect(),
+                statuses: Vec::new(),
             })
             .collect(),
     }))
