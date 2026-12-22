@@ -78,3 +78,6 @@ COPY --from=build --chmod=0755 /moosed /usr/local/bin/moosed
 FROM scratch AS artifacts
 COPY --from=build /moosed /moosed-linux-amd64
 COPY --from=web /moose-web.tar.gz /moose-web.tar.gz
+
+# What a build makes that names no stage is the last one: the server image.
+FROM release

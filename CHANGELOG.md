@@ -27,6 +27,8 @@ oldest. Then update the server, and the apps soon after.
 
 ### Fixed
 
+- **The build command in the guides makes a server image again.** It built
+  a release's bare files instead, and that image couldn't start.
 - **Calls work again in conversations hosted on another server** when your
   own server passes them on, which it does for most. Joining stayed on
   "Connecting…", and leaving and missed calls weren't told either.
