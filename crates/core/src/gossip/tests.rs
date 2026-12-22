@@ -448,6 +448,10 @@ fn the_newest_attestation_counts_and_none_from_the_future() {
     assert_eq!(last(&heard, now), Some(5000));
     // Clocks differ by a little, and its time comes.
     assert_eq!(last(&heard, now + 1), Some(ahead + 1));
+    // In whichever order one member's are heard.
+    let (newer, older) = (&heard[0], attested(&log, &owner, 4000));
+    assert_eq!(last(&[newer.clone(), older.clone()], now), Some(5000));
+    assert_eq!(last(&[older, newer.clone()], now), Some(5000));
 }
 
 #[test]
