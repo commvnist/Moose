@@ -139,7 +139,9 @@ from then on. If you hold no role, give yourself one first to keep more than
 what every member may do. If only you can see a channel, give them access
 before you hand over, or they can't read what is in it. This changes who
 runs the community, not who runs the machine: `sudo moose` and the settings
-stay with whoever can sign in there.
+stay with whoever can sign in there. A community that went to another server
+because its own was out of reach can change hands there once its old server
+has answered, or a week later.
 
 Notifications need no setting up.
 

@@ -1635,6 +1635,25 @@ async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_me
         .await;
     at_b_bob.submit(after).await.unwrap();
 
+    // The owner offers it to Bob there. It could still go back to a, where
+    // it is the owner's, so he can't accept yet.
+    let (mut at_b_owner, _) =
+        Client::login_with(b, &owner, owner.document_at("owner@a.example", 1)).await;
+    assert!(at_b_owner.open_space(at_b).await.unwrap().member);
+    let state = Community::replay(&at_b_owner.entries().await.unwrap()).unwrap();
+    let offer = Change::SetCommunity(state.offer(&owner.recovery, &bob.id()).unwrap());
+    let entry = at_b_owner.entry(&owner.identity, offer).await;
+    at_b_owner.submit(entry).await.unwrap();
+    let from = owner.id().to_vec();
+    let accept = Change::TakeOver(pb::TakeOver { from });
+    let early = at_b_bob.entry(&bob.identity, accept.clone()).await;
+    let refused = at_b_bob.submit(early).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    assert!(
+        refused.message.contains("could still go back"),
+        "{refused:?}"
+    );
+
     // c, which a doesn't reach either, follows b with the copy it kept,
     // and makes no second one of b's listing.
     until(
@@ -1719,6 +1738,17 @@ async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_me
         .await
         .unwrap();
     assert_eq!((copies, copy_following(c, B).await.is_some()), (1, true));
+
+    // Every server answered, so Bob can become its owner now.
+    until("every notice of the failover to be answered", || async {
+        sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM failover_notices)")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let entry = at_b_bob.entry(&bob.identity, accept).await;
+    at_b_bob.submit(entry).await.unwrap();
 }
 
 /// Within a week of a community's last move, a failover is taken while

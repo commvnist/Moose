@@ -2202,6 +2202,25 @@ impl CommunityService {
             Ok(())
         };
         by_rules.map_err(|e| Failure::from(refused(&e)))?;
+        // The hub a failover left can still take the community back, with
+        // the owner it had then, until it answered the notice of it.
+        if let Some(Change::TakeOver(_)) = &entry.change
+            && self.failover_open().await?
+        {
+            if !own {
+                self.remember_refused(hash, now);
+                return Err(ApiError::new(
+                    ErrorCode::RateLimited,
+                    "This server doesn't take this change yet. Try again later.",
+                )
+                .into());
+            }
+            return Err(ApiError::new(
+                ErrorCode::NotPermitted,
+                "This community came here because its server was out of reach, and could still go back there. You can become its owner once that server has answered, or a week after the move.",
+            )
+            .into());
+        }
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
@@ -2285,6 +2304,14 @@ impl CommunityService {
     pub fn refused_lately(&self, hash: &[u8; 32], now: u64) -> bool {
         let refused = self.refused_lately.lock().expect("refused lock");
         refused.get(hash).is_some_and(|until| *until > now)
+    }
+
+    /// Whether a server is still to be told of the failover that brought
+    /// this conversation here.
+    async fn failover_open(&self) -> Result<bool, ServerError> {
+        let open =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM failover_notices WHERE space = $1)");
+        Ok(open.bind(self.sql_space()).fetch_one(&self.pool).await?)
     }
 
     fn remember_refused(&self, hash: [u8; 32], now: u64) {
