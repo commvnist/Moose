@@ -281,6 +281,11 @@ export type Request =
   | { op: "linkUse"; inviteCode?: string }
   | { op: "linkDecline" }
   | { op: "linkCancel" }
+  /** A sign-in that failed with `LISTS_OLDER`, as the server left out some
+   * of the account's lists: `signInGoOn` reads them again and goes on,
+   * with `anyway` whatever is missing; `signInStop` gives it up. */
+  | { op: "signInGoOn"; anyway: boolean }
+  | { op: "signInStop" }
   /** On a signed-in device: opens a new device's link (answers the
    * address it will sign in as), then sends the account once the code
    * typed matches. */
@@ -432,7 +437,7 @@ export type Request =
   /// Starts a key change: checks the recovery key and asks the home for
   /// the new credentials' ceremonies; answers the passkey's creation
   /// options, or null when no passkey is made.
-  | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null }
+  | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null; anyway?: boolean }
   | {
       op: "changeKeysFinish";
       passkey: { credential: unknown; prfOutput: string; credentialId: string } | null;

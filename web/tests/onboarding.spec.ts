@@ -7081,6 +7081,168 @@ test("a device given an older copy of a saved list puts the newer one back, and 
   }
 });
 
+test("a new device whose server leaves out saved lists stops before it opens a community, and signs in once they are there or anyway", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, origin, sql, document, end } = await oneHome(browser, 67, "nl");
+  const contexts: BrowserContext[] = [];
+  try {
+    const vault = await vaultOf(laptop, sql);
+    await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
+    await vault.write("members", [{ root: "left long ago", addedAt: 1, removedAt: 2 }, { vault: { n: 1 } }]);
+    await vault.write("profile", { key: Buffer.alloc(32, 7).toString("base64url"), n: 1 });
+    await laptop.reload();
+    await expect.poll(async () => (await vault.index())?.items, { timeout: 30_000 }).toMatchObject({ blocked: 1, members: 1, profile: 1 });
+    await laptop.goto("about:blank");
+    const all = vault.copy("every");
+    const hide = () => sql("DELETE FROM vault_items WHERE item IN ('blocked', 'members')");
+    hide();
+
+    const signIn = async () => {
+      const { context, page } = await person(browser);
+      contexts.push(context);
+      await cuttable(page);
+      await page.goto(origin);
+      await page.getByLabel("Your name here").fill("quinn");
+      await page.getByLabel("Password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      return page;
+    };
+    const before = document();
+    const phone = await signIn();
+    const said = phone.getByRole("status").filter({ hasText: "Your server didn't give all of your account's saved lists: blocked people, community keys." });
+    await expect(said).toContainText("people you blocked may reach you here, and communities may learn which account is yours.", { timeout: 30_000 });
+    // Nothing is connected, and the account doesn't list this device yet.
+    const connected = () => gatewayOf(phone).evaluate(() => {
+      const { __gateway: gateway } = self as unknown as { __gateway: { mark(): void; old: Set<unknown> } };
+      gateway.mark();
+      return gateway.old.size;
+    });
+    expect(await connected()).toBe(0);
+    expect(document()).toBe(before);
+    await screen(phone, "63-lists-missing");
+    await phones(phone, said, "63-phone-lists-missing");
+    await phone.getByRole("button", { name: "Try again" }).click();
+    await expect(phone.getByRole("button", { name: "Try again" })).toBeEnabled({ timeout: 30_000 });
+    await expect(said).toBeVisible();
+    all();
+    await phone.getByRole("button", { name: "Try again" }).click();
+    await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    expect(await connected()).toBeGreaterThan(0);
+    await expect.poll(async () => ((await keptAccount(phone)).blocked as unknown[]).length, { timeout: 30_000 }).toBe(1);
+    // One session for the one sign-in, however often it was tried again.
+    expect(sql("SELECT count(*) FROM account_sessions")).toBe("2");
+    await phone.goto("about:blank");
+
+    hide();
+    sql("DELETE FROM vault_items WHERE item = 'profile'");
+    const tablet = await signIn();
+    await tablet.getByRole("button", { name: "Sign in anyway" }).click({ timeout: 30_000 });
+    await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await expect(tablet.getByRole("region", { name: "Warning" })).toHaveCount(0);
+    // It makes no second key for the profile where there should be one.
+    await (await settingsOf(tablet, "Profile")).getByLabel("Status").fill("Out sailing");
+    await tablet.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(tablet.getByText("Your server didn't give your profile's key, which it should have. Try again in a moment.")).toBeVisible({ timeout: 30_000 });
+    expect(await vault.read("profile")).toBeNull();
+    // A device that has the lists brings them back to every other.
+    await laptop.goto(origin);
+    await expect.poll(async () => await vault.names("blocked"), { timeout: 30_000 }).toEqual(["Mallory"]);
+    await expect.poll(async () => ((await keptAccount(tablet)).blocked as unknown[]).length, { timeout: 30_000 }).toBe(1);
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+test("a device linked by another finds a whole older vault", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page: laptop, origin, sql, end } = await oneHome(browser, 68, "wl");
+  const { context, page: phone } = await person(browser);
+  try {
+    const vault = await vaultOf(laptop, sql);
+    await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
+    await laptop.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(1);
+    const older = vault.copy("whole");
+    await vault.write("blocked", [blockedAs("Mallory"), blockedAs("Trudy"), { vault: { n: 2 } }]);
+    await laptop.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(2);
+    await expect.poll(async () => ((await keptAccount(laptop)).vaultSeen as { items: Record<string, number> }).items.blocked, { timeout: 30_000 }).toBe(2);
+    // The laptop doesn't see what the phone is given.
+    await laptop.route("**/v1/account/vault", (route) => route.abort());
+    older();
+
+    await phone.goto(origin);
+    await phone.getByRole("button", { name: "Use a signed-in device" }).click();
+    const link = phone.getByLabel("Link to open on your signed-in device");
+    await expect(link).toHaveValue(/\/link#/, { timeout: 30_000 });
+    await laptop.goto(await link.inputValue());
+    const dialog = laptop.getByRole("dialog", { name: "Link a device" });
+    const code = phone.locator(".link-code");
+    await expect(code).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await dialog.getByLabel("Code shown on the new device").fill((await code.textContent())!);
+    await dialog.getByRole("button", { name: "Link device" }).click();
+    await expect(dialog.getByRole("status")).toContainText("The new device is signed in", { timeout: 30_000 });
+    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(phone.getByText("Your server didn't give all of your account's saved lists: blocked people.")).toBeVisible({ timeout: 30_000 });
+    await screen(phone, "65-linked-lists-missing");
+    // Once the laptop has put them back, the same link goes on.
+    await laptop.unroute("**/v1/account/vault");
+    await laptop.goto(origin);
+    await expect.poll(async () => (await vault.names("blocked")).sort(), { timeout: 30_000 }).toEqual(["Mallory", "Trudy"]);
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBeGreaterThan(2);
+    await phone.getByRole("button", { name: "Try again" }).click();
+    await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await context.close();
+    await end();
+  }
+});
+
+test("new keys seal the lists this device has, not the older ones its server gives, and something left out is asked about", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, end } = await oneHome(browser, 69, "kl");
+  try {
+    const vault = await vaultOf(page, sql);
+    const extra = "device-key/00ff";
+    await vault.write("blocked", [blockedAs("Mallory"), { vault: { n: 1 } }]);
+    await vault.write(extra, { key: "of a later app", n: 3 });
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items, { timeout: 30_000 }).toMatchObject({ blocked: 1, [extra]: 3 });
+    const older = vault.copy("before", "'blocked'");
+    await vault.write("blocked", [blockedAs("Mallory"), blockedAs("Trudy"), { vault: { n: 2 } }]);
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(2);
+    const had = (await keptAccount(page)) as { recovery: string; vaultKey: string };
+    // Nothing the device puts back is taken before the keys change.
+    await page.route("**/v1/account/vault/**", (route) => route.fulfill({ status: 409, json: { code: "STALE_HEAD", message: "", current: null } }));
+    older();
+    const kept = vault.copy("extra", `'${extra}'`);
+    sql(`DELETE FROM vault_items WHERE item = '${extra}'`);
+
+    await (await settingsOf(page, "Account")).getByRole("button", { name: "Change keys…" }).click();
+    const change = page.getByRole("dialog", { name: "Change keys" });
+    await change.getByLabel("Recovery key").fill(had.recovery);
+    await change.getByLabel("New password").fill("staple horse battery");
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(change.getByRole("alert")).toContainText("Your server didn't give all of your account's saved lists: other saved data.", { timeout: 60_000 });
+    await expect(change.getByRole("button", { name: "Go on anyway" })).toBeEnabled();
+    await screen(page, "64-lists-lost");
+    expect((await keptAccount(page)).vaultKey).toBe(had.vaultKey);
+    // Changed again meanwhile, it is still asked once more, with all there.
+    kept();
+    await change.getByRole("button", { name: "Go on anyway" }).click();
+    await expect(change).toHaveCount(0, { timeout: 60_000 });
+    expect((await keptAccount(page)).vaultKey).not.toBe(had.vaultKey);
+    expect((await vault.names("blocked")).sort()).toEqual(["Mallory", "Trudy"]);
+    expect(await vault.read(extra)).toEqual({ key: "of a later app", n: 3 });
+    expect((await vault.index())?.items).toMatchObject({ [extra]: 3 });
+    expect((await vault.index())?.items.blocked).toBeGreaterThan(2);
+  } finally {
+    await end();
+  }
+});
+
 test("after its server went back to a backup, a device in use puts the newer lists back, and a new one signs in to them", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page, sql, signIn, end } = await oneHome(browser, 70, "rl");

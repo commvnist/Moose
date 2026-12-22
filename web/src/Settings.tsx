@@ -306,6 +306,9 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
   const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
   const [error, setError] = useState<string | null>(null);
+  /// The server left out some of the account's lists: asked again, the
+  /// change goes on without them.
+  const [lost, setLost] = useState(false);
   useEffect(() => {
     Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
       .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
@@ -328,6 +331,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
         recovery,
         passkey: needs.passkey,
         password: needs.password ? password : null,
+        anyway: lost,
       });
       let passkey = null;
       if (needs.passkey && options) {
@@ -340,6 +344,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
       say("Your keys were changed. Every other device was signed out and deletes what it kept.");
     } catch (e) {
       setStage("form");
+      setLost(e instanceof WorkerError && e.code === "LISTS_OLDER");
       if (e instanceof NoPrf) {
         // A password replaces the passkey this browser can't use.
         setNeeds({ ...needs, password: true, passkey: false });
@@ -400,7 +405,7 @@ export function ChangeKeys({ onClose }: { onClose: () => void }) {
           <Notice kind="error">{error}</Notice>
         )}
         <FormEnd
-          action="Change keys"
+          action={lost ? "Go on anyway" : "Change keys"}
           busy={stage === "passkey" ? "Waiting…" : stage === "working" ? "Changing keys…" : busy && "Change keys"}
           disabled={!needs || !recovery.trim()}
           onCancel={onClose}

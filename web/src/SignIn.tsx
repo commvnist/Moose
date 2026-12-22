@@ -157,6 +157,50 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
   );
 }
 
+/// Says that a sign-in was stopped as the server left out some of the
+/// account's lists, `about` naming them and what going on means.
+export function ListsMissing({ about, onDone, onBack }: { about: string; onDone: () => void; onBack: (error?: string) => void }) {
+  const [said, setSaid] = useState(about);
+  const [busy, setBusy] = useState<"again" | "anyway" | null>(null);
+  async function goOn(anyway: boolean) {
+    setBusy(anyway ? "anyway" : "again");
+    try {
+      await client.request({ op: "signInGoOn", anyway });
+      onDone();
+    } catch (e) {
+      const { message } = e as Error;
+      if (e instanceof WorkerError && e.code === "LISTS_OLDER") {
+        setSaid(message);
+        setBusy(null);
+      } else {
+        onBack(message);
+      }
+    }
+  }
+  return (
+    <div className="stack sign-in">
+      <Notice kind="warning">{said}</Notice>
+      <button type="button" className="primary" onClick={() => void goOn(false)} disabled={busy !== null}>
+        {busy === "again" ? "Trying again…" : "Try again"}
+      </button>
+      <button type="button" className="wide" onClick={() => void goOn(true)} disabled={busy !== null}>
+        {busy === "anyway" ? "Signing in…" : "Sign in anyway"}
+      </button>
+      <button
+        type="button"
+        className="link"
+        onClick={() => {
+          void client.request({ op: "signInStop" });
+          onBack();
+        }}
+        disabled={busy !== null}
+      >
+        Cancel
+      </button>
+    </div>
+  );
+}
+
 /// Signs this browser in with the recovery key, for someone who lost their
 /// password, passkey and devices, and sets a new password. `fixed` where
 /// the account kept here is the one to sign in to.
@@ -166,12 +210,14 @@ export function SignInRecovery({
   inviteCode,
   onDone,
   onBack,
+  onStopped,
 }: {
   name: string;
   fixed: boolean;
   inviteCode?: string;
   onDone: () => void;
   onBack: () => void;
+  onStopped: (e: unknown) => boolean;
 }) {
   const [name, setName] = useState(given);
   const [recovery, setRecovery] = useState("");
@@ -188,6 +234,7 @@ export function SignInRecovery({
       await client.request({ op: "signInRecovery", name, recovery, password, inviteCode });
       onDone();
     } catch (e) {
+      if (onStopped(e)) return;
       setBusy(false);
       setError((e as Error).message);
     }
