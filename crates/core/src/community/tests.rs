@@ -4394,3 +4394,342 @@ fn a_channel_one_cannot_see_may_be_closed_further_and_its_readers_roles_changed(
         assert_eq!(h.log.state.check_new(&signed), Ok(()));
     }
 }
+
+/// Mallory manages channels and roles and can't see `plans`: whoever left
+/// keeps the overwrites that name them, and has them again on coming back.
+#[test]
+fn a_hidden_channel_is_not_opened_to_someone_who_left_and_may_come_back() {
+    use pb::set_overwrite::Target;
+    let [owner, mallory, bob] = std::array::from_fn(|_| Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mallory);
+    log.admit(&owner, &bob);
+    let manages = Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | VIEW;
+    let keepers = log.by(&owner, role("Keepers", manages)).sequence;
+    log.by(&owner, set_roles(&mallory, &[keepers]));
+    let none = Permissions::NONE;
+    let everyone = Subject::Role(EVERYONE);
+    let named = Subject::Member(bob.id());
+    let plans = log.by(&owner, channel("plans", 0)).sequence;
+    log.by(
+        &owner,
+        overwrite(Target::Channel(plans), everyone, none, VIEW),
+    );
+    // Kept from it by name, where everyone else will be let in.
+    let cellar = log.by(&owner, channel("cellar", 0)).sequence;
+    let to = Target::Channel(cellar);
+    log.by(
+        &owner,
+        overwrite(to, Subject::Member(mallory.id()), none, VIEW),
+    );
+    log.by(&owner, overwrite(to, named, none, VIEW));
+
+    let trap = log.by(&mallory, category("Trap")).sequence;
+    let to = Target::Category(trap);
+    log.by(
+        &mallory,
+        overwrite(to, Subject::Member(mallory.id()), VIEW, none),
+    );
+    log.by(&mallory, overwrite(to, named, VIEW, none));
+    log.by(&mallory, overwrite(to, everyone, none, VIEW));
+    log.by(
+        &mallory,
+        overwrite(to, Subject::Member(mallory.id()), none, none),
+    );
+    log.by(&bob, PbChange::Leave(pb::Leave {}));
+
+    let moved = |channel| {
+        PbChange::EditChannel(pb::EditChannel {
+            channel,
+            category: Some(trap),
+            synced_with_category: Some(true),
+            ..Default::default()
+        })
+    };
+    let back = join(&bob, &bob.id().to_vec());
+    let refused = Err(EntryError::OpensHiddenChannel);
+    for channel in [plans, cellar] {
+        let signed = log.next(&mallory.key, moved(channel));
+        assert_eq!(log.state.check_new(&signed), refused);
+        // What it would have come to.
+        let mut older = log.clone();
+        older.state.apply(&signed).unwrap();
+        older.by(&bob, back.clone());
+        let sees = older.state.channel_permissions(&bob.id(), channel, 0);
+        assert!(sees.contains(VIEW));
+    }
+    // Into one that names nobody gone it may still go.
+    let to = Target::Category(trap);
+    log.by(&bob, back);
+    log.by(&owner, overwrite(to, named, none, none));
+    log.by(&bob, PbChange::Leave(pb::Leave {}));
+    let signed = log.next(&mallory.key, moved(plans));
+    assert_eq!(log.state.check_new(&signed), Ok(()));
+}
+
+/// [`Community::check_hidden`] read out of the permissions of each person.
+fn opens_hidden(c: &Community, who: &PublicKey, change: &PbChange) -> bool {
+    let Ok(after) = c.with_change(who, change) else {
+        return false;
+    };
+    let views = |p: Permissions| p.contains(VIEW);
+    let place = |c: &Community, kind: u8, id: Id| match kind {
+        0 => c.channels.get(&id).map(|ch| c.overwrites_of(ch).clone()),
+        _ => c.categories.get(&id).map(|c| c.overwrites.clone()),
+    };
+    // Someone who came back holds no role.
+    let sees = |c: &Community, member: &PublicKey, overwrites: &BTreeMap<_, _>| {
+        let mut c = c.clone();
+        if !c.members.contains_key(member) {
+            let mut back = c.members[&c.owner].clone();
+            back.roles.clear();
+            c.members.insert(*member, back);
+        }
+        views(c.member_permissions(member, overwrites, c.head_time))
+    };
+    let ids = c.channels.keys().map(|id| (0, *id));
+    let places = ids.chain(c.categories.keys().map(|id| (1, *id)));
+    places.into_iter().any(|(kind, id)| {
+        let now = place(c, kind, id).unwrap();
+        let Some(then) = place(&after, kind, id) else {
+            return false;
+        };
+        if views(c.member_permissions(who, &now, c.head_time)) {
+            return false;
+        }
+        let named = now.keys().chain(then.keys()).filter_map(|s| match s {
+            Subject::Member(m) => Some(*m),
+            Subject::Role(_) => None,
+        });
+        let mut people: BTreeSet<PublicKey> = named.collect();
+        people.extend(c.members.keys());
+        people
+            .iter()
+            .any(|m| sees(&after, m, &then) && !sees(c, m, &now))
+            || after.roles.keys().any(|&role| {
+                views(after.lone_role_permissions(role, &then))
+                    && !views(c.lone_role_permissions(role, &now))
+            })
+    })
+}
+
+#[test]
+fn the_rule_on_hidden_channels_is_what_each_persons_permissions_say() {
+    use pb::set_overwrite::Target;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let people: Vec<Person> = (0..6).map(|_| Person::new()).collect();
+    let (mut judged, mut opened) = (0, 0);
+    for _ in 0..12 {
+        let mut log = Log::found(&people[0]);
+        for person in &people[1..] {
+            log.admit(&people[0], person);
+        }
+        let all = Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | VIEW;
+        let top = log.by(&people[0], role("Top", all)).sequence;
+        log.by(&people[0], set_roles(&people[1], &[top]));
+        let mut roles = vec![EVERYONE];
+        for _ in 0..3 {
+            roles.push(log.by(&people[0], role("r", Permissions::NONE)).sequence);
+        }
+        let categories = [0, 1].map(|_| log.by(&people[0], category("c")).sequence);
+        let mut channels = Vec::new();
+        for within in [0, categories[0], categories[1]] {
+            channels.push(log.by(&people[0], channel("ch", within)).sequence);
+        }
+        for step in 0..150 {
+            if step == 75 {
+                log.by(&people[5], PbChange::Leave(pb::Leave {}));
+            }
+            let bits = [
+                Permissions::NONE,
+                VIEW,
+                Permissions::SEND_MESSAGES,
+                Permissions::ADMINISTRATOR,
+            ];
+            let to = match below(5) {
+                n @ 0..3 => Target::Channel(channels[n]),
+                n => Target::Category(categories[n - 3]),
+            };
+            let change = match below(6) {
+                0..3 => {
+                    let subject = match below(2) {
+                        0 => Subject::Role(roles[below(roles.len())]),
+                        _ => Subject::Member(people[1 + below(5)].id()),
+                    };
+                    let (allow, deny) = [
+                        (VIEW, Permissions::NONE),
+                        (Permissions::NONE, VIEW),
+                        (Permissions::NONE, Permissions::NONE),
+                        (Permissions::SEND_MESSAGES, Permissions::NONE),
+                    ][below(4)];
+                    overwrite(to, subject, allow, deny)
+                }
+                3 => PbChange::EditRole(pb::EditRole {
+                    role: roles[below(roles.len())],
+                    permissions: Some(bits[below(4)].0),
+                    ..Default::default()
+                }),
+                4 => {
+                    let held: Vec<Id> = roles[1..]
+                        .iter()
+                        .filter(|_| below(2) == 0)
+                        .copied()
+                        .collect();
+                    set_roles(&people[2 + below(3)], &held)
+                }
+                _ => PbChange::EditChannel(pb::EditChannel {
+                    channel: channels[below(3)],
+                    category: Some([0, categories[0], categories[1]][below(3)]),
+                    synced_with_category: Some(below(2) == 0),
+                    ..Default::default()
+                }),
+            };
+            let author = &people[1];
+            let checked = log.state.check_hidden(&author.id(), &author.id(), &change);
+            let opens = opens_hidden(&log.state, &author.id(), &change);
+            assert_eq!(checked.is_err(), opens, "{change:?}");
+            judged += 1;
+            opened += usize::from(opens);
+            let by = [&people[0], author][below(2)];
+            let signed = log.next(&by.key, change);
+            let mut next = log.state.clone();
+            if next.apply(&signed).is_ok() {
+                log.state = next;
+                log.entries.push(signed);
+            }
+        }
+    }
+    assert!(opened > 50 && judged - opened > 500, "{opened} of {judged}");
+}
+
+/// The most a check may take where a change moves what 10,000 members see
+/// of 480 channels its author doesn't.
+#[test]
+#[ignore = "a measurement: run it with --release --nocapture"]
+fn measure_hidden_channels_with_10_000_members() {
+    use pb::set_overwrite::Target;
+    let (owner, mallory) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mallory);
+    let manages = Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | VIEW;
+    let keepers = log.by(&owner, role("Keepers", manages)).sequence;
+    log.by(&owner, set_roles(&mallory, &[keepers]));
+    let roles: Vec<Id> = (0..40)
+        .map(|n| log.by(&owner, role(&format!("r{n}"), VIEW)).sequence)
+        .collect();
+    let mut state = log.state;
+    let like = state.members[&mallory.id()].clone();
+    for n in 0..10_000usize {
+        let mut member = like.clone();
+        member.roles = roles
+            .iter()
+            .enumerate()
+            .filter(|(r, _)| (n * 7919 + 13) >> (r % 13) & 1 == 1 && (n + r) % 3 != 0)
+            .map(|(_, role)| *role)
+            .collect();
+        state
+            .members
+            .insert(SigningKey::generate().public(), member);
+    }
+    let sets: BTreeSet<_> = state.members.values().map(|m| m.roles.clone()).collect();
+    let keys: Vec<PublicKey> = state.members.keys().copied().collect();
+    let mut sequence = state.head_sequence;
+    let mut make = |state: &mut Community, change| {
+        sequence += 1;
+        let by = Context {
+            author: owner.id(),
+            sequence,
+            time: state.head_time,
+        };
+        state.change(&by, change).unwrap();
+        sequence
+    };
+    let none = Permissions::NONE;
+    let mut first = 0;
+    for n in 0..480 {
+        let id = make(&mut state, channel(&format!("c{n}"), 0));
+        first = if first == 0 { id } else { first };
+        let to = Target::Channel(id);
+        make(
+            &mut state,
+            overwrite(to, Subject::Role(EVERYONE), none, VIEW),
+        );
+        make(
+            &mut state,
+            overwrite(to, Subject::Role(keepers), none, VIEW),
+        );
+        for r in 0..6 {
+            let subject = Subject::Role(roles[(n + r * 7) % roles.len()]);
+            let (allow, deny) = if r % 2 == 0 {
+                (VIEW, none)
+            } else {
+                (none, VIEW)
+            };
+            make(&mut state, overwrite(to, subject, allow, deny));
+        }
+        for m in 0..20 {
+            let named = Subject::Member(keys[(n * 211 + m * 31) % keys.len()]);
+            if named != Subject::Member(mallory.id()) {
+                make(&mut state, overwrite(to, named, VIEW, none));
+            }
+        }
+    }
+    println!(
+        "{} members, {} sets of roles, {} channels",
+        state.members.len(),
+        sets.len(),
+        state.channels.len()
+    );
+    let allowed = |role, p: Permissions| {
+        PbChange::EditRole(pb::EditRole {
+            role,
+            permissions: Some(p.0),
+            ..Default::default()
+        })
+    };
+    let everyone = state.roles[&EVERYONE].permissions;
+    let bob = keys
+        .iter()
+        .find(|k| **k != mallory.id() && **k != owner.id());
+    let given = PbChange::SetMemberRoles(pb::SetMemberRoles {
+        member: bob.unwrap().to_vec(),
+        roles: roles[..5].to_vec(),
+    });
+    let view = Subject::Role(EVERYONE);
+    for (what, change) in [
+        (
+            "@everyone loses View",
+            allowed(EVERYONE, everyone.minus(VIEW)),
+        ),
+        (
+            "@everyone gets another right",
+            allowed(EVERYONE, everyone | Permissions::MANAGE_ROLES),
+        ),
+        ("a role loses View", allowed(roles[3], none)),
+        (
+            "a role deleted",
+            PbChange::DeleteRole(pb::DeleteRole { role: roles[3] }),
+        ),
+        ("a member's roles", given),
+        (
+            "an overwrite",
+            overwrite(Target::Channel(first), view, none, none),
+        ),
+    ] {
+        let who = mallory.id();
+        let mut slowest = std::time::Duration::ZERO;
+        let mut result = Ok(());
+        for _ in 0..10 {
+            let begun = std::time::Instant::now();
+            result = state.check_standing(&who, &who, Some(&change));
+            slowest = slowest.max(begun.elapsed());
+        }
+        println!("{what}: {slowest:?} at most, {result:?}");
+    }
+}
