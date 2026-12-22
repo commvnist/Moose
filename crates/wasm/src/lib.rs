@@ -14,8 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
-    Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Signing, Trust, Unsent,
-    UnsentEdit, rich,
+    Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, Restored, Sending,
+    Signing, Trust, Unsent, UnsentEdit, rich,
 };
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{Address, Host, suggest_name as suggest};
@@ -1778,6 +1778,9 @@ impl Session {
     /// shows nothing, which wakes no device. A message the engine refuses
     /// gets a failed event. `sendId` (16 random bytes, base64url) makes
     /// later tries of it one message: those have the same one, and `again`.
+    /// `disappearsAfter` is what the message a reaction or edit names has,
+    /// with its `serverTime` as `targetTime`, or what the first try of a text
+    /// sent again had; a text without one stays as the timer says now.
     /// Answers the `ref` its message event has once it
     /// is sent, and its failed event in `unsent` if it isn't.
     pub fn send_content(
@@ -1843,20 +1846,30 @@ impl Session {
         };
         let (channel, now_ms) = (channel as Id, now_ms as u64);
         let content = pb::Content { kind: Some(kind) };
-        let reference = match m["sendId"].as_str() {
-            None if m["quiet"] == json!(true) => self.engine.send_quietly(channel, content, now_ms),
-            None => self.engine.send_content(channel, content, thread, now_ms),
-            Some(id) => {
-                let id = unb64(id)?
-                    .try_into()
-                    .map_err(|_| JsError::new("a send id is 16 bytes"))?;
-                if m["again"].as_bool().unwrap_or_default() {
-                    self.engine.send_again(channel, content, thread, id, now_ms)
-                } else {
-                    self.engine.send_as(channel, content, thread, id, now_ms)
-                }
+        let send_id = match m["sendId"].as_str() {
+            None if m["quiet"] == json!(true) => {
+                let reference = self.engine.send_quietly(channel, content, now_ms);
+                return Ok(b64(&reference));
             }
+            None => None,
+            Some(id) => Some(
+                unb64(id)?
+                    .try_into()
+                    .map_err(|_| JsError::new("a send id is 16 bytes"))?,
+            ),
         };
+        let lasting = m["disappearsAfter"].as_u64().map(|after| Lasting {
+            after: u32::try_from(after).unwrap_or(0),
+            since: m["targetTime"].as_u64().unwrap_or(0),
+        });
+        let sending = Sending {
+            thread,
+            send_id,
+            again: send_id.is_some() && m["again"].as_bool().unwrap_or_default(),
+            lasting,
+            ..Sending::new(content)
+        };
+        let reference = self.engine.send(channel, sending, now_ms);
         Ok(b64(&reference))
     }
 
@@ -2509,11 +2522,18 @@ impl Session {
                 "webhooks": manage::webhooks(c),
             })
         });
+        let clock = self.engine.server_clock();
         json!({
             "me": hex(&me),
             "member": self.engine.is_member(),
             "removed": self.engine.is_removed(),
             "reading": self.engine.is_reading(),
+            // This server deletes messages by their timer.
+            "hubClears": self.engine.hub_clears(),
+            // Its clock: seconds ahead of this device's (null: not heard),
+            // and the newest time a sender signed in a message opened here.
+            "serverAhead": clock.ahead,
+            "newestSent": clock.newest_sent,
             "community": community,
         })
         .to_string()
@@ -2647,6 +2667,7 @@ fn unsent_json(u: &Unsent) -> Value {
         "sendId": b64(&u.send_id),
         "channel": u.channel,
         "queuedAt": u.queued_at,
+        "disappearsAfter": u.disappears_after,
         "thread": u.thread.as_ref().map(thread_json),
         "title": t.title,
         "text": t.body,
@@ -2666,6 +2687,8 @@ fn edit_json(u: &UnsentEdit) -> Value {
         "target": e.target,
         "targetRef": b64(&e.target_ref),
         "text": e.body,
+        "disappearsAfter": u.lasting.after,
+        "targetTime": u.lasting.since,
         "emoji": e.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
         "previews": e.previews.iter().map(preview_json).collect::<Vec<_>>(),
     })
@@ -2723,6 +2746,8 @@ fn event_json(event: &Event) -> Value {
             "sender": hex(&m.sender),
             "sentAt": m.sent_at,
             "serverTime": m.server_time,
+            // Seconds it stays, as its sender signed it; 0: for good.
+            "disappearsAfter": m.disappears_after,
             "text": m.text,
             "attachments": m.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),

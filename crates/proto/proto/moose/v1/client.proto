@@ -104,8 +104,9 @@ message SentText {
   uint64 id = 3;      // the message's id there
   uint64 channel = 4;
   QueuedText text = 5;
-  // When the hub stored it, Unix seconds; 0 where an older app kept it.
-  uint64 server_time = 6;
+  // When this device heard that the hub took it, by its own clock, Unix
+  // seconds; 0 where an older app kept it.
+  uint64 taken_at = 6;
 }
 
 message KeptMeasurements {

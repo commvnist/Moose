@@ -20,12 +20,14 @@ mod placement;
 mod restored;
 pub mod rich;
 mod sealed;
+mod timer;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
 pub use sealed::Signing;
 use sealed::{DeletionPlan, Pay};
+pub use timer::{Lasting, ServerClock};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -235,6 +237,8 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
 const NO_NAMES_KEY: &str = "Names here are sealed, and this device hasn't got their key yet. It comes with the next message anyone sends here; try again then.";
 const REMOVED: &str = "You're no longer a member of this community.";
+/// Why an edit or reaction isn't sent once its message is due.
+const DISAPPEARED: &str = "That message has disappeared.";
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
@@ -555,6 +559,9 @@ pub struct Message {
     pub sent_at: u64,
     /// When the server stored it, Unix seconds.
     pub server_time: u64,
+    /// How long it stays, in seconds, as its sender signed it: a day to a
+    /// year, or 0 for good. An edit or reaction has its message's.
+    pub disappears_after: u32,
     /// What it is: a message to show, or a reaction or edit naming one.
     pub kind: rich::Kind,
     /// Its text, or an edit's new text.
@@ -619,6 +626,36 @@ pub struct Unsent {
     pub queued_at: u64,
     pub thread: Option<ThreadRef>,
     pub text: pb::Text,
+    /// How long it stays, fixed as it was first queued.
+    pub disappears_after: u32,
+}
+
+/// A message to send ([`Engine::send`]).
+#[derive(Clone, Debug)]
+pub struct Sending {
+    pub content: pb::Content,
+    /// As [`Engine::send_content`] takes it.
+    pub thread: Option<ThreadRef>,
+    /// 16 random bytes that make later tries of it one message.
+    pub send_id: Option<[u8; 16]>,
+    /// This is a later try ([`Engine::send_again`]).
+    pub again: bool,
+    /// How long it stays: for an edit or reaction, what its message says;
+    /// for a text sent again, what its first try said. `None`: a text stays
+    /// as the community's timer says now, anything else for good.
+    pub lasting: Option<Lasting>,
+}
+
+impl Sending {
+    pub fn new(content: pb::Content) -> Self {
+        Self {
+            content,
+            thread: None,
+            send_id: None,
+            again: false,
+            lasting: None,
+        }
+    }
 }
 
 /// An edit of this member's that its server hasn't taken: one queued
@@ -627,6 +664,8 @@ pub struct Unsent {
 pub struct UnsentEdit {
     pub channel: Id,
     pub edit: pb::Edit,
+    /// As it was sent ([`Sending::lasting`]).
+    pub lasting: Lasting,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -662,6 +701,7 @@ struct Sent {
     device: PublicKey,
     sent_at: u64,
     server_time: u64,
+    disappears_after: u32,
     /// The sealed body's nonce.
     nonce: Vec<u8>,
     /// The SHA-256 of its envelope.
@@ -677,6 +717,7 @@ impl Message {
             device: at.device,
             sent_at: at.sent_at,
             server_time: at.server_time,
+            disappears_after: timer::counted(at.disappears_after),
             reference: moose_core::encryption::message_ref(&at.sender, &at.nonce),
             kind: shown.kind,
             text: shown.text,
@@ -972,6 +1013,8 @@ struct Queued {
     /// It shows nothing, so the server wakes no one for it. Not kept over a
     /// restart.
     quiet: bool,
+    /// How long it stays, fixed as it was queued.
+    lasting: Lasting,
     /// An older app queued it, and may have sent it with no deletion tag:
     /// it goes with none, as that app's try did, and so finds that try and
     /// no other. Known again after a restart from `queued_at`.
@@ -997,6 +1040,7 @@ impl Queued {
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
+            lasting: Lasting::default(),
             untagged: false,
         }
     }
@@ -1029,6 +1073,7 @@ impl Queued {
             signing: Signing::Never,
             pay: Pay::Control,
             quiet: false,
+            lasting: Lasting::default(),
             untagged: false,
         }
     }
@@ -1057,6 +1102,7 @@ impl Queued {
             Some(pb::content::Kind::Edit(edit)) if !edit.deleted => Some(UnsentEdit {
                 channel,
                 edit: edit.clone(),
+                lasting: self.lasting,
             }),
             _ => None,
         }
@@ -1106,8 +1152,8 @@ impl Queued {
             thread: self.thread().map_or(0, |t| t.id),
             thread_hash: self.thread().map_or_else(Vec::new, |t| t.hash.to_vec()),
             title: self.title().to_owned(),
-            disappears_after: 0,
-            target_time: 0,
+            disappears_after: self.lasting.after,
+            target_time: self.lasting.since,
             content: Some(self.content.clone()),
             webhook: self.relay.map_or(0, |(w, _)| w),
             webhook_post: self.relay.map_or(0, |(_, p)| p),
@@ -1167,6 +1213,10 @@ impl Queued {
                 .collect(),
             edit: q.edit.map(Box::new),
             quiet: false,
+            lasting: Lasting {
+                after: timer::counted(q.disappears_after),
+                since: q.target_time,
+            },
             untagged: older,
         }
     }
@@ -1264,6 +1314,8 @@ struct SentText {
     id: u64,
     channel: Id,
     text: Queued,
+    /// When that was heard, by this device's clock.
+    taken_at: u64,
 }
 
 /// Files a message may carry, as the server allows.
@@ -1583,6 +1635,9 @@ pub struct Engine {
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,
+    /// As this server's last Ready said.
+    hub_clears: bool,
+    server_clock: ServerClock,
     /// The messages opened lately, by channel and body id, newest last, at
     /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
     opened_recent: VecDeque<(Id, [u8; 32])>,
@@ -1699,6 +1754,8 @@ impl Engine {
             attestations: Attestations::default(),
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
+            hub_clears: false,
+            server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
             lost_branch: Vec::new(),
             pending_side: None,
@@ -2546,7 +2603,7 @@ impl Engine {
                     id: t.id,
                     channel: t.channel,
                     text: Some(t.text.saved()),
-                    server_time: 0,
+                    taken_at: t.taken_at,
                 })
                 .collect(),
             opened: self
@@ -2667,6 +2724,7 @@ impl Engine {
                     id: t.id,
                     channel: t.channel,
                     text: Queued::restored(text, send_id),
+                    taken_at: t.taken_at,
                 })
             })
             .collect();
@@ -3380,8 +3438,11 @@ impl Engine {
         thread: Option<ThreadRef>,
         now_ms: u64,
     ) -> [u8; 16] {
-        let queued = Queued::placed(content, thread);
-        self.send_queued(channel, queued, now_ms)
+        let sending = Sending {
+            thread,
+            ..Sending::new(content)
+        };
+        self.send(channel, sending, now_ms)
     }
 
     /// As [`Engine::send_content`], for the first try of a message whose
@@ -3395,11 +3456,12 @@ impl Engine {
         send_id: [u8; 16],
         now_ms: u64,
     ) -> [u8; 16] {
-        let queued = Queued {
-            send_id,
-            ..Queued::placed(content, thread)
+        let sending = Sending {
+            thread,
+            send_id: Some(send_id),
+            ..Sending::new(content)
         };
-        self.send_queued(channel, queued, now_ms)
+        self.send(channel, sending, now_ms)
     }
 
     /// Sends the same message once more, by the `send_id` it had
@@ -3414,17 +3476,33 @@ impl Engine {
         send_id: [u8; 16],
         now_ms: u64,
     ) -> [u8; 16] {
-        let queued = Queued {
-            send_id,
-            tried: true,
-            signed: true,
-            ..Queued::placed(content, thread)
+        let sending = Sending {
+            thread,
+            send_id: Some(send_id),
+            again: true,
+            ..Sending::new(content)
         };
-        self.send_queued(channel, queued, now_ms)
+        self.send(channel, sending, now_ms)
     }
 
-    fn send_queued(&mut self, channel: Id, mut queued: Queued, now_ms: u64) -> [u8; 16] {
+    /// [`Engine::send_content`], with everything that may be said of a
+    /// message.
+    pub fn send(&mut self, channel: Id, sending: Sending, now_ms: u64) -> [u8; 16] {
         self.set_time(now_ms);
+        let mut queued = Queued::placed(sending.content, sending.thread);
+        if let Some(send_id) = sending.send_id {
+            queued.send_id = send_id;
+        }
+        queued.tried = sending.again;
+        queued.signed = sending.again;
+        queued.lasting = match (&queued.content.kind, sending.lasting) {
+            (_, Some(lasting)) => Lasting {
+                after: timer::counted(lasting.after),
+                ..lasting
+            },
+            (Some(pb::content::Kind::Text(_)), None) => self.text_lasting(),
+            _ => Lasting::default(),
+        };
         let thread = queued.thread;
         if let Some(pb::content::Kind::Text(t)) = &mut queued.content.kind {
             t.thread = thread.map_or(0, |t| t.id);
@@ -3442,6 +3520,22 @@ impl Engine {
             None => self.queue_text(channel, queued),
         }
         reference
+    }
+
+    /// How long a text written here now stays.
+    fn text_lasting(&self) -> Lasting {
+        Lasting::text(self.community.as_ref().map_or(0, |c| c.message_timer))
+    }
+
+    /// Whether this server deletes messages by their timer, as it said when
+    /// this device signed in.
+    pub fn hub_clears(&self) -> bool {
+        self.hub_clears
+    }
+
+    /// What is known here of the server's clock.
+    pub fn server_clock(&self) -> ServerClock {
+        self.server_clock
     }
 
     /// Why `content` can't be sent in `channel` as it is made.
@@ -3503,6 +3597,7 @@ impl Engine {
             queued_at: text.queued_at,
             thread: text.thread(),
             text: t.clone(),
+            disappears_after: text.lasting.after,
         })
     }
 
@@ -3528,6 +3623,7 @@ impl Engine {
         self.set_time(now_ms);
         let mut queued = Queued::new(content);
         queued.quiet = true;
+        queued.lasting = self.text_lasting();
         let reference = self.reference_of(&queued);
         match rich::check(&queued.content) {
             Ok(()) => self.queue_text(channel, queued),
@@ -3603,7 +3699,7 @@ impl Engine {
     /// One that did may be stored, so it stays before the deletion, which
     /// then names it too ([`Engine::name_in_deletion`]). Answers the newest,
     /// for the deletion to keep.
-    fn drop_new_edits(&mut self, channel: Id, named: (Id, [u8; 16])) -> Option<pb::Edit> {
+    fn drop_new_edits(&mut self, channel: Id, named: (Id, [u8; 16])) -> Option<UnsentEdit> {
         let outbox = self.channels.get(&channel).map(|ch| &ch.outbox);
         let newest = outbox.into_iter().flatten().rev().find_map(|o| match o {
             Outgoing::Text(t) if t.edits() == Some(named) => t.as_edit(channel),
@@ -3611,7 +3707,7 @@ impl Engine {
         });
         self.recall(channel, |t| t.edits() == Some(named));
         self.drop_queued(channel, |t| t.edits() == Some(named) && !t.tried);
-        newest.map(|e| e.edit)
+        newest
     }
 
     /// Takes back the oldest item queued in `channel`, where `which` picks
@@ -3854,8 +3950,12 @@ impl Engine {
         if let Some(why) = refused {
             return self.give_up_text(channel, &text, why);
         }
-        if let Some(&named) = text.deletes.first() {
-            text.edit = self.drop_new_edits(channel, named).map(Box::new);
+        if let Some(&named) = text.deletes.first()
+            && let Some(waiting) = self.drop_new_edits(channel, named)
+        {
+            // Both belong to one message, and last as long as it.
+            text.lasting = waiting.lasting;
+            text.edit = Some(Box::new(waiting.edit));
         }
         text.queued_at = self.now;
         self.keep_queued(channel, text.saved());
@@ -4216,7 +4316,10 @@ impl Engine {
                 |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
             );
             if ours && !queued {
-                ch.outbox.push_back(Outgoing::Text(Queued::relaying(&post)));
+                ch.outbox.push_back(Outgoing::Text(Queued {
+                    lasting: Lasting::text(community.message_timer),
+                    ..Queued::relaying(&post)
+                }));
                 touched.insert(post.channel);
             }
         }
@@ -4280,9 +4383,13 @@ impl Engine {
     /// kept from going out.
     fn undeleted(&mut self, channel: Id, deletion: &Queued, why: impl Into<String>, ask: bool) {
         if let Some(edit) = &deletion.edit {
-            let edit = pb::Edit::clone(edit);
+            let edit = UnsentEdit {
+                channel,
+                edit: pb::Edit::clone(edit),
+                lasting: deletion.lasting,
+            };
             self.events.push(Event::EditRefused {
-                edit: Box::new(UnsentEdit { channel, edit }),
+                edit: Box::new(edit),
                 message: EDIT_HELD.into(),
             });
         }
@@ -4457,6 +4564,10 @@ impl Engine {
             self.ask_names();
         }
         self.look_outside();
+        // One that is due isn't sent again after a split that dropped it.
+        let (clock, now) = (self.server_clock, self.now);
+        self.sent
+            .retain(|t| !clock.is_due(t.taken_at, t.text.lasting.after, now));
         let now_ms = self.now_ms;
         let turns: Vec<Id> = self
             .slots
@@ -4955,6 +5066,7 @@ impl Engine {
             ) => {
                 self.slots.entry(slot).or_default().busy = false;
                 self.moved_on(slot);
+                self.server_clock.heard(a.server_time, self.now);
                 if sealed
                     && let Some(Outgoing::Text(text)) =
                         self.channels.get(&channel).and_then(|ch| ch.outbox.front())
@@ -5022,6 +5134,7 @@ impl Engine {
                             id: a.id,
                             channel,
                             text: queued.clone(),
+                            taken_at: self.now,
                         });
                     }
                     if repeat && !deleted {
@@ -5034,6 +5147,7 @@ impl Engine {
                             device: self.keys.device.public(),
                             sent_at: self.now,
                             server_time: a.server_time,
+                            disappears_after: queued.lasting.after,
                             nonce: queued.send_id.to_vec(),
                             hash,
                         };
@@ -5552,6 +5666,8 @@ impl Engine {
             self.offered_lost_branch(side);
         }
         self.signed_in = true;
+        self.hub_clears = ready.message_timer;
+        self.server_clock.heard(ready.server_time, self.now);
         self.sealing_reached();
         self.compare_heads(ready.head.as_ref());
         self.packages_held = (ready.last_resort_held, ready.key_packages_held);
@@ -7962,6 +8078,11 @@ impl Engine {
                 // waits to name it.
                 Some(String::new())
             }
+            Some(Outgoing::Text(text))
+                if !taken_back && text.lasting.is_over(self.server_clock.at(self.now)) =>
+            {
+                Some(DISAPPEARED.into())
+            }
             Some(Outgoing::Text(text)) if text.deletes.is_empty() && !taken_back => {
                 // A forum post's title is judged on its own, so no term
                 // matches across it and the body.
@@ -8144,6 +8265,14 @@ impl Engine {
         let carries_profile = !profile.is_empty();
         self.device.carry_profile(profile);
         self.device.carry_newest_names_key(newest_names_key);
+        // Said of everything a person sends, for good too; a control message
+        // or a pin list is never timed.
+        let lasting = match next {
+            Outgoing::Text(text) => text.lasting,
+            Outgoing::Control(_) | Outgoing::Pins(_) => Lasting::default(),
+        };
+        let disappears_after = Some(lasting.told(self.server_clock.at(self.now)));
+        self.device.disappear_after(lasting.after);
         // Every try of a person's message seals its send id as the body's
         // nonce, so its reference is the same whichever try is stored.
         let sealed = match next {
@@ -8157,6 +8286,7 @@ impl Engine {
         };
         self.device.carry_profile(Vec::new());
         self.device.carry_newest_names_key(None);
+        self.device.disappear_after(0);
         if carries_profile && sealed.is_ok() {
             self.profile_sent.insert(channel, epoch);
         }
@@ -8229,7 +8359,7 @@ impl Engine {
                 attach_secrets: Vec::new(),
                 delete_tag,
                 deletes,
-                disappears_after: None,
+                disappears_after,
             }),
         );
         Ok(())
@@ -8843,6 +8973,7 @@ impl Engine {
             _ if m.deletion => return None,
             _ => {}
         }
+        self.server_clock.newest_sent = self.server_clock.newest_sent.max(o.sent_at);
         let at = Sent {
             channel: m.channel,
             id: m.id,
@@ -8850,6 +8981,7 @@ impl Engine {
             device: o.device,
             sent_at: o.sent_at,
             server_time: m.server_time,
+            disappears_after: o.disappears_after,
             nonce: o.nonce.clone(),
             hash: o.id,
         };
@@ -10422,6 +10554,7 @@ mod tests {
                 id,
                 channel: 1,
                 text: Queued::text(body),
+                taken_at: 0,
             });
         }
         e.take();
@@ -10528,6 +10661,7 @@ mod tests {
                 id: 8,
                 channel: 1,
                 text: Queued::text("written at b"),
+                taken_at: 0,
             });
             e.take();
             e
@@ -11015,6 +11149,7 @@ mod tests {
             id: 9,
             channel: 1,
             text,
+            taken_at: 0,
         });
         // Another device's deletion; the server may keep the first edit.
         assert!(e.forget_sent(1, &[4; 16]));

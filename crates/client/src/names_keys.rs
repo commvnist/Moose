@@ -11,15 +11,15 @@ const T0: u64 = 1_750_000_000;
 
 /// A community founded by `owner`, whose names are sealed, read by the
 /// engine `e` of `owner` itself or of a member.
-struct Read {
-    e: Engine,
+pub(crate) struct Read {
+    pub(crate) e: Engine,
     owner: SigningKey,
     first: NamesKey,
-    channel: Id,
+    pub(crate) channel: Id,
 }
 
 impl Read {
-    fn owned() -> Self {
+    pub(crate) fn owned() -> Self {
         let e = engine();
         let owner = SigningKey::from_seed(&e.keys.identity.to_seed());
         Self::of(e, owner)
@@ -59,16 +59,16 @@ impl Read {
         read
     }
 
-    fn owner_key(&self) -> SigningKey {
+    pub(crate) fn owner_key(&self) -> SigningKey {
         SigningKey::from_seed(&self.owner.to_seed())
     }
 
-    fn log(&self) -> &Community {
+    pub(crate) fn log(&self) -> &Community {
         self.e.community.as_ref().unwrap()
     }
 
     /// `change` by `author` on top of the log, naming `step`.
-    fn signed(
+    pub(crate) fn signed(
         &self,
         author: &SigningKey,
         change: Change,
@@ -79,14 +79,19 @@ impl Read {
         sign_naming_entry(author, next, head, T0, change, step)
     }
 
-    fn write(&mut self, author: &SigningKey, change: Change, step: Option<pb::NamesKeyStep>) {
+    pub(crate) fn write(
+        &mut self,
+        author: &SigningKey,
+        change: Change,
+        step: Option<pb::NamesKeyStep>,
+    ) {
         let entry = self.signed(author, change, step);
         let length = self.e.log.len();
         self.e.take_entry(&entry);
         assert_eq!(self.e.log.len(), length + 1);
     }
 
-    fn admit(&mut self, who: &SigningKey) {
+    pub(crate) fn admit(&mut self, who: &SigningKey) {
         let by = self.owner_key();
         let code = who.public().to_vec();
         let invite = pb::CreateInvite {
@@ -155,6 +160,13 @@ impl Read {
     /// Forms the channel's group at log head `sequence` and sends what is
     /// queued there: the names keys the message carried.
     fn sent_at(&mut self, sequence: u64) -> (Option<NamesKey>, Option<NamesKey>) {
+        let (_, opened) = self.send_queued(sequence).expect("a message");
+        (opened.names_key, opened.newest_names_key)
+    }
+
+    /// As [`Read::sent_at`]: what the server is asked, and what a reader
+    /// opens. None where nothing went out.
+    pub(crate) fn send_queued(&mut self, sequence: u64) -> Option<(pb::SendMessage, Opened)> {
         let head = Head {
             sequence,
             hash: [0; 32],
@@ -171,11 +183,23 @@ impl Read {
         let sent = self.requests().into_iter().find_map(|(_, r)| match r {
             Request::SendMessage(m) => Some(m),
             _ => None,
-        });
+        })?;
         let group = self.e.slots.get_mut(&channel).unwrap().group.as_mut();
-        let envelope = sent.expect("a message").envelope;
-        let opened = group.unwrap().open(&envelope).unwrap();
-        (opened.names_key, opened.newest_names_key)
+        let opened = group.unwrap().open(&sent.envelope).unwrap();
+        Some((sent, opened))
+    }
+
+    /// The server took what was sent last, as `id`.
+    pub(crate) fn accept(&mut self, id: u64, server_time: u64) {
+        let accepted = pb::MessageAccepted {
+            id,
+            server_time,
+            ..Default::default()
+        };
+        self.answer(
+            |p| matches!(p, Pending::Send { .. }),
+            Reply::MessageAccepted(accepted),
+        );
     }
 }
 
