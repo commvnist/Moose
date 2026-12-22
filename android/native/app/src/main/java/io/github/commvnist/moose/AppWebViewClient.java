@@ -135,7 +135,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
             allow(to);
             return false;
         }
-        if (request.isForMainFrame()) openOutside(request.getUrl());
+        if (request.isForMainFrame()) openOutside(context, request.getUrl());
         return true;
     }
 
@@ -157,7 +157,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
     }
 
     /** Opens a web link in the person's browser instead. */
-    private void openOutside(Uri url) {
+    static void openOutside(Context context, Uri url) {
         String scheme = url.getScheme();
         if (!"https".equals(scheme) && !"http".equals(scheme) && !"mailto".equals(scheme)) return;
         try {

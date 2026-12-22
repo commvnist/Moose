@@ -12,9 +12,9 @@ pages and files are answered this way; the API, other servers and the
 WebSocket go to the network unchanged. So the app behaves exactly like the
 website, while its code comes from this package and never from a server,
 which is what lets end-to-end encryption hold even against a compromised
-server (docs/adr/0001-technology-stack.md). No signed builds are published
-yet (see the main README): that holds for an app you built from source, as
-below, or got from someone you trust to have done so.
+server (docs/adr/0001-technology-stack.md). That holds for a release's app
+(below), and for one you built from source or got from someone you trust to
+have done so.
 
 On first start the app asks for an invite link or a server's setup link.
 Once a link has done its job, the app remembers that server and opens it on
@@ -86,6 +86,42 @@ offering passkeys. On macOS, system passkeys need each server's domain
 named in the signed app (Apple's associated domains), which a self-hosted
 server can't be; on Linux Electron has no passkey support; on Windows,
 Windows Hello may work and is untested.
+
+## Install and update
+
+From version 0.9 on, each [release](https://github.com/commvnist/Moose/releases/latest)
+has the app for Windows (`moose-windows-x64.exe`) and Linux
+(`moose-linux-x64.AppImage` for any distribution, `moose-linux-amd64.deb` for
+Debian and Ubuntu). Installing a newer one over an older one, or putting the
+new AppImage in the old one's place, keeps your account. For macOS, build it
+from source.
+
+On Debian and Ubuntu, take the deb. Ubuntu from 24.04 on refuses an AppImage
+the user namespaces that Chromium's sandbox needs, and the app then runs
+without that sandbox; the deb installs an AppArmor profile that allows them.
+
+The Windows installer has no certificate, so Windows says that its maker is
+unknown. [docs/releases.md](../docs/releases.md#checking-an-app-you-downloaded)
+says how to check that a file is the release's.
+
+### When a newer version is out
+
+The installed app says so once for each version, over its window, and offers
+to open the releases page in the browser. It downloads and installs nothing.
+Without a network it says nothing and asks again later.
+
+To know, it asks `github.com` once a day while it runs, and at each start,
+which release is the newest. So GitHub sees your IP address and that someone
+there uses Moose; it isn't told your account, your server, the app's version
+or your system, and gets no cookies back. No server of yours or anyone's is
+asked. From the answer the app takes only a version number, and it opens only
+the one address written in it (`src/update.js`), so neither a server nor a
+release can send you elsewhere.
+
+The File menu and the tray's menu keep an entry that opens the page until you
+have the new version. An app run from source (`npm start`) doesn't ask. One you
+packaged yourself (`npm run dist`) does, and what the page offers is the
+project's release, which replaces yours and keeps your account.
 
 ## Build and run
 

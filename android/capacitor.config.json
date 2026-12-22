@@ -2,6 +2,9 @@
   "appId": "io.github.commvnist.moose",
   "appName": "Moose",
   "webDir": "www",
+  "plugins": {
+    "CapacitorCookies": { "disabled": true }
+  },
   "android": {
     "path": "native"
   }

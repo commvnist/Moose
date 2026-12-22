@@ -5,7 +5,8 @@
   "scripts": {
     "web": "sh scripts/web.sh",
     "sync": "cap sync android",
-    "apk": "npm run web && cap sync android && cd native && ./gradlew assembleDebug"
+    "apk": "npm run web && cap sync android && cd native && ./gradlew assembleDebug",
+    "release": "npm run web && cap sync android && cd native && ./gradlew --no-daemon assembleRelease"
   },
   "dependencies": {
     "@capacitor/android": "9.2.0",

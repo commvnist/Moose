@@ -138,8 +138,8 @@ is wrong, and every setting.
   [android/README.md](android/README.md).
 
 The desktop and Android apps sign in with a password; passkeys are web
-only for now. Neither is published yet: build them from source as their
-READMEs describe.
+only for now. Releases from 0.9 on have both, except for macOS; their READMEs
+say how to install them, and how to build them from source.
 
 ## Build and test from source
 
@@ -229,6 +229,7 @@ npm run web && npx tsc -p . && xvfb-run -a npm test
 # android/ (Node 24, Java 21, the Android SDK)
 npm ci --ignore-scripts && npm run web && npx cap sync android
 cd native && ./gradlew --no-daemon testDebugUnitTest assembleDebug
+# and assembleRelease, with a throwaway key (scripts/check.sh)
 ```
 
 ### Server image and install test
@@ -271,7 +272,9 @@ interrupted test left.
   encrypted under them; a recovery key lets you replace keys a thief holds.
 - **App code.** A browser runs the code its server serves, so you trust
   your home server's web app. The desktop and Android apps carry their own
-  copy of the app and never load code from a server.
+  copy of the app and never load code from a server. They ask GitHub, not
+  your server, whether a newer version is out, and tell you; see
+  [desktop/README.md](desktop/README.md#when-a-newer-version-is-out).
 - **What servers see.** A server sees membership, timing, message and file
   sizes, and the IP addresses of the devices that connect to it. It also
   sees which messages share a thread and how many replies each has, and

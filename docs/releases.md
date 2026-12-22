@@ -1,9 +1,10 @@
 # Releases: checking and rebuilding them
 
-Each release is signed, and anyone can rebuild it from its source to the same
-bytes. That lets you check that a release's files are the published source
-code and nothing else, and that the server and web app in your image are the
-release's. `install.sh` and `moose update` check the signature by themselves
+Each release is signed, and anyone can rebuild its server and web app from
+their source to the same bytes. That lets you check that those files are the
+published source code and nothing else, and that the server and web app in
+your image are the release's. `install.sh` and `moose update` check the
+signature by themselves
 ([self-hosting.md](self-hosting.md#checking-what-you-run)). They install
 releases from 0.9.0 on.
 
@@ -21,8 +22,11 @@ release of that tag and made by `scripts/release.sh`:
 | `install.sh`, `compose.yaml`, `Caddyfile`, `livekit.yaml`, `after-restore.sql` | what installs a server and runs it, from `deploy/` |
 | `moosed-linux-amd64` | the server alone, as it is in the image |
 | `moose-web.tar.gz` | the web app alone, as it is in the image |
+| `moose-windows-x64.exe` | the desktop app's installer for Windows |
+| `moose-linux-x64.AppImage`, `moose-linux-amd64.deb` | the desktop app for Linux: for any distribution, and for Debian and Ubuntu |
+| `moose-android.apk` | the Android app, signed with its own key as well |
 
-A release may hold more files, such as apps. Each has its line in
+A release may hold more files. Each has its line in
 `SHA256SUMS` and `RELEASE`, and a file without one isn't part of the release.
 
 The release key is an Ed25519 SSH key. Its public half is in
@@ -88,6 +92,29 @@ Take `deploy/release-signers` from a copy you trust (say, the tag you
 checked before) rather than only from the release you are checking: a
 release that changes the key is signed by the new key.
 
+## Checking an app you downloaded
+
+The desktop installers carry no signature of their own, so Windows warns that
+their maker is unknown. `SHA256SUMS`, which the release key signs, vouches for
+them and for the Android app. With the app's file, `SHA256SUMS`,
+`SHA256SUMS.sig` and `deploy/release-signers` (from a copy you trust, as above)
+in one folder, on Linux:
+
+```sh
+ssh-keygen -Y verify -f release-signers -I releases@moose -n moose-release -s SHA256SUMS.sig < SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+On Windows, in Command Prompt, the first command is the same; then compare
+what this prints with the installer's line in `SHA256SUMS`:
+
+```bat
+certutil -hashfile moose-windows-x64.exe SHA256
+```
+
+Android checks by itself that an update is signed by the same key as the app
+it replaces ([android/README.md](../android/README.md#install-and-update)).
+
 ## Rebuilding a release
 
 ```sh
@@ -96,7 +123,8 @@ scripts/verify-release.sh --rebuild path/to/release-files
 
 This also builds the commit `RELEASE` names, with Docker, and checks that
 the server, the web app and the server image come out as the same bytes,
-and that the files from `deploy/` are the commit's. The build takes
+and that the files from `deploy/` are the commit's. The apps aren't rebuilt:
+their files differ from one build to the next. The build takes
 only the commit's files (`git archive`), pins every base image by digest
 (`deploy/Dockerfile`), installs locked dependencies, and takes every
 timestamp from the commit, so any machine makes the same files. It needs
@@ -128,10 +156,14 @@ diff -r web-release web-image && echo "The same web app."
 ## Making a release (maintainers)
 
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
-   Android, `sdk/bot`) and dates the changelog's section. Push it.
+   Android with a higher `versionCode`, `sdk/bot`) and dates the changelog's
+   section. Push it.
 2. On the machine holding the private half of the key in
    `deploy/release-signers`, which needs what `scripts/check.sh` needs and
-   no Moose server on it:
+   no Moose server on it. The apps also need wine (on Ubuntu,
+   `dpkg --add-architecture i386`, then the packages `wine` and
+   `wine32:i386`) and the Android key set
+   ([android/README.md](../android/README.md#release-builds)):
 
    ```sh
    git switch --detach <release commit>
@@ -141,8 +173,10 @@ diff -r web-release web-image && echo "The same web app."
 
    Without a path, the script looks for the key at `~/.ssh/moose-release`.
    It stops unless the commit is on `main` at GitHub, the versions agree,
-   the changelog has a dated section for it, and every check passes
-   (`scripts/check.sh`). Then it builds the files into
+   Android's `versionCode` is above the last release's, what the apps need
+   is there (`scripts/release-apps.sh --check`; the Android key has to be
+   the kept one), the changelog has a dated section for it, and every check
+   passes (`scripts/check.sh`). Then it builds the files into
    `dist/release/vX.Y.Z/`, checks that the image starts, signs `SHA256SUMS`
    and makes the signed tag.
 3. Try it on a machine without a server, as a new owner would, with a name
@@ -150,11 +184,15 @@ diff -r web-release web-image && echo "The same web app."
    `sudo MOOSE_RELEASE=<folder> sh <folder>/install.sh <name>`. Open the link
    it prints and send a message. Don't publish a release that wasn't
    installed once.
-4. Publish every file in that folder on the tag's GitHub release, with the
+4. Open what people will get. Install `moose-android.apk` on a phone, over
+   the last release if there is one, and `moose-windows-x64.exe` on Windows. In
+   each, open the app, sign in and send a message. No check does this: they run
+   the desktop app on Linux only, and build the Android app without opening it.
+5. Publish every file in that folder on the tag's GitHub release, with the
    changelog's section as its notes, and mark it as the latest release.
    Never publish other files under a version that was published: make a new
    version.
-5. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
+6. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
    before announcing it, so a release that doesn't reproduce is caught by
    its maker.
 

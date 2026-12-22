@@ -14,6 +14,7 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  net,
   powerMonitor,
   protocol,
   session,
@@ -32,6 +33,7 @@ import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
+import { isNewer, newerVersion, RELEASES } from "./update.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /// The app's id on Windows, the same as the installer's (electron-builder.yml
@@ -135,6 +137,9 @@ const TRAY = process.platform !== "darwin";
 /// Windows; off on Linux, where some desktops (GNOME's) show no tray to
 /// bring the window back from.
 let closeToTray = process.platform === "win32";
+/// The newer version the person was last told of, so each is told once; the
+/// menus go on offering it.
+let toldVersion = "";
 const statePath = () => path.join(app.getPath("userData"), "state.json");
 
 async function loadState() {
@@ -148,6 +153,7 @@ async function loadState() {
     return;
   }
   if (typeof saved?.closeToTray === "boolean") closeToTray = saved.closeToTray && TRAY;
+  if (typeof saved?.toldVersion === "string") toldVersion = saved.toldVersion;
   const list = saved?.servers;
   servers = (Array.isArray(list) ? list : []).flatMap((origin) => {
     try {
@@ -165,7 +171,7 @@ async function loadState() {
 let saving = Promise.resolve();
 
 function saveState() {
-  const text = JSON.stringify({ servers, closeToTray });
+  const text = JSON.stringify({ servers, closeToTray, toldVersion });
   saving = saving
     .then(() => writeFile(`${statePath()}.tmp`, text))
     .then(() => rename(`${statePath()}.tmp`, statePath()))
@@ -242,6 +248,34 @@ function openOutside(/** @type {string} */ href) {
   if (url.protocol === "https:" || url.protocol === "http:" || url.protocol === "mailto:") {
     shell.openExternal(url.href).catch((error) => console.error(`couldn't open ${url.origin} in the browser: ${error}`));
   }
+}
+
+/// Where RELEASES leads, which names the newest release. Asked without
+/// cookies, in a session apart that keeps none, and without naming the
+/// app's version, the system or its language.
+/** @returns {Promise<string>} */
+function newestRelease() {
+  return new Promise((resolve, reject) => {
+    const request = net.request({
+      method: "HEAD",
+      url: RELEASES,
+      session: session.fromPartition("updates"),
+      credentials: "omit",
+      redirect: "manual",
+    });
+    request.setHeader("User-Agent", APP);
+    request.setHeader("Accept-Language", "en");
+    // Not followed, a redirect ends the request with an error, after this.
+    request.on("redirect", (_status, _method, to) => resolve(to));
+    request.on("response", (response) => reject(new Error(`the releases page answered ${response.statusCode}`)));
+    request.on("error", reject);
+    request.end();
+    // Too late does nothing where the answer has come by then.
+    setTimeout(() => {
+      reject(new Error("the releases page didn't answer in time"));
+      request.abort();
+    }, 30_000);
+  });
 }
 
 function guard(/** @type {Electron.WebContents} */ contents) {
@@ -452,6 +486,7 @@ function menu() {
         { label: "Open Invite Link…", accelerator: "CmdOrCtrl+O", click: () => show(SETUP_URL) },
         ...(serverItems.length ? [{ type: /** @type {const} */ ("separator") }, ...serverItems] : []),
         { type: "separator" },
+        ...updateItems(),
         ...settingItems(),
         { type: "separator" },
         process.platform === "darwin" ? { role: "close" } : { role: "quit" },
@@ -479,11 +514,19 @@ function menu() {
       { label: `Open ${APP}`, click: () => reveal() },
       { label: "Mute or Unmute", click: () => toggleMute() },
       { type: "separator" },
+      ...updateItems(),
       ...settingItems(),
       { type: "separator" },
       { label: `Quit ${APP}`, click: () => app.quit() },
     ]),
   );
+}
+
+/// The newer version the person was told of, while they don't have it.
+/** @returns {Electron.MenuItemConstructorOptions[]} */
+function updateItems() {
+  if (!isNewer(toldVersion, app.getVersion())) return [];
+  return [{ label: `Version ${toldVersion} Is Available…`, click: () => openOutside(RELEASES) }, { type: "separator" }];
 }
 
 /// The app's own settings, in the File menu and the tray's.
@@ -559,6 +602,7 @@ if (!app.requestSingleInstanceLock()) {
         safeDialogs: true,
       },
     });
+    win.on("show", () => tellUpdate());
     const stayHidden = hidden;
     hidden = false;
     win.once("ready-to-show", () => stayHidden || win?.show());
@@ -585,6 +629,49 @@ if (!app.requestSingleInstanceLock()) {
     win.focus();
   };
   toggleMute = () => win?.webContents.send("mute-key-pressed");
+
+  /// The newer version found, while the person is still to be told of it.
+  /** @type {string | null} */
+  let newer = null;
+  /// When the newest release was last known. Asked for once a day, and
+  /// again each hour while there is no answer (offline, say).
+  let askedAt = 0;
+  const checkUpdate = async () => {
+    if (Date.now() - askedAt < 24 * 3600_000) return;
+    try {
+      newer = newerVersion(await newestRelease(), app.getVersion());
+      askedAt = Date.now();
+    } catch (error) {
+      console.error(`couldn't ask for the newest release: ${error}`);
+      return;
+    }
+    tellUpdate();
+  };
+  /// Tells the person once of a newer version, over the window and only
+  /// while they have it open, and offers the page to get it from.
+  const tellUpdate = () => {
+    if (!newer || newer === toldVersion || !win?.isVisible()) return;
+    const version = newer;
+    newer = null;
+    dialog
+      .showMessageBox(win, {
+        type: "info",
+        buttons: ["Open the Download Page", "Dismiss"],
+        // It can come while the person types, so Enter opens nothing.
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        message: `${APP} ${version} is available`,
+        detail: `You have ${app.getVersion()}. The download page opens in your browser.`,
+      })
+      .then(({ response }) => {
+        toldVersion = version;
+        saveState();
+        menu();
+        if (response === 0) openOutside(RELEASES);
+      })
+      .catch((error) => console.error(`couldn't tell of version ${version}: ${error}`));
+  };
 
   /// Opens an invite or setup link the system handed the app. Over a
   /// page of the app (a call, say), only once the person agrees.
@@ -704,6 +791,11 @@ if (!app.requestSingleInstanceLock()) {
         pending = null;
       } else {
         open(start());
+      }
+      // Only the installed app: one run from source is updated there.
+      if (app.isPackaged) {
+        void checkUpdate();
+        setInterval(() => void checkUpdate(), 3600_000);
       }
     })
     .catch((error) => {

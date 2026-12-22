@@ -23,6 +23,23 @@ by hand.
   as a file and the install files, signed with the rest. `RELEASE` in it
   names the version, the day and each file's size, in a form other programs
   can read (docs/releases.md).
+- **A signed Android app.** Releases have the Android app as an APK signed
+  with one kept key, so each installs over the one before.
+  **If you have a debug build, or one you built yourself, link a second
+  device or have your password and recovery key at hand before you change
+  to it:** Android makes you uninstall the old app first, and that deletes
+  its data, your keys and the messages kept on the phone included
+  ([android/README.md](android/README.md#install-and-update)).
+- **The desktop app to download.** Releases have it for Windows and Linux.
+  Windows warns that the maker is unknown, as the installer has no
+  certificate; [docs/releases.md](docs/releases.md#checking-an-app-you-downloaded)
+  says how to check it. For macOS, build it from source.
+- **The desktop and Android apps say when a newer version is out**, once for
+  each version, and open the page to get it from. The desktop app's menus keep
+  an entry for it. They download nothing by themselves. To know, they ask
+  GitHub once a day, the desktop app also at each start, and GitHub so sees
+  your IP address and that you use Moose
+  ([desktop/README.md](desktop/README.md#when-a-newer-version-is-out)).
 
 ### Changed
 
@@ -40,6 +57,8 @@ by hand.
   image you built stops its update and says so.
 - `MOOSE_RELEASE` names another place to take a release from, such as a
   folder on a machine that can't download.
+- Whoever makes a release needs wine and the Android key too
+  ([docs/releases.md](docs/releases.md#making-a-release-maintainers)).
 
 ### Fixed
 
@@ -53,6 +72,7 @@ by hand.
   a new place can still be refused while someone guesses, and your home is
   one once your provider gives it another IPv4 address. A passkey still
   signs in there, and devices already signed in stay so.
+- **The Android app opens again.** It closed at once whenever it was started.
 
 ### Security
 
@@ -61,6 +81,8 @@ by hand.
   is used or run unless the release key signed it, and an older version than
   has run there is refused. A message says what was wrong and what to do,
   and the server runs on as it was.
+- The desktop app runs on Electron 45.8.2, with the latest fixes to the
+  Chromium inside it.
 
 ## [0.8.1] - 2026-12-21
 

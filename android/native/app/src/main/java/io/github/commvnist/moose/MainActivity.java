@@ -14,12 +14,14 @@ public class MainActivity extends BridgeActivity {
 
     private Servers servers;
     private AppWebViewClient client;
+    private Updates updates;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         servers = new Servers(this);
+        updates = new Updates(this);
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
         bridge.getWebView().setWebChromeClient(new AppChromeClient(bridge, client));
@@ -42,8 +44,17 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onStart() {
+        super.onStart();
+        updates.check();
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // Capacitor also calls this while it makes the activity, before the
+        // rest of onCreate, which opens the intent itself.
+        if (client == null) return;
         // Over a page of the app (a call, say), a link opens only once the
         // person agrees, as in the desktop app.
         String link = linkIn(intent);

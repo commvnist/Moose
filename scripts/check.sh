@@ -110,7 +110,13 @@ android() {
     npm run web
     npx cap sync android
     cd native
-    ./gradlew --no-daemon testDebugUnitTest assembleDebug
+    # And a release build, shrunk as the one people get, with a key for this alone.
+    key="$(mktemp -d)"
+    trap 'rm -rf "$key"' EXIT
+    keytool -genkeypair -keystore "$key/key.p12" -storetype PKCS12 -alias moose -keyalg RSA -validity 1 \
+        -dname CN=check -storepass throwaway
+    MOOSE_ANDROID_KEY="$key/key.p12" MOOSE_ANDROID_KEY_PASSWORD=throwaway MOOSE_ANDROID_OWN_KEY=1 \
+        ./gradlew --no-daemon testDebugUnitTest assembleDebug assembleRelease
 }
 
 install() {
