@@ -4306,7 +4306,7 @@ test("a browser with an account from before its server was started over is told 
   };
   freshDatabase(dbF);
   let server = await startServer(dbF, domainF, portF);
-  const people = [await person(browser), await person(browser)];
+  const people = [await person(browser), await person(browser), await person(browser)];
   const [owner, member] = people.map(({ page }) => page);
   try {
     // The member's app never learns the server's key, as one up to 0.9.0.
@@ -4314,22 +4314,38 @@ test("a browser with an account from before its server was started over is told 
     await people[1].context.route(card, (route) => (asked++, route.abort()));
     await owner.goto(setupLink(dbF, domainF, originF));
     const read = owner.waitForResponse(card);
-    await member.goto(await found(owner, "Pottery club", "Pia"));
+    const firstInvite = await found(owner, "Pottery club", "Pia");
+    await member.goto(firstInvite);
     await read;
     await join(member, "Pottery club", "Ben");
     await expect.poll(() => asked).toBeGreaterThan(0);
     await send(owner, "from the old days");
     await expect(log(member).getByText("from the old days")).toBeVisible({ timeout: 30_000 });
+    // Someone whose app stays open meanwhile, and who joins the new
+    // community with the old account.
+    const stays = people[2].page;
+    const staysRead = stays.waitForResponse(card);
+    await stays.goto(firstInvite);
+    await join(stays, "Pottery club", "Sol");
+    await staysRead;
+    // The app saves its state before it sends: that it's in is kept.
+    await send(stays, "in at last");
+    await expect(log(owner).getByText("in at last")).toBeVisible({ timeout: 30_000 });
     await owner.goto("about:blank");
     await member.goto("about:blank");
     await stop(server);
     freshDatabase(dbF);
     server = await startServer(dbF, domainF, portF);
     await people[1].context.unrouteAll();
+    await expect(stays.getByRole("heading", { name: `${domainF} was started over` })).toBeVisible({ timeout: 60_000 });
 
-    // The setup link sets the server up, not the old account's app.
+    // Within the hour, only the server's key can tell the owner's app.
     const over = `${domainF} was started over`;
+    await owner.goto(originF);
+    await expect(owner.getByRole("heading", { name: over })).toBeVisible({ timeout: 30_000 });
+    // The setup link sets the server up, not the old account's app.
     const setup = setupLink(dbF, domainF, originF);
+    await owner.goto("about:blank");
     await owner.goto(setup);
     await expect(owner.getByRole("heading", { name: over })).toBeVisible({ timeout: 30_000 });
     await screen(owner, "started-over");
@@ -4338,6 +4354,27 @@ test("a browser with an account from before its server was started over is told 
     expect(await keptMessages(owner)).toBe(0);
     // Under the name someone else had before.
     const invite = await found(owner, "Chess club", "Ben");
+
+    // In the new community with the old account: that one isn't offered up.
+    await stays.goto("about:blank");
+    await stays.goto(invite);
+    await stays.getByRole("button", { name: "Look at the old one" }).click({ timeout: 30_000 });
+    await stays.getByRole("button", { name: "Join Chess club" }).click({ timeout: 30_000 });
+    await expect(stays.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+    await send(stays, "in again");
+    await expect(log(owner).getByText("in again")).toBeVisible({ timeout: 30_000 });
+    await stays.goto("about:blank");
+    await stays.goto(originF);
+    await expect(stays.getByRole("button", { name: "Make it again…" })).toBeVisible({ timeout: 30_000 });
+    await expect(stays.getByRole("heading", { name: over })).toHaveCount(0);
+    await expect(stays.getByRole("button", { name: "Start fresh…" })).toHaveCount(0);
+    // Removed from it, they are told that.
+    await owner.getByRole("complementary").getByRole("button", { name: /Sol/ }).click();
+    await owner.getByRole("button", { name: "Remove…" }).click();
+    await owner.getByRole("dialog", { name: /^Remove or ban/ }).getByRole("button", { name: "Remove", exact: true }).click();
+    await expect(stays.getByText("You were removed from this community.")).toBeVisible({ timeout: 30_000 });
+    await expect(stays.getByRole("heading", { name: over })).toHaveCount(0);
+    await expect(stays.getByRole("button", { name: "Start fresh…" })).toBeVisible();
 
     // Added to the account no hour before the server's key was made, the
     // member's device can't tell this from a backup put back.

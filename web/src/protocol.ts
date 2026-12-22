@@ -403,9 +403,10 @@ export type Request =
   /// Takes this device off the account and deletes all it kept; `anyway`:
   /// even where the home can't be told, which then still lists it.
   | { op: "signOutHere"; anyway: boolean }
-  /// Whether setup link `token` is for setting this server up while this
-  /// device keeps an account the server doesn't have.
-  | { op: "setupOverOld"; token: string }
+  /// Whether the account this device keeps is from before the server was set
+  /// up anew, asked before a setup link (`claim`: its token) or an invite
+  /// link opens. Resolves once the server has said, or can't be asked.
+  | { op: "fromBefore"; claim: string | null }
   /// Puts password `next` in place of `current`.
   | { op: "changePassword"; current: string; next: string }
   /// This device's answer to password changes and sign-ins: they were the
@@ -1104,7 +1105,8 @@ export interface Screen {
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;
   /// The home was set up anew since it had this account, so nothing of the
-  /// account is there and it can't come back with a backup.
+  /// account is there and it can't come back with a backup. Not while the
+  /// account is a member of the community there now: it joined that since.
   startedOver: boolean;
   notice: string | null;
   /// Why this server was stopped, when it serves another community than

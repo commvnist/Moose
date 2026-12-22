@@ -1144,7 +1144,7 @@ function pushNow() {
     stuckIn: stuckIn(),
     warning: accountWarning(),
     signIn: signInAgain(),
-    startedOver: !!listWarning && startedOver,
+    startedOver: !!listWarning && startedOver && !inHome(),
     // With no community shown (none at home), Home is.
     atHome: atHome || !saved?.servers[active],
     home,
@@ -1841,9 +1841,14 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
             screen.notice = "You're still in this community: the connection dropped before you left it. Leave again to go.";
           }
           c.inSince = Date.now();
-          if (c.host === saved?.home) unmarkLeft(c);
+          if (c.host === saved?.home) {
+            homeRefused = false;
+            unmarkLeft(c);
+          }
         } else {
           c.inSince = 0;
+          // Perhaps the home has no such account either.
+          if (c.host === saved?.home && saved.token) void syncList();
         }
         if (elsewhere) {
           const s = c.community!;
@@ -2010,6 +2015,9 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           c.socket = null;
           ws?.close();
           setConnection(c, "offline");
+        } else {
+          homeRefused = true;
+          if (saved.token) void syncList();
         }
         screen.notice = event.message;
         screen.failures += 1;
@@ -7866,6 +7874,9 @@ const ASIDE_SAID = "Some drafts and unsent messages from before couldn't be open
 let accountLost = false;
 /// Whether that is because the home was set up anew.
 let startedOver = false;
+/// Whether the home refused the join this device keeps trying there, as when
+/// it serves another community than the one to join.
+let homeRefused = false;
 const LIST_UNSAVED =
   "You're signed out on this device. Sign in again, so your other devices see changes to your server list.";
 const ACCOUNT_LOST =
@@ -8248,6 +8259,36 @@ async function warnSignedOut() {
   startedOver = accountLost && !accountClosed && (await homeStartedOver());
   listWarning = accountClosed ? ACCOUNT_CLOSED : startedOver ? STARTED_OVER : accountLost ? ACCOUNT_LOST : LIST_UNSAVED;
   push();
+}
+
+/// Whether the account is in the community at its home or on its way in, as
+/// far as this device knows: one joined since the home was set up anew has
+/// its only keys here.
+function inHome(): boolean {
+  const c = saved && conns.get(saved.home);
+  if (!c || c.halted) return false;
+  const joins = !homeRefused && !!saved!.servers[c.host]?.intent?.includes('"join"');
+  return !!c.joining || joins || c.screen.view?.member === true;
+}
+
+/// Whether the account this device keeps is from before the home was set up
+/// anew. A working setup link says so too, where the home's key doesn't
+/// speak against it.
+async function fromBefore(claim: string | null): Promise<boolean> {
+  if (!saved || (!claim && movedTo()) || (await accountHere()) !== false) return false;
+  if (claim) {
+    if (!(await setupLinkWorks(claim, false))) return false;
+    const card = await homeCard();
+    return !!card && saved?.homeKey !== card.key;
+  }
+  await warnSignedOut();
+  // What this device kept says "a member" until the home answers.
+  const until = Date.now() + HOME_TIMEOUT_MS;
+  const home = saved && conns.get(saved.home);
+  while (startedOver && home && inHome() && home.inSince === 0 && Date.now() < until) {
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  return startedOver && !inHome();
 }
 
 /// The home's card as it serves it now, or null when it can't be read.
@@ -10539,10 +10580,8 @@ async function lockOnce(): Promise<boolean> {
     // replaces the recovery key meanwhile, and then writes the item,
     // is never written over with the old key's.
     const listed = await account("GET", "/v1/account/vault");
-    if (listed.status === 401) {
-      listWarning = LIST_UNSAVED;
-      push();
-    }
+    // Also where the home was set up anew while the app was open.
+    if (listed.status === 401) await warnSignedOut();
     if (!listed.ok) return false;
     const { items } = (await listed.json()) as { items: { item: string; version: number }[] };
     const newest = await homeDocument(homeName(saved));
@@ -10719,7 +10758,7 @@ async function signupOpen(): Promise<boolean> {
 /// Whether the setup link with `token` still works, asked by starting an
 /// account with it and leaving it there: a start uses nothing up, and the
 /// server forgets it after some minutes. True where the server doesn't say.
-async function setupLinkWorks(token: string): Promise<boolean> {
+async function setupLinkWorks(token: string, unsure = true): Promise<boolean> {
   // Never used after: it only has to be of the right form.
   const registration = new PasswordRegistration("setup");
   try {
@@ -10730,7 +10769,7 @@ async function setupLinkWorks(token: string): Promise<boolean> {
     });
     return true;
   } catch (error) {
-    return !(error instanceof Problem && error.code === "NOT_PERMITTED");
+    return unsure && !(error instanceof Problem && error.code === "NOT_PERMITTED");
   } finally {
     registration.free();
   }
@@ -12399,8 +12438,8 @@ async function serve(request: Request): Promise<unknown> {
       return await signupOpen();
     case "setupLinkWorks":
       return await setupLinkWorks(request.token);
-    case "setupOverOld":
-      return (await accountHere()) === false && (await setupLinkWorks(request.token));
+    case "fromBefore":
+      return await fromBefore(request.claim);
     case "followMove": {
       if (!saved) return null;
       const heard = saved.heardMove;

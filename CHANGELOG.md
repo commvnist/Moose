@@ -17,7 +17,9 @@ doesn't exist.
   old account from that device and goes on with the setup or invite link.
   Nothing is deleted before you press it, and "Look at the old one" still
   opens the old messages. A server put back from a backup, and someone
-  removed from a community, are told as before.
+  removed from a community, are told as before. A device that last ran 0.9.0
+  or older, and joined less than an hour before the server was started over,
+  can't tell the two apart: there, only the setup link brings up the choice.
 - An account its server lost can be made again also where the app shows that
   you're out of the community: the button was missing there.
 

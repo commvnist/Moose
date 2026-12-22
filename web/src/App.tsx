@@ -212,10 +212,10 @@ export function App() {
   // The page was opened with an account here already: one made or signed in
   // to on an invite page joins with that invite itself.
   const [arrived, setArrived] = useState(false);
-  // An account kept from before this server was set up anew: whether the
-  // setup link opened is for that (null until known), and whether the person
-  // went on to the app with it all the same.
-  const [setupOverOld, setSetupOverOld] = useState<boolean | null>(null);
+  // Whether the account is one kept from before this server was set up anew,
+  // which a setup or invite link waits to know (null until then), and
+  // whether the person went on to the app with it all the same.
+  const [before, setBefore] = useState<boolean | null>(null);
   const [oldKept, setOldKept] = useState(false);
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
@@ -252,8 +252,10 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!arrived || here.page !== "claim") return;
-    client.request<boolean>({ op: "setupOverOld", token: here.token }).then(setSetupOverOld, () => setSetupOverOld(false));
+    if (!arrived || (here.page !== "claim" && here.page !== "invite")) return;
+    client
+      .request<boolean>({ op: "fromBefore", claim: here.page === "claim" ? here.token : null })
+      .then(setBefore, () => setBefore(false));
   }, [arrived, here]);
 
   if (removed) {
@@ -338,21 +340,26 @@ export function App() {
       );
     }
   }
-  const settingUp = arrived && here.page === "claim";
-  if (settingUp && setupOverOld === null) {
+  const linked = arrived && (here.page === "claim" || here.page === "invite");
+  if (linked && before === null) {
     return (
       <Centered>
         <p className="muted">Loading…</p>
       </Centered>
     );
   }
-  if (account && arrived && screen && !oldKept) {
-    const next = here.page === "claim" || here.page === "invite" ? openedAt : null;
-    // Without a link, one still in use on other servers goes on: a banner
-    // in the app says it.
-    if ((screen.startedOver && (next || screen.servers.every((s) => s.home))) || (settingUp && setupOverOld)) {
-      return <StartedOver screen={screen} next={next} onKeep={() => setOldKept(true)} />;
-    }
+  // One that left the community here, or was put out of it, is told that:
+  // it may have joined since.
+  const leftHere = /^(left|removed|banned)$/.test(screen?.servers.find((s) => s.home)?.out ?? "");
+  // Without a link, an account in use on other servers goes on: a banner in
+  // the app says it.
+  if (
+    account &&
+    screen &&
+    !oldKept &&
+    (linked ? before : screen.startedOver && !leftHere && screen.servers.every((s) => s.home))
+  ) {
+    return <StartedOver screen={screen} leftHere={leftHere} next={linked ? openedAt : null} onKeep={() => setOldKept(true)} />;
   }
   if (account && screen) {
     return (
@@ -980,7 +987,8 @@ type Stage =
 /// with, if one was opened.
 function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: string | null; onKeep: () => void; keep: string }) {
   const { busy, error, run } = useRun();
-  const elsewhere = screen.servers.filter((s) => !s.home).map((s) => s.name ?? serverName(s.host));
+  const elsewhere = screen.servers.filter((s) => !s.home || s.confirmed).map((s) => s.name ?? serverName(s.host));
+  const moved = screen.home?.moved;
   const fresh = async () => {
     await client.request({ op: "signOutHere", anyway: true });
     await clearBrowser();
@@ -998,7 +1006,13 @@ function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: stri
             ? ". Then you set up your new community."
             : ". Then you join with your invite link."}
       </p>
-      {elsewhere.length > 0 && (
+      {moved && (
+        <Notice kind="warning" still>
+          Your account moved to {moved.address} and stays there. Starting fresh takes it off this device only, so make
+          sure you can sign in there.
+        </Notice>
+      )}
+      {!moved && elsewhere.length > 0 && (
         <Notice kind="warning" still>
           You joined {listed(elsewhere)} with the old account too. Starting fresh gives up your place there.
         </Notice>
@@ -1019,12 +1033,26 @@ function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: stri
 /// Shown in place of the app until the person says what becomes of the old
 /// account. Nothing is deleted before: it may hold the only copy of its
 /// messages.
-function StartedOver({ screen, next, onKeep }: { screen: Screen; next: string | null; onKeep: () => void }) {
+function StartedOver({
+  screen,
+  leftHere,
+  next,
+  onKeep,
+}: {
+  screen: Screen;
+  leftHere: boolean;
+  next: string | null;
+  onKeep: () => void;
+}) {
   return (
     <Centered>
       <Logo />
       <h1>{serverName(location.host)} was started over</h1>
-      <p className="muted">Your old account and community aren't on it any more. Nobody removed you.</p>
+      <p className="muted">
+        {leftHere
+          ? "Your old account isn't on it any more."
+          : "Your old account and community aren't on it any more. Nobody removed you."}
+      </p>
       <StartFresh screen={screen} next={next} onKeep={onKeep} keep="Look at the old one" />
     </Centered>
   );
