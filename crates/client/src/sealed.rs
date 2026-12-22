@@ -9,9 +9,10 @@
 //! as a request with no session, which the app posts to the server's
 //! `/v1/sealed` ([`Engine::take_sealed`]) and whose answer it feeds back as
 //! any frame ([`Engine::receive`]). Anything the server takes only signed
-//! in (pins, slow mode, files for now), and any text the wallet can't pay
-//! for, goes on the connection as before; a deletion that can't go sealed
-//! does only once the person agreed ([`Signing`]).
+//! in (pins, slow mode, files for now), a text that mentions anyone, and any
+//! text the wallet can't pay for, goes on the connection as before; a
+//! deletion that can't go sealed does only once the person agreed
+//! ([`Signing`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -21,7 +22,7 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
 #[cfg(doc)]
 use crate::Message;
-use crate::{Engine, Event, Notice, Outgoing, Pending, Queued};
+use crate::{Engine, Event, Notice, Outgoing, Pending};
 
 /// Batches one fetch may ask for.
 const MAX_BATCHES: usize = 8;
@@ -298,21 +299,6 @@ impl Engine {
             .as_ref()
             .is_some_and(|c| c.rights <= self.sealing.rights)
             && tokens::period_open(self.sealing.period, self.now)
-    }
-
-    /// Whether `text` mentions what only some senders may: @everyone, or
-    /// a role not everyone may mention.
-    pub(crate) fn mentions_need_sender(&self, text: &Queued) -> bool {
-        let Some(wake) = crate::mentions::wake_hints(text.body()) else {
-            return false;
-        };
-        wake.everyone
-            || wake.roles.iter().any(|id| {
-                self.community
-                    .as_ref()
-                    .and_then(|c| c.roles.get(id))
-                    .is_none_or(|role| !role.mentionable)
-            })
     }
 
     /// What a sealed text in `channel` should do before it is sealed:

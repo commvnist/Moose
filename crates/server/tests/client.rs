@@ -9966,35 +9966,41 @@ async fn texts_in_a_slow_mode_channel_go_signed_in() {
 }
 
 #[tokio::test]
-async fn an_everyone_mention_goes_signed_in_and_a_plain_text_sealed() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
+async fn a_text_that_mentions_anyone_goes_signed_in_and_a_plain_one_sealed() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
     owner_peer.engine.set_sealed_sending(true);
-    // The server wakes for @everyone only from a sender it knows may.
-    owner_peer.send(general, "@everyone the hall is open").await;
-    assert_eq!(sealed_texts(&server).await, 0);
+    let now = owner_peer.clock();
+    let loud = Change::CreateRole(pb::CreateRole {
+        name: "loud".into(),
+        mentionable: true,
+        ..Default::default()
+    });
+    assert!(owner_peer.engine.change(loud, now));
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    let roles = &owner_peer.engine.community().unwrap().roles;
+    let loud = roles.iter().find(|(_, r)| r.mentionable).unwrap().0;
+    let role = format!("<@&{loud}>");
+    // The server wakes for a mention only from a sender it knows, and open
+    // apps notify of @here.
+    let member: String = owner
+        .id()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    for named in [
+        "@everyone".into(),
+        "@here".into(),
+        format!("<@{member}>"),
+        role,
+    ] {
+        owner_peer
+            .send(general, &format!("{named} the hall is open"))
+            .await;
+        assert_eq!(sealed_texts(&server).await, 0, "a text naming {named}");
+    }
     owner_peer.send(general, "and the kettle is on").await;
     assert_eq!(sealed_texts(&server).await, 1);
-    // A role not everyone may mention wakes its holders only from a named
-    // sender too; a mentionable one wakes them from a sealed text.
-    for (name, mentionable) in [("quiet", false), ("loud", true)] {
-        let next = owner_peer.engine.community().unwrap().head_sequence + 1;
-        owner_peer.engine.change(
-            Change::CreateRole(pb::CreateRole {
-                name: name.into(),
-                mentionable,
-                ..Default::default()
-            }),
-            now_ms(),
-        );
-        owner_peer.at_head(next).await;
-        let before = sealed_texts(&server).await;
-        owner_peer.send(general, &format!("<@&{next}> look")).await;
-        assert_eq!(
-            sealed_texts(&server).await,
-            before + i64::from(mentionable),
-            "a text mentioning the {name} role"
-        );
-    }
 }
 
 #[tokio::test]

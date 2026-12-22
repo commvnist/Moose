@@ -443,7 +443,13 @@ padded to one size. The push service sees when a device is woken and which
 home server sent the push, nothing else. Servers send these wakes to their
 members' homes over HTTPS (`POST /v1/push/wake`); the home pushes to its own
 accounts' devices only. The server holding a community learns which members
-each message mentions, so it can wake them; it stores none of it.
+each message mentions, so it can wake them; it stores none of it. It also
+learns who sent a message that mentions anyone, and keeps that with the
+message, as it does for messages with files; most other texts in a
+community's channels reach it without their sender (README.md, "Who wrote a
+message"). A message that names people but not its sender, as apps before
+0.9 send, arrives like any other, but the server wakes nobody for being
+named in it.
 
 Pushes need outbound HTTPS from the server to the push services, which a
 default install has. The desktop app shows notifications only while it runs.

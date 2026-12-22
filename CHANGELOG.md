@@ -6,6 +6,21 @@ Notable changes to Moose, newest first. Versions follow
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
+## [Unreleased]
+
+### Changed
+
+- **A message that mentions someone tells the server who sent it.** In a
+  community's channels the app sends plain texts without their sender, so a
+  member could notify many people and not even the server could say who it
+  was. A message that mentions a member, a role, @everyone or @here now goes
+  with its sender, as one with files does; the server keeps that with the
+  message. Texts that mention nobody go as before. With an app from before
+  0.9 on an updated server, a text that mentions a member, or a role anyone
+  may mention, still arrives and shows, but no longer notifies them while
+  their app is closed, unless they asked for every message: update the apps
+  too.
+
 ## [0.8.1] - 2026-12-21
 
 First look under Settings › Devices, and remove any device you don't know:

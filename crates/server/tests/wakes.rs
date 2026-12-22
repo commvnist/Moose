@@ -314,6 +314,32 @@ async fn at_level_all_every_message_wakes_but_one_that_shows_nothing() {
     assert_eq!(c.erin_browser.next().await["k"], "all");
 }
 
+/// A message sent with no sender wakes nobody for being named in it, only
+/// those who asked for every message.
+#[tokio::test]
+async fn a_message_with_no_sender_wakes_nobody_it_names() {
+    for (level, wakes) in [
+        (pb::WakeLevel::Mentions, None),
+        (pb::WakeLevel::All, Some("all")),
+    ] {
+        let mut c = community(level).await;
+        let sent = pb::SendMessage {
+            channel: c.general,
+            epoch: c.epoch,
+            envelope: vec![1, 2, 3],
+            wake: mention(&c.erin),
+            ..Default::default()
+        };
+        // As `/v1/sealed` does once it stored one.
+        let app = &c.server.app;
+        moose_server::push::after_message(app, &app.community, None, &sent, 0).await;
+        match wakes {
+            None => c.erin_browser.none().await,
+            Some(kind) => assert_eq!(c.erin_browser.next().await["k"], kind),
+        }
+    }
+}
+
 /// What someone sends from one device wakes none of their others.
 #[tokio::test]
 async fn a_message_wakes_no_device_of_its_sender_s() {

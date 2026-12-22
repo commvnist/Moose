@@ -286,6 +286,20 @@ interrupted test left.
   list pins, though a device fetching a pinned message older than the page
   it loaded shows the server that message's id. LiveKit sees who is in
   which call.
+- **Who wrote a message.** In a community's channels the app normally
+  sends plain texts without telling the server who wrote them. **A
+  message that mentions a member, a role, @everyone or @here does tell
+  it:** the server learns who sent it and which members and roles it
+  names, and keeps the sender with the message (as do servers holding
+  copies of it). It wakes no device for a mention in a message that came
+  without its sender; devices set to notify of every message are still
+  woken by one, and an open app still shows a mention that an older or
+  changed app sent so. An edit goes as a plain text does, whatever it
+  names, and its mentions notify nobody. The server is also told the
+  sender of a message with files, of any text in a channel with slow
+  mode, and of every message in direct and group conversations. By the
+  time and the network address, whoever runs a server can often tell the
+  sender of the others too.
 
 The design and its threat model are in
 [docs/design/0001-architecture-services-and-ux.md](docs/design/0001-architecture-services-and-ux.md),

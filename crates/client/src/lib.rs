@@ -7361,13 +7361,13 @@ impl Engine {
         // A text with no files goes sealed where the wallet pays for it;
         // one waiting for tokens goes once they come. A relayed webhook
         // post goes signed in: the server checks who may relay it. So does
-        // an @everyone or a mention of a role not everyone may mention:
-        // the server wakes for those only from a sender it knows may.
+        // one that mentions anyone, @here too: the server knows who calls
+        // people, and wakes for a mention only from a sender it knows.
         let plain = matches!(self.channels[&channel].outbox.front(),
             Some(Outgoing::Text(t)) if t.files().is_empty()
                 && t.relay.is_none()
                 && !t.signed
-                && !self.mentions_need_sender(t));
+                && !mentions::mentions_anyone(t.body()));
         let deletion = match self.channels[&channel].outbox.front() {
             // One that went signed in stays so, as a text does.
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() && t.signed => {
