@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "../src/permissions.js";
+import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "../src/permissions.js";
 
 const APP = new Set(["https://chat.example"]);
 const page = "https://chat.example/";
@@ -85,5 +85,30 @@ test("a page's mute key becomes a shortcut only if it can't take what the person
   // offered.
   for (const hotkey of ["KeyM", "Shift+KeyM", "Digit1", "Alt+KeyE", "Alt+Digit2", "Ctrl+Alt+KeyS", "Alt+Shift+KeyE", "Space", "Ctrl+Space", "Shift+Ctrl+KeyM", "Ctrl+KeyM+KeyN", "F25", "ctrl+KeyM", "", null, 5]) {
     assert.equal(accelerator(hotkey), null, String(hotkey));
+  }
+});
+
+test("only the app's own page, in the window itself, reaches the system's key store", () => {
+  const at = (/** @type {string} */ url, origin = new URL(url).origin) => ({ url, origin });
+  for (const url of [page, "https://chat.example/invite#abc", "https://chat.example/claim#t", "https://chat.example/join#c"]) {
+    const frame = at(url);
+    assert.equal(pageOrigin(frame, frame, APP), "https://chat.example", url);
+  }
+  // A frame within the page, of the same server or another.
+  assert.equal(pageOrigin(at(page), at(page), APP), null);
+  assert.equal(pageOrigin(null, at(page), APP), null);
+  for (const frame of [
+    at("https://other.example/"),
+    at("https://chat.example.evil/"),
+    at("http://chat.example/"),
+    at("https://chat.example:8443/"),
+    at("moose-app://setup/index.html", "moose-app://setup"),
+    // The server's own answer rather than the app's file.
+    at("https://chat.example/v1/media/1"),
+    // Without an origin of its own: a sandboxed page.
+    at(page, "null"),
+    at("about:blank", "https://chat.example"),
+  ]) {
+    assert.equal(pageOrigin(frame, frame, APP), null, `${frame.url} ${frame.origin}`);
   }
 });

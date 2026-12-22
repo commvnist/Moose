@@ -17,21 +17,24 @@ import {
   net,
   powerMonitor,
   protocol,
+  safeStorage,
   session,
   shell,
   Tray,
   utilityProcess,
   webContents,
 } from "electron";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP } from "./name.js";
+import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
-import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
+import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 import { isNewer, newerVersion, RELEASES } from "./update.js";
 
@@ -464,6 +467,23 @@ ipcMain.handle("mute-key", (event, /** @type {unknown} */ hotkey) => {
   }
   return true;
 });
+
+/// The system's key store, for the page to keep this device's key under
+/// (keys.js), and this run of the app: what the page sealed counts for it
+/// only once it has opened in another run.
+const keys = keyStore(safeStorage, process.platform);
+const RUN = randomUUID();
+
+/// `answer` for the app's own page alone, given the page's origin.
+const forPage =
+  (/** @type {(origin: string, value: unknown) => unknown} */ answer) =>
+  (/** @type {Electron.IpcMainInvokeEvent} */ event, /** @type {unknown} */ value) => {
+    const origin = pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins);
+    return origin === null ? { error: "refused" } : answer(origin, value);
+  };
+ipcMain.handle("moose:key-store", forPage(async () => ({ kind: await keys.kind(), run: RUN })));
+ipcMain.handle("moose:seal-key", forPage(keys.seal));
+ipcMain.handle("moose:open-key", forPage(keys.open));
 
 /// Shows `url` in the window, opening one if there is none (macOS keeps
 /// running without windows).

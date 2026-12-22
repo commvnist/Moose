@@ -2,8 +2,9 @@
 // Runs before the app's pages: gives them what the website can't have, a
 // mute key that works while the app is in the background
 // (web/src/desktop.ts), link previews made on this device (preview.js,
-// web/src/previews.ts), and the unread count on the app's icon. main.js
-// answers only the app's own pages.
+// web/src/previews.ts), the unread count on the app's icon, and the
+// system's key store (keys.js, web/src/system.ts). main.js answers only the
+// app's own pages.
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("mooseDesktop", {
@@ -19,4 +20,9 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
   preview: (url) => ipcRenderer.invoke("moose:preview", String(url)),
   /** @param {number} count unread conversations; 0 clears the badge */
   setBadge: (count) => ipcRenderer.invoke("moose:badge", Number(count)),
+  keyStore: () => ipcRenderer.invoke("moose:key-store"),
+  /** @param {Uint8Array} secret */
+  sealKey: (secret) => ipcRenderer.invoke("moose:seal-key", secret),
+  /** @param {Uint8Array} blob */
+  openKey: (blob) => ipcRenderer.invoke("moose:open-key", blob),
 });

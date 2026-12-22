@@ -56,8 +56,8 @@ key's press but not its release.
 
 Hardening: context isolation, the Chromium sandbox for every page, no Node
 in pages, a preload (`src/preload.cjs`) that gives pages only the mute key,
-link previews and the unread count, each answered only for the app's own
-pages,
+link previews, the unread count and the system's key store (below), each
+answered only for the app's own pages,
 no `<webview>`, the server's own content security
 policy on every app page, all permissions refused except writing to the
 clipboard and, on the app's own pages only, the microphone, camera and
@@ -77,6 +77,21 @@ as non-extractable, which stops page scripts from taking it but not
 someone who copies that folder. Once locked, the key is kept only
 wrapped under a PIN or passphrase (record 0007), the same code as the
 website's, so a copied folder opens nothing without it.
+
+### The system's key store
+
+The page can have the system seal a secret of 32 bytes and open it again
+(`src/keys.js`, through Electron's `safeStorage`): on Windows with DPAPI, on
+Linux with the desktop's keyring. What was sealed opens only for the same
+person on the same system, and only for the page of the server it was sealed
+on. The app keeps none of it.
+
+It is answered to the app's own page in the window alone, never to a frame,
+the setup page, or anything a server sent (`src/permissions.js`
+`pageOrigin`). Where Linux has no keyring, Chromium seals with a password
+built into it, which protects nothing: the app takes that for no store. It
+settles which keyring it uses once, so one that was locked when the app
+started is used only after the app was quit and opened again.
 
 ### Passkeys
 
@@ -155,4 +170,5 @@ MOOSE_TEST_DATABASE_URL=postgres://… npm test
 `npm test` checks which addresses run as the app, then drives the app with
 Playwright against a real server on a fresh database. Chromium won't run
 its sandbox as root; run the tests as an ordinary user (on Linux without a
-display, under `xvfb-run`).
+display, under `xvfb-run`). The test of a real keyring needs `gnome-keyring`
+and `dbus-daemon`, and is skipped without them.
