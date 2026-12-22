@@ -1649,6 +1649,13 @@ impl Engine {
         }
     }
 
+    /// Whether this engine's [`Pending::Auth`] is an [`Engine::open_space`]
+    /// it repeats itself: a sign-in of space 0 answers one challenge, and a
+    /// refused relay is given up for the hub.
+    fn opens_own_space(&self) -> bool {
+        self.space != 0 && !self.relaying
+    }
+
     /// This conversation's own server: the one left while reading a replica
     /// or relaying (`server_name` is then the replica's), else
     /// `server_name`.
@@ -4119,7 +4126,7 @@ impl Engine {
                 match r.result {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
-                            && !matches!(pending, Pending::Auth)
+                            && (!matches!(pending, Pending::Auth) || self.opens_own_space())
                             && !self.refusal_stands(&request) =>
                     {
                         // Sent again once the server's allowance refills; an
@@ -10406,6 +10413,34 @@ mod tests {
             assert!(tokens >= 1.0, "refused at {} ms", t - T0);
             tokens -= 1.0;
         }
+    }
+
+    #[test]
+    fn a_space_whose_opening_is_refused_as_too_fast_is_opened_a_second_later() {
+        let mut e = engine();
+        e.space = 9;
+        e.open_space(T0);
+        let (frames, _) = e.take();
+        let first = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+        let refusal = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: first.request_id,
+                result: Some(Reply::Error(pb::Error {
+                    code: ErrorCode::RateLimited.into(),
+                    message: "Slow down.".into(),
+                    ..Default::default()
+                })),
+            })),
+            space: 9,
+        };
+        e.receive(&refusal.encode_to_vec(), T0 + 10).unwrap();
+        let (_, events) = e.take();
+        assert!(events.is_empty());
+        e.tick(T0 + 1_010);
+        let (frames, _) = e.take();
+        assert_eq!(frames.len(), 1);
+        let again = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+        assert_eq!(again.request, Some(Request::OpenSpace(pb::OpenSpace {})));
     }
 
     #[test]

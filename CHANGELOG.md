@@ -32,6 +32,8 @@ doesn't exist.
   conversation your own server passes on.
 - New friends get their conversation again after this device's storage was
   full for a moment. Until now none started until the app was reloaded.
+- A conversation started while the app was still loading a lot opens a
+  moment later. It could stay on "Setting up the conversation…".
 - **Your messages open when your server takes connections but doesn't
   answer.** The app stayed on "Loading…" until the browser gave up. It now
   waits a moment, shows what this device keeps, and connects as soon as it
