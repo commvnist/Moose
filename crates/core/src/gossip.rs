@@ -320,7 +320,9 @@ pub enum Trust {
 /// `attestations` pairs each signer with its verified attestation; one
 /// whose head is not in `log` (not yet caught up, or made up) or dated
 /// further ahead of `now` than [`ATTESTED_AHEAD_SECONDS`] counts for
-/// nothing.
+/// nothing. An owner who took the community over attested the head they
+/// took it on by that entry: the owner before counts as one no more, and
+/// nothing else of the new one need have come yet.
 pub fn moderator_last_seen(
     community: &Community,
     log: &[Signed],
@@ -346,7 +348,12 @@ pub fn moderator_last_seen(
     let owners = newest
         .extract_if(.., |signer, _| community.acts_as_owner(signer))
         .map(|(_, at)| at)
-        .next();
+        .next()
+        .max(
+            community
+                .taken_over_at
+                .filter(|&at| community.acts_as_owner(&community.owner) && !ahead(at, now)),
+        );
     newest.remove(me);
     let mut others: Vec<u64> = newest.into_values().collect();
     others.sort_unstable();
@@ -355,7 +362,11 @@ pub fn moderator_last_seen(
 
 /// Whether an attestation is dated further ahead of `now` than any counts.
 pub fn dated_ahead(attested: &Attested, now: u64) -> bool {
-    attested.created_at > now.saturating_add(ATTESTED_AHEAD_SECONDS)
+    ahead(attested.created_at, now)
+}
+
+fn ahead(at: u64, now: u64) -> bool {
+    at > now.saturating_add(ATTESTED_AHEAD_SECONDS)
 }
 
 /// The trust to show at `now` in a log of `kind`, given the last moderator

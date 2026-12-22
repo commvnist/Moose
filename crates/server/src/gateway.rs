@@ -1572,15 +1572,10 @@ async fn handle(
                 Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
             }
         }
-        Request::GetEntries(g) => {
-            match community
-                .entries(&session.identity, g.after, g.from_start, g.limit)
-                .await
-            {
-                Ok(entries) => to.reply(id, Reply::Entries(entries)),
-                Err(f) => to.failure(id, f),
-            }
-        }
+        Request::GetEntries(g) => match community.entries(&session.identity, &g).await {
+            Ok(entries) => to.reply(id, Reply::Entries(entries)),
+            Err(f) => to.failure(id, f),
+        },
         Request::SubmitEntry(s) => {
             let Some(entry) = s.entry else {
                 return to.error(id, &ApiError::malformed(), "no entry");

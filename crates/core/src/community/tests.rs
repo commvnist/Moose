@@ -1629,6 +1629,295 @@ fn a_communitys_owner_still_cannot_leave() {
     );
 }
 
+/// The offer of the community as `log` stands to `to`, by the recovery key
+/// of `owner`.
+fn offer(log: &Log, owner: &Person, to: PublicKey) -> PbChange {
+    PbChange::SetCommunity(log.state.offer(&owner.recovery, &to).unwrap())
+}
+
+fn take_back() -> PbChange {
+    PbChange::SetCommunity(pb::SetCommunity {
+        offer_to: Some(vec![]),
+        ..Default::default()
+    })
+}
+
+fn take_over(from: &Person) -> PbChange {
+    PbChange::TakeOver(pb::TakeOver {
+        from: from.id().to_vec(),
+    })
+}
+
+#[test]
+fn a_community_changes_hands_once_the_member_offered_it_accepts() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let helper = log
+        .by(&owner, role("Helper", Permissions::KICK_MEMBERS))
+        .sequence;
+    log.by(&owner, set_roles(&owner, &[helper]));
+    log.by(&owner, offer(&log, &owner, bob.id()));
+    assert_eq!(log.state.owner, owner.id(), "an offer alone moves nothing");
+    log.try_by(&carol, take_over(&owner)).unwrap_err();
+    log.by(&bob, take_over(&owner));
+    let head = log.state.head_sequence;
+    assert_eq!(log.state.rights, head, "send tokens from before go stale");
+
+    // Bob has the owner's powers, the owner before what their role gives.
+    let state = Community::replay(&log.entries).unwrap();
+    assert_eq!((state.owner, state.offered_to), (bob.id(), None));
+    assert!(state.base_permissions(&bob.id()) == Permissions::ALL);
+    let left = state.base_permissions(&owner.id());
+    assert!(left.contains(Permissions::KICK_MEMBERS));
+    assert!(!left.contains(Permissions::MANAGE_SERVER));
+    log.try_by(&owner, kick(&bob)).unwrap_err();
+    log.try_by(&bob, PbChange::Leave(pb::Leave {})).unwrap_err();
+    // Bob alone can give it back.
+    log.try_by(&owner, take_over(&bob)).unwrap_err();
+    let mut back = log.clone();
+    back.by(&bob, offer(&back, &bob, owner.id()));
+    back.by(&owner, take_over(&bob));
+    assert_eq!(back.state.owner, owner.id());
+    log.by(&owner, PbChange::Leave(pb::Leave {}));
+    assert!(!log.state.is_member(&owner.id()));
+}
+
+#[test]
+fn an_offer_of_the_community_ends_with_what_it_rested_on() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.by(&owner, invite(b"again", 0, 0));
+    log.by(&owner, offer(&log, &owner, bob.id()));
+    let accepts = |mut log: Log| log.try_by(&bob, take_over(&owner)).is_ok();
+    assert!(accepts(log.clone()));
+
+    let mut taken_back = log.clone();
+    taken_back.by(&owner, take_back());
+    assert!(!accepts(taken_back));
+
+    let mut timed_out = log.clone();
+    timed_out.by(&owner, time_out(&bob, log.time + 1000));
+    assert!(!accepts(timed_out.clone()));
+    timed_out.time += 2000;
+    assert!(accepts(timed_out));
+
+    let mut came_back = log.clone();
+    came_back.by(&bob, PbChange::Leave(pb::Leave {}));
+    came_back.by(&bob, join(&bob, b"again"));
+    assert!(!accepts(came_back));
+
+    // The offer names the key replaced.
+    let new = SigningKey::generate();
+    let statement = sign_rotation(&owner.recovery, owner.id(), new.public(), log.time);
+    let mut rekeyed = log.clone();
+    rekeyed
+        .try_key(&new, rotate(statement, owner.document_by(&new, 1)))
+        .unwrap();
+    assert_eq!(rekeyed.state.offered_to, None);
+    // And another successor disputes them: they offer nothing then.
+    let other = SigningKey::generate();
+    let statement = sign_rotation(&owner.recovery, owner.id(), other.public(), log.time);
+    let mut disputed = rekeyed.clone();
+    let again = offer(&disputed, &owner, bob.id());
+    disputed.try_key(&new, again).unwrap();
+    disputed
+        .try_key(&other, rotate(statement, owner.document_by(&other, 1)))
+        .unwrap();
+    assert_eq!(disputed.state.owner, new.public());
+    assert_eq!(disputed.state.offered_to, None);
+}
+
+#[test]
+fn only_the_owner_offers_the_community_and_only_to_someone_who_could_act_as_its_owner() {
+    let (owner, admin, bob) = (Person::new(), Person::new(), Person::new());
+    let bot = BotKeys::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &admin);
+    log.admit(&owner, &bob);
+    log.by(&owner, add_bot(&bot, vec![]));
+    let admins = log
+        .by(&owner, role("Admins", Permissions::ADMINISTRATOR))
+        .sequence;
+    log.by(&owner, set_roles(&admin, &[admins]));
+    // One invited again after a dispute would own it without its powers.
+    let (mine, theirs) = (SigningKey::generate(), SigningKey::generate());
+    for key in [&mine, &theirs] {
+        let statement = sign_rotation(&bob.recovery, bob.id(), key.public(), log.time);
+        log.try_key(key, rotate(statement, bob.document_by(key, 1)))
+            .unwrap();
+    }
+    log.by(&owner, invite(b"after", 0, 0));
+    let again = PbChange::Join(pb::Join {
+        invite_code: b"after".to_vec(),
+        identity_document: Some(bob.document_by(&mine, 2)),
+        ..Default::default()
+    });
+    log.try_key(&mine, again).unwrap();
+
+    let stranger = Person::new().id();
+    let to_admin = offer(&log, &owner, admin.id());
+    let to = |who| offer(&log, &owner, who);
+    let refused = [
+        (&admin.key, to_admin.clone()),
+        (&owner.key, to(mine.public())),
+        (&owner.key, to(bot.person.id())),
+        (&owner.key, to(owner.id())),
+        (&owner.key, to(stranger)),
+    ];
+    for (author, change) in refused {
+        let entry = log.next(author, change);
+        assert!(log.state.check_new(&entry).is_err());
+        // Releases before offers take such an entry, so replay does too,
+        // and offers nothing by it.
+        let mut state = log.state.clone();
+        state.apply(&entry).unwrap();
+        assert_eq!(state.offered_to, None);
+    }
+    let entry = log.next(&owner.key, to_admin);
+    log.state.check_new(&entry).unwrap();
+}
+
+/// Else a key change, which gives the owner everything else back, wouldn't
+/// give them their community.
+#[test]
+fn whoever_only_got_at_the_owners_sign_in_gives_the_community_to_nobody() {
+    let (owner, thief) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &thief);
+    let real = log.state.offer(&owner.recovery, &thief.id()).unwrap();
+    assert!(log.state.offer(&thief.recovery, &thief.id()).is_none());
+    let mut unsigned = real.clone();
+    unsigned.offer_order = None;
+    let body = real.offer_order.as_ref().unwrap().body.clone();
+    let mut by_identity = real.clone();
+    by_identity.offer_order = Some(owner.key.sign(Purpose::HandOver, body));
+    // One made and taken back serves no more.
+    let mut used = log.clone();
+    used.by(&owner, PbChange::SetCommunity(real.clone()));
+    used.by(&owner, take_back());
+    for (mut log, offer) in [(log.clone(), unsigned), (log, by_identity), (used, real)] {
+        let entry = log.next(&owner.key, PbChange::SetCommunity(offer));
+        assert!(log.state.check_new(&entry).is_err());
+        let mut state = log.state.clone();
+        state.apply(&entry).unwrap();
+        assert_eq!(state.offered_to, None);
+    }
+}
+
+#[test]
+fn a_community_handed_over_on_the_side_a_failover_lost_keeps_its_owner() {
+    let (mut at_fork, [owner, bob, ..]) = community_kept_on_b();
+    at_fork.by(&owner, offer(&at_fork, &owner, bob.id()));
+    let (mut old, mut new) = (at_fork.clone(), at_fork.clone());
+    let head = at_fork.state.head_sequence;
+    let reports = vec![report(&at_fork, &owner, FAILOVER_AFTER_SECONDS)];
+    new.by(&owner, failover("b.example", 7, head, reports));
+    old.by(&bob, take_over(&owner));
+    old.by(&owner, PbChange::Leave(pb::Leave {}));
+    let entries = after_fork(&old, &at_fork);
+    new.by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
+    assert_eq!(new.state.owner, owner.id());
+    assert!(new.state.is_member(&owner.id()));
+    new.by(&bob, take_over(&owner));
+
+    // An offer the owner took back there is none here either.
+    let (mut old, mut new) = (at_fork.clone(), at_fork.clone());
+    let reports = vec![report(&at_fork, &owner, FAILOVER_AFTER_SECONDS)];
+    new.by(&owner, failover("b.example", 7, head, reports));
+    old.by(&owner, take_back());
+    let entries = after_fork(&old, &at_fork);
+    new.by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
+    assert_eq!(new.state.offered_to, None);
+}
+
+/// Which side of a split wins, for every length of the two branches, the
+/// first by row: true for `ours`. Whoever holds either side picks the same,
+/// and as a branch grows the verdict changes once at most: servers that hold
+/// different lengths of one would otherwise each give way to the other.
+fn verdicts(at_fork: &Log, ours: &[Signed], theirs: &[Signed]) -> Vec<Vec<bool>> {
+    let verdict = |i: usize, j: usize| {
+        let (ours, theirs) = (&ours[..=i], &theirs[..=j]);
+        let ours_wins = winning_side(&at_fork.state, ours, theirs).unwrap() == Side::Ours;
+        let turned = winning_side(&at_fork.state, theirs, ours).unwrap() == Side::Theirs;
+        assert_eq!(ours_wins, turned, "lengths {i} and {j}");
+        ours_wins
+    };
+    let rows: Vec<Vec<bool>> = (0..ours.len())
+        .map(|i| (0..theirs.len()).map(|j| verdict(i, j)).collect())
+        .collect();
+    let columns = (0..theirs.len()).map(|j| rows.iter().map(|row| row[j]).collect());
+    for line in rows.iter().cloned().chain(columns) {
+        let changes = line.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(changes <= 1, "{rows:?}");
+    }
+    rows
+}
+
+/// A failover from before a handover, which its signer can date back, loses
+/// to the side that made it, whoever signs it and whatever they may do.
+#[test]
+fn a_failover_from_before_a_community_was_handed_over_does_not_undo_it() {
+    let (mut log, [owner, bob, carol, dave]) = community_kept_on_b();
+    let admin = log
+        .by(&owner, role("Admin", Permissions::ADMINISTRATOR))
+        .sequence;
+    log.by(&owner, set_roles(&owner, &[admin]));
+    log.by(&owner, set_roles(&carol, &[admin]));
+    let hands_over = |log: &mut Log, from: &Person, to: &Person| {
+        log.by(from, offer(log, from, to.id()));
+        log.by(to, take_over(from));
+    };
+    let failed_over = |at_fork: &Log, signer: &Person| {
+        let mut side = at_fork.clone();
+        let reports = vec![report(&side, signer, FAILOVER_AFTER_SECONDS)];
+        let head = side.state.head_sequence;
+        side.by(signer, failover("b.example", 7, head, reports));
+        side
+    };
+
+    // It wins while the community is only offered, and no more from the
+    // handover on, handed back or not.
+    let mut old = log.clone();
+    hands_over(&mut old, &owner, &bob);
+    hands_over(&mut old, &bob, &owner);
+    let old = after_fork(&old, &log);
+    for signer in [&owner, &carol] {
+        let side = after_fork(&failed_over(&log, signer), &log);
+        assert_eq!(verdicts(&log, &side, &old), [[true, false, false, false]]);
+    }
+
+    // The owner's new key isn't someone else's.
+    let mut rekeyed = log.clone();
+    let new = SigningKey::generate();
+    let statement = sign_rotation(&owner.recovery, owner.id(), new.public(), log.time);
+    rekeyed
+        .try_key(&new, rotate(statement, owner.document_by(&new, 1)))
+        .unwrap();
+    let side = after_fork(&failed_over(&log, &carol), &log);
+    assert_eq!(verdicts(&log, &side, &after_fork(&rekeyed, &log)), [[true]]);
+
+    // Where the side that handed it over had failed over itself, another
+    // failover from the same entry doesn't win by denying the first one's
+    // signer the right to it, however its entry hashes.
+    let mut first = failed_over(&log, &carol);
+    hands_over(&mut first, &owner, &bob);
+    let first = after_fork(&first, &log);
+    for later in 0..16 {
+        let mut at = log.clone();
+        at.time += later;
+        let mut second = failed_over(&at, &owner);
+        second.by(&owner, set_roles(&carol, &[]));
+        let demotes = after_fork(&second, &log);
+        assert_eq!(verdicts(&log, &first, &demotes)[2], [true, true]);
+        // Two handovers: whichever hashes lower, as for any two failovers.
+        hands_over(&mut second, &owner, &dave);
+        verdicts(&log, &first, &after_fork(&second, &log));
+    }
+}
+
 fn hub_move(to: &str, space: u64, base_sequence: u64) -> PbChange {
     PbChange::HubMove(pb::HubMove {
         space,

@@ -214,6 +214,10 @@ export type Request =
   /// Opens what the home keeps for the account with the recovery key, and
   /// brings `stuckIn` up to date.
   | { op: "checkRecovery"; recovery: string }
+  /// Offers the community shown, its owner's, to `member`. `recovery` is the
+  /// account's recovery key, which signs the offer; empty uses the one this
+  /// device still holds.
+  | { op: "offerCommunity"; member: string; recovery: string }
   /// Whether this server takes accounts without an invite.
   | { op: "signupOpen" }
   /// Whether the setup link with `token` may still set this server up.
@@ -457,6 +461,11 @@ export type Action =
   | { kind: "setAutomod"; rules: AutomodRule[] }
   /// Lets a member held back by the approval level take part.
   | { kind: "approve"; member: string }
+  /// The owner takes back the offer to hand the community over that
+  /// `offerCommunity` made.
+  | { kind: "withdrawOffer" }
+  /// Accepts it, from `member`, the owner.
+  | { kind: "takeOver"; member: string }
   | { kind: "addBot"; card: string; channels: ChannelGrant[] }
   | { kind: "editBot"; member: string; channels: ChannelGrant[] }
   | { kind: "removeBot"; member: string }
@@ -782,6 +791,8 @@ export interface View {
     moderates: boolean;
     /// Live invite links for anyone that reveal their code when used.
     revealingInvites: number;
+    /// The member the owner offers the community to, hex.
+    offeredTo: string | null;
     /// This member's permissions across the community.
     permissions: number;
     webhooks: Webhook[];

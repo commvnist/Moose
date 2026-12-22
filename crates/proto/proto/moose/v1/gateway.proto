@@ -210,6 +210,10 @@ message GetEntries {
   uint64 after = 1; // returns sequences after this; 0 with from_start to include the founding entry
   bool from_start = 2;
   uint32 limit = 3; // at most 500
+  // Whether the app reads TakeOver, as every one from 0.9 on does. One that
+  // doesn't is told to update where the log holds one, since it would ask
+  // for that entry again and again.
+  bool reads_take_over = 4;
 }
 
 message Entries {

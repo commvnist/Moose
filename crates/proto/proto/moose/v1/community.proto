@@ -45,6 +45,7 @@ message CommunityEntry {
     HubMove hub_move = 37;
     ReplicaSet replica_set = 38;
     LostBranch lost_branch = 39;
+    TakeOver take_over = 40;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
     RemoveBot remove_bot = 82;
@@ -99,6 +100,15 @@ message SetCommunity {
   // breaks them, as releases that predate the field skip it.
   optional VerificationLevel verification_level = 20; // communities only
   optional AutomodRules automod = 21; // replaces the whole rule set
+  // The owner alone: offers the community to the member with this identity
+  // key, in place of any offer before; empty takes the offer back. Nothing
+  // changes hands until that member signs a TakeOver, so releases that
+  // skip this field lose nothing.
+  optional bytes offer_to = 22;
+  // A HandOver, signed by the owner's recovery key: with every offer, not
+  // where one is taken back. Whoever only got at the owner's sign-in then
+  // can't give the community away, which a key change couldn't undo.
+  optional Signed offer_order = 23;
   // Names the log's names key where Found named none; ignored once one is
   // named (the key never changes) or when not 16 bytes.
   optional bytes names_key_id = 30;
@@ -383,6 +393,26 @@ message Reachability {
 // removed); nothing in them widens anyone's access.
 message LostBranch {
   repeated Signed entries = 1;
+}
+
+// Signed by the owner's recovery key: the offer of their community to a
+// member.
+message HandOver {
+  bytes root_hash = 1;
+  bytes from = 2; // the owner's identity key
+  bytes to = 3;
+  // The sequence of the last entry that made an offer or took one back, 0
+  // for none: an order serves for one offer.
+  uint64 after = 4;
+}
+
+// Signed by the member the owner's standing offer names
+// (`SetCommunity.offer_to`): they own the community from here on, and the
+// owner until now is a member with the roles they hold. A kind of its own,
+// not a field: releases before it must stop here and say so rather than go
+// on under an owner who is one no more.
+message TakeOver {
+  bytes from = 1; // the owner's identity key
 }
 
 // Where copies of a conversation's history are kept besides its hub. A

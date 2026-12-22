@@ -11506,6 +11506,26 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return c.screen.failures === failures;
     }
+    case "offerCommunity": {
+      const c = shown();
+      const { failures } = c.screen;
+      const recovery = request.recovery.trim() || unsavedRecovery();
+      if (!recovery) throw new Problem("Enter your recovery key.");
+      const m = memberOf(c.host);
+      if (m && isStuck(m)) {
+        throw new Problem("Your recovery key was replaced by an older version of the app, so it can't hand over this community.");
+      }
+      const action = { kind: "offerCommunity", member: request.member, recovery, sealedRecovery: m?.sealedRecovery };
+      try {
+        engineOf(c)!.act(JSON.stringify(action), Date.now());
+      } catch (error) {
+        throw new Problem(error instanceof Error ? error.message : String(error));
+      }
+      c.screen.notice = null;
+      flush(c);
+      push();
+      return c.screen.failures === failures;
+    }
     case "report": {
       const c = shown();
       orRefused(c.screen, () => {

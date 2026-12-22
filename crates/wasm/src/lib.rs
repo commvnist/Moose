@@ -1973,6 +1973,8 @@ impl Session {
             // `{kind: "approve", member}`: lets a member held back by the
             // approval level take part.
             (Some("approve"), Some(c)) => manage::approval(c, &action)?,
+            // `{kind: "offerCommunity", member, recovery, sealedRecovery?}`.
+            (Some("offerCommunity"), Some(c)) => manage::offer(c, &action)?,
             _ => manage::change_of(&action)?,
         };
         self.changing().change(change, now_ms as u64);
@@ -2434,6 +2436,8 @@ impl Session {
                 // Live invites for anyone that reveal their code: none may
                 // stand while servers keep copies of a community.
                 "revealingInvites": c.revealing_invites(now).len(),
+                // Whom the owner offers the community to, hex.
+                "offeredTo": c.offered_to.as_ref().map(hex),
                 "permissions": c.base_permissions(&me).0,
                 "webhooks": manage::webhooks(c),
             })

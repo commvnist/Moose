@@ -20,8 +20,8 @@
 //! until each answers ([`tell`], `POST /v1/peer/failover`). Each settles
 //! the split against its own copy by the shared core's rule
 //! (`community::winning_side`): the failover's side wins unless its signer
-//! was removed on the other side or that side moved by its own entries
-//! ([`told`]). A copy that loses gives way: an old hub whose log the move
+//! was removed on the other side, or that side moved by its own entries or
+//! handed the community over ([`told`]). A copy that loses gives way: an old hub whose log the move
 //! extends takes it as an entry; one whose log split from it keeps the
 //! winning side's entries (`spaces.superseded`), refuses writes, and its
 //! members' apps follow that side. A hub gives way only to the failover's

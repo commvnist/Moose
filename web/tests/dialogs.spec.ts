@@ -65,7 +65,7 @@ const screen: Screen = {
     community: {
       name: "Book club", root: "", namesKey: null, channels: [channel(1, "general"), channel(2, "design")], categories: [], members: [member], roles: [],
       bans: [], invited: [], replicasOnHomes: true, replicaServers: [], verification: "none", automod: [], verifyWait: 0, moderates: true,
-      revealingInvites: 0, permissions: 1, webhooks: [],
+      revealingInvites: 0, offeredTo: null, permissions: 1, webhooks: [],
     },
   },
   ready: [1, 2],

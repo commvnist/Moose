@@ -6,6 +6,23 @@ Notable changes to Moose, newest first. Versions follow
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
+## [Unreleased]
+
+### Added
+
+- **A community's owner can hand it over to another member.** Open them in
+  the member list, choose "Hand over…" and enter your recovery key, so that
+  nobody who only got into your account can give the community away. It is
+  theirs once they accept; until then you can take the offer back, and after
+  that only they can give it back to you. You stay a member with the roles
+  you have, and can leave, which an owner still can't. The audit log shows
+  both steps. From then on, desktop and Android apps, bots and servers from
+  before 0.9 can't follow that community until they are updated. They keep
+  what they have, say that it has a new owner and that they need an update,
+  may mark newer messages "sent with an invalid community state", and in
+  time can't read or send there. A server can't go back to a version before
+  0.9 with its data either once its community was handed over.
+
 ## [0.8.1] - 2026-12-21
 
 First look under Settings › Devices, and remove any device you don't know:

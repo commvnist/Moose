@@ -5412,6 +5412,7 @@ impl Engine {
                 after,
                 from_start,
                 limit: ENTRIES_PAGE,
+                reads_take_over: true,
             }),
         );
     }

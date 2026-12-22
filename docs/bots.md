@@ -57,6 +57,10 @@ message counts as handed on once its line is printed and, with
 `--forward`, once its POST has landed or was given up. A bot stopped before
 that hands it on again when it starts: its `id` tells repeats apart.
 
+When a community gets another owner, a bot program from before 0.9 can't
+follow it any more, and says to update: build `moose-bot` anew. Its folder
+stays as it is.
+
 A bot runs at the server it was started with and doesn't follow a
 community that moves to another server: once it moved, what the bot sends
 there is refused, as the community's webhooks are (410, below).

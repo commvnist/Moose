@@ -67,7 +67,8 @@ seconds, and one that doesn't answer counts as cut off too. Your server then
 tells the old server, and every server keeping a copy, until each answers.
 If the old server was only cut off and took changes meanwhile, the takeover
 still wins, unless the member who signed it was removed on the old server's
-side or that side moved the conversation itself; the side that loses stops
+side, or that side moved the conversation itself or, for a community, handed
+it over to a new owner; the side that loses stops
 taking writes, its members' apps move to the side that won, and copies that
 took the losing side are deleted and copied again. Until a member's app
 carries over what the losing side removed (members kicked or banned,

@@ -283,11 +283,28 @@ fn describe(
                     vec![say("set the message rules to "), Name(names.join(", "))]
                 });
             }
-            line(
+            if let Some(to) = c.offer_to.as_ref().filter(|to| !to.is_empty()) {
+                said.push(vec![
+                    say("offered to hand the community over to "),
+                    Member(to.clone()),
+                ]);
+            } else if c.offer_to.is_some() {
+                said.push(vec![say("took back the offer to hand the community over")]);
+            }
+            let all = line(
                 "community",
                 all_of(said, vec![say("changed how the community works")]),
-            )
+            );
+            match &c.offer_to {
+                Some(to) if !to.is_empty() => all.about(to),
+                _ => all,
+            }
         }
+        Change::TakeOver(c) => line(
+            "community",
+            vec![say("became the owner in place of "), Member(c.from.clone())],
+        )
+        .about(&c.from),
         Change::CreateCategory(c) => {
             let name = text(Field::CategoryName, &c.name, &c.sealed_name);
             then.named.insert(sequence, name.clone());

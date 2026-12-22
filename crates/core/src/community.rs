@@ -15,7 +15,9 @@
 //!
 //! A log is a community or a conversation ([`pb::SpaceKind`], set by its
 //! founding entry). A conversation caps its members, and its owner may
-//! leave: ownership passes to the remaining member who joined first.
+//! leave: ownership passes to the remaining member who joined first. A
+//! community's owner leaves only once another member has taken it over: the
+//! owner offers it to them, and they accept by an entry of their own.
 //!
 //! The log is never pruned, so the entries a client sends repeatedly by
 //! mistake are refused when they would change nothing: revoking a revoked
@@ -29,7 +31,7 @@ use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Chang
 use sha2::{Digest, Sha256};
 
 use crate::address::Host;
-use crate::identity::{self, IdentityError, KnownIdentity};
+use crate::identity::{self, IdentityError, KnownIdentity, RecoveryKey};
 use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
 use crate::permissions::{self, Evaluation, Overwrite, Permissions};
 
@@ -302,6 +304,16 @@ pub struct Community {
     /// The automod rules every member's app applies ([`crate::automod`]).
     pub automod: Vec<pb::AutomodRule>,
     pub owner: PublicKey,
+    /// The member the owner offers the community to: it is theirs once they
+    /// sign a `TakeOver`. Gone when either of them changes keys, is disputed
+    /// or goes.
+    pub offered_to: Option<PublicKey>,
+    /// The sequence of the last entry that made an offer or took one back:
+    /// the next [`pb::HandOver`] names it.
+    pub offer_changed: u64,
+    /// When the owner took the community over, by their `TakeOver`'s own
+    /// time; `None` for its founder.
+    pub taken_over_at: Option<u64>,
     pub roles: BTreeMap<Id, Role>,
     /// Role ids from lowest to highest; @everyone is always first.
     pub role_order: Vec<Id>,
@@ -383,6 +395,7 @@ fn narrows_rights(change: &PbChange) -> bool {
             | PbChange::DeleteCategory(_)
             | PbChange::RotateIdentity(_)
             | PbChange::SetCommunity(_)
+            | PbChange::TakeOver(_)
     )
 }
 
@@ -591,6 +604,9 @@ impl Community {
             verification: Verification::None,
             automod: Vec::new(),
             owner: author,
+            offered_to: None,
+            offer_changed: 0,
+            taken_over_at: None,
             roles,
             role_order: vec![EVERYONE],
             categories: BTreeMap::new(),
@@ -709,6 +725,66 @@ impl Community {
     /// as owner: whoever else holds its recovery key must gain nothing.
     pub fn acts_as_owner(&self, identity: &PublicKey) -> bool {
         *identity == self.owner && !self.disputed.contains_key(identity)
+    }
+
+    /// Whether `member` could own the community at `time`: a person here,
+    /// not timed out, whose key was never disputed (one invited again after
+    /// a dispute would hold the owner's place without its powers).
+    pub fn may_own(&self, member: &PublicKey, time: u64) -> bool {
+        !self.is_conversation()
+            && *member != self.owner
+            && !self.disputed.contains_key(member)
+            && self
+                .members
+                .get(member)
+                .is_some_and(|m| m.bot.is_none() && m.timeout_until <= time)
+    }
+
+    /// Whether `author`'s offer of the community at `time` stands: made by
+    /// the owner, to someone who may own it, with `order` from the owner's
+    /// recovery key, or taking an offer back.
+    fn offer_stands(
+        &self,
+        author: &PublicKey,
+        to: &[u8],
+        order: Option<&Signed>,
+        time: u64,
+    ) -> bool {
+        self.acts_as_owner(author)
+            && !self.is_conversation()
+            && (to.is_empty()
+                || key(to).is_ok_and(|to| {
+                    self.may_own(&to, time) && order.is_some_and(|o| self.orders(o, &to))
+                }))
+    }
+
+    /// Whether `order` is the owner's recovery key's to offer the community
+    /// to `to` now.
+    fn orders(&self, order: &Signed, to: &PublicKey) -> bool {
+        let recovery = self.members[&self.owner].identity.recovery();
+        recovery.sign_key.verify(Purpose::HandOver, order).is_ok()
+            && order.body == self.hand_over(to).encode_to_vec()
+    }
+
+    fn hand_over(&self, to: &PublicKey) -> pb::HandOver {
+        pb::HandOver {
+            root_hash: self.root_hash.to_vec(),
+            from: self.owner.to_vec(),
+            to: to.to_vec(),
+            after: self.offer_changed,
+        }
+    }
+
+    /// The owner's offer of the community to `to`, which their `recovery`
+    /// key signs; `None` where it isn't the one the log knows them by.
+    pub fn offer(&self, recovery: &RecoveryKey, to: &PublicKey) -> Option<pb::SetCommunity> {
+        let signing = recovery.signing_key();
+        let known = self.members.get(&self.owner)?.identity.recovery();
+        (signing.public() == known.sign_key).then(|| pb::SetCommunity {
+            offer_to: Some(to.to_vec()),
+            offer_order: Some(signing.sign(Purpose::HandOver, self.hand_over(to).encode_to_vec())),
+            ..Default::default()
+        })
     }
 
     /// Position of a member's highest role; the owner is above everyone.
@@ -880,6 +956,26 @@ impl Community {
                 }
                 if let Some(rules) = &c.automod {
                     self.check_automod(rules)?;
+                }
+                if let Some(to) = &c.offer_to {
+                    if !self.acts_as_owner(&author) {
+                        return Err(EntryError::Invalid(
+                            "only the owner can hand over the community",
+                        ));
+                    }
+                    if !to.is_empty() && !self.may_own(&key(to)?, entry.created_at) {
+                        return Err(EntryError::Invalid(
+                            "only a member who isn't a bot, timed out or disputed can own the community",
+                        ));
+                    }
+                    if !self.offer_stands(&author, to, c.offer_order.as_ref(), entry.created_at) {
+                        return Err(EntryError::Invalid(
+                            "the owner's recovery key must sign the offer as it stands now",
+                        ));
+                    }
+                    if self.offered_to == key(to).ok() {
+                        return Err(EntryError::Invalid("the offer changes nothing"));
+                    }
                 }
             }
             Some(PbChange::CreateChannel(c)) if c.slowmode_seconds > MAX_SLOWMODE_SECONDS => {
@@ -1357,6 +1453,12 @@ impl Community {
                     && self.check_automod(&rules).is_ok()
                 {
                     self.automod = rules.rules;
+                }
+                if let Some(to) = c.offer_to
+                    && self.offer_stands(&author, &to, c.offer_order.as_ref(), cx.time)
+                {
+                    self.offered_to = key(&to).ok();
+                    self.offer_changed = cx.sequence;
                 }
                 Ok(Effect::None)
             }
@@ -2137,6 +2239,26 @@ impl Community {
                 self.carry_lost(&c.entries, cx.time)?;
                 Ok(Effect::AccessChanged)
             }
+            PbChange::TakeOver(c) => {
+                self.require_member(&author)?;
+                if self.offered_to != Some(author) || key(&c.from)? != self.owner {
+                    return Err(EntryError::Invalid(
+                        "the owner doesn't offer you the community, or not any more",
+                    ));
+                }
+                if !self.may_own(&author, cx.time) {
+                    return Err(EntryError::Invalid(
+                        "a member who is timed out can't take over the community",
+                    ));
+                }
+                self.owner = author;
+                self.offered_to = None;
+                self.taken_over_at = Some(cx.time);
+                // As its founder: handing it on later holds nobody back as a
+                // new member.
+                self.members.get_mut(&author).expect("checked").approved = true;
+                Ok(Effect::AccessChanged)
+            }
             PbChange::ReplicaSet(c) => {
                 if self.is_conversation() {
                     // As for a move: a conversation has no admins.
@@ -2346,11 +2468,31 @@ impl Community {
     /// is never taken, and a member or role this branch no longer has is
     /// left alone.
     fn narrow(&mut self, before: &Community, after: &Community, time: u64) {
+        // An order used there serves for no offer here.
+        self.offer_changed = self.offer_changed.max(after.offer_changed);
+        // An offer taken back there, or that ended there, ends here too; one
+        // made there isn't taken, nor is its being accepted.
+        if self.offered_to == before.offered_to
+            && after.offered_to != before.offered_to
+            && after.taken_over_at == before.taken_over_at
+        {
+            self.offered_to = None;
+        }
         for (key, was) in &before.members {
             let Some(now) = after.members.get(key) else {
                 if after.retired.contains(key) {
                     // Rotated to another key there: the member stays here
                     // under the old one until their devices rotate again.
+                    continue;
+                }
+                if *key == self.owner
+                    && !self.is_conversation()
+                    && (self.taken_over_at.is_some() || after.taken_over_at.is_some())
+                {
+                    // Owner here but not there, as only one side holds a
+                    // handover. That gave someone more, so it isn't taken
+                    // here, and a community keeps its owner, who couldn't
+                    // leave or be removed here.
                     continue;
                 }
                 if let Some(reason) = after.bans.get(key)
@@ -2424,6 +2566,9 @@ impl Community {
     /// Takes `who` out of the members at `time`, noting what outlasts it.
     fn remove_member(&mut self, who: &PublicKey, time: u64) -> Option<Member> {
         let member = self.members.remove(who)?;
+        if self.offered_to == Some(*who) {
+            self.offered_to = None;
+        }
         let document = member.identity.document();
         let listed = document.devices.iter().map(|d| d.device_key);
         self.gone.insert(
@@ -2486,6 +2631,8 @@ impl Community {
         }
         if self.owner == old {
             self.owner = new;
+            // The offer names the old key.
+            self.offered_to = None;
         }
         let (old_subject, new_subject) = (Subject::Member(old), Subject::Member(new));
         let move_overwrite = |overwrites: &mut BTreeMap<Subject, Overwrite>| {
@@ -2538,6 +2685,7 @@ impl Community {
                 .expect("the owner is a member");
             m.roles.clear();
             m.identity = known;
+            self.offered_to = None;
         } else {
             self.remove_member(&member, cx.time);
         }
@@ -2731,17 +2879,23 @@ pub enum Side {
 /// signed while its hub was out of reach, stored by a copy) wins, unless
 /// it is void: its signer is not entitled to move it at the head of the
 /// other branch (no member there, so the move was backdated; in a
-/// community, without "Manage server" there), or the other branch moved
+/// community, without "Manage server" there), the other branch moved
 /// by its own entries (a move made by hand or placement while the old hub
-/// could be reached). Of two failovers, both void or neither, the one
-/// whose entry hashes lower wins. A branch that doesn't replay loses. None when
-/// neither branch starts with a failover: a split no failover explains is
-/// an equivocation, not settled here.
+/// could be reached), or the community was handed over there, even if
+/// handed back since: a backdated failover would otherwise give it back to
+/// the owner before, whoever signs it, and a verdict that turned back as
+/// that branch grew would have servers that hold different lengths of it
+/// each give way to the other. Of two failovers, both void or neither, the
+/// one whose side handed the community over wins, else the one whose entry
+/// hashes lower. A branch that doesn't replay loses. None when neither
+/// branch starts with a failover: a split no failover explains is an
+/// equivocation, not settled here.
 pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> Option<Side> {
     struct Branch {
         head: Option<Community>,
         failover: Option<(PublicKey, Hash)>,
         moves_after: bool,
+        handed_over: bool,
     }
     let branch = |entries: &[Signed]| {
         let mut state = at_fork.clone();
@@ -2763,10 +2917,14 @@ pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> 
         });
         let skip = usize::from(failover.is_some());
         let moves_after = entries.iter().skip(skip).any(|e| is_move(e).is_some());
+        let takes_over = |e: &Signed| {
+            open_entry(e).is_ok_and(|(e, _)| matches!(e.change, Some(PbChange::TakeOver(_))))
+        };
         Branch {
             head,
             failover,
             moves_after,
+            handed_over: entries.iter().any(takes_over),
         }
     };
     let (a, b) = (branch(ours), branch(theirs));
@@ -2784,7 +2942,7 @@ pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> 
         } else {
             head.require(&signer, Permissions::MANAGE_SERVER).is_ok()
         };
-        !entitled || other.moves_after
+        !entitled || other.moves_after || other.handed_over
     };
     match (a.failover, b.failover) {
         (None, None) => None,
@@ -2801,6 +2959,14 @@ pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> 
         (Some((_, ha)), Some((_, hb))) => Some(match (void(&a, &b), void(&b, &a)) {
             (false, true) => Side::Ours,
             (true, false) => Side::Theirs,
+            // Else a signer could date failovers back until one hashes lower.
+            _ if a.handed_over != b.handed_over => {
+                if a.handed_over {
+                    Side::Ours
+                } else {
+                    Side::Theirs
+                }
+            }
             _ if ha < hb => Side::Ours,
             _ => Side::Theirs,
         }),

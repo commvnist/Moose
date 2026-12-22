@@ -778,6 +778,7 @@ async function hostileCalls(on: boolean) {
 
 test.describe.serial("a community from its setup link", () => {
   let owner: Page;
+  let ownerRecovery: string;
   let erin: Page;
   let sam: Page;
   let bea: Page;
@@ -851,6 +852,7 @@ test.describe.serial("a community from its setup link", () => {
     });
     await owner.reload();
     await setup.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
+    ownerRecovery = (await owner.locator("code.recovery-key").textContent())!;
     await owner.getByRole("button", { name: "I've saved it" }).click();
     await expect(setup).toContainText("2 of 3");
 
@@ -1478,6 +1480,84 @@ test.describe.serial("a community from its setup link", () => {
     await expect(audit).toContainText("Ada removed Erin");
     await expect(audit).toContainText("Ada deleted a message");
     await screen(owner, "7-audit");
+    await owner.getByRole("button", { name: "Close" }).click();
+  });
+
+  test("the owner hands the community to a member once they accept, by keyboard and on a phone, and gets it back the same way", async () => {
+    const card = async (page: Page, name: string) => {
+      await page.getByRole("complementary", { name: "Members" }).getByRole("button", { name }).first().click();
+      return page.getByRole("dialog").getByRole("region", { name: "Ownership" });
+    };
+    // Offered with the keyboard alone, by the recovery key Ada saved.
+    const ownership = await card(owner, "Erin");
+    await ownership.getByRole("button", { name: "Hand over…" }).focus();
+    await owner.keyboard.press("Enter");
+    const asked = owner.getByRole("dialog", { name: "Hand over Book club to Erin?" });
+    await expect(asked).toContainText("only Erin can give it back to you");
+    const typed = asked.getByLabel("Your recovery key");
+    await typed.focus();
+    await owner.keyboard.type("not my recovery key");
+    await owner.keyboard.press("Enter");
+    await expect(asked.getByRole("alert")).toHaveText("That isn't your recovery key.");
+    await typed.fill(ownerRecovery);
+    await owner.keyboard.press("Enter");
+    await expect(ownership).toContainText("Offered to them");
+    const become = erin.getByRole("button", { name: "Become the owner…" });
+    await expect(become).toBeVisible({ timeout: 30_000 });
+    // Taken back, then made again.
+    await ownership.getByRole("button", { name: "Take back" }).click();
+    await expect(become).toHaveCount(0, { timeout: 30_000 });
+    await ownership.getByRole("button", { name: "Hand over…" }).click();
+    await typed.fill(ownerRecovery);
+    await asked.getByRole("button", { name: "Hand over", exact: true }).click();
+    await expect(ownership).toContainText("Offered to them");
+    await owner.getByRole("button", { name: "Close" }).click();
+
+    // Accepted on a phone's screen.
+    const wide = erin.viewportSize()!;
+    await erin.setViewportSize({ width: 360, height: 740 });
+    const channels = erin.getByRole("button", { name: "Channels", exact: true });
+    if (await channels.isVisible()) await channels.click();
+    await become.click();
+    const taken = erin.getByRole("alertdialog", { name: "Take over Book club from Ada?" });
+    await expect(taken).toBeVisible();
+    expect(await erin.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await screen(erin, "8-take-over-phone");
+    await agree(erin);
+    await expect(become).toHaveCount(0);
+    await erin.setViewportSize(wide);
+    const members = owner.getByRole("complementary", { name: "Members" });
+    await expect(members.getByRole("button", { name: /Erin.*owner/ })).toBeVisible({ timeout: 30_000 });
+    await expect(members.getByRole("button", { name: /Ada.*owner/ })).toHaveCount(0);
+
+    // Ada may leave now, and Erin may not.
+    const leaving = async (page: Page, may: boolean) => {
+      await page.getByRole("button", { name: "Community settings" }).click();
+      await expect(page.getByRole("button", { name: "Leave Book club" })).toHaveCount(may ? 1 : 0);
+      await page.getByRole("button", { name: "Close" }).click();
+    };
+    await leaving(owner, true);
+    await leaving(erin, false);
+    // Neither has the other's texts held back meanwhile.
+    await send(erin, "written as the owner");
+    await expect(log(owner).getByText("written as the owner")).toBeVisible({ timeout: 30_000 });
+
+    // Erin hasn't saved her recovery key, so her browser still holds it.
+    const erins = await card(erin, "Ada");
+    await erins.getByRole("button", { name: "Hand over…" }).click();
+    const back = erin.getByRole("dialog", { name: "Hand over Book club to Ada?" });
+    await expect(back).toContainText("This device still has your recovery key");
+    await back.getByRole("button", { name: "Hand over", exact: true }).click();
+    await expect(erins).toContainText("Offered to them");
+    await erin.getByRole("button", { name: "Close" }).click();
+    await owner.getByRole("button", { name: "Become the owner…" }).click({ timeout: 30_000 });
+    await agree(owner);
+    await expect(members.getByRole("button", { name: /Ada.*owner/ })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "Community settings" }).click();
+    await owner.getByRole("button", { name: "Audit log", exact: true }).click();
+    const audit = owner.getByRole("list", { name: "Audit log" });
+    await expect(audit).toContainText("Ada offered to hand the community over to Erin");
+    await expect(audit).toContainText("Erin became the owner in place of Ada");
     await owner.getByRole("button", { name: "Close" }).click();
   });
 
