@@ -27,6 +27,8 @@ oldest. Then update the server, and the apps soon after.
 
 ### Fixed
 
+- **The build command in the guides makes a server image again.** It built
+  a release's bare files instead, and that image couldn't start.
 - **Calls work again in conversations hosted on another server** when your
   own server passes them on, which it does for most. Joining stayed on
   "Connecting…", and leaving and missed calls weren't told either.
@@ -174,6 +176,8 @@ oldest. Then update the server, and the apps soon after.
   call tickets, notifications and anonymous messages.
 - **Your device deletes its messages only on the word of a server your
   account lives on,** not of one that is merely said to be its next home.
+- **Releases are signed with a new key,** the one in deploy/release-signers.
+  No release was signed with the key listed there before: don't trust it.
 
 ## [0.8.0] - 2026-12-21
 
@@ -1727,17 +1731,17 @@ as they are.
 
 ### Security
 
-- **An internal security audit** (docs/security/2026-12-internal-audit.md)
-  and its fixes: servers now limit what a visitor can send before signing
-  in and how many connections one network or site holds; wrong passwords,
-  key-package claims, strangers' inbox messages and relayed bodies are
-  limited per network; a session ends 90 days after it began; servers
-  check a failover notice's premises, bound copied message ids and logs,
-  and read a large relayed body only once the server its header names is
-  known, one at a time per network (the relaying server's signature is
-  still checked with the body). The app shows a
-  message only in the channel its sealed envelope names, takes no history
-  from a removed device, and refuses malformed key material.
+- **An internal security audit** and its fixes: servers now limit what a
+  visitor can send before signing in and how many connections one
+  network or site holds; wrong passwords, key-package claims, strangers'
+  inbox messages and relayed bodies are limited per network; a session
+  ends 90 days after it began; servers check a failover notice's
+  premises, bound copied message ids and logs, and read a large relayed
+  body only once the server its header names is known, one at a time per
+  network (the relaying server's signature is still checked with the
+  body). The app shows a message only in the channel its sealed envelope
+  names, takes no history from a removed device, and refuses malformed
+  key material.
 - **Invites carry a proof** instead of the raw code (readers first): this
   release reads the new form; apps write it from a later release, so older
   apps keep joining.

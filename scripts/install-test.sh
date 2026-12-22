@@ -415,10 +415,12 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 rm -rf "$WORK/stack" && mv "$WORK/new" "$WORK/stack"
 
-# Uninstalling keeps the data unless told otherwise at a terminal.
-if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" uninstall --delete-data > "$WORK/out9" 2>&1 < /dev/null; then
+# Uninstalling keeps the data unless told otherwise at a terminal. In a
+# session of its own it has none, also when this test was started at one.
+if MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/stack/install.sh" uninstall --delete-data > "$WORK/out9" 2>&1 < /dev/null; then
     echo "FAIL data deleted without an answer"; exit 1
 fi
+check "deleting the data needs an answer at a terminal" "grep -q 'needs an answer typed at a terminal' '$WORK/out9'"
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" uninstall > "$WORK/out9b" 2>&1 || { cat "$WORK/out9b"; exit 1; }
 check "uninstall stops the server and keeps its data" "[ -z \"\$(docker ps -aq --filter label=com.docker.compose.project=moose)\" ] && docker volume inspect moose_postgres moose_media >/dev/null && [ -s '$WORK/stack/.env' ]"
 if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; then
