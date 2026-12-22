@@ -849,7 +849,19 @@ impl Community {
                 granted
             };
         }
-        let overwrites = self.overwrites_of(c);
+        self.member_permissions(member, self.overwrites_of(c), now)
+    }
+
+    /// A person's permissions wherever `overwrites` apply, at time `now`.
+    fn member_permissions(
+        &self,
+        member: &PublicKey,
+        overwrites: &BTreeMap<Subject, Overwrite>,
+        now: u64,
+    ) -> Permissions {
+        let Some(m) = self.members.get(member) else {
+            return Permissions::NONE;
+        };
         let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
         permissions::in_channel(&Evaluation {
             is_owner: self.acts_as_owner(member),
@@ -871,10 +883,22 @@ impl Community {
     /// What a member holding `role` and no other could do in one channel,
     /// with nothing set for them alone.
     pub fn role_permissions(&self, role: Id, channel: Id) -> Permissions {
-        let (Some(r), Some(c)) = (self.roles.get(&role), self.channels.get(&channel)) else {
+        self.channels
+            .get(&channel)
+            .map_or(Permissions::NONE, |c| {
+                self.lone_role_permissions(role, self.overwrites_of(c))
+            })
+    }
+
+    /// The same wherever `overwrites` apply.
+    fn lone_role_permissions(
+        &self,
+        role: Id,
+        overwrites: &BTreeMap<Subject, Overwrite>,
+    ) -> Permissions {
+        let Some(r) = self.roles.get(&role) else {
             return Permissions::NONE;
         };
-        let overwrites = self.overwrites_of(c);
         let get = |id| overwrites.get(&Subject::Role(id)).copied();
         let held = role != EVERYONE;
         permissions::in_channel(&Evaluation {
