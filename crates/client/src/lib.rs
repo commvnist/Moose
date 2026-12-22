@@ -10444,6 +10444,32 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_the_home_refuses_as_too_fast_ends_and_is_not_asked_again() {
+        let mut e = engine();
+        e.space = 9;
+        e.reading = Some(("hub.example".into(), 5));
+        e.relaying = true;
+        e.open_space(T0);
+        let (frames, _) = e.take();
+        let first = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+        let refusal = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: first.request_id,
+                result: Some(Reply::Error(pb::Error {
+                    code: ErrorCode::RateLimited.into(),
+                    ..Default::default()
+                })),
+            })),
+            space: 9,
+        };
+        e.receive(&refusal.encode_to_vec(), T0 + 10).unwrap();
+        let (_, events) = e.take();
+        assert!(matches!(events[..], [Event::RelayEnded { .. }]));
+        e.tick(T0 + 1_010);
+        assert!(e.take().0.is_empty());
+    }
+
+    #[test]
     fn a_request_refused_as_too_fast_goes_again_a_second_later() {
         let mut e = engine();
         e.tick(T0);

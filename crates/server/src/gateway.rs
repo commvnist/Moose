@@ -1140,7 +1140,7 @@ async fn run(
                     let response = if request.space == 0 {
                         to.error(request.request_id, &ApiError::malformed(), "open space 0")
                     } else if opened.len() >= MAX_OPEN_SPACES {
-                        let e = ApiError::new(ErrorCode::RateLimited, "Too many conversations open at once on this connection.");
+                        let e = ApiError::new(ErrorCode::Unavailable, "Too many conversations open at once on this connection.");
                         to.error(request.request_id, &e, "open spaces")
                     } else {
                         opened.open(request.space);
