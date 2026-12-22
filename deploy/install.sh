@@ -1093,6 +1093,58 @@ start_encrypting() {
 
 encrypted() { "$AGE" -R "$RECIPIENT" -r "$PROBE_HALF"; }
 
+# Encrypts a backup that is readable. Which of its files count changes with
+# SHA256SUMS, once those encrypted were read back from the disk.
+encrypt_backup() { # encrypt_backup <its folder>
+    local f to
+    for f in postgres.dump .env; do
+        to="$1/postgres.dump.age"
+        [ "$f" != .env ] || to="$1/env.age"
+        encrypted < "$1/$f" > "$to.part" && sync "$to.part" \
+            && [ "$(opened "$to.part" "$PROBE" | sha256sum)" = "$(sha256sum < "$1/$f")" ] \
+            && touch -r "$1/$f" "$to.part" && mv -f "$to.part" "$to" || return 1
+    done
+    sed -n '1s/^# //p' "$RECIPIENT" > "$1/key" && sync "$1/key" && sum_up "$1" && sync "$1"
+}
+
+# Encrypts the backups from before there was a key, oldest first. Cut off
+# anywhere, the next backup goes on with it.
+encrypt_old_backups() {
+    local b d done free
+    done=0
+    for b in $(backups); do
+        d="$DIR/backups/$b"
+        if ! is_encrypted "$d"; then
+            free="$(free_kb "$d")"
+            if [ "${free:-0}" -le $(($(du -k "$d/postgres.dump" | cut -f 1) + 1048576)) ]; then
+                warn "The disk is too full to encrypt the older backups, so they stay readable. The next backup tries again"
+                break
+            fi
+            doing "Encrypting the backup of $(backup_time "$d")"
+            [ -n "$PROBE" ] || start_encrypting
+            if [ -f "$d/SHA256SUMS" ] && ! (cd "$d" && sha256sum -c --quiet SHA256SUMS) >> "$LOG" 2>&1 || ! (umask 077; encrypt_backup "$d") 2>> "$LOG"; then
+                rm -f "$d/"*.part
+                warn "The backup $b is damaged or couldn't be encrypted, so it stays as it is, readable. Why: $(last_line < "$LOG")"
+                continue
+            fi
+            done=$((done + 1))
+        fi
+        [ ! -s "$d/postgres.dump.age" ] || [ ! -s "$d/env.age" ] || rm -f "$d/postgres.dump" "$d/.env"
+    done
+    PROBE=""
+    [ "$done" != 0 ] || return 0
+    ok "$done older backup$(s_if "$done") here $([ "$done" = 1 ] && echo is || echo are) encrypted now too"
+    say "If you copied any to another machine, those copies are still readable: delete"
+    say "postgres.dump and .env there, in each backup's folder, once the encrypted files"
+    say "are there too."
+}
+
+# How many backups here hold readable files.
+readable_backups() {
+    local b
+    for b in $(backups); do [ ! -e "$DIR/backups/$b/postgres.dump" ] && [ ! -e "$DIR/backups/$b/.env" ] || echo "$b"; done | wc -l
+}
+
 # Shows NEW_KEY, on the terminal alone and on a screen of its own, until its
 # owner has saved it.
 show_new_key() {
@@ -1980,6 +2032,8 @@ back_up() { # back_up [--nightly]
     take_backup
     drop_old_backups
     ok "Backup taken and read back: $DIR/backups/$BACKUP ($(du -sh "$DIR/backups/$BACKUP" | cut -f 1))"
+    # What a cut-off run left readable, if anything.
+    ! has_key || encrypt_old_backups
     [ -e "$DIR/backups/.copied" ] || look_at_copies
 }
 
@@ -2034,6 +2088,7 @@ backup_key() { # backup_key [check [--key-file <file>] | new]
         ok "Backup taken and read back: $DIR/backups/$BACKUP"
         [ "$older" = 0 ] || say "The $older encrypted backup$(s_if "$older") made before open$([ "$older" != 1 ] || printf s) only with the key of then, so keep that too, for as long as any of them is left, here or elsewhere."
     fi
+    encrypt_old_backups
 }
 
 # Tells of the key at the end of an install or update, to someone who is
@@ -2676,7 +2731,11 @@ look_at_backups() {
 }
 
 look_at_key() {
-    if is_whole_recipient; then ok "Backups are encrypted with the key $(say_key "$RECIPIENT")"
+    local readable
+    if is_whole_recipient; then
+        ok "Backups are encrypted with the key $(say_key "$RECIPIENT")"
+        readable="$(readable_backups)"
+        [ "$readable" = 0 ] || attention "$readable older backup$(s_if "$readable") here $([ "$readable" = 1 ] && echo is || echo are) still readable" "To encrypt what is left: sudo $MOOSE backup"
     elif has_key; then wrong "The public half of the backup key, $RECIPIENT, is damaged, so no backups are made" "To make a new key: sudo $MOOSE backup-key new"
     else attention "Backups aren't encrypted: whoever gets a copy can read who is on this server and pretend to be it" "To encrypt them: sudo $MOOSE backup-key"; fi
 }
