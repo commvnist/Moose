@@ -1,11 +1,12 @@
-// Signing out of the device in use, and changing the account's password.
+// Signing in with the recovery key, signing out of the device in use,
+// changing the account's password and deleting the account.
 
 import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
 import { clearBrowser } from "./notify";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
-import type { HomeScreen, Screen } from "./protocol";
+import type { Deleted, HomeScreen, Screen } from "./protocol";
 import { client } from "./session";
 import { SaveRecoveryKey } from "./Setup";
 import { Dialog } from "./ui/Dialog";
@@ -151,6 +152,156 @@ export function ChangePassword({ home, onClose }: { home: HomeScreen; onClose: (
           disabled={!needs || !current || !next}
           onCancel={onClose}
         />
+      </form>
+    </Dialog>
+  );
+}
+
+/// Signs this browser in with the recovery key, for someone who lost their
+/// password, passkey and devices, and sets a new password. `fixed` where
+/// the account kept here is the one to sign in to.
+export function SignInRecovery({
+  name: given,
+  fixed,
+  inviteCode,
+  onDone,
+  onBack,
+}: {
+  name: string;
+  fixed: boolean;
+  inviteCode?: string;
+  onDone: () => void;
+  onBack: () => void;
+}) {
+  const [name, setName] = useState(given);
+  const [recovery, setRecovery] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ready = name.trim() && recovery.trim() && password;
+  async function signIn(event: FormEvent) {
+    event.preventDefault();
+    if (!ready) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await client.request({ op: "signInRecovery", name, recovery, password, inviteCode });
+      onDone();
+    } catch (e) {
+      setBusy(false);
+      setError((e as Error).message);
+    }
+  }
+  return (
+    <form onSubmit={signIn} className="stack sign-in">
+      <label>
+        <span>Your name here</span>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder={`you@${location.hostname}`}
+          autoComplete="username"
+          readOnly={fixed}
+          disabled={busy}
+        />
+      </label>
+      <label>
+        <span>Recovery key</span>
+        <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
+      </label>
+      <label>
+        <span>New password</span>
+        <input
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          placeholder="At least 12 characters"
+          autoComplete="new-password"
+          aria-describedby="recovered-password-hint"
+          disabled={busy}
+        />
+        <PasswordHint id="recovered-password-hint" password={password} names={[name]} />
+      </label>
+      {error && <Notice kind="error">{error}</Notice>}
+      <button className="primary" type="submit" disabled={busy || !ready}>
+        {busy ? "Signing in…" : "Sign in"}
+      </button>
+      <button type="button" className="link" onClick={onBack} disabled={busy}>
+        Sign in another way
+      </button>
+    </form>
+  );
+}
+
+/// Says what goes and what can't, and deletes the account by its recovery
+/// key.
+export function DeleteAccount({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
+  const [recovery, setRecovery] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  /// Once deleted: the communities and groups that go on listing it.
+  const [listing, setListing] = useState<string[] | null>(null);
+  /// Communities that this device knows nothing of now, to be asked about.
+  const [unread, setUnread] = useState<string[]>([]);
+  async function remove(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const done = await client.request<Deleted>({ op: "deleteAccount", recovery, confirmed: unread });
+      if (!done.deleted) {
+        setUnread(done.unread);
+        setBusy(false);
+        return;
+      }
+      setListing(done.listing);
+      await clearBrowser();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  }
+  if (listing) {
+    const done = () => location.replace("/");
+    return (
+      <Dialog title="Your account is deleted" onClose={done}>
+        <div className="stack">
+          <p>Your other devices delete what they kept the next time they're online.</p>
+          {listing.length > 0 && <p>These weren't left and still list you as a member: {listing.join(", ")}.</p>}
+          <FormEnd action="Done" onAction={done} />
+        </div>
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog title="Delete your account?" onClose={onClose}>
+      <form className="stack" onSubmit={remove}>
+        <p>
+          {home.address} is deleted from its server, with your friends list and settings, and you leave your communities and
+          groups. Your devices delete the messages and files they kept. This can't be undone, and nobody can use the name
+          again.
+        </p>
+        <p>What you sent stays with the people you sent it to.</p>
+        <label>
+          <span>Recovery key</span>
+          <input
+            value={recovery}
+            onChange={(e) => setRecovery(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
+            autoFocus data-autofocus
+          />
+          <small className="muted">Asked for so that nobody who only learned your password can do this.</small>
+        </label>
+        {unread.length > 0 && (
+          <Notice kind="error">
+            This device can't read {unread.join(", ")} now. You'd stay on the member list there, and a community you own
+            would be left with nobody to manage it. Delete your account anyway?
+          </Notice>
+        )}
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action={unread.length > 0 ? "Delete anyway" : "Delete account"} danger busy={busy && "Deleting…"} disabled={!recovery.trim()} onCancel={onClose} />
       </form>
     </Dialog>
   );

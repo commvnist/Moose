@@ -329,7 +329,10 @@ pub async fn space_naming<'a>(
 
 /// Whether `grant` lets `to` copy `conversation`, hosted here: a
 /// `CopyGrant` naming this server, the conversation's id here and `to`,
-/// unexpired and running at most 8 days, signed by a member now.
+/// unexpired and running at most 8 days, signed by a member now, whose
+/// account here is neither suspended nor deleted. Once the conversation
+/// moved to `to`, its other members need the copy too, and the grant counts
+/// whoever gave it.
 pub async fn granted(
     app: &App,
     conversation: &CommunityService,
@@ -343,13 +346,26 @@ pub async fn granted(
         return false;
     };
     let now = now_seconds();
-    g.hub == app.config.domain.to_string()
+    let valid = g.hub == app.config.domain.to_string()
         && g.space == conversation.space()
         && Host::parse(&g.to).ok().as_ref() == Some(to)
         && g.expires > now
         && g.expires <= now.saturating_add(GRANT_FOR)
         && member.verify(Purpose::CopyGrant, grant).is_ok()
-        && conversation.is_member(&member).await
+        && conversation.is_member(&member).await;
+    if !valid {
+        return false;
+    }
+    if conversation
+        .moved_to()
+        .await
+        .is_some_and(|hub| hub.domain == *to)
+    {
+        return true;
+    }
+    let keys = crate::operator::keys_anywhere(app, &member).await;
+    let ended = crate::operator::shut_out(&app.pool, &keys).await;
+    ended.is_ok_and(|why| why.is_none())
 }
 
 /// The `Moose-Grant` header's grant, if it carries one; a header that

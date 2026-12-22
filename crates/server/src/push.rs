@@ -101,7 +101,7 @@ const LEVEL_ALL: i16 = 2;
 
 /// Why a device is woken. Serialized lowercase in requests and pushes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Kind {
     /// A conversation's message, or an inbox item.
     Message,
@@ -113,6 +113,9 @@ pub enum Kind {
     /// own accounts: no request can ask for one.
     #[serde(skip_deserializing)]
     Account,
+    /// A new sign-in to the account, as with `Account`.
+    #[serde(skip_deserializing)]
+    SignIn,
 }
 
 impl Kind {
@@ -127,6 +130,7 @@ impl Kind {
             Kind::Mention => "mention",
             Kind::All => "all",
             Kind::Account => "account",
+            Kind::SignIn => "sign-in",
         }
     }
 }
@@ -269,7 +273,7 @@ impl Push {
     fn wake(&self, account: &str, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
         // One about the account always goes: a message sent just before
         // must not be able to hold it back.
-        if kind != Kind::Account {
+        if !matches!(kind, Kind::Account | Kind::SignIn) {
             // Charged first, so that one it refuses isn't kept as sent.
             let Ok(charge) = self.by_session.charge(&session, Instant::now()) else {
                 return;

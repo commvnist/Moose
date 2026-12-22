@@ -2090,6 +2090,18 @@ impl CommunityService {
             }
             .into());
         }
+        // A new key brings nobody back in whose account here is suspended or
+        // was deleted.
+        if let Some(Change::RotateIdentity(r)) = &entry.change
+            && let Some(old) = crate::log_allowance::replaced(r)
+            && let Some(why) = crate::operator::shut_out(&self.pool, &[old]).await?
+        {
+            return Err(match relay {
+                Some(_) => self.put_off(signed, now).await,
+                None => ApiError::new(ErrorCode::NotPermitted, why.message),
+            }
+            .into());
+        }
         let hash = community::entry_hash(signed);
         let accepted = pb::EntryAccepted {
             sequence: entry.sequence,

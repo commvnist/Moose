@@ -37,6 +37,7 @@ pub enum Purpose {
     MemberBinding,
     SessionProof,
     HandOver,
+    RecoveryOrder,
 }
 
 impl Purpose {
@@ -70,6 +71,7 @@ impl Purpose {
             Purpose::BotCard => b"moose.v1 bot-card",
             Purpose::SessionProof => b"moose.v1 session-proof",
             Purpose::HandOver => b"moose.v1 hand-over",
+            Purpose::RecoveryOrder => b"moose.v1 recovery-order",
         }
     }
 

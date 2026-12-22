@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hmac::{Hmac, Mac};
-use moose_core::account::{Suite, verify_session_proof};
+use moose_core::account::{RecoveryOrder, Suite, verify_session_proof};
 use moose_core::address;
 use moose_core::community::{Hash, invite_code_hash};
 use moose_core::identity::{self, IdentityError, KnownIdentity};
@@ -499,11 +499,16 @@ pub struct PasswordChangeStart {
 }
 
 /// Finishes it, with a sign-in under the current password begun at
-/// `/v1/account/password/login/start`.
+/// `/v1/account/password/login/start`, or else with the recovery key's
+/// order for this upload (`RecoveryOrder::Password`).
 #[derive(Deserialize, Serialize, Debug)]
 pub struct PasswordChangeFinish {
+    #[serde(default)]
     pub login_ceremony: String,
+    #[serde(default)]
     pub finalization: String,
+    #[serde(default)]
+    pub recovery: Option<String>,
     pub ceremony: String,
     pub upload: String,
     /// The vault key wrapped under the new password: the vault item
@@ -611,6 +616,15 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
         .bind(PLACE_DAYS)
         .execute(pool)
         .await?;
+    for lapsed in [
+        "DELETE FROM removed_devices WHERE lapses_at < now()",
+        "DELETE FROM announced_moves WHERE lapses_at < now()",
+        // Made by a version up to 0.8.1, which takes no note of a suspension.
+        "DELETE FROM account_sessions s USING home_accounts a
+         WHERE a.name = s.name AND a.suspended_at IS NOT NULL",
+    ] {
+        sqlx::query(lapsed).execute(pool).await?;
+    }
     Ok(())
 }
 
@@ -781,8 +795,12 @@ enum Admitted {
     Open,
     /// A member of this server's community moving its home here: `known`
     /// is what the community's log knows of the identity, with the
-    /// document the proof carried offered to it.
-    Member { known: Box<KnownIdentity> },
+    /// document the proof carried offered to it; `member_key` is one the
+    /// proof showed to be the identity's here.
+    Member {
+        known: Box<KnownIdentity>,
+        member_key: Option<PublicKey>,
+    },
 }
 
 fn not_a_member() -> Failure {
@@ -830,13 +848,18 @@ async fn admit_member(
             "This device's clock is more than 5 minutes out. Correct it, then try again.",
         ));
     }
+    not_shut_out(app, &document.identity_key, None).await?;
+    let member_key = shown_member_key(app, proof, &document, name);
+    if let Some(member_key) = &member_key {
+        not_shut_out(app, member_key, None).await?;
+    }
     let mut known = match admitting_member(app, &document.identity_key).await {
         Ok(known) => known,
         // Not a member by its identity: perhaps by a member key the proof
         // binds to it.
         Err(refused) if proof.member_profile.is_some() => {
             // Refused as the identity is unless the proof shows the key.
-            let Some(member_key) = shown_member_key(app, proof, &document, name) else {
+            let Some(member_key) = member_key else {
                 return Err(refused);
             };
             // Then admitted as an identity would be: by this server's
@@ -846,6 +869,7 @@ async fn admit_member(
             let known = KnownIdentity::first_seen(&signed).map_err(|_| Failure::malformed())?;
             return Ok(Admitted::Member {
                 known: Box::new(known),
+                member_key: Some(member_key),
             });
         }
         Err(refused) => return Err(refused),
@@ -858,7 +882,26 @@ async fn admit_member(
     }
     Ok(Admitted::Member {
         known: Box::new(known),
+        member_key,
     })
+}
+
+/// Refuses an identity whose account here is suspended or was deleted, by
+/// any key it had as `known` says.
+pub(crate) async fn not_shut_out(
+    app: &App,
+    identity: &PublicKey,
+    known: Option<&KnownIdentity>,
+) -> Result<(), Failure> {
+    let keys = crate::operator::keys_of(identity, known);
+    match crate::operator::shut_out(&app.pool, &keys).await? {
+        None => Ok(()),
+        Some(why) => Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            &why.message,
+        )),
+    }
 }
 
 /// The member key `proof` shows `document`'s identity holds: its profile
@@ -1084,7 +1127,7 @@ async fn admit(
 }
 
 /// Whether an account other than `replacing`, which a move replaces, holds
-/// `name`.
+/// `name`, or a deleted one held it.
 async fn name_taken(
     db: impl sqlx::PgExecutor<'_>,
     name: &str,
@@ -1092,7 +1135,8 @@ async fn name_taken(
 ) -> Result<bool, Failure> {
     let taken: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM home_accounts
-                        WHERE name = $1 AND name IS DISTINCT FROM $2)",
+                        WHERE name = $1 AND name IS DISTINCT FROM $2)
+             OR EXISTS (SELECT 1 FROM closed_names WHERE name = $1)",
     )
     .bind(name)
     .bind(replacing)
@@ -1174,7 +1218,7 @@ async fn moving_from(
 /// creation runs it again under the admission lock.
 async fn check_free(app: &App, name: &str, admitted: &Admitted) -> Result<(), Failure> {
     let mut replacing = None;
-    if let Admitted::Member { known } = admitted {
+    if let Admitted::Member { known, .. } = admitted {
         let mut conn = app.pool.acquire().await?;
         replacing = moving_from(app, &mut conn, known).await?;
     }
@@ -1216,6 +1260,11 @@ async fn create_account(
             "The identity document must name {expected}."
         )));
     }
+    let known = match &admitted {
+        Admitted::Member { known, .. } => Some(known.as_ref()),
+        _ => None,
+    };
+    not_shut_out(app, &document.identity_key, known).await?;
     let items = parse_vault(&account.vault)?;
     let device = match device_key(account.device_key.as_deref())? {
         Some(key) if document.device(&key).is_err() => {
@@ -1260,7 +1309,7 @@ async fn create_account(
         .await?;
     let mut replacing = None;
     match &admitted {
-        Admitted::Member { known } => {
+        Admitted::Member { known, .. } => {
             replacing = moving_from(app, &mut tx, known).await?;
             if name_taken(&mut *tx, name, replacing.as_deref()).await? {
                 return Err(name_taken_failure());
@@ -1364,6 +1413,20 @@ async fn create_account(
     if let WayIn::Passkey(passkey) = way_in {
         insert_passkey(&mut tx, name, passkey).await?;
     }
+    if let Admitted::Member {
+        member_key: Some(member_key),
+        ..
+    } = &admitted
+    {
+        sqlx::query(
+            "INSERT INTO account_member_keys (member_key, name) VALUES ($1, $2)
+             ON CONFLICT (member_key) DO UPDATE SET name = excluded.name",
+        )
+        .bind(member_key.as_bytes().as_slice())
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    }
     if let Admitted::Invite { code_hash, .. } = &admitted {
         sqlx::query("INSERT INTO account_admissions (code_hash, name) VALUES ($1, $2)")
             .bind(code_hash)
@@ -1382,6 +1445,15 @@ async fn create_account(
         .await?;
     }
     crate::identity::note_listed(&mut tx, &document).await?;
+    // What an account they left behind here had said stands with this one.
+    for table in ["removed_devices", "announced_moves"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET lapses_at = NULL WHERE identity_key = $1"
+        )))
+        .bind(document.identity_key.as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await?;
+    }
     let token = new_session(&mut tx, name, device).await?;
     tx.commit().await?;
     Ok(SessionBody {
@@ -1448,6 +1520,20 @@ async fn new_session(
     name: &str,
     device: Option<PublicKey>,
 ) -> Result<String, Failure> {
+    // Locked, so a suspension commits wholly before or after this session.
+    let suspended: bool = sqlx::query_scalar(
+        "SELECT suspended_at IS NOT NULL FROM home_accounts WHERE name = $1 FOR SHARE",
+    )
+    .bind(name)
+    .fetch_one(&mut *conn)
+    .await?;
+    if suspended {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            crate::operator::SUSPENDED,
+        ));
+    }
     let token: [u8; 32] = random_bytes();
     sqlx::query(
         "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
@@ -1533,14 +1619,18 @@ async fn account_document(
 }
 
 /// The account a bearer token signs in, renewing it for another 30 days,
-/// up to 90 days from its making.
+/// up to 90 days from its making. None that is suspended: a version up to
+/// 0.8.1, run in between, makes sessions for those too.
 pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
     let name: Option<String> = sqlx::query_scalar(
         "UPDATE account_sessions
-         SET expires_at = LEAST(now() + make_interval(days => $2),
+         SET used_at = now(),
+             expires_at = LEAST(now() + make_interval(days => $2),
                                 created_at + make_interval(days => $3))
          WHERE token_hash = $1 AND expires_at > now()
            AND created_at > now() - make_interval(days => $3)
+           AND NOT EXISTS (SELECT 1 FROM home_accounts a
+                           WHERE a.name = account_sessions.name AND a.suspended_at IS NOT NULL)
          RETURNING name",
     )
     .bind(bearer_hash(headers)?)
@@ -1562,7 +1652,8 @@ pub(crate) async fn device_signed_in(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM account_sessions s JOIN home_accounts a USING (name)
-             WHERE a.identity_key = $1 AND s.device_key = $2 AND s.expires_at > now()
+             WHERE a.identity_key = $1 AND a.suspended_at IS NULL
+               AND s.device_key = $2 AND s.expires_at > now()
                AND s.created_at > now() - make_interval(days => $3))",
     )
     .bind(identity_key.as_bytes().as_slice())
@@ -1605,6 +1696,11 @@ pub(crate) fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(Failure::not_signed_in)?;
+    token_hash(token)
+}
+
+/// What the store keeps of a session's token.
+fn token_hash(token: &str) -> Result<Vec<u8>, Failure> {
     let token = B64.decode(token).map_err(|_| Failure::not_signed_in())?;
     Ok(Sha256::digest(&token).to_vec())
 }
@@ -1819,8 +1915,11 @@ pub async fn passkey_login_finish(
             .await?;
     }
     let token = new_session(&mut tx, &name, device).await?;
+    let session = token_hash(&token)?;
+    note_sign_in(&mut tx, &name, &session, device).await?;
     tx.commit().await?;
     remember_place(&app, peer, &headers, &name).await;
+    tell_sign_in(&app, &name, &session).await;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -2072,7 +2171,10 @@ async fn password_finish(
         _ => return Err(Failure::sign_in_failed()),
     }
     let token = new_session(&mut tx, name, device).await?;
+    let session = token_hash(&token)?;
+    note_sign_in(&mut tx, name, &session, device).await?;
     tx.commit().await?;
+    tell_sign_in(app, name, &session).await;
     Ok(Json(SessionBody {
         token,
         name: name.to_owned(),
@@ -2102,8 +2204,9 @@ pub async fn password_change_start(
 }
 
 /// `POST /v1/account/password/change/finish`: puts a new password in place
-/// of the account's current one, which the request proves, with the vault
-/// key wrapped under it, both or neither. A session alone isn't enough, so
+/// of the account's current one, which the request proves, or by the
+/// recovery key's order, with the vault key wrapped under it, both or
+/// neither. A session alone isn't enough, so
 /// whoever holds one can't take the account over. Every other session ends
 /// but those that showed they hold the key of a listed device: one that the
 /// old password alone made is what the change is to be rid of. Those that
@@ -2120,25 +2223,45 @@ pub async fn password_change_finish(
     if wrapped.is_empty() || wrapped.len() > MAX_WRAPPED_KEY_BYTES {
         return Err(Failure::malformed());
     }
-    let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(&body.upload)?)
-        .map_err(|_| Failure::malformed())?;
+    let sent = decode_b64(&body.upload)?;
+    let upload =
+        RegistrationUpload::<Suite>::deserialize(&sent).map_err(|_| Failure::malformed())?;
     let record = ServerRegistration::<Suite>::finish(upload).serialize();
     let (changing, _) = take_ceremony(&app.pool, "password-change", &body.ceremony).await?;
-    let (proving, state) = take_ceremony(&app.pool, "password-login", &body.login_ceremony).await?;
-    if changing.as_ref() != Some(&name) || proving.as_ref() != Some(&name) {
+    if changing.as_ref() != Some(&name) {
         return Err(Failure::malformed());
     }
+    let state = match &body.recovery {
+        Some(_) => None,
+        None => {
+            let (proving, state) =
+                take_ceremony(&app.pool, "password-login", &body.login_ceremony).await?;
+            if proving.as_ref() != Some(&name) {
+                return Err(Failure::malformed());
+            }
+            Some(state)
+        }
+    };
     let changed = async {
-        let record_hash = password_proved(&state, &body.finalization)?;
+        let proved = match &state {
+            Some(state) => Some(password_proved(state, &body.finalization)?),
+            None => None,
+        };
         let mut tx = app.pool.begin().await?;
         lock_account(&mut tx, &name, &headers).await?;
-        let current: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1")
-                .bind(&name)
-                .fetch_one(&mut *tx)
-                .await?;
-        if current.is_none_or(|r| Sha256::digest(&r).as_slice() != record_hash) {
-            return Err(Failure::sign_in_failed());
+        if let Some(record_hash) = proved {
+            let current: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1")
+                    .bind(&name)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if current.is_none_or(|r| Sha256::digest(&r).as_slice() != record_hash) {
+                return Err(Failure::sign_in_failed());
+            }
+        }
+        if let Some(order) = &body.recovery {
+            let ordered = RecoveryOrder::Password(&sent);
+            check_order(&app, &mut tx, &name, ordered, order, &session).await?;
         }
         sqlx::query("UPDATE home_accounts SET opaque_record = $2 WHERE name = $1")
             .bind(&name)
@@ -2173,7 +2296,11 @@ pub async fn password_change_finish(
         tx.commit().await?;
         Ok(identity)
     };
-    let identity = limit_guesses(&app, peer, &headers, &name, changed).await?;
+    // The recovery key's order is no guess at a password.
+    let identity = match &body.recovery {
+        Some(_) => changed.await?,
+        None => limit_guesses(&app, peer, &headers, &name, changed).await?,
+    };
     if let Ok(identity) = PublicKey::from_bytes(&identity) {
         account_changed(&app, identity);
     }
@@ -2183,16 +2310,168 @@ pub async fn password_change_finish(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// -- The recovery key ------------------------------------------------------
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RecoveryLoginStart {
+    pub name: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RecoveryLoginStarted {
+    pub ceremony: String,
+    /// 32 bytes, unpadded base64url.
+    pub challenge: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RecoveryLoginFinish {
+    pub ceremony: String,
+    /// The recovery key's order (`RecoveryOrder::SignIn`), unpadded
+    /// base64url.
+    pub signature: String,
+    #[serde(default)]
+    pub device_key: Option<String>,
+}
+
+/// `POST /v1/account/recovery/login/start`: a challenge for the recovery
+/// key of the account `name`, whether or not there is one.
+pub async fn recovery_login_start(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RecoveryLoginStart>,
+) -> Result<Json<RecoveryLoginStarted>, Failure> {
+    limit(&app, peer, &headers)?;
+    let name = check_name(&body.name)?;
+    let challenge: [u8; 32] = random_bytes();
+    let ceremony = put_ceremony(&app.pool, "recovery-login", Some(&name), &challenge).await?;
+    Ok(Json(RecoveryLoginStarted {
+        ceremony,
+        challenge: B64.encode(challenge),
+    }))
+}
+
+/// `POST /v1/account/recovery/login/finish`: a session for whoever holds
+/// the recovery key that the account's document pins, for someone who lost
+/// every other way in. The vault's `wrap/recovery` opens with the same key.
+/// It gives nothing the key can't take already by changing the account's
+/// keys, and the other sessions are told as of any sign-in.
+pub async fn recovery_login_finish(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RecoveryLoginFinish>,
+) -> Result<Json<SessionBody>, Failure> {
+    let device = device_key(body.device_key.as_deref())?;
+    let (name, challenge) = take_ceremony(&app.pool, "recovery-login", &body.ceremony).await?;
+    let name =
+        name.ok_or_else(|| ServerError::Corrupt("recovery ceremony without a name".into()))?;
+    let challenge: [u8; 32] = challenge
+        .try_into()
+        .map_err(|_| ServerError::Corrupt("recovery challenge of another length".into()))?;
+    let wrong = || {
+        Failure::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::NotAuthenticated,
+            "That name and recovery key don't match an account here.",
+        )
+    };
+    let mut tx = app.pool.begin().await?;
+    // Locked, so a key change commits wholly before or after this session.
+    let here: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM home_accounts WHERE name = $1 FOR SHARE")
+            .bind(&name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if here.is_none() {
+        return Err(wrong());
+    }
+    let order = RecoveryOrder::SignIn(&challenge);
+    let named = Sha256::digest(name.as_bytes());
+    check_order(&app, &mut tx, &name, order, &body.signature, &named)
+        .await
+        .map_err(|e| {
+            if e.status == StatusCode::FORBIDDEN {
+                wrong()
+            } else {
+                e
+            }
+        })?;
+    let token = new_session(&mut tx, &name, device).await?;
+    let session = token_hash(&token)?;
+    note_sign_in(&mut tx, &name, &session, device).await?;
+    tx.commit().await?;
+    remember_place(&app, peer, &headers, &name).await;
+    tell_sign_in(&app, &name, &session).await;
+    Ok(Json(SessionBody { token, name }))
+}
+
+/// The recovery key's order that the account is deleted
+/// (`RecoveryOrder::Delete`), unpadded base64url.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct AccountDeletion {
+    pub recovery: String,
+    /// Only says whether the order would be carried out, so that the app
+    /// leaves communities for no order that isn't.
+    #[serde(default)]
+    pub check: bool,
+}
+
+/// `POST /v1/account/delete` (session required): deletes the account by the
+/// recovery key's order, so that nobody can who only signed in. Its devices
+/// are told to delete what they kept. The owner of a community here is
+/// refused: nobody could manage it afterwards.
+pub async fn delete(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<AccountDeletion>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let identity: Vec<u8> =
+        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&mut *tx)
+            .await?;
+    let identity =
+        PublicKey::from_bytes(&identity).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let order = RecoveryOrder::Delete(&identity);
+    let session = bearer_hash(&headers)?;
+    check_order(&app, &mut tx, &name, order, &body.recovery, &session).await?;
+    let keys = crate::operator::keys_here(&mut tx, &name).await?;
+    let mut owns = crate::operator::owns(&app.community, &keys).await;
+    for hosted in hosted_communities(&app).await? {
+        owns = owns || crate::operator::owns(&hosted, &keys).await;
+    }
+    if owns {
+        return Err(Failure::new(
+            StatusCode::CONFLICT,
+            ErrorCode::NotPermitted,
+            "You own a community on this server. Hand it over to another member first, or ask whoever runs the server to delete your account: without an owner, nobody could manage it.",
+        ));
+    }
+    if body.check {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    crate::operator::erase(&mut tx, &app.config.domain, &name, true).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // -- Notices ---------------------------------------------------------------
 
-/// Notices one answer lists, the newest first.
+/// Notices of one kind that one answer lists, the newest first, and
+/// sign-ins kept: so many sign-ins never hide a changed password.
 const NOTICES_LISTED: i64 = 20;
 
 /// Something done to the account that its other sessions are told of.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AccountNotice {
     pub id: i64,
-    /// `password`: it was changed.
+    /// `password`: it was changed. `sign-in`: someone signed in, or a
+    /// device was linked. An app leaves out a kind it doesn't know.
     pub kind: String,
     /// The device that did it, as its sign-in named itself: a claim, which
     /// nothing proved.
@@ -2246,19 +2525,82 @@ async fn note_password_change(
     Ok(())
 }
 
-/// `GET /v1/account/notices`: what this session has yet to answer.
+/// Tells the sessions `name` has now that `device` signed in, or was
+/// linked, as `session` had it done. That one isn't told, nor is a later
+/// one, whose person would be told of what was there before.
+async fn note_sign_in(
+    tx: &mut sqlx::PgConnection,
+    name: &str,
+    session: &[u8],
+    device: Option<PublicKey>,
+) -> Result<(), Failure> {
+    sqlx::query(
+        "INSERT INTO account_notices (name, kind, session, device_key)
+         VALUES ($1, 'sign-in', $2, $3)",
+    )
+    .bind(name)
+    .bind(session)
+    .bind(device.map(|d| d.to_vec()))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM account_notices WHERE id IN (
+             SELECT id FROM account_notices WHERE name = $1 AND kind = 'sign-in'
+             ORDER BY id DESC OFFSET $2)",
+    )
+    .bind(name)
+    .bind(NOTICES_LISTED)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Has the account's other devices read its notices again: those connected
+/// now, and those closed through a notification.
+async fn tell_sign_in(app: &App, name: &str, session: &[u8]) {
+    let identity: Result<Option<Vec<u8>>, _> =
+        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+            .bind(name)
+            .fetch_optional(&app.pool)
+            .await;
+    match identity {
+        Ok(identity) => {
+            if let Some(identity) = identity.and_then(|k| PublicKey::from_bytes(&k).ok()) {
+                account_changed(app, identity);
+            }
+        }
+        // Signed in all the same; the others read it when they next look.
+        Err(e) => tracing::warn!(error = %e, "reading whom to tell of a sign-in failed"),
+    }
+    app.push
+        .wake_account_but(&app.pool, name, crate::push::Kind::SignIn, session)
+        .await;
+}
+
+/// `GET /v1/account/notices`: what this session has yet to answer. Of
+/// sign-ins, those since it began, and once it showed the key of a device
+/// also those since that one was listed: someone who had to sign in again
+/// hears of whoever did so meanwhile.
 pub async fn notices(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
 ) -> Result<Json<AccountNotices>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let rows: Vec<(i64, String, Option<Vec<u8>>, i64)> = sqlx::query_as(
-        "SELECT n.id, n.kind, n.device_key, extract(epoch FROM n.at)::bigint
-         FROM account_notices n
-         WHERE n.name = $1 AND n.session <> $2 AND n.at > now() - make_interval(days => $3)
-           AND NOT EXISTS (SELECT 1 FROM account_notices_seen s
-                           WHERE s.notice = n.id AND s.session = $2)
-         ORDER BY n.id DESC LIMIT $4",
+        "SELECT id, kind, device_key, at FROM (
+             SELECT n.id, n.kind, n.device_key, extract(epoch FROM n.at)::bigint AS at,
+                    row_number() OVER (PARTITION BY n.kind ORDER BY n.id DESC) AS nth
+             FROM account_notices n JOIN account_sessions own ON own.token_hash = $2
+             WHERE n.name = $1 AND n.session <> $2 AND n.at > now() - make_interval(days => $3)
+               AND (n.kind <> 'sign-in' OR n.at > own.created_at OR EXISTS (
+                   SELECT 1 FROM listed_devices l JOIN home_accounts a USING (identity_key)
+                   WHERE a.name = n.name AND l.device_key = own.proved_device
+                     AND l.listed_at < n.at))
+               AND NOT EXISTS (SELECT 1 FROM account_notices_seen s
+                               WHERE s.notice = n.id
+                                 AND (s.session = $2 OR s.device_key = own.proved_device))
+         ) unanswered
+         WHERE nth <= $4 ORDER BY id DESC",
     )
     .bind(&name)
     .bind(bearer_hash(&headers)?)
@@ -2279,20 +2621,23 @@ pub async fn notices(
     }))
 }
 
-/// `POST /v1/account/notices/seen`: this session answered `ids`; the
-/// account's others are still told.
+/// `POST /v1/account/notices/seen`: this session answered `ids`, for good
+/// where it showed the key of its device; the account's others are still
+/// told.
 pub async fn notices_seen(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(body): Json<NoticesSeen>,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    if body.ids.len() > NOTICES_LISTED as usize {
+    if body.ids.len() > 2 * NOTICES_LISTED as usize {
         return Err(Failure::malformed());
     }
     sqlx::query(
-        "INSERT INTO account_notices_seen (notice, session)
-         SELECT id, $2 FROM account_notices WHERE name = $1 AND id = ANY($3)
+        "INSERT INTO account_notices_seen (notice, session, device_key)
+         SELECT n.id, $2, s.proved_device
+         FROM account_notices n JOIN account_sessions s ON s.token_hash = $2
+         WHERE n.name = $1 AND n.id = ANY($3)
          ON CONFLICT DO NOTHING",
     )
     .bind(&name)
@@ -2470,7 +2815,7 @@ pub async fn session_prove(
     headers: HeaderMap,
     Json(body): Json<SessionProof>,
 ) -> Result<StatusCode, Failure> {
-    signed_in(&app.pool, &headers).await?;
+    let name = signed_in(&app.pool, &headers).await?;
     let session = bearer_hash(&headers)?;
     let signature = decode_b64(&body.signature)?;
     let not_shown = || {
@@ -2500,7 +2845,77 @@ pub async fn session_prove(
     if proved.rows_affected() == 0 {
         return Err(not_shown());
     }
+    // A sign-in cut short leaves a session of this device's that never
+    // showed its key and that the device forgot, which would look like
+    // someone else's. Ended, not hidden: it may be theirs. Only the holder
+    // of the device's key ends one so, and none that showed the key, so
+    // someone who learned the password ends or hides nothing of the
+    // person's; what they made is still told (`settle_own_sign_in`).
+    sqlx::query(
+        "DELETE FROM account_sessions
+         WHERE name = $1 AND device_key = $2 AND proved_device IS DISTINCT FROM $2
+           AND id < (SELECT id FROM account_sessions WHERE token_hash = $3)",
+    )
+    .bind(&name)
+    .bind(device.to_vec())
+    .bind(&session)
+    .execute(&app.pool)
+    .await?;
+    settle_own_sign_in(&app, &name, &session, &device).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Has `session`'s sign-in never told to its own device, which showed its
+/// key, and takes the notice back where that device is on the account, was
+/// never taken off it by the person, and has been for as long as a notice is
+/// kept: the person's own, signing in again. A newer one is still told, or
+/// someone who added theirs by a sign-in could sign in until the notice of
+/// the first was pushed out, and take back the rest.
+async fn settle_own_sign_in(
+    app: &App,
+    name: &str,
+    session: &[u8],
+    device: &PublicKey,
+) -> Result<(), Failure> {
+    let mut conn = app.pool.acquire().await?;
+    sqlx::query(
+        "INSERT INTO account_notices_seen (notice, session, device_key)
+         SELECT id, $2, $3 FROM account_notices
+         WHERE name = $1 AND kind = 'sign-in' AND session = $2
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(name)
+    .bind(session)
+    .bind(device.to_vec())
+    .execute(&mut *conn)
+    .await?;
+    let Some(document) = account_document(&mut conn, name).await? else {
+        return Ok(());
+    };
+    if !on_account(&mut conn, &document, &device.to_vec()).await? {
+        return Ok(());
+    }
+    let settled = sqlx::query(
+        "DELETE FROM account_notices n USING listed_devices l
+         WHERE n.name = $1 AND n.kind = 'sign-in' AND n.session = $2 AND n.device_key = $3
+           AND l.identity_key = $4 AND l.device_key = $3
+           AND l.listed_at < n.at - make_interval(days => $5)
+           AND NOT EXISTS (SELECT 1 FROM signed_out_devices s
+                           WHERE s.identity_key = $4 AND s.device_key = $3)",
+    )
+    .bind(name)
+    .bind(session)
+    .bind(device.to_vec())
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(SESSION_MAX_DAYS)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    drop(conn);
+    if settled > 0 {
+        account_changed(app, document.identity_key);
+    }
+    Ok(())
 }
 
 /// The device of the asking session, where the session showed that it holds
@@ -2660,10 +3075,21 @@ pub struct DeviceRemoved {
     pub erases: bool,
 }
 
+/// The device to remove, and the recovery key's order that it deletes what
+/// it kept (`moose_core::account::RecoveryOrder`), unpadded base64url. A
+/// server up to 0.8.1 passes over the order.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct DeviceRemoval {
+    pub device_key: String,
+    #[serde(default)]
+    pub recovery: Option<String>,
+}
+
 /// `POST /v1/account/remove-device`: the person removes a device, as
 /// another one says that is on the account and showed it holds its key.
 /// The device is signed out, and deletes what it kept if it was listed no
-/// earlier than the one asking (`erasable`); else it also keeps its
+/// earlier than the one asking (`erasable`) or the account's recovery key
+/// orders it, which no one has who only signed in; else it also keeps its
 /// remote-wipe share, without which it couldn't open that. It deletes on this word alone:
 /// a document that leaves it out, whoever stored it, only signs it out. The
 /// account's document changes separately, and may leave the device out
@@ -2671,7 +3097,7 @@ pub struct DeviceRemoved {
 pub async fn remove_device(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Json(body): Json<SessionDevice>,
+    Json(body): Json<DeviceRemoval>,
 ) -> Result<Json<DeviceRemoved>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let device = device_key(Some(&body.device_key))?.ok_or_else(Failure::malformed)?;
@@ -2693,9 +3119,26 @@ pub async fn remove_device(
     .bind(&name)
     .fetch_one(&mut *tx)
     .await?;
-    let erases = !erasable(&mut tx, &identity, &asking, &[device.to_vec()])
-        .await?
-        .is_empty();
+    let ordered = match &body.recovery {
+        Some(order) => {
+            let session = bearer_hash(&headers)?;
+            check_order(
+                &app,
+                &mut tx,
+                &name,
+                RecoveryOrder::Erase(&device),
+                order,
+                &session,
+            )
+            .await?;
+            true
+        }
+        None => false,
+    };
+    let erases = ordered
+        || !erasable(&mut tx, &identity, &asking, &[device.to_vec()])
+            .await?
+            .is_empty();
     if erases {
         if kept >= MAX_REMOVED {
             return Err(Failure::bad_request(
@@ -2806,6 +3249,120 @@ pub async fn devices(
     }))
 }
 
+/// A session of the account, as its person sees it.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct AccountSession {
+    pub id: i64,
+    /// The device its sign-in named, if any: a claim, unless `proved`.
+    pub device_key: Option<String>,
+    /// Whether it showed that it holds that device's key. Apps up to 0.8.0
+    /// never do.
+    pub proved: bool,
+    /// Whether it is the one asking.
+    pub current: bool,
+    /// When it signed in and was last used, in seconds since 1970.
+    pub created: i64,
+    pub used: i64,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct AccountSessions {
+    pub sessions: Vec<AccountSession>,
+}
+
+/// `GET /v1/account/sessions`: the account's live sessions, the last used
+/// first.
+pub async fn sessions(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<AccountSessions>, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    type Row = (i64, Option<Vec<u8>>, bool, bool, i64, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, device_key, coalesce(proved_device = device_key, false), token_hash = $2,
+                extract(epoch FROM created_at)::bigint, extract(epoch FROM used_at)::bigint
+         FROM account_sessions
+         WHERE name = $1 AND expires_at > now()
+           AND created_at > now() - make_interval(days => $3)
+         ORDER BY used_at DESC, id DESC",
+    )
+    .bind(&name)
+    .bind(bearer_hash(&headers)?)
+    .bind(SESSION_MAX_DAYS)
+    .fetch_all(&app.pool)
+    .await?;
+    let sessions = rows
+        .into_iter()
+        .map(
+            |(id, device, proved, current, created, used)| AccountSession {
+                id,
+                device_key: device.map(|d| B64.encode(d)),
+                proved,
+                current,
+                created,
+                used,
+            },
+        )
+        .collect();
+    Ok(Json(AccountSessions { sessions }))
+}
+
+/// `DELETE /v1/account/sessions/{id}`: ends one, as a device says that is on
+/// the account and showed it holds its key. A sign-in that showed the key of
+/// a device on the account since before the asking one stays: whoever learned
+/// the password can add a device, which so doesn't sign the person's out. Ending
+/// it again changes nothing. It takes no device off the account
+/// (`remove_device`).
+pub async fn session_end(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let Some(asking) = proved_device(&mut tx, &name, &headers).await? else {
+        return Err(not_a_proved_device("end another sign-in"));
+    };
+    let proved: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT proved_device FROM account_sessions WHERE id = $1 AND name = $2",
+    )
+    .bind(id)
+    .bind(&name)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+    if let (Some(device), Some(document)) = (proved, account_document(&mut tx, &name).await?)
+        && device != asking
+        && on_account(&mut tx, &document, &device).await?
+    {
+        let identity = document.identity_key.as_bytes().as_slice();
+        if erasable(&mut tx, identity, &asking, &[device])
+            .await?
+            .is_empty()
+        {
+            return Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotPermitted,
+                "That device was on your account before this one. Remove it under Devices instead.",
+            ));
+        }
+    }
+    let ended: Option<bool> = sqlx::query_scalar(
+        "DELETE FROM account_sessions WHERE id = $1 AND name = $2 RETURNING token_hash = $3",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(bearer_hash(&headers)?)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if ended == Some(true) {
+        return Err(Failure::bad_request("This is the device you're using."));
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Where an account's home is, by its document of this version.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Move {
@@ -2873,6 +3430,9 @@ pub struct AccountWord {
     /// The version of the document that did: an older word than a device's
     /// own document says nothing of what came after.
     pub version: Option<i64>,
+    /// Whether the account was deleted here, so that it can't be made again.
+    #[serde(default)]
+    pub closed: bool,
 }
 
 /// `GET /.well-known/moose/word/{identity}/{device}`: what devices signed
@@ -2884,9 +3444,10 @@ pub async fn account_word(
     Path((identity, device)): Path<(String, String)>,
 ) -> Result<Json<AccountWord>, Failure> {
     let (identity, device) = (decode_b64(&identity)?, decode_b64(&device)?);
-    let (removed, moved_to, version) = sqlx::query_as(
+    let (removed, moved_to, version, closed) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM removed_devices WHERE identity_key = $1 AND device_key = $2),
-                m.address, m.version
+                m.address, m.version,
+                EXISTS (SELECT 1 FROM closed_identities WHERE key_hash = sha256($1))
          FROM (SELECT 1) one LEFT JOIN announced_moves m ON m.identity_key = $1",
     )
     .bind(identity)
@@ -2897,6 +3458,7 @@ pub async fn account_word(
         removed,
         moved_to,
         version,
+        closed,
     }))
 }
 
@@ -3108,7 +3670,10 @@ pub async fn session_for_device(
         ));
     }
     let token = new_session(&mut tx, &name, device).await?;
+    let session = bearer_hash(&headers)?;
+    note_sign_in(&mut tx, &name, &session, device).await?;
     tx.commit().await?;
+    tell_sign_in(&app, &name, &session).await;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -3396,6 +3961,30 @@ pub async fn rotate_start(
         passkey: options,
         password_response,
     }))
+}
+
+/// Checks that `signature` (unpadded base64url) is `order` by the recovery
+/// key that `name`'s document pins, for the session that is kept here as
+/// `session`.
+async fn check_order(
+    app: &App,
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    order: RecoveryOrder<'_>,
+    signature: &str,
+    session: &[u8],
+) -> Result<(), Failure> {
+    let document = account_document(conn, name)
+        .await?
+        .ok_or_else(|| ServerError::Corrupt("an account without a document".into()))?;
+    order
+        .verify(
+            &document.recovery.sign_key,
+            &decode_b64(signature)?,
+            &app.config.domain,
+            session,
+        )
+        .map_err(|_| not_recovery_key())
 }
 
 fn not_recovery_key() -> Failure {

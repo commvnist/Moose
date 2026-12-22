@@ -37,6 +37,7 @@ import init, {
   merge_fork,
   move_proof,
   session_proof,
+  recovery_order,
   moved_document,
   new_device,
   new_identity,
@@ -81,6 +82,7 @@ import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
+  AccountChange,
   AuditEntry,
   AuditPage,
   RoleSees,
@@ -116,6 +118,8 @@ import type {
   LockPasskey,
   LockState,
   LockedWays,
+  SignedIn,
+  Deleted,
   PendingMessage,
   Profile,
   ThreadRef,
@@ -5863,7 +5867,8 @@ function homeScreen(): HomeScreen | null {
     address: info(keysOf(saved).document).address,
     displayName: info(keysOf(saved).document).displayName,
     moved: movedScreen(),
-    passwordChanged: passwordChanged(saved),
+    passwordChanged: accountChange(saved, "password"),
+    newSignIns: accountChange(saved, "sign-in"),
     heardMove: heardScreen(),
     heardKeys: saved.heardKeys === true,
     // One listed again since it was signed out is shown as listed only.
@@ -7860,10 +7865,15 @@ const LIST_UNSAVED =
 const ACCOUNT_LOST =
   "Your server doesn't have your account any more, as when it's put back to a day before you signed up or changed your keys. Your account's keys are still on this device, so don't clear its data.";
 
+const ACCOUNT_CLOSED =
+  "Your account was deleted on your server and can't be made there again. What this device has stays until you clear it.";
+/// Whether the home deleted the account.
+let accountClosed = false;
+
 /// How the person gets the account's session back, where this device can
 /// offer it.
 function signInAgain(): "again" | "anew" | null {
-  return listWarning && saved?.vaultKey ? (accountLost ? "anew" : "again") : null;
+  return listWarning && saved?.vaultKey && !accountClosed ? (accountLost ? "anew" : "again") : null;
 }
 
 /// The account's standing problem. First the one the person can end by
@@ -8226,7 +8236,8 @@ async function accountHere(name = saved && homeName(saved)): Promise<boolean | n
 
 async function warnSignedOut() {
   accountLost = (await accountHere()) === false;
-  listWarning = accountLost ? ACCOUNT_LOST : LIST_UNSAVED;
+  accountClosed = accountLost && !!saved && !!(await accountWord("", public_key_of(keysOf(saved).deviceSeed)))?.closed;
+  listWarning = accountClosed ? ACCOUNT_CLOSED : accountLost ? ACCOUNT_LOST : LIST_UNSAVED;
   push();
 }
 
@@ -8469,6 +8480,9 @@ interface AccountWord {
   /// the document that did.
   moved_to: string | null;
   version: number | null;
+  /// Whether the server deleted the account, so it can't be made again.
+  /// Older servers don't say.
+  closed?: boolean;
 }
 
 /// What devices signed in to the account said of it to the server at
@@ -8538,6 +8552,8 @@ function proveSession(): Promise<boolean> {
     try {
       const signature = session_proof(deviceSeed, location.hostname, token);
       const said = await authed(token, "PUT", "/v1/account/session/proof", { signature });
+      // Now it hears of sign-ins from before its own, too.
+      if (said.ok) void readNotices();
       if (said.ok || said.status === 404 || said.status === 405) return true;
       console.warn(`moose: the home didn't take this device's proof: ${said.status}`);
     } catch (error) {
@@ -8595,16 +8611,29 @@ async function lookAtSignedOut() {
 
 /// Tells the home that the person removes `device`, which then deletes
 /// what it kept, unless it was on the account before this one: that is
-/// only signed out. Returns false for that.
-async function sayRemoved(token: string, device: string): Promise<boolean> {
+/// only signed out, without the recovery key's order (`typed`). Returns
+/// false for that.
+async function sayRemoved(token: string, device: string, typed?: string): Promise<boolean> {
+  let recovery: string | undefined;
+  if (typed?.trim()) {
+    try {
+      recovery = recovery_order(typed.trim(), location.hostname, "erase", device, token);
+    } catch {
+      throw new Problem("That isn't your recovery key.");
+    }
+  }
   await proveSession();
-  const said = await authed(token, "POST", "/v1/account/remove-device", { device_key: device });
+  const said = await authed(token, "POST", "/v1/account/remove-device", { device_key: device, recovery });
   // A home up to 0.6.2 takes no such word, and has no such path.
   if (said.status === 404 || said.status === 405) return true;
   await refusal(said);
   // One up to 0.8.0 answers nothing, and has every device delete.
   return said.status !== 200 || ((await said.json()) as { erases: boolean }).erases;
 }
+
+/// From a home up to 0.8.1.
+const ORDER_UNKNOWN =
+  "Your server is too old to have it erased with your recovery key. Ask its owner to update it, or change your keys: that shuts the device out for good.";
 
 /// Whether this device's sign-in at its home holds: false only once the
 /// home says that it has ended. Learns the account's name there on the way,
@@ -8837,7 +8866,6 @@ async function changePassword(current: string, next: string) {
   const problem = await passwordProblem(next, ownNames(saved));
   if (problem) throw new Problem(problem);
   const login = new PasswordLogin(current);
-  const registration = new PasswordRegistration(next);
   try {
     const proof = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
       name: homeName(saved),
@@ -8849,6 +8877,17 @@ async function changePassword(current: string, next: string) {
     } catch {
       throw new Problem("That isn't your current password.");
     }
+    await setPassword(token, vaultKey, next, () => ({ login_ceremony: proof.ceremony, finalization: proved.finalization }));
+  } finally {
+    login.free();
+  }
+}
+
+/// Puts the password `next` in place of the account's, with the vault key
+/// wrapped under it, by what `proof` makes of the password's upload.
+async function setPassword(token: string, vaultKey: string, next: string, proof: (upload: string) => object) {
+  const registration = new PasswordRegistration(next);
+  try {
     const response = await authed(token, "POST", "/v1/account/password/change/start", { request: registration.request });
     if (response.status === 404 || response.status === 405) {
       throw new Problem("Your home server can't change passwords yet. Whoever runs it needs to update it.");
@@ -8858,17 +8897,94 @@ async function changePassword(current: string, next: string) {
     const made = JSON.parse(registration.finish(next, started.response)) as { upload: string; exportKey: string };
     await refusal(
       await authed(token, "POST", "/v1/account/password/change/finish", {
-        login_ceremony: proof.ceremony,
-        finalization: proved.finalization,
+        ...proof(made.upload),
         ceremony: started.ceremony,
         upload: made.upload,
         wrapped: wrap_for_password(vaultKey, made.exportKey),
       }),
     );
   } finally {
-    login.free();
     registration.free();
   }
+}
+
+/// Deletes the account at its home, and what every device of it kept, by
+/// the recovery key as typed. Leaves the communities and groups in reach
+/// first, as nobody can for the account afterwards. Communities this device
+/// knows nothing of now might be the person's own: it asks, and goes on once
+/// all of them are among those `confirmed`, by their servers.
+async function deleteAccount(recovery: string, confirmed: string[]): Promise<Deleted> {
+  if (!saved?.token || movedTo()) throw new Problem("Sign in again on this device to delete your account.");
+  const { token } = saved;
+  const { document } = keysOf(saved);
+  let known: string | null = null;
+  try {
+    known = recovery_public(recovery);
+  } catch {
+    // Not a key at all.
+  }
+  if (known !== info(document).recovery) throw new Problem("That isn't your recovery key.");
+  // The home answers for those on it.
+  const unread = present(saved.list)
+    .map((e) => e.server)
+    .filter((host) => host !== saved?.home && !conns.get(host)?.screen.view?.community);
+  const joined = [...conns.values()].filter((c) => c.screen.view?.member);
+  const owned = joined.filter((c) => {
+    const members = c.screen.view?.community?.members ?? [];
+    return members.length > 1 && members.some((m) => m.owner && m.id === c.screen.view?.me);
+  });
+  if (owned.length > 0) {
+    const names = owned.map((c) => c.screen.view?.community?.name ?? c.host).join(", ");
+    throw new Problem(`You own ${names}. Hand it over to another member first: without an owner, nobody could manage it.`);
+  }
+  // Nothing is left for an order that the home wouldn't carry out.
+  const order = recovery_order(recovery, location.hostname, "delete", info(document).identity, token);
+  const asked = await authed(token, "POST", "/v1/account/delete", { recovery: order, check: true });
+  if (asked.status === 404 || asked.status === 405) {
+    throw new Problem("Your home server can't delete accounts yet. Whoever runs it needs to update it.");
+  }
+  await refusal(asked);
+  if (unread.some((host) => !confirmed.includes(host))) return { deleted: false, unread };
+  const listing = [...(await leaveAll(joined)), ...unread];
+  signingOut = true;
+  try {
+    await refusal(await authed(token, "POST", "/v1/account/delete", { recovery: order }));
+  } catch (e) {
+    signingOut = false;
+    throw e;
+  }
+  await removed();
+  return { deleted: true, listing };
+}
+
+/// Leaves `joined` and every group, and waits until their servers took it,
+/// or for 15 seconds. Answers the names of those that didn't.
+async function leaveAll(joined: Conn[]): Promise<string[]> {
+  const waiting: { name: string; left: () => boolean }[] = [];
+  for (const entry of present(saved?.conversations ?? []).filter((e) => e.kind === "group" && !isGone(e))) {
+    const name = title(entry, findSpace(entry.conversation));
+    const group = { name, left: () => findSpace(entry.conversation)?.screen.view?.member !== true };
+    waiting.push(group);
+    try {
+      const s = groupOf(entry.conversation);
+      s.leaving = true;
+      actIn(s, { kind: "leave" });
+    } catch (e) {
+      group.left = () => false;
+      console.warn("moose: a group wasn't left before the account was deleted:", e);
+    }
+  }
+  const members = (c: Conn) => c.screen.view?.community?.members.length ?? 0;
+  for (const c of joined.filter((c) => members(c) > 1)) {
+    waiting.push({ name: c.screen.view?.community?.name || c.host, left: () => c.screen.view?.member !== true });
+    c.leaving = true;
+    engineOf(c)?.act(JSON.stringify({ kind: "leave" }), Date.now());
+    flush(c);
+  }
+  const until = Date.now() + 15_000;
+  const listing = () => waiting.filter((w) => !w.left()).map((w) => w.name);
+  while (listing().length > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+  return listing();
 }
 
 interface AccountNotice {
@@ -8898,15 +9014,15 @@ async function readNotices() {
   }
 }
 
-function passwordChanged(state: Saved): HomeScreen["passwordChanged"] {
-  const changes = accountNotices.filter((n) => n.kind === "password" && !answeredNotices.has(n.id));
+function accountChange(state: Saved, kind: "password" | "sign-in"): AccountChange | null {
+  const changes = accountNotices.filter((n) => n.kind === kind && !answeredNotices.has(n.id));
   if (changes.length === 0) return null;
   const [last] = changes;
   const by = devices(state).find((d) => d.device === last.device_key);
   return { ids: changes.map((n) => n.id), at: last.at, device: by ? claimedName(by.label) : null };
 }
 
-async function passwordChangeSeen(ids: number[]) {
+async function noticesSeen(ids: number[]) {
   for (const id of ids) answeredNotices.add(id);
   push();
   try {
@@ -8916,6 +9032,26 @@ async function passwordChangeSeen(ids: number[]) {
     push();
     throw error;
   }
+}
+
+/// Where the account is signed in, the last used first. A device that isn't
+/// on the account's list isn't told apart from none.
+async function signIns(): Promise<SignedIn[] | null> {
+  if (!saved?.token || movedTo()) return null;
+  await proveSession();
+  const response = await account("GET", "/v1/account/sessions");
+  // A home up to 0.8.1 only takes a POST there.
+  if (response.status === 404 || response.status === 405) return null;
+  await refusal(response);
+  const { sessions } = (await response.json()) as {
+    sessions: { id: number; device_key: string | null; proved: boolean; current: boolean; created: number; used: number }[];
+  };
+  const listed = saved ? devices(saved) : [];
+  return sessions.map(({ id, device_key, proved, current, created, used }) => {
+    const device = listed.find((d) => d.device === device_key);
+    const shown = device && (proved || current) ? device.device : null;
+    return { id, device: shown, claims: device && !shown ? claimedName(device.label) : null, current, created, used };
+  });
 }
 
 // -- Changing keys ------------------------------------------------------------
@@ -9724,6 +9860,60 @@ async function signInWith(
   void syncVault("blocked");
   void syncVault("places");
   void syncVault("conversations");
+}
+
+/// The account's name of what someone typed to sign in here with.
+function nameHere(asTyped: string): string {
+  const typed = asTyped.trim().toLowerCase();
+  const at = typed.lastIndexOf("@");
+  if (at < 0) return typed;
+  if (typed.slice(at + 1) !== location.hostname) throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there.`);
+  return typed.slice(0, at);
+}
+
+/// Signs in to `name` with the recovery key, for someone who has no other
+/// way in, and sets `password` as one.
+async function signInRecovery(name: string, recovery: string, password: string, inviteCode?: string) {
+  const mismatch = "That name and recovery key don't match an account here.";
+  const problem = await passwordProblem(password, [name]);
+  if (problem) throw new Problem(problem);
+  try {
+    recovery_public(recovery);
+  } catch {
+    throw new Problem("That isn't a recovery key. Check it for a missing or mistyped character.");
+  }
+  const at = "/v1/account/recovery/login";
+  const started = await api<{ ceremony: string; challenge: string }>(`${at}/start`, { name }).catch((e: unknown) => {
+    if (e instanceof Problem && e.status === 404) throw new Problem("This server can't sign in with a recovery key yet. Whoever runs it needs to update it.");
+    throw e;
+  });
+  const signature = recovery_order(recovery, location.hostname, "sign-in", started.challenge, name);
+  await dropPendingUnlessFor(name);
+  const device = await signingIn();
+  const session = await api<{ token: string; name: string }>(`${at}/finish`, {
+    ceremony: started.ceremony,
+    signature,
+    device_key: device.deviceKey,
+  }).catch((e: unknown) => {
+    throw e instanceof Problem && e.status === 401 ? new Problem(mismatch) : e;
+  });
+  try {
+    const items = await vaultItems(session.token);
+    const sealed = items.find((i) => i.item === "wrap/recovery");
+    let vaultKey: string;
+    try {
+      vaultKey = unwrap_for_recovery(sealed?.ciphertext ?? "", recovery);
+    } catch {
+      throw new Problem("This is your recovery key, but the server didn't store what it opens. Sign in another way.");
+    }
+    await setPassword(session.token, vaultKey, password, (upload) => ({
+      recovery: recovery_order(recovery, location.hostname, "password", upload, session.token),
+    }));
+    await signedInBy(session, device, vaultKey, items, inviteCode);
+  } catch (e) {
+    void signOut(session.token);
+    throw e;
+  }
 }
 
 /// The account's vault items, read with a new session.
@@ -11763,11 +11953,20 @@ async function serve(request: Request): Promise<unknown> {
     case "signOutHere":
       await signOutHere(request.anyway);
       return null;
+    case "deleteAccount":
+      return deleteAccount(request.recovery.trim(), request.confirmed);
     case "changePassword":
       await changePassword(request.current, request.next);
       return null;
-    case "passwordChangeSeen":
-      await passwordChangeSeen(request.ids);
+    case "noticesSeen":
+      await noticesSeen(request.ids);
+      return null;
+    case "signIns":
+      return signIns();
+    case "endSignIn":
+      // A home takes this from a device that showed its key.
+      await proveSession();
+      await refusal(await account("DELETE", `/v1/account/sessions/${request.id}`));
       return null;
     case "removeDevice": {
       if (!saved) return null;
@@ -11779,19 +11978,22 @@ async function serve(request: Request): Promise<unknown> {
       // First, so the device deletes what it kept whatever becomes of the
       // rest, or if the account leaves it out already. One only signed out
       // is listed so once it is off the account.
-      await sayRemoved(saved.token, request.device);
+      const erases = await sayRemoved(saved.token, request.device, request.recovery);
       const current = (await homeDocument(homeName(saved))) ?? keys.document;
       const first = remove(current);
       // Another device may change the account meanwhile: remove it from that.
       await adopt(first === null ? current : await storeDocument(saved.token, first, remove));
       void lockToRecovery();
+      if (request.recovery?.trim() && !erases) throw new Problem(`It was signed out. ${ORDER_UNKNOWN}`);
       return null;
     }
     case "eraseOther":
       if (!saved?.token) throw new Problem("Sign in again on this device to change your devices.");
-      if (!(await sayRemoved(saved.token, request.device))) {
+      if (!(await sayRemoved(saved.token, request.device, request.recovery))) {
         throw new Problem(
-          "That device was on your account before this one, so this one can't erase it. Erase it from a device you've had longer, or change your keys: that shuts it out for good.",
+          request.recovery?.trim()
+            ? ORDER_UNKNOWN
+            : "That device was on your account before this one, so this one can't erase it without your recovery key.",
         );
       }
       await lookAtSignedOut();
@@ -11962,13 +12164,11 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "signUpAgain":
       return signUpAgain(request.password);
+    case "signInRecovery":
+      await signInRecovery(nameHere(request.name), request.recovery.trim(), request.password, request.inviteCode);
+      return null;
     case "signInPassword": {
-      const typed = request.name.trim().toLowerCase();
-      const at = typed.lastIndexOf("@");
-      if (at >= 0 && typed.slice(at + 1) !== location.hostname) {
-        throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there.`);
-      }
-      const name = at >= 0 ? typed.slice(0, at) : typed;
+      const name = nameHere(request.name);
       const login = new PasswordLogin(request.password);
       try {
         const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {

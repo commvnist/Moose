@@ -4,29 +4,28 @@
 
 import { useState } from "react";
 import { clock, full, sameDay, time } from "./dates";
-import type { HomeScreen } from "./protocol";
+import type { AccountChange } from "./protocol";
 import { client } from "./session";
-import { ChangeKeys } from "./Settings";
+import { ChangeKeys, openSettings } from "./Settings";
 import { say } from "./ui/Notice";
 
 /// A time may end in a stop of its own ("7:02 a.m.").
 const sentence = (text: string) => (text.endsWith(".") ? text : `${text}.`);
 
+const when = (at: number) => (sameDay(at, Date.now() / 1000) ? `today at ${clock(at)}` : `on ${time(at)}`);
+const seen = (ids: number[]) =>
+  client.request({ op: "noticesSeen", ids }).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
+
 /// Over the whole app, so a phone shows it whichever page is open.
-export function PasswordChanged({ change }: { change: NonNullable<HomeScreen["passwordChanged"]> }) {
+export function PasswordChanged({ change }: { change: AccountChange }) {
   const [changing, setChanging] = useState(false);
   const done = change.device ? "" : change.device === null ? " by a device that isn't on your list" : " by a device with no name";
-  const when = sameDay(change.at, Date.now() / 1000) ? `today at ${clock(change.at)}` : `on ${time(change.at)}`;
   const often = change.ids.length > 1 ? ` ${change.ids.length} times, the last` : "";
-  const answer = () =>
-    client
-      .request({ op: "passwordChangeSeen", ids: change.ids })
-      .catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
   return (
     <div className="banner" role="region" aria-label="Your password was changed">
       <p role="status" title={full(change.at)}>
         <strong>
-          {sentence(`Your password was changed${often} ${when}${done}`)}
+          {sentence(`Your password was changed${often} ${when(change.at)}${done}`)}
         </strong>{" "}
         {change.device && (
           <>
@@ -37,8 +36,44 @@ export function PasswordChanged({ change }: { change: NonNullable<HomeScreen["pa
         Without it, remove every device you don't know under Settings › Devices.
       </p>
       <div className="row">
-        <button type="button" onClick={() => void answer()}>
+        <button type="button" onClick={() => void seen(change.ids)}>
           It was me
+        </button>
+        <button type="button" onClick={() => setChanging(true)}>
+          Change keys…
+        </button>
+      </div>
+      {changing && <ChangeKeys onClose={() => setChanging(false)} />}
+    </div>
+  );
+}
+
+/// A sign-in from elsewhere, or a device linked by another one.
+export function NewSignIns({ change }: { change: AccountChange }) {
+  const [changing, setChanging] = useState(false);
+  const { ids, at, device } = change;
+  const what =
+    ids.length > 1
+      ? `Your account was signed in to ${ids.length} times on other devices, the last ${when(at)}`
+      : `Your account was signed in to on another device ${when(at)}`;
+  return (
+    <div className="banner" role="region" aria-label="New sign-in">
+      <p role="status" title={full(at)}>
+        <strong>{sentence(what)}</strong>{" "}
+        {device && (
+          <>
+            It calls itself "<bdi>{device}</bdi>".{" "}
+          </>
+        )}
+        Not you? Change your keys: that signs out every other device and ends the password they used. You need your
+        recovery key. Without it, remove every device you don't know under Settings › Devices, then change your password.
+      </p>
+      <div className="row">
+        <button type="button" onClick={() => void seen(ids)}>
+          It was me
+        </button>
+        <button type="button" onClick={() => openSettings("devices")}>
+          Devices…
         </button>
         <button type="button" onClick={() => setChanging(true)}>
           Change keys…

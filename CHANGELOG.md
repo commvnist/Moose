@@ -52,6 +52,29 @@ by hand.
   may mark newer messages "sent with an invalid community state", and in
   time can't read or send there. A server can't go back to a version before
   0.9 with its data either once its community was handed over.
+- **See where your account is signed in, and end a sign-in you don't
+  know.** Settings › Devices says when each device was last used, and lists
+  apart from them every sign-in that hasn't shown that it is one of your
+  devices. "End" signs it out.
+- **A new sign-in is told on your other devices** at once, and by a
+  notification where those are on, until each has answered "It was me".
+- **Your recovery key erases a lost device** that was on your account before
+  the one you're using. Without it, such a device is only signed out, as
+  before. Both the server and the app need this version.
+- **Your recovery key gets you back in.** With no device, passkey or
+  password left, "Use your recovery key" on the sign-in page signs you in
+  and sets a new password. Older messages come from a device that has them,
+  as on any new device.
+- **Delete your account** under Settings › Account, with your recovery key.
+  The app leaves your communities and groups, the server forgets the
+  account, and your devices delete what they kept. What you sent stays with
+  the people you sent it to.
+- **For whoever runs a server:** `moose accounts` lists the accounts on it,
+  and suspends, resumes or deletes one. A suspended account is signed out
+  and taken out of calls on the server within seconds. A deleted one can't
+  be made again with the same keys or name. After `moose rollback` to 0.8.1,
+  suspended people can sign in, and deleted names can be used to sign up,
+  until you update again.
 
 ### Changed
 

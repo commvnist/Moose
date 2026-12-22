@@ -3,6 +3,7 @@
 //! invite to the server network this server keeps (`MOOSE_NETWORK_SERVERS`);
 //! `moosed check-config` says whether the settings can work, changing
 //! nothing (the installer asks before it applies them);
+//! `moosed accounts` lists, suspends and deletes the accounts at home here;
 //! `moosed status` says how the server stands (`moose doctor` asks);
 //! `moosed healthcheck` exits 0 when the running server answers its
 //! health check (for container health checks); `moosed help` lists these.
@@ -17,6 +18,8 @@ commands:
   claim-link      print a fresh link that finishes setting the server up
   network-invite  print the invite to this server's network
   check-config    exit 0 when the settings can work; else say which can't
+  accounts        list the accounts here; with suspend, resume or delete and
+                  a name, do that to one
   status          say how the server stands: database, calls, disk, counts
   healthcheck     exit 0 when the server on this machine answers its health check
   help            show this
@@ -66,6 +69,7 @@ async fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         }
+        Some("accounts") => accounts(&config).await,
         Some("healthcheck") => healthcheck(&config).await,
         Some(other) => {
             eprintln!("moosed: unknown command {other:?}\n\n{USAGE}");
@@ -173,6 +177,76 @@ async fn network_invite(config: &Config) -> std::process::ExitCode {
         Err(e) => {
             eprintln!("moosed: could not make the invite: {e}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// `moosed accounts`: lists the accounts at home here, or with `suspend`,
+/// `resume` or `delete` and a name changes one. Asks nothing: the installer
+/// does before it deletes.
+async fn accounts(config: &Config) -> std::process::ExitCode {
+    use moose_server::operator;
+    use std::process::ExitCode;
+    let mut args = std::env::args().skip(2);
+    let (what, name, option) = (args.next(), args.next(), args.next());
+    let pool = match moose_server::db::connect(&config.database_url).await {
+        Ok(pool) => pool,
+        Err(e) => {
+            eprintln!("moosed: the database can't be reached: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let name = name.map(|n| n.to_ascii_lowercase());
+    let changed = match (what.as_deref(), &name, option.as_deref()) {
+        (None | Some("list"), None, None) => match operator::list(&pool, &config.domain).await {
+            Ok(accounts) => {
+                println!(
+                    "{:<32} {:<10} {:<10} {:>8}  state",
+                    "name", "made", "last used", "sign-ins"
+                );
+                for a in accounts {
+                    let state = match (a.suspended, a.moved) {
+                        (Some(day), _) => format!("suspended {day}"),
+                        (None, Some(host)) => format!("moved to {host}"),
+                        (None, None) => "active".into(),
+                    };
+                    println!(
+                        "{:<32} {:<10} {:<10} {:>8}  {state}",
+                        a.name,
+                        a.made,
+                        a.used.as_deref().unwrap_or("-"),
+                        a.sign_ins
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => Err(e.into()),
+        },
+        (Some("suspend"), Some(name), None) => operator::suspend(&pool, name).await,
+        (Some("resume"), Some(name), None) => operator::resume(&pool, name).await,
+        (Some("delete"), Some(name), option @ (None | Some("--owner"))) => {
+            operator::delete(&pool, &config.domain, name, option.is_some()).await
+        }
+        _ => {
+            eprintln!(
+                "usage: moosed accounts [list | suspend <name> | resume <name> | delete <name> [--owner]]"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match changed {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e @ operator::Refusal::Unknown(_)) => {
+            eprintln!("moosed: {e}");
+            ExitCode::from(3)
+        }
+        Err(e @ operator::Refusal::Owner(_)) => {
+            eprintln!("moosed: {e}; delete it anyway with --owner");
+            ExitCode::from(4)
+        }
+        Err(e) => {
+            eprintln!("moosed: {e}");
+            ExitCode::FAILURE
         }
     }
 }

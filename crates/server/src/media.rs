@@ -190,6 +190,7 @@ fn status(code: StatusCode, message: &str) -> Response {
         match code {
             StatusCode::NOT_FOUND => ErrorCode::NotFound,
             StatusCode::UNAUTHORIZED => ErrorCode::NotAuthenticated,
+            StatusCode::FORBIDDEN => ErrorCode::NotPermitted,
             StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::TooLarge,
             StatusCode::INSUFFICIENT_STORAGE => ErrorCode::Unavailable,
             StatusCode::BAD_REQUEST => ErrorCode::Malformed,
@@ -581,13 +582,13 @@ impl Media {
 
     /// Takes an upload's body, if its token is good, into a part file, and
     /// makes it the blob's file only if the blob still counts.
-    async fn put(&self, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
+    async fn put(&self, app: &App, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
         let Some(token) = bearer(headers) else {
             return status(StatusCode::UNAUTHORIZED, "This upload has no token.");
         };
         let now = now_seconds();
         let row = sqlx::query(
-            "SELECT size FROM blobs WHERE id = $1 AND token_hash = $2 AND token_expires > $3
+            "SELECT size, uploader FROM blobs WHERE id = $1 AND token_hash = $2 AND token_expires > $3
                AND NOT complete AND NOT removed AND NOT doomed",
         )
         .bind(id.as_slice())
@@ -595,8 +596,8 @@ impl Media {
         .bind(i(now))
         .fetch_optional(&self.pool)
         .await;
-        let size = match row {
-            Ok(Some(row)) => row.get::<i64, _>(0) as u64,
+        let (size, uploader) = match row {
+            Ok(Some(row)) => (row.get::<i64, _>(0) as u64, row.get::<Vec<u8>, _>(1)),
             Ok(None) => {
                 return status(
                     StatusCode::UNAUTHORIZED,
@@ -605,6 +606,16 @@ impl Media {
             }
             Err(e) => return internal(e),
         };
+        // The account may have been suspended or deleted since. A sealed
+        // upload names nobody.
+        if let Ok(uploader) = PublicKey::from_bytes(&uploader) {
+            let keys = crate::operator::keys_anywhere(app, &uploader).await;
+            match crate::operator::shut_out(&self.pool, &keys).await {
+                Ok(None) => {}
+                Ok(Some(why)) => return status(StatusCode::FORBIDDEN, &why.message),
+                Err(e) => return internal(e),
+            }
+        }
         let part = self.part(&id);
         // A second PUT of the same token finds the part file taken.
         let file = tokio::fs::OpenOptions::new()
@@ -1260,7 +1271,7 @@ pub async fn put(
     body: Body,
 ) -> Response {
     match blob_id(&blob) {
-        Some(id) => app.media.put(id, &headers, body).await,
+        Some(id) => app.media.put(&app, id, &headers, body).await,
         None => status(StatusCode::NOT_FOUND, "That file isn't available."),
     }
 }

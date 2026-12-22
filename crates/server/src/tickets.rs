@@ -214,7 +214,12 @@ pub async fn redeem(
             .verify(Purpose::CallTicket, &signed_ticket)
             .map_err(|_| forged("a ticket its issuer's key didn't sign"))?;
     }
-    // 6. Not removed since, by a newer document known here.
+    // 6. Not suspended or deleted here.
+    let keys = crate::operator::keys_of(&identity, known.as_ref());
+    if crate::operator::shut_out(&app.pool, &keys).await?.is_some() {
+        return Err(not_served("a ticket for a suspended or deleted account"));
+    }
+    // 7. Not removed since, by a newer document known here.
     let (document, _) =
         crate::identity::accept_document(&app.pool, &app.events, document, known, None)
             .await

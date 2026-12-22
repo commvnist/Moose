@@ -304,7 +304,7 @@ fn removes_a_device(state: &Community, who: &PublicKey, u: &pb::UpdateIdentity) 
 }
 
 /// The key a move to a new one replaces, as its statement says.
-fn replaced(r: &pb::RotateIdentity) -> Option<PublicKey> {
+pub(crate) fn replaced(r: &pb::RotateIdentity) -> Option<PublicKey> {
     let statement = pb::RotationStatement::decode(r.statement.as_ref()?.body.as_slice()).ok()?;
     PublicKey::from_bytes(&statement.old_identity_key).ok()
 }

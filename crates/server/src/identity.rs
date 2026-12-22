@@ -143,6 +143,11 @@ pub async fn login(
     }
     let claimed =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    // Before anything of it is stored.
+    let keys = crate::operator::keys_of(&claimed.identity_key, known.as_ref());
+    if let Some(why) = crate::operator::shut_out(pool, &keys).await? {
+        return Err(LoginError::Api(why));
+    }
     let new = known.is_none()
         && stored_document(pool, &claimed.identity_key)
             .await?
@@ -422,7 +427,8 @@ pub(crate) async fn forget_other_move(
 /// Keeps when this server first took a document listing each device of
 /// `document`, an account's (see the table `listed_devices`). Of a document
 /// that replaces another, the one before is noted first: an account from
-/// before the table has nothing noted yet.
+/// before the table has nothing noted yet. Those of the first count as on
+/// the account for ever.
 pub(crate) async fn note_listed(
     conn: &mut sqlx::PgConnection,
     document: &Document,
@@ -434,10 +440,11 @@ pub(crate) async fn note_listed(
         .map(|d| d.device_key.to_vec())
         .collect();
     sqlx::query(
-        "INSERT INTO listed_devices (identity_key, device_key, turn)
-         SELECT $1, device, (SELECT coalesce(max(turn) + 1, 0) FROM listed_devices
-                             WHERE identity_key = $1)
-         FROM unnest($2::bytea[]) device
+        "INSERT INTO listed_devices (identity_key, device_key, turn, listed_at)
+         SELECT $1, device, coalesce(last + 1, 0),
+                CASE WHEN last IS NULL THEN '-infinity' ELSE now() END
+         FROM unnest($2::bytea[]) device,
+              (SELECT max(turn) AS last FROM listed_devices WHERE identity_key = $1) noted
          ON CONFLICT (identity_key, device_key) DO UPDATE SET left_itself = false
            WHERE listed_devices.left_itself",
     )

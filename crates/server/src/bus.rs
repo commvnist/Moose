@@ -111,11 +111,16 @@ pub struct Events {
     shared: Option<Shared>,
 }
 
-/// Devices an identity's newest document removed.
+/// Devices an identity's newest document removed, or an identity whose
+/// account here ended.
 #[derive(Debug)]
 pub struct Revoked {
     pub identity: PublicKey,
     pub devices: Vec<PublicKey>,
+    /// Every device of `identity`: its account here was suspended or
+    /// deleted. Never sent between processes, as each hears it from the
+    /// database (operator.rs).
+    pub shut_out: bool,
 }
 
 impl Revoked {
@@ -146,6 +151,7 @@ impl Revoked {
                 .map(PublicKey::from_bytes)
                 .collect::<Result<_, _>>()
                 .ok()?,
+            shut_out: false,
         })
     }
 }
@@ -184,7 +190,9 @@ impl Rejoined {
 
     fn decode(body: &[u8]) -> Option<Self> {
         let (space, keys) = body.split_at_checked(8)?;
-        let Revoked { identity, devices } = Revoked::decode(keys)?;
+        let Revoked {
+            identity, devices, ..
+        } = Revoked::decode(keys)?;
         Some(Self {
             space: u64::from_be_bytes(space.try_into().ok()?),
             identity,
@@ -326,11 +334,24 @@ impl Events {
         if devices.is_empty() {
             return;
         }
-        let revoked = Arc::new(Revoked { identity, devices });
+        let revoked = Arc::new(Revoked {
+            identity,
+            devices,
+            shut_out: false,
+        });
         if let Some(shared) = &self.shared {
             shared.publish(KIND_REVOKED, &revoked.encode());
         }
         self.revoked_here(revoked);
+    }
+
+    /// Closes every connection of `identity` to this process.
+    pub fn shut_out(&self, identity: PublicKey) {
+        self.revoked_here(Arc::new(Revoked {
+            identity,
+            devices: Vec::new(),
+            shut_out: true,
+        }));
     }
 
     fn revoked_here(&self, revoked: Arc<Revoked>) {
@@ -380,7 +401,9 @@ impl Events {
         self.resets.subscribe()
     }
 
-    fn reset(&self) {
+    /// Closes every connection to this process, whose clients then sign in
+    /// again.
+    pub(crate) fn reset(&self) {
         self.resets.send_modify(|n| *n += 1);
     }
 }

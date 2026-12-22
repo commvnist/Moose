@@ -503,6 +503,20 @@ async fn a_member_who_loses_the_right_leaves_the_call_and_a_rejoin_is_removed_by
 }
 
 #[tokio::test]
+async fn a_suspended_account_is_taken_out_of_its_calls_at_once() {
+    let (server, owner, mut owner_client, livekit) = with_livekit().await;
+    let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
+    let (bob, mut bob_client) = bob_joins(&server, &owner, &mut owner_client).await;
+    let token = join_voice(&mut bob_client, lounge).await.unwrap();
+    let _socket = connect(&token).await;
+    livekit.wait_for(&token.room, |p| p.len() == 1).await;
+    make_home_account(&server, &bob, "bob").await;
+    let suspended = moose_server::operator::suspend(&server.pool, "bob").await;
+    suspended.unwrap();
+    livekit.wait_for(&token.room, |p| p.is_empty()).await;
+}
+
+#[tokio::test]
 async fn livekit_at_the_deployed_log_level_logs_no_participant_address() {
     // At warn level LiveKit logs a failed write to a dropped connection
     // with both addresses and the participant: only now and then, so the
@@ -1031,6 +1045,49 @@ async fn a_call_held_elsewhere_admits_its_ticket_to_a_room_there_named_by_the_hu
         }))
         .await
         .unwrap();
+    assert!(voice(&mut f.owner_client).await.rooms.is_empty());
+}
+
+#[tokio::test]
+async fn an_account_suspended_at_either_server_leaves_a_call_held_for_the_other() {
+    let mut f = federation().await;
+    let issued = ticket(join_via(&mut f.bob_client, f.chat, VIA).await.unwrap());
+    let presented = presented(&f.bob.device, issued.ticket.unwrap(), VIA, now());
+    let (status, token) = redeem(&f.via, presented, bob_document(&f.bob)).await;
+    assert_eq!(status, 200, "{token}");
+    let room = token["room"].as_str().unwrap().to_string();
+    let token = pb::VoiceToken {
+        livekit_url: token["livekit_url"].as_str().unwrap().into(),
+        token: token["token"].as_str().unwrap().into(),
+        room: room.clone(),
+    };
+    let _socket = connect(&token).await;
+    f.via_livekit.wait_for(&room, |p| p.len() == 1).await;
+    let here = pb::CallPresence {
+        channel: f.chat,
+        here: true,
+    };
+    f.bob_client
+        .request(Request::CallPresence(here))
+        .await
+        .unwrap();
+    assert_eq!(voice(&mut f.owner_client).await.rooms.len(), 1);
+
+    let suspend = moose_server::operator::suspend;
+    suspend(&f.via.pool, "bob").await.unwrap();
+    f.via_livekit.wait_for(&room, |p| p.is_empty()).await;
+    // The token still lets it in for a while: LiveKit's webhook says so.
+    let _again = connect(&token).await;
+    f.via_livekit.wait_for(&room, |p| p.len() == 1).await;
+    let joined = "participant_joined";
+    assert_eq!(
+        livekit_webhook(&f.via, joined, &room, &device_name(&f.bob)).await,
+        200
+    );
+    f.via_livekit.wait_for(&room, |p| p.is_empty()).await;
+    make_home_account(&f.hub, &f.bob, "bob").await;
+    suspend(&f.hub.pool, "bob").await.unwrap();
+    f.hub.app.calls.settle(&f.hub.app).await.unwrap();
     assert!(voice(&mut f.owner_client).await.rooms.is_empty());
 }
 

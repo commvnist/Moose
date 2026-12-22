@@ -92,6 +92,7 @@ machine has another public address, or its address changes, set it:
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
 | `sudo moose start` | start the server, after it or a part of it stopped |
 | `sudo moose logs` | read what the server wrote in the last 2 days |
+| `sudo moose accounts` | see the accounts here, and [suspend or delete one](#suspending-or-deleting-an-account) |
 | `sudo moose uninstall` | stop the server and keep its data |
 
 Every command checks what it can before it changes anything, can be run
@@ -108,9 +109,10 @@ Some settings people look for (all are [below](#every-setting)):
   default an account here takes an invite. Accounts made without one join no
   community: they can add friends, talk with them and join communities by
   invite. Each network can make at most 3 accounts an hour this way, per
-  server process. Nothing else checks that a person is signing up, and no
-  tool removes accounts in bulk, so turn it on only where you share the
-  address with people you know.
+  server process. Nothing else checks that a person is signing up, and
+  accounts are [suspended or deleted](#suspending-or-deleting-an-account)
+  one at a time, so turn it on only where you share the address with people
+  you know.
 - **Bigger files:** `sudo moose set MOOSE_MAX_FILE_MB=200`.
 - **More room for files:** `sudo moose set MOOSE_MEDIA_MAX_GB=50`. The
   installer allows half of the disk space that is free when it installs, and
@@ -192,6 +194,15 @@ says so and leaves the server as it was. Then you can go back with that
 version's own database, by adding `--with-data`. That is a restore: read
 "Putting a backup back" first. A version before 0.9 can't use the database
 once the server's community was handed to another owner.
+
+Version 0.8.1 knows nothing of [suspended and deleted
+accounts](#suspending-or-deleting-an-account). While it runs, suspended
+people can sign in, and the names and keys of deleted accounts can be used
+to sign up again. Once you update again, suspended people are signed out. An
+account made meanwhile with a deleted account's name stays. One made with a
+deleted account's keys stays too, and its person can sign in, but their app
+can't connect. Look at `sudo moose accounts` then, and delete those you don't
+want.
 
 ## Backups
 
@@ -294,6 +305,10 @@ lists another member's device" with `given_back=true` and the community's
 number. Outside a restore, that line is someone trying to stop another
 member reading; the change was refused and nothing else changed. The log
 doesn't say who, as it keeps no one's keys.
+
+It also refuses a change of keys by someone whose account the backup holds as
+suspended, though you had let them in again since. Look at
+`sudo moose accounts` right after the restore, and resume those first.
 
 Use the command rather than `pg_restore` or a copy of the disk. A restored
 server has to skip the message numbers given out since the backup, or
@@ -531,6 +546,81 @@ server then keeps each member's last network address for 30 days. Carrier
 networks share addresses between many people, so this can catch others too.
 Turning it off again deletes every address it kept, the next time the server
 starts.
+
+### Suspending or deleting an account
+
+`sudo moose accounts` lists the accounts whose home is this server, with the
+day each was made and last used. One whose person has since made another
+server their home says so.
+
+`sudo moose accounts suspend ada` signs the account `ada` out of this server
+on every device, within seconds, and keeps it from signing in here until
+`sudo moose accounts resume ada`. Nothing is deleted. It ends at this server:
+the account keeps its place in communities, on this server and others, and
+what its devices hold. It is also taken out of calls this server holds,
+sends no friend requests to people here, and webhooks it made take nothing
+meanwhile. A bot it added goes on, as an account of its own. For up to two
+hours a changed app could still send a few messages or files without a name,
+which it prepared before; removing the person from the community ends that at
+once.
+
+Changes to a community or conversation that the person signs while suspended
+aren't taken from other members' apps either. Those apps keep offering them,
+so one may still go in after `resume`. The server goes by the date in the
+change, so take away the person's roles too if they manage a community here.
+
+Someone who made another server their home still gets new messages there: that
+server keeps its copy of a conversation up to date until they are removed from
+the conversation. Others in it may need that copy if this server fails.
+
+To take the person out of your community, remove or ban them there as well.
+Do so above all with someone who was a member before they made this server
+their home: they take part under a key of their own, made for this server.
+Suspending or deleting the account covers the key they showed when they moved
+here, but no other they may have here, nor any from before version 0.9.0,
+which didn't note it.
+
+`sudo moose accounts delete ada` asks first, and can't be undone. It deletes
+the account's ways to sign in, its saved lists and what waited for it. Nobody
+can have the name afterwards, so no one can pass for that person, and that
+person's keys can't make an account here again: the server keeps a hash of
+them for that. They could still come back as someone new, with an invite or
+by open sign-up. The owner of a community on this server is refused, since
+nobody could manage it afterwards; `--owner` after the name deletes them all
+the same. Where the list says that the person moved, only what they left here
+goes: they stay a member of communities here. These stay, since they belong to
+others too:
+
+- what the account wrote and sent, where it did, and the conversations it
+  started;
+- its entries in communities' logs, with its public identity, and its place
+  on their member lists until someone removes it; what its person signs
+  afterwards isn't taken, as while suspended;
+- friend requests it sent and reports about it, until whoever has them
+  deletes them;
+- webhooks and bots it made in communities, until someone deletes them there;
+- what its own devices keep. For a device with remote wipe on, the server
+  goes on holding the part it needs to open that, without a name or a key,
+  for good: nobody can tell when the device is done with it. Ten wrong PINs
+  delete it, as before;
+- for 90 days, an order to erase a device that the person had given before,
+  with that device's public key, so that a stolen phone still gets it the next
+  time it's online; and for someone who moved, where they went, so that a
+  device that was off can follow.
+
+Backups made before still hold the account, and putting one back brings it
+back: delete it again then.
+
+Members can delete their own account under Settings › Account, with their
+recovery key. The app then leaves their communities and groups first, and
+their devices delete what they kept, also those from before a change of keys.
+For that the server remembers the public keys of those devices for 90 days,
+and it deletes what devices with remote wipe on need to open what they kept.
+Someone who moved to another server and deletes what they left here tells
+their devices nothing by it. Someone who owns a community with other
+members hands it over first. The owner of this server's own community can't
+delete their account in the app even with nobody else in it: use the command
+above with `--owner`.
 
 ### Notifications
 

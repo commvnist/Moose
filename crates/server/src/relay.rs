@@ -367,6 +367,7 @@ async fn relayed(
         ));
     }
     let known = service.member_identity(&claimed.identity_key).await;
+    crate::account::not_shut_out(app, &claimed.identity_key, known.as_ref()).await?;
     let (newest, _) =
         identity::accept_document(&app.pool, &app.events, &presented, known, None).await?;
     if newest.device(&device).is_err() {
@@ -639,7 +640,8 @@ impl Stream {
     /// Sends `first`, then the conversation's events for this device, until
     /// the reader goes, falls behind, a newer stream replaces it, its
     /// member joins again from another device, the device is removed from
-    /// its member's identity, `STREAM_LASTS` passes, or the server stops;
+    /// its member's identity, its member's account here is suspended or
+    /// deleted, `STREAM_LASTS` passes, or the server stops;
     /// the relay ends with it (`RelayEnded`), and its device catches up as after a dropped
     /// connection.
     async fn run(
@@ -693,7 +695,8 @@ impl Stream {
                 },
                 // Missed removals end it too: one still listed opens it again.
                 revoked = revocations.recv() => match revoked {
-                    Ok(r) if !r.names(&self.session.identity, &self.session.device) => {}
+                    Ok(r) if !r.names(&self.session.identity, &self.session.device)
+                        && !(r.shut_out && r.identity == self.session.identity) => {}
                     _ => return,
                 },
                 _ = &mut self.place.replaced => return,

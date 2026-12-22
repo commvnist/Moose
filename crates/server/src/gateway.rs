@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::App;
 use crate::community::{CommunityService, Failure, prefix, site};
-use crate::error::ApiError;
+use crate::error::{ApiError, ServerError};
 use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::random_bytes;
@@ -1142,6 +1142,8 @@ async fn run(
                     } else if opened.len() >= MAX_OPEN_SPACES {
                         let e = ApiError::new(ErrorCode::Unavailable, "Too many conversations open at once on this connection.");
                         to.error(request.request_id, &e, "open spaces")
+                    } else if let Err(e) = not_shut_out_of(&app, community, &session.identity).await {
+                        to.error(request.request_id, &e, "account ended")
                     } else {
                         opened.open(request.space);
                         let ready =
@@ -1246,6 +1248,11 @@ async fn run(
             // more, so it acts no more on the connection it has open.
             revoked = revocations.recv() => {
                 let removed = match revoked {
+                    // It reconnects, and hears at sign-in why it may not.
+                    Ok(r) if r.shut_out && r.identity == session.identity => {
+                        let _ = tx.send(WsMessage::Close(None)).await;
+                        return Err("its account here ended");
+                    }
                     Ok(revoked) => revoked.names(&session.identity, &session.device),
                     Err(broadcast::error::RecvError::Lagged(_)) => !still_listed(&app, &session).await,
                     Err(broadcast::error::RecvError::Closed) => return Err("server stopping"),
@@ -1299,13 +1306,44 @@ async fn run(
     }
 }
 
-/// Whether the stored document of `session`'s identity still lists its
-/// device, for a connection that missed removals. Unknown (the database
+/// Refuses to open `space` for `identity` whose account here ended under a
+/// key that only this space's log says it had.
+async fn not_shut_out_of(
+    app: &App,
+    space: &CommunityService,
+    identity: &PublicKey,
+) -> Result<(), ApiError> {
+    let known = space.member_identity(identity).await;
+    let keys = crate::operator::keys_of(identity, known.as_ref());
+    if keys.len() == 1 {
+        // As it signed in.
+        return Ok(());
+    }
+    match crate::operator::shut_out(&app.pool, &keys).await {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(ApiError::new(ErrorCode::NotPermitted, why.message)),
+        Err(e) => {
+            tracing::warn!(error = %e, "checking an account before opening a space failed");
+            Err(ApiError::internal())
+        }
+    }
+}
+
+/// Whether `session` may stay connected, for a connection that missed
+/// removals: its account here isn't suspended or deleted, and the stored
+/// document of its identity still lists its device. Unknown (the database
 /// failing) counts as removed: the client reconnects and signs in again.
 async fn still_listed(app: &App, session: &Session) -> bool {
+    let keys = crate::operator::keys_anywhere(app, &session.identity).await;
+    let ended = crate::operator::shut_out(&app.pool, &keys).await;
+    if !ended.is_ok_and(|why| why.is_none()) {
+        return false;
+    }
     match identity::stored_document(&app.pool, &session.identity).await {
-        Ok(Some(signed)) => moose_core::identity::verify_document(&signed)
-            .is_ok_and(|document| document.device(&session.device).is_ok()),
+        Ok(Some(signed)) => match moose_core::identity::verify_document(&signed) {
+            Ok(document) => document.device(&session.device).is_ok(),
+            Err(_) => false,
+        },
         Ok(None) => true,
         Err(e) => {
             tracing::warn!(error = %e, "checking a device after missed removals failed; closing its connection");
@@ -1593,6 +1631,18 @@ async fn handle(
             if given_back && community.refused_lately(&entry_hash(&entry), now_seconds()) {
                 let waits = community.put_off(&entry, now_seconds()).await;
                 return to.error(id, &waits, "refused lately");
+            }
+            // Nobody passes on what someone signed since their account here
+            // was suspended or deleted. What they signed before goes back.
+            if given_back && let Ok((change, signer)) = open_entry(&entry) {
+                let keys = crate::operator::keys_anywhere(app, &signer).await;
+                match crate::operator::shut_out_since(&app.pool, &keys).await {
+                    Ok(Some((why, since))) if change.created_at >= since => {
+                        return refuse(why.into()).await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => return to.failure(id, ServerError::from(e).into()),
+                }
             }
             if community.space() != 0 && crate::failover::failover_move(&entry).is_some() {
                 // Taken at a replica of a conversation whose hub is out

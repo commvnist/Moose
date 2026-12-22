@@ -870,6 +870,59 @@ async fn a_removed_devices_stream_ends_and_its_members_other_ones_go_on() {
     }
 }
 
+/// A suspension at the hub reaches a member whose home is another server:
+/// the stream their home relays ends, and nothing more is taken from them.
+#[tokio::test]
+async fn a_member_suspended_at_the_hub_is_shut_out_through_their_home_too() {
+    use moose_server::operator;
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let space = chat.space;
+    let document = chat.bob.document_at("bob@b.example", 1);
+    // Bob's first home was the hub.
+    make_home_account(a, &chat.bob, "bob").await;
+    let signed = |request| {
+        let frame = pb::ClientFrame {
+            request_id: 1,
+            space,
+            request: Some(request),
+        };
+        hub_request(&chat.bob.device, A, space, frame, now())
+    };
+    let read = || Request::GetEntries(pb::GetEntries::default());
+    let submit = async || {
+        let answer = post_relayed(b, space, "submit", signed(read()), document.clone());
+        answer.await.0
+    };
+    assert_eq!(submit().await, 200);
+    let to = Host::parse(A).unwrap();
+    let path = format!("/v1/peer/spaces/{space}/listen");
+    let body = pb::PeerRelay {
+        request: Some(signed(Request::OpenSpace(pb::OpenSpace::default()))),
+        identity_document: Some(document.clone()),
+    }
+    .encode_to_vec();
+    let signature = peer::sign(&b.app, &to, "POST", &path, &body, now());
+    let (limit, lasts) = (Duration::from_secs(10), Duration::from_secs(60));
+    let mut stream = b
+        .app
+        .peers
+        .post_streaming(&to, &path, &signature, body, limit, lasts)
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 200);
+
+    operator::suspend(&a.pool, "bob").await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(_)) = stream.chunk().await {}
+    });
+    assert!(ended.await.is_ok(), "the stream still open after 10 s");
+    assert_eq!(submit().await, 403);
+    operator::resume(&a.pool, "bob").await.unwrap();
+    assert_eq!(submit().await, 200);
+}
+
 /// A hub notes that a member's home reached it however it did, so that home
 /// can't say later that it couldn't; but not when it asks for groups or
 /// files, as a server that took a failover rightly does.

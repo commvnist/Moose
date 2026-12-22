@@ -2342,6 +2342,55 @@ logs() { # logs [-f] [<part>]
     docker logs --since 48h $follow "$c" 2>&1
 }
 
+# ---- The accounts here ----
+
+# Lists them, or changes one. Deleting asks for the name in full.
+accounts() { # accounts [suspend | resume | delete <name> [--owner]]
+    local what name owner="" c said status typed
+    need_tools
+    need_server
+    what="${1:-list}" name="${2:-}"
+    # An address on this server does too.
+    name="${name%"@$(setting MOOSE_DOMAIN)"}"
+    case "$what" in
+        list) name="" ;;
+        suspend | resume | delete) [ -n "$name" ] || fail "Whose account? For example: sudo $MOOSE accounts $what ada. The names: sudo $MOOSE accounts" ;;
+        *) fail "What to do with an account is suspend, resume or delete. For example: sudo $MOOSE accounts suspend ada" ;;
+    esac
+    case "$what:${3:-}" in
+        *:) ;;
+        delete:--owner) owner=--owner ;;
+        *) fail "There is no option ${3:-} here. For example: sudo $MOOSE accounts $what ada" ;;
+    esac
+    c="$(container moosed)"
+    is_healthy "$c" || fail "The server isn't running, so its accounts can't be read or changed. Start it: sudo $MOOSE start"
+    if [ "$what" = delete ]; then
+        say "This deletes the account $name for good, with its sign-ins and saved lists. What"
+        say "it wrote stays with the people it wrote to, and nobody can use the name again."
+        say "It stays on the member list of communities it is in: remove or ban it there."
+        typed="$(ask "To go on, type $name:")" || fail "This needs an answer typed at a terminal. Nothing was deleted."
+        [ "$typed" = "$name" ] || fail "That isn't $name. Nothing was deleted."
+    fi
+    status=0
+    # shellcheck disable=SC2086 # no name or option, no word
+    said="$(docker exec "$c" moosed accounts "$what" ${name:+"$name"} $owner 2>&1)" || status=$?
+    case "$status" in
+        0) ;;
+        3) fail "No account here is named $name. The names: sudo $MOOSE accounts" ;;
+        4) fail "$name owns a community on this server, and without an owner nobody can manage it. Nothing was deleted. To delete the account all the same: sudo $MOOSE accounts delete $name --owner" ;;
+        *) fail "The server didn't do that. $(printf '%s\n' "$said" | last_line)" ;;
+    esac
+    case "$what" in
+        list) say "$said" ;;
+        suspend)
+            ok "$name is signed out and can't sign in here until: sudo $MOOSE accounts resume $name"
+            say "It stays on the member list of communities it is in: remove or ban it there."
+            ;;
+        resume) ok "$name can sign in again" ;;
+        delete) ok "The account $name is deleted. Backups made before still hold it" ;;
+    esac
+}
+
 # ---- Taking it down ----
 
 # Takes the server off this machine. Its data stays unless told otherwise
@@ -2403,6 +2452,9 @@ usage() {
     use start "start it, after it or a part of it stopped"
     use "logs [-f] [server | calls | database | https]"
     use "" "what it wrote in the last 2 days (-f: and go on)"
+    use accounts "list the accounts on this server"
+    use "accounts suspend|resume|delete <name>"
+    use "" "shut one out, let it back in, or delete it for good"
     use uninstall "stop it and keep its data (--delete-data deletes it)"
 }
 
@@ -2436,6 +2488,7 @@ main() {
         start) start ;;
         doctor) doctor ;;
         logs) logs "$@" ;;
+        accounts) accounts "$@" ;;
         uninstall) uninstall "$@" ;;
         *)
             [ "${1:-}" != --skip-dns-check ] || SKIP_DNS_CHECK=1

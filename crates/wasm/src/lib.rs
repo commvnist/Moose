@@ -578,6 +578,39 @@ pub fn session_proof(device_seed: &str, host: &str, token: &str) -> Result<Strin
     )))
 }
 
+/// The order `order` signed by the recovery key `recovery` (as shown or
+/// typed), for the session of `token` at `host` to send. `erase`: the
+/// device `subject` deletes what it kept. `password`: the OPAQUE upload
+/// `subject` becomes the account's password. `delete`: the account of the
+/// identity key `subject` is deleted. `sign-in`: `subject` is the server's
+/// challenge, and `token` the account's name as it is written. All else but
+/// the order, the key and the host is unpadded base64url.
+#[wasm_bindgen]
+pub fn recovery_order(
+    recovery: &str,
+    host: &str,
+    order: &str,
+    subject: &str,
+    token: &str,
+) -> Result<String, JsError> {
+    use moose_core::account::RecoveryOrder;
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?.signing_key();
+    let host = Host::parse(host).map_err(err)?;
+    let subject = unb64(subject)?;
+    let key = || PublicKey::from_bytes(&subject).map_err(err);
+    let signed = |order: RecoveryOrder, token: &[u8]| b64(&order.sign(&recovery, &host, token));
+    Ok(match order {
+        "erase" => signed(RecoveryOrder::Erase(&key()?), &unb64(token)?),
+        "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
+        "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
+        "sign-in" => {
+            let challenge = subject.as_slice().try_into().map_err(err)?;
+            signed(RecoveryOrder::SignIn(&challenge), token.as_bytes())
+        }
+        _ => return Err(JsError::new("no such order")),
+    })
+}
+
 /// The member part of a move proof ([`move_proof`]) by an identity that
 /// took part in the new home's community under the member key `seed`: JSON
 /// `{profile, signature}`, the profile binding the member key to the

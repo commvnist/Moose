@@ -180,7 +180,7 @@ test("on a phone a warning about the account counts as seen once Home's list no 
       atHome: true,
       home: {
         ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
-        ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null },
+        ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
         ...{ heardMove: null, heardKeys: false, signedOut: [] },
       },
     }),
