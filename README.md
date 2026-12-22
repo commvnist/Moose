@@ -166,13 +166,17 @@ the databases and fetches the call server with Docker. Name one to run it
 alone:
 
 ```sh
-scripts/check.sh rust        # or web, desktop, android, install, advisories
+scripts/check.sh rust        # or fuzz, web, desktop, android, install, advisories
 ```
 
-`install` installs a server on the machine and removes it again, and stops
-if there is one already. `advisories` looks for known vulnerabilities in the
-dependencies ([deny.toml](deny.toml), `scripts/npm-audit.mjs`), for which it
-asks npm and downloads the RustSec database. The parts by hand:
+`fuzz` feeds what reads other people's data with changed input for 20
+seconds a reader (`MOOSE_FUZZ_SECONDS` for longer) and fails on a panic or a
+broken promise, keeping the input in `target/fuzz/found`. It needs Linux and
+a C++ compiler, and installs `cargo-fuzz`. `install` installs a server on
+the machine and removes it again, and stops if there is one already.
+`advisories` looks for known vulnerabilities in the dependencies
+([deny.toml](deny.toml), `scripts/npm-audit.mjs`), for which it asks npm and
+downloads the RustSec database. The parts by hand:
 
 ### Rust workspace
 

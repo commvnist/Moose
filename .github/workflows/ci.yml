@@ -84,6 +84,26 @@ jobs:
       - run: sudo apt-get install -y postgresql-client
       - run: sh scripts/check.sh web
 
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout can't fetch a repository of SHA-256 objects.
+      - name: Check out
+        # The header goes to git through its environment, never its
+        # command line, where other processes could read the token.
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+          git checkout -q FETCH_HEAD
+      - run: rustup toolchain install 1.97 --profile minimal && rustup default 1.97
+      - run: sh scripts/check.sh fuzz
+
   install:
     runs-on: ubuntu-24.04
     steps:

@@ -188,6 +188,7 @@ advisories() {
     deny=0.21.0
     [ "$(cargo deny --version 2>/dev/null)" = "cargo-deny $deny" ] || cargo install --locked cargo-deny --version "$deny"
     cargo deny --locked check advisories
+    cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml check advisories
     node scripts/npm-audit.mjs web desktop android
 }
 
