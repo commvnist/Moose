@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-22
+
 ### Fixed
 
 - **A voice is no longer heard in one ear only.** With a microphone on one
@@ -2123,6 +2125,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.9.2]: https://github.com/commvnist/Moose/releases/tag/v0.9.2
 [0.9.1]: https://github.com/commvnist/Moose/releases/tag/v0.9.1
 [0.9.0]: https://github.com/commvnist/Moose/releases/tag/v0.9.0
 [0.8.1]: https://github.com/commvnist/Moose/releases/tag/v0.8.1
