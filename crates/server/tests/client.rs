@@ -2865,6 +2865,44 @@ async fn a_member_passing_on_what_only_the_server_refuses_stops_no_one() {
     bob_peer.until(hiding).await;
 }
 
+/// Someone whose account here was deleted accepts the community they were
+/// offered before, and a member passes that on: the server refuses it
+/// without seeming to hide changes, or Bob would stop sending.
+#[tokio::test]
+async fn a_member_passing_on_a_handover_to_a_closed_account_stops_no_one() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let ada = Person::new();
+    let mut ada_client = Client::login(&server, &ada).await.0;
+    let entry = ada_client
+        .entry(&ada.identity, join(&ada, b"welcome"))
+        .await;
+    ada_client.submit(entry).await.unwrap();
+    let log = Community::replay(&admin.entries().await.unwrap()).unwrap();
+    let offer = Change::SetCommunity(log.offer(&owner.recovery, &ada.id()).unwrap());
+    let entry = admin.entry(&owner.identity, offer).await;
+    admin.submit(entry).await.unwrap();
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let head = admin.head().await.sequence;
+    alongside(&mut owner_peer, bob_peer.at_head(head)).await;
+    sqlx::query("INSERT INTO closed_identities SELECT sha256($1)")
+        .bind(ada.id().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    let from = owner.id().to_vec();
+    let take_over = Change::TakeOver(pb::TakeOver { from });
+    let entry = admin.entry(&ada.identity, take_over).await;
+    bob_peer.double.relays = 0;
+    meddler.pass_on(&mut bob_peer, general, entry).await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(10))).await;
+    assert!(!notices(&bob_peer).contains(&&Notice::HidingChanges));
+    assert_eq!(admin.head().await.sequence, head);
+    bob_peer.send(general, "still here").await;
+    alongside(&mut bob_peer, owner_peer.text(general, "still here")).await;
+}
+
 #[tokio::test]
 async fn a_failed_fetch_still_asks_the_sender() {
     let (_server, _bob, mut owner_peer, mut bob_peer, general) = hidden_from_bob().await;

@@ -5688,3 +5688,63 @@ async fn a_password_change_is_told_though_the_session_that_made_it_signs_out_mea
     assert_eq!(changing.await.unwrap().status, 204);
     assert_eq!(notices(&http, hers, "password").await.len(), 1);
 }
+
+/// Nobody hands the community to someone whose account the operator
+/// suspended, whoever sends what they signed before.
+#[tokio::test]
+async fn a_suspended_account_is_not_offered_the_community_and_does_not_take_it() {
+    use moose_core::community::{Community, entry_hash};
+    use moose_proto::Message as _;
+    use moose_server::operator;
+    let (server, owner, mut client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    let ada = Person::new();
+    let invited = json!({ "invite_code": B64.encode(b"code") });
+    password_register(&http, "ada", "pw", &ada, invited).await;
+    joins(&server, &ada, signed_document(&http, "ada").await).await;
+    let log = client.entries().await.unwrap();
+    let root = entry_hash(&log[0]).to_vec();
+    let offer = |log: &[Signed]| {
+        let log = Community::replay(log).unwrap();
+        Change::SetCommunity(log.offer(&owner.recovery, &ada.id()).unwrap())
+    };
+
+    operator::suspend(&server.pool, "ada").await.unwrap();
+    let entry = client.entry(&owner.identity, offer(&log)).await;
+    let refused = client.submit(entry).await.unwrap_err();
+    assert!(refused.message.starts_with("Their account"), "{refused:?}");
+
+    // Offered before, and accepted after, by way of a member.
+    operator::resume(&server.pool, "ada").await.unwrap();
+    let entry = client.entry(&owner.identity, offer(&log)).await;
+    client.submit(entry).await.unwrap();
+    operator::suspend(&server.pool, "ada").await.unwrap();
+    let from = owner.id().to_vec();
+    let take_over = Change::TakeOver(pb::TakeOver { from });
+    let entry = client.entry(&ada.identity, take_over).await;
+    let attestation = pb::Attestation {
+        root_hash: root,
+        head_sequence: client.head().await.sequence + 1,
+        head_hash: entry_hash(&entry).to_vec(),
+        created_at: now(),
+    };
+    let relay = pb::Relay {
+        attester: owner.id().to_vec(),
+        attestation: Some(
+            owner
+                .identity
+                .sign(Purpose::Vouch, attestation.encode_to_vec()),
+        ),
+    };
+    // Apps take any other refusal of it for a server hiding changes.
+    let refused = client.relay(entry.clone(), relay.clone()).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::RateLimited);
+
+    operator::resume(&server.pool, "ada").await.unwrap();
+    let document = signed_document(&http, "ada").await;
+    let (mut hers, _) = Client::login_with(&server, &ada, document).await;
+    hers.submit(entry).await.unwrap();
+    let here = &server.app.config.domain;
+    let refused = operator::delete(&server.pool, here, "ada", false).await;
+    assert!(matches!(refused, Err(operator::Refusal::Owner(_))));
+}

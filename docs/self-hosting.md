@@ -307,8 +307,15 @@ member reading; the change was refused and nothing else changed. The log
 doesn't say who, as it keeps no one's keys.
 
 It also refuses a change of keys by someone whose account the backup holds as
-suspended, though you had let them in again since. Look at
-`sudo moose accounts` right after the restore, and resume those first.
+suspended, and a community's handover to them, though you had let them in
+again since. Look at `sudo moose accounts` right after the restore, and
+resume those first.
+
+**Before you delete or suspend an account again that the backup brought
+back,** open the app yourself, ask members to, and wait a minute, as in
+step 1. If a community was offered to that person, or taken over by them,
+after the backup, the server refuses that change once the account is gone or
+suspended, and no later change comes back past it.
 
 Use the command rather than `pg_restore` or a copy of the disk. A restored
 server has to skip the message numbers given out since the backup, or
@@ -609,7 +616,8 @@ others too:
   device that was off can follow.
 
 Backups made before still hold the account, and putting one back brings it
-back: delete it again then.
+back: delete it again then, once members' apps have connected ([Putting a
+backup back](#putting-a-backup-back) says why).
 
 Members can delete their own account under Settings › Account, with their
 recovery key. The app then leaves their communities and groups first, and

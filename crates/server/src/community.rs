@@ -2091,16 +2091,31 @@ impl CommunityService {
             .into());
         }
         // A new key brings nobody back in whose account here is suspended or
-        // was deleted.
-        if let Some(Change::RotateIdentity(r)) = &entry.change
-            && let Some(old) = crate::log_allowance::replaced(r)
-            && let Some(why) = crate::operator::shut_out(&self.pool, &[old]).await?
-        {
-            return Err(match relay {
-                Some(_) => self.put_off(signed, now).await,
-                None => ApiError::new(ErrorCode::NotPermitted, why.message),
+        // was deleted, and nobody hands the community to them.
+        let concerned = match &entry.change {
+            Some(Change::RotateIdentity(r)) => crate::log_allowance::replaced(r),
+            Some(Change::TakeOver(_)) => Some(signer),
+            Some(Change::SetCommunity(c)) => c
+                .offer_to
+                .as_deref()
+                .and_then(|to| PublicKey::from_bytes(to).ok()),
+            _ => None,
+        };
+        if let Some(key) = concerned {
+            let known = self.member_identity(&key).await;
+            let keys = crate::operator::keys_of(&key, known.as_ref());
+            if let Some(why) = crate::operator::shut_out(&self.pool, &keys).await? {
+                let offers = matches!(entry.change, Some(Change::SetCommunity(_)));
+                let refusal = match relay {
+                    Some(_) => self.put_off(signed, now).await,
+                    None if offers => ApiError::new(
+                        ErrorCode::NotPermitted,
+                        "Their account on this server is suspended or was deleted, so you can't offer them the community.",
+                    ),
+                    None => ApiError::new(ErrorCode::NotPermitted, why.message),
+                };
+                return Err(refusal.into());
             }
-            .into());
         }
         let hash = community::entry_hash(signed);
         let accepted = pb::EntryAccepted {
