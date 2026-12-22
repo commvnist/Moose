@@ -6,7 +6,10 @@ Notable changes to Moose, newest first. Versions follow
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
-## [Unreleased]
+## [0.8.1] - 2026-12-21
+
+Update the server first, then the apps soon after. Then look under Settings ›
+Devices, and remove any device you don't know.
 
 ### Changed
 
@@ -1939,6 +1942,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.8.1]: https://github.com/commvnist/Moose/releases/tag/v0.8.1
 [0.8.0]: https://github.com/commvnist/Moose/releases/tag/v0.8.0
 [0.7.0]: https://github.com/commvnist/Moose/releases/tag/v0.7.0
 [0.6.2]: https://github.com/commvnist/Moose/releases/tag/v0.6.2
