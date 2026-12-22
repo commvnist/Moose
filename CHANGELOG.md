@@ -52,6 +52,9 @@ oldest. Then update the server, and the apps soon after.
   it is opened, with what to do, instead of after the form is filled in.
 - "Mark as verified" can't be pressed after a scanned code that didn't
   match.
+- A device back on your account after it was signed out is listed once. It
+  could also show as signed out, with "Erase it", until the app was
+  opened again.
 - On Android, notifications show while the app is open in the background.
 - **The guides say what there is to download today, which is nothing yet:**
   no signed release, server image or app is published. They now show how to

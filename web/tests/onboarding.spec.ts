@@ -6291,14 +6291,30 @@ test("a removal no signed-in device made deletes nothing, and refusing it brings
     const home = await page.context().newPage();
     await home.goto(address);
     const devices = (await settingsOf(home, "Devices")).getByRole("listitem");
+    // Its app hears only afterwards who removed the laptop, and shows it as
+    // signed out until it is back.
+    let removed = false;
+    let told = () => {};
+    const word = new Promise<void>((done) => (told = done));
+    await home.context().route("**/v1/account/remove-device", (route) => {
+      removed = true;
+      return route.continue();
+    });
+    await home.context().route("**/v1/account/devices", async (route) => {
+      if (removed) await word;
+      await route.continue();
+    });
     await devices.getByRole("button", { name: /^Remove/ }).click();
     await agree(home);
     await expect(devices).toHaveCount(1, { timeout: 30_000 });
     execFileSync("psql", [db, "-qc", "CREATE TABLE gone AS SELECT * FROM removed_devices; DELETE FROM removed_devices; INSERT INTO account_sessions SELECT * FROM signed_in ON CONFLICT DO NOTHING"]);
+    told();
+    await expect(devices.filter({ hasText: "Signed out." })).toHaveCount(1, { timeout: 30_000 });
     await laptop.goto(address);
     await expect(asked).toBeVisible({ timeout: 60_000 });
     await screen(laptop, "50-did-you-remove");
     await refuse();
+    await expect(devices.filter({ hasText: "Signed out." })).toHaveCount(0, { timeout: 30_000 });
     await expect(devices).toHaveCount(2, { timeout: 30_000 });
 
     // A signed-in device's word holds whatever the documents say.

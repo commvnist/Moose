@@ -5578,7 +5578,8 @@ function homeScreen(): HomeScreen | null {
     passwordChanged: passwordChanged(saved),
     heardMove: heardScreen(),
     heardKeys: saved.heardKeys === true,
-    signedOut,
+    // One listed again since it was signed out is shown as listed only.
+    signedOut: signedOut.filter((d) => !info(keysOf(saved!).document).devices.some((l) => l.device === d.device)),
     notice: homeNotice,
   };
 }
