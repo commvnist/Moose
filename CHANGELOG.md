@@ -21,6 +21,16 @@ doesn't exist.
   their app is closed, unless they asked for every message: update the apps
   too.
 
+### Fixed
+
+- **An edit made offline shows at once, and isn't lost.** The message kept
+  its old text until the server was back, and an edit the server then
+  refused was gone, with only a notice. It now shows its new text, marked as
+  waiting or being sent; if it is refused, its editor opens again with what
+  was written and why, also after a restart, to save again or cancel. The
+  same goes for one still waiting as its tab closes while another is open,
+  or as your account gets new keys.
+
 ## [0.8.1] - 2026-12-21
 
 First look under Settings › Devices, and remove any device you don't know:

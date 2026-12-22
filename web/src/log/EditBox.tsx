@@ -1,6 +1,6 @@
 // A message being edited, where it stands.
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Shown } from "../rich";
 import { useMentions } from "../mentions";
 import { useLinkPreviews } from "../previews";
@@ -10,7 +10,22 @@ import { Notice, say } from "../ui/Notice";
 import { useMentionOptions } from "./writing";
 import { MentionPicker } from "./MentionPicker";
 
-export function EditBox({ shown, onSave, onCancel }: { shown: Shown; onSave: (text: string, previews: LinkPreview[]) => Promise<void>; onCancel: () => void }) {
+/// Opens with the edit that wasn't taken, where there is one, and why.
+/// `asked`: the person opened it; `onDone`: the edit was taken.
+export function EditBox({
+  shown,
+  asked,
+  onSave,
+  onDone,
+  onCancel,
+}: {
+  shown: Shown;
+  asked: boolean;
+  onSave: (text: string, previews: LinkPreview[]) => Promise<void>;
+  onDone: () => void;
+  onCancel: () => void;
+}) {
+  const { unsaved } = shown.message;
   const options = useMentionOptions();
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
@@ -19,10 +34,16 @@ export function EditBox({ shown, onSave, onCancel }: { shown: Shown; onSave: (te
   const previewsFor = useLinkPreviews(draft);
   const box = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
-    setDraft(mentions.restore(shown.text));
-    const field = box.current!;
-    field.focus({ preventScroll: true });
+    setDraft(mentions.restore(unsaved?.text ?? shown.text));
   }, []);
+  // One that opens by itself leaves the person where they are.
+  useLayoutEffect(() => {
+    if (asked) box.current!.focus({ preventScroll: true });
+  }, [asked]);
+  // Told here too where the editor was open again by then.
+  useEffect(() => {
+    if (unsaved) setProblem(unsaved.why);
+  }, [unsaved?.why]);
   const placed = useRef(false);
   useLayoutEffect(() => {
     if (placed.current || !draft) return;
@@ -35,9 +56,9 @@ export function EditBox({ shown, onSave, onCancel }: { shown: Shown; onSave: (te
     setSaving(true);
     setProblem(null);
     onSave(mentions.sent(text), previewsFor(text))
-      // Closed meanwhile, another message may be the one edited now.
+      // Closed meanwhile, the person may be anywhere else by now.
       .then(() => {
-        if (box.current) onCancel();
+        if (box.current || document.activeElement === document.body) onDone();
       })
       .catch((e: unknown) => {
         const why = e instanceof Error ? e.message : String(e);

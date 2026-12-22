@@ -409,6 +409,12 @@ pub enum Event {
         /// message: asked for again with [`Signing::IfNeeded`], it goes.
         ask: bool,
     },
+    /// This member's edit won't be sent, `message` saying why: the message
+    /// it names stands as it was.
+    EditRefused {
+        edit: Box<UnsentEdit>,
+        message: String,
+    },
     /// The deletion of message `id` went out and every app drops it, but
     /// the server still stores it, sealed: it can't tell it is this
     /// member's, or knows no deletions.
@@ -599,6 +605,14 @@ pub struct Unsent {
     pub queued_at: u64,
     pub thread: Option<ThreadRef>,
     pub text: pb::Text,
+}
+
+/// An edit of this member's that its server hasn't taken: one queued
+/// ([`Engine::edits_queued`]), or one given up ([`Event::EditRefused`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnsentEdit {
+    pub channel: Id,
+    pub edit: pb::Edit,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -1010,6 +1024,17 @@ impl Queued {
         match &self.content.kind {
             Some(pb::content::Kind::Text(t)) => &t.body,
             _ => "",
+        }
+    }
+
+    /// The edit it is, if it is one that isn't a deletion.
+    fn as_edit(&self, channel: Id) -> Option<UnsentEdit> {
+        match &self.content.kind {
+            Some(pb::content::Kind::Edit(edit)) if !edit.deleted => Some(UnsentEdit {
+                channel,
+                edit: edit.clone(),
+            }),
+            _ => None,
         }
     }
 
@@ -3327,6 +3352,19 @@ impl Engine {
         })
     }
 
+    /// The edits a person made here that their servers haven't taken yet, in
+    /// the order they go, those of an earlier run too. Not a deletion.
+    pub fn edits_queued(&self) -> Vec<UnsentEdit> {
+        self.channels
+            .iter()
+            .flat_map(|(&channel, ch)| ch.outbox.iter().map(move |o| (channel, o)))
+            .filter_map(|(channel, o)| match o {
+                Outgoing::Text(text) => text.as_edit(channel),
+                Outgoing::Control(_) | Outgoing::Pins(_) => None,
+            })
+            .collect()
+    }
+
     /// Sends `content`, which shows nothing, for what every sealed message
     /// carries (the names key): no device is woken for it.
     /// Returns its reference.
@@ -3842,7 +3880,7 @@ impl Engine {
     }
 
     /// Says that a text won't be sent, with the text where it is a message
-    /// of its own; for a deletion, which message stands.
+    /// of its own or an edit; for a deletion, which message stands.
     fn unsent(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
         if let Some(&(id, _)) = text.deletes.first() {
             return self.events.push(Event::DeletionRefused {
@@ -3850,6 +3888,12 @@ impl Engine {
                 id,
                 message: why.into(),
                 ask: false,
+            });
+        }
+        if let Some(edit) = text.as_edit(channel) {
+            return self.events.push(Event::EditRefused {
+                edit: Box::new(edit),
+                message: why.into(),
             });
         }
         let unsent = self.as_unsent(channel, text).map(Box::new);

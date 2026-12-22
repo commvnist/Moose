@@ -6,6 +6,8 @@ interface Text {
   sendId: string;
   text: string;
   channel: number;
+  /// The message it edits, where it is an edit.
+  edits?: { target: number; targetRef: string };
 }
 
 /// What one engine takes of a frame. A test sends a list of these down a
@@ -16,6 +18,8 @@ export interface Part {
   events?: unknown[];
   /// This text is refused: no longer queued, and told as failed.
   refuse?: string;
+  /// The server has this text: no longer queued.
+  takes?: string;
   /// The engine breaks off as it takes this, or as it is asked what to show
   /// of it, as at a Rust panic: it answers nothing from then on.
   breaks?: "taking" | "shown";
@@ -50,7 +54,7 @@ class Engine {
   }
   queued() {
     return JSON.stringify(
-      this.texts.map((t) => ({ ...t, queuedAt: 1, thread: null, title: "", attachments: [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
+      this.texts.filter((t) => !t.edits).map((t) => ({ ...t, queuedAt: 1, thread: null, title: "", attachments: [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
     );
   }
   former() {
@@ -58,6 +62,9 @@ class Engine {
   }
   deletions_queued() {
     return "[]";
+  }
+  edits_queued() {
+    return JSON.stringify(this.texts.flatMap(({ channel, text, edits }) => (edits ? [{ channel, text, ...edits, emoji: [], previews: [] }] : [])));
   }
   audit() {
     return "[]";
@@ -71,6 +78,10 @@ class Engine {
   open_space() {}
   tick() {}
   read_at() {}
+  epoch_keys() {
+    return "{}";
+  }
+  inherit_keys() {}
   relay_through() {}
   join_call() {
     this.out.push(bytes({ joins: this.space }));
@@ -107,8 +118,8 @@ class Engine {
     kept.push(this.space);
   }
   send_content(channel: number, json: string) {
-    const { text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json) as Partial<Text>;
-    const made = { ref: sendId, sendId, text, channel };
+    const { kind, target, targetRef, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
+    const made = { ref: sendId, sendId, text, channel, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
     this.texts.push(made);
     this.fresh.push(bytes(made));
     this.keep = "queued";
@@ -123,6 +134,7 @@ class Engine {
       this.events.push({ type: "changed" });
     }
     this.events.push(...(part.events ?? []));
+    this.texts = this.texts.filter((t) => t.text !== part.takes);
     const refused = (JSON.parse(this.queued()) as Text[]).find((t) => t.text === part.refuse);
     if (refused) {
       this.texts = this.texts.filter((t) => t.ref !== refused.ref);

@@ -30,7 +30,7 @@ globalThis.WebSocket = class {
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, keepOpen, kept: () => history };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, accountWarning, keepOpen, kept: () => history, store: () => store };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -487,6 +487,111 @@ test("an edit the engine refuses at once is answered with its refusal", async ({
     session.send_content = () => void (session.events = [{ type: "failed", channel: 1, message: "That is too long.", unsent: null }]);
   }, ROOM);
   await expect(ask(one, { op: "edit", channel: 1, target: 1, targetRef: "r1", text: "longer" })).rejects.toThrow("That is too long.");
+});
+
+/// The engine's word that the edit of message `target` wasn't taken.
+const refusedEdit = (target: number, targetRef = `r${target}`) => ({
+  type: "editRefused",
+  message: "Too late.",
+  edit: { channel: 1, target, targetRef, text: `better ${target}`, emoji: [], previews: [] },
+});
+/// The words each message's editor stands open with, in order.
+const unsaved = ({ worker }: Tab): Promise<(string | null)[]> =>
+  worker.evaluate((room) => ((globalThis as any).inside.sessionOf(room).screen.messages[1] ?? []).map((m: any) => m.unsaved?.text ?? null), ROOM);
+const keptEdits = ({ worker }: Tab): Promise<string[]> =>
+  worker.evaluate(async () => Object.keys((await (globalThis as any).inside.store().written("me")).drafts));
+
+test("the words of an edit refused later are kept over a restart, until it is made again or its message goes", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const mine = [1, 2, 3, 4].map((id) => message(id, `was ${id}`, { sender: "me" }));
+  // On its way: an edit of another message that had the id of the second.
+  await one.worker.evaluate((room) => {
+    const queued = JSON.stringify([{ channel: 1, target: 2, targetRef: "other", text: "not this", emoji: [], previews: [] }]);
+    (globalThis as any).inside.sessionOf(room).session.edits_queued = () => queued;
+  }, ROOM);
+  // The last is of another message than the one the server gives that id.
+  await says(one, HOME, { space: "7", events: [...mine, refusedEdit(1), refusedEdit(2), refusedEdit(3), refusedEdit(4, "other")] });
+  expect(await unsaved(one)).toEqual(["better 1", "better 2", "better 3", null]);
+  expect(await notice(one, ROOM)).toBe("Your edit wasn't saved. Too late.");
+  await one.worker.evaluate((room) => {
+    delete (globalThis as any).inside.sessionOf(room).session.edits_queued;
+  }, ROOM);
+  await ask(one, { op: "edit", channel: 1, target: 1, targetRef: "r1", text: "best 1" });
+  await says(one, HOME, { space: "7", takes: "best 1", events: [{ type: "deleted", channel: 1, id: 3 }] });
+  // One refused as its message goes says nothing afterwards.
+  await says(one, HOME, { space: "7", events: [refusedEdit(3)] });
+  await save(one);
+  await one.page.close();
+  const next = await tab(context);
+  await expect.poll(() => unsaved(next)).toEqual([null, "better 2", null]);
+  expect(await keptEdits(next)).toEqual([2, 4].map((id) => `${ROOM}\u00001\u0000edit ${id}`));
+});
+
+test("an edit refused in one tab and made again or given up in another comes back in neither", async ({ context }) => {
+  await device(context);
+  // The first opens before the edits are refused, the third after.
+  const [first, second] = [await tab(context), await tab(context)];
+  const mine = [1, 2].map((id) => message(id, `was ${id}`, { sender: "me" }));
+  await says(first, HOME, { space: "7", events: mine });
+  await says(second, HOME, { space: "7", events: [...mine, refusedEdit(1), refusedEdit(2)] });
+  await expect.poll(() => keptEdits(second)).toHaveLength(2);
+  const third = await tab(context);
+  await expect.poll(() => unsaved(third)).toEqual(["better 1", "better 2"]);
+  await ask(first, { op: "edit", channel: 1, target: 1, targetRef: "r1", text: "best 1" });
+  await says(first, HOME, { space: "7", takes: "best 1" });
+  await expect.poll(() => keptEdits(first)).toHaveLength(1);
+  await expect.poll(() => Promise.all([unsaved(second), unsaved(third)])).toEqual([[null, "better 2"], [null, "better 2"]]);
+  await ask(third, { op: "dropEdit", channel: 1, id: 2 });
+  await expect.poll(() => unsaved(second)).toEqual([null, null]);
+  await save(second);
+  await second.page.close();
+  expect(await keptEdits(first)).toEqual([]);
+  const last = await tab(context);
+  await expect.poll(() => unsaved(last)).toEqual([null, null]);
+});
+
+test("an edit still on its way as its tab closes is there to save again in another", async ({ context }) => {
+  await device(context);
+  const mine = [1, 2, 3, 5].map((id) => message(id, `was ${id}`, { sender: "me" }));
+  // The other tab is there before the edits are made.
+  const [one, two] = [await tab(context), await tab(context)];
+  for (const each of [one, two]) await says(each, HOME, { space: "7", events: mine });
+  // The other tab alone heard that the last was deleted.
+  await says(two, HOME, { space: "7", events: [{ type: "deleted", channel: 1, id: 5 }] });
+  for (const id of [1, 2, 3, 5]) await ask(one, { op: "edit", channel: 1, target: id, targetRef: `r${id}`, text: `better ${id}` });
+  await expect.poll(() => keptEdits(two)).toHaveLength(4);
+  expect(await unsaved(two)).toEqual([null, null, null]);
+  // One reached the server, which told the other tab.
+  const [sent] = await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => t.ref), ROOM);
+  await says(two, HOME, { space: "7", events: [message(4, "better 1", { sender: "me", ref: sent, targetRef: "r1", edit: { target: 1 } })] });
+  await one.page.close();
+  await expect.poll(() => unsaved(two)).toEqual([null, "better 2", "better 3", null]);
+  expect(await notice(two, ROOM)).toBe("Your edit wasn't sent. Save it again, or cancel.");
+  await expect.poll(() => keptEdits(two)).toHaveLength(2);
+  await ask(two, { op: "dropEdit", channel: 1, id: 3 });
+  await two.page.close();
+  const next = await tab(context);
+  // What the closed tab's account had left to send goes, but not what was
+  // given up, or had arrived.
+  expect(await sends(next)).toEqual(["better 2"]);
+  expect(await keptEdits(next)).toEqual([`${ROOM}\u00001\u0000edit 2`]);
+});
+
+test("an edit goes on from an engine that has it, and one no engine has after a key change is there to copy", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "7", events: [message(1, "was 1", { sender: "me" })] });
+  await ask(one, { op: "edit", channel: 1, target: 1, targetRef: "r1", text: "better 1" });
+  await save(one);
+  await one.page.close();
+  const next = await tab(context);
+  expect(await sends(next)).toEqual(["better 1"]);
+  await next.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  expect(await unsaved(next)).toEqual([null]);
+  await next.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: "" }), vaultKey: null }));
+  await expect.poll(() => unsaved(next)).toEqual(["better 1"]);
+  expect(await notice(next, ROOM)).toContain("your account has new keys");
 });
 
 test("a message whose file is gone isn't sent without it", async ({ context }) => {

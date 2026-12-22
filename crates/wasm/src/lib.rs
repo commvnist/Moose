@@ -15,7 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
     Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Signing, Trust, Unsent,
-    rich,
+    UnsentEdit, rich,
 };
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{Address, Host, suggest_name as suggest};
@@ -1882,6 +1882,13 @@ impl Session {
         self.engine.seals_deletions(channel as Id)
     }
 
+    /// The edits still to be sent, oldest first: a JSON array of `{channel,
+    /// target, targetRef, text, emoji, previews}`.
+    pub fn edits_queued(&self) -> String {
+        let edits: Vec<_> = self.engine.edits_queued().iter().map(edit_json).collect();
+        json!(edits).to_string()
+    }
+
     /// The deletions still to be sent: JSON `[[channel, id]]`.
     pub fn deletions_queued(&self) -> String {
         json!(self.engine.deletions_queued()).to_string()
@@ -2587,6 +2594,19 @@ fn unsent_json(u: &Unsent) -> Value {
     })
 }
 
+/// An edit not sent, its parts as its message event gives them.
+fn edit_json(u: &UnsentEdit) -> Value {
+    let e = &u.edit;
+    json!({
+        "channel": u.channel,
+        "target": e.target,
+        "targetRef": b64(&e.target_ref),
+        "text": e.body,
+        "emoji": e.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
+        "previews": e.previews.iter().map(preview_json).collect::<Vec<_>>(),
+    })
+}
+
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
 /// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
@@ -2596,7 +2616,8 @@ fn unsent_json(u: &Unsent) -> Value {
 /// "differs"}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
 /// channel, message, unsent}` (`unsent` as `Session::queued` lists them,
-/// or null) or `{type: "notice", notice: "hidingChanges" |
+/// or null), `{type: "editRefused", edit, message}` (`edit` as
+/// `Session::edits_queued` lists them) or `{type: "notice", notice: "hidingChanges" |
 /// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
 /// trust?: "fine" | "warn" | "paused"}`.
 fn event_json(event: &Event) -> Value {
@@ -2773,6 +2794,9 @@ fn event_json(event: &Event) -> Value {
             "message": message,
             "ask": ask,
         }),
+        Event::EditRefused { edit, message } => {
+            json!({"type": "editRefused", "edit": edit_json(edit), "message": message})
+        }
         Event::DeletionKept { channel, id } => {
             json!({"type": "deletionKept", "channel": channel, "id": id})
         }

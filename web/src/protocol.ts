@@ -145,6 +145,9 @@ export type Request =
       previews?: LinkPreview[];
       thread?: ThreadRef;
     }
+  /// Forgets this member's edit of message `id` that wasn't taken
+  /// (`ChatMessage.unsaved`).
+  | { op: "dropEdit"; channel: number; conversation?: string; id: number }
   /// Deletes this member's own message `id`, for everyone; or, `hide`, any
   /// message on this device only. `agreed`: the server may learn by it who
   /// wrote the message.
@@ -848,6 +851,11 @@ export interface ChatMessage {
   hidden?: boolean;
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
+  /// This member's edit of it that waits to be sent, shown in its place.
+  saving?: { text: string; emoji: CustomEmoji[]; previews: LinkPreview[] };
+  /// This member's edit of it that wasn't taken, and why: its editor stands
+  /// open with these words until they are saved or given up.
+  unsaved?: { text: string; why: string };
   /// The server knows who sent it: this device sent it signed in.
   known?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.
@@ -1362,6 +1370,13 @@ export interface Draft {
   /// A forum post's.
   title?: string;
   replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook">;
+  /// Not a field's, but an edit not taken yet, or not at all: the worker's
+  /// own (`KeptEdit`).
+  ref?: string;
+  sent?: string;
+  sendId?: string;
+  why?: string;
+  tab?: string;
 }
 
 export type Push =

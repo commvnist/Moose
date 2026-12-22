@@ -3108,7 +3108,7 @@ function Conversation({
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
       ...foldBlocked(
-        messages.map((shown) => ({ shown })),
+        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: online ? ("sending" as const) : ("waiting" as const) } : {}) })),
         hidden,
         (above, below, at) => (inThread && at === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before),
       ),
@@ -3355,7 +3355,11 @@ function Conversation({
         previews,
         ...(m.message.thread ? { thread: m.message.thread } : {}),
       });
-    }
+    } else if (m.message.unsaved) dropEdit(m.message);
+  }
+
+  function dropEdit(m: ChatMessage) {
+    tell({ op: "dropEdit", ...place, id: m.id });
   }
 
   function editLast(): boolean {
@@ -3376,11 +3380,14 @@ function Conversation({
       setShowPins(false);
       community?.onThread(id);
     },
-    edit: (key) => {
-      setEditing(key);
-      if (key === null) composer.current?.focus();
+    edit: setEditing,
+    stopEdit: (key) => {
+      // Another message may be the one edited now.
+      setEditing((was) => (was === key ? null : was));
+      composer.current?.focus();
     },
     saveEdit,
+    dropEdit,
     pin,
     report: (m, name) => openReport?.(m.current, name),
     remove: (m, name, how) =>

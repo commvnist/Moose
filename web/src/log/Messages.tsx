@@ -28,13 +28,15 @@ import { mentionNames } from "../mentions";
 import type { Member, Role, Span, Webhook } from "../protocol";
 import type { Shown } from "../rich";
 import { Log, type LogHandle } from "./Log";
-import { joined, MAY, MessageRow, removalOf, type RowActions, type State } from "./MessageRow";
+import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State } from "./MessageRow";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
 /// A row: a message, and how it stands where it is on its way.
 export interface Entry {
   shown: Shown;
   state?: State;
+  /// How its edit on its way stands.
+  saving?: Going;
   /// Stands for these messages in a row, from people blocked: it is the
   /// first of them.
   blocked?: number[];
@@ -89,7 +91,7 @@ export function webhookName(message: { webhook?: number | null } | undefined, we
 }
 
 /// What a message's row shows of it, whatever list it is in.
-export function rowOf({ shown, state }: Entry, common: Common) {
+export function rowOf({ shown, state, saving }: Entry, common: Common) {
   const message = shown.message;
   const { members, webhooks } = common;
   const sender = members.get(message.sender);
@@ -118,6 +120,7 @@ export function rowOf({ shown, state }: Entry, common: Common) {
     k: rowKey(message),
     shown,
     state,
+    saving,
     name: hook ?? name,
     address: hook ? undefined : sender?.address,
     alike: !hook && sender?.alike === true,
@@ -270,7 +273,7 @@ export function Messages({
         if (key === null) setTapped((was) => (was?.open ? { key: was.key } : was));
       },
       edit: (key) => {
-        if (key !== null) log.current?.hold(key);
+        log.current?.hold(key);
         actions.edit(key);
       },
       tools: (key) => {
@@ -431,12 +434,13 @@ export function Messages({
     if (stop !== undefined) out.add(stop);
     if (inside !== null) out.add(inside);
     if (editing !== null) out.add(editing);
+    for (const e of entries) if (e.shown.message.unsaved) out.add(rowKey(e.shown.message));
     if (selected) {
       const [a, b] = selected.map((k) => keys.indexOf(k)).sort((x, y) => x - y);
       if (a >= 0) for (let i = a; i <= b; i++) out.add(keys[i]);
     }
     return [...out];
-  }, [stop, inside, editing, selected, keys]);
+  }, [stop, inside, editing, selected, keys, entries]);
 
   /// Several messages are copied as a conversation reads: who, when, what.
   const onCopy = (e: ClipboardEvent<HTMLElement>) => {
@@ -499,7 +503,7 @@ export function Messages({
   const told = useMemo(() => new WeakMap<Shown, ReturnType<typeof rowOf>>(), [common_]);
   const rowFor = (entry: Entry) => {
     let props = told.get(entry.shown);
-    if (!props || props.state !== entry.state) told.set(entry.shown, (props = rowOf(entry, common_)));
+    if (!props || props.state !== entry.state || props.saving !== entry.saving) told.set(entry.shown, (props = rowOf(entry, common_)));
     return props;
   };
   const lastCall = useMemo(() => entries.findLast((e) => e.shown.message.call && !e.blocked)?.shown.message.id, [entries]);
@@ -560,6 +564,7 @@ export function Messages({
                 stop={key === stop}
                 tools={key === tools && ((tapped?.key === key && tapped.open) || true)}
                 editing={key === editing}
+                reopened={!!entry.shown.message.unsaved}
               />
             )}
           </ErrorBoundary>
