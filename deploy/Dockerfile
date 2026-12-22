@@ -50,6 +50,9 @@ RUN npx tsc --noEmit && npx vite build && sh scripts/compress.sh
 ARG SOURCE_DATE_EPOCH=0
 RUN tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
       -C dist -cf - . | gzip -9 -n > /moose-web.tar.gz
+# And what a server sends of it, for whoever checks one.
+COPY scripts/web-files.sh /src/scripts/
+RUN sh /src/scripts/web-files.sh dist /
 
 # The server carries the CA certificates it checks other servers against in
 # its own program, so the image needs none; it runs as an unprivileged user.
@@ -131,11 +134,11 @@ pack --mtime="@$SOURCE_DATE_EPOCH" -cf - manifest.json config.json base.tar moos
 EOF
 
 # A release's files that are built, for `docker build --target artifacts
-# --output type=local,dest=<dir>`: the server for linux/amd64, the web app,
-# the image that holds both, and age.
+# --output type=local,dest=<dir>`: the server for linux/amd64, the web app
+# and what a server sends of it, the image that holds both, and age.
 FROM scratch AS artifacts
 COPY --from=build /moosed /moosed-linux-amd64
-COPY --from=web /moose-web.tar.gz /moose-web.tar.gz
+COPY --from=web /moose-web.tar.gz /moose-web.files /moose-web.headers /
 COPY --from=image /moose-image-linux-amd64.tar.gz /moose-image-linux-amd64.tar.gz
 COPY --from=age-file / /
 

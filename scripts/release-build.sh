@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds a commit's release files into a directory, the same bytes from
-# any machine: the server, the web app, the server image, age for backups,
-# and the files of deploy/ that a server is installed with.
+# any machine: the server, the web app and what a server sends of it, the
+# server image, age for backups, and the files of deploy/ that a server is
+# installed with.
 #
 #   scripts/release-build.sh <commit> <dir>
 #

@@ -11,7 +11,8 @@
 # scripts/release-apps.sh needs. The files go to
 # dist/release/<version>/:
 #   what scripts/release-build.sh and scripts/release-apps.sh build
-#   RELEASE                the version, commit and date, and each file's size
+#   RELEASE                the version, commit and date, the version before,
+#                          and each file's size
 #   SHA256SUMS             the SHA-256 of each file above
 #   SHA256SUMS.sig         SHA256SUMS signed with the release key
 # docs/releases.md says what each is. Anyone can check them with
@@ -103,7 +104,11 @@ release_apps "$commit" "$out"
 (
     cd "$out"
     sizes="$(stat -c 'size %s %n' -- *)"
-    printf 'Moose %s\ncommit %s\ndate %s\n%s\n' "$version" "$commit" "$date" "$sizes" > RELEASE
+    {
+        printf 'Moose %s\ncommit %s\ndate %s\n' "$version" "$commit" "$date"
+        [ -z "$previous" ] || printf 'previous %s\n' "${previous#v}"
+        printf '%s\n' "$sizes"
+    } > RELEASE
     sums="$(sha256sum -- *)"
     printf '%s\n' "$sums" > SHA256SUMS
 )

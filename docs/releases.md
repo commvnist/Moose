@@ -23,6 +23,7 @@ release of that tag and made by `scripts/release.sh`:
 | `moose-age.tar.gz` | [age](https://age-encryption.org) 1.4.0, which encrypts backups and opens them, as it is in the image ([below](#the-copy-of-age)) |
 | `moosed-linux-amd64` | the server alone, as it is in the image |
 | `moose-web.tar.gz` | the web app alone, as it is in the image |
+| `moose-web.files`, `moose-web.headers` | what a server of this release sends of the web app ([below](#what-a-server-sends-of-the-web-app)) |
 | `moose-windows-x64.exe` | the desktop app's installer for Windows |
 | `moose-linux-x64.AppImage`, `moose-linux-amd64.deb` | the desktop app for Linux: for any distribution, and for Debian and Ubuntu |
 | `moose-android.apk` | the Android app, signed with its own key as well |
@@ -47,6 +48,7 @@ known by its version is at
 Moose v0.9.0
 commit 5f0c…64 hexadecimal digits…
 date 2026-12-28
+previous 0.8.1
 size 48112345 moose-image-linux-amd64.tar.gz
 size 98765 install.sh
 ```
@@ -54,10 +56,11 @@ size 98765 install.sh
 It is UTF-8 text whose lines end in a line feed. The first is `Moose v` and
 the version: three numbers with dots between, compared number by number.
 Each other line is a word, a space and the rest: `commit`; `date`, the day
-of the release as in the changelog; and one `size` for each file, in bytes,
+of the release as in the changelog; `previous`, the version of the release
+before it; and one `size` for each file, in bytes,
 then the file's name, which has no space in it. Skip a line whose first word
 you don't know: later releases may add some. `date` and `size` are there
-since 0.9.0.
+since 0.9.0, `previous` since 0.10.0.
 
 Before using any of it, check in this order, and use nothing if one fails:
 
@@ -70,6 +73,35 @@ Before using any of it, check in this order, and use nothing if one fails:
 3. The version is newer than yours. An old release is signed too, so whoever
    controls the page can offer it again.
 4. The SHA-256 of each file you take is the one `SHA256SUMS` gives.
+
+### What a server sends of the web app
+
+For a program that checks whether a server sends a release's web app, and
+nothing else. Both files are UTF-8 text, there since 0.10.0.
+
+`moose-web.files` has a line for each file: its SHA-256 in 64 hexadecimal
+digits, two spaces, and its path, without a slash in front. A server sends
+`assets/x.js` at `/assets/x.js`, and `index.html`, the page, at `/` and at
+every path that is neither another file's, nor under `/assets/`, nor the
+server's own, `/invite` for one. Where a file has a copy that ends in `.gz`, a browser is sent that one's
+bytes, and a program that doesn't ask for `gzip` the other's: look at both.
+Caddy compresses the rest on the way, so compare those once unpacked.
+
+`moose-web.headers` has a line for each header of each path, the page's
+under `/`:
+
+```
+/ content-type: text/html
+/assets/index-3f2a.js cache-control: public, max-age=31536000, immutable
+```
+
+It is the path, a space, the header's name in small letters, a colon, a space
+and its value. A server of that release, installed as it comes, sends each of
+them exactly so over HTTPS. It sends others too, which say how and when it was
+sent (`date`, `content-length`, `content-encoding`, `etag`, `vary` and the
+like). None of those makes a browser load or open anything, as `refresh`,
+`link`, `location`, `content-location` or a second `content-security-policy`
+could: a server that sends one of these with a file isn't as it was released.
 
 ## Checking a release
 

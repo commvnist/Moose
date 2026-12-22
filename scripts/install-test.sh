@@ -645,7 +645,7 @@ EOF
     rm_age=true
     [ "$version" != 99.0.0 ] || rm_age='rm /usr/local/bin/age /usr/local/bin/age-keygen'
     cp "$WORK/age-file/moose-age.tar.gz" "$folder"
-    printf 'FROM %s\nUSER 0\nRUN '"$rm_age"' && mv /usr/local/bin/moosed /usr/local/bin/moosed-real\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t "moose-release:$version" -f - "$WORK" >/dev/null
+    printf 'FROM %s\nUSER 0\nRUN '"$rm_age"' && mv /usr/local/bin/moosed /usr/local/bin/moosed-real && rm -rf /usr/share/moose/web\nCOPY app /usr/share/moose/web\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t "moose-release:$version" -f - "$WORK" >/dev/null
     docker save "moose-release:$version" | gzip -1 > "$folder/moose-image-linux-amd64.tar.gz"
     docker rmi "moose-release:$version" >/dev/null
     (cd "$folder" && sizes="$(stat -c 'size %s %n' -- *)" && printf 'Moose v%s\ncommit 0\ndate 2026-01-02\n%s\n' "$version" "$sizes" > RELEASE && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
@@ -659,6 +659,12 @@ signed() { # signed <folder> <command>...
 does() { # does <folder> <command>...
     signed "$@" > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
 }
+# A small web app in those releases' images, of each type of file one has.
+mkdir -p "$WORK/app/assets"
+echo '<!doctype html><title>app</title>' > "$WORK/app/index.html"
+for f in sw.js favicon.svg icon.png manifest.webmanifest assets/a-1.js assets/a-1.css assets/a-1.wasm assets/a-1.woff2; do echo "$f" > "$WORK/app/$f"; done
+gzip -9 -n -k "$WORK"/app/assets/*.js "$WORK"/app/assets/*.css "$WORK"/app/assets/*.wasm
+sh scripts/web-files.sh "$WORK/app" "$WORK"
 docker build --quiet --target age-file --output "type=local,dest=$WORK/age-file" -f deploy/Dockerfile . >/dev/null
 release "$WORK/r1" 99.0.0 "$WORK/key" "$WORK/key"
 release "$WORK/r2" 99.1.0 "$WORK/key" "$WORK/key"
@@ -726,6 +732,17 @@ check "an image in the environment changes nothing for the other commands" "runs
 refused "going on to an older release than ran before the rollback" "99.0.0, which is older than 99.1.0" "$WORK/r1" --newest
 does "$WORK/r2" update --newest
 check "update --newest takes the signed release again" "runs_version 99.1.0"
+as_listed() { # as_listed [<option of curl>]: whether each file is sent as a release's lists say
+    while read -r sum path; do
+        [ "$(curl -sSk "$@" "https://$DOMAIN/$path" | sha256sum | cut -d ' ' -f 1)" = "$sum" ] || { echo "$path is sent with other bytes"; return 1; }
+    done < "$WORK/moose-web.files"
+    # The page is what answers at any other path too.
+    sed -n 's|^/ |/invite |p' "$WORK/moose-web.headers" | cat "$WORK/moose-web.headers" - | while read -r path name value; do
+        got="$(curl -sSk "$@" -o /dev/null -D - "https://$DOMAIN$path" | tr -d '\r' | sed -n "s/^$name //p")"
+        [ "$got" = "$value" ] || { echo "$path is sent with $name $got, not $value"; exit 1; }
+    done
+}
+check "a server sends the web app as its release lists it" "[ \"\$(grep -c . '$WORK/moose-web.files')\" = 12 ] && as_listed && as_listed --compressed"
 docker images --format '{{.Repository}}:{{.Tag}}' moose-backup | xargs docker rmi >/dev/null
 does "$WORK/r1" rollback "$(basename "$(dirname "$(grep -lx 99.0.0 "$WORK"/stack/backups/*Z/version | tail -n 1)")")"
 check "a rollback whose image is gone takes it from its release" "runs_version 99.0.0 && grep -q 'Downloaded the server 99.0.0' '$WORK/outs'"
