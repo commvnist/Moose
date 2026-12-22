@@ -73,8 +73,10 @@ RECIPIENT="$DIR/backup-recipient"
 # Keys, the settings a backup holds, and how the terminal was before a key was
 # typed. No key is ever in a file, an argument or the environment: a name that
 # came from the environment would go on to each program, so it's unset first.
-unset BACKUP_KEY SETTINGS TYPING PROBE
-BACKUP_KEY="" SETTINGS="" TYPING="" PROBE=""
+unset BACKUP_KEY SETTINGS TYPING PROBE NEW_KEY
+BACKUP_KEY="" SETTINGS="" TYPING="" PROBE="" NEW_KEY=""
+# Whether a key is on the screen.
+KEY_SHOWS=""
 KEY_FILE=""
 NEXT="$DIR/next"
 GOOD="$DIR/good"
@@ -141,6 +143,9 @@ ask_key() { # ask_key <question>
     [ -n "$BACKUP_KEY" ]
 }
 restore_terminal() {
+    # That screen, what it scrolled away, and back to the one before.
+    [ -z "$KEY_SHOWS" ] || { printf '\033[H\033[2J\033[3J\033[?1049l' > /dev/tty; } 2>/dev/null || :
+    KEY_SHOWS=""
     [ -n "$TYPING" ] || return 0
     stty "$TYPING" < /dev/tty 2>/dev/null || :
     TYPING=""
@@ -216,6 +221,15 @@ lock() { # lock [<seconds to wait>]
     mkdir -p "$DIR" 2>/dev/null || fail "Couldn't make the folder $DIR."
     exec 9>"$DIR/.lock" || fail "Couldn't write in $DIR."
     flock -w "${1:-0}" 9 || fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. Nothing was changed."
+}
+
+# Lets other runs go ahead while someone is asked, who may not be there. From
+# here on this one leaves the server's folder alone, until it calls `lock`.
+unlock() {
+    tidy_up
+    trap restore_terminal EXIT
+    flock -u 9
+    unset MOOSE_HANDED_OVER
 }
 
 begin() { # begin [<seconds to wait for another run>]
@@ -1079,6 +1093,60 @@ start_encrypting() {
 
 encrypted() { "$AGE" -R "$RECIPIENT" -r "$PROBE_HALF"; }
 
+# Shows NEW_KEY, on the terminal alone and on a screen of its own, until its
+# owner has saved it.
+show_new_key() {
+    KEY_SHOWS=1
+    {
+        printf '\033[?1049h\033[H\033[2J'
+        printf '%s\n' \
+            "This is the key that opens your backups. It is shown once and isn't kept on" \
+            "this machine:" \
+            "" \
+            "    $NEW_KEY" \
+            "" \
+            "Save it in your password manager, or write it down, and NOT only on this" \
+            "machine. If you lose it, nobody can open these backups, and nobody can help" \
+            "you. Your server runs on without it: only if the machine is lost too is" \
+            "everything lost." \
+            ""
+        printf '%s' "Saved? Press Enter. It goes from the screen, and then you paste it back: "
+    } > /dev/tty
+    if typed > /dev/null; then restore_terminal; else restore_terminal; return 1; fi
+}
+
+# Makes a key, and encrypts with it from here on once its owner has shown to
+# have it: a backup nobody can open is worse than a readable one.
+set_key() { # set_key [new]
+    local half tries dir made
+    made="$(date -u +%F)"
+    NEW_KEY="$("$AGE_KEYGEN" 2>> "$LOG" | keys_in)"
+    half="$(printf '%s\n' "$NEW_KEY" | "$AGE_KEYGEN" -y 2>> "$LOG")" || half=""
+    case "$NEW_KEY/$half" in AGE-SECRET-KEY-PQ-1*/age1pq1*) ;; *) fail "age couldn't make a key. $(last_line < "$LOG") $SAFE" ;; esac
+    has_terminal || fail "This shows a key and asks for it back, so it needs a terminal. $SAFE"
+    unlock
+    if [ "${1:-}" = new ]; then SAFE="No key was set: backups go on as they were."; else SAFE="No key was set: backups go on as they were, readable. To try again: sudo $MOOSE backup-key"; fi
+    show_new_key || fail "Nobody pressed Enter. $SAFE"
+    dir="$(mktemp -d)" || fail "Couldn't make a file to try the key on. $SAFE"
+    printf 'opened\n' | "$AGE" -r "$half" > "$dir/try" 2>/dev/null || :
+    tries=0
+    while :; do
+        ask_key "Paste the key back:" || { rm -rf "${dir:?}"; fail "No key was given. $SAFE"; }
+        [ "$(opened "$dir/try" 2>/dev/null)" != opened ] || break
+        tries=$((tries + 1))
+        [ "$tries" -lt 3 ] || { rm -rf "${dir:?}"; fail "That isn't the key that was shown. $SAFE"; }
+        warn "That isn't the key that was shown"
+    done
+    rm -rf "${dir:?}"
+    NEW_KEY=""
+    doing "Noting the key's public half"
+    lock 3600
+    trap tidy_up EXIT
+    [ "${1:-}" = new ] || ! has_key || fail "Another key was set meanwhile, so this one isn't used. $SAFE"
+    write_recipient "$half" "$made"
+    ok "From now on backups are encrypted, with the key $(say_key "$RECIPIENT")"
+}
+
 # On a new machine, backups go on being encrypted with the key that opened
 # this one, which its owner has at hand.
 keep_key() { # keep_key <the backup's folder>
@@ -1646,6 +1714,7 @@ run_installed() { # run_installed <domain> [restored]
     add_command
     [ -n "${2:-}" ] || show_claim_link "$1"
     back_up_nightly
+    [ -n "${2:-}" ] || offer_key
 }
 
 show_claim_link() { # show_claim_link <domain>
@@ -1817,6 +1886,7 @@ update() { # update [--newest] [--releases]
     say ""
     say "$done_text"
     [ "$was" = "$new" ] || say "If something is wrong with it, go back with: sudo $MOOSE rollback"
+    offer_key
 }
 
 # Fills next/ with the version a backup holds. Sets to to its name.
@@ -1911,6 +1981,74 @@ back_up() { # back_up [--nightly]
     drop_old_backups
     ok "Backup taken and read back: $DIR/backups/$BACKUP ($(du -sh "$DIR/backups/$BACKUP" | cut -f 1))"
     [ -e "$DIR/backups/.copied" ] || look_at_copies
+}
+
+# backup-key: has backups encrypted. check: whether a key opens the newest.
+# new: another key from here on.
+backup_key() { # backup_key [check [--key-file <file>] | new]
+    local what b older
+    what=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            check | new) what="$1" ;;
+            --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
+            *) fail "There's no '$1' here. Use: sudo $MOOSE backup-key, backup-key check or backup-key new. Nothing was changed." ;;
+        esac
+        shift
+    done
+    begin
+    untouched
+    need_server
+    case "$what" in
+        check)
+            for b in $(backups | sort -r) ''; do [ -n "$b" ] && ! is_encrypted "$DIR/backups/$b" || break; done
+            [ -n "$b" ] || fail "There's no encrypted backup here to try a key on. $SAFE"
+            ensure_age
+            unlock
+            open_backup "$DIR/backups/$b"
+            doing "Opening the backup with it"
+            opened "$DIR/backups/$b/postgres.dump.age" > /dev/null 2>&1 || fail "That is its key, but the database in the backup of $(backup_time "$DIR/backups/$b") is damaged. Make a new one: sudo $MOOSE backup"
+            ok "That key opens the newest encrypted backup, from $(backup_time "$DIR/backups/$b")"
+            return
+            ;;
+        new) need_database ;;
+        *)
+            if has_key; then
+                is_whole_recipient || fail "The public half of the backup key, $RECIPIENT, is damaged. To make a new key: sudo $MOOSE backup-key new. $SAFE"
+                say "Backups are encrypted already, with the key $(say_key "$RECIPIENT")."
+                say "To see whether you have it: sudo $MOOSE backup-key check"
+                say "If you lost it, or someone else may have it: sudo $MOOSE backup-key new"
+                return
+            fi
+            ;;
+    esac
+    ensure_age
+    clear_line
+    set_key "$what"
+    SAFE="Backups are encrypted with the new key from now on."
+    if [ "$what" = new ]; then
+        older=0
+        for b in $(backups); do ! is_encrypted "$DIR/backups/$b" || older=$((older + 1)); done
+        doing "Backing up the database and members' files"
+        take_backup
+        ok "Backup taken and read back: $DIR/backups/$BACKUP"
+        [ "$older" = 0 ] || say "The $older encrypted backup$(s_if "$older") made before open$([ "$older" != 1 ] || printf s) only with the key of then, so keep that too, for as long as any of them is left, here or elsewhere."
+    fi
+}
+
+# Tells of the key at the end of an install or update, to someone who is
+# there. Nothing waits for the answer, and none leaves all as it is.
+offer_key() {
+    local answer
+    ! has_key && [ -t 1 ] && has_terminal || return 0
+    unlock
+    SAFE="The server runs, and backups go on as they were, readable."
+    say ""
+    say "Your backups can be encrypted, so that a copy of them tells nobody anything."
+    say "You get a key to save in your password manager, which takes a minute."
+    printf '%s ' "Do it now? Type yes, or press Enter to leave it:" > /dev/tty
+    answer="$(typed)" || { answer=""; say ""; }
+    if [ "$answer" = yes ]; then (backup_key) || :; else say "To do it later: sudo $MOOSE backup-key"; fi
 }
 
 # Has `backup` run each night, by systemd or else cron. One that was
@@ -2226,6 +2364,7 @@ restore_new() { # restore_new <folder>
     SAFE="What the backup held is in place on this machine. To go on from here: sudo sh $DIR/install.sh $domain"
     run_installed "$domain" restored
     say_restored "$1"
+    offer_key
 }
 
 # set: lists the settings. set NAME=value ...: checks and applies them.
@@ -2532,7 +2671,14 @@ look_at_backups() {
     [ "$old" = 0 ] || ok "Backups hold $((old / 1024)) MB of files that members deleted since"
     without="$(for b in $(backups); do [ ! -f "$DIR/backups/$b/files-not-kept" ] || echo "$b"; done | wc -l)"
     [ "$without" = 0 ] || ok "To save room, $without older backup$(s_if "$without") hold$([ "$without" != 1 ] || printf s) no files of members, only the database"
+    look_at_key
     look_at_copies
+}
+
+look_at_key() {
+    if is_whole_recipient; then ok "Backups are encrypted with the key $(say_key "$RECIPIENT")"
+    elif has_key; then wrong "The public half of the backup key, $RECIPIENT, is damaged, so no backups are made" "To make a new key: sudo $MOOSE backup-key new"
+    else attention "Backups aren't encrypted: whoever gets a copy can read who is on this server and pretend to be it" "To encrypt them: sudo $MOOSE backup-key"; fi
 }
 
 # Where the backups are: on the server's own disk they go with it. The line
@@ -2704,6 +2850,7 @@ usage() {
     use "restore [latest | <backup> | <folder>]"
     use "" "put a backup's messages and accounts back, here or on"
     use "" "a new machine"
+    use backup-key "have backups encrypted (check: try a key; new: another)"
     use "restored yes|no" "after putting a database in place by hand: whether what"
     use "" "was written later is missing from it"
     use "set [NAME=value]" "list or change settings"
@@ -2742,6 +2889,7 @@ main() {
         update) update "$@" ;;
         rollback) rollback "$@" ;;
         backup) back_up "$@" ;;
+        backup-key) backup_key "$@" ;;
         restore) restore "$@" ;;
         set) change_settings "$@" ;;
         restored) restored "$@" ;;
