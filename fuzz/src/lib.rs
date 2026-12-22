@@ -4,11 +4,20 @@
 //! first check, so most targets take the bytes as the content and sign or
 //! seal it themselves, with fixed keys.
 
+pub mod group;
+pub mod identities;
+pub mod items;
 pub mod log;
+pub mod messages;
 pub mod mutate;
+pub mod patch;
 pub mod people;
+pub mod raw;
 pub mod records;
+pub mod sealing;
+pub mod seals;
 pub mod seeds;
+pub mod texts;
 
 /// A target's whole program: how its input is built ([`mutate::Shape`]) and
 /// the function that takes it.

@@ -1,2 +1,10 @@
 # Each target of scripts/check.sh fuzz, and the longest input it is fed.
 log_entry 16384
+log_raw 16384
+identity 16384
+text_forms 1024
+mls_in 4096
+message_open 8192
+keyring 8192
+sealed 4096
+items 16384
