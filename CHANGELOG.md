@@ -55,6 +55,12 @@ by hand.
   Windows warns that the maker is unknown, as the installer has no
   certificate; [docs/releases.md](docs/releases.md#checking-an-app-you-downloaded)
   says how to check it. For macOS, build it from source.
+- **The desktop and Android apps say when a newer version is out**, once for
+  each version, and open the page to get it from. The desktop app's menus keep
+  an entry for it. They download nothing by themselves. To know, they ask
+  GitHub once a day, the desktop app also at each start, and GitHub so sees
+  your IP address and that you use Moose
+  ([desktop/README.md](desktop/README.md#when-a-newer-version-is-out)).
 
 ### Fixed
 

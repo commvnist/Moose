@@ -68,6 +68,21 @@ device that is still signed in.
 Then uninstall the old app, install the release, sign in, and remove the
 phone's old entry under Settings › Devices.
 
+### When a newer version is out
+
+The app says so once for each version, and offers to open the releases page in
+the browser. It downloads and installs nothing. Without a network it says
+nothing and asks again when you next open it.
+
+To know, it asks `github.com` which release is the newest when you open it.
+Once it has the answer, and you have closed the notice if there was one, it
+doesn't ask again for a day. GitHub learns what it learns from the desktop app
+([desktop/README.md](../desktop/README.md#when-a-newer-version-is-out)): your
+IP address, and that someone there uses Moose. Only a release asks: a debug
+build, or one signed with a key of your own, couldn't be updated by a release.
+Capacitor's cookie plugin is off (`capacitor.config.json`) so that no cookie
+of GitHub's is kept (`Updates.java`).
+
 ## Build
 
 Needs Node 24 (the Capacitor command line), Java 21, the Android SDK, and

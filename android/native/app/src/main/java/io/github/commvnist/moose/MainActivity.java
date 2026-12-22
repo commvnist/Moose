@@ -14,12 +14,14 @@ public class MainActivity extends BridgeActivity {
 
     private Servers servers;
     private AppWebViewClient client;
+    private Updates updates;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         servers = new Servers(this);
+        updates = new Updates(this);
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
         bridge.getWebView().setWebChromeClient(new AppChromeClient(bridge, client));
@@ -39,6 +41,12 @@ public class MainActivity extends BridgeActivity {
         // also when Android recreates it; a restored activity reopens the
         // latest server rather than replaying the intent's shared link.
         open(savedInstanceState == null ? getIntent() : new Intent());
+    }
+
+    @Override
+    public void onStart() {
+        super.onStart();
+        updates.check();
     }
 
     @Override

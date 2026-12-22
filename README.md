@@ -272,7 +272,9 @@ interrupted test left.
   encrypted under them; a recovery key lets you replace keys a thief holds.
 - **App code.** A browser runs the code its server serves, so you trust
   your home server's web app. The desktop and Android apps carry their own
-  copy of the app and never load code from a server.
+  copy of the app and never load code from a server. They ask GitHub, not
+  your server, whether a newer version is out, and tell you; see
+  [desktop/README.md](desktop/README.md#when-a-newer-version-is-out).
 - **What servers see.** A server sees membership, timing, message and file
   sizes, and the IP addresses of the devices that connect to it. It also
   sees which messages share a thread and how many replies each has, and

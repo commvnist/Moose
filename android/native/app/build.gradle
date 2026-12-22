@@ -25,7 +25,12 @@ if (!releaseKey) {
 android {
     namespace = "io.github.commvnist.moose"
     compileSdk = rootProject.ext.compileSdkVersion
+    buildFeatures {
+        buildConfig = true
+    }
     defaultConfig {
+        // Which builds are releases, for Updates.java.
+        buildConfigField 'String', 'RELEASE_CERTIFICATE', "\"${rootProject.file('../release-certificate').text.trim()}\""
         applicationId "io.github.commvnist.moose"
         minSdkVersion rootProject.ext.minSdkVersion
         versionCode 12

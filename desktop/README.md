@@ -104,6 +104,25 @@ The Windows installer has no certificate, so Windows says that its maker is
 unknown. [docs/releases.md](../docs/releases.md#checking-an-app-you-downloaded)
 says how to check that a file is the release's.
 
+### When a newer version is out
+
+The installed app says so once for each version, over its window, and offers
+to open the releases page in the browser. It downloads and installs nothing.
+Without a network it says nothing and asks again later.
+
+To know, it asks `github.com` once a day while it runs, and at each start,
+which release is the newest. So GitHub sees your IP address and that someone
+there uses Moose; it isn't told your account, your server, the app's version
+or your system, and gets no cookies back. No server of yours or anyone's is
+asked. From the answer the app takes only a version number, and it opens only
+the one address written in it (`src/update.js`), so neither a server nor a
+release can send you elsewhere.
+
+The File menu and the tray's menu keep an entry that opens the page until you
+have the new version. An app run from source (`npm start`) doesn't ask. One you
+packaged yourself (`npm run dist`) does, and what the page offers is the
+project's release, which replaces yours and keeps your account.
+
 ## Build and run
 
 Needs Node 22, plus what the web app needs to build (see `web/README.md`).
