@@ -8,6 +8,19 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **After a server was started over, an old account no longer stands in the
+  way.** A browser or app that had been on the server before said "You're no
+  longer in" the old community, and hid even the setup link of the new one.
+  Now it says that the server was started over, and "Start fresh" deletes the
+  old account from that device and goes on with the setup or invite link.
+  Nothing is deleted before you press it, and "Look at the old one" still
+  opens the old messages. A server put back from a backup, and someone
+  removed from a community, are told as before.
+- An account its server lost can be made again also where the app shows that
+  you're out of the community: the button was missing there.
+
 ## [0.9.0] - 2026-12-22
 
 To update a server from 0.8.1, run `sudo moose update --newest --releases`

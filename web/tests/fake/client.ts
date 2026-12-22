@@ -216,6 +216,7 @@ const screen: Screen = {
   stuckIn: [],
   warning: null,
   signIn: null,
+  startedOver: false,
   notice: null,
   halted: null,
   joinWaits: null,

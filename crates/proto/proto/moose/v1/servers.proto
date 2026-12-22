@@ -17,6 +17,10 @@ message ServerCard {
   uint64 version = 3;    // increases when the card changes
   repeated string networks = 4; // the id of each network it joined (Network)
   ServerAccepts accepts = 5;
+  // When the server made its key, in Unix seconds. The key is made with the
+  // server's database, so an account from before was never in that one.
+  // 0: the server, up to 0.9.0, doesn't say.
+  uint64 key_made_at = 6;
 }
 
 message ServerAccepts {

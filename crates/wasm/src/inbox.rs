@@ -138,8 +138,9 @@ pub fn open_inbox_item(item: &str) -> Result<String, JsError> {
 }
 
 /// A server card as `/.well-known/moose/server` serves it, signed by the
-/// key it gives, as JSON `{domain, calls, members, communityCopies}`: the
-/// server's name, whether it runs calls for spaces hosted elsewhere,
+/// key it gives, as JSON `{domain, key, keyMadeAt, calls, members,
+/// communityCopies}`: the server's name, its key and when it was made (Unix
+/// seconds; 0 where it doesn't say), whether it runs calls for spaces hosted elsewhere,
 /// whether it hosts conversations for the members of its community, and
 /// whether it keeps and serves copies of communities.
 #[wasm_bindgen]
@@ -151,6 +152,8 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
     key.verify(Purpose::ServerCard, &signed).map_err(err)?;
     Ok(json!({
         "domain": body.domain,
+        "key": b64(&body.server_key),
+        "keyMadeAt": body.key_made_at,
         "calls": body.accepts.is_some_and(|a| a.calls),
         "members": body.accepts.is_some_and(|a| a.members),
         "communityCopies": body.accepts.is_some_and(|a| a.community_copies),

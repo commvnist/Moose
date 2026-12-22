@@ -403,6 +403,9 @@ export type Request =
   /// Takes this device off the account and deletes all it kept; `anyway`:
   /// even where the home can't be told, which then still lists it.
   | { op: "signOutHere"; anyway: boolean }
+  /// Whether setup link `token` is for setting this server up while this
+  /// device keeps an account the server doesn't have.
+  | { op: "setupOverOld"; token: string }
   /// Puts password `next` in place of `current`.
   | { op: "changePassword"; current: string; next: string }
   /// This device's answer to password changes and sign-ins: they were the
@@ -1100,6 +1103,9 @@ export interface Screen {
   /// What ends `warning`: signing in to the account on this device, or
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;
+  /// The home was set up anew since it had this account, so nothing of the
+  /// account is there and it can't come back with a backup.
+  startedOver: boolean;
   notice: string | null;
   /// Why this server was stopped, when it serves another community than
   /// the one this account joined there. Nothing reconnects to it.

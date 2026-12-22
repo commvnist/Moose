@@ -387,6 +387,10 @@ that installed it starts it again. To delete everything for good (accounts,
 messages, files, and the backups on this machine), add `--delete-data`; it
 asks you to type the server's name first.
 
+Installed again after that, it is a new server under the old name. People's
+apps then say that it was started over, and "Start fresh" there deletes the
+old account from their device, so that they can join again with an invite.
+
 ## Every setting
 
 `sudo moose set` shows each with its value. `sudo moose set NAME=value`

@@ -542,6 +542,7 @@ function emptyScreen(host: string): Screen {
     stuckIn: [],
     warning: null,
     signIn: null,
+    startedOver: false,
     notice: null,
     halted: null,
     joinWaits: null,
@@ -1143,6 +1144,7 @@ function pushNow() {
     stuckIn: stuckIn(),
     warning: accountWarning(),
     signIn: signInAgain(),
+    startedOver: !!listWarning && startedOver,
     // With no community shown (none at home), Home is.
     atHome: atHome || !saved?.servers[active],
     home,
@@ -7862,10 +7864,13 @@ let asideTold = false;
 const ASIDE_SAID = "Some drafts and unsent messages from before couldn't be opened on this device.";
 /// Whether the home has no account of this identity any more.
 let accountLost = false;
+/// Whether that is because the home was set up anew.
+let startedOver = false;
 const LIST_UNSAVED =
   "You're signed out on this device. Sign in again, so your other devices see changes to your server list.";
 const ACCOUNT_LOST =
   "Your server doesn't have your account any more, as when it's put back to a day before you signed up or changed your keys. Your account's keys are still on this device, so don't clear its data.";
+const STARTED_OVER = `${serverName(location.host)} was started over, so your account isn't on it any more.`;
 
 const ACCOUNT_CLOSED =
   "Your account was deleted on your server and can't be made there again. What this device has stays until you clear it.";
@@ -7940,6 +7945,7 @@ async function syncOnce(): Promise<boolean | void> {
   }
   if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
   listWarning = null;
+  void learnHomeKey();
   // Member keys first, so a server another device joined under one opens
   // with it here.
   await syncVault("members");
@@ -8239,8 +8245,55 @@ async function accountHere(name = saved && homeName(saved)): Promise<boolean | n
 async function warnSignedOut() {
   accountLost = (await accountHere()) === false;
   accountClosed = accountLost && !!saved && !!(await accountWord("", public_key_of(keysOf(saved).deviceSeed)))?.closed;
-  listWarning = accountClosed ? ACCOUNT_CLOSED : accountLost ? ACCOUNT_LOST : LIST_UNSAVED;
+  startedOver = accountLost && !accountClosed && (await homeStartedOver());
+  listWarning = accountClosed ? ACCOUNT_CLOSED : startedOver ? STARTED_OVER : accountLost ? ACCOUNT_LOST : LIST_UNSAVED;
   push();
+}
+
+/// The home's card as it serves it now, or null when it can't be read.
+async function homeCard(): Promise<{ key: string; keyMadeAt: number } | null> {
+  try {
+    const response = await fetch("/.well-known/moose/server", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    return JSON.parse(server_card(new Uint8Array(await response.arrayBuffer()))) as { key: string; keyMadeAt: number };
+  } catch {
+    return null;
+  }
+}
+
+/// Keeps the home's key while this device is signed in to the account
+/// there, once each time the app runs.
+let homeKeyRead = false;
+async function learnHomeKey() {
+  if (homeKeyRead) return;
+  homeKeyRead = true;
+  const card = await homeCard();
+  if (!card) homeKeyRead = false;
+  else if (saved && saved.homeKey !== card.key) {
+    saved.homeKey = card.key;
+    await persist();
+  }
+}
+
+/// How far this device's clock may be off the home's.
+const CLOCKS_APART_S = 60 * 60;
+
+/// Whether the home, which doesn't have this account, was set up anew since
+/// it did: it has another key than then. Its key is in its database, so it
+/// is the same one after a backup was put back. Where this device never read
+/// it, a key made after this device was added to the account tells. False
+/// when that can't be told.
+async function homeStartedOver(): Promise<boolean> {
+  const card = await homeCard();
+  if (!card || !saved) return false;
+  if (saved.homeKey) return saved.homeKey !== card.key;
+  const keys = keysOf(saved);
+  const own = public_key_of(keys.deviceSeed);
+  const added = info(keys.document).devices.find((d) => d.device === own)?.issuedAt;
+  return added !== undefined && card.keyMadeAt > added + CLOCKS_APART_S;
 }
 
 /// This device, which kept its account, is signed in to it again by `token`,
@@ -8251,6 +8304,9 @@ async function signedInAgain(token: string, name: string) {
   saved.token = token;
   listWarning = null;
   accountLost = false;
+  startedOver = false;
+  // Made again on a server set up anew, it goes by that one's key.
+  homeKeyRead = false;
   await persist();
   push();
   void proveSession();
@@ -12343,6 +12399,8 @@ async function serve(request: Request): Promise<unknown> {
       return await signupOpen();
     case "setupLinkWorks":
       return await setupLinkWorks(request.token);
+    case "setupOverOld":
+      return (await accountHere()) === false && (await setupLinkWorks(request.token));
     case "followMove": {
       if (!saved) return null;
       const heard = saved.heardMove;

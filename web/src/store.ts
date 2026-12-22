@@ -234,6 +234,10 @@ export interface Saved {
   /// server's account API; null for accounts made before the list synced.
   vaultKey: string | null;
   token: string | null;
+  /// The home server's own key (base64url), as read when this device was
+  /// last signed in to the account there. Another one later: the server was
+  /// set up anew. Absent until read, as in what apps up to 0.9.0 kept.
+  homeKey?: string;
   /// The recovery key, until the user saves it or it is 30 days old.
   recovery: string | null;
   recoveryMadeAt: number;

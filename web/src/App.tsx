@@ -87,7 +87,7 @@ import { time } from "./dates";
 import { InviteDialog } from "./Invites";
 import { SetupCard } from "./Setup";
 import { SignInRecovery } from "./SignIn";
-import { RemoveDialog, deleting } from "./Moderate";
+import { RemoveDialog, deleting, listed } from "./Moderate";
 import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
@@ -208,9 +208,15 @@ export function App() {
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
+  const openedAt = useMemo(() => location.href, []);
   // The page was opened with an account here already: one made or signed in
   // to on an invite page joins with that invite itself.
   const [arrived, setArrived] = useState(false);
+  // An account kept from before this server was set up anew: whether the
+  // setup link opened is for that (null until known), and whether the person
+  // went on to the app with it all the same.
+  const [setupOverOld, setSetupOverOld] = useState<boolean | null>(null);
+  const [oldKept, setOldKept] = useState(false);
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
 
@@ -244,6 +250,11 @@ export function App() {
       stopRemoved();
     };
   }, []);
+
+  useEffect(() => {
+    if (!arrived || here.page !== "claim") return;
+    client.request<boolean>({ op: "setupOverOld", token: here.token }).then(setSetupOverOld, () => setSetupOverOld(false));
+  }, [arrived, here]);
 
   if (removed) {
     return (
@@ -325,6 +336,22 @@ export function App() {
           }}
         />
       );
+    }
+  }
+  const settingUp = arrived && here.page === "claim";
+  if (settingUp && setupOverOld === null) {
+    return (
+      <Centered>
+        <p className="muted">Loading…</p>
+      </Centered>
+    );
+  }
+  if (account && arrived && screen && !oldKept) {
+    const next = here.page === "claim" || here.page === "invite" ? openedAt : null;
+    // Without a link, one still in use on other servers goes on: a banner
+    // in the app says it.
+    if ((screen.startedOver && (next || screen.servers.every((s) => s.home))) || (settingUp && setupOverOld)) {
+      return <StartedOver screen={screen} next={next} onKeep={() => setOldKept(true)} />;
     }
   }
   if (account && screen) {
@@ -947,6 +974,61 @@ type Stage =
   | { step: "passkey" }
   | { step: "working" }
   | { step: "password"; reason: string };
+
+/// What this device keeps of an account from before its server was set up
+/// anew, and how to be rid of it. `next`: the setup or invite link to go on
+/// with, if one was opened.
+function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: string | null; onKeep: () => void; keep: string }) {
+  const { busy, error, run } = useRun();
+  const elsewhere = screen.servers.filter((s) => !s.home).map((s) => s.name ?? serverName(s.host));
+  const fresh = async () => {
+    await client.request({ op: "signOutHere", anyway: true });
+    await clearBrowser();
+    // The app may have taken a setup or invite link out of the address bar.
+    history.replaceState(null, "", next ?? "/");
+    location.reload();
+  };
+  return (
+    <>
+      <p className="muted">
+        This device still keeps your old account and its messages. Starting fresh deletes them here
+        {!next
+          ? ". Then you join with a new invite link."
+          : new URL(next).pathname === "/claim"
+            ? ". Then you set up your new community."
+            : ". Then you join with your invite link."}
+      </p>
+      {elsewhere.length > 0 && (
+        <Notice kind="warning" still>
+          You joined {listed(elsewhere)} with the old account too. Starting fresh gives up your place there.
+        </Notice>
+      )}
+      {error && <Notice kind="error">{error}</Notice>}
+      <div className="row">
+        <button type="button" disabled={busy} onClick={onKeep}>
+          {keep}
+        </button>
+        <button type="button" className="primary" disabled={busy} onClick={() => void run(fresh)}>
+          {busy ? "Starting…" : "Start fresh"}
+        </button>
+      </div>
+    </>
+  );
+}
+
+/// Shown in place of the app until the person says what becomes of the old
+/// account. Nothing is deleted before: it may hold the only copy of its
+/// messages.
+function StartedOver({ screen, next, onKeep }: { screen: Screen; next: string | null; onKeep: () => void }) {
+  return (
+    <Centered>
+      <Logo />
+      <h1>{serverName(location.host)} was started over</h1>
+      <p className="muted">Your old account and community aren't on it any more. Nobody removed you.</p>
+      <StartFresh screen={screen} next={next} onKeep={onKeep} keep="Look at the old one" />
+    </Centered>
+  );
+}
 
 /// What a new account here is made for: founding the community, joining
 /// it by invite, or moving an account (`address`, now at `from`) here.
@@ -1734,6 +1816,7 @@ function OutOfCommunity({
       <Logo />
       {/* Keys or a move this device heard of may be why. */}
       <MoveNotices home={screen.home} />
+      <AccountBanner screen={screen} />
       <h1>{title}</h1>
       <p className="muted">{about[tab.out!]}</p>
       <Told notice={screen.notice} />
@@ -2863,7 +2946,7 @@ function RenamedBanner({ from, address }: { from: string; address: string }) {
 /// doesn't know it is signed in to, or doesn't have any more, with the way
 /// out.
 function AccountBanner({ screen }: { screen: Screen }) {
-  const [open, setOpen] = useState<"again" | "anew" | "renamed" | null>(null);
+  const [open, setOpen] = useState<"again" | "anew" | "renamed" | "fresh" | null>(null);
   const close = () => setOpen(null);
   const address = screen.home?.address;
   const signIn = address ? screen.signIn : null;
@@ -2881,9 +2964,19 @@ function AccountBanner({ screen }: { screen: Screen }) {
               <button type="button" onClick={() => setOpen(signIn)}>
                 {signIn === "anew" ? "Make it again…" : "Sign in again…"}
               </button>
+              {screen.startedOver && (
+                <button type="button" onClick={() => setOpen("fresh")}>
+                  Start fresh…
+                </button>
+              )}
             </div>
           )}
         </div>
+      )}
+      {open === "fresh" && (
+        <Dialog title="Start fresh?" onClose={close}>
+          <StartFresh screen={screen} next={null} onKeep={close} keep="Cancel" />
+        </Dialog>
       )}
       {open === "again" && address && (
         <Dialog title="Sign in again" onClose={close}>

@@ -30,6 +30,7 @@ export function baseScreen(): Screen {
     stuckIn: [],
     warning: null,
     signIn: null,
+    startedOver: false,
     notice: null,
     halted: null,
     joinWaits: null,

@@ -100,7 +100,7 @@ A space's hub does what a host does today. Replicas pull from the hub or from ea
 
 All new messages join `moose.v1` as added fields and messages; nothing is renumbered.
 
-1. **Server card** `GET /.well-known/moose/server` → `ServerCard { domain, server_key, version, networks: [network_id], accepts: {hosting, replicas, calls}, signature }`. Public, cacheable 1 hour. The key changes only by a card signed by the old key (rotation), or by the operator's reset, which peers show as a warning.
+1. **Server card** `GET /.well-known/moose/server` → `ServerCard { domain, server_key, version, networks: [network_id], accepts: {hosting, replicas, calls}, key_made_at, signature }`. Public, cacheable 1 hour. The key changes only by a card signed by the old key (rotation), or by the operator's reset, which peers show as a warning. An app keeps its home's key: another one, at a home that no longer has its account, tells it that the server was set up anew rather than put back from a backup.
 2. **Load card** `GET /.well-known/moose/load` → `LoadCard { cpu_spare_pct, connections, connections_max, egress_spare_mbps, livekit: {rooms, participants, participants_max}, at, signature }`. Updated each minute, cacheable 60 s. A card older than 5 minutes counts as "full".
 3. **Probe** `GET /v1/probe` → 204, no body, no logging of the caller beyond rate limits. Clients time 5 probes over a warm connection and keep the median.
 4. **Signed peer request.** Header `Moose-Peer: domain, time, signature(method ‖ path ‖ sha256(body) ‖ time)`. Refused with `PEER_UNKNOWN` (no card), `PEER_CLOCK` (over 5 minutes off), `PEER_NOT_NAMED` (the log names the peer in no role for this space), `RATE_LIMITED`.

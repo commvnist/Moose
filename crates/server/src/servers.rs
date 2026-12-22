@@ -127,9 +127,11 @@ impl ServerIdentity {
             .bind(offered.as_slice())
             .execute(pool)
             .await?;
-        let seed: Vec<u8> = sqlx::query_scalar("SELECT seed FROM server_key WHERE id = 1")
-            .fetch_one(pool)
-            .await?;
+        let (seed, made_at): (Vec<u8>, i64) = sqlx::query_as(
+            "SELECT seed, extract(epoch FROM created_at)::bigint FROM server_key WHERE id = 1",
+        )
+        .fetch_one(pool)
+        .await?;
         let seed: [u8; 32] = seed
             .try_into()
             .map_err(|_| ServerError::Corrupt("the server key is not 32 bytes".into()))?;
@@ -148,6 +150,7 @@ impl ServerIdentity {
                 members: config.hub_moves && config.host_for_members,
                 community_copies: config.replicas,
             }),
+            key_made_at: made_at.try_into().unwrap_or(0),
         };
         let card = key
             .sign(Purpose::ServerCard, card.encode_to_vec())

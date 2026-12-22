@@ -4279,6 +4279,100 @@ test("a community whose engine breaks goes on from what the device saved, and ke
   }
 });
 
+test("a browser with an account from before its server was started over is told so, and starts fresh from the link it was given", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const portF = PORT + 5;
+  const domainF = "f.localhost";
+  const originF = `http://${domainF}:${portF}`;
+  const dbF = `${DB}_anew`;
+  const inF = (statement: string) => execFileSync("psql", [databaseUrl(dbF), "-qAtc", statement]);
+  const card = "**/.well-known/moose/server";
+  const found = async (page: Page, community: string, name: string) => {
+    await page.getByLabel("Community name").fill(community);
+    await page.getByLabel("What should people call you?").fill(name);
+    await page.getByRole("button", { name: "Use a passkey instead" }).click();
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Invite people" }).click();
+    const link = await page.getByLabel("Community invite link").inputValue();
+    await page.keyboard.press("Escape");
+    return link;
+  };
+  const join = async (page: Page, community: string, name: string) => {
+    await page.getByLabel("What should people call you?").fill(name);
+    await page.getByRole("button", { name: "Use a passkey instead" }).click();
+    await page.getByRole("button", { name: `Join ${community}` }).click();
+    await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+  };
+  freshDatabase(dbF);
+  let server = await startServer(dbF, domainF, portF);
+  const people = [await person(browser), await person(browser)];
+  const [owner, member] = people.map(({ page }) => page);
+  try {
+    // The member's app never learns the server's key, as one up to 0.9.0.
+    let asked = 0;
+    await people[1].context.route(card, (route) => (asked++, route.abort()));
+    await owner.goto(setupLink(dbF, domainF, originF));
+    const read = owner.waitForResponse(card);
+    await member.goto(await found(owner, "Pottery club", "Pia"));
+    await read;
+    await join(member, "Pottery club", "Ben");
+    await expect.poll(() => asked).toBeGreaterThan(0);
+    await send(owner, "from the old days");
+    await expect(log(member).getByText("from the old days")).toBeVisible({ timeout: 30_000 });
+    await owner.goto("about:blank");
+    await member.goto("about:blank");
+    await stop(server);
+    freshDatabase(dbF);
+    server = await startServer(dbF, domainF, portF);
+    await people[1].context.unrouteAll();
+
+    // The setup link sets the server up, not the old account's app.
+    const over = `${domainF} was started over`;
+    const setup = setupLink(dbF, domainF, originF);
+    await owner.goto(setup);
+    await expect(owner.getByRole("heading", { name: over })).toBeVisible({ timeout: 30_000 });
+    await screen(owner, "started-over");
+    await owner.getByRole("button", { name: "Start fresh" }).click();
+    await expect(owner.getByRole("heading", { name: "Set up your community" })).toBeVisible({ timeout: 30_000 });
+    expect(await keptMessages(owner)).toBe(0);
+    // Under the name someone else had before.
+    const invite = await found(owner, "Chess club", "Ben");
+
+    // Added to the account no hour before the server's key was made, the
+    // member's device can't tell this from a backup put back.
+    const old = member.getByRole("heading", { name: over });
+    await member.goto(originF);
+    const banner = member.getByRole("region", { name: "You're signed out" });
+    await expect(banner.getByRole("button", { name: "Make it again…" })).toBeVisible({ timeout: 30_000 });
+    await expect(old).toHaveCount(0);
+    await expect(banner.getByRole("button", { name: "Start fresh…" })).toHaveCount(0);
+
+    await stop(server);
+    inF("UPDATE server_key SET created_at = now() + interval '2 hours'");
+    server = await startServer(dbF, domainF, portF);
+    await member.goto(invite);
+    await expect(old).toBeVisible({ timeout: 30_000 });
+    // The old messages are there until the person lets them go.
+    await member.getByRole("button", { name: "Look at the old one" }).click();
+    await expect(banner.getByRole("button", { name: "Start fresh…" })).toBeVisible();
+    expect(await keptMessages(member)).toBeGreaterThan(0);
+    await member.goto("about:blank");
+    await member.goto(invite);
+    await expect(old).toBeVisible({ timeout: 30_000 });
+    await member.getByRole("button", { name: "Start fresh" }).click();
+    await join(member, "Chess club", "Mia");
+    await send(owner, "a new start");
+    await expect(log(member).getByText("a new start")).toBeVisible({ timeout: 30_000 });
+    await member.reload();
+    await expect(log(member).getByText("a new start")).toBeVisible({ timeout: 30_000 });
+    await expect(old).toHaveCount(0);
+  } finally {
+    for (const { context } of people) await context.close();
+    await stop(server);
+  }
+});
+
 /// Starts a LiveKit of a test's own at `port`, posting its webhooks to the
 /// server on `serverPort`, once it answers.
 async function startLiveKit(port: number, serverPort: number): Promise<ChildProcess> {
@@ -8536,7 +8630,10 @@ test.describe.serial("reading and writing in a busy channel", () => {
     sql(`DELETE FROM home_accounts WHERE name = '${name}'`);
     await reader.reload();
     const banner = reader.getByRole("region", { name: "You're signed out" });
-    await banner.getByRole("button", { name: "Make it again…" }).click({ timeout: 30_000 });
+    await expect(banner.getByRole("button", { name: "Make it again…" })).toBeVisible({ timeout: 30_000 });
+    // The same server: it wasn't started over.
+    await expect(banner.getByRole("button", { name: "Start fresh…" })).toHaveCount(0);
+    await banner.getByRole("button", { name: "Make it again…" }).click();
     await reader.getByRole("dialog").getByLabel("Choose a password").fill(password);
     await reader.getByRole("button", { name: "Make account" }).click();
     await dialogGone(reader);
