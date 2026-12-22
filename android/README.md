@@ -35,6 +35,15 @@ Once the person locks the device (Settings › Lock this device), its key
 is kept only wrapped under a PIN or passphrase (record 0007), the same
 code as the website's.
 
+The page can have the phone seal a secret of 32 bytes and open it again
+(`SystemKey.java`), under a key in the Android Keystore that never leaves it,
+in the phone's security chip where there is one. What was sealed opens only on
+this phone, and only for the page of the server it was sealed on; the app
+keeps none of it. The page reaches this through a message listener
+(`KeyBridge.java`), which answers the app's own page and no frame within it.
+A WebView too old for such a listener has no key store. The key goes when the
+app is uninstalled or its data is cleared.
+
 ## Install and update
 
 From version 0.9 on, each [release](https://github.com/commvnist/Moose/releases/latest)
@@ -99,8 +108,17 @@ Each push and pull request that changes the app builds a debug APK in GitHub
 Actions (the `apps` workflow's `moose-android-debug` artifact), which takes a
 GitHub account to download.
 
-`native/app/src/test` holds unit tests for which addresses run as the app
-(`./gradlew testDebugUnitTest`).
+`native/app/src/test` holds unit tests for which addresses run as the app and
+who reaches the key store (`./gradlew testDebugUnitTest`).
+`native/app/src/androidTest` tries the real key store and the real WebView, on
+an emulator or a phone without an account in the app. Run it twice: the second
+run opens what the first one sealed. `./gradlew connectedAndroidTest` would
+uninstall the app in between, so:
+
+```sh
+./gradlew installDebug installDebugAndroidTest
+adb shell am instrument -w io.github.commvnist.moose.test/androidx.test.runner.AndroidJUnitRunner
+```
 
 ## Release builds
 

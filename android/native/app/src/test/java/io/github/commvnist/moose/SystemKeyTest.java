@@ -1,0 +1,175 @@
+package io.github.commvnist.moose;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
+import java.security.ProviderException;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Set;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import org.junit.Test;
+
+/** The phone's key store as the page meets it, over a key store in memory. */
+public class SystemKeyTest {
+    private static final String ORIGIN = "https://chat.example";
+    private static final byte[] SECRET = new byte[32];
+
+    static {
+        for (int i = 0; i < SECRET.length; i++) SECRET[i] = (byte) (i * 7);
+    }
+
+    static final class Memory implements SystemKey.Keys {
+        SecretKey key;
+        int made;
+        /** What finding the key fails with, once a test sets it. */
+        Exception fails;
+        /** Whether that means the key is dead. */
+        boolean dead;
+
+        @Override
+        public SecretKey find() throws GeneralSecurityException {
+            if (fails instanceof ProviderException) throw (ProviderException) fails;
+            if (fails != null && !dead) throw (GeneralSecurityException) fails;
+            // Android hands a dead key out, and refuses its use.
+            return fails == null ? key : new javax.crypto.spec.SecretKeySpec(new byte[5], "AES");
+        }
+
+        @Override
+        public SecretKey make() throws GeneralSecurityException {
+            made++;
+            fails = null;
+            KeyGenerator generator = KeyGenerator.getInstance("AES");
+            generator.init(256);
+            return key = generator.generateKey();
+        }
+
+        @Override
+        public boolean isDead(Exception e) {
+            return dead && e instanceof InvalidKeyException;
+        }
+    }
+
+    private final Memory keys = new Memory();
+    private final SystemKey system = new SystemKey(keys);
+
+    private static void refused(String word, org.junit.function.ThrowingRunnable run) {
+        assertEquals(word, assertThrows(SystemKey.Refusal.class, run).getMessage());
+    }
+
+    @Test
+    public void aSealedSecretOpensForItsOriginAlone() throws Exception {
+        byte[] blob = system.seal(ORIGIN, SECRET);
+        assertArrayEquals(SECRET, system.open(ORIGIN, blob));
+        refused("lost", () -> system.open("https://other.example", blob));
+        byte[] changed = blob.clone();
+        changed[20] ^= 1;
+        refused("lost", () -> system.open(ORIGIN, changed));
+        // One key for them all, and never the same bytes twice.
+        assertFalse(Arrays.equals(blob, system.seal(ORIGIN, SECRET)));
+        assertEquals(1, keys.made);
+    }
+
+    @Test
+    public void openingNeverMakesAKey() throws Exception {
+        byte[] blob = system.seal(ORIGIN, SECRET);
+        keys.key = null;
+        refused("lost", () -> system.open(ORIGIN, blob));
+        assertEquals(1, keys.made);
+        assertNull(keys.key);
+    }
+
+    @Test
+    public void aKeyThatOnlyFailedIsKeptAndNotCalledLost() throws Exception {
+        byte[] blob = system.seal(ORIGIN, SECRET);
+        for (Exception e : new Exception[] {new GeneralSecurityException("busy"), new ProviderException("busy")}) {
+            keys.fails = e;
+            refused("later", () -> system.open(ORIGIN, blob));
+            refused("later", () -> system.seal(ORIGIN, SECRET));
+        }
+        keys.fails = null;
+        // One that is found, and then can't be used.
+        SecretKey kept = keys.key;
+        keys.key = new javax.crypto.spec.SecretKeySpec(new byte[5], "AES");
+        refused("later", () -> system.open(ORIGIN, blob));
+        refused("later", () -> system.seal(ORIGIN, SECRET));
+        keys.key = kept;
+        assertEquals(1, keys.made);
+        assertArrayEquals(SECRET, system.open(ORIGIN, blob));
+    }
+
+    @Test
+    public void aDeadKeyIsLostAndMakesWayForANewOne() throws Exception {
+        byte[] blob = system.seal(ORIGIN, SECRET);
+        keys.dead = true;
+        keys.fails = new InvalidKeyException("dead");
+        refused("lost", () -> system.open(ORIGIN, blob));
+        assertEquals(1, keys.made);
+        assertArrayEquals(SECRET, system.open(ORIGIN, system.seal(ORIGIN, SECRET)));
+        assertEquals(2, keys.made);
+    }
+
+    @Test
+    public void otherSizesAreRefused() {
+        refused("refused", () -> system.seal(ORIGIN, new byte[31]));
+        refused("refused", () -> system.seal(ORIGIN, new byte[33]));
+        refused("refused", () -> system.open(ORIGIN, new byte[0]));
+        refused("refused", () -> system.open(ORIGIN, new byte[4097]));
+        refused("lost", () -> system.open(ORIGIN, new byte[12]));
+        assertEquals(0, keys.made);
+    }
+
+    @Test
+    public void onlyTheAppsOwnPageInTheViewItselfSpeaks() {
+        Set<String> origins = Set.of(ORIGIN, "https://b.example:8443");
+        assertEquals(ORIGIN, KeyBridge.pageOrigin(ORIGIN, true, ORIGIN + "/", origins));
+        assertEquals(ORIGIN, KeyBridge.pageOrigin(ORIGIN + ":443", true, ORIGIN + "/invite#abc", origins));
+        assertEquals("https://b.example:8443", KeyBridge.pageOrigin("https://b.example:8443", true, "https://b.example:8443/", origins));
+        // A frame within the page.
+        assertNull(KeyBridge.pageOrigin(ORIGIN, false, ORIGIN + "/", origins));
+        for (String other : new String[] {"https://other.example", "http://chat.example", "https://chat.example:8443", Routes.SETUP_ORIGIN, "null", ""}) {
+            assertNull(other, KeyBridge.pageOrigin(other, true, other + "/", origins));
+        }
+        // The server's own answer rather than the app's file, and a page being left.
+        assertNull(KeyBridge.pageOrigin(ORIGIN, true, ORIGIN + "/v1/media/1", origins));
+        assertNull(KeyBridge.pageOrigin(ORIGIN, true, "https://b.example:8443/", origins));
+        assertNull(KeyBridge.pageOrigin(ORIGIN, true, null, origins));
+    }
+
+    @Test
+    public void messagesAreAnsweredUnderTheirId() {
+        String secret = Base64.getEncoder().encodeToString(SECRET);
+        String store = KeyBridge.answer(system, ORIGIN, "a-1 keyStore");
+        assertTrue(store, store.matches("\\{\"id\":\"a-1\",\"kind\":\"android\",\"run\":\"[0-9a-f-]{36}\"\\}"));
+        assertEquals(store, KeyBridge.answer(system, ORIGIN, "a-1 keyStore"));
+        String sealed = KeyBridge.answer(system, ORIGIN, "2 sealKey " + secret);
+        assertTrue(sealed, sealed.startsWith("{\"id\":\"2\",\"blob\":\""));
+        String blob = sealed.substring(sealed.indexOf("blob\":\"") + 7, sealed.length() - 2);
+        assertEquals("{\"id\":\"3\",\"secret\":\"" + secret + "\",\"again\":false}", KeyBridge.answer(system, ORIGIN, "3 openKey " + blob));
+        assertEquals("{\"id\":\"4\",\"error\":\"lost\"}", KeyBridge.answer(system, "https://b.example", "4 openKey " + blob));
+    }
+
+    @Test
+    public void whatIsntTheAppsPageOrACallGetsNothing() {
+        String secret = Base64.getEncoder().encodeToString(SECRET);
+        String refused = "{\"id\":\"1\",\"error\":\"refused\"}";
+        for (String call : new String[] {"keyStore", "sealKey " + secret, "openKey " + secret}) {
+            assertEquals(refused, KeyBridge.answer(system, null, "1 " + call));
+        }
+        for (String call : new String[] {"sealKey", "openKey", "sealKey a=b", "deleteKey " + secret, "keyStore " + secret}) {
+            assertEquals(call, refused, KeyBridge.answer(system, ORIGIN, "1 " + call));
+        }
+        // Nothing to answer to, and nothing that could end the answer's text.
+        for (String text : new String[] {null, "", "keyStore", "\"1 keyStore", "1\" keyStore", "1  keyStore", "x".repeat(65) + " keyStore"}) {
+            assertNull(text, KeyBridge.answer(system, ORIGIN, text));
+        }
+        assertEquals(0, keys.made);
+    }
+}

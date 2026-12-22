@@ -80,8 +80,7 @@ public class MainActivity extends BridgeActivity {
         } else {
             url = Routes.SETUP_ORIGIN + "/" + (saved.isEmpty() ? "" : "?servers=" + Uri.encode(String.join(",", saved)));
         }
-        client.allow(url);
-        bridge.getWebView().loadUrl(url);
+        client.open(bridge.getWebView(), url);
     }
 
     /** The invite or setup link `intent` carries (shared text, a moose:// link), or null. */

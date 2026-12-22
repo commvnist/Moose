@@ -61,6 +61,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
     private final Servers servers;
     /** The origins the view opened app pages on; only these get the app's files. */
     private final Set<String> appOrigins = ConcurrentHashMap.newKeySet();
+    private final KeyBridge keys;
 
     AppWebViewClient(Bridge bridge, Context context, Servers servers) {
         super(bridge);
@@ -68,6 +69,8 @@ final class AppWebViewClient extends BridgeWebViewClient {
         this.assets = context.getAssets();
         this.servers = servers;
         appOrigins.addAll(servers.list());
+        keys = new KeyBridge(new SystemKey(new PhoneKeys(context)), appOrigins);
+        keys.listen(bridge.getWebView());
     }
 
     /** Whether a page at `origin` may use `resources`, the microphone and camera only (MediaRequests). */
@@ -88,10 +91,15 @@ final class AppWebViewClient extends BridgeWebViewClient {
         pageStarted.run();
     }
 
-    /** Lets the view show app pages on `url`'s server: a page the app itself opens. */
-    void allow(String url) {
+    /**
+     * Opens `url`, a page the app itself opens, and lets the view show app
+     * pages on its server. A server that is new gets its way to the key store
+     * first, which only a page loaded after that has.
+     */
+    void open(WebView view, String url) {
         String origin = Routes.appOrigin(url);
-        if (origin != null) appOrigins.add(origin);
+        if (origin != null && appOrigins.add(origin)) keys.listen(view);
+        view.loadUrl(url);
     }
 
     @Override
@@ -126,14 +134,13 @@ final class AppWebViewClient extends BridgeWebViewClient {
         String to = request.getUrl().toString();
         if (request.isForMainFrame() && Routes.mayNavigate(view.getUrl(), to, servers.list())) {
             if (Routes.asksFirst(view.getUrl(), to)) {
-                askToLeave(context, to, () -> {
-                    allow(to);
-                    view.loadUrl(to);
-                });
+                askToLeave(context, to, () -> open(view, to));
                 return true;
             }
-            allow(to);
-            return false;
+            if (appOrigins.contains(Routes.appOrigin(to))) return false;
+            // Not left to the view, which is already on its way there.
+            view.post(() -> open(view, to));
+            return true;
         }
         if (request.isForMainFrame()) openOutside(context, request.getUrl());
         return true;
