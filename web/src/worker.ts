@@ -400,7 +400,7 @@ function lockBytes(text: string, what: string): Uint8Array<ArrayBuffer> {
 /// The secret `given` proves, for the lock of `store`.
 function lockProof(store: Store, given: { pin: string } | { prf: string }): Proof {
   if ("prf" in given) return { kind: "passkey", secret: lockBytes(given.prf, "answer") };
-  const way = store.pinWay();
+  const way = store.way("pin");
   if (!way) throw new Problem("This device has no PIN or passphrase. Use your passkey.");
   return { kind: "pin", secret: pinSecret(given.pin, way) };
 }
