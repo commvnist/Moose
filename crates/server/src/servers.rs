@@ -8,7 +8,7 @@
 //! domain over HTTPS, from a public address, with no redirect (record
 //! 0002's rules for fetching what another server publishes).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt as _;
 use moose_core::address::Host;
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
 use moose_proto::Message as _;
@@ -46,6 +47,13 @@ const CARDS_KEPT: usize = 1024;
 /// How long a domain whose card couldn't be read isn't asked again, so
 /// requests naming it can't make this server fetch from it each time.
 const FAILURE_KEPT: Duration = Duration::from_secs(60);
+
+/// How long the key of a server not met any more is kept.
+const PEER_KEPT_DAYS: i32 = 90;
+/// How often the keys of the servers this one deals with are read, and how
+/// many at once.
+const KEYS_EVERY: Duration = Duration::from_secs(3600);
+const KEYS_AT_ONCE: usize = 8;
 
 /// How often the load card is measured and signed again.
 pub const LOAD_EVERY: Duration = Duration::from_secs(60);
@@ -609,6 +617,19 @@ impl Peers {
         Ok(card)
     }
 
+    /// The cards held of `domains`: whose, the key each gave, and when it
+    /// was read.
+    fn held(&self, domains: BTreeSet<Host>) -> Vec<(Host, PublicKey, Instant)> {
+        let cards = self.cards.lock().expect("cards lock");
+        domains
+            .into_iter()
+            .filter_map(|domain| {
+                let (card, at) = cards.get(&domain)?;
+                Some((domain, card.key, *at))
+            })
+            .collect()
+    }
+
     /// The client and URL that reach `path` (with its query) at `domain`.
     pub(crate) fn locate(&self, domain: &Host, path: &str) -> (&reqwest::Client, String) {
         match self.origins.get(domain) {
@@ -735,6 +756,119 @@ impl Peers {
             networks: card.networks,
         })
     }
+}
+
+/// The servers this one deals with: its network's, its members' homes, and
+/// those that keep copies of a space here or gave one. Strangers may have it
+/// read others' cards, which say nothing of anyone here.
+async fn dealt_with(app: &App) -> Result<BTreeSet<Host>, ServerError> {
+    let mut hosts = app.spaces.dealt_with().await?;
+    app.community.add_homes(&mut hosts).await;
+    hosts.extend(app.network.listed(&app.config.domain));
+    hosts.remove(&app.config.domain);
+    Ok(hosts)
+}
+
+/// Reads the cards of the servers this one deals with each hour until the
+/// server stops, and notes their keys: requests may need none of them, as
+/// where a server only gives a copy. Read apart from the cards held for
+/// requests, so that many homes push none of those out, and one that
+/// doesn't answer here is still asked when it calls.
+pub async fn read_keys(app: Arc<App>) {
+    let mut tick = tokio::time::interval(KEYS_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let hosts = match dealt_with(&app).await {
+            Ok(hosts) => hosts,
+            Err(e) => {
+                tracing::warn!(error = %e, "which servers this one deals with couldn't be read; retrying in an hour");
+                continue;
+            }
+        };
+        futures_util::stream::iter(hosts)
+            .for_each_concurrent(KEYS_AT_ONCE, async |domain| {
+                let key = match app.peers.read(&domain).await {
+                    Ok(card) => card.key,
+                    Err(e) => {
+                        tracing::debug!(error = %e, server = %domain, "another server's key couldn't be read; retrying in an hour");
+                        return;
+                    }
+                };
+                if let Err(e) = note(&app.pool, vec![(domain, key, Instant::now())]).await {
+                    tracing::warn!(error = %e, "another server's key couldn't be stored; retrying in an hour");
+                }
+            })
+            .await;
+    }
+}
+
+/// Notes the keys in the cards held of the servers this one deals with,
+/// also of one that wasn't among them when its card was read.
+pub async fn note_keys(app: &App) -> Result<(), ServerError> {
+    let held = app.peers.held(dealt_with(app).await?);
+    note(&app.pool, held).await
+}
+
+/// Stores `keys`, read when each says. Another process may have read a card
+/// since, whose key then stands. A card noted again comes out within a
+/// moment of its first time, and writes nothing.
+async fn note(pool: &PgPool, keys: Vec<(Host, PublicKey, Instant)>) -> Result<(), ServerError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut domains = Vec::new();
+    let mut read = Vec::new();
+    let mut ages = Vec::new();
+    for (domain, key, at) in keys {
+        domains.push(domain.to_string());
+        read.push(key.as_bytes().to_vec());
+        ages.push(at.elapsed().as_secs_f64());
+    }
+    sqlx::query(
+        "INSERT INTO peers (domain, server_key, read_at)
+         SELECT domain, key, now() - make_interval(secs => age)
+         FROM unnest($1::text[], $2::bytea[], $3::float8[]) AS read (domain, key, age)
+         ORDER BY domain
+         ON CONFLICT (domain) DO UPDATE SET
+             changed_at = CASE WHEN peers.server_key = EXCLUDED.server_key
+                               THEN peers.changed_at ELSE EXCLUDED.read_at END,
+             server_key = EXCLUDED.server_key, read_at = EXCLUDED.read_at
+         WHERE peers.read_at < EXCLUDED.read_at
+             AND (peers.server_key <> EXCLUDED.server_key
+                  OR peers.read_at < EXCLUDED.read_at - interval '1 second')",
+    )
+    .bind(domains)
+    .bind(read)
+    .bind(ages)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The servers whose key changed lately, for the owner: in one row, as
+/// `moosed status` reads it.
+pub const CHANGED_KEYS: &str = "SELECT coalesce(array_agg(domain ORDER BY domain), '{}') FROM peers \
+     WHERE changed_at > now() - interval '14 days'";
+
+/// Forgets servers not met for long, but none this one deals with, however
+/// long out of reach: one that comes back with another key is told of. None
+/// while a space stored here can't be read, since it may name some.
+pub async fn expire(app: &App) -> Result<(), ServerError> {
+    let mut hosts = dealt_with(app).await?;
+    for space in app.spaces.all_stored().await? {
+        space.add_homes(&mut hosts).await;
+    }
+    let kept: Vec<String> = hosts.iter().map(Host::to_string).collect();
+    sqlx::query(
+        "DELETE FROM peers
+         WHERE read_at < now() - make_interval(days => $1) AND domain <> ALL($2)",
+    )
+    .bind(PEER_KEPT_DAYS)
+    .bind(kept)
+    .execute(&app.pool)
+    .await?;
+    Ok(())
 }
 
 /// The most another server's refusal may take.

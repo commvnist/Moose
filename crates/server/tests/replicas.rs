@@ -46,6 +46,41 @@ async fn stored(server: &TestServer, space: u64) -> Vec<Stored> {
         .unwrap()
 }
 
+/// Nothing else reads the card of a server that only gives a copy, so the
+/// owner hears of its new key by this server reading it unasked.
+#[tokio::test]
+async fn an_owner_is_told_that_the_server_a_copy_comes_from_changed_its_key() {
+    let mut all = servers(&[A, B]).await;
+    let chat = conversation(&all[0], pb::SpaceKind::Direct).await;
+    let mut at_b_bob = at_home(&all[1], &chat.bob, "bob@b.example").await;
+    until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let b = all.pop().unwrap().restart_with(|_| {}).await;
+    until("b keeping a's key", || async {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM peers WHERE domain = $1)")
+            .bind(A)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    // `a` is set up anew, with a key of its own.
+    let a = all.pop().unwrap();
+    sqlx::query("DELETE FROM server_key")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let _a = a.restart_with(|_| {}).await;
+    let b = b.restart_with(|_| {}).await;
+    until("b's owner being told", || async {
+        let changed: Vec<String> = sqlx::query_scalar(moose_server::servers::CHANGED_KEYS)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+        changed == [A]
+    })
+    .await;
+}
+
 /// The design's load is about 100,000 messages a day (about 1.2 a second)
 /// per conversation; here twenty a second for ten seconds, and every
 /// message must reach the replica within 5 seconds of being stored.
@@ -1040,9 +1075,19 @@ async fn a_server_starts_with_logs_that_miss_an_entry() {
     }
     let left = sequences(&b, hosted.space).await;
     let b = b.restart_with(|_| {}).await;
+    // The process before may have held the replica, for 90 seconds yet.
+    sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1")
+        .bind(id as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
     let document = chat.bob.document_at("bob@b.example", 1);
     let (mut bob, _) = Client::login_with(&b, &chat.bob, document).await;
-    until_stored_through(&b, id, head).await;
+    // The newest entry was there all along: wait for the one missing.
+    until("reading the log again", || async {
+        sequences(&b, id).await == Vec::from_iter(0..=head as i64)
+    })
+    .await;
     let started = Instant::now();
     while let Err(e) = bob.open_space(id).await {
         assert!(started.elapsed() < Duration::from_secs(30), "{e:?}");

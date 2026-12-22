@@ -117,7 +117,7 @@ Errors a person meets: "This conversation moved to bob.example." (informational)
 
 | Table | Key | Main fields | Writer and invariant | Growth | Removal |
 |---|---|---|---|---|---|
-| `peers` | domain | server_key, card version, last_seen | `peer`: key changes only by a signed rotation | one per server met | 90 days unseen |
+| `peers` | domain | server_key, read_at, changed_at | `servers`: the key of the newest card read, each hour at least; another key than before is taken, and the owner told | one per server dealt with | 90 days unread, once no longer dealt with |
 | `space_roles` | (space, domain) | role (hub, replica, member_home), from log seq | derived only from log replay (`community`) | few per space | with the space |
 | `replication_cursors` | (space, stream) | last seq or id pulled | increases only (`peer`) | 4 per replicated space | with the space |
 | device: `history` (IndexedDB `moose-history`) | (space, log root, channel, message id) | the message as it opened (text, sender, times, files' keys), sealed with AES-GCM under the device's storage key; the server's time, in the clear, for dropping the oldest | device only, encrypted at rest | ~0.5 KB per message | on leaving the space, removing it from the list once replaced or gone, removing the device, or the device's storage limit (oldest first by server time, default 2 GB) |

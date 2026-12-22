@@ -1,18 +1,23 @@
 //! What the server's owner should know before members notice: a disk that
 //! fills up, calls that don't work, a database out of reach. Each is logged
 //! once when it starts and once when it ends, and `moosed status` shows
-//! it as it is now. `/healthz` answers strangers, and Docker and Caddy act
-//! on it, so it only says whether this process can serve.
+//! it as it is now. Another server's changed key, which has no end, is
+//! logged daily for two weeks. `/healthz` answers strangers, and Docker and
+//! Caddy act on it, so it only says whether this process can serve.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::App;
 use crate::config::Config;
+use crate::error::ServerError;
+use crate::{App, servers};
 
 const EVERY: Duration = Duration::from_secs(60);
+/// How often the servers that changed their key are named in the log again,
+/// which `moose logs` shows two days of.
+const CHANGED_KEYS_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// How long calls have to be out of reach to be worth a line: longer than
 /// the call server takes to restart.
 const CONFIRM: Duration = Duration::from_secs(10);
@@ -87,6 +92,9 @@ async fn disk_of(config: &Config) -> Option<Disk> {
 pub async fn watch(app: Arc<App>) {
     let mut tick = tokio::time::interval(EVERY);
     let mut level = 0;
+    // The servers that changed their key, as last told, and when all were.
+    let (mut told, mut told_at) = (Vec::new(), None::<Instant>);
+    let unread = Outage::default();
     loop {
         tick.tick().await;
         if let Some(disk) = disk_of(&app.config).await {
@@ -107,6 +115,31 @@ pub async fn watch(app: Arc<App>) {
             }
             level = now;
         }
+        match changed(&app).await {
+            Ok(changed) => {
+                if unread.now(false) {
+                    tracing::info!("looking for other servers' changed keys works again");
+                }
+                let again = told_at.is_none_or(|at| at.elapsed() >= CHANGED_KEYS_EVERY);
+                for server in &changed {
+                    if again || !told.contains(server) {
+                        tracing::warn!(
+                            server,
+                            "another server changed its key, as one that was set up anew does. Ask its owner, in another way than through that server, whether they did. If not, someone else may be answering under its name: tell the people here who write with people there, and take it out of MOOSE_NETWORK_SERVERS if you list it"
+                        );
+                    }
+                }
+                if again {
+                    told_at = Some(Instant::now());
+                }
+                told = changed;
+            }
+            Err(e) => {
+                if unread.now(true) {
+                    tracing::warn!(error = %e, "looking for other servers' changed keys failed; retrying each minute");
+                }
+            }
+        }
         if app.calls.available() {
             let mut answer = app.calls.check().await;
             if answer.is_err() && !app.calls.outage.is_on() {
@@ -123,6 +156,15 @@ pub async fn watch(app: Arc<App>) {
             }
         }
     }
+}
+
+/// Notes the keys of other servers in the cards held, and names those whose
+/// key changed lately.
+async fn changed(app: &App) -> Result<Vec<String>, ServerError> {
+    servers::note_keys(app).await?;
+    Ok(sqlx::query_scalar(servers::CHANGED_KEYS)
+        .fetch_one(&app.pool)
+        .await?)
 }
 
 /// Prints how the server stands, one `name: value` line per part, for its
@@ -165,7 +207,18 @@ pub async fn status(config: &Config) -> bool {
             format!("{}% used, {} MB free", d.used_percent, d.free_kb / 1024)
         })),
     );
+    part("servers", changed_keys(config).await);
     works
+}
+
+/// How many other servers changed their key lately: nothing that fails, but
+/// their owners should be asked.
+async fn changed_keys(config: &Config) -> Result<String, String> {
+    let (changed,): (Vec<String>,) = read(config, servers::CHANGED_KEYS).await?;
+    Ok(match changed.len() {
+        0 => "ok".into(),
+        n => format!("{n} changed their key in the last 14 days"),
+    })
 }
 
 async fn counts(config: &Config) -> Result<String, String> {

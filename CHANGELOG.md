@@ -6,6 +6,35 @@ Notable changes to Moose, newest first. Versions follow
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
+## [Unreleased]
+
+### Added
+
+- **Owners are told when another server's key changed.** Servers know each
+  other by a key each publishes under its own name. When a server yours
+  deals with has another key than before, `sudo moose doctor` says so for
+  14 days, and the server's log names it once a day with what to do.
+
+### Changed
+
+- **Conversations no longer wait for each other on the server.** A large
+  change in one, such as adding hundreds of devices, held up messages in
+  every other until it was stored. Now it holds up only its own
+  conversation, or the community where it is in the community.
+
+### Fixed
+
+- **Other people's wrong passwords no longer keep you out at home.** Someone
+  who guessed at your password from five or more networks together could
+  hold up signing in with it for up to an hour at a time. Places you signed
+  in from before now keep tries of their own: the last 10, each for 180
+  days, counted from your first sign-in after the update. The server stores
+  them as a keyed hash, not as addresses, though whoever has its database
+  or a backup can work out the IPv4 ones. Signing in with the password from
+  a new place can still be refused while someone guesses, and your home is
+  one once your provider gives it another IPv4 address. A passkey still
+  signs in there, and devices already signed in stay so.
+
 ## [0.8.1] - 2026-12-21
 
 First look under Settings › Devices, and remove any device you don't know:

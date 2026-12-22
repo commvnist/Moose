@@ -8,9 +8,11 @@
 //! message is refused while an entry that changed who may read the channel
 //! has no commit after it, so it never reaches a device the log removed.
 //!
-//! Writes that order a group (a commit, a message) take one lock and send
-//! their event under it, so every device connected to one process receives
-//! a channel's commits and messages in the order they were stored. Across
+//! Writes that order a group (a commit, a message) take their space's lock
+//! and send their event under it, so every device connected to one process
+//! receives a space's commits and messages in the order they were stored,
+//! and a space's message ids are stored in order, which the copies that
+//! read them by id go by. Spaces don't wait for each other. Across
 //! processes the group's row lock keeps them stored in order, while their
 //! events may arrive out of it: a device waits for a commit before opening
 //! a message sealed past its epoch, and opens one sealed before a commit
@@ -25,7 +27,7 @@ use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
 
 use crate::Outgoing;
 use crate::bus::Events;
@@ -82,6 +84,11 @@ pub const KEYRING_CLAIM_MINUTES: i32 = 5;
 pub const ONE_TIME_CLAIMS_PER_CLAIMER: f64 = 4.0;
 pub const ONE_TIME_CLAIMS_PER_DEVICE: f64 = 10.0;
 
+/// Spaces whose commits and messages are stored at once. Each holds one of
+/// the pool's 20 connections and may ask for a second meanwhile, so this
+/// leaves some for everything else; the rest wait here, as long as it takes.
+const STORED_AT_ONCE: usize = 8;
+
 /// Who sends a message: a signed-in device, or (decision record 0006) an
 /// unnamed member paying with tokens over `POST /v1/sealed`.
 #[derive(Clone, Copy)]
@@ -93,8 +100,8 @@ pub enum Sender<'a> {
 pub struct Delivery {
     pool: PgPool,
     events: Arc<Events>,
-    /// Serialises the writes that order groups, and the events they send.
-    order: Mutex<()>,
+    /// Places for spaces storing now ([`Delivery::turn`]).
+    storing: Semaphore,
     /// Bytes (commits and messages) each member may still store.
     stored_bytes: Limiter<PublicKey>,
     /// One-time key packages claimed per claiming identity and device, and
@@ -486,7 +493,7 @@ impl Delivery {
         Self {
             pool,
             events,
-            order: Mutex::new(()),
+            storing: Semaphore::new(STORED_AT_ONCE),
             stored_bytes: Limiter::new(STORE_BUDGET_BYTES / 3600.0, STORE_BUDGET_BYTES),
             one_time_by_claimer: Limiter::new(
                 ONE_TIME_CLAIMS_PER_CLAIMER / 3600.0,
@@ -501,6 +508,18 @@ impl Delivery {
             timed_out_refused: Episodes::default(),
             deleted: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Held while a commit or message of `community` is stored and its event
+    /// sent. The space's own turn comes first, so those waiting for a busy
+    /// space take no place from the others.
+    async fn turn<'a>(
+        &'a self,
+        community: &'a CommunityService,
+    ) -> (MutexGuard<'a, ()>, SemaphorePermit<'a>) {
+        let order = community.order.lock().await;
+        let place = self.storing.acquire().await.expect("never closed");
+        (order, place)
     }
 
     /// Stores this device's key packages ([`store_key_packages`]). Call
@@ -758,7 +777,7 @@ impl Delivery {
             )
             .into());
         }
-        let _order = self.order.lock().await;
+        let _turn = self.turn(community).await;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT epoch, head_sequence, start_epoch FROM {} WHERE space = $2 AND channel = $1 FOR UPDATE",
@@ -1630,7 +1649,7 @@ impl Delivery {
         now: u64,
     ) -> Result<pb::MessageAccepted, Failure> {
         let files = &m.attachments;
-        let _order = self.order.lock().await;
+        let _turn = self.turn(community).await;
         // Shared with other senders, exclusive of a commit to the group in
         // any process, until the message is stored.
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;

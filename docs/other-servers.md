@@ -5,6 +5,35 @@ says what yours does for them and they for yours, and how to turn each part
 off. The [hosting guide](self-hosting.md) has everything else, and
 `sudo moose set` lists the settings named here.
 
+## When another server's key changes
+
+Servers know each other by a key, which each publishes under its own name.
+Yours reads the key of every server it deals with each hour, and keeps it:
+the homes of people in the conversations it holds or keeps copies of, those
+that keep copies for it or that it keeps copies from, and those in your
+network. When
+one publishes another key, your server goes on with the new one, since only
+whoever holds the name can publish it, and tells you: `sudo moose doctor`
+says how many did in the last 14 days, and this names them, once a day:
+
+```sh
+sudo moose logs | grep 'changed its key'
+```
+
+A server that was set up anew, without its old database, has a new key, and
+nothing is wrong. Ask its owner, by phone or in person rather than through
+that server, whether they did that.
+
+- **They did.** Nothing needs doing, unless that server keeps your
+  network's list: then ask for the network's new invite and run
+  `sudo moose set MOOSE_NETWORK` with it.
+- **They didn't.** Someone else may be answering under its name, by its
+  domain or its machine. Messages stay unreadable to them, but they can see
+  what that server would: who is in the conversations it has a part in, and
+  when messages are sent. Tell the people on your server who write with
+  people there, and to add nobody new from there until it is settled; take
+  it out of `MOOSE_NETWORK_SERVERS` if you list it.
+
 ## Calls
 
 A conversation's call can run on the call service of one of its members'

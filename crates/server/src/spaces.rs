@@ -4,7 +4,7 @@
 //! registry holds every other space, copies of other servers' communities
 //! kept for the network among them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use moose_core::address::Host;
@@ -397,6 +397,22 @@ impl Spaces {
         .bind(host.to_string())
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    /// The servers [`Spaces::deal_with`] answers for.
+    pub async fn dealt_with(&self) -> Result<BTreeSet<Host>, ServerError> {
+        let mut hosts = BTreeSet::new();
+        for space in self.all().await {
+            space.add_homes(&mut hosts).await;
+        }
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT domain FROM space_replicas
+             UNION SELECT moved_from FROM spaces WHERE moved_from IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        hosts.extend(stored.iter().filter_map(|domain| Host::parse(domain).ok()));
+        Ok(hosts)
     }
 
     /// Makes an empty space for a conversation of `kind` that only

@@ -192,7 +192,7 @@ impl Network {
     }
 
     /// The servers the list held names, but this one.
-    fn listed(&self, here: &Host) -> Vec<Host> {
+    pub(crate) fn listed(&self, here: &Host) -> Vec<Host> {
         self.held
             .read()
             .expect("network lock")
