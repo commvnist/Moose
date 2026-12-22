@@ -845,7 +845,7 @@ mod tests {
             kind: None,
             limit: 10,
         };
-        let page = crate::audit::read(&log, &BTreeMap::new(), None, &query);
+        let page = crate::audit::read(&log, &BTreeMap::new(), &Default::default(), &query);
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.last().unwrap()["removed"], json!(hex(&third)));
     }
@@ -893,7 +893,7 @@ mod tests {
             kind: None,
             limit: 10,
         };
-        let page = crate::audit::read(&log, &disputed, None, &query);
+        let page = crate::audit::read(&log, &disputed, &Default::default(), &query);
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.last().unwrap()["removed"], json!(hex(&attacker)));
         // The member had no roles, so emptying them takes none away.

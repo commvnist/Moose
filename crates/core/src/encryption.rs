@@ -655,6 +655,7 @@ pub struct Device {
     verified: Verified,
     /// The names key every sealed body carries, once set.
     names_key: Option<crate::names::NamesKey>,
+    newest_names_key: Option<crate::names::NamesKey>,
     /// A sealed member profile the next sealed body carries, once set.
     profile: Vec<u8>,
     /// The token key the server gave for sealed sending, carried in every
@@ -677,14 +678,24 @@ impl Device {
             identity,
             verified: Verified::default(),
             names_key: None,
+            newest_names_key: None,
             profile: Vec::new(),
             token_key: None,
         })
     }
 
-    /// Carries `key`, the log's names key, in every body sealed from now on.
+    /// Carries `key`, the log's first names key, in every body sealed from
+    /// now on.
     pub fn carry_names_key(&mut self, key: crate::names::NamesKey) {
         self.names_key = Some(key);
+    }
+
+    /// Carries `key`, the log's newest names key where that isn't its first,
+    /// in bodies sealed from now on; `None` carries none. Whoever can open
+    /// the group's messages learns it, so only a group that has left out
+    /// everyone gone since may.
+    pub fn carry_newest_names_key(&mut self, key: Option<crate::names::NamesKey>) {
+        self.newest_names_key = key;
     }
 
     /// Carries `profile`, a member profile sealed under the names key, in
@@ -1264,7 +1275,10 @@ impl Device {
             profile: self.profile.clone(),
             token_key: self.token_key.map(|k| k.to_vec()).unwrap_or_default(),
             key_commitment: key_commitment(key).to_vec(),
-            newest_names_key: Vec::new(),
+            newest_names_key: self
+                .newest_names_key
+                .map(|k| k.to_vec())
+                .unwrap_or_default(),
             disappears_after: 0,
         };
         let mut sealed = pb::Sealed {
@@ -2078,6 +2092,8 @@ pub struct Opened {
     pub nonce: Vec<u8>,
     /// The names key the sender's body carried, if 32 bytes.
     pub names_key: Option<crate::names::NamesKey>,
+    /// The log's newest names key where that isn't the first, likewise.
+    pub newest_names_key: Option<crate::names::NamesKey>,
     /// The sender's member profile, sealed under the names key; empty for none.
     pub profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
@@ -2530,6 +2546,7 @@ impl Group {
             body_id: checked.body_id,
             nonce: checked.nonce,
             names_key: checked.names_key,
+            newest_names_key: checked.newest_names_key,
             profile: checked.profile,
             token_key: checked.token_key,
         };
@@ -2628,6 +2645,8 @@ pub struct VerifiedSealed {
     pub nonce: Vec<u8>,
     /// The log's names key, where the sender's device carried it.
     pub names_key: Option<crate::names::NamesKey>,
+    /// Its newest one, where that isn't the first.
+    pub newest_names_key: Option<crate::names::NamesKey>,
     /// The sender's member profile, sealed under the names key; empty for none.
     pub profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
@@ -2669,6 +2688,7 @@ fn verify_sealed_by(sealed: &[u8], senders: &Verified) -> Result<VerifiedSealed,
         body_id,
         nonce: body.nonce,
         names_key: body.names_key.as_slice().try_into().ok(),
+        newest_names_key: body.newest_names_key.as_slice().try_into().ok(),
         profile: body.profile,
         token_key: body.token_key.as_slice().try_into().ok(),
     })

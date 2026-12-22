@@ -3,6 +3,7 @@ use crate::address::Address;
 use crate::identity::{
     DocumentContent, RecoveryKey, sign_document, sign_recovery_change, sign_rotation,
 };
+use crate::names::{NamesKey, NamesKeys, PLACEHOLDER};
 use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
 struct Person {
@@ -1194,7 +1195,9 @@ fn a_disputed_owner_keeps_the_owners_place_but_none_of_its_powers() {
         })
     };
     log.by(&owner, change(&RecoveryKey::generate(), log.time));
+    assert!(!log.state.names_key_due);
     log.by(&owner, change(&RecoveryKey::generate(), log.time));
+    assert!(log.state.names_key_due);
     assert_eq!(log.state.owner, owner.id());
     assert!(!log.state.acts_as_owner(&owner.id()));
     assert_eq!(
@@ -3440,7 +3443,6 @@ fn a_webhook_needs_manage_channels_and_send_in_its_channel() {
 
 #[test]
 fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
-    use crate::names::{self, PLACEHOLDER};
     let owner = Person::new();
     let bob = Person::new();
     let (key, id) = names::new_key(&owner.key);
@@ -3508,23 +3510,22 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
         (c.name.as_str(), c.channels[&channel].name.as_str()),
         (PLACEHOLDER, PLACEHOLDER)
     );
-    let shown = names::shown(c, Some(&key));
+    let shown = names::shown(c, &names::NamesKeys::of(c, [key]));
     assert_eq!(shown.name, "Friends");
     assert_eq!(shown.channels[&channel].name, "plans");
     assert_eq!(shown.channels[&channel].topic, "the trip");
     assert_eq!(shown.members[&bob.id()].nickname, "B");
     assert!(shown.roles.values().any(|r| r.name == "Mods"));
     // Another key, or none: placeholders, plain names still shown.
-    for other in [None, Some(&names::new_key(&owner.key).0)] {
-        let shown = names::shown(c, other);
+    for other in [None, Some(names::new_key(&owner.key).0)] {
+        let shown = names::shown(c, &names::NamesKeys::of(c, other));
         assert_eq!(shown.channels[&channel].name, PLACEHOLDER);
         assert!(shown.roles.values().any(|r| r.name == "Mods"));
     }
 }
 
 #[test]
-fn a_names_key_named_once_is_never_replaced() {
-    use crate::names;
+fn the_first_names_key_is_named_once() {
     let owner = Person::new();
     let mut log = Log::found(&owner);
     assert_eq!(log.state.names_key_id, None);
@@ -3532,6 +3533,324 @@ fn a_names_key_named_once_is_never_replaced() {
     log.by(&owner, names::naming(&first));
     log.by(&owner, names::naming(&second));
     assert_eq!(log.state.names_key_id, Some(first));
+    assert_eq!(log.state.names_key_newest, Some(first));
+}
+
+/// A log whose names are sealed, as an app writes it: the keys each person
+/// holds, and a new key with the first name after one is due.
+struct Named {
+    log: Log,
+    key: NamesKey,
+}
+
+impl Named {
+    fn found(owner: &Person) -> Self {
+        Self::on(Log::found(owner), owner)
+    }
+
+    fn on(mut log: Log, owner: &Person) -> Self {
+        let (key, id) = names::new_key(&owner.key);
+        log.by(owner, names::naming(&id));
+        Named { log, key }
+    }
+
+    fn keys(&self, given: NamesKey) -> NamesKeys {
+        NamesKeys::of(&self.log.state, [given])
+    }
+
+    /// `change` as `author`'s app signs it, under a new key where one is due
+    /// or `renew` asks for it.
+    fn signed(&mut self, author: &Person, mut change: PbChange, renew: bool) -> Signed {
+        let mut step = None;
+        if renew || self.log.state.names_key_due {
+            let held = self.keys(self.key);
+            let (key, next) = names::next_step(&author.key, &self.log.state, &held);
+            (self.key, step) = (key, Some(next));
+        }
+        names::seal_change(&mut change, &self.key, false);
+        let entry = self.log.next(&author.key, change);
+        match step {
+            Some(step) => with_step(author, &entry, step),
+            None => entry,
+        }
+    }
+
+    /// Takes `entry` as a server takes a new one.
+    fn take(&mut self, entry: Signed) {
+        self.log.state.check_new(&entry).unwrap();
+        check_lengths(&open_entry(&entry).unwrap().0, entry.body.len()).unwrap();
+        self.log.state.apply(&entry).unwrap();
+        self.log.entries.push(entry);
+    }
+
+    fn write(&mut self, author: &Person, change: PbChange) {
+        let entry = self.signed(author, change, false);
+        self.take(entry);
+    }
+
+    /// The channel names, as whoever was given `key` reads them.
+    fn read(&self, key: NamesKey) -> Vec<String> {
+        let shown = names::shown(&self.log.state, &self.keys(key));
+        shown.channels.into_values().map(|c| c.name).collect()
+    }
+}
+
+#[test]
+fn a_name_written_after_someone_went_opens_with_no_key_they_held() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let removed = sign_document(
+        &bob.key,
+        &DocumentContent {
+            recovery: bob.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![],
+            revoked: vec![SigningKey::generate().public()],
+            version: 2,
+        },
+    );
+    let new_key = SigningKey::generate();
+    let statement = sign_rotation(&bob.recovery, bob.id(), new_key.public(), 1000);
+    let revoke = PbChange::RevokeInvite(pb::RevokeInvite {
+        code_hash: invite_code_hash(b"link").to_vec(),
+    });
+    let update = PbChange::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(removed),
+    });
+    let gone = [
+        ("kicked", &owner.key, kick(&bob)),
+        ("banned", &owner.key, ban(&bob)),
+        ("left", &bob.key, PbChange::Leave(pb::Leave {})),
+        ("device removed", &bob.key, update),
+        (
+            "keys changed",
+            &new_key,
+            rotate(statement, bob.document_by(&new_key, 1)),
+        ),
+        ("link revoked", &owner.key, revoke),
+        ("banned from outside", &owner.key, ban(&Person::new())),
+    ];
+    for (how, author, change) in gone {
+        let mut n = Named::found(&owner);
+        n.log.admit(&owner, &bob);
+        n.log.by(&owner, invite(b"link", 0, 0));
+        n.write(&owner, channel("before", 0));
+        let theirs = n.key;
+        n.log.try_key(author, change).unwrap();
+        n.write(&owner, channel("after", 0));
+        assert_eq!(n.read(theirs), ["before", PLACEHOLDER], "{how}");
+        assert_eq!(n.read(n.key), ["before", "after"], "{how}");
+        // One new key serves every name until the next one goes.
+        let newest = n.key;
+        n.write(&owner, channel("later", 0));
+        assert_eq!(n.key, newest, "{how}");
+    }
+}
+
+#[test]
+fn whoever_is_banned_cannot_read_why() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut n = Named::found(&owner);
+    n.log.admit(&owner, &bob);
+    let theirs = n.key;
+    let entry = n.signed(&owner, ban_for(&bob, "spam"), true);
+    n.take(entry);
+    let reason = |key| names::shown(&n.log.state, &n.keys(key)).bans[&bob.id()].clone();
+    assert_eq!(
+        (reason(theirs).as_str(), reason(n.key).as_str()),
+        (PLACEHOLDER, "spam")
+    );
+    // They never held the key it named: the next name needs no other.
+    assert!(!n.log.state.names_key_due);
+}
+
+fn ban_for(member: &Person, reason: &str) -> PbChange {
+    PbChange::Ban(pb::Ban {
+        member: member.id().to_vec(),
+        reason: reason.into(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn the_newest_key_opens_every_name_before_it() {
+    let owner = Person::new();
+    let mut n = Named::found(&owner);
+    let mut given = Vec::new();
+    for name in ["one", "two", "three", "four"] {
+        let entry = n.signed(&owner, channel(name, 0), true);
+        n.take(entry);
+        given.push(n.key);
+    }
+    assert_eq!(n.read(n.key), ["one", "two", "three", "four"]);
+    assert_eq!(n.read(given[1]), ["one", "two", PLACEHOLDER, PLACEHOLDER]);
+    // Whoever was given each on its own keeps but the newest.
+    let keys = NamesKeys::of(&n.log.state, given);
+    assert_eq!(keys.roots(), [n.key]);
+    assert_eq!(keys.newest(&n.log.state), Some(n.key));
+
+    // A step whose older key doesn't open parts the names before it from
+    // those after; the next writer who holds both keys joins them again.
+    let (alone, mut step) = names::next_step(&owner.key, &n.log.state, &NamesKeys::default());
+    step.older.push(pb::OlderKey {
+        key_id: n.log.state.names_key_newest.unwrap().to_vec(),
+        sealed: vec![7; 112],
+    });
+    let entry = n.log.next(&owner.key, channel("five", 0));
+    n.take(with_step(&owner, &entry, step));
+    let mut keys = NamesKeys::of(&n.log.state, [alone]);
+    assert_eq!(keys.roots(), [alone]);
+    assert!(keys.learn(&n.log.state, n.key));
+    assert_eq!(keys.roots(), [alone, n.key]);
+    assert_eq!(keys.newest(&n.log.state), Some(alone));
+    let (joined, step) = names::next_step(&owner.key, &n.log.state, &keys);
+    let entry = n.log.next(&owner.key, channel("six", 0));
+    n.take(with_step(&owner, &entry, step));
+    let all = ["one", "two", "three", "four", "five", "six"];
+    assert_eq!(n.read(joined), all);
+    assert!(NamesKeys::of(&n.log.state, [joined]).holds(&alone));
+}
+
+/// `entry`, by `author`, signed again with `step` in it.
+fn with_step(author: &Person, entry: &Signed, step: pb::NamesKeyStep) -> Signed {
+    let mut entry = open_entry(entry).unwrap().0;
+    entry.names_key = Some(step);
+    let body = entry.encode_to_vec();
+    author.key.sign(Purpose::CommunityEntry, body)
+}
+
+#[test]
+fn a_names_key_that_breaks_its_rules_is_refused_when_made_and_passed_over_in_replay() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut n = Named::found(&owner);
+    n.log.admit(&owner, &bob);
+    let good = names::next_step(&owner.key, &n.log.state, &n.keys(n.key)).1;
+    let leave = PbChange::Leave(pb::Leave {});
+    let named = |key_id: Vec<u8>| pb::NamesKeyStep {
+        key_id,
+        ..good.clone()
+    };
+    let mut many = good.clone();
+    many.older = vec![good.older[0].clone(); names::MAX_OLDER + 1];
+    let mut short = good.clone();
+    short.older[0].key_id.pop();
+    let first = n.log.state.names_key_id.unwrap();
+    let again = names::key_id([9; 8], &n.key);
+    let cases = [
+        ("a short id", &owner, channel("a", 0), named(vec![1; 15])),
+        ("no id", &owner, channel("a", 0), named(vec![])),
+        ("too many older keys", &owner, channel("a", 0), many),
+        ("a short older id", &owner, channel("a", 0), short),
+        (
+            "the key there is",
+            &owner,
+            channel("a", 0),
+            named(first.into()),
+        ),
+        (
+            "it by a new id",
+            &owner,
+            channel("a", 0),
+            named(again.into()),
+        ),
+        ("someone leaving", &bob, leave, good.clone()),
+    ];
+    for (what, author, change, step) in cases {
+        let plain = n.log.clone().next(&author.key, change);
+        let stepped = with_step(author, &plain, step);
+        n.log.state.check_new(&plain).unwrap();
+        assert!(n.log.state.check_new(&stepped).is_err(), "{what}");
+        let replayed = |entry: &Signed| {
+            let mut c = n.log.state.clone();
+            c.apply(entry).unwrap();
+            c.head_hash = [0; 32];
+            format!("{c:?}")
+        };
+        assert_eq!(replayed(&stepped), replayed(&plain), "{what}");
+    }
+    // By someone who wasn't a member before it, too.
+    let carol = Person::new();
+    n.log.by(&owner, invite(b"carol", 0, 0));
+    let entry = n.log.next(&carol.key, join(&carol, b"carol"));
+    let entry = with_step(&carol, &entry, good);
+    assert!(n.log.state.check_new(&entry).is_err());
+    n.log.state.apply(&entry).unwrap();
+    assert!(n.log.state.names_steps.is_empty());
+}
+
+/// A server restored from a backup is given back what releases that know no
+/// steps stored, a conversation's too.
+#[test]
+fn an_entry_whose_names_key_breaks_its_rules_is_still_given_back() {
+    let owner = Person::new();
+    for kind in [pb::SpaceKind::Community, pb::SpaceKind::Group] {
+        let mut n = Named::on(Log::found_kind(&owner, kind), &owner);
+        let entry = n.log.next(&owner.key, channel("a", 0));
+        let entry = with_step(&owner, &entry, pb::NamesKeyStep::default());
+        n.log.state.check_relayed(&entry, &owner.id()).unwrap();
+        assert!(n.log.state.check_new(&entry).is_err());
+    }
+}
+
+#[test]
+fn a_ban_reason_carried_from_a_lost_side_stays_readable_under_the_key_named_there() {
+    let (at_fork, [owner, bob, carol, _]) = community_kept_on_b();
+    let mut n = Named::on(at_fork, &owner);
+    let at_fork = n.log.clone();
+    let mut new = at_fork.clone();
+    let reports = vec![report(&at_fork, &owner, FAILOVER_AFTER_SECONDS)];
+    let head = at_fork.state.head_sequence;
+    new.by(&owner, failover("b.example", 7, head, reports));
+    // An invite revoked there: its link may hold the key used here.
+    let mut revoking = at_fork.clone();
+    let code_hash = revoking.state.invites.keys().next().unwrap().to_vec();
+    let revoke = PbChange::RevokeInvite(pb::RevokeInvite { code_hash });
+    revoking.by(&owner, revoke);
+    let mut with_revoked = new.clone();
+    assert!(!with_revoked.state.names_key_due);
+    let entries = after_fork(&revoking, &at_fork);
+    with_revoked.by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
+    assert!(with_revoked.state.names_key_due);
+
+    let entry = n.signed(&owner, ban_for(&carol, "spam"), true);
+    n.take(entry);
+    let entries = after_fork(&n.log, &at_fork);
+    new.by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
+    let c = &new.state;
+    // That key opens what it sealed there, and seals nothing written here.
+    assert_eq!(c.names_key_newest, at_fork.state.names_key_newest);
+    assert!(c.names_key_due);
+    let shown = names::shown(c, &NamesKeys::of(c, [n.key]));
+    assert_eq!(shown.bans[&carol.id()], "spam");
+}
+
+/// Opening the newest of 10,000 keys, and each one before it.
+#[test]
+#[ignore = "a measurement: run it with --release --nocapture"]
+fn measure_10_000_names_keys() {
+    let owner = Person::new();
+    let mut n = Named::found(&owner);
+    let mut held = n.keys(n.key);
+    for _ in 0..10_000 {
+        let (key, step) = names::next_step(&owner.key, &n.log.state, &held);
+        assert!(n.log.state.take_step(&owner.id(), &step, 1000));
+        held.learn(&n.log.state, key);
+        n.key = key;
+    }
+    let started = std::time::Instant::now();
+    let keys = n.keys(n.key);
+    println!(
+        "opened to {:?} in {:?}",
+        keys.roots().len(),
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    let copy = n.log.state.clone();
+    println!(
+        "copied {} in {:?}",
+        copy.names_steps.len(),
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -4396,6 +4715,112 @@ fn a_channel_one_cannot_see_may_be_closed_further_and_its_readers_roles_changed(
     }
 }
 
+/// Raw fields put after an entry's own, as their bytes on the wire.
+fn with_fields(entry: &CommunityEntry, author: &SigningKey, fields: &[u8]) -> Signed {
+    let mut body = entry.encode_to_vec();
+    body.extend_from_slice(fields);
+    author.sign(Purpose::CommunityEntry, body)
+}
+
+fn field(number: u32, wire: WireType, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_key(number, wire, &mut out);
+    if wire == WireType::LengthDelimited {
+        encode_varint(value.len() as u64, &mut out);
+    }
+    out.extend_from_slice(value);
+    if wire == WireType::StartGroup {
+        encode_key(number, WireType::EndGroup, &mut out);
+    }
+    out
+}
+
+/// Releases from before a field skip whatever it holds.
+#[test]
+fn a_later_field_that_does_not_decode_counts_as_absent_in_replay_and_is_refused_when_made() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let named = PbChange::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    let settings = pb::SetCommunity {
+        retention_days: Some(7),
+        ..Default::default()
+    };
+    let nicknamed = open_entry(&log.next(&bob.key, named)).unwrap().0;
+    let set = PbChange::SetCommunity(settings.clone());
+    let set = open_entry(&log.next(&owner.key, set)).unwrap().0;
+    let within = |fields: &[u8]| field(11, WireType::LengthDelimited, fields);
+
+    let mut group = field(5, WireType::Varint, &[1]);
+    group.extend(field(6, WireType::StartGroup, &[]));
+    let mut cases: Vec<(&str, Signed, Signed)> = Vec::new();
+    let mut add = |what, entry: &CommunityEntry, author, bad: &dyn Fn(u32) -> Vec<u8>, number| {
+        let known = with_fields(entry, author, &bad(number));
+        let skipped = with_fields(entry, author, &bad(1000));
+        cases.push((what, known, skipped));
+    };
+    let own: [(&str, WireType, &[u8]); 6] = [
+        ("a number", WireType::Varint, &[7]),
+        ("8 bytes", WireType::SixtyFourBit, &[1; 8]),
+        ("4 bytes", WireType::ThirtyTwoBit, &[1; 4]),
+        ("a group", WireType::StartGroup, &group),
+        ("no message", WireType::LengthDelimited, &[0xff; 5]),
+        ("a wrong type inside", WireType::LengthDelimited, &[0x08, 1]),
+    ];
+    for (what, wire, value) in own {
+        add(what, &nicknamed, &bob.key, &|n| field(n, wire, value), 90);
+    }
+    let inner: [(&str, WireType, &[u8]); 3] = [
+        ("a timer of bytes", WireType::LengthDelimited, &[1, 2]),
+        ("a timer of 4 bytes", WireType::ThirtyTwoBit, &[1; 4]),
+        ("a timer that is a group", WireType::StartGroup, &group),
+    ];
+    for (what, wire, value) in inner {
+        let timer = |n| within(&field(n, wire, value));
+        add(what, &set, &owner.key, &timer, 24);
+    }
+    for (what, known, skipped) in cases {
+        let refused = Err(EntryError::Malformed);
+        assert_eq!(log.state.check_new(&known), refused, "{what}");
+        assert_eq!(log.state.check_new(&skipped), Ok(()), "{what}");
+        let mut states = [known, skipped].map(|entry| {
+            let mut entries = log.entries.clone();
+            entries.push(entry);
+            Community::replay(&entries).expect(what)
+        });
+        states[1].head_hash = states[0].head_hash;
+        let [read, before] = states;
+        assert_eq!(format!("{read:?}"), format!("{before:?}"), "{what}");
+        assert_eq!(read.head_sequence, log.state.head_sequence + 1);
+    }
+
+    // One field that decodes counts beside another that doesn't.
+    let mut keyed = set;
+    let held = NamesKeys::default();
+    keyed.names_key = Some(names::next_step(&owner.key, &log.state, &held).1);
+    let timer = within(&field(24, WireType::LengthDelimited, &[1]));
+    let entry = open_entry(&with_fields(&keyed, &owner.key, &timer))
+        .unwrap()
+        .0;
+    assert_eq!(entry, keyed);
+
+    // What no release can read stays refused by all.
+    let mut other_end = field(90, WireType::StartGroup, &[]);
+    other_end.truncate(2);
+    encode_key(91, WireType::EndGroup, &mut other_end);
+    let mut cut = field(90, WireType::LengthDelimited, &[1; 9]);
+    cut.pop();
+    for broken in [other_end, cut, vec![0xff; 3]] {
+        let entry = with_fields(&nicknamed, &bob.key, &broken);
+        let refused = log.state.clone().apply(&entry);
+        assert_eq!(refused.unwrap_err(), EntryError::Malformed);
+    }
+}
+
 /// Mallory manages channels and roles and can't see `plans`: whoever left
 /// keeps the overwrites that name them, and has them again on coming back.
 #[test]
@@ -4732,101 +5157,5 @@ fn measure_hidden_channels_with_10_000_members() {
             slowest = slowest.max(begun.elapsed());
         }
         println!("{what}: {slowest:?} at most, {result:?}");
-    }
-}
-
-/// Raw fields put after an entry's own, as their bytes on the wire.
-fn with_fields(entry: &CommunityEntry, author: &SigningKey, fields: &[u8]) -> Signed {
-    let mut body = entry.encode_to_vec();
-    body.extend_from_slice(fields);
-    author.sign(Purpose::CommunityEntry, body)
-}
-
-fn field(number: u32, wire: WireType, value: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_key(number, wire, &mut out);
-    if wire == WireType::LengthDelimited {
-        encode_varint(value.len() as u64, &mut out);
-    }
-    out.extend_from_slice(value);
-    if wire == WireType::StartGroup {
-        encode_key(number, WireType::EndGroup, &mut out);
-    }
-    out
-}
-
-/// Releases from before a field skip whatever it holds.
-#[test]
-fn a_later_field_that_does_not_decode_counts_as_absent_in_replay_and_is_refused_when_made() {
-    let (owner, bob) = (Person::new(), Person::new());
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &bob);
-    let named = PbChange::SetNickname(pb::SetNickname {
-        member: bob.id().to_vec(),
-        nickname: "Bobby".into(),
-        ..Default::default()
-    });
-    let settings = pb::SetCommunity {
-        retention_days: Some(7),
-        ..Default::default()
-    };
-    let nicknamed = open_entry(&log.next(&bob.key, named)).unwrap().0;
-    let set = PbChange::SetCommunity(settings.clone());
-    let set = open_entry(&log.next(&owner.key, set)).unwrap().0;
-    let within = |fields: &[u8]| field(11, WireType::LengthDelimited, fields);
-
-    let mut group = field(5, WireType::Varint, &[1]);
-    group.extend(field(6, WireType::StartGroup, &[]));
-    let mut cases: Vec<(&str, Signed, Signed)> = Vec::new();
-    let mut add = |what, entry: &CommunityEntry, author, bad: &dyn Fn(u32) -> Vec<u8>, number| {
-        let known = with_fields(entry, author, &bad(number));
-        let skipped = with_fields(entry, author, &bad(1000));
-        cases.push((what, known, skipped));
-    };
-    let own: [(&str, WireType, &[u8]); 6] = [
-        ("a number", WireType::Varint, &[7]),
-        ("8 bytes", WireType::SixtyFourBit, &[1; 8]),
-        ("4 bytes", WireType::ThirtyTwoBit, &[1; 4]),
-        ("a group", WireType::StartGroup, &group),
-        ("no message", WireType::LengthDelimited, &[0xff; 5]),
-        ("a wrong type inside", WireType::LengthDelimited, &[0x08, 1]),
-    ];
-    for (what, wire, value) in own {
-        add(what, &nicknamed, &bob.key, &|n| field(n, wire, value), 90);
-    }
-    let inner: [(&str, WireType, &[u8]); 3] = [
-        ("a timer of bytes", WireType::LengthDelimited, &[1, 2]),
-        ("a timer of 4 bytes", WireType::ThirtyTwoBit, &[1; 4]),
-        ("a timer that is a group", WireType::StartGroup, &group),
-    ];
-    for (what, wire, value) in inner {
-        let timer = |n| within(&field(n, wire, value));
-        add(what, &set, &owner.key, &timer, 24);
-    }
-    for (what, known, skipped) in cases {
-        let refused = Err(EntryError::Malformed);
-        assert_eq!(log.state.check_new(&known), refused, "{what}");
-        assert_eq!(log.state.check_new(&skipped), Ok(()), "{what}");
-        let mut states = [known, skipped].map(|entry| {
-            let mut entries = log.entries.clone();
-            entries.push(entry);
-            Community::replay(&entries).expect(what)
-        });
-        states[1].head_hash = states[0].head_hash;
-        let [read, before] = states;
-        assert_eq!(format!("{read:?}"), format!("{before:?}"), "{what}");
-        assert_eq!(read.head_sequence, log.state.head_sequence + 1);
-    }
-
-    // What no release can read stays refused by all.
-    let mut other_end = field(90, WireType::StartGroup, &[]);
-    other_end.truncate(2);
-    encode_key(91, WireType::EndGroup, &mut other_end);
-    let mut cut = field(90, WireType::LengthDelimited, &[1; 9]);
-    cut.pop();
-    for broken in [other_end, cut, vec![0xff; 3]] {
-        let entry = with_fields(&nicknamed, &bob.key, &broken);
-        let refused = log.state.clone().apply(&entry);
-        assert_eq!(refused.unwrap_err(), EntryError::Malformed);
     }
 }

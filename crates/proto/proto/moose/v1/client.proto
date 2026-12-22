@@ -62,9 +62,10 @@ message ClientState {
   // `deletions` is whole. Unset in a state an app before 0.9 saved, which
   // forgot it as it restored one: every deletion is asked for once more.
   bool deletions_whole = 62;
-  // The id of the newest names key this device told others or heard from
-  // them, 16 bytes; empty: none since the log's first.
-  bytes names_key_told = 63;
+  // The ids of the names keys this device told others or heard from them,
+  // 16 bytes each, of those no other key it holds opens; the log's first is
+  // never among them.
+  repeated bytes names_key_told = 63;
   // The log sequence after which this device judges by the rules for new
   // entries what a live entry opens; 0: not set yet.
   uint64 judges_from = 64;
