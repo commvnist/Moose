@@ -20,6 +20,8 @@ by hand.
   is used or run unless the release key signed it, and an older version than
   has run there is refused. A message says what was wrong and what to do,
   and the server runs on as it was.
+- The desktop app runs on Electron 45.8.2, with the latest fixes to the
+  Chromium inside it.
 
 ### Changed
 
