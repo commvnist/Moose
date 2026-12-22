@@ -157,6 +157,11 @@ function allCount({ index, me }: Listing): boolean {
   return !!index && !!me && me.devices.length > 0 && index.document >= me.version && me.devices.every((d) => index.apps[d]);
 }
 
+/// Whether an app up to 0.9.x may have left `item` out as it changed the
+/// account's keys: it seals the index again as it was, but makes the identity
+/// anew, without a counter, and leaves out member keys where there are none.
+const leftByOldApp = (listing: Listing, item: string) => item === "members" && listing.counts.get("identity") === 0 && !allCount(listing);
+
 /// The items `listing` lacks or has an older copy of, by the index and by
 /// what this device, or the one that linked it, saw. `index` stands for them
 /// all: a counter is only ever written where there is one.
@@ -166,7 +171,7 @@ export function olderIn(listing: Listing): string[] {
   const sure = allCount(listing) || (index?.n ?? 0) < since.n;
   return [...new Set([...Object.keys(index?.items ?? {}), ...Object.keys(since.items)])].filter((item) => {
     const n = counts.get(item);
-    return n === undefined || (sure && n < knownOf(listing, item));
+    return n === undefined ? !leftByOldApp(listing, item) : sure && n < knownOf(listing, item);
   });
 }
 
@@ -176,7 +181,7 @@ export function lostFrom(listing: Listing, holds: (item: string) => boolean): st
   const { index, counts, since } = listing;
   return [...new Set([...Object.keys(index?.items ?? {}), ...Object.keys(since.items)])].filter((item) => {
     const [n, known] = [counts.get(item), knownOf(listing, item)];
-    if (n !== undefined && (n === 0 || n >= known)) return false;
+    if (n === undefined ? leftByOldApp(listing, item) : n === 0 || n >= known) return false;
     return !holds(item) || (since.items[item] ?? 0) < known;
   });
 }
@@ -326,7 +331,7 @@ export class VaultSync<Item extends string> {
       const n = text === null ? 0 : counterOf(text);
       const known = knownOf(listing, item);
       const behind = current ? n > 0 && n < known : known > 0;
-      if (behind && (!current || allCount(listing))) {
+      if (behind && (current ? allCount(listing) : !leftByOldApp(listing, item))) {
         older = true;
         newest = (listing.since.items[item] ?? 0) >= known;
       } else if (n > 0) newest = true;

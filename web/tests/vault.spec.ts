@@ -321,6 +321,37 @@ test("a home that gives an older list and takes no newer one is told of", async 
   expect(one.ids("blocked")).toEqual(["mallory", "trudy"]);
 });
 
+test("keys changed by an earlier app, which leaves out member keys where there are none, warn no one", async () => {
+  const { home, one } = await settled();
+  home.join("old");
+  await one.read();
+  const listed = home.index().items.members;
+  expect(listed).toBeGreaterThan(0);
+  const all = home.copy();
+  // Every other device is signed out, and the identity made anew.
+  home.devices = ["old"];
+  home.version += 1;
+  home.items.delete("members");
+  home.items.set("identity", { item: "identity", ciphertext: seal("identity", JSON.stringify({ identitySeed: SEED })), version: 1 });
+  expect(await missing(home)).toEqual([]);
+  // The one that changed them, updated, has no memory of this vault.
+  const updated = new Device(home, "old");
+  await updated.read();
+  await updated.quiet();
+  expect(updated.told).toEqual([]);
+  expect(await missing(home)).toEqual([]);
+  expect(home.index().apps).toEqual({ old: 1 });
+
+  // Where every device counts, neither the old identity nor its lack of a
+  // counter hides that member keys are missing.
+  home.items = all;
+  home.devices = ["one"];
+  home.items.delete("members");
+  home.items.set("identity", { item: "identity", ciphertext: seal("identity", JSON.stringify({ identitySeed: SEED })), version: 1 });
+  home.version = home.index().document;
+  expect(await missing(home)).toContain("members");
+});
+
 test("a list the home goes on giving as it was, though another device saved it since, is told of", async () => {
   const { home, one } = await settled();
   home.join("two");

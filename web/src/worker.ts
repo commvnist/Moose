@@ -7963,6 +7963,7 @@ async function syncOnce() {
     if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
     return ((await listed.json()) as { items: VaultItem[] }).items;
   });
+  if (saved?.token !== token) return;
   if (!listing) {
     // The session lapsed after 30 days unused (only signing in renews it),
     // or a key change on another device ended it.
@@ -9314,7 +9315,7 @@ async function finishKeyChange(
   change: NonNullable<typeof keyChange>,
   passkey: { credential: unknown; prfOutput: string; credentialId: string } | null,
 ) {
-  const run = Promise.all([syncing, vault.idle]).then(async () => {
+  const run = vault.idle.then(async () => {
     const s = saved;
     if (!s?.token || !s.vaultKey) throw new Problem("Sign in again on this device to change keys.");
     const { token, vaultKey: oldKey } = s;
