@@ -67,11 +67,14 @@ AGE_DIR="$DIR/.age"
 AGE="$AGE_DIR/age"
 AGE_KEYGEN="$AGE_DIR/age-keygen"
 AGE_FILE=moose-age.tar.gz
+# There once the owner confirmed a key for backups: when it was made and its
+# id, then its public half, which encrypts and can't open.
+RECIPIENT="$DIR/backup-recipient"
 # Keys, the settings a backup holds, and how the terminal was before a key was
 # typed. No key is ever in a file, an argument or the environment: a name that
 # came from the environment would go on to each program, so it's unset first.
-unset BACKUP_KEY SETTINGS TYPING
-BACKUP_KEY="" SETTINGS="" TYPING=""
+unset BACKUP_KEY SETTINGS TYPING PROBE
+BACKUP_KEY="" SETTINGS="" TYPING="" PROBE=""
 KEY_FILE=""
 NEXT="$DIR/next"
 GOOD="$DIR/good"
@@ -1044,6 +1047,51 @@ say_key() { # say_key <file whose first line has the date and id>
 # second line says "release" if it is a signed one's.
 backup_image() { sed -n 1p "$DIR/backups/$1/image" 2>/dev/null || :; }
 
+# ---- Encrypting backups ----
+
+# Whether backups are to be encrypted, also where what that takes is damaged.
+has_key() { [ -e "$RECIPIENT" ] || [ -L "$RECIPIENT" ]; }
+
+key_id() { printf '%s' "$1" | sha256sum | cut -c 1-8; } # key_id <public half>
+
+write_recipient() { # write_recipient <public half> <date the key was made>
+    (umask 077; printf '# %s %s\n%s\n' "$2" "$(key_id "$1")" "$1" > "$RECIPIENT.new") 2>> "$LOG" \
+        && sync "$RECIPIENT.new" && mv -f "$RECIPIENT.new" "$RECIPIENT" || fail "Couldn't write $RECIPIENT. $(last_line < "$LOG") $SAFE"
+}
+
+# Whether the public half is what its owner confirmed.
+is_whole_recipient() {
+    local half
+    half="$(sed -n '2s/^age1pq1[0-9a-z]*$/&/p' "$RECIPIENT" 2>/dev/null)" || return 1
+    [ -n "$half" ] && [ "$(cat "$RECIPIENT")" = "# $(sed -n '1s/^# \([0-9-]*\) .*/\1/p' "$RECIPIENT") $(key_id "$half")
+$half" ]
+}
+
+# Gets ready to encrypt. PROBE is a key of this run alone, which opens what
+# it encrypts too: with that it reads it back, as the owner's isn't here.
+start_encrypting() {
+    is_whole_recipient || fail "The public half of the backup key, $RECIPIENT, is damaged, so backups can't be encrypted and none is made. To make a new key: sudo $MOOSE backup-key new. $SAFE"
+    ensure_age
+    PROBE="$("$AGE_KEYGEN" 2>> "$LOG" | keys_in)"
+    PROBE_HALF="$(printf '%s\n' "$PROBE" | "$AGE_KEYGEN" -y 2>> "$LOG")" && [ -n "$PROBE" ] && [ -n "$PROBE_HALF" ] \
+        || fail "age couldn't make a key to check the backup with. $(last_line < "$LOG") $SAFE"
+}
+
+encrypted() { "$AGE" -R "$RECIPIENT" -r "$PROBE_HALF"; }
+
+# On a new machine, backups go on being encrypted with the key that opened
+# this one, which its owner has at hand.
+keep_key() { # keep_key <the backup's folder>
+    local said half
+    [ -n "$BACKUP_KEY" ] && is_encrypted "$1" && ! has_key || return 0
+    said="$(sed -n '1s/^\([0-9-]* [0-9a-f]*\)$/\1/p' "$1/key" 2>/dev/null)" || return 0
+    for half in $(printf '%s\n' "$BACKUP_KEY" | "$AGE_KEYGEN" -y 2>> "$LOG"); do
+        [ "$(key_id "$half")" = "${said#* }" ] || continue
+        write_recipient "$half" "${said% *}"
+        ok "Backups here are encrypted with the same key, $(say_key "$RECIPIENT")"
+    done
+}
+
 ensure_postgres() {
     local c i
     c="$(container postgres)"
@@ -1095,7 +1143,10 @@ list_files() { (cd "$1/files" && find . -type f -printf '%s %P\n' | LC_ALL=C sor
 # version ran, then reads the copy back. Sets BACKUP to its name. Fails,
 # with nothing changed, if any of it can't be done.
 take_backup() {
-    local part old_umask f need free
+    local part old_umask f need free encrypts
+    encrypts=""
+    # Never a readable one because something is wrong with the key.
+    if has_key; then encrypts=1; start_encrypting; fi
     BACKUP="$(date -u +%Y%m%dT%H%M%SZ)"
     part="$DIR/backups/$BACKUP.part"
     old_umask="$(umask)"
@@ -1103,7 +1154,12 @@ take_backup() {
     { mkdir -p "$DIR/backups" && chmod 700 "$DIR/backups" && mkdir "$part"; } 2>> "$LOG" \
         || fail "Couldn't make a folder for the backup in $DIR/backups. $(last_line < "$LOG") $SAFE"
     for f in $STATE; do
-        [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$part/$f" || fail "Couldn't copy $f into the backup. $SAFE"
+        if [ "$encrypts$f" = 1.env ]; then
+            encrypted < "$DIR/.env" > "$part/env.age" 2>> "$LOG" && opened "$part/env.age" "$PROBE" 2>> "$LOG" | cmp -s - "$DIR/.env" \
+                && sed -n '1s/^# //p' "$RECIPIENT" > "$part/key" || fail "Couldn't encrypt the settings into the backup. $(last_line < "$LOG") $SAFE"
+        elif [ -f "$DIR/$f" ]; then
+            cp -p "$DIR/$f" "$part/$f" || fail "Couldn't copy $f into the backup. $SAFE"
+        fi
     done
     ensure_postgres || fail "The database doesn't run, so it couldn't be backed up. $(why_not) $SAFE"
     need="$(query "SELECT pg_database_size('moose') / 1024")" \
@@ -1112,19 +1168,40 @@ take_backup() {
     # It must leave 1 GB free, for the database.
     [ "${free:-0}" -gt $((need + 1048576)) ] \
         || fail "The disk is nearly full: a backup needs up to $((need / 1024)) MB and must leave 1 GB free, and $DIR/backups has $((${free:-0} / 1024)) MB. Free some space, then run this again (older backups in $DIR/backups can go). $SAFE"
-    postgres pg_dump -U moose -d moose --format=custom > "$part/postgres.dump" 2>> "$LOG" \
-        || fail "Couldn't back up the database. $(last_line < "$LOG") $SAFE"
-    # Reads all of it, so a copy cut short or damaged is found now.
-    postgres pg_restore -f /dev/null < "$part/postgres.dump" 2>> "$LOG" \
-        || fail "The backup of the database can't be read back. $(last_line < "$LOG") $SAFE"
+    # What is read back is all of what is on the disk, so a copy cut short or
+    # damaged is found now. A pipe says only how its last part ended: .whole
+    # says that the first did well too.
+    if [ -n "$encrypts" ]; then
+        { postgres pg_dump -U moose -d moose --format=custom 2>> "$LOG" && : > "$part/.whole"; } | encrypted > "$part/postgres.dump.age" 2>> "$LOG" \
+            && [ -f "$part/.whole" ] && rm "$part/.whole" || fail "Couldn't back up the database. $(last_line < "$LOG") $SAFE"
+        { opened "$part/postgres.dump.age" "$PROBE" 2>> "$LOG" && : > "$part/.whole"; } | postgres pg_restore -f /dev/null 2>> "$LOG" \
+            && [ -f "$part/.whole" ] && rm "$part/.whole" || fail "The backup of the database can't be read back. $(last_line < "$LOG") $SAFE"
+        PROBE=""
+    else
+        postgres pg_dump -U moose -d moose --format=custom > "$part/postgres.dump" 2>> "$LOG" \
+            || fail "Couldn't back up the database. $(last_line < "$LOG") $SAFE"
+        postgres pg_restore -f /dev/null < "$part/postgres.dump" 2>> "$LOG" \
+            || fail "The backup of the database can't be read back. $(last_line < "$LOG") $SAFE"
+    fi
     copy_files "$part"
     keep_image "$part"
-    list_files "$part" > "$part/files.list" && (cd "$part" && sha256sum postgres.dump .env files.list > SHA256SUMS) || fail "Couldn't finish the backup. $SAFE"
+    list_files "$part" > "$part/files.list" && sum_up "$part" || fail "Couldn't finish the backup. $SAFE"
     # On the disk itself before anything is changed: only what's new here, as
     # flushing everything waits for other programs' writing too.
     find "$part" -type f -links 1 -exec sync {} + 2>> "$LOG" || fail "Couldn't write the backup to the disk. $(last_line < "$LOG") $SAFE"
     mv "$part" "$DIR/backups/$BACKUP"
     umask "$old_umask"
+}
+
+# Writes a backup's SHA256SUMS: of the encrypted files if they are there.
+sum_up() { # sum_up <the backup's folder>
+    (
+        cd "$1" || exit 1
+        set -- postgres.dump .env
+        [ ! -s postgres.dump.age ] || set -- postgres.dump.age env.age key
+        [ ! -f files.list ] || set -- "$@" files.list
+        sha256sum "$@" > SHA256SUMS.new && sync SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS
+    ) 2>> "$LOG"
 }
 
 # Notes in a backup the version that runs, if it ran well, so that going
@@ -2143,6 +2220,7 @@ restore_new() { # restore_new <folder>
     put_files_back "$1" || fail "Members' files couldn't be put back. $(last_line < "$LOG") $SAFE"
     # The server is this one now. Restoring again would drop what people
     # write from here on.
+    keep_key "$1"
     rm -f "${DIR:?}/.restoring"
     ok "Messages, accounts and files are in place"
     SAFE="What the backup held is in place on this machine. To go on from here: sudo sh $DIR/install.sh $domain"
@@ -2601,7 +2679,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log good .changing .restoring .held .newest-ran .loading .env.failed .env; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log good .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
