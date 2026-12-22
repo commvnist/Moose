@@ -2579,7 +2579,7 @@ function deletionEvent(
 ) {
   if (event.type === "deletionKept") {
     k.screen.notice =
-      "Your message goes from everyone's app as it connects, but the server keeps its copy, which it can't read: it couldn't tell that the message is yours.";
+      "Your message goes from everyone's app as it connects, but the server may keep its copy of it or of an edit, which it can't read: it couldn't tell that they are yours.";
     return;
   }
   if (event.type === "deletionRefused") {
@@ -2807,12 +2807,54 @@ function deleteMessage(where: string, k: Emptying, channel: number, id: number, 
     markQueued(where, k);
     return;
   }
-  const session = sessionIn(k);
-  if (m.deleting || !session) return;
+  if (m.deleting) return;
+  sendDeletion(where, k, channel, own, agreed);
+  deletingChannel.postMessage({ where, channel, id, ref: m.ref, agreed });
+}
+
+/// Has the engine at `where` delete this member's own message and its edits
+/// (`own`, as `withEdits` gives them).
+function sendDeletion(where: string, k: Emptying, channel: number, own: ChatMessage[], agreed: boolean) {
   const named = own.map((x) => ({ id: x.id, ref: x.ref! }));
   const signing = own.every((x) => x.known) ? "known" : agreed ? "agreed" : "";
-  session.delete_message(channel, JSON.stringify(named), m.thread ? JSON.stringify(m.thread) : "", signing, Date.now());
+  const thread = own[0].thread ? JSON.stringify(own[0].thread) : "";
+  sessionIn(k)?.delete_message(channel, JSON.stringify(named), thread, signing, Date.now());
   markQueued(where, k);
+}
+
+/// A message this member deletes in one tab, for the others: each has an
+/// engine of its own, and one that still sends an edit of it deletes it too,
+/// which takes the edit along.
+interface Deleting {
+  where: string;
+  channel: number;
+  id: number;
+  ref: string;
+  agreed: boolean;
+}
+const deletingChannel = new BroadcastChannel("moose-deletions");
+deletingChannel.onmessage = ({ data: { where, channel, id, ref, agreed } }: MessageEvent<Deleting>) => {
+  const k = placeKnown(where);
+  if (!k || !holds(editsIn(sessionIn(k)), where, editKey(where, channel, id), { text: "", ref })) return;
+  const own = withEdits(k, channel, id);
+  // Not shown here, where only its edit went on after a restart.
+  const alone = { id, ref } as ChatMessage;
+  sendDeletion(where, k, channel, own[0]?.ref === ref ? own : [alone], agreed);
+  sessionOf(where)?.flush();
+  push();
+};
+
+/// Tells the other tabs once more of the deletions waiting here of the
+/// messages that the edits under `keys`, which one of them now sends, are of.
+function tellDeleting(keys: string[]) {
+  for (const key of keys) {
+    const where = placeOfKey(key);
+    const k = placeKnown(where);
+    const waiting = JSON.parse((k && sessionIn(k)?.deletions_queued()) ?? "[]") as [number, number][];
+    const of = waiting.find(([channel, id]) => editKey(where, channel, id) === key);
+    const ref = k && of && withEdits(k, ...of)[0]?.ref;
+    if (ref) deletingChannel.postMessage({ where, channel: of[0], id: of[1], ref, agreed: false });
+  }
 }
 
 /// What a message carries beyond its text and files, leaving out what it
@@ -3778,6 +3820,7 @@ const editsChannel = new BroadcastChannel("moose-edits");
 editsChannel.onmessage = ({ data }: MessageEvent<{ tab: string; keys: string[] }>) => {
   forgetRefused(data.keys);
   watch(data.tab);
+  tellDeleting(data.keys);
 };
 
 /// The edit under `key` that this tab sends.

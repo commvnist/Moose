@@ -12184,6 +12184,192 @@ async fn a_text_deleted_after_its_app_closed_unanswered_is_not_stored_again() {
     }
 }
 
+/// How an edit stood when its app lost the connection: not sent yet, sent
+/// and lost on the way, or stored with the answer lost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cut {
+    Queued,
+    Lost,
+    Stored,
+}
+
+/// `peer`'s device as it was saved once it edited `text` to say `words`,
+/// the connection gone as `cut` says; `other` shows a stored edit.
+async fn edited_and_cut(
+    mut peer: Peer,
+    other: &mut Peer,
+    text: &Text,
+    words: &str,
+    cut: Cut,
+) -> Vec<u8> {
+    if cut == Cut::Queued {
+        peer.engine.disconnected();
+    }
+    let edit = pb::Content {
+        kind: Some(pb::content::Kind::Edit(pb::Edit {
+            target: text.id,
+            target_ref: text.reference.to_vec(),
+            body: words.into(),
+            ..Default::default()
+        })),
+    };
+    let now = peer.clock();
+    peer.engine.send_content(text.channel, edit, None, now);
+    if cut == Cut::Queued {
+        return away(peer).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (frames, events) = peer.engine.take();
+        peer.events.extend(events);
+        let sealed = peer.engine.take_sealed();
+        let mut gone = !sealed.is_empty();
+        for frame in frames {
+            let request = pb::ClientFrame::decode(frame.as_slice()).unwrap().request;
+            let ours = matches!(request, Some(Request::SendMessage(_)));
+            gone |= ours;
+            if !ours || cut == Cut::Stored {
+                let message = WsMessage::Binary(frame.into());
+                peer.socket.send(message).await.unwrap();
+            }
+        }
+        if gone {
+            // The answer isn't heard.
+            let state = peer.engine.snapshot();
+            if cut == Cut::Stored {
+                for (_, frame) in sealed {
+                    let url = format!("http://{}/v1/sealed", peer.addr);
+                    let post = reqwest::Client::new().post(url).body(frame);
+                    post.send().await.unwrap();
+                }
+                other.text(text.channel, words).await;
+            }
+            peer.socket.close(None).await.unwrap();
+            return state;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not sent in 20 s");
+        peer.step(deadline).await;
+    }
+}
+
+fn says(peer: &Peer, words: &str) -> bool {
+    let said = |e: &Event| matches!(e, Event::Message(m) if m.text == words);
+    peer.events.iter().any(said)
+}
+
+#[tokio::test]
+async fn deleting_a_message_takes_its_edit_on_its_way_with_it() {
+    for (sealed, cut) in [
+        (false, Cut::Queued),
+        (false, Cut::Lost),
+        (false, Cut::Stored),
+        (true, Cut::Queued),
+        (true, Cut::Lost),
+        (true, Cut::Stored),
+    ] {
+        let case = format!("{cut:?}, sealed: {sealed}");
+        let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+        bob_peer.engine.set_sealed_sending(sealed);
+        bob_peer.send(general, "before").await;
+        let left = rows(&server).await.len();
+        bob_peer
+            .engine
+            .send_text(general, "regretted", bob_peer.clock());
+        let text = alongside(&mut bob_peer, owner_peer.text(general, "regretted")).await;
+        bob_peer.text(general, "regretted").await;
+        let state = edited_and_cut(bob_peer, &mut owner_peer, &text, "worse", cut).await;
+
+        let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+        bob_peer.engine.set_sealed_sending(sealed);
+        let signing = if sealed {
+            Signing::Never
+        } else {
+            Signing::Known
+        };
+        let now = bob_peer.clock();
+        let named = [(text.id, text.reference)];
+        bob_peer
+            .engine
+            .delete_message(general, &named, None, signing, now);
+        assert!(bob_peer.engine.edits_queued().is_empty(), "{case}");
+        alongside(&mut bob_peer, owner_peer.until(|e| deletes(e, &text))).await;
+        alongside(&mut owner_peer, bob_peer.send(general, "after")).await;
+        assert!(!says(&owner_peer, "worse"), "{case}");
+        // The deletion and what was said after, but for the empty message
+        // that asks after a lost edit, which the deletion takes too.
+        assert_eq!(rows(&server).await.len(), left + 2, "{case}");
+        let kept = |e: &Event| matches!(e, Event::DeletionKept { .. });
+        assert!(!bob_peer.events.iter().any(kept), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_edit_waiting_as_its_message_is_deleted_elsewhere_is_not_sent() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let keys = keys_for(&alice, &phone_key, document);
+    let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
+    let others = alongside(&mut laptop, phone.ready(general));
+    alongside(&mut owner_peer, others).await;
+    for (n, (by_moderator, cut, older)) in [
+        (false, Cut::Queued, false),
+        (false, Cut::Lost, false),
+        (true, Cut::Queued, false),
+        (true, Cut::Lost, false),
+        // An app before 0.9 forgot what it had heard as it was opened.
+        (false, Cut::Queued, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = format!("{cut:?}, by a moderator: {by_moderator}, older: {older}");
+        let (said, words) = (format!("regretted {n}"), format!("worse {n}"));
+        laptop.engine.send_text(general, &said, laptop.clock());
+        let text = alongside(&mut laptop, phone.text(general, &said));
+        let text = alongside(&mut owner_peer, text).await;
+        alongside(&mut phone, laptop.text(general, &said)).await;
+        let mut state = edited_and_cut(laptop, &mut phone, &text, &words, cut).await;
+        if older {
+            let mut saved = pb::ClientState::decode(state.as_slice()).unwrap();
+            saved.deletions.clear();
+            saved.deletions_whole = false;
+            state = saved.encode_to_vec();
+        }
+        let now = phone.clock();
+        if by_moderator {
+            let deletion = Change::DeleteMessage(pb::DeleteMessage {
+                channel: general,
+                message_id: text.id.to_be_bytes().to_vec(),
+            });
+            assert!(owner_peer.engine.change(deletion, now));
+            let gone = Event::MessageDeleted {
+                channel: general,
+                id: text.id,
+            };
+            alongside(&mut phone, owner_peer.until(|e| *e == gone)).await;
+        } else {
+            let named = [(text.id, text.reference)];
+            phone
+                .engine
+                .delete_message(general, &named, None, Signing::Known, now);
+            alongside(&mut owner_peer, phone.until(|e| deletes(e, &text))).await;
+        }
+        laptop = opened_from(&server, &state, 0, Double::default()).await;
+        let after = async {
+            laptop.ready(general).await;
+            laptop.send(general, &format!("after {n}")).await;
+        };
+        alongside(&mut owner_peer, alongside(&mut phone, after)).await;
+        alongside(&mut laptop, phone.text(general, &format!("after {n}"))).await;
+        assert!(!says(&phone, &words), "{case}");
+        assert!(laptop.engine.edits_queued().is_empty(), "{case}");
+    }
+}
+
 /// Another tab gives the text back to send after the one that sent it
 /// closed unanswered.
 #[tokio::test]
@@ -12303,4 +12489,114 @@ async fn a_member_let_back_into_a_channel_reads_what_was_said_meanwhile() {
     admin.submit(entry).await.unwrap();
     let got = alongside(&mut owner_peer, bob_peer.text(plans, "without bob")).await;
     assert!(got.history);
+}
+
+/// Has `peer` edit `text` to say `words` and its post fail, so that it waits
+/// to be posted again; `stored`: the server had it all the same.
+async fn edited_and_unposted(peer: &mut Peer, text: &Text, words: &str, stored: bool) {
+    let edit = pb::Content {
+        kind: Some(pb::content::Kind::Edit(pb::Edit {
+            target: text.id,
+            target_ref: text.reference.to_vec(),
+            body: words.into(),
+            ..Default::default()
+        })),
+    };
+    let now = peer.clock();
+    peer.engine.send_content(text.channel, edit, None, now);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (frames, events) = peer.engine.take();
+        peer.events.extend(events);
+        peer.send_frames(frames).await;
+        if let Some((id, frame)) = peer.engine.take_sealed().pop() {
+            if stored {
+                let url = format!("http://{}/v1/sealed", peer.addr);
+                let post = reqwest::Client::new().post(url).body(frame);
+                post.send().await.unwrap();
+            }
+            let now = peer.clock();
+            return peer.engine.sealed_unposted(id, now);
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not sent in 20 s");
+        peer.step(deadline).await;
+    }
+}
+
+#[tokio::test]
+async fn an_edit_that_waits_to_be_posted_again_doesnt_go_once_its_message_is_deleted() {
+    for (elsewhere, stored) in [(false, false), (false, true), (true, false)] {
+        let case = format!("deleted elsewhere: {elsewhere}, stored: {stored}");
+        let (server, _owner, mut owner_peer, general) = set_up().await;
+        let alice = Person::new();
+        let mut laptop = Peer::of(&server, &alice, joining()).await;
+        alongside(&mut owner_peer, laptop.ready(general)).await;
+        let phone_key = SigningKey::generate();
+        let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+        let keys = keys_for(&alice, &phone_key, document);
+        let mut phone = Peer::connect(&server, keys, Intent::SignIn).await;
+        let others = alongside(&mut laptop, phone.ready(general));
+        alongside(&mut owner_peer, others).await;
+        laptop.engine.set_sealed_sending(true);
+        let now = laptop.clock();
+        laptop.engine.send_text(general, "regretted", now);
+        let text = alongside(&mut laptop, phone.text(general, "regretted"));
+        let text = alongside(&mut owner_peer, text).await;
+        alongside(&mut phone, laptop.text(general, "regretted")).await;
+        let left = rows(&server).await.len();
+
+        edited_and_unposted(&mut laptop, &text, "worse", stored).await;
+        let named = [(text.id, text.reference)];
+        let deleting = if elsewhere { &mut phone } else { &mut laptop };
+        let now = deleting.clock();
+        let signing = if elsewhere {
+            Signing::Known
+        } else {
+            Signing::Never
+        };
+        deleting
+            .engine
+            .delete_message(general, &named, None, signing, now);
+        let gone = alongside(&mut laptop, owner_peer.until(|e| deletes(e, &text)));
+        alongside(&mut phone, gone).await;
+        let after = alongside(&mut owner_peer, laptop.send(general, "after"));
+        alongside(&mut phone, after).await;
+        // Past the time at which it would have been posted again.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let last = alongside(&mut owner_peer, laptop.send(general, "last"));
+        alongside(&mut phone, last).await;
+        if !stored {
+            assert!(!says(&phone, "worse"), "{case}");
+        }
+        // The deletion, "after" and "last".
+        assert_eq!(rows(&server).await.len(), left - 1 + 3, "{case}");
+        let kept = |e: &Event| matches!(e, Event::DeletionKept { .. });
+        assert_eq!(laptop.events.iter().any(kept), elsewhere, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_that_asks_first_gives_back_the_edit_it_kept_from_going() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let now = bob_peer.clock();
+    bob_peer.engine.send_text(general, "kept", now);
+    let text = alongside(&mut bob_peer, owner_peer.text(general, "kept")).await;
+    bob_peer.text(general, "kept").await;
+    let state = edited_and_cut(bob_peer, &mut owner_peer, &text, "better", Cut::Queued).await;
+    // Deleted offline, and the app closed before it could ask.
+    let mut away = Engine::restore(&state, DOMAIN).unwrap();
+    away.delete_message(
+        general,
+        &[(text.id, text.reference)],
+        None,
+        Signing::Never,
+        now,
+    );
+    let mut bob_peer = opened_from(&server, &away.snapshot(), 0, Double::default()).await;
+    bob_peer.engine.set_sealed_sending(false);
+    let asks = |e: &Event| matches!(e, Event::DeletionRefused { ask: true, .. });
+    alongside(&mut owner_peer, bob_peer.until(asks)).await;
+    let back =
+        |e: &Event| matches!(e, Event::EditRefused { edit, .. } if edit.edit.body == "better");
+    assert!(bob_peer.events.iter().any(back));
 }

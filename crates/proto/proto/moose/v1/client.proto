@@ -59,6 +59,9 @@ message ClientState {
   // have missed any.
   repeated HeardDeletions deletions = 60;
   bool deletions_kept = 61;
+  // `deletions` is whole. Unset in a state an app before 0.9 saved, which
+  // forgot it as it restored one: every deletion is asked for once more.
+  bool deletions_whole = 62;
 }
 
 message HeardDeletions {
@@ -241,6 +244,9 @@ message QueuedText {
   // Who a deletion may tell the server its messages are from: nobody (0),
   // the server when there is no way round it (1), or it knows (2).
   uint32 signing = 61;
+  // The newest edit of the message a deletion deletes that wasn't known to
+  // be stored as it was queued: told of should the deletion not go through.
+  Edit edit = 62;
 }
 
 message QueuedDeletion {

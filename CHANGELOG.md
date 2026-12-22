@@ -30,6 +30,19 @@ doesn't exist.
   was written and why, also after a restart, to save again or cancel. The
   same goes for one still waiting as its tab closes while another is open,
   or as your account gets new keys.
+- **A deleted message's edits are deleted with it.** An edit still waiting
+  to be sent went out although its message had been deleted meanwhile, here,
+  in another tab, on another device or by a moderator, so others received
+  its words and the server kept it, sealed. It is no longer sent, and one
+  already on its way is deleted with the message; where the app can't be
+  sure of that, it says that the server may keep a copy. If the message
+  can't be deleted, you get the words of its edit back.
+- **A device hears of every deletion made while it was closed** that it has
+  the keys to read. After a restart it could miss some, and went on showing
+  those messages. The first start of this version asks for all of them again,
+  so those missed before go too; in a channel with ten thousand deletions
+  that takes some seconds. In a channel whose earlier messages you can't
+  read, each start asks for about a thousand of them again.
 
 ## [0.8.1] - 2026-12-21
 

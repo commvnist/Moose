@@ -8,6 +8,8 @@ interface Text {
   channel: number;
   /// The message it edits, where it is an edit.
   edits?: { target: number; targetRef: string };
+  /// The message it deletes, where it is a deletion.
+  deletes?: number;
 }
 
 /// What one engine takes of a frame. A test sends a list of these down a
@@ -54,14 +56,20 @@ class Engine {
   }
   queued() {
     return JSON.stringify(
-      this.texts.filter((t) => !t.edits).map((t) => ({ ...t, queuedAt: 1, thread: null, title: "", attachments: [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
+      this.texts.filter((t) => !t.edits && !t.deletes).map((t) => ({ ...t, queuedAt: 1, thread: null, title: "", attachments: [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
     );
   }
   former() {
     return "{}";
   }
   deletions_queued() {
-    return "[]";
+    return JSON.stringify(this.texts.flatMap((t) => (t.deletes ? [[t.channel, t.deletes]] : [])));
+  }
+  /// The edits of it that wait go with it.
+  delete_message(channel: number, named: string) {
+    const [{ id, ref }] = JSON.parse(named);
+    this.texts = this.texts.filter((t) => t.edits?.targetRef !== ref);
+    this.texts.push({ ref: `gone ${ref}`, sendId: b64(crypto.getRandomValues(new Uint8Array(16))), text: `delete ${id}`, channel, deletes: id });
   }
   edits_queued() {
     return JSON.stringify(this.texts.flatMap(({ channel, text, edits }) => (edits ? [{ channel, text, ...edits, emoji: [], previews: [] }] : [])));

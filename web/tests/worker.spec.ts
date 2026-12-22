@@ -578,6 +578,23 @@ test("an edit still on its way as its tab closes is there to save again in anoth
   expect(await keptEdits(next)).toEqual([`${ROOM}\u00001\u0000edit 2`]);
 });
 
+test("a message deleted in one tab takes along its edit that waits in another", async ({ context }) => {
+  await device(context);
+  const mine = [1, 2].map((id) => message(id, `was ${id}`, { sender: "me" }));
+  const [one, two] = [await tab(context), await tab(context)];
+  for (const each of [one, two]) await says(each, HOME, { space: "7", events: mine });
+  // Edited before the other tab deletes it, and after.
+  await ask(one, { op: "edit", channel: 1, target: 1, targetRef: "r1", text: "better 1" });
+  await expect.poll(() => keptEdits(two)).toHaveLength(1);
+  // Past the word of it that the other tab answers with its deletions.
+  await two.page.waitForTimeout(300);
+  await ask(two, { op: "deleteMessage", channel: 1, id: 1 });
+  await ask(two, { op: "deleteMessage", channel: 1, id: 2 });
+  await ask(one, { op: "edit", channel: 1, target: 2, targetRef: "r2", text: "better 2" });
+  await expect.poll(() => sends(one)).toEqual(["delete 1", "delete 2"]);
+  expect(await sends(two)).toEqual(["delete 1", "delete 2"]);
+});
+
 test("an edit goes on from an engine that has it, and one no engine has after a key change is there to copy", async ({ context }) => {
   await device(context);
   const one = await tab(context);

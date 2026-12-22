@@ -202,6 +202,9 @@ impl Engine {
         let Some((pending, request)) = self.requests.remove(&id) else {
             return;
         };
+        if self.taken_back_since(&pending) {
+            return self.pump();
+        }
         let key = match &request {
             Request::SendMessage(m) => m.send_id.clone(),
             _ => Vec::new(),
