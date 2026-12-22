@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "moose-bot"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "moose-client"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "moose-core",
  "moose-proto",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "moose-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "argon2 0.5.3",
  "chacha20poly1305",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "moose-proto"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "prost",
  "prost-build",
@@ -2812,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "moose-server"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "axum",
@@ -2849,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "moose-wasm"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "base64 0.22.1",
  "js-sys",

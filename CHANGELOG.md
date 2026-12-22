@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-22
+
 ### Fixed
 
 - **After a server was started over, an old account no longer stands in the
@@ -2113,6 +2115,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.9.1]: https://github.com/commvnist/Moose/releases/tag/v0.9.1
 [0.9.0]: https://github.com/commvnist/Moose/releases/tag/v0.9.0
 [0.8.1]: https://github.com/commvnist/Moose/releases/tag/v0.8.1
 [0.8.0]: https://github.com/commvnist/Moose/releases/tag/v0.8.0
