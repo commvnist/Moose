@@ -145,6 +145,7 @@ impl Engine {
                 after,
                 from_start: false,
                 limit: ENTRIES_PAGE,
+                reads_take_over: true,
             }),
         );
     }

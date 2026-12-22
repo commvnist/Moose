@@ -522,6 +522,7 @@ function Overview({
   const changed = name.trim() !== community.name;
   const form = useId();
   const manages = can(community.permissions, P.manageServer);
+  const offered = community.members.find((m) => m.id === community.offeredTo);
   return (
     <>
       {manages ? (
@@ -547,15 +548,24 @@ function Overview({
         </>
       )}
       {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} waits={screen.moveWaits} />}
-      {onLeave && (
-        <div className="apart">
+      <div className="apart">
+        {onLeave ? (
           <Setting name="Leave community" about="The messages your devices kept of it are deleted.">
             <button type="button" className="danger" aria-label={`Leave ${community.name}`} onClick={onLeave}>
               Leave
             </button>
           </Setting>
-        </div>
-      )}
+        ) : (
+          <Setting
+            name="Leave community"
+            about={
+              offered
+                ? `You can leave once ${offered.nickname || offered.name} has taken it over from you.`
+                : "You own it. To leave, first hand it over to someone: choose them in the member list."
+            }
+          />
+        )}
+      </div>
     </>
   );
 }
@@ -1452,6 +1462,91 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
 
 // -- Members ------------------------------------------------------------------
 
+/// The owner offers the community to `member`: whom, that only they could
+/// give it back, and the recovery key that signs the offer.
+function HandOverDialog({
+  client,
+  screen,
+  community,
+  member,
+  onClose,
+}: {
+  client: Client;
+  screen: Screen;
+  community: Community;
+  member: Member;
+  onClose: () => void;
+}) {
+  const [recovery, setRecovery] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const me = screen.view?.me;
+  const name = member.nickname || member.name;
+  const alone = community.channels.filter((c) => c.viewers?.length === 1 && c.viewers[0] === me);
+  const names = alone.map((c) => `${c.kind === "text" ? "#" : ""}${c.name}`).join(", ");
+  const holds = screen.recovery != null;
+  const plain = !community.members.find((m) => m.id === me)?.roles.length;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await client.request({ op: "offerCommunity", member: member.id, recovery: holds ? "" : recovery });
+      onClose();
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog title={`Hand over ${community.name} to ${name}?`} onClose={onClose} start="dialog">
+      <form className="stack" onSubmit={submit}>
+        <p>
+          {name} becomes its owner once they accept. Until then you can take the offer back; after that, only {name}{" "}
+          can give it back to you.
+        </p>
+        <p>
+          {plain
+            ? "You stay a member. You have no roles, so you can then do and see only what every member can: give yourself a role first to keep more."
+            : "You stay a member, with the roles you have."}
+        </p>
+        {names && (
+          <p>
+            Only you can see {names}. Give {name} access first, or they can't read what was written there.
+          </p>
+        )}
+        <p className="muted">
+          Members whose app is older than version 0.9 can't follow the community from then on until they update it.
+        </p>
+        {holds ? (
+          <p className="muted">This device still has your recovery key, which signs the offer, so you don't need to enter it.</p>
+        ) : (
+          <label>
+            <span>Your recovery key</span>
+            <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
+            <small className="muted">It signs the offer, so that nobody who only got into your account can give the community away.</small>
+          </label>
+        )}
+        {error && <Notice kind="error">{error}</Notice>}
+        <FormEnd action="Hand over" busy={busy && "Handing over…"} disabled={!holds && !recovery.trim()} onCancel={onClose} />
+      </form>
+    </Dialog>
+  );
+}
+
+/// Asks whoever the owner offers the community to whether they take it.
+export async function takeOver(client: Client, community: Community, owner: Member) {
+  const name = owner.nickname || owner.name;
+  const yes = await ask({
+    title: `Take over ${community.name} from ${name}?`,
+    about: `You become its owner in place of ${name}, and can do everything here. You can leave only after handing it over to someone else. While you're away for a week, sending in private channels pauses unless two moderators were here. Members whose app is older than version 0.9 can't follow the community from then on until they update it.`,
+    act: "Take over",
+  });
+  if (yes) void act(client, { kind: "takeOver", member: owner.id });
+}
+
 export function MemberCard({
   client,
   screen,
@@ -1482,9 +1577,11 @@ export function MemberCard({
   const me = screen.view?.me;
   const self = member.id === me;
   const [nickname, setNickname] = useState(member.nickname);
-  const [open, setOpen] = useState<"timeout" | null>(null);
+  const [open, setOpen] = useState<"timeout" | "handOver" | null>(null);
   const now = Math.floor(Date.now() / 1000);
   const timedOut = member.timeoutUntil > now;
+  const owns = community.members.some((m) => m.id === me && m.owner);
+  const offered = community.offeredTo === member.id;
   const assignable = community.roles.filter((r) => !r.everyone);
   const mayNick = self ? can(p, P.changeNickname) : can(p, P.manageNicknames);
   const [held, setHeld] = useLocal(member.roles, screen.failures);
@@ -1604,6 +1701,29 @@ export function MemberCard({
               </Setting>
             )}
             {open === "timeout" && <TimeoutDialog client={client} member={member} name={name} onClose={() => setOpen(null)} />}
+          </section>
+        )}
+        {owns && me && !self && !member.bot && (offered || !timedOut) && (
+          <section className="stack" aria-labelledby="ownership-title">
+            <h3 id="ownership-title" className="dialog-section">
+              Ownership
+            </h3>
+            {offered ? (
+              <Setting name="Offered to them" about={`${name} becomes the owner once they accept.`}>
+                <button type="button" onClick={() => void act(client, { kind: "withdrawOffer" })}>
+                  Take back
+                </button>
+              </Setting>
+            ) : (
+              <Setting name="Make them the owner" about="In your place, once they accept.">
+                <button type="button" onClick={() => setOpen("handOver")}>
+                  Hand over…
+                </button>
+              </Setting>
+            )}
+            {open === "handOver" && (
+              <HandOverDialog client={client} screen={screen} community={community} member={member} onClose={() => setOpen(null)} />
+            )}
           </section>
         )}
       </div>

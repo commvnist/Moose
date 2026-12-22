@@ -50,9 +50,13 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
             retention_days: _,
             verification_level: _,
             automod: _,
+            offer_to,
+            offer_order,
             names_key_id,
             sealed_name,
         }) => {
+            at_most(given(offer_to), 32, "member's key")?;
+            statements(offer_order)?;
             at_most(given(names_key_id), KEY_ID_BYTES, "names key id")?;
             sealed(given(sealed_name), Field::CommunityName)
         }
@@ -166,6 +170,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::UpdateIdentity(_)
         | C::ReplicaSet(_)
         | C::LostBranch(_)
+        | C::TakeOver(_)
         | C::AddBot(_)
         | C::EditBot(_)
         | C::RemoveBot(_)

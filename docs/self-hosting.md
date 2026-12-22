@@ -125,6 +125,20 @@ Some settings people look for (all are [below](#every-setting)):
   limit, the 1 GB of files each person may start an hour shrinks as space
   runs out.
 
+**Handing the community over.** To make someone else its owner, open them in
+the member list, press **Hand over…** and enter your recovery key. They then
+see "Become the owner…" above the channels, and it is theirs once they
+accept. Until then you can take the offer back; after that, only they can
+give it back to you. You stay a member with the roles you have, and can
+leave; whoever takes over should look at which roles that is. Update the
+server first, and ask members with the desktop or Android app and whoever
+runs a bot to update too: a version before 0.9 can't follow the community
+from then on. If you hold no role, give yourself one first to keep more than
+what every member may do. If only you can see a channel, give them access
+before you hand over, or they can't read what is in it. This changes who
+runs the community, not who runs the machine: `sudo moose` and the settings
+stay with whoever can sign in there.
+
 Notifications need no setting up.
 
 ## Updating
@@ -176,7 +190,8 @@ backup: `sudo moose rollback 20261219T101500Z`.
 If the earlier version can't use the database as it is now, the rollback
 says so and leaves the server as it was. Then you can go back with that
 version's own database, by adding `--with-data`. That is a restore: read
-"Putting a backup back" first.
+"Putting a backup back" first. A version before 0.9 can't use the database
+once the server's community was handed to another owner.
 
 ## Backups
 

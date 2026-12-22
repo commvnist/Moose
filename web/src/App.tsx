@@ -55,6 +55,7 @@ import {
   act,
   can,
   slowmodeText,
+  takeOver,
   type Community,
   Setting,
 } from "./Manage";
@@ -1774,6 +1775,9 @@ async function leaveCommunity(name: string) {
 
 function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const [open, setOpen] = useState<Open>(null);
+  /// The community, by its root, whose owner's offer to hand it over was
+  /// looked at.
+  const [offerRead, setOfferRead] = useState<string | null>(null);
   const community = screen.view?.community ?? null;
   const manageChannels = community ? can(community.permissions, P.manageChannels) : false;
   const editChannels = community ? manageChannels || can(community.permissions, P.manageRoles) : false;
@@ -1856,6 +1860,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   openReport = (message, name) => setOpen({ dialog: "report", message, name });
   const approves = community.verification === "approval" && can(community.permissions, P.timeoutMembers);
   const waiting = approves ? waitingIn(community).length : 0;
+  const offeredBy = community.offeredTo === screen.view?.me ? community.members.find((m) => m.owner) : undefined;
   const banners = (
     <>
       {/* Each server its own: a lost connection is one that server had. */}
@@ -1874,8 +1879,24 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             <SettingsIcon size={16} />
           </button>
         </header>
-        {(can(community.permissions, P.createInvite) || approves || community.moderates) && (
+        {(can(community.permissions, P.createInvite) || approves || community.moderates || offeredBy) && (
           <ul className="sidebar-actions">
+            {offeredBy && (
+              <li className="channel-row">
+                <button
+                  className={offerRead === community.root ? "channel" : "channel unread"}
+                  onClick={() => {
+                    setOfferRead(community.root);
+                    void takeOver(client, community, offeredBy);
+                  }}
+                >
+                  <span className="sigil" aria-hidden="true">
+                    <ShieldCheckIcon size={16} />
+                  </span>
+                  <span className="channel-name">Become the owner…</span>
+                </button>
+              </li>
+            )}
             {can(community.permissions, P.createInvite) && (
               <li className="channel-row">
                 <button className="channel" onClick={() => setOpen({ dialog: "invite" })}>

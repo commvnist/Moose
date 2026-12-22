@@ -188,6 +188,7 @@ const screen: Screen = {
       verifyWait: 0,
       moderates: false,
       revealingInvites: 0,
+      offeredTo: null,
       permissions: 0x70060,
       webhooks: [],
     },

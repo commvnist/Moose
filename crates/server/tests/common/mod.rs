@@ -491,6 +491,7 @@ impl Client {
                 after: all.len().saturating_sub(1) as u64,
                 from_start: all.is_empty(),
                 limit: 500,
+                reads_take_over: true,
             });
             let page = match self.request(request).await? {
                 Reply::Entries(e) => e.entries,

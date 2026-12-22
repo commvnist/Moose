@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use moose_core::community::{Community, Subject, invite_named};
+use moose_core::identity::RecoveryKey;
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
 use moose_proto::Message as _;
@@ -145,6 +146,23 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
     }))
 }
 
+/// The owner's offer of the community to `member`, by the recovery key
+/// typed (`recovery`): it signs itself, or where the owner is a member key
+/// opens that one's own (`sealedRecovery`), which does.
+pub fn offer(c: &Community, action: &Value) -> Result<Change, JsError> {
+    let wrong = || JsError::new("That isn't your recovery key.");
+    let typed = RecoveryKey::parse(&text(action, "recovery")?).map_err(|_| wrong())?;
+    let recovery = match action["sealedRecovery"].as_str() {
+        Some(sealed) => {
+            moose_core::member::open_recovery(&typed, &crate::unb64(sealed)?).ok_or_else(wrong)?
+        }
+        None => typed,
+    };
+    let to = PublicKey::from_bytes(&member(action)?).map_err(crate::err)?;
+    let offer = c.offer(&recovery, &to).ok_or_else(wrong)?;
+    Ok(Change::SetCommunity(offer))
+}
+
 /// The change an app action asks for. Actions: `{kind: "createCategory",
 /// name}`, `{kind: "createChannel", name, voice?, forum?, category?}`, `{kind:
 /// "editChannel", channel, name?, topic?, category?}`, `{kind:
@@ -158,7 +176,9 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// `{kind: "kick" | "ban", member, reason?}`, `{kind: "timeout", member,
 /// until, reason?}`, `{kind: "revokeInvite", invite}` (its id, as
 /// [`invites`] gives it), `{kind: "setNickname", member, nickname}`,
-/// `{kind: "rename", name}`, `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
+/// `{kind: "rename", name}`, `{kind: "withdrawOffer"}` (takes back
+/// the offer [`offer`] makes), `{kind: "takeOver", member}` (from the
+/// owner), `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
 /// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]),
 /// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
 /// "editBot", member, channels}`, `{kind: "removeBot", member}`, `{kind:
@@ -312,6 +332,13 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "rename" => Change::SetCommunity(pb::SetCommunity {
             name: Some(text(action, "name")?),
             ..Default::default()
+        }),
+        "withdrawOffer" => Change::SetCommunity(pb::SetCommunity {
+            offer_to: Some(vec![]),
+            ..Default::default()
+        }),
+        "takeOver" => Change::TakeOver(pb::TakeOver {
+            from: member(action)?,
         }),
         "leave" => Change::Leave(pb::Leave {}),
         "addBot" => Change::AddBot(pb::AddBot {
@@ -704,6 +731,7 @@ pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
                 }
                 Change::ReplicaSet(_) => ("turned on copies on members' servers", None),
                 Change::LostBranch(_) => ("carried over what changed during a split", None),
+                Change::TakeOver(c) => ("took over the community from", Some(c.from.clone())),
             };
             let mut v = json!({
                 "sequence": entry.sequence,

@@ -680,3 +680,23 @@ fn a_group_conversation_pauses_even_where_everyone_may_view() {
     assert!(sending_paused(&log.state, chat, Trust::Paused));
     assert!(!sending_paused(&log.state, chat, Trust::Warn));
 }
+
+#[test]
+fn a_new_owner_counts_from_taking_over_and_the_owner_before_no_more() {
+    let (owner, bob, mut log) = community();
+    let before = attested(&log, &owner, 5000);
+    log.by(
+        &owner,
+        Change::SetCommunity(log.state.offer(&owner.recovery, &bob.id()).unwrap()),
+    );
+    let from = owner.id().to_vec();
+    log.by(&bob, Change::TakeOver(pb::TakeOver { from }));
+    let taken = log.state.head_time;
+    let reader = Person::new().id();
+    let last =
+        |heard: &[_], now| moderator_last_seen(&log.state, &log.entries, heard, &reader, now);
+    // Else sending would pause until the new owner's first attestation.
+    assert_eq!(last(std::slice::from_ref(&before), 6000), Some(taken));
+    let heard = [before, attested(&log, &bob, 5500)];
+    assert_eq!(last(&heard, 6000), Some(5500));
+}

@@ -416,6 +416,16 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
     }
 }
 
+/// Whether a stored entry is a `TakeOver`, or carries one from the losing
+/// side of a split: a release from before it refuses both.
+fn holds_take_over(entry: &Signed) -> bool {
+    match pb::CommunityEntry::decode(entry.body.as_slice()).map(|e| e.change) {
+        Ok(Some(Change::TakeOver(_))) => true,
+        Ok(Some(Change::LostBranch(lost))) => lost.entries.iter().any(holds_take_over),
+        _ => false,
+    }
+}
+
 fn head_of(c: &Community) -> pb::Head {
     pb::Head {
         root_hash: c.root_hash.to_vec(),
@@ -1916,13 +1926,12 @@ impl CommunityService {
     }
 
     /// Entries after `after` (or from the founding entry), for members,
-    /// but none the kept lost side holds out.
+    /// but none the kept lost side holds out. An app that doesn't read a
+    /// `TakeOver` gets those up to it, then why it gets no more.
     pub async fn entries(
         &self,
         reader: &PublicKey,
-        after: u64,
-        from_start: bool,
-        limit: u32,
+        asked: &pb::GetEntries,
     ) -> Result<pb::Entries, Failure> {
         let head = {
             let guard = self.state.read().await;
@@ -1932,14 +1941,14 @@ impl CommunityService {
             }
             head_of(c)
         };
-        let limit = match limit {
+        let limit = match asked.limit {
             0 => 100,
             n => n.min(MAX_ENTRIES_PER_PAGE),
         };
-        let first: i64 = if from_start {
+        let first: i64 = if asked.from_start {
             0
         } else {
-            after.saturating_add(1).min(i64::MAX as u64) as i64
+            asked.after.saturating_add(1).min(i64::MAX as u64) as i64
         };
         let rows: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT entry FROM governance_log WHERE space = $3 AND sequence >= $1 ORDER BY sequence LIMIT $2",
@@ -1950,10 +1959,22 @@ impl CommunityService {
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        let entries = rows
+        let mut entries: Vec<Signed> = rows
             .iter()
             .map(|b| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string())))
             .collect::<Result<_, _>>()?;
+        if !asked.reads_take_over
+            && let Some(at) = entries.iter().position(holds_take_over)
+        {
+            if at == 0 {
+                return Err(ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "This community has a new owner, and this app is too old to follow it from there. Update the app to go on.",
+                )
+                .into());
+            }
+            entries.truncate(at);
+        }
         Ok(pb::Entries {
             entries,
             head: Some(head),

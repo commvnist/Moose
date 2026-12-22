@@ -163,6 +163,7 @@ async fn a_device_reaches_its_conversation_through_its_home() {
             after: 0,
             from_start: true,
             limit: 500,
+            reads_take_over: true,
         }),
     )
     .await
