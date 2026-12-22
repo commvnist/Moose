@@ -1119,6 +1119,8 @@ function onDisk(): Promise<void> | null {
 function pushNow() {
   if (!pushing) return;
   pushing = false;
+  // The page that asked for it still shows how signing out or deleting went.
+  if (signingOut && !saved) return;
   markSeen();
   const c = conns.get(active);
   const screen = c?.screen ?? emptyScreen(active);

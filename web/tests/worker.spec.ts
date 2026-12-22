@@ -30,7 +30,7 @@ globalThis.WebSocket = class {
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, accountWarning, keepOpen, profiles, readProfile, storeProfile, kept: () => history, store: () => store };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1327,4 +1327,19 @@ test("a profile just saved isn't replaced by an answer from before", async ({ co
     return inside.profiles.get("ada@here.example")?.profile?.status;
   });
   expect(status).toBe("Out sailing");
+});
+
+test("a page that signs out isn't emptied before it hears how that went", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const emptied = await app.worker.evaluate(async () => {
+    const { inside } = globalThis as any;
+    let screens = 0;
+    globalThis.postMessage = (m: { type: string }) => void (m.type === "screen" && inside.saved() === null && screens++);
+    await inside.serve({ op: "signOutHere", anyway: true });
+    inside.push();
+    await new Promise((r) => setTimeout(r, 100));
+    return { screens, out: inside.saved() === null };
+  });
+  expect(emptied).toEqual({ screens: 0, out: true });
 });
