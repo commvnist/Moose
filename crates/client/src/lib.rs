@@ -169,6 +169,9 @@ fn change_refused(e: &EntryError) -> String {
             "That would change who can see the channel, which needs the “Manage roles” permission."
                 .into()
         }
+        EntryError::OpensHiddenChannel => {
+            "That would let people into a channel you can't see. Ask someone who can see it.".into()
+        }
         EntryError::Hierarchy => {
             "Your highest role has to be above theirs (and above any role you give or take).".into()
         }
