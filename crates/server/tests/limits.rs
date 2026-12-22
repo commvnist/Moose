@@ -167,6 +167,95 @@ async fn uploads_that_are_refused_count_against_no_share() {
     }
 }
 
+/// Sent files of a conversation don't say who uploaded them, so they count
+/// against the person hosting it: neither they nor someone they invited
+/// gets past a share by sending what they upload.
+#[tokio::test]
+async fn sent_files_count_against_the_conversation_s_host() {
+    let (server, _, _community) = founded_with(|c| c.media_max_gb = 1).await;
+    let (host, guest) = (Person::new(), Person::new());
+    let (mut hosts, chat) = own_conversation(&server, &host, "host").await;
+    let space = hosts.space;
+    let entry = hosts
+        .entry(&host.identity, invite_for(b"for-guest", &guest))
+        .await;
+    hosts.submit(entry).await.unwrap();
+    let (mut guests, own) = own_conversation(&server, &guest, "guest").await;
+    let own_space = guests.space;
+    guests.open_space(space).await.unwrap();
+    let entry = guests
+        .entry(&guest.identity, join(&guest, b"for-guest"))
+        .await;
+    guests.submit(entry).await.unwrap();
+
+    // Of the 562 MB there, one who isn't a member holds a quarter of what
+    // is left free: with 20 MB files, five.
+    let mut sent = 0;
+    let full = loop {
+        match create_upload(&mut guests, upload(chat, 20_000_000)).await {
+            Ok(()) => sent += 1,
+            Err(e) => break e,
+        }
+        // As sending it leaves it.
+        sqlx::query(
+            "WITH sent AS (
+                 INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+                 VALUES ($1, $2, '', 1, '\\x02', 1700000000, false) RETURNING id)
+             UPDATE blobs SET complete = true, attached_at = 1, uploader = '', message = sent.id
+             FROM sent WHERE attached_at IS NULL",
+        )
+        .bind(space as i64)
+        .bind(chat as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        server.app.media.shares.read(Duration::ZERO).await.unwrap();
+        assert!(sent < 20, "sent files count against nobody");
+    };
+    assert_eq!(sent, 5);
+    assert_eq!(
+        full.message,
+        "This server is out of space for files. Ask its owner for more room."
+    );
+    let e = create_upload(&mut hosts, upload(chat, 20_000_000)).await;
+    assert!(e.unwrap_err().message.starts_with("You've used your share"));
+    // The guest's own share is untouched, in a conversation of theirs.
+    guests.open_space(own_space).await.unwrap();
+    create_upload(&mut guests, upload(own, 20_000_000))
+        .await
+        .unwrap();
+}
+
+/// What someone uploads and hasn't sent counts against them wherever it is.
+#[tokio::test]
+async fn files_not_sent_yet_count_against_who_uploads_them() {
+    let (server, owner, _community) = founded_with(|c| c.media_max_gb = 1).await;
+    // The owner is a member, and may hold far more than the guest.
+    let guest = Person::new();
+    let (mut hosts, chat) = own_conversation(&server, &owner, "owner").await;
+    let entry = hosts
+        .entry(&owner.identity, invite_for(b"for-guest", &guest))
+        .await;
+    hosts.submit(entry).await.unwrap();
+    let (mut guests, _) = Client::login(&server, &guest).await;
+    guests.open_space(hosts.space).await.unwrap();
+    let entry = guests
+        .entry(&guest.identity, join(&guest, b"for-guest"))
+        .await;
+    guests.submit(entry).await.unwrap();
+    for _ in 0..5 {
+        create_upload(&mut guests, upload(chat, 20_000_000))
+            .await
+            .unwrap();
+        server.app.media.shares.read(Duration::ZERO).await.unwrap();
+    }
+    let e = create_upload(&mut guests, upload(chat, 20_000_000)).await;
+    assert!(e.unwrap_err().message.starts_with("You've used your share"));
+    create_upload(&mut hosts, upload(chat, 20_000_000))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn copies_from_one_server_leave_room_for_another_s() {
     let server = TestServer::start_configured(fresh_database().await, |c| {

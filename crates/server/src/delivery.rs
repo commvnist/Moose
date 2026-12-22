@@ -1853,6 +1853,7 @@ impl Delivery {
                 files,
                 id,
                 now,
+                community.is_conversation(),
             )
             .await?;
         }

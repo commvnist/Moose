@@ -2808,6 +2808,16 @@ async fn store_messages(
         held = copied.charge(held, max_bytes, m.envelope.len() as u64 * stored, stored)?;
     }
     for blob in &page.blobs {
+        let nameless;
+        let blob = if copied.state.is_conversation() {
+            nameless = pb::PeerBlob {
+                uploader: Vec::new(),
+                ..blob.clone()
+            };
+            &nameless
+        } else {
+            blob
+        };
         match app.media.note_missing(&mut tx, source.id, blob).await? {
             Noted::Missing => held = copied.charge(held, max_bytes, blob.size, 0)?,
             Noted::Known => {}

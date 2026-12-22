@@ -707,3 +707,52 @@ async fn slow_mode_holds_a_conversation_s_member_back() {
     let refused = sent(&mut b, text(2)).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::RateLimited);
 }
+
+#[tokio::test]
+async fn a_conversation_s_files_are_kept_without_who_uploaded_them() {
+    let (server, alice, mut a, bob, mut b, _) = group_with_bob().await;
+    let (channel, epoch) = channel_in(&mut a, &alice, 0).await;
+    let create = pb::CreateUpload {
+        channel,
+        size: 4,
+        read_hash: vec![1; 32],
+        payment: None,
+    };
+    let Reply::UploadReady(ready) = b.request(Request::CreateUpload(create)).await.unwrap() else {
+        panic!("no upload")
+    };
+    let name: String = ready.blob.iter().map(|b| format!("{b:02x}")).collect();
+    let put = reqwest::Client::new()
+        .put(format!("http://{}/v1/media/{name}", server.addr))
+        .bearer_auth(&ready.token)
+        .body(vec![1u8; 4])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 204);
+    let uploader = async || -> Vec<u8> {
+        sqlx::query_scalar("SELECT uploader FROM blobs")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    let with_file = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        send_id: vec![1; 16],
+        delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
+        attachments: vec![ready.blob.clone()],
+        ..Default::default()
+    };
+    // Until it is sent it is Bob's, and only he can send it.
+    assert_eq!(uploader().await, bob.id().to_vec());
+    let hers = pb::SendMessage {
+        send_id: vec![2; 16],
+        ..with_file.clone()
+    };
+    let refused = sent(&mut a, hers).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotFound);
+    sent(&mut b, with_file).await.unwrap();
+    assert_eq!(uploader().await, Vec::<u8>::new());
+}

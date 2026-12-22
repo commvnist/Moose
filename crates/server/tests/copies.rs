@@ -284,6 +284,7 @@ async fn a_copy_keeps_no_sender_its_hub_names() {
         .await
         .unwrap();
     }
+    stored_traffic(a, chat.space, 90, 8).await;
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
     let copy = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
     let kept: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
@@ -308,6 +309,15 @@ async fn a_copy_keeps_no_sender_its_hub_names() {
             (105, vec![1; 32], Some(vec![105; 16])),
         ]
     );
+    let uploader = "SELECT uploader FROM blobs WHERE space = $1";
+    for (server, space, kept) in [(a, chat.space, vec![8; 32]), (b, copy, vec![])] {
+        let uploader: Vec<u8> = sqlx::query_scalar(uploader)
+            .bind(space as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        assert_eq!(uploader, kept);
+    }
 }
 
 /// `MoveSpace` until the copy is complete; its id.

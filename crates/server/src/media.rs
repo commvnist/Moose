@@ -316,14 +316,14 @@ impl Media {
     /// Starts an upload: checks the member may attach files in the channel
     /// (a sealed one: its tokens pay for its size), the size, the cap, and
     /// a signed-in member's unattached uploads and allowance and, outside
-    /// the community, their share of the space; `member` says whether they
-    /// belong to it.
+    /// the community (`home`), their share of the space and that of the
+    /// person hosting the conversation.
     pub async fn create(
         &self,
         delivery: &crate::delivery::Delivery,
         community: &CommunityService,
         who: Uploader<'_>,
-        member: bool,
+        home: &CommunityService,
         c: &pb::CreateUpload,
         now: u64,
     ) -> Result<pb::UploadReady, Failure> {
@@ -371,12 +371,26 @@ impl Media {
         if let Uploader::Signed(session) = who
             && community.space() != 0
         {
-            let holder = Holder::Person(&session.identity, member);
+            let host: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT creator FROM spaces WHERE id = $1 AND kind <> 0")
+                    .bind(i(community.space()))
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(ServerError::from)?;
+            let host = host
+                .and_then(|key| PublicKey::from_bytes(&key).ok())
+                .filter(|host| *host != session.identity);
+            let host = match &host {
+                Some(host) => Some((host, home.is_member(host).await)),
+                None => None,
+            };
+            let member = home.is_member(&session.identity).await;
+            let holder = Holder::Person(&session.identity, member, host);
             share = match self.shares.take(&holder, c.size).await? {
                 Ok(taken) => Some(taken),
                 Err(no) => {
                     let why = match no {
-                        NoRoom::Full => OUT_OF_SPACE,
+                        NoRoom::Full | NoRoom::HostsShare => OUT_OF_SPACE,
                         NoRoom::Share => SHARE_USED,
                     };
                     return Err(ApiError::new(ErrorCode::Unavailable, why).into());
@@ -541,6 +555,8 @@ impl Media {
 
     /// Attaches `blobs` to message `message`, inside the transaction that
     /// stores it, each only if `uploaders` (in the same order) uploaded it.
+    /// A conversation's files no longer say who did (`forget`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach(
         tx: &mut sqlx::PgConnection,
         space: u64,
@@ -549,10 +565,12 @@ impl Media {
         blobs: &[Vec<u8>],
         message: i64,
         now: u64,
+        forget: bool,
     ) -> Result<(), Failure> {
         let uploaders: Vec<&[u8]> = uploaders.iter().map(|u| u.as_slice()).collect();
         let attached = sqlx::query(
-            "UPDATE blobs SET message = $1, attached_at = $2
+            "UPDATE blobs SET message = $1, attached_at = $2,
+               uploader = CASE WHEN $8 THEN '' ELSE blobs.uploader END
              FROM unnest($3::bytea[], $4::bytea[]) AS a(id, uploader)
              WHERE blobs.id = a.id AND blobs.uploader = a.uploader
                AND space = $5 AND channel = $6
@@ -566,6 +584,7 @@ impl Media {
         .bind(i(space))
         .bind(i(channel))
         .bind(i(now.saturating_sub(ATTACH_WITHIN_SECONDS)))
+        .bind(forget)
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?

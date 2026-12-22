@@ -50,8 +50,11 @@ const PARTS_SINCE: &str = ".parts-since";
 
 /// Whose files outside the community are counted together.
 pub enum Holder<'a> {
-    /// What this person uploaded; whether they are in the community.
-    Person(&'a PublicKey, bool),
+    /// What this person uploaded and hasn't sent yet, and whether they are
+    /// in the community. In someone else's conversation, also what is in
+    /// that one's conversations and whether they are: once sent, a file no
+    /// longer says who uploaded it, and counts as theirs.
+    Person(&'a PublicKey, bool, Option<(&'a PublicKey, bool)>),
     /// The files in copies from this server, as it sent them, and the
     /// member of the community the copy is charged to, if one is.
     Server(&'a str, Option<&'a PublicKey>),
@@ -60,14 +63,14 @@ pub enum Holder<'a> {
 impl Holder<'_> {
     /// Whether the files are a member's of this server's community.
     fn member(&self) -> bool {
-        matches!(self, Self::Person(_, true) | Self::Server(_, Some(_)))
+        matches!(self, Self::Person(_, true, _) | Self::Server(_, Some(_)))
     }
 }
 
 impl std::fmt::Display for Holder<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Person(p, _) => write!(f, "person {}", hex(p.as_bytes())),
+            Self::Person(p, ..) => write!(f, "person {}", hex(p.as_bytes())),
             Self::Server(s, _) => write!(f, "server {s}"),
         }
     }
@@ -79,14 +82,17 @@ pub enum NoRoom {
     Full,
     /// The holder's share is.
     Share,
+    /// The share of the person hosting the conversation is.
+    HostsShare,
 }
 
-/// What is held outside the community: by all, by a holder, and by the
-/// account a copy is charged to.
+/// What is held outside the community: by all, by a holder, by the person
+/// hosting the conversation, and by the account a copy is charged to.
 #[derive(Clone, Copy, Default)]
 struct Held {
     all: u64,
     own: u64,
+    host: u64,
     account: u64,
 }
 
@@ -121,7 +127,8 @@ struct Sums {
 /// back: what wasn't stored in the end counts against no one.
 pub struct Taken {
     shares: Arc<Shares>,
-    person: Option<Vec<u8>>,
+    /// The uploader, and the host where that is someone else.
+    people: Vec<Vec<u8>>,
     server: Option<String>,
     account: Option<Vec<u8>>,
     size: u64,
@@ -150,7 +157,7 @@ impl Sums {
     /// Does `change` to each sum that `taken` counts in.
     fn change(&mut self, taken: &Taken, change: impl Fn(&mut Sum)) {
         change(&mut self.all);
-        if let Some(person) = &taken.person {
+        for person in &taken.people {
             change(self.people.entry(person.clone()).or_default());
         }
         if let Some(server) = &taken.server {
@@ -172,12 +179,17 @@ impl Sums {
                 sum.all
             }
         };
+        let person = |p: &PublicKey| of(self.people.get(p.as_bytes().as_slice()));
         let account = |a: &PublicKey| of(self.accounts.get(a.as_bytes().as_slice()));
         Held {
             all: self.all.all,
             own: match holder {
-                Holder::Person(p, _) => of(self.people.get(p.as_bytes().as_slice())),
+                Holder::Person(p, ..) => person(p),
                 Holder::Server(s, _) => of(self.servers.get(*s)),
+            },
+            host: match holder {
+                Holder::Person(_, _, Some((host, _))) => person(host),
+                _ => 0,
             },
             account: match holder {
                 Holder::Server(_, Some(a)) => account(a),
@@ -226,13 +238,20 @@ impl Shares {
 
     fn count(self: &Arc<Self>, sums: &mut Sums, holder: &Holder<'_>, size: u64) -> Taken {
         let key = |k: &PublicKey| k.as_bytes().to_vec();
-        let (person, server, account) = match holder {
-            Holder::Person(p, _) => (Some(key(p)), None, None),
-            Holder::Server(s, account) => (None, Some((*s).to_owned()), account.map(key)),
+        let (people, server, account) = match holder {
+            Holder::Person(p, _, host) => {
+                let host = host.map(|(host, _)| host);
+                (
+                    std::iter::once(*p).chain(host).map(key).collect(),
+                    None,
+                    None,
+                )
+            }
+            Holder::Server(s, account) => (vec![], Some((*s).to_owned()), account.map(key)),
         };
         let taken = Taken {
             shares: self.clone(),
-            person,
+            people,
             server,
             account,
             size,
@@ -268,6 +287,7 @@ impl Shares {
         let all_theirs = Held {
             all: used,
             own: used,
+            host: used,
             account: used,
         };
         if self.fits(holder, size, used, all_theirs, false).is_ok() {
@@ -295,10 +315,12 @@ impl Shares {
             }
         }
         let full = matches!(no, NoRoom::Full);
-        let whose = if full {
-            String::new()
-        } else {
-            holder.to_string()
+        let (whose, holds) = match (&no, holder) {
+            (NoRoom::Full, _) => (String::new(), held.all),
+            (NoRoom::HostsShare, Holder::Person(_, _, Some((host, member)))) => {
+                (Holder::Person(host, *member, None).to_string(), held.host)
+            }
+            _ => (holder.to_string(), held.own),
         };
         if self.refused.first(whose.clone(), Instant::now()) {
             if full {
@@ -310,7 +332,7 @@ impl Shares {
             } else {
                 tracing::warn!(
                     holder = whose,
-                    holds = held.own,
+                    holds,
                     used = held.all,
                     of = self.part(holder.member()),
                     "files outside the community are refused for one holder, who has their share of what is left; raise MOOSE_MEDIA_MAX_GB for more room"
@@ -366,9 +388,17 @@ impl Shares {
             .checked_sub(size)
             .ok_or(NoRoom::Full)? as f64;
         let within = |own: u64, holds: f64| own.saturating_add(size) as f64 <= free * holds;
+        let person =
+            |own: u64, member: bool| within(own, if member { MEMBER_HOLDS } else { OTHER_HOLDS });
         let fits = match holder {
-            Holder::Person(_, true) => within(held.own, MEMBER_HOLDS),
-            Holder::Person(_, false) => within(held.own, OTHER_HOLDS),
+            Holder::Person(_, member, host) => {
+                if let Some((_, host_member)) = host
+                    && !person(held.host, *host_member)
+                {
+                    return Err(NoRoom::HostsShare);
+                }
+                person(held.own, *member)
+            }
             // A stranger may have had a member's conversation copied: what
             // is charged to one member leaves the others room too.
             Holder::Server(_, account) => {
@@ -406,10 +436,20 @@ impl Shares {
         }
         // A copied file never had an upload token; who the other server
         // says uploaded it, and when, is only its word. One with neither is
-        // a copy's note of a file it lacks, and takes no room.
-        type Row = (Option<Vec<u8>>, Option<String>, Option<Vec<u8>>, bool, i64);
+        // a copy's note of a file it lacks, and takes no room. A file in a
+        // conversation is its host's, and until it is sent its uploader's too.
+        type Row = (
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<Vec<u8>>,
+            bool,
+            i64,
+        );
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT CASE WHEN b.token_expires <> 0 THEN b.uploader END,
+            "SELECT CASE WHEN b.token_expires <> 0 AND (b.attached_at IS NULL OR coalesce(s.kind, 0) = 0)
+                    THEN b.uploader END,
+               CASE WHEN b.token_expires <> 0 AND s.kind <> 0 THEN s.creator END,
                CASE WHEN b.token_expires = 0 THEN s.moved_from END,
                CASE WHEN b.token_expires = 0 THEN s.creator END,
                CASE WHEN b.token_expires <> 0 THEN b.created_at
@@ -418,7 +458,7 @@ impl Shares {
              FROM blobs b LEFT JOIN spaces s ON s.id = b.space
              WHERE b.space <> 0 AND NOT b.removed AND NOT b.doomed
                AND (b.complete OR b.token_expires <> 0)
-             GROUP BY 1, 2, 3, 4",
+             GROUP BY 1, 2, 3, 4, 5",
         )
         .bind(self.since.as_secs() as i64)
         .fetch_all(&self.pool)
@@ -427,10 +467,11 @@ impl Shares {
             read_at: Some(Instant::now()),
             ..Sums::default()
         };
-        for (person, server, account, before, size) in rows {
+        for (person, host, server, account, before, size) in rows {
             let size = size as u64;
             sums.all.add(size, before);
-            if let Some(person) = person {
+            let host = host.filter(|host| person.as_ref() != Some(host));
+            for person in person.into_iter().chain(host) {
                 sums.people.entry(person).or_default().add(size, before);
             }
             if let Some(server) = server {

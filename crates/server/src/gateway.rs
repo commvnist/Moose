@@ -1784,7 +1784,7 @@ async fn handle(
                     &app.delivery,
                     community,
                     crate::media::Uploader::Signed(session),
-                    app.community.is_member(&session.identity).await,
+                    &app.community,
                     &c,
                     now_seconds(),
                 )
