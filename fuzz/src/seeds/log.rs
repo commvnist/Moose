@@ -78,7 +78,7 @@ pub fn entries() -> Seeds {
                             },
                         ],
                     }),
-                    names_key_id: Some(vec![5; 16]),
+                    names_key_id: Some(vec![0]),
                     sealed_name: Some(vec![6; 60]),
                     ..Default::default()
                 })),
@@ -518,9 +518,41 @@ pub fn entries() -> Seeds {
             ),
         ],
     ));
-    out.into_iter()
-        .map(|(name, which, changes)| {
-            let bytes = input(which, &changes);
+    let step = |new: u8, older: &[u8]| {
+        let older = older.iter().map(|&n| pb::OlderKey {
+            key_id: vec![n],
+            sealed: vec![],
+        });
+        Some(pb::NamesKeyStep {
+            key_id: vec![new],
+            older: older.collect(),
+        })
+    };
+    let named = |name: &str| {
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some(name.into()),
+            names_key_id: Some(vec![0]),
+            ..Default::default()
+        })
+    };
+    let kicked = Change::Kick(pb::Kick {
+        member: id(3),
+        ..Default::default()
+    });
+    let naming = log::naming(
+        COMMUNITY,
+        &[
+            (0, 1, named("Moose"), None),
+            (0, 1, kicked, step(1, &[0])),
+            (1, 1, named("Elk"), step(2, &[1])),
+            (1, 1, named("Deer"), step(3, &[2, 0])),
+        ],
+    );
+    let inputs = out.into_iter();
+    inputs
+        .map(|(name, which, changes)| (name, input(which, &changes)))
+        .chain([("names-keys", naming)])
+        .map(|(name, bytes)| {
             for (n, result) in log::entry(&bytes).into_iter().enumerate() {
                 if let Err(e) = result {
                     panic!("seed {name}: change {n} is refused: {e}");

@@ -4,9 +4,10 @@ use std::sync::OnceLock;
 
 use moose_core::community::{
     Community, EntryError, check_lengths, invite_code_hash, invite_code_key, invite_proof,
-    sign_entry,
+    sign_entry, sign_naming_entry,
 };
-use moose_core::keys::Purpose;
+use moose_core::keys::{PublicKey, Purpose};
+use moose_core::names::{self, Field, NamesKey, NamesKeys};
 use moose_core::permissions::Permissions;
 use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
@@ -14,6 +15,7 @@ use moose_proto::v1::{self as pb, Signed};
 
 use crate::people::{self, BOT, PEOPLE, Person, people};
 use crate::records::{Records, push};
+use crate::seals::{NAMES_KEYS, name, names_key};
 
 /// The code of the fixed invite that has a code key, and the one without.
 pub const PROVEN_CODE: &[u8] = &[1; 17];
@@ -47,13 +49,14 @@ impl Log {
         }
     }
 
-    fn sign(&self, who: &Person, change: Change) -> Signed {
-        sign_entry(
+    fn sign(&self, who: &Person, change: Change, names_key: Option<pb::NamesKeyStep>) -> Signed {
+        sign_naming_entry(
             &who.key,
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time,
             change,
+            names_key,
         )
     }
 
@@ -61,7 +64,7 @@ impl Log {
     pub fn by(&mut self, who: usize, mut change: Change) -> u64 {
         self.time += 10;
         complete(&self.state, &mut change, self.time);
-        let signed = self.sign(&people()[who], change);
+        let signed = self.sign(&people()[who], change, None);
         if let Err(e) = self.state.apply(&signed) {
             panic!("the change is refused: {e}");
         }
@@ -72,10 +75,12 @@ impl Log {
     /// The change `bytes` hold, signed on this log as it stands: who makes it
     /// and how much later is in the record's tag.
     pub fn next(&mut self, tag: u8, bytes: &[u8]) -> Option<Signed> {
-        let mut change = pb::CommunityEntry::decode(bytes).ok()?.change?;
+        let entry = pb::CommunityEntry::decode(bytes).ok()?;
+        let (mut change, mut step) = (entry.change?, entry.names_key);
+        step.iter_mut().for_each(complete_step);
         self.time += LATER[usize::from(tag) / PEOPLE % LATER.len()];
         complete(&self.state, &mut change, self.time);
-        Some(self.sign(&people()[usize::from(tag) % PEOPLE], change))
+        Some(self.sign(&people()[usize::from(tag) % PEOPLE], change, step))
     }
 }
 
@@ -338,6 +343,30 @@ fn community() -> (Log, Ids) {
     (log, ids)
 }
 
+/// The names key that an id of one byte stands for, whose id takes its place.
+fn known_key(id: &mut Vec<u8>) -> Option<NamesKey> {
+    let &[n] = id.as_slice() else {
+        return None;
+    };
+    let (key, known) = names_key(n);
+    *id = known.to_vec();
+    Some(key)
+}
+
+/// Seals each older key the step links and holds no seal of.
+fn complete_step(step: &mut pb::NamesKeyStep) {
+    let new = known_key(&mut step.key_id);
+    for link in &mut step.older {
+        if let (Some(older), Some(new)) = (known_key(&mut link.key_id), new)
+            && link.sealed.is_empty()
+        {
+            let mut plain = [&32u32.to_be_bytes()[..], &older].concat();
+            plain.resize(64, 0);
+            link.sealed = name(&new, Field::OlderKey, &plain);
+        }
+    }
+}
+
 /// Fills in what no input could hold: signatures, proofs, and the hashes
 /// they stand on. `time` is the entry's.
 fn complete(state: &Community, change: &mut Change, time: u64) {
@@ -365,9 +394,12 @@ fn complete(state: &Community, change: &mut Change, time: u64) {
             }
         }
         Change::SetCommunity(c) => {
+            c.names_key_id.iter_mut().for_each(|id| {
+                known_key(id);
+            });
             if let (Some(order), Some(to)) = (&mut c.offer_order, &c.offer_to) {
                 let owner = people::person(state.owner.as_bytes());
-                let to = moose_core::keys::PublicKey::from_bytes(to);
+                let to = PublicKey::from_bytes(to);
                 if order.body.is_empty()
                     && let (Some(owner), Ok(to)) = (owner, to)
                     && let Some(offer) = state.offer(&owner.recovery, &to)
@@ -400,16 +432,19 @@ fn complete(state: &Community, change: &mut Change, time: u64) {
                     else {
                         continue;
                     };
+                    let mut step = entry.names_key;
+                    step.iter_mut().for_each(complete_step);
                     let time = lost.head_time.max(entry.created_at.min(time));
                     if !matches!(change, Change::LostBranch(_)) {
                         complete(&lost, &mut change, time);
                     }
-                    *signed = sign_entry(
+                    *signed = sign_naming_entry(
                         &author.key,
                         lost.head_sequence + 1,
                         Some(lost.head_hash),
                         time,
                         change,
+                        step,
                     );
                 }
                 let _ = lost.apply(signed);
@@ -425,10 +460,20 @@ const LATER: [u64; 8] = [0, 1, 60, 700, 4_000, 90_000, 700_000, 40_000_000];
 /// An input for [`entry`]: `changes` on the fixed log `which`, each with who
 /// makes it and how much later ([`LATER`]).
 pub fn input(which: u8, changes: &[(usize, usize, Change)]) -> Vec<u8> {
+    let changes = changes.iter().cloned();
+    let changes: Vec<_> = changes
+        .map(|(who, later, c)| (who, later, c, None))
+        .collect();
+    naming(which, &changes)
+}
+
+/// The same, with the names key each entry names.
+pub fn naming(which: u8, changes: &[Naming]) -> Vec<u8> {
     let mut out = vec![which];
-    for (who, later, change) in changes {
+    for (who, later, change, names_key) in changes {
         let entry = pb::CommunityEntry {
             change: Some(change.clone()),
+            names_key: names_key.clone(),
             ..Default::default()
         };
         push(
@@ -439,6 +484,9 @@ pub fn input(which: u8, changes: &[(usize, usize, Change)]) -> Vec<u8> {
     }
     out
 }
+
+/// Who, how much later, what, and the names key it names.
+pub type Naming = (usize, usize, Change, Option<pb::NamesKeyStep>);
 
 pub fn same(a: &Community, b: &Community) -> bool {
     format!("{a:?}") == format!("{b:?}")
@@ -459,7 +507,23 @@ pub fn entry(data: &[u8]) -> Vec<Result<(), EntryError>> {
         results.push(take(&mut log, signed));
     }
     replays_the_same(start(which), &log);
+    reads_names(&log.state);
     results
+}
+
+/// Whoever holds some of a log's names keys holds what the fewest of them
+/// open, and reads its names.
+fn reads_names(state: &Community) {
+    let all = (0..NAMES_KEYS).map(|n| names_key(n).0);
+    let held = NamesKeys::of(state, all.clone());
+    let again = NamesKeys::of(state, held.roots().iter().copied());
+    for key in all {
+        let named = state.names_key(&names::check(&key)).is_some();
+        assert_eq!(held.holds(&key), named, "a key is held as the log names it");
+        assert_eq!(again.holds(&key), named, "the fewest keys open the rest");
+    }
+    assert_eq!(held.newest(state).is_some(), !held.roots().is_empty());
+    let _ = names::shown(state, &held);
 }
 
 /// What the log took replays to the state it is in: so whatever it refused
@@ -476,6 +540,7 @@ pub fn replays_the_same(from: &Log, log: &Log) {
 
 /// Has the checks of a new entry judge `signed`, then the log take it.
 pub fn take(log: &mut Log, signed: Signed) -> Result<(), EntryError> {
+    let before = log.state.clone();
     let new = log.state.check_new(&signed);
     // Either costs what the rest does together, so they take turns.
     let [first, second] = [0, 1].map(|n: usize| people()[n].key.public());
@@ -488,6 +553,78 @@ pub fn take(log: &mut Log, signed: Signed) -> Result<(), EntryError> {
         let _ = check_lengths(&entry, signed.body.len());
     }
     log.state.apply(&signed)?;
+    if new.is_ok() {
+        opens_nothing_unseen(&before, &log.state, &signed, log.time);
+    }
     log.entries.push(signed);
     new
+}
+
+/// The community with a channel in each category that follows it, so that
+/// a category without one is judged too.
+fn with_probes(state: &Community, time: u64) -> Community {
+    let mut probed = state.clone();
+    let Some(owner) = people::person(state.owner.as_bytes()) else {
+        return probed;
+    };
+    for &category in state.categories.keys() {
+        let change = Change::CreateChannel(pb::CreateChannel {
+            name: format!("in {category}"),
+            category,
+            ..Default::default()
+        });
+        let (next, head) = (probed.head_sequence + 1, probed.head_hash);
+        let _ = probed.apply(&sign_entry(&owner.key, next, Some(head), time, change));
+    }
+    probed
+}
+
+/// Whoever makes a change that new entries may hold lets no one into a
+/// channel they can't see themselves.
+fn opens_nothing_unseen(before: &Community, after: &Community, signed: &Signed, time: u64) {
+    let Ok(entry) = pb::CommunityEntry::decode(signed.body.as_slice()) else {
+        return;
+    };
+    // The owner's order lets a new owner in.
+    if before.is_conversation() || matches!(entry.change, Some(Change::TakeOver(_))) {
+        return;
+    }
+    let author = PublicKey::from_bytes(&entry.author).expect("signed");
+    let (before, after) = (with_probes(before, time), with_probes(after, time));
+    let view = Permissions::VIEW_CHANNEL;
+    let named = |c: &Community, name: &str| {
+        c.channels
+            .iter()
+            .find(|(_, ch)| ch.name == name)
+            .map(|(&id, _)| id)
+    };
+    for (&id, channel) in &before.channels {
+        let now = if channel.name.starts_with("in ") {
+            named(&after, &channel.name)
+        } else {
+            after.channels.contains_key(&id).then_some(id)
+        };
+        let Some(now) = now else { continue };
+        if before.channel_permissions(&author, id, time).contains(view) {
+            continue;
+        }
+        for member in before
+            .members
+            .keys()
+            .filter(|m| after.members.contains_key(m))
+        {
+            assert!(
+                before.channel_permissions(member, id, time).contains(view)
+                    || !after.channel_permissions(member, now, time).contains(view),
+                "a member is let into a channel the author can't see"
+            );
+        }
+        for &role in before.roles.keys().filter(|r| after.roles.contains_key(r)) {
+            assert!(
+                before.role_permissions(role, id).contains(view)
+                    || !after.role_permissions(role, now).contains(view),
+                "a role is let into a channel the author can't see"
+            );
+        }
+    }
 }

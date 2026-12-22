@@ -5,7 +5,9 @@ use moose_proto::v1::{self as pb, Signed};
 use super::{Seeds, input};
 use crate::log::{COMMUNITY, GROUP, SPLIT, failover, ids, start};
 use crate::people::{people, unsigned};
-use crate::raw::{ATTESTATION, ENTRY, LOST, PASSED_ON, REPORT, SIGNED, VOUCH, attestation, tag};
+use crate::raw::{
+    ATTESTATION, ENTRY, LATER_FIELD, LOST, PASSED_ON, REPORT, SIGNED, VOUCH, attestation, tag,
+};
 
 fn entry(who: usize, which: u8, change: Change) -> Vec<u8> {
     pb::CommunityEntry {
@@ -44,6 +46,16 @@ fn report(which: u8, who: usize) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// `change` by the owner with a later field of wire type `wire`, in the
+/// settings it makes if `timer`.
+fn later(change: Change, timer: bool, wire: u8, value: &[u8]) -> (u8, Vec<u8>) {
+    let both = Signed {
+        body: entry(0, COMMUNITY, change),
+        signature: [&[u8::from(timer) | wire << 2], value].concat(),
+    };
+    (tag(LATER_FIELD, 0), both.encode_to_vec())
+}
+
 pub fn log() -> Seeds {
     let general = ids().general;
     let made = |name| entry(0, COMMUNITY, named(name));
@@ -58,7 +70,31 @@ pub fn log() -> Seeds {
         entries: start(SPLIT).entries[1..3].to_vec(),
         head: None,
     };
+    let settings = || {
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some("Moose".into()),
+            ..Default::default()
+        })
+    };
+    let step = pb::NamesKeyStep {
+        key_id: vec![8; 16],
+        older: vec![],
+    };
     vec![
+        (
+            "later fields",
+            input(
+                &[COMMUNITY],
+                &[
+                    later(named("one"), false, 2, &step.encode_to_vec()),
+                    later(named("two"), false, 2, &[0xff; 9]),
+                    later(named("three"), false, 0, &[5]),
+                    later(settings(), true, 0, &[0x80, 0x51, 1]),
+                    later(settings(), true, 2, &[7; 5]),
+                    later(settings(), true, 3, &[8, 1]),
+                ],
+            ),
+        ),
         (
             "entries",
             input(
