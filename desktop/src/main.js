@@ -31,6 +31,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP } from "./name.js";
+import { idleClock } from "./idle.js";
 import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, mayNavigate, pageOf } from "./setup/routes.js";
@@ -664,6 +665,9 @@ ipcMain.handle("moose:key-store", forPage(async () => ({ kind: await keys.kind()
 ipcMain.handle("moose:seal-key", forPage(keys.seal));
 ipcMain.handle("moose:open-key", forPage(keys.open));
 
+const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
+ipcMain.handle("moose:system-idle", (event) => (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null ? null : idle.seconds()));
+
 /// Shows `url` in the window, opening one if there is none (macOS keeps
 /// running without windows).
 /** @type {(url: string) => void} */
@@ -976,6 +980,8 @@ if (!app.requestSingleInstanceLock()) {
       // installed app's description (electron-builder.yml `protocols`).
       if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("moose");
       powerMonitor.on("shutdown", () => (quitting = true));
+      powerMonitor.on("lock-screen", idle.locked);
+      powerMonitor.on("unlock-screen", idle.unlocked);
       if (TRAY) {
         // Windows shows it at 16 pixels times the screen's scale, for which
         // build/tray has a picture each; Linux desktops fit the one they get.

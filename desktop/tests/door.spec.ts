@@ -45,6 +45,11 @@ const saved = () => {
   }
 };
 
+test("the setup page isn't told how long the computer wasn't used", async () => {
+  await new Promise((done) => setTimeout(done, 1500));
+  expect(await page.evaluate(() => (globalThis as unknown as { mooseDesktop: { systemIdle(): Promise<number | null> } }).mooseDesktop.systemIdle())).toBeNull();
+});
+
 test("a server's link with its door opens the page at its own address", async () => {
   await page.getByLabel("Invite, server or setup link").fill(` ${origin}/${DOOR}/ `);
   await page.getByRole("button", { name: "Continue" }).click();

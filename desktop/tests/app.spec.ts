@@ -214,6 +214,14 @@ test.describe.serial("the desktop app", () => {
     await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
   });
 
+  test("the page learns for how long the computer wasn't used", async () => {
+    const idle = () => owner.page.evaluate(() => (globalThis as unknown as { mooseDesktop: { systemIdle(): Promise<number | null> } }).mooseDesktop.systemIdle());
+    // Nobody types at the test's display, so its count goes up.
+    await expect.poll(idle, { timeout: 10_000 }).toBeGreaterThan(0);
+    const before = (await idle())!;
+    await expect.poll(idle, { timeout: 10_000 }).toBeGreaterThan(before);
+  });
+
   test("a mention that arrives while the app isn't looked at is counted on its icon until read", async () => {
     // Not looked at, as when its window is behind another.
     await erin.page.evaluate(() => {
@@ -266,14 +274,14 @@ test.describe.serial("the desktop app", () => {
 
   test("a link written in the app is previewed by the writer's device, and readers fetch nothing", async () => {
     // The page reaches the computer only through the preload's bridge
-    // (the mute key, previews, the unread count on the app's icon and the
-    // system's key store),
-    // whose preview call refuses links on this machine.
+    // (the mute key, previews, the unread count on the app's icon, how long
+    // the computer wasn't used and the system's key store), whose preview call refuses links on this machine.
     expect(await owner.page.evaluate(() => Object.keys((globalThis as { mooseDesktop?: object }).mooseDesktop ?? {}))).toEqual([
       "setMuteKey",
       "onMuteKey",
       "preview",
       "setBadge",
+      "systemIdle",
       "keyStore",
       "sealKey",
       "openKey",
