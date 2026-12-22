@@ -1075,9 +1075,19 @@ async fn a_server_starts_with_logs_that_miss_an_entry() {
     }
     let left = sequences(&b, hosted.space).await;
     let b = b.restart_with(|_| {}).await;
+    // The process before may have held the replica, for 90 seconds yet.
+    sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1")
+        .bind(id as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
     let document = chat.bob.document_at("bob@b.example", 1);
     let (mut bob, _) = Client::login_with(&b, &chat.bob, document).await;
-    until_stored_through(&b, id, head).await;
+    // The newest entry was there all along: wait for the one missing.
+    until("reading the log again", || async {
+        sequences(&b, id).await == Vec::from_iter(0..=head as i64)
+    })
+    .await;
     let started = Instant::now();
     while let Err(e) = bob.open_space(id).await {
         assert!(started.elapsed() < Duration::from_secs(30), "{e:?}");
