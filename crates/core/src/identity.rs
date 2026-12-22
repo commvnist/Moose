@@ -414,7 +414,7 @@ fn next_carrying(
             .iter()
             .map(|k| PublicKey::from_bytes(k))
             .collect::<Result<Vec<_>, _>>()?,
-        version: document.version + 1,
+        version: version_after(document.version)?,
     };
     change(&mut content);
     let moved_from = (content.address != document.address).then_some(&document.address);
@@ -425,6 +425,20 @@ fn next_carrying(
     let next = sign_full(identity, &content, moved_from, carried);
     verify_document(&next)?;
     Ok(next)
+}
+
+/// Whether a document's `version` is higher than changes made one after the
+/// other lead: above the Unix time in milliseconds at `now` (Unix seconds),
+/// 10 minutes allowed for clocks that differ. The bound is the same wherever
+/// the identity is known, and since it rises there is always a next version.
+/// Judged where a document is taken now: by a device, a server, or a log
+/// for a new entry. A replay takes any.
+pub fn version_leaps(version: u64, now: u64) -> bool {
+    version > now.saturating_add(10 * 60).saturating_mul(1_000)
+}
+
+fn version_after(version: u64) -> Result<u64, IdentityError> {
+    version.checked_add(1).ok_or(IdentityError::Malformed)
 }
 
 /// The most recovery-key changes a document carries; past it, the oldest
@@ -618,7 +632,11 @@ pub fn rotate_identity(
             .iter()
             .map(|k| PublicKey::from_bytes(k))
             .collect::<Result<Vec<_>, _>>()?,
-        version: document.version + 1,
+        // The new key has no earlier document it must stand above.
+        version: match document.version.saturating_add(1) {
+            next if version_leaps(next, now) => 1,
+            next => next,
+        },
     };
     for device in &document.devices {
         revoke_device(&mut content, &device.device_key);

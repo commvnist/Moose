@@ -6524,6 +6524,7 @@ impl Engine {
         let newer = moose_core::identity::verify_document(&document).is_ok_and(|d| {
             d.identity_key == self.keys.identity.public()
                 && d.version > self.document_version()
+                && !moose_core::identity::version_leaps(d.version, self.now)
                 && d.device(&self.keys.device.public()).is_ok()
         });
         if !newer {

@@ -868,3 +868,28 @@ fn a_device_that_missed_a_recovery_change_sees_a_key_change_signed_by_the_new_re
     );
     assert!(!rotated_away(&first, &by_forger, Some(&forged)));
 }
+
+#[test]
+fn a_document_at_the_largest_version_has_no_next_one_but_a_new_key_does() {
+    let f = Fixture::new();
+    let last = f.document(&f.identity, u64::MAX, vec![]);
+    let next = next_document(&f.identity, &last, |_| {});
+    assert_eq!(next.unwrap_err(), IdentityError::Malformed);
+    let new = SigningKey::generate();
+    let certificate = issue_device_certificate(&new, f.device.public(), "Laptop", 200);
+    let (statement, first) = rotate_identity(&f.recovery, &last, &new, &certificate, 200).unwrap();
+    assert_eq!(verify_document(&first).unwrap().version, 1);
+    let mut known = KnownIdentity::first_seen(&last).unwrap();
+    known.offer_rotation(&statement).unwrap();
+    assert_eq!(known.offer_document(&first), Ok(Change::Updated));
+}
+
+#[test]
+fn a_version_leaps_above_the_time_in_milliseconds() {
+    let now = 1_800_000_000;
+    let most = (now + 600) * 1_000;
+    assert!(!version_leaps(most, now));
+    assert!(version_leaps(most + 1, now));
+    assert!(!version_leaps(most + 1, now + 1));
+    assert!(!version_leaps(u64::MAX, u64::MAX));
+}

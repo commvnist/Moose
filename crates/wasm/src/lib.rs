@@ -859,6 +859,13 @@ pub fn document_info(document: &str) -> Result<String, JsError> {
     .to_string())
 }
 
+/// Whether a document heard of at `version` is higher than changes lead at
+/// `now_ms` (Unix milliseconds): it is ignored then.
+#[wasm_bindgen]
+pub fn version_leaps(version: f64, now_ms: f64) -> bool {
+    moose_core::identity::version_leaps(version as u64, now_ms as u64 / 1_000)
+}
+
 /// The public signing key (unpadded base64url) of the recovery key
 /// `recovery` as shown: what `document_info`'s `recovery` names when a
 /// document pins it.

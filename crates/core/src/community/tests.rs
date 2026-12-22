@@ -5159,3 +5159,49 @@ fn measure_hidden_channels_with_10_000_members() {
         println!("{what}: {slowest:?} at most, {result:?}");
     }
 }
+
+/// Whoever holds an identity key can sign any version: one that none could
+/// follow would keep every later change of that person out.
+#[test]
+fn a_document_no_changes_lead_to_is_refused_when_made_though_logs_that_took_one_replay() {
+    let [owner, bob, carol] = std::array::from_fn(|_| Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.by(&owner, invite(b"carols", 0, 0));
+    let update = |version| {
+        PbChange::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(bob.document_by(&bob.key, version)),
+        })
+    };
+    let joining = |version| {
+        PbChange::Join(pb::Join {
+            invite_code: b"carols".to_vec(),
+            identity_document: Some(carol.document_by(&carol.key, version)),
+            ..Default::default()
+        })
+    };
+    let next = Person::new();
+    let rotating = |version| {
+        let statement = sign_rotation(&bob.recovery, bob.id(), next.id(), 2_000);
+        rotate(statement, bob.document_by(&next.key, version))
+    };
+    let cases = [
+        (&bob.key, update(1_000_000), update(u64::MAX)),
+        (&carol.key, joining(1_000_000), joining(u64::MAX)),
+        (&next.key, rotating(1_000_000), rotating(u64::MAX)),
+    ];
+    for (author, near, far) in cases {
+        let near = log.next(author, near);
+        assert_eq!(log.state.check_new(&near), Ok(()));
+        let far = log.next(author, far);
+        assert_eq!(log.state.check_new(&far), Err(EntryError::VersionLeaps));
+        let passed_on = log.state.check_vouched(&far, &owner.id());
+        assert_eq!(passed_on, Err(EntryError::VersionLeaps));
+        assert!(EntryError::VersionLeaps.is_later_rule());
+        let mut older = log.clone();
+        older.state.apply(&far).unwrap();
+        older.entries.push(far);
+        let replayed = Community::replay(&older.entries).unwrap();
+        assert_eq!(replayed.head_hash, older.state.head_hash);
+    }
+}

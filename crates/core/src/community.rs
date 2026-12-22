@@ -91,6 +91,8 @@ pub enum EntryError {
     OpensChannel,
     #[error("this would let people into a channel you can't see")]
     OpensHiddenChannel,
+    #[error("this identity document's version is higher than its changes lead")]
+    VersionLeaps,
     #[error("the author's highest role is not above the target")]
     Hierarchy,
     #[error("no such {0}")]
@@ -103,6 +105,16 @@ pub enum EntryError {
     Identity(IdentityError),
     #[error("{0}")]
     Automod(#[from] crate::automod::RuleError),
+}
+
+impl EntryError {
+    /// Whether this refuses, by a rule for new entries alone, an entry that
+    /// releases from before the rule take. An app of one gives such an entry
+    /// back where a server lacks it, and takes a plain refusal for a server
+    /// hiding changes: it is told to try again later instead.
+    pub fn is_later_rule(&self) -> bool {
+        matches!(self, Self::OpensHiddenChannel | Self::VersionLeaps)
+    }
 }
 
 impl From<IdentityError> for EntryError {
@@ -1157,6 +1169,7 @@ impl Community {
             _ => {}
         }
         self.check_timeout(&author, entry.created_at, entry.change.as_ref())?;
+        Self::check_versions(entry.change.as_ref(), entry.created_at)?;
         self.check_standing(&author, &author, entry.change.as_ref())
     }
 
@@ -1237,6 +1250,7 @@ impl Community {
     pub fn check_vouched(&self, signed: &Signed, voucher: &PublicKey) -> Result<(), EntryError> {
         let (entry, author) = open_entry(signed)?;
         let change = entry.change.as_ref();
+        Self::check_versions(change, entry.created_at)?;
         self.check_timeout(&author, entry.created_at, change)
             .or_else(|e| {
                 // Whoever may lift the time-out may let through what it holds
@@ -1397,6 +1411,22 @@ impl Community {
                 | PbChange::EditRole(_)
                 | PbChange::DeleteRole(_)),
             ) => self.check_hidden(who, author, change),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses an identity document of a version after which there may be no
+    /// next one ([`identity::version_leaps`]), in an entry made at `at`.
+    fn check_versions(change: Option<&PbChange>, at: u64) -> Result<(), EntryError> {
+        let document = match change {
+            Some(PbChange::Join(c)) => &c.identity_document,
+            Some(PbChange::UpdateIdentity(c)) => &c.document,
+            Some(PbChange::RotateIdentity(c)) => &c.new_document,
+            _ => return Ok(()),
+        };
+        // One that doesn't verify is the replay's to refuse.
+        match document.as_ref().map(identity::verify_document) {
+            Some(Ok(d)) if identity::version_leaps(d.version, at) => Err(EntryError::VersionLeaps),
             _ => Ok(()),
         }
     }
