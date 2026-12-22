@@ -2,6 +2,13 @@ use super::*;
 
 const KEY: NamesKey = [3; 32];
 
+fn held(key: NamesKey) -> NamesKeys {
+    NamesKeys {
+        keys: [(check(&key), key)].into(),
+        roots: vec![key],
+    }
+}
+
 #[test]
 fn a_sealed_name_opens_only_under_its_key_and_field() {
     let sealed = seal(&KEY, Field::ChannelName, "général".as_bytes());
@@ -32,17 +39,23 @@ fn sealed_names_are_padded_to_a_power_of_two_of_at_least_32_bytes() {
 fn a_sealed_value_longer_than_its_field_allows_shows_the_placeholder() {
     let long = seal(&KEY, Field::Nickname, &[b'n'; 33]);
     assert_eq!(
-        show(Some(&KEY), Field::Nickname, PLACEHOLDER, &long),
+        show(&held(KEY), Field::Nickname, PLACEHOLDER, &long),
         PLACEHOLDER
     );
     let fits = seal(&KEY, Field::Nickname, &[b'n'; 32]);
     assert_eq!(
-        show(Some(&KEY), Field::Nickname, PLACEHOLDER, &fits),
+        show(&held(KEY), Field::Nickname, PLACEHOLDER, &fits),
         "n".repeat(32)
     );
     // Nothing sealed: the plain text; no key: the placeholder.
-    assert_eq!(show(None, Field::Nickname, "Al", &[]), "Al");
-    assert_eq!(show(None, Field::Nickname, PLACEHOLDER, &fits), PLACEHOLDER);
+    assert_eq!(
+        show(&NamesKeys::default(), Field::Nickname, "Al", &[]),
+        "Al"
+    );
+    assert_eq!(
+        show(&NamesKeys::default(), Field::Nickname, PLACEHOLDER, &fits),
+        PLACEHOLDER
+    );
 }
 
 #[test]

@@ -1549,7 +1549,7 @@ impl Session {
                 continue;
             };
             let nickname = moose_core::names::open_nickname(
-                self.engine.names_key().as_ref(),
+                self.engine.names_keys(),
                 &named.nickname,
                 &named.sealed_nickname,
             );
@@ -2175,11 +2175,10 @@ impl Session {
             kind,
             limit: limit as usize,
         };
-        let names_key = self.engine.names_key();
         audit::read(
             self.engine.log(),
             self.disputed(),
-            names_key.as_ref(),
+            self.engine.names_keys(),
             &query,
         )
         .to_string()
@@ -2330,6 +2329,24 @@ impl Session {
         Ok(())
     }
 
+    /// The names keys this session holds, as a JSON list of base64url, for
+    /// [`Session::inherit_names_keys`] of the session a key change starts
+    /// in its place: the new identity can't derive those the old one made.
+    /// Secret.
+    pub fn names_keys(&self) -> String {
+        let keys: Vec<String> = self.engine.kept_names_keys().map(|k| b64(&k)).collect();
+        json!(keys).to_string()
+    }
+
+    /// Takes the names keys [`Session::names_keys`] gave.
+    pub fn inherit_names_keys(&mut self, keys: &str) -> Result<(), JsError> {
+        let keys: Vec<String> = serde_json::from_str(keys).map_err(err)?;
+        for key in keys {
+            self.changing().offer_names_key(key32(&key)?);
+        }
+        Ok(())
+    }
+
     /// What the screen shows, as JSON: `{me, member, removed, community:
     /// {name, kind ("community", "direct" or "group"), root, namesKey, channels: [{id, name, topic, kind, category, position,
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
@@ -2449,7 +2466,7 @@ impl Session {
                 "root": b64(&c.root_hash),
                 // The names key, base64url, for invites to carry; null
                 // while this device holds none the log names.
-                "namesKey": self.engine.names_key().map(|k| b64(&k)),
+                "namesKey": self.engine.newest_names_key_held().map(|k| b64(&k)),
                 "channels": channels,
                 "categories": categories,
                 "members": members,

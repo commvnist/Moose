@@ -852,12 +852,11 @@ impl Session<'_> {
         let community = self.engine.community();
         // Names as members see them: sealed ones opened, and a member
         // key's holder by the identity its profile names.
-        let names_key = self.engine.names_key();
         let channel_name = community
             .and_then(|c| c.channels.get(&m.channel))
             .map(|c| {
                 names::show(
-                    names_key.as_ref(),
+                    self.engine.names_keys(),
                     names::Field::ChannelName,
                     &c.name,
                     &c.sealed_name,

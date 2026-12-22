@@ -1,6 +1,7 @@
 //! Devices running the client engine against the real server, several at a
 //! time and each over its own connection, for test files that take it with
 //! `#[path = "common/app.rs"] mod app;`.
+#![allow(dead_code)]
 
 use std::time::Duration;
 
