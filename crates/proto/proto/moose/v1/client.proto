@@ -254,6 +254,9 @@ message QueuedText {
   string title = 12;
   // As SealedBody.disappears_after, fixed when it was queued.
   uint32 disappears_after = 13;
+  // For an edit or reaction: the server time of the message it belongs to,
+  // Unix seconds, which its server's copy goes with.
+  uint64 target_time = 14;
   // A webhook post it relays (its webhook, and the post's id), or 0.
   uint64 webhook = 40;
   uint64 webhook_post = 41;

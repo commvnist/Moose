@@ -1097,6 +1097,7 @@ impl Queued {
             thread_hash: self.thread().map_or_else(Vec::new, |t| t.hash.to_vec()),
             title: self.title().to_owned(),
             disappears_after: 0,
+            target_time: 0,
             content: Some(self.content.clone()),
             webhook: self.relay.map_or(0, |(w, _)| w),
             webhook_post: self.relay.map_or(0, |(_, p)| p),
@@ -7935,7 +7936,7 @@ impl Engine {
                 attach_secrets: Vec::new(),
                 delete_tag,
                 deletes,
-                disappears_after: 0,
+                disappears_after: None,
             }),
         );
         Ok(())

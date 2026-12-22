@@ -520,10 +520,13 @@ message SendMessage {
   // It shows nothing (it only carries a key), so it wakes no device. A
   // server from before this wakes them as for any message.
   bool quiet = 52;
-  // As SealedBody.disappears_after, so the server deletes its copy then
-  // too; 0: it stays. Other values are refused MALFORMED, and one on a
-  // control message, a pin list or a deletion is ignored.
-  uint32 disappears_after = 70;
+  // How long the server keeps its copy, in seconds from now, 1 to
+  // 31,543,200 and rounded up to the full hour; 0: it stays. A message's
+  // own is its SealedBody.disappears_after; an edit or reaction has what is
+  // left of its message's, and a little more. Missing from an app that
+  // knows no timers, which a channel with timed messages takes no message
+  // from. Ignored on a control message, a pin list or a deletion.
+  optional uint32 disappears_after = 70;
 }
 
 // One message to delete, shown to be the sender's by the secret its
