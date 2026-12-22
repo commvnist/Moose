@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use hmac::{Hmac, Mac};
 use moose_core::account::{Suite, verify_session_proof};
 use moose_core::address;
 use moose_core::community::{Hash, invite_code_hash};
@@ -48,6 +49,8 @@ use crate::limits::{Charge, ClientLimiter, Episodes, Limiter};
 use crate::spaces::Lookup;
 use crate::{App, Outgoing, community, db, random_bytes};
 
+type HmacSha256 = Hmac<Sha256>;
+
 /// A session lasts this long from its last use...
 const SESSION_DAYS: i32 = 30;
 /// ...and never past this long from its making, so a token that leaked
@@ -66,11 +69,19 @@ const OPAQUE_SETUP: &str = "opaque_server_setup";
 const ADMISSION_LOCK: i64 = 0x636f_6d76_6f69_7001;
 /// Wrong passwords one account name takes an hour from all sites
 /// together: far past what its owner mistypes, while bounding guesses
-/// spread over many networks to 100 an hour.
+/// spread over many networks to 100 an hour. Past it, only the places the
+/// account signed in from before may go on.
 pub const WRONG_PASSWORDS_PER_NAME: f64 = 100.0;
 /// Of those, how many from one site: a fifth, so that no one site, nor any
 /// four, uses up what the owner's own sign-in needs.
 const WRONG_PASSWORDS_PER_SITE: f64 = 20.0;
+/// Places an account is remembered to have signed in from, the latest:
+/// what a person uses, while guesses past `WRONG_PASSWORDS_PER_NAME` stay
+/// within these many sites' shares.
+const PLACES_KEPT: i64 = 10;
+/// How long one is remembered after its last sign-in: twice as long as a
+/// session can last, so signing in again where one lapsed finds it.
+const PLACE_DAYS: i32 = 2 * SESSION_MAX_DAYS;
 
 pub struct Accounts {
     webauthn: Webauthn,
@@ -100,7 +111,9 @@ struct WrongPasswords {
 /// One attempt charged to each limit, given back unless kept.
 struct WrongPassword<'a> {
     by_site: [Charge<'a, (String, String)>; 2],
-    by_name: Charge<'a, String>,
+    /// Seconds to wait where the name's share is used up, which holds back
+    /// all but the places its owner signed in from before.
+    by_name: Result<Charge<'a, String>, u64>,
 }
 
 impl WrongPasswords {
@@ -124,7 +137,7 @@ impl WrongPasswords {
                 self.by_site.charge(&key, now)?,
                 self.by_site_hourly.charge(&key, now)?,
             ],
-            by_name: self.by_name.charge(&key.0, now)?,
+            by_name: self.by_name.charge(&key.0, now),
         })
     }
 }
@@ -134,7 +147,9 @@ impl WrongPassword<'_> {
         for site in self.by_site {
             site.keep();
         }
-        self.by_name.keep();
+        if let Ok(name) = self.by_name {
+            name.keep();
+        }
     }
 }
 
@@ -590,6 +605,10 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
         .execute(pool)
         .await?;
     sqlx::query("DELETE FROM ceremonies WHERE expires_at < now()")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM sign_in_places WHERE last_at < now() - make_interval(days => $1)")
+        .bind(PLACE_DAYS)
         .execute(pool)
         .await?;
     Ok(())
@@ -1700,6 +1719,8 @@ pub async fn passkey_register_start(
 
 pub async fn passkey_register_finish(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<PasskeyRegisterFinish>,
 ) -> Result<Json<SessionBody>, Failure> {
     let (_, state) = take_ceremony(&app.pool, "passkey-register", &body.ceremony).await?;
@@ -1721,6 +1742,7 @@ pub async fn passkey_register_finish(
         admitted,
     )
     .await?;
+    remember_place(&app, peer, &headers, &session.name).await;
     Ok(Json(session))
 }
 
@@ -1743,6 +1765,8 @@ pub async fn passkey_login_start(
 
 pub async fn passkey_login_finish(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<PasskeyLoginFinish>,
 ) -> Result<Json<SessionBody>, Failure> {
     let device = device_key(body.device_key.as_deref())?;
@@ -1796,6 +1820,7 @@ pub async fn passkey_login_finish(
     }
     let token = new_session(&mut tx, &name, device).await?;
     tx.commit().await?;
+    remember_place(&app, peer, &headers, &name).await;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -1831,6 +1856,8 @@ pub async fn password_register_start(
 
 pub async fn password_register_finish(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<PasswordRegisterFinish>,
 ) -> Result<Json<SessionBody>, Failure> {
     let (_, state) = take_ceremony(&app.pool, "password-register", &body.ceremony).await?;
@@ -1852,6 +1879,7 @@ pub async fn password_register_finish(
         admitted,
     )
     .await?;
+    remember_place(&app, peer, &headers, &session.name).await;
     Ok(Json(session))
 }
 
@@ -1912,11 +1940,56 @@ pub async fn password_login_finish(
     let name =
         name.ok_or_else(|| ServerError::Corrupt("password ceremony without a name".into()))?;
     let finished = password_finish(&app, &name, &state, &body.finalization, device);
-    limit_guesses(&app, peer, &headers, &name, finished).await
+    let session = limit_guesses(&app, peer, &headers, &name, finished).await?;
+    remember_place(&app, peer, &headers, &name).await;
+    Ok(session)
+}
+
+/// The place `ip` is for the account `name`, as it is stored: its site, so
+/// hashed with the name and a secret of this server that a row names no
+/// address, nor shows that two accounts signed in from one place.
+fn place(app: &App, name: &str, ip: IpAddr) -> Vec<u8> {
+    let key = app.server.secret(b"sign-in places");
+    let mut mac = HmacSha256::new_from_slice(&key).expect("any key length");
+    mac.update(name.as_bytes());
+    // Ends the name, which can't hold it.
+    mac.update(&[0]);
+    mac.update(community::site(ip).as_bytes());
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// Notes where `name` just signed in from. The sign-in stands without it, so
+/// a failure is only logged.
+async fn remember_place(app: &App, peer: SocketAddr, headers: &HeaderMap, name: &str) {
+    let ip = client_ip(app.config.behind_proxy, peer, headers);
+    let noted = async {
+        sqlx::query(
+            "INSERT INTO sign_in_places (name, place) VALUES ($1, $2)
+             ON CONFLICT (name, place) DO UPDATE SET last_at = now()",
+        )
+        .bind(name)
+        .bind(place(app, name, ip))
+        .execute(&app.pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM sign_in_places WHERE name = $1 AND place IN (
+                 SELECT place FROM sign_in_places WHERE name = $1 ORDER BY last_at DESC OFFSET $2)",
+        )
+        .bind(name)
+        .bind(PLACES_KEPT)
+        .execute(&app.pool)
+        .await
+    };
+    if let Err(e) = noted.await {
+        tracing::warn!(error = %e, "where an account signed in from wasn't noted");
+    }
 }
 
 /// Runs `attempt`, which checks a password of `name`, within the limits on
-/// wrong ones.
+/// wrong ones. Once the name's share is used up, only the places it signed
+/// in from before may go on, each within its site's share. A wrong password
+/// there is answered and charged as any place is then, so that nobody
+/// learns from an answer which places those are, nor which names have any.
 async fn limit_guesses<T>(
     app: &App,
     peer: SocketAddr,
@@ -1934,11 +2007,28 @@ async fn limit_guesses<T>(
         .wrong
         .charge(name, ip, Instant::now())
         .map_err(Failure::limited)?;
+    let used_up = wrong.by_name.as_ref().err().copied();
+    if let Some(wait) = used_up {
+        let before: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sign_in_places WHERE name = $1 AND place = $2)",
+        )
+        .bind(name)
+        .bind(place(app, name, ip))
+        .fetch_one(&app.pool)
+        .await?;
+        if !before {
+            wrong.keep();
+            return Err(Failure::limited(wait));
+        }
+    }
     let finished = attempt.await;
     if let Err(e) = &finished
         && matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
     {
         wrong.keep();
+        if let Some(wait) = used_up {
+            return Err(Failure::limited(wait));
+        }
     }
     finished
 }
@@ -3574,7 +3664,8 @@ mod tests {
                 charge.keep();
             }
         }
-        let refused = wrong.charge("owner", owners, now).err();
+        let owners = wrong.charge("owner", owners, now);
+        let refused = owners.and_then(|w| w.by_name.map(|_| ())).err();
         assert_eq!(refused, None, "seconds the owner is told to wait");
     }
 }

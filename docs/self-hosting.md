@@ -314,6 +314,7 @@ can show it to someone who helps.
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
+| Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
 | You lost the owner's password and every signed-in device | There is no way back into that account yet, also not from the machine | The server runs on, but nobody can manage it as its owner. Now, while you can: sign in on a second device, and give someone you trust a role with Administrator. |
 
@@ -415,7 +416,12 @@ deletes a friend request or invite from their inbox, it forgets who sent it.
 Caddy keeps no log of visits. It notes a request only when it fails on the
 way, as while the server restarts: when, which method, and what went wrong,
 never who asked or the address asked for. Its rate limits
-by network address live in memory only and reset when it restarts. Backups
+by network address live in memory only and reset when it restarts. For each
+account it keeps the last 10 places its owner signed in from, each for 180
+days, so that others guessing the password can't keep them out there. They
+are kept as a hash made with the server's key, not as addresses, but whoever
+has the database or a backup has that key too, and can work out the IPv4
+addresses by trying them all. Backups
 hold what the server held when they were taken: up to 4 weeks of it here,
 and as long as you keep the copies you make.
 

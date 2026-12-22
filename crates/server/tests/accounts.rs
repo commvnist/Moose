@@ -807,6 +807,8 @@ async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
     let mut http = Http::new(&server);
     http.forwarded_for = Some("10.1.0.1".into());
     password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    http.forwarded_for = Some("10.2.0.1".into());
+    assert_eq!(password_login(&http, "owner", "pw").await.status, 200);
     // Every /64 of one /56 spends the same 10 a minute.
     for n in 0..10 {
         http.forwarded_for = Some(format!("2001:db8:9:1{n:02x}::1"));
@@ -836,6 +838,18 @@ async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
         (429, "RATE_LIMITED"),
         "a wrong password past the name's share, from a fresh site"
     );
+    // The right one too, or an answer would tell that it was right.
+    let there = password_login(&http, "owner", "pw").await;
+    assert_eq!(there.status, 429, "the right password, from a fresh site");
+    // Where the owner signed up or in before, a wrong one is answered alike,
+    // and the right one still signs in.
+    for before in ["10.1.0.1", "10.2.0.1"] {
+        http.forwarded_for = Some(before.into());
+        let wrong = password_login(&http, "owner", "guess").await;
+        assert_eq!((wrong.status, wrong.code()), (429, "RATE_LIMITED"));
+        let right = password_login(&http, "owner", "pw").await;
+        assert_eq!(right.status, 200, "{before}: {:?}", right.body);
+    }
 }
 
 #[tokio::test]
