@@ -1394,6 +1394,18 @@ impl CommunityService {
             .is_some_and(|c| c.slowmode_seconds > 0)
     }
 
+    /// The channels in slow mode now, as stored.
+    pub async fn slow_channels(&self) -> Vec<i64> {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let state = held.as_ref().map(|h| &h.access).or(guard.as_ref());
+        let channels = state.map(|c| &c.channels).into_iter().flatten();
+        channels
+            .filter(|(_, c)| c.slowmode_seconds > 0)
+            .map(|(id, _)| *id as i64)
+            .collect()
+    }
+
     /// Whether `member` may attach files in some channel now.
     pub async fn may_attach_somewhere(&self, member: &PublicKey, now: u64) -> bool {
         use moose_core::permissions::Permissions;

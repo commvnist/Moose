@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::kept::stop;
 use common::*;
 
 /// A founded server whose owner, Alice, is a home account with a group
@@ -755,4 +756,117 @@ async fn a_conversation_s_files_are_kept_without_who_uploaded_them() {
     assert_eq!(code(&refused), ErrorCode::NotFound);
     sent(&mut b, with_file).await.unwrap();
     assert_eq!(uploader().await, Vec::<u8>::new());
+}
+
+type OldRow = (i64, i64, Vec<u8>, Option<Vec<u8>>);
+
+/// What an earlier version stored, also one run for a while after this one:
+/// cleared at the next start. Slow mode and texts without a tag keep their
+/// sender, and so does the community.
+#[tokio::test]
+async fn senders_stored_before_are_forgotten_at_the_next_start() {
+    let (mut server, alice, mut a, bob, _, space) = group_with_bob().await;
+    let chat = text_channel(&mut a, &alice, 0).await;
+    let slow = text_channel(&mut a, &alice, 3600).await;
+    let db = server.pool.clone();
+    let tag = moose_core::deletion::tag(&[1; 32]).to_vec();
+    let his = bob.device.public().to_vec();
+    let hers = alice.device.public().to_vec();
+    // Id, space, channel, device, control, send id, tag, what it deletes.
+    let rows = [
+        (1i64, space, chat, &his, false, Some(1u8), true, false),
+        // Another device's, with the same send id and tag.
+        (2, space, chat, &hers, false, Some(1), true, false),
+        (3, space, chat, &his, true, Some(3), false, false),
+        (4, space, chat, &his, false, Some(4), false, true),
+        (5, space, chat, &his, true, None, false, false),
+        (6, space, chat, &his, false, Some(6), false, false),
+        (7, space, slow, &his, false, Some(7), true, false),
+        (8, 0, chat, &his, false, Some(8), true, false),
+    ];
+    let start = async |round: u8| {
+        let server = TestServer::start_on(db.clone()).await;
+        let stored: Vec<OldRow> =
+            sqlx::query_as("SELECT id, space, sender_device, send_id FROM messages ORDER BY id")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        let sealed = |id: u8, tag: &[u8]| {
+            let all = [b"moose.v1 sealed-send-id", &[id; 16][..], tag].concat();
+            Some(<sha2::Sha256 as sha2::Digest>::digest(all)[..16].to_vec())
+        };
+        let s = space as i64;
+        let none = Vec::new;
+        assert_eq!(
+            stored,
+            [
+                (1, s, none(), sealed(1, &tag)),
+                (2, s, none(), None),
+                (3, s, none(), sealed(3, &[])),
+                (4, s, none(), sealed(4, &[])),
+                (5, s, none(), None),
+                (6, s, his.clone(), Some(vec![6; 16])),
+                (7, s, his.clone(), Some(vec![7; 16])),
+                (8, 0, his.clone(), Some(vec![8; 16])),
+            ],
+            "round {round}"
+        );
+        let files: Vec<Vec<u8>> = sqlx::query_scalar("SELECT uploader FROM blobs ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+        // Sent in the conversation, waiting there, sent in the community.
+        assert_eq!(files, [vec![], vec![9], vec![9]], "round {round}");
+        let due: bool = sqlx::query_scalar("SELECT vacuum_due FROM senders_forgotten")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(!due, "round {round}");
+        server
+    };
+    stop(&mut server);
+    for (id, space, channel, device, control, send_id, tagged, deletes) in rows {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control,
+                                   send_id, delete_tag, deletes)
+             VALUES ($1, $2, $3, $4, 1, '\\x01', extract(epoch FROM now())::bigint, $5, $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(space as i64)
+        .bind(channel as i64)
+        .bind(device)
+        .bind(control)
+        .bind(send_id.map(|n| vec![n; 16]))
+        .bind(tagged.then_some(&tag))
+        .bind(deletes.then_some(vec![1u8]))
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    for (id, space, message) in [(1u8, space, Some(1i64)), (2, space, None), (3, 0, Some(8))] {
+        sqlx::query(
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                                read_hash, complete, created_at, attached_at, message)
+             VALUES ($1, $2, $3, '\\x09', 4, $1, 1, decode(repeat('00', 32), 'hex'), true,
+                     extract(epoch FROM now())::bigint, $4, $5)",
+        )
+        .bind(vec![id; 16])
+        .bind(space as i64)
+        .bind(chat as i64)
+        .bind(message.map(|_| 1i64))
+        .bind(message)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let mut server = start(1).await;
+    stop(&mut server);
+    // 0.9.2, run again for a while, names them again.
+    sqlx::query("UPDATE messages SET sender_device = $1, send_id = $2 WHERE id = 3")
+        .bind(&his)
+        .bind(vec![3u8; 16])
+        .execute(&db)
+        .await
+        .unwrap();
+    start(2).await;
 }

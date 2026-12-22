@@ -39,6 +39,7 @@ pub mod replicas;
 pub mod reports;
 pub mod requests;
 pub mod sealed;
+pub mod senders;
 pub mod servers;
 pub mod shares;
 pub mod spaces;
@@ -784,6 +785,9 @@ pub async fn serve(
     let expiry = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         let mut told: Option<std::time::Instant> = None;
+        // Looked for again at each start: an earlier version run meanwhile,
+        // or a backup put back, stores senders again.
+        let mut senders_left = true;
         loop {
             tick.tick().await;
             if let Err(e) = expiring.community.expire().await {
@@ -844,6 +848,14 @@ pub async fn serve(
                 told = Some(std::time::Instant::now());
                 if let Err(e) = expiring.media.shares.tell().await {
                     tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
+                }
+            }
+            if senders_left {
+                match senders::forget(&expiring).await {
+                    Ok(done) => senders_left = !done,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "forgetting who sent what in conversations failed; retrying in an hour");
+                    }
                 }
             }
             expiring.swept.send_replace(true);
