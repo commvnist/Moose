@@ -36,7 +36,8 @@ import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
-import { isNewer, newerVersion, RELEASES } from "./update.js";
+import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
+import { browserName, checkServer, LATE_MS, MOST_BYTES, MOST_IN_ALL, serverAt } from "./webcheck.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /// The app's id on Windows, the same as the installer's (electron-builder.yml
@@ -100,6 +101,7 @@ const PICKER_HEADERS = {
   "referrer-policy": "no-referrer",
 };
 
+/// The setup page's, and the website check's.
 const SETUP_HEADERS = {
   "content-security-policy":
     "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -281,6 +283,134 @@ function newestRelease() {
   });
 }
 
+/// The keys that sign releases, deploy/release-signers: packed beside the
+/// app's code (electron-builder.yml).
+const signersPath = () => (app.isPackaged ? path.join(here, "..", "release-signers") : path.join(here, "..", "..", "deploy", "release-signers"));
+
+/// One answer from the network for the website check, whole, unpacked as a
+/// page's would be, and within the check's limits. In a session apart that
+/// keeps nothing; `onward` follows a redirect to another HTTPS address.
+/** @returns {Promise<import("./webcheck.js").Answer>} */
+function askFor(
+  /** @type {string} */ url,
+  /** @type {Record<string, string>} */ headers,
+  /** @type {{ left: number }} */ budget,
+  /** @type {AbortSignal} */ ended,
+  onward = false,
+) {
+  return new Promise((resolve, reject) => {
+    const request = net.request({
+      url,
+      session: session.fromPartition("webcheck", { cache: false }),
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "manual",
+    });
+    for (const [name, value] of Object.entries(headers)) request.setHeader(name, value);
+    const end = (/** @type {() => void} */ settle) => {
+      clearTimeout(late);
+      ended.removeEventListener("abort", stopped);
+      settle();
+    };
+    const fail = (/** @type {string} */ why) => {
+      end(() => reject(new Error(`${url} ${why}`)));
+      request.abort();
+    };
+    const stopped = () => fail("was asked for no longer");
+    const late = setTimeout(() => fail("didn't answer in time"), LATE_MS);
+    ended.addEventListener("abort", stopped);
+    let hops = 0;
+    request.on("redirect", (status, _method, to) => {
+      if (!onward) end(() => resolve({ status, headers: [], body: new Uint8Array() }));
+      else if (to.startsWith("https://") && ++hops <= 5) request.followRedirect();
+      else fail("leads elsewhere");
+    });
+    request.on("response", (response) => {
+      /** @type {Buffer[]} */
+      const parts = [];
+      let size = 0;
+      response.on("data", (part) => {
+        parts.push(part);
+        size += part.length;
+        budget.left -= part.length;
+        if (size > MOST_BYTES || budget.left < 0) fail("is too long");
+      });
+      response.on("end", () => {
+        const raw = response.rawHeaders;
+        const sent = raw.flatMap((name, i) => (i % 2 ? [] : [/** @type {[string, string]} */ ([name, raw[i + 1]])]));
+        end(() => resolve({ status: response.statusCode, headers: sent, body: Buffer.concat(parts) }));
+      });
+      response.on("error", (/** @type {Error} */ error) => fail(String(error)));
+    });
+    request.on("error", (error) => fail(String(error)));
+    if (ended.aborted) stopped();
+    else request.end();
+  });
+}
+
+/// Compares the website of `origin` with the releases (webcheck.js).
+async function checkWebsite(/** @type {string} */ origin, /** @type {AbortSignal} */ ended) {
+  const budget = { left: MOST_IN_ALL };
+  const releases = { left: MOST_IN_ALL };
+  const browser = { "User-Agent": browserName(process.platform, process.versions.chrome), "Accept-Language": "en-US,en;q=0.9" };
+  return checkServer({
+    origin,
+    current: app.getVersion(),
+    signers: await readFile(signersPath(), "utf8"),
+    get: (url, headers) => askFor(url, { ...browser, ...headers }, budget, ended),
+    newest: async () => {
+      const version = versionAt(await newestRelease());
+      if (!version) throw new Error("the releases page names no version");
+      return version;
+    },
+    fetch: async (version, file) => {
+      const answer = await askFor(releaseFile(version, file), { "User-Agent": APP, "Accept-Language": "en" }, releases, ended, true);
+      if (answer.status !== 200) throw new Error(`answered ${answer.status}`);
+      return answer.body;
+    },
+  });
+}
+
+/// The window that checks a server's website, one at a time.
+/** @type {BrowserWindow | null} */
+let checking = null;
+
+function openCheck() {
+  if (checking) return checking.focus();
+  const window = new BrowserWindow({
+    width: 560,
+    height: 640,
+    minWidth: 360,
+    minHeight: 420,
+    title: "Check a server's website",
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(here, "check", "preload.cjs"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webviewTag: false,
+      navigateOnDragDrop: false,
+    },
+  });
+  checking = window;
+  const closed = new AbortController();
+  window.removeMenu();
+  window.webContents.ipc.handle("servers", () => servers.map((origin) => new URL(origin).host));
+  window.webContents.ipc.handle("check", async (_event, /** @type {unknown} */ typed) => {
+    const origin = typeof typed === "string" ? serverAt(typed) : null;
+    if (!origin) return { kind: "address" };
+    return { host: new URL(origin).host, ...(await checkWebsite(origin, closed.signal)) };
+  });
+  window.once("ready-to-show", () => window.show());
+  window.on("closed", () => {
+    closed.abort();
+    checking = null;
+  });
+  window.loadURL("moose-app://check/index.html").catch((error) => console.error(`couldn't open the website check: ${error}`));
+}
+
 function guard(/** @type {Electron.WebContents} */ contents) {
   contents.setWindowOpenHandler(({ url }) => {
     openOutside(url);
@@ -321,6 +451,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
   });
   const setup = await filesOf(path.join(here, "setup"));
   const picker = await filesOf(path.join(here, "picker"));
+  const check = await filesOf(path.join(here, "check"));
 
   /** @param {Request} request */
   const handle = (request) => {
@@ -338,6 +469,11 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
     if (url.host === "picker") {
       const file = picker.get(url.pathname);
       return file && !file.endsWith(".cjs") ? respond(file, PICKER_HEADERS) : new Response("Not found", { status: 404 });
+    }
+    if (url.host === "check") {
+      // In the setup page's styles, which it shares.
+      const file = check.get(url.pathname) ?? (url.pathname.endsWith(".css") ? setup.get(url.pathname) : undefined);
+      return file && !file.endsWith(".cjs") ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
     }
     const file = url.host === "setup" ? setup.get(url.pathname) : undefined;
     return file ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
@@ -505,6 +641,8 @@ function menu() {
       submenu: [
         { label: "Open Invite Link…", accelerator: "CmdOrCtrl+O", click: () => show(SETUP_URL) },
         ...(serverItems.length ? [{ type: /** @type {const} */ ("separator") }, ...serverItems] : []),
+        { type: "separator" },
+        { label: "Check a Server's Website…", click: () => openCheck() },
         { type: "separator" },
         ...updateItems(),
         ...settingItems(),

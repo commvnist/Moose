@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'" />
+    <title>Check a server's website</title>
+    <link rel="stylesheet" href="check.css" />
+    <script type="module" src="check.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Check a server's website</h1>
+      <p class="muted">
+        Someone who uses Moose in a browser runs the code their server sends. This compares it with the code the project released and signed.
+      </p>
+      <form>
+        <label for="server">Server</label>
+        <div class="field">
+          <input id="server" name="server" placeholder="chat.example.org" autocomplete="off" spellcheck="false" list="servers" autofocus />
+          <button class="primary" type="submit">Check</button>
+        </div>
+        <datalist id="servers"></datalist>
+      </form>
+      <section id="result" role="status" tabindex="-1"></section>
+    </main>
+  </body>
+</html>

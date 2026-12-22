@@ -93,6 +93,28 @@ built into it, which protects nothing: the app takes that for no store. It
 settles which keyring it uses once, so one that was locked when the app
 started is used only after the app was quit and opened again.
 
+### Checking a server's website
+
+Someone who uses Moose in a browser runs the code their server sends them.
+File › Check a Server's Website… compares that code with a release's
+(`src/webcheck.js`): it asks the server for every web file as Chrome does,
+compressed and not, and for the page at each address the app has, and
+compares them, and the headers that keep the page to its own code, with the
+lists the project signed. The newest release is asked for at `github.com`,
+then up to 10 before it. The keys that may sign are packed in the app
+(`deploy/release-signers`). Nothing the server sends is run.
+
+It shows what the server sent to this computer, just now. A server can send
+something else to someone else, or later, and one that looks closely can tell
+this check from a visitor. A service that stands between the
+server and its visitors and rewrites pages shows as a change. A server older
+than 0.10.0, or one its owner built, can't be told from a changed one, and
+the app says so. The server sees your IP address, as when you open its
+website; `github.com` isn't told which server you check.
+
+`node scripts/webcheck.mjs` makes the same check from a terminal, against a
+release in a folder.
+
 ### Passkeys
 
 The app signs in with a password (OPAQUE: the server never learns it). It
@@ -171,4 +193,5 @@ MOOSE_TEST_DATABASE_URL=postgres://… npm test
 Playwright against a real server on a fresh database. Chromium won't run
 its sandbox as root; run the tests as an ordinary user (on Linux without a
 display, under `xvfb-run`). The test of a real keyring needs `gnome-keyring`
-and `dbus-daemon`, and is skipped without them.
+and `dbus-daemon`, and is skipped without them. The website check's tests
+need `ssh-keygen` and `openssl`.
