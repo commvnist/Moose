@@ -7,6 +7,21 @@ def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
+// The key releases are signed with (android/README.md, "Release builds"):
+// a PKCS12 keystore holding it under the alias "moose", and its password,
+// from the environment, or else from a file git ignores: signing.properties
+// beside gradlew, or the one MOOSE_ANDROID_SIGNING names. Debug builds use
+// neither.
+def releaseKey = System.getenv('MOOSE_ANDROID_KEY')
+def releaseKeyPassword = System.getenv('MOOSE_ANDROID_KEY_PASSWORD')
+if (!releaseKey) {
+    def signing = new Properties()
+    def signingFile = rootProject.file(System.getenv('MOOSE_ANDROID_SIGNING') ?: 'signing.properties')
+    if (signingFile.exists()) signingFile.withInputStream { signing.load(it) }
+    releaseKey = signing['key']
+    releaseKeyPassword = signing['password']
+}
+
 android {
     namespace = "io.github.commvnist.moose"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -22,12 +37,41 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            if (releaseKey && releaseKeyPassword) {
+                storeFile rootProject.file(releaseKey)
+                storeType 'pkcs12'
+                storePassword releaseKeyPassword
+                keyAlias 'moose'
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
     buildTypes {
         release {
+            signingConfig signingConfigs.release
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
+}
+
+// Without the key, Gradle would leave a release unsigned, which no phone
+// installs, or fail only at its end; with another key, no phone would take
+// it for an update. ReleaseKey.java says so before anything is built.
+gradle.taskGraph.whenReady { graph ->
+    if (!graph.hasTask("$project.path:packageRelease") && !graph.hasTask("$project.path:signReleaseBundle")) return
+    def java = new File(System.getProperty('java.home'), 'bin/java').path
+    def check = new ProcessBuilder(java, rootProject.file('../scripts/ReleaseKey.java').path, rootProject.file('..').path)
+    check.environment().putAll([
+        MOOSE_ANDROID_KEY: releaseKey ?: '',
+        MOOSE_ANDROID_KEY_PASSWORD: releaseKeyPassword ?: '',
+        MOOSE_ANDROID_OWN_KEY: System.getenv('MOOSE_ANDROID_OWN_KEY') ?: '',
+    ])
+    def running = check.redirectErrorStream(true).start()
+    def said = running.inputStream.text.trim()
+    if (running.waitFor() != 0) throw new GradleException(said)
 }
 
 dependencies {

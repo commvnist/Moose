@@ -42,6 +42,13 @@ by hand.
   as a file and the install files, signed with the rest. `RELEASE` in it
   names the version, the day and each file's size, in a form other programs
   can read (docs/releases.md).
+- **A signed Android app.** Releases have the Android app as an APK signed
+  with one kept key, so each installs over the one before.
+  **If you have a debug build, or one you built yourself, link a second
+  device or have your password and recovery key at hand before you change
+  to it:** Android makes you uninstall the old app first, and that deletes
+  its data, your keys and the messages kept on the phone included
+  ([android/README.md](android/README.md#install-and-update)).
 
 ## [0.8.1] - 2026-12-21
 

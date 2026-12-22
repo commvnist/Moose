@@ -229,6 +229,7 @@ npm run web && npx tsc -p . && xvfb-run -a npm test
 # android/ (Node 24, Java 21, the Android SDK)
 npm ci --ignore-scripts && npm run web && npx cap sync android
 cd native && ./gradlew --no-daemon testDebugUnitTest assembleDebug
+# and assembleRelease, with a throwaway key (scripts/check.sh)
 ```
 
 ### Server image and install test

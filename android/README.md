@@ -7,13 +7,12 @@ Moose for Android, built with Capacitor from the web app in `web/`.
 As in the desktop app (`desktop/README.md`), the app shows the web app from
 its own files under the address of the server it talks to, so the page
 works exactly as on the website while its code comes from this package,
-never from a server. No signed builds are published yet (see the main
-README): that holds for an app you built from source, as below, or got
-from someone you trust to have done so; the `moose-android-debug` APK
-that CI builds is a debug build, which anyone with the phone and a USB
-cable can read the app's data from. `AppWebViewClient` answers the app's pages
-and files on those servers; the API, other servers and the WebSocket go to
-the network unchanged. Web links open in the browser.
+never from a server. That holds for a release's app (below), and for one
+you built from source or got from someone you trust to have done so. The
+`moose-android-debug` APK that CI builds is a debug build, which anyone
+with the phone and a USB cable can read the app's data from.
+`AppWebViewClient` answers the app's pages and files on those servers; the
+API, other servers and the WebSocket go to the network unchanged. Web links open in the browser.
 
 On first start the app shows a setup page (shared with the desktop app):
 paste an invite link or your server's setup link, or share an invite
@@ -36,6 +35,35 @@ Once the person locks the device (Settings › Lock this device), its key
 is kept only wrapped under a PIN or passphrase (record 0007), the same
 code as the website's.
 
+## Install and update
+
+From version 0.9 on, each [release](https://github.com/commvnist/Moose/releases/latest)
+has the app as `moose-android.apk`. All of them are signed with one key, so a
+newer one installs over an older one and keeps your account. The SHA-256 of
+that key's certificate, to compare with what `apksigner verify --print-certs
+moose-android.apk` prints (it is in the Android SDK's build tools, and
+writes it in small letters without the colons):
+
+```
+05:E6:6B:DC:8F:62:86:64:7A:D4:01:27:87:7A:80:CB:1A:45:35:CB:F4:17:4D:C3:03:1B:4B:01:55:5F:C2:0D
+```
+
+**Coming from a debug build, or one you built yourself:** Android refuses to
+install a release over it, since another key signed it. It has to be
+uninstalled first, and **uninstalling deletes the app's data: your account's
+keys and the messages kept on the phone.** So before you uninstall it:
+
+1. Link a second device, such as a computer: open Moose there, choose **Use a
+   signed-in device**, and on the phone use Settings › Devices › **Link a
+   device**. Check that your messages show there. It can sign the new app in.
+2. If you have no second device, have your password and your recovery key at
+   hand. A recovery key you haven't saved yet is only on the phone, under
+   Settings › Account. You sign in again with the password; messages that no
+   other device keeps are gone.
+
+Then uninstall the old app, install the release, sign in, and remove the
+phone's old entry under Settings › Devices.
+
 ## Build
 
 Needs Node 24 (the Capacitor command line), Java 21, the Android SDK, and
@@ -48,9 +76,60 @@ npm run apk      # builds the web app, copies it in, and builds native/app/build
 ```
 
 Or open `native/` in Android Studio after `npm run web && npx cap sync android`.
-No APK is published yet. Each push and pull request that changes the
-app builds a debug one in GitHub Actions (the `apps` workflow's
-`moose-android-debug` artifact), which takes a GitHub account to download.
+Each push and pull request that changes the app builds a debug APK in GitHub
+Actions (the `apps` workflow's `moose-android-debug` artifact), which takes a
+GitHub account to download.
 
 `native/app/src/test` holds unit tests for which addresses run as the app
 (`./gradlew testDebugUnitTest`).
+
+## Release builds
+
+A release is signed with one kept key. Android installs an update only if
+the same key signed it, so a lost key means that everyone has to uninstall
+the app, with its data, to get the next version; and whoever has the key and
+its password can sign an app that phones take for an update of this one.
+`release-certificate` holds the SHA-256 of its certificate, and a release build
+with any other key stops. It was made with this, in a folder outside the
+repository:
+
+```sh
+keytool -genkeypair -keystore moose-android.p12 -storetype PKCS12 -alias moose \
+  -keyalg RSA -keysize 4096 -validity 18250 -dname "CN=Moose"
+```
+
+`keytool` comes with Java. It asks for a password, which protects the file:
+use a long, random one. Keep a copy of the file and of the password offline,
+apart from each other, and check that the copy opens (this shows the key's
+SHA-256 fingerprint, which is no secret):
+
+```sh
+keytool -list -v -keystore moose-android.p12 -alias moose
+```
+
+A release build takes the key from two variables, the file by its full path:
+
+```sh
+export MOOSE_ANDROID_KEY=/path/to/moose-android.p12
+read -rs MOOSE_ANDROID_KEY_PASSWORD && export MOOSE_ANDROID_KEY_PASSWORD   # in bash: type it, then Enter
+npm run release   # makes native/app/build/outputs/apk/release/app-release.apk
+```
+
+or, where they aren't set, from the file `native/signing.properties`, which
+git ignores (in it, write a path with `/`, also on Windows, and a `\` in the
+password twice):
+
+```properties
+key=/path/to/moose-android.p12
+password=…
+```
+
+Without a key, or with one that doesn't open or isn't the kept one, a release
+build stops before it builds anything. Debug builds don't look at it.
+
+To make a release build of your own, make a key of your own with the command
+above, and set `MOOSE_ANDROID_OWN_KEY=1` beside the two variables. It doesn't
+install over a release, nor a release over it ("Install and update").
+
+Raise `versionCode` in `native/app/build.gradle` with every release: Android
+refuses to go back to a lower one.
