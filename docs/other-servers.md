@@ -31,8 +31,11 @@ at a time for each such account, and at most a tenth of
 `MOOSE_MEDIA_MAX_GB` for each conversation, messages and files together.
 It answers other servers only about conversations whose members it is home
 to, or that a member asked it to copy for another server, and a conversation
-moves at most once a week. To keep conversations where they were started,
-run `sudo moose set MOOSE_HUB_MOVES=false`.
+moves at most once a week. If the old server goes away for good just after a
+conversation moved here, your server opens it with what it copied. If your
+server can't tell whether it moved here, it keeps the copy for 90 days. To
+keep conversations where they were started, run
+`sudo moose set MOOSE_HUB_MOVES=false`.
 
 ## Copies of conversations
 

@@ -878,3 +878,299 @@ async fn a_hub_back_from_long_away_that_fails_once_is_asked_again_soon() {
     })
     .await;
 }
+
+/// The sequences of `space`'s log as `server` stored it.
+async fn sequences(server: &TestServer, space: u64) -> Vec<i64> {
+    sqlx::query_scalar("SELECT sequence FROM governance_log WHERE space = $1 ORDER BY sequence")
+        .bind(space as i64)
+        .fetch_all(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// Waits until `server` stored `space`'s log through entry `head`.
+async fn until_stored_through(server: &TestServer, space: u64, head: u64) {
+    until("storing the hub's newest entry", || async {
+        sequences(server, space).await.last() == Some(&(head as i64))
+    })
+    .await;
+    assert_eq!(
+        sequences(server, space).await,
+        Vec::from_iter(0..=head as i64),
+        "every entry before it is stored too"
+    );
+}
+
+fn nickname(person: &Person, nickname: &str) -> Change {
+    Change::SetNickname(pb::SetNickname {
+        member: person.id().to_vec(),
+        nickname: nickname.into(),
+        ..Default::default()
+    })
+}
+
+/// A write of the log that failed leaves the replica where it was: it takes
+/// the same entries again, without a restart.
+#[tokio::test]
+async fn a_replica_catches_up_after_a_write_of_its_log_failed() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    // A sequence goes on when its transaction is rolled back: it counts the
+    // writes that failed.
+    for sql in [
+        "CREATE SEQUENCE refused",
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN PERFORM nextval('refused'); RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE INSERT ON governance_log
+         FOR EACH ROW EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&b.pool).await.unwrap();
+    }
+    let change = nickname(&chat.alice, "one");
+    let entry = chat.at_a_alice.entry(&chat.alice.identity, change).await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+    until("a write of the replica's log failing", || async {
+        sqlx::query_scalar("SELECT is_called FROM refused")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    sqlx::query("DROP TRIGGER refuse ON governance_log")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    let change = nickname(&chat.alice, "two");
+    let entry = chat.at_a_alice.entry(&chat.alice.identity, change).await;
+    let head = chat.at_a_alice.submit(entry).await.unwrap().sequence;
+    until_stored_through(b, id, head).await;
+}
+
+/// A page of the log with an entry that doesn't follow on leaves the replica
+/// where it was: once its hub gives the right one, none is missing.
+#[tokio::test]
+async fn a_page_refused_half_way_leaves_no_gap_in_a_replica() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    let head = chat.at_a_alice.head().await;
+    let signed = |sequence, previous, name: &str| {
+        let change = nickname(&chat.alice, name);
+        sign_entry(
+            &chat.alice.identity,
+            sequence,
+            Some(previous),
+            now(),
+            change,
+        )
+    };
+    let one = signed(head.sequence + 1, head.hash.try_into().unwrap(), "one");
+    let wrong = signed(head.sequence + 2, [9; 32], "wrong");
+    let right = signed(head.sequence + 2, entry_hash(&one), "right");
+    // Counts the entries b began to store: a sequence goes on when its
+    // transaction is rolled back.
+    for sql in [
+        "CREATE SEQUENCE tried",
+        "CREATE FUNCTION tried() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN PERFORM nextval('tried'); RETURN NEW; END $$",
+        "CREATE TRIGGER tried BEFORE INSERT ON governance_log
+         FOR EACH ROW EXECUTE FUNCTION tried()",
+    ] {
+        sqlx::query(sql).execute(&b.pool).await.unwrap();
+    }
+    let mut tx = a.pool.begin().await.unwrap();
+    for (sequence, entry) in [(head.sequence + 1, &one), (head.sequence + 2, &wrong)] {
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(chat.space as i64)
+        .bind(sequence as i64)
+        .bind(entry_hash(entry).as_slice())
+        .bind(entry.encode_to_vec())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    // Storing the page's first entry, b has read the wrong one after it.
+    until("b reading the page", || async {
+        sqlx::query_scalar("SELECT is_called FROM tried")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    sqlx::query(
+        "UPDATE governance_log SET hash = $3, entry = $4 WHERE space = $1 AND sequence = $2",
+    )
+    .bind(chat.space as i64)
+    .bind(head.sequence as i64 + 2)
+    .bind(entry_hash(&right).as_slice())
+    .bind(right.encode_to_vec())
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    until_stored_through(b, id, head.sequence + 2).await;
+}
+
+/// A server starts with conversations whose stored logs miss an entry: the
+/// copy of one hosted elsewhere is read from its hub again, and one hosted
+/// here is answered as unavailable, with nothing of it deleted.
+#[tokio::test]
+async fn a_server_starts_with_logs_that_miss_an_entry() {
+    let mut all = servers(&[A, B]).await;
+    let b = all.pop().unwrap();
+    let a = &all[0];
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    let mut bob = at_home(&b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    let head = chat.at_a_alice.head().await.sequence;
+    let hosted = conversation(&b, pb::SpaceKind::Direct).await;
+    for space in [id, hosted.space] {
+        sqlx::query("DELETE FROM governance_log WHERE space = $1 AND sequence = 1")
+            .bind(space as i64)
+            .execute(&b.pool)
+            .await
+            .unwrap();
+    }
+    let left = sequences(&b, hosted.space).await;
+    let b = b.restart_with(|_| {}).await;
+    let document = chat.bob.document_at("bob@b.example", 1);
+    let (mut bob, _) = Client::login_with(&b, &chat.bob, document).await;
+    until_stored_through(&b, id, head).await;
+    let started = Instant::now();
+    while let Err(e) = bob.open_space(id).await {
+        assert!(started.elapsed() < Duration::from_secs(30), "{e:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let document = hosted.alice.document_at("alice@a.example", 1);
+    let (mut alice, _) = Client::login_with(&b, &hosted.alice, document).await;
+    let refused = alice.open_space(hosted.space).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Unavailable, "{refused:?}");
+    assert_eq!(sequences(&b, hosted.space).await, left);
+}
+
+/// A replica whose stored log is damaged before its member at home joined
+/// is kept, with its messages, while its hub answers but can't give the log.
+#[tokio::test]
+async fn a_damaged_replica_is_kept_while_its_hub_gives_no_log() {
+    let mut all = servers(&[A, B]).await;
+    let b = all.pop().unwrap();
+    let a = &all[0];
+    let chat = conversation(a, pb::SpaceKind::Direct).await;
+    store_message(a, chat.space, chat.channel, b"kept").await;
+    let mut bob = at_home(&b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    sqlx::query("DELETE FROM governance_log WHERE space = $1 AND sequence = 1")
+        .bind(id as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    let left = sequences(&b, id).await;
+    // Counts how often a reads the entry it can't give. Its connections are
+    // replaced, since their prepared statements read the table renamed.
+    let mut own = a.pool.acquire().await.unwrap().detach();
+    for sql in [
+        "CREATE SEQUENCE asked",
+        "CREATE FUNCTION unreadable() RETURNS bytea LANGUAGE plpgsql STABLE
+         AS $$ BEGIN PERFORM nextval('asked'); RETURN '\\x00'; END $$",
+        "ALTER TABLE governance_log RENAME TO whole_log",
+        "CREATE VIEW governance_log AS SELECT space, sequence, hash, appended_at,
+             CASE sequence WHEN 1 THEN unreadable() ELSE entry END AS entry FROM whole_log",
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname = current_database() AND pid <> pg_backend_pid()",
+    ] {
+        sqlx::query(sql).execute(&mut own).await.unwrap();
+    }
+    let b = b.restart_with(|_| {}).await;
+    // The process before may have held the replica, for 90 seconds yet.
+    sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1")
+        .bind(id as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    // Asked again, b has done with the first answer.
+    until("the hub asked twice, or the replica deleted", || async {
+        let asked: i64 = sqlx::query_scalar("SELECT last_value FROM asked")
+            .fetch_one(&a.pool)
+            .await
+            .unwrap();
+        asked >= 2 || sequences(&b, id).await.is_empty()
+    })
+    .await;
+    assert_eq!(sequences(&b, id).await, left);
+    assert_eq!(stored(&b, id).await.len(), 1);
+}
+
+/// A conversation that moved to a home keeping a replica of it is opened
+/// there with what the replica holds when its old server goes away for good
+/// just after, and new messages come after those it holds.
+#[tokio::test]
+async fn a_replica_lands_where_its_conversation_moved_though_the_old_hub_is_gone() {
+    let (mut all, cut) = servers_linking_with(&[A, B], &[(B, A)], |_, _, c| {
+        c.move_wait = Duration::from_secs(3);
+    })
+    .await;
+    let b = all.pop().unwrap();
+    let a = &all[0];
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let mut bob = at_home(&b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    let head = chat.at_a_alice.head().await;
+    let moved = sign_entry(
+        &chat.alice.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now(),
+        Change::HubMove(pb::HubMove {
+            space: id,
+            to_domain: B.into(),
+            reason: pb::MoveReason::Manual as i32,
+            base_sequence: head.sequence,
+            reachability: vec![],
+        }),
+    );
+    chat.at_a_alice.submit(moved).await.unwrap();
+    let started = Instant::now();
+    while sequences(&b, id).await.last() != Some(&(head.sequence as i64 + 1)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the replica didn't take the move within 30 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cut.send_replace(true);
+    // Nor is it written before it landed, by a process started meanwhile:
+    // the one landing it stopped, and its lease holds until it lapses.
+    let b = b.restart_with(|_| {}).await;
+    let document = chat.bob.document_at("bob@b.example", 1);
+    let (mut bob, _) = Client::login_with(&b, &chat.bob, document).await;
+    bob.open_space(id).await.unwrap();
+    let entry = bob.entry(&chat.bob.identity, invite(b"too soon")).await;
+    let refused = bob.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoving, "{refused:?}");
+    sqlx::query("UPDATE spaces SET progress_at = NULL WHERE id = $1 AND NOT landed")
+        .bind(id as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    until("the replica landing", || async {
+        sqlx::query_scalar("SELECT landed AND NOT replica FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let entry = bob.entry(&chat.bob.identity, invite(b"at b")).await;
+    bob.submit(entry).await.unwrap();
+    assert_eq!(stored(&b, id).await, stored(a, chat.space).await);
+    let highest = stored(&b, id).await.last().unwrap().0;
+    assert!(store_message(&b, id, chat.channel, b"new").await > highest);
+}

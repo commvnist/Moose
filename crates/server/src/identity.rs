@@ -150,7 +150,7 @@ pub async fn login(
     let document = if new && !keeps() {
         claimed
     } else {
-        accept_document(pool, events, presented, known, Some(&device))
+        accept_document(pool, events, presented, known, Some((&device, server_name)))
             .await?
             .0
     };
@@ -240,6 +240,7 @@ impl From<sqlx::Error> for LoginError {
 pub async fn publish(
     pool: &PgPool,
     events: &Events,
+    server_name: &str,
     publisher: &Session,
     presented: &Signed,
     known: KnownIdentity,
@@ -257,7 +258,7 @@ pub async fn publish(
         events,
         presented,
         Some(known),
-        Some(&publisher.device),
+        Some((&publisher.device, server_name)),
     )
     .await?;
     Ok(changed)
@@ -270,16 +271,16 @@ pub async fn publish(
 /// the open connections of the devices it newly revokes, wherever they
 /// are.
 ///
-/// `device` is the device that signed for the request, if one did. An
-/// account here takes a new address only from a device signed in to it
-/// (`may_readdress`); from anyone else the document is answered for, and
-/// not stored.
+/// `device` is the device that signed for the request, if one did, and this
+/// server's name. An account here takes a new address only from a device
+/// signed in to it (`may_readdress`); from anyone else the document is
+/// answered for, and not stored.
 pub async fn accept_document(
     pool: &PgPool,
     events: &Events,
     presented: &Signed,
     known: Option<KnownIdentity>,
-    device: Option<&PublicKey>,
+    device: Option<(&PublicKey, &str)>,
 ) -> Result<(Document, Option<Signed>), LoginError> {
     loop {
         // Decided again on the document stored meanwhile, if any was.
@@ -298,7 +299,7 @@ async fn accept_over_stored(
     events: &Events,
     presented: &Signed,
     known: Option<KnownIdentity>,
-    device: Option<&PublicKey>,
+    device: Option<(&PublicKey, &str)>,
 ) -> Result<Option<(Document, Option<Signed>)>, LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
@@ -368,11 +369,30 @@ async fn accept_over_stored(
         return Ok(Some((newest, None)));
     }
     let over = stored.as_ref().map(|s| s.encode_to_vec());
-    if !store(pool, &newest, presented, Some(&over.unwrap_or_default())).await? {
+    let account = holds_account(pool, &newest.identity_key).await?;
+    let mut tx = pool.begin().await.map_err(ServerError::from)?;
+    if !store(
+        &mut *tx,
+        &newest,
+        presented,
+        Some(&over.unwrap_or_default()),
+    )
+    .await?
+    {
+        drop(tx);
         let now = stored_document(pool, &document.identity_key).await?;
         return Ok((now == stored).then_some((newest, None)));
     }
-    forget_other_move(pool, &newest).await?;
+    if account {
+        let before = stored
+            .as_ref()
+            .and_then(|s| identity::verify_document(s).ok());
+        for listing in before.iter().chain([&newest]) {
+            note_listed(&mut tx, listing).await?;
+        }
+    }
+    forget_other_move(&mut *tx, &newest).await?;
+    tx.commit().await.map_err(ServerError::from)?;
     // Removals new against the stored document; the rest were closed
     // when their removal was stored. With none stored, every removal:
     // a device may have signed in on the community's copy, which is
@@ -399,6 +419,35 @@ pub(crate) async fn forget_other_move(
     Ok(())
 }
 
+/// Keeps when this server first took a document listing each device of
+/// `document`, an account's (see the table `listed_devices`). Of a document
+/// that replaces another, the one before is noted first: an account from
+/// before the table has nothing noted yet.
+pub(crate) async fn note_listed(
+    conn: &mut sqlx::PgConnection,
+    document: &Document,
+) -> Result<(), ServerError> {
+    let listed: Vec<Vec<u8>> = document
+        .devices
+        .iter()
+        .filter(|d| !document.revoked.contains(&d.device_key))
+        .map(|d| d.device_key.to_vec())
+        .collect();
+    sqlx::query(
+        "INSERT INTO listed_devices (identity_key, device_key, turn)
+         SELECT $1, device, (SELECT coalesce(max(turn) + 1, 0) FROM listed_devices
+                             WHERE identity_key = $1)
+         FROM unnest($2::bytea[]) device
+         ON CONFLICT (identity_key, device_key) DO UPDATE SET left_itself = false
+           WHERE listed_devices.left_itself",
+    )
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(listed)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Whether an account here has this identity key.
 pub(crate) async fn holds_account(
     pool: &PgPool,
@@ -414,22 +463,27 @@ pub(crate) async fn holds_account(
 
 /// Whether `device` may give the account whose document is `held` the
 /// address in `new`: only one signed in to the account, which the identity
-/// key alone can't make, and only for another server or a move back, not
-/// for another name here. The address is where people are sent who look the
-/// account up, and where its own devices go.
+/// key alone can't make, and only for another server, by the rule for moves
+/// (`crate::account::device_may_move`), or a move back to `server_name`,
+/// this one, not for another name here. The address is where people are sent
+/// who look the account up, and where its own devices go.
 async fn may_readdress(
     pool: &PgPool,
     held: &Document,
     new: &Document,
-    device: Option<&PublicKey>,
+    device: Option<(&PublicKey, &str)>,
 ) -> Result<bool, ServerError> {
-    let Some(device) = device else {
+    let Some((device, server_name)) = device else {
         return Ok(false);
     };
     if held.address.host() == new.address.host() || held.revoked.contains(device) {
         return Ok(false);
     }
-    crate::account::device_signed_in(pool, &held.identity_key, device).await
+    Ok(
+        crate::account::device_signed_in(pool, &held.identity_key, device).await?
+            && (new.address.host().to_string() == server_name
+                || crate::account::device_may_move(pool, held, device).await?),
+    )
 }
 
 pub(crate) async fn stored_document(

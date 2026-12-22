@@ -15,6 +15,8 @@ import { Readable } from "node:stream";
 export const MAX_PAGE_BYTES = 512 * 1024;
 /// The largest image read, in bytes; the app shrinks it before sending.
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+/// The longest `<meta>` tag read, in characters. A real one is far shorter.
+const MAX_TAG_LENGTH = 8192;
 const MAX_REDIRECTS = 3;
 const TIMEOUT_MS = 5000;
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -222,15 +224,42 @@ function clip(/** @type {string} */ text, /** @type {number} */ max) {
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join("")}…`;
 }
 
+/// The `<meta>` tags of `html`. This and what reads the tags look at each
+/// character a fixed number of times: the page is a stranger's, and may be
+/// made to take long.
+function* metaTags(/** @type {string} */ html) {
+  const start = /<meta\b/gi;
+  for (let found = start.exec(html); found; found = start.exec(html)) {
+    const end = html.indexOf(">", found.index);
+    if (end < 0) return;
+    if (end - found.index < MAX_TAG_LENGTH) yield html.slice(found.index, end + 1);
+    start.lastIndex = end + 1;
+  }
+}
+
+/// The text of `html`'s first title that is closed, or "".
+function titleText(/** @type {string} */ html) {
+  const start = /<title\b/i.exec(html);
+  const from = start ? html.indexOf(">", start.index) + 1 : 0;
+  if (from === 0) return "";
+  const text = html.slice(from);
+  const end = text.search(/<\/title>/i);
+  return end < 0 ? "" : text.slice(0, end);
+}
+
 /// What a page's head says of it: Open Graph first, then its title and
 /// description. Within the limits moose-client's `rich` checks.
+/** @typedef {{ title: string, description: string, site: string, image: URL | null }} PageDescription */
+/** @returns {PageDescription} */
 export function describePage(/** @type {string} */ html, /** @type {URL} */ url) {
   const head = html.slice(0, MAX_PAGE_BYTES);
   /** @type {Record<string, string>} */
   const meta = {};
-  for (const tag of head.match(/<meta\b[^>]*>/gi) ?? []) {
+  for (const tag of metaTags(head)) {
     const attrs = Object.fromEntries(
-      [...tag.matchAll(/([a-z:-]+)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/gi)].map((m) => [
+      // A name is only tried from its first letter: from each of them, a
+      // long one without a value would take the square of its length.
+      [...tag.matchAll(/(?<![a-z:-])([a-z:-]+)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/gi)].map((m) => [
         m[1].toLowerCase(),
         m[3] ?? m[4] ?? m[5] ?? "",
       ]),
@@ -238,8 +267,7 @@ export function describePage(/** @type {string} */ html, /** @type {URL} */ url)
     const key = (attrs.property ?? attrs.name ?? "").toLowerCase();
     if (key && attrs.content !== undefined && !(key in meta)) meta[key] = decode(attrs.content);
   }
-  const titleTag = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(head);
-  const title = meta["og:title"] || meta["twitter:title"] || (titleTag ? decode(titleTag[1]) : "");
+  const title = meta["og:title"] || meta["twitter:title"] || decode(titleText(head));
   const description = meta["og:description"] || meta["twitter:description"] || meta.description || "";
   let image = null;
   const imageUrl = meta["og:image"] || meta["twitter:image"];
@@ -260,8 +288,13 @@ export function describePage(/** @type {string} */ html, /** @type {URL} */ url)
 
 /// A preview of `link`, or null when it can't be made. Its image, if any,
 /// is returned as fetched; the app redraws it small before sending.
-/** @param {(url: string, init: RequestInit) => Promise<Response>} fetcher */
-export async function makePreview(fetcher, /** @type {unknown} */ link) {
+/// `describe` is `describePage`, or what runs it elsewhere.
+/**
+ * @param {(url: string, init: RequestInit) => Promise<Response>} fetcher
+ * @param {unknown} link
+ * @param {(html: string, url: URL) => PageDescription | Promise<PageDescription>} describe
+ */
+export async function makePreview(fetcher, link, describe = describePage) {
   if (typeof link !== "string" || link.length > 2048) return null;
   const url = previewable(link);
   if (!url) return null;
@@ -278,7 +311,7 @@ export async function makePreview(fetcher, /** @type {unknown} */ link) {
       return null;
     }
     const html = new TextDecoder().decode((await readUpTo(page.response, MAX_PAGE_BYTES)) ?? undefined);
-    const described = describePage(html, page.url);
+    const described = await describe(html, page.url);
     if (!described.title && !described.description) return null;
     let image = null;
     if (described.image) {

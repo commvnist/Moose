@@ -22,6 +22,8 @@ const STORE = "kv";
 /// The messages kept, in a database of their own, so the account's
 /// database keeps the version every release of the app opens it at.
 const HISTORY_DB = "moose-history";
+/// The places push notifications name, for the service worker (sw/sw.js).
+const PUSH_DB = "moose-push";
 /// How many bytes of sealed messages a device keeps before the oldest go.
 export const HISTORY_LIMIT = 2 * 1024 ** 3;
 /// The search index of the kept messages, in a database of its own: an
@@ -805,6 +807,7 @@ export class Store {
       deleting.onsuccess = () => resolve();
       deleting.onerror = () => reject(deleting.error);
     });
+    await forgetPushNames();
   }
 
   /// How this device unlocks, while it is locked; null once open.
@@ -1405,8 +1408,9 @@ export class Store {
     await this.finishForgetting().catch((error: unknown) => {
       console.error("moose: the messages kept aren't deleted yet; the next start goes on with it:", error);
     });
-    // The places push notifications name (worker.ts, nameToken).
-    indexedDB.deleteDatabase("moose-push");
+    await forgetPushNames().catch((error: unknown) => {
+      console.error("moose: the names push notifications show weren't deleted:", error);
+    });
   }
 
   /// Deletes the messages of an account no longer here, where that didn't
@@ -1753,6 +1757,36 @@ interface Beside {
 /// each time, by every version of the app.
 function mark(sealed: Sealed): string {
   return sealed.iv.join();
+}
+
+/// Changes the service worker's table of token ids (the first 8 bytes of a
+/// token, base64url, as a push names them) to the places they wake and
+/// their names. Closed after each change: a connection left open keeps the
+/// table from being deleted.
+export function changePushNames(change: (names: IDBObjectStore) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(PUSH_DB, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("names", "readwrite");
+      change(tx.objectStore("names"));
+      tx.oncomplete = () => (db.close(), resolve());
+      tx.onabort = () => (db.close(), reject(tx.error));
+    };
+  });
+}
+
+/// Leaves none of the names push notifications show. Emptied first: the
+/// table itself goes only once no tab or service worker has it open.
+async function forgetPushNames(): Promise<void> {
+  await changePushNames((names) => names.clear());
+  await new Promise<void>((resolve, reject) => {
+    const deleting = indexedDB.deleteDatabase(PUSH_DB);
+    deleting.onsuccess = deleting.onblocked = () => resolve();
+    deleting.onerror = () => reject(deleting.error);
+  });
 }
 
 /// `promise`, or a failure when it takes longer than `FORGET_WAIT_MS`.

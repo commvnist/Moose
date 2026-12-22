@@ -19,6 +19,7 @@ import {
   session,
   shell,
   Tray,
+  utilityProcess,
   webContents,
 } from "electron";
 import { existsSync } from "node:fs";
@@ -48,6 +49,25 @@ const TYPES = {
   ".png": "image/png",
   ".woff2": "font/woff2",
 };
+
+/// `describePage` in a process of its own, ended after two seconds: this
+/// one keeps every window and a call going, and the page is a stranger's.
+/** @returns {Promise<import("./preview.js").PageDescription>} */
+function describeApart(/** @type {string} */ html, /** @type {URL} */ url) {
+  return new Promise((resolve, reject) => {
+    const reader = utilityProcess.fork(path.join(here, "describe.js"), [], { serviceName: "Link previews" });
+    const late = setTimeout(() => reader.kill(), 2000);
+    reader.once("message", (found) => {
+      resolve({ ...found, image: found.image && new URL(found.image) });
+      reader.kill();
+    });
+    reader.once("exit", () => {
+      clearTimeout(late);
+      reject(new Error("the page couldn't be read in time"));
+    });
+    reader.postMessage({ html, url: url.href });
+  });
+}
 
 /// The server's own headers for the app (crates/server/src/web.rs
 /// `security_headers`, also in the Android app's AppWebViewClient): only
@@ -660,7 +680,7 @@ if (!app.requestSingleInstanceLock()) {
           if (route !== "DIRECT") throw new Error("this address goes through a proxy");
           return pinnedFetch(url, init);
         };
-        return makePreview(direct, link);
+        return makePreview(direct, link, describeApart);
       });
       await loadState();
       if (app.isPackaged) await refreshLogin();

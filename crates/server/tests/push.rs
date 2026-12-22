@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -358,6 +359,51 @@ async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
     assert_eq!(answer, json!({ "gone": [0] }));
 }
 
+/// One place's wakes keep none of another's from going, and all of them
+/// together push a device 20 times a minute at most.
+#[tokio::test]
+async fn each_place_pushes_on_its_own_and_all_together_20_times_a_minute() {
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let token = session(&server, &Person::new(), "erin").await;
+    let (endpoint, mut pushes) = push_service(201).await;
+    let browser = Browser::new();
+    http.call(
+        reqwest::Method::PUT,
+        "/v1/push/subscription",
+        Some(&token),
+        Some(browser.subscription(&endpoint)),
+    )
+    .await;
+    let mut places = Vec::new();
+    for _ in 0..21 {
+        let (status, made) = http
+            .call(reqwest::Method::POST, "/v1/push/tokens", Some(&token), None)
+            .await;
+        assert_eq!(status, 200);
+        places.push(made);
+    }
+    // Each twice: one dropped as too soon takes none of the 20.
+    let wakes: Vec<Value> = places
+        .iter()
+        .flat_map(|p| [p, p])
+        .map(|p| json!({ "token": p["token"], "kind": "message" }))
+        .collect();
+    let body = json!({ "wakes": wakes });
+    http.call(reqwest::Method::POST, "/v1/push/wake", None, Some(body))
+        .await;
+    // They arrive in any order.
+    let ids = |of: &[Value], key: &str| -> BTreeSet<String> {
+        of.iter().map(|v| v[key].as_str().unwrap().into()).collect()
+    };
+    let mut pushed = Vec::new();
+    for _ in 0..20 {
+        pushed.push(payload(&browser.open(&next(&mut pushes).await.body)));
+    }
+    assert_eq!(ids(&pushed, "t"), ids(&places[..20], "id"));
+    none(&mut pushes).await;
+}
+
 /// A message just before must not hold it back, and the session that made
 /// the change isn't told.
 #[tokio::test]
@@ -506,4 +552,150 @@ async fn subscriptions_must_be_https_and_well_formed() {
         )
         .await;
     assert_eq!(answer, json!({ "gone": [0] }));
+}
+
+/// What the server logs, kept for the test to read.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// The first line holding `text`, within 10 seconds.
+    async fn line(&self, text: &str) -> String {
+        for _ in 0..200 {
+            let log = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
+            if let Some(line) = log.lines().find(|l| l.contains(text)) {
+                return line.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("nothing logged of {text:?} within 10 seconds");
+    }
+}
+
+#[tokio::test]
+async fn a_push_that_fails_is_logged_without_the_device_s_push_address() {
+    let log = Log::default();
+    let to = log.clone();
+    // This test's thread runs the whole server.
+    let _logged = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || to.clone())
+            .finish(),
+    );
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let token = session(&server, &Person::new(), "erin").await;
+    // Nothing listens there.
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nowhere = taken.local_addr().unwrap();
+    drop(taken);
+    let subscription = Browser::new().subscription(&format!("http://{nowhere}/sub/of-erin"));
+    http.call(
+        reqwest::Method::PUT,
+        "/v1/push/subscription",
+        Some(&token),
+        Some(subscription),
+    )
+    .await;
+    let push = &server.app.push;
+    push.wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
+        .await;
+    let line = log.line("push service unreachable").await;
+    assert!(!line.contains("of-erin"), "{line}");
+    assert!(line.contains("127.0.0.1"), "the host stays: {line}");
+}
+
+/// Keeps `subscription` for a new account's device on `server`, and pushes
+/// to it.
+async fn push_to(server: &TestServer, subscription: Value) {
+    let http = Http::new(server);
+    let token = session(server, &Person::new(), "erin").await;
+    let (status, answer) = http
+        .call(
+            reqwest::Method::PUT,
+            "/v1/push/subscription",
+            Some(&token),
+            Some(subscription),
+        )
+        .await;
+    assert_eq!(status, 204, "{answer:?}");
+    let push = &server.app.push;
+    push.wake_account(&server.pool, "erin", moose_server::push::Kind::Message)
+        .await;
+}
+
+/// A device names its push service, so the name could lead into the
+/// server's own network.
+#[tokio::test]
+async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
+    let log = Log::default();
+    let to = log.clone();
+    let _logged = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || to.clone())
+            .finish(),
+    );
+    let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
+    let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = inside.local_addr().unwrap().port();
+    let endpoint = format!("https://localhost:{port}/sub");
+    push_to(&server, Browser::new().subscription(&endpoint)).await;
+    log.line("push service unreachable").await;
+    let reached = tokio::time::timeout(Duration::from_millis(200), inside.accept()).await;
+    assert!(reached.is_err(), "the server connected to itself");
+}
+
+/// An answer that sends the push on would choose where the server connects.
+#[tokio::test]
+async fn a_push_is_not_sent_on_to_where_its_answer_points() {
+    let server = push_server().await;
+    let (inside, mut reached) = push_service(201).await;
+    let (asked, mut pushed) = mpsc::unbounded_channel();
+    let pointing = axum::Router::new().fallback(move || {
+        let _ = asked.send(());
+        let to = [("location", format!("{inside}/inside"))];
+        async move { (axum::http::StatusCode::TEMPORARY_REDIRECT, to) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/sub", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, pointing).await.unwrap() });
+    push_to(&server, Browser::new().subscription(&endpoint)).await;
+    tokio::time::timeout(Duration::from_secs(10), pushed.recv())
+        .await
+        .expect("a push within 10 seconds")
+        .unwrap();
+    none(&mut reached).await;
+}
+
+#[tokio::test]
+async fn wakes_are_limited_by_the_request_and_by_the_network() {
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let wake = async |wakes: usize| {
+        let one = json!({ "token": B64.encode([7u8; 40]), "kind": "message" });
+        let body = json!({ "wakes": vec![one; wakes] });
+        http.call(reqwest::Method::POST, "/v1/push/wake", None, Some(body))
+            .await
+            .0
+    };
+    assert_eq!(wake(100).await, 200);
+    assert_eq!(wake(101).await, 400);
+    // The network's requests spent as of a minute from now, so that none
+    // comes back meanwhile.
+    let later = std::time::Instant::now() + Duration::from_secs(60);
+    let limits = &server.app.push.wake_limits;
+    while limits.take([127, 0, 0, 1].into(), later).is_ok() {}
+    assert_eq!(wake(1).await, 429);
 }

@@ -6,7 +6,174 @@ Notable changes to Moose, newest first. Versions follow
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
-## [Unreleased]
+## [0.8.1] - 2026-12-21
+
+First look under Settings › Devices, and remove any device you don't know:
+every device still listed when the server is updated counts as one of your
+oldest. Then update the server, and the apps soon after.
+
+### Changed
+
+- **Private channels stay open on the word of the owner or two moderators.**
+  Apps warn after a day, and pause sending in private channels after a
+  week, without a sign of the owner or of two other moderators. One
+  moderator was enough before. A moderator's own app doesn't count its
+  own sign: with the owner away for a week, each of only two moderators
+  pauses in private channels. Where fewer than three moderators are
+  active, the owner needs to open the app at least once a week.
+- **A channel says when it waits for someone.** Where only someone else
+  who is online can let your device into a channel, it says so instead of
+  "Setting up encryption".
+
+### Fixed
+
+- **Calls work again in conversations hosted on another server** when your
+  own server passes them on, which it does for most. Joining stayed on
+  "Connecting…", and leaving and missed calls weren't told either.
+- A call the server doesn't answer ends after 30 seconds and says so,
+  instead of staying on "Connecting…".
+- Copies on the servers in a network can be turned on and off again for a
+  conversation your own server passes on.
+- New friends get their conversation again after this device's storage was
+  full for a moment. Until now none started until the app was reloaded.
+- A conversation started while the app was still loading a lot opens a
+  moment later. It could stay on "Setting up the conversation…".
+- **Your messages open when your server takes connections but doesn't
+  answer.** The app stayed on "Loading…" until the browser gave up. It now
+  waits a moment, shows what this device keeps, and connects as soon as it
+  knows that your account's keys are still the same.
+- **What you wrote stays when it can't be handed over.** An edit, a bot's
+  command or a report that failed at once was gone without a word. The app
+  now says why and keeps the text to send again. A reaction or a pin that
+  fails is said too.
+- An error in one part of the app no longer makes everything else under
+  way fail with "The app couldn't start".
+- A setup link that was used, replaced or copied wrong is said as soon as
+  it is opened, with what to do, instead of after the form is filled in.
+- "Mark as verified" can't be pressed after a scanned code that didn't
+  match.
+- A device back on your account after it was signed out is listed once. It
+  could also show as signed out, with "Erase it", until the app was
+  opened again.
+- On Android, notifications show while the app is open in the background.
+- **The guides say what there is to download today, which is nothing yet:**
+  no signed release, server image or app is published. They now show how to
+  build the server and install and update it from that. What they and the
+  installer still held for servers from before 0.8.0 is gone, and
+  `moose restore` says in plain words that it can't read a backup from 0.7.0
+  or earlier.
+- **The server's parts run with fewer rights and a limit on memory.** The
+  database can be reached only by the server, and each part starts with
+  only the rights it needs. No part may take more than a fifth of the
+  machine's memory (`MOOSE_MEMORY_MB`, set at the next update). PostgreSQL,
+  Valkey, LiveKit and Caddy are now the exact images a version was tested
+  with, so they change only with an update of Moose.
+- **Deleted files no longer pile up in the nightly backups** until the
+  server's disk is full. The oldest backups now lose their files, and keep
+  the database, when files that members deleted take more than a quarter of
+  `MOOSE_MEDIA_MAX_GB` or the disk is nearly full. The newest backup and
+  the one `moose rollback` uses stay whole. `moose doctor` shows how much
+  room it is, and `moose restore` says when a backup has no files any more.
+- **On Android, an invite link in a message asks before it opens.** It used
+  to leave the page you were on, and end a call, at once.
+- **A link pasted into a message can't hold up the desktop app any more.**
+  Some pages took it a long time to read for a preview, and windows and
+  calls stood still meanwhile. Pages are now read quickly, apart from the
+  rest of the app, and a preview that takes too long is left out.
+- **The install test (`scripts/install-test.sh`) stops on a machine that
+  has a Moose server,** before it changes anything. It used to delete that
+  server's data when it cleaned up after itself.
+- **Joining while everyone else is away takes seconds.** People who join
+  when nobody who could let them in is online can read and write after a
+  few seconds, also in large communities. A new device of someone who is
+  already a member still waits up to a minute, and in a community of more
+  than 64 devices until someone else is online.
+- **A time-out holds until it ends,** whether or not the person stays.
+  Someone timed out can't make invites, and a moderator who is timed out
+  can't moderate meanwhile. The owner still can.
+- **The rule against links reads the address a link really opens.**
+- **A moderator's sign of activity counts only up to now,** in the warning
+  about missing moderators and the pause that follows it.
+- **An app no longer takes a server's honest refusal for hiding changes.**
+  Where a server refused a change by its own rules or settings, the app
+  could warn that the server may be hiding changes, and stop sending.
+  Servers need this version too, for the apps that aren't updated yet.
+- **A message is shown only from someone who was a member when it was
+  sent.** What people who have left wrote while they were here stays.
+- **A bot in JavaScript whose program can't start can be closed:**
+  `close()` answers `null` then, where it never answered before.
+- **A call goes on after its server is restored from a backup.** Some of
+  the people in it could stay silent to the others for minutes.
+- A server starts even when the stored history of one conversation can't be
+  read. That conversation is answered as unavailable, the log names it, and
+  `moosed status` says when entries are missing. Nothing of it is deleted.
+- A copy of a conversation hosted on another server no longer loses entries
+  after a failed write or a wrong answer from that server. A copy that lost
+  some before is read again from there.
+- A conversation that moved to a new server just before its old one went away
+  for good is opened by the new server with what it copied. A copy that may
+  be the only one left is kept for 90 days, not a week, and no longer stops
+  its member from moving other conversations.
+- A conversation that moved to a server isn't written there before that
+  server has taken over from the old one, and a new message never gets the
+  number of an earlier one while a conversation is moving in.
+- A long conversation being loaded or copied no longer slows down the
+  others on its server.
+- A device removed from an account stops getting conversations through its
+  home server at once, not only on its own connection.
+- A device whose change to a conversation's encryption was refused lets the
+  other devices go first, so messages wait less for a change that works.
+- One conversation, call or server that fails no longer stops the server's
+  regular clean-up of the others, its failover notices or its network copies,
+  and the log says when a network server's conversations reach the 500 copies
+  kept for one server.
+- A server a conversation left while it was out of reach tells more reliably
+  whether it was still reached meanwhile, before it lets the new one take over.
+- **A direct message notifies you though another community did a moment
+  before.** One notification held back those of every other place for 30
+  seconds; now each place waits for its own only.
+
+### Security
+
+- **Moving your home asks first.** Before your account goes to another
+  server, the app names it and says what the people who run it could then
+  do. The new server's page names the address the account comes from, and
+  takes nothing until you say you started the move there.
+- **A device told to delete what it keeps leaves nothing.** Signing out
+  cleared everything. Removing the device from another one that may have
+  it erased (see below), or erasing it at its lock, left this browser's
+  own settings, its subscription to notifications or the names they show.
+  All three now leave nothing.
+- **Another server's answer about notifications is read only as far as
+  such an answer goes,** so a server someone runs can't use up this one's
+  memory.
+- **A notification that fails no longer writes the device's push address
+  to the server's log.** The push service's host is still named.
+- **Removing a device takes another device of yours, not only your
+  password.** A device now shows its server that it holds its own key.
+  Apps from before this can't remove a device, or tell your other devices
+  that your account moved, until they are updated.
+- **Only a device that was on your account before another can make that
+  one delete its messages, or move your account.** A newer one signs it
+  out, and the app says that it keeps its messages, which it still opens
+  with remote wipe on. If you lost your oldest device, change your keys:
+  that leaves it behind for good.
+- **Someone who only knows your password can no longer push your devices
+  off your account by signing in over and over.** A device that showed its
+  server it holds its own key stays signed in, unless they add a device of
+  their own: remove any you don't know under Settings › Devices.
+- **Changing your password signs out everyone who got in with the old one,
+  except on devices they added to your account.** Look under Settings ›
+  Devices first and remove any you don't know; if you find one, change your
+  keys too. Your own devices stay signed in once their app is updated; one
+  that isn't asks you to sign in again.
+- **One network that keeps guessing your password can no longer keep you
+  from signing in with it.** It gets 20 wrong tries an hour on a name.
+- **A connection with many IPv6 networks gets no more tries than a few of
+  them would** at signing in, linking devices, unlocking with remote wipe,
+  call tickets, notifications and anonymous messages.
+- **Your device deletes its messages only on the word of a server your
+  account lives on,** not of one that is merely said to be its next home.
 
 ## [0.8.0] - 2026-12-21
 
@@ -1780,6 +1947,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.8.1]: https://github.com/commvnist/Moose/releases/tag/v0.8.1
 [0.8.0]: https://github.com/commvnist/Moose/releases/tag/v0.8.0
 [0.7.0]: https://github.com/commvnist/Moose/releases/tag/v0.7.0
 [0.6.2]: https://github.com/commvnist/Moose/releases/tag/v0.6.2

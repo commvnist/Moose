@@ -4,8 +4,9 @@
 //!
 //! Set MOOSE_TEST_LIVEKIT to a `livekit-server` binary (1.13) and
 //! MOOSE_TEST_VALKEY_URL to a Valkey, whose database 9 the test empties
-//! and fills. One test, since LiveKits that share a Valkey share their
-//! rooms.
+//! and fills. One test, and one run at a time on a Valkey (`alone`), since
+//! LiveKits that share one answer for each other's rooms: what they tell
+//! each other passes between its databases.
 
 mod common;
 
@@ -27,6 +28,49 @@ struct LiveKit {
     child: Child,
 }
 
+fn valkey() -> String {
+    std::env::var("MOOSE_TEST_VALKEY_URL")
+        .expect("set MOOSE_TEST_VALKEY_URL to a Valkey the test may use")
+}
+
+/// Waits until no other run uses the Valkey, and keeps it for this one
+/// until the test ends; one that died gives it up within 10 seconds.
+async fn alone() {
+    let client = redis::Client::open(valkey()).unwrap();
+    let mut held = client.get_multiplexed_async_connection().await.unwrap();
+    let mut claim = redis::cmd("SET");
+    claim
+        .arg("moose-crashed-calls")
+        .arg("held")
+        .arg("NX")
+        .arg("EX")
+        .arg(10);
+    let started = std::time::Instant::now();
+    while claim
+        .query_async::<Option<String>>(&mut held)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(600),
+            "another run kept the Valkey for 10 minutes"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _: () = redis::cmd("EXPIRE")
+                .arg("moose-crashed-calls")
+                .arg(10)
+                .query_async(&mut held)
+                .await
+                .unwrap();
+        }
+    });
+}
+
 impl LiveKit {
     fn run(config: &std::path::Path) -> Child {
         let binary = std::env::var("MOOSE_TEST_LIVEKIT")
@@ -40,8 +84,7 @@ impl LiveKit {
     }
 
     async fn start(port: u16) -> Self {
-        let valkey = std::env::var("MOOSE_TEST_VALKEY_URL")
-            .expect("set MOOSE_TEST_VALKEY_URL to a Valkey the test may use");
+        let valkey = valkey();
         let client = redis::Client::open(format!("{}/9", valkey.trim_end_matches('/'))).unwrap();
         let mut database = client.get_multiplexed_async_connection().await.unwrap();
         let _: () = redis::cmd("FLUSHDB")
@@ -175,10 +218,14 @@ async fn closes(server: &TestServer, person: &Person, client: Client) {
 
 /// Rounds of asking, then what the sweep makes of them.
 async fn rounds(server: &TestServer, n: u32) {
-    for _ in 0..n {
-        server.app.calls.crashed.round(&server.app).await.unwrap();
+    for round in 1..=n {
+        if let Err(e) = server.app.calls.crashed.round(&server.app).await {
+            panic!("round {round} of {n} failed: {e}");
+        }
     }
-    server.app.calls.sweep(&server.app).await.unwrap();
+    if let Err(e) = server.app.calls.sweep(&server.app).await {
+        panic!("the sweep after {n} rounds failed: {e}");
+    }
 }
 
 /// The devices shown in calls.
@@ -193,6 +240,7 @@ async fn shown(server: &TestServer) -> i64 {
 
 #[tokio::test]
 async fn only_who_a_crashed_livekit_no_longer_carries_leaves_the_call() {
+    alone().await;
     let port = free_port();
     let (server, owner, mut owner_client) = founded_with(|config| {
         config.livekit = Some(LiveKitConfig {

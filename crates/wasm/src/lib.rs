@@ -563,6 +563,21 @@ pub fn move_proof(
     Ok(b64(&signature))
 }
 
+/// The device's proof that it holds the key its account session names, for
+/// `PUT /v1/account/session/proof` of the home whose domain is `host` (as
+/// its addresses name it): the signature over the session whose bearer
+/// token is `token`, both unpadded base64url.
+#[wasm_bindgen]
+pub fn session_proof(device_seed: &str, host: &str, token: &str) -> Result<String, JsError> {
+    let host = Host::parse(host).map_err(err)?;
+    let device = signing_key(device_seed)?;
+    Ok(b64(&moose_core::account::sign_session_proof(
+        &device,
+        &host,
+        &unb64(token)?,
+    )))
+}
+
 /// The member part of a move proof ([`move_proof`]) by an identity that
 /// took part in the new home's community under the member key `seed`: JSON
 /// `{profile, signature}`, the profile binding the member key to the

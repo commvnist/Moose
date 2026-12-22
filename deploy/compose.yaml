@@ -15,10 +15,25 @@ x-logging: &logging
     max-size: 10m
     max-file: "5"
 
+# No container gains rights it didn't start with, and each has only those it
+# names. Images are pinned by the digest of all their platforms, so that an
+# update that goes back finds each as it was; move a digest only with the tag
+# beside it. MOOSE_MEMORY_MB is what one container may take at most: on a
+# machine with 4 GB, a fifth of it (install.sh), so that all of them together
+# leave the system some.
+x-rights: &rights
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+
 services:
   postgres:
-    image: postgres:18-alpine
-    restart: unless-stopped
+    <<: *rights
+    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    # It starts as root, takes over its folder and goes on as postgres.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    mem_limit: ${MOOSE_MEMORY_MB:-1024}m
+    networks: [database]
     logging: *logging
     environment:
       POSTGRES_USER: moose
@@ -35,8 +50,10 @@ services:
   # Events between server processes, their presence, and LiveKit's call
   # routing: nothing it holds outlives a restart, so nothing is saved.
   valkey:
-    image: valkey/valkey:9-alpine
-    restart: unless-stopped
+    <<: *rights
+    image: valkey/valkey:9-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
+    user: valkey
+    mem_limit: 256m
     logging: *logging
     command: ["valkey-server", "--save", "", "--appendonly", "no"]
     healthcheck:
@@ -46,8 +63,10 @@ services:
       retries: 20
 
   moosed:
+    <<: *rights
     image: ${MOOSE_IMAGE:-ghcr.io/commvnist/moose:latest}
-    restart: unless-stopped
+    mem_limit: ${MOOSE_MEMORY_MB:-1024}m
+    networks: [default, database]
     logging: *logging
     scale: ${MOOSE_PROCESSES:-1}
     depends_on:
@@ -110,8 +129,9 @@ services:
       - media:/var/lib/moose/media
 
   livekit:
-    image: livekit/livekit-server:v1.13.11
-    restart: unless-stopped
+    <<: *rights
+    image: livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     depends_on:
       valkey:
         condition: service_healthy
@@ -133,8 +153,10 @@ services:
       retries: 20
 
   caddy:
-    image: caddy:2
-    restart: unless-stopped
+    <<: *rights
+    image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    cap_add: [NET_BIND_SERVICE]
+    mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     logging: *logging
     # An install.sh before 0.6.1 starts Caddy again, with the Caddyfile an
     # update brings, only if this service changed too: this label did.
@@ -154,6 +176,11 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+
+networks:
+  # The database alone with the server's processes, and no way out.
+  database:
+    internal: true
 
 volumes:
   postgres:

@@ -176,7 +176,7 @@ impl Followed {
     }
 
     fn log_behind(&self, head: &pb::PeerHead) -> bool {
-        head.log_head > self.copied.state.head_sequence
+        self.copied.broken || head.log_head > self.copied.state.head_sequence
     }
 
     fn messages_behind(&self, head: &pb::PeerHead) -> bool {
@@ -440,6 +440,13 @@ impl Follower {
                 },
             );
         }
+        // Those whose stored log says that the conversation moved here, the
+        // process that took the move having stopped or failed before it
+        // landed: whatever their hub answers now, and with replicas off too,
+        // since this server is the hub.
+        for (_, f) in followed.extract_if(|_, f| f.copied.named()) {
+            land(app, &self.landing, f);
+        }
         if !app.config.replicas {
             for (_, f) in followed.drain() {
                 tracing::info!(
@@ -689,6 +696,7 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     }
     let head = f.copied.state.head_sequence;
     let messages = f.copied.messages_after;
+    let broken = f.copied.broken;
     let pulled = async {
         // Only what the hub said moved, so following a quiet conversation
         // costs the hub one question shared with its others.
@@ -773,14 +781,26 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             tracing::error!(error = %e, space = id, "a replica couldn't be stored; trying again in a second");
         }
     }
+    if broken && !f.copied.broken {
+        tracing::info!(
+            space = id,
+            "a replica's log is whole again; it is served again"
+        );
+        app.spaces.mended(id);
+    }
     if f.copied.messages_after != messages {
         f.marks.push_back((now, f.copied.messages_after));
+    }
+    // Judged only once whole: until then its state stops where the damage is,
+    // and says nothing of who joined after that.
+    if f.copied.broken {
+        return Some(f);
     }
     // Entries taken before a later pull failed count too: the one that
     // stopped the log naming this server is the last its hub sends here.
     // At each recount, whether it is still kept is asked again as well:
     // this server, or its hub, may have left the network.
-    if f.copied.state.head_sequence != head || recount || (read && f.elsewhere()) {
+    if f.copied.state.head_sequence != head || broken || recount || (read && f.elsewhere()) {
         return settle(app, landing, f).await;
     }
     Some(f)
@@ -816,16 +836,7 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
             return None;
         }
         Next::Land => {
-            landing.lock().expect("landing lock").insert(id);
-            let app = app.clone();
-            let landing = landing.clone();
-            tokio::spawn(async move {
-                let checked = f.checked;
-                if let Err(e) = moves::finish(&app, &f.source, &mut f.copied, checked).await {
-                    tracing::warn!(error = %e, space = id, "a replica a move named couldn't land yet; the sweep resumes it");
-                }
-                landing.lock().expect("landing lock").remove(&id);
-            });
+            land(app, landing, f);
             return None;
         }
         Next::Follow(hub) => {
@@ -854,7 +865,12 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
             }
         }
     }
-    // Members reading it here see the entries it took.
+    tell_readers(app, id).await;
+    Some(f)
+}
+
+/// Shows members reading replica `id` here the entries it took.
+async fn tell_readers(app: &App, id: u64) {
     match app.spaces.get(id).await {
         Ok(Some(service)) => {
             if let Err(e) = service.sync().await {
@@ -866,10 +882,40 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
             tracing::warn!(error = %e, space = id, "a replica couldn't be loaded to serve it");
         }
     }
-    Some(f)
+}
+
+/// Lands replica `f`, whose log says that the conversation moved here, in a
+/// task of its own. One that fails is taken up again by whichever process's
+/// follower claims it next, in a second or once its lease lapses.
+fn land(app: &Arc<App>, landing: &Landing, mut f: Followed) {
+    let id = f.source.id;
+    landing.lock().expect("landing lock").insert(id);
+    let app = app.clone();
+    let landing = landing.clone();
+    tokio::spawn(async move {
+        // Members reading it here learn that it moved here, and that it
+        // opens for writing in a moment, not to follow it elsewhere.
+        tell_readers(&app, id).await;
+        let landed = moves::land_named(&app, &f.source, &mut f.copied, f.checked).await;
+        match landed {
+            Ok(()) | Err(Copying::Stopped) => {}
+            Err(Copying::Stuck) => {
+                tracing::error!(from = %f.source.from, space = id, "a conversation moved here, but its copy is past what this server takes; kept, closed to writing, and tried again in an hour");
+                tokio::time::sleep(Duration::from_secs(moves::KEPT_SECONDS as u64)).await;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, space = id, "a conversation moved here, but opening it failed; trying again");
+            }
+        }
+        landing.lock().expect("landing lock").remove(&id);
+    });
 }
 
 async fn next(app: &App, f: &Followed) -> Result<Next, sqlx::Error> {
+    // Before anything that has a copy deleted: this one is the conversation.
+    if f.copied.named() {
+        return Ok(Next::Land);
+    }
     let state = &f.copied.state;
     // Kept for the hub's network while its log names this server among
     // those keeping copies; a hub whose card can't be read now (down,
@@ -885,7 +931,6 @@ async fn next(app: &App, f: &Followed) -> Result<Next, sqlx::Error> {
         }));
     }
     Ok(match &state.hub {
-        Some(hub) if *hub == f.copied.here => Next::Land,
         Some(hub) if hub.domain == app.config.domain => {
             Next::Drop("the conversation is hosted here under another id")
         }

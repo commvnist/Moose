@@ -4,8 +4,8 @@
 //! registry holds every other space, copies of other servers' communities
 //! kept for the network among them.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 use moose_core::address::Host;
 use moose_core::community::Community;
@@ -13,7 +13,7 @@ use moose_core::keys::PublicKey;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::PgPool;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::bus::Events;
 use crate::community::{CommunityService, Failure};
@@ -38,7 +38,20 @@ pub struct Spaces {
     events: Arc<Events>,
     /// This server's domain.
     here: Host,
+    /// Never held while a log is read: every request takes it.
     map: RwLock<HashMap<u64, Arc<CommunityService>>>,
+    /// One lock for each space being loaded, made or let go now
+    /// ([`Self::turn`]).
+    turns: std::sync::Mutex<HashMap<u64, Weak<Mutex<()>>>>,
+    /// Held while a space is made, so that what its creator made is counted
+    /// one at a time.
+    making: Mutex<()>,
+    /// Those whose stored log doesn't replay, answered as unavailable
+    /// without reading it again but once an hour ([`Self::sweep`]): nothing
+    /// stored for them is deleted. A copy of a conversation hosted elsewhere
+    /// is served again once its follower read its log from its hub again
+    /// ([`Self::mended`]).
+    set_aside: std::sync::Mutex<HashSet<u64>>,
 }
 
 /// A stored space as `Spaces` loads it: its id, creator, kind, and for a
@@ -105,20 +118,56 @@ fn kind_of(stored: i16) -> Option<pb::SpaceKind> {
 }
 
 impl Spaces {
-    /// Replays every stored space, but those still being moved here.
+    /// Replays every stored space, but those still being moved here. One
+    /// that doesn't replay is set aside: the others are served without it.
     pub async fn load(pool: PgPool, events: Arc<Events>, here: Host) -> Result<Self, ServerError> {
-        let mut map = HashMap::new();
-        for row in rows(&pool, SERVED, None).await? {
-            let space = row.0 as u64;
-            let service = load_one(&pool, &events, &here, row).await?;
-            map.insert(space, Arc::new(service));
-        }
-        Ok(Self {
+        let spaces = Self {
             pool,
             events,
             here,
-            map: RwLock::new(map),
-        })
+            map: RwLock::default(),
+            turns: std::sync::Mutex::default(),
+            making: Mutex::default(),
+            set_aside: std::sync::Mutex::default(),
+        };
+        for row in rows(&spaces.pool, SERVED, None).await? {
+            let space = row.0 as u64;
+            match spaces.replay(row).await {
+                Ok(service) => {
+                    spaces.map.write().await.insert(space, service);
+                }
+                Err(ServerError::SetAside(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(spaces)
+    }
+
+    /// Replays the stored space `row`, or sets it aside.
+    async fn replay(&self, row: Row) -> Result<Arc<CommunityService>, ServerError> {
+        let space = row.0 as u64;
+        match load_one(&self.pool, &self.events, &self.here, row).await {
+            Ok(service) => Ok(Arc::new(service)),
+            Err(ServerError::Corrupt(why)) => {
+                tracing::error!(
+                    space,
+                    why,
+                    "a conversation's stored log can't be read, so nobody can open it here; nothing of it was deleted. The other conversations work. A backup from before the damage has it whole"
+                );
+                self.set_aside.lock().expect("set aside lock").insert(space);
+                Err(ServerError::SetAside(space))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Serves again a copy that was set aside, its log read from its hub
+    /// again.
+    pub fn mended(&self, space: u64) {
+        self.set_aside
+            .lock()
+            .expect("set aside lock")
+            .remove(&space);
     }
 
     /// The space, if it exists: one another process made is loaded from
@@ -162,28 +211,46 @@ impl Spaces {
         if space == 0 || i64::try_from(space).is_err() {
             return Ok(None);
         }
-        let mut map = self.map.write().await;
-        if let Some(service) = map.get(&space) {
+        let turn = self.turn(space);
+        let _turn = turn.lock().await;
+        if let Some(service) = self.map.read().await.get(&space) {
             // One deleted stays until the catch-up purges and drops it.
             return Ok(Some(service.clone()).filter(|s| !s.is_deleted()));
+        }
+        if self
+            .set_aside
+            .lock()
+            .expect("set aside lock")
+            .contains(&space)
+        {
+            return Err(ServerError::SetAside(space));
         }
         if !from_database {
             return Ok(None);
         }
-        self.load_locked(&mut map, space).await
+        self.load_stored(space).await
     }
 
-    /// Loads a stored space, landed, into `map`.
-    async fn load_locked(
-        &self,
-        map: &mut HashMap<u64, Arc<CommunityService>>,
-        space: u64,
-    ) -> Result<Option<Arc<CommunityService>>, ServerError> {
+    /// `space`'s lock, under which it is put in the map or taken out: its
+    /// log is read once, and only those after this space wait for that.
+    fn turn(&self, space: u64) -> Arc<Mutex<()>> {
+        let mut turns = self.turns.lock().expect("turns lock");
+        if let Some(turn) = turns.get(&space).and_then(Weak::upgrade) {
+            return turn;
+        }
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        let turn = Arc::default();
+        turns.insert(space, Arc::downgrade(&turn));
+        turn
+    }
+
+    /// Loads a stored space, landed, its lock ([`Self::turn`]) held.
+    async fn load_stored(&self, space: u64) -> Result<Option<Arc<CommunityService>>, ServerError> {
         let Some(row) = rows(&self.pool, SERVED, Some(space as i64)).await?.pop() else {
             return Ok(None);
         };
-        let service = Arc::new(load_one(&self.pool, &self.events, &self.here, row).await?);
-        map.insert(space, service.clone());
+        let service = self.replay(row).await?;
+        self.map.write().await.insert(space, service.clone());
         Ok(Some(service))
     }
 
@@ -191,16 +258,22 @@ impl Spaces {
     /// complete; one served already as a replica takes in the entries
     /// its copier stored since, the move that landed it among them.
     pub async fn land(&self, space: u64) -> Result<(), ServerError> {
-        let mut map = self.map.write().await;
-        match map.get(&space) {
+        let turn = self.turn(space);
+        let _turn = turn.lock().await;
+        let served = self.map.read().await.get(&space).cloned();
+        match served {
             Some(service) => service.sync().await,
-            None => self.load_locked(&mut map, space).await.map(|_| ()),
+            None => self.load_stored(space).await.map(|_| ()),
         }
     }
 
     /// Stops serving a replica whose copy was deleted.
     pub async fn forget(&self, space: u64) {
-        if let Some(service) = self.map.write().await.remove(&space) {
+        let turn = self.turn(space);
+        let _turn = turn.lock().await;
+        self.mended(space);
+        let served = self.map.write().await.remove(&space);
+        if let Some(service) = served {
             service.forget().await;
         }
     }
@@ -226,10 +299,10 @@ impl Spaces {
             return Ok(());
         }
         let ids: Vec<i64> = loaded.iter().map(|s| s.space() as i64).collect();
-        type Row = (i64, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>);
+        type Row = (i64, Option<i64>, bool, Option<Vec<u8>>, Option<Vec<u8>>);
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT s.id, (SELECT max(sequence) FROM governance_log g WHERE g.space = s.id),
-                    s.superseded, s.lost_side
+                    s.landed, s.superseded, s.lost_side
              FROM spaces s WHERE s.id = ANY($1)",
         )
         .bind(&ids)
@@ -237,16 +310,16 @@ impl Spaces {
         .await?;
         let mut superseded = HashMap::new();
         let mut lost_sides = HashMap::new();
-        let stored: HashMap<u64, Option<u64>> = rows
+        let stored: HashMap<u64, (Option<u64>, bool)> = rows
             .into_iter()
-            .map(|(id, head, side, lost)| {
+            .map(|(id, head, landed, side, lost)| {
                 if let Some(side) = side.and_then(|b| pb::Superseded::decode(b.as_slice()).ok()) {
                     superseded.insert(id as u64, side);
                 }
                 if let Some(lost) = lost.and_then(|b| pb::LostBranch::decode(b.as_slice()).ok()) {
                     lost_sides.insert(id as u64, lost.entries);
                 }
-                (id as u64, head.map(|h| h as u64))
+                (id as u64, (head.map(|h| h as u64), landed))
             })
             .collect();
         // A failover's split another process settled.
@@ -260,7 +333,10 @@ impl Spaces {
         for service in &loaded {
             let found = stored.get(&service.space());
             let synced = service
-                .sync_to(found.copied().flatten(), found.is_some())
+                .sync_to(
+                    found.and_then(|(head, _)| *head),
+                    found.map(|(_, landed)| *landed),
+                )
                 .await;
             if let Err(e) = match synced {
                 Ok(()) => service.purge_if_deleted_elsewhere().await,
@@ -344,7 +420,7 @@ impl Spaces {
             )
             .into());
         }
-        let mut map = self.map.write().await;
+        let _making = self.making.lock().await;
         let made: i64 =
             sqlx::query_scalar("SELECT count(*) FROM spaces WHERE creator = $1 AND NOT replica")
                 .bind(key)
@@ -362,10 +438,13 @@ impl Spaces {
         // others this server hosts. Positive, as stored.
         let space = loop {
             let id = u64::from_be_bytes(crate::random_bytes::<8>()) >> 1;
-            if id != 0 && !map.contains_key(&id) {
+            if id != 0 && !self.map.read().await.contains_key(&id) {
                 break id;
             }
         };
+        // Before it is stored, so nothing else loads it beside this.
+        let turn = self.turn(space);
+        let _turn = turn.lock().await;
         sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES ($1, $2, $3)")
             .bind(space as i64)
             .bind(key)
@@ -382,14 +461,23 @@ impl Spaces {
             None,
         )
         .await?;
-        map.insert(space, Arc::new(service));
+        self.map.write().await.insert(space, Arc::new(service));
         Ok(space)
     }
 
     /// Deletes every space whose members have all left, and every space
     /// made more than a day ago and never founded, with everything stored
-    /// for it.
+    /// for it. One that fails is left to the next sweep, and holds up none of
+    /// the others.
     pub async fn sweep(&self) -> Result<(), ServerError> {
+        let aside = self.set_aside.lock().expect("set aside lock").clone();
+        for space in aside {
+            // Repaired since, or read from its hub again by another process.
+            self.mended(space);
+            if let Err(e) = self.find(space, true).await {
+                tracing::warn!(error = %e, space, "a conversation is still set aside; trying again in an hour");
+            }
+        }
         if self.events.is_shared() {
             // Spaces other processes made since this one started, which
             // no client here opened, are judged here too: the process that
@@ -411,21 +499,21 @@ impl Spaces {
         .bind(UNFOUNDED_HOURS)
         .fetch_all(&self.pool)
         .await?;
-        let mut map = self.map.write().await;
-        let mut gone = Vec::new();
-        for service in map.values() {
-            service.purge_if_moved_long_ago().await?;
-        }
-        for (&space, service) in map.iter() {
-            if service
-                .delete_if_unused(stale.contains(&(space as i64)))
-                .await?
-            {
-                gone.push(space);
+        for service in self.all().await {
+            let space = service.space();
+            if let Err(e) = service.purge_if_moved_long_ago().await {
+                tracing::warn!(error = %e, space, "deleting what is left of a conversation that moved away failed; retrying in an hour");
             }
-        }
-        for space in gone {
-            map.remove(&space);
+            let unfounded = stale.contains(&(space as i64));
+            match service.delete_if_unused(unfounded).await {
+                Ok(true) => {
+                    self.map.write().await.remove(&space);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, space, "deleting an emptied conversation failed; retrying in an hour");
+                }
+            }
         }
         Ok(())
     }

@@ -41,7 +41,7 @@ Option 3. The device keeps a random 256-bit storage key, held only wrapped: once
 
 ### Consequences
 
-- Good: a copy of the profile opens nothing without the passkey or the PIN; with the server's help on, a PIN can be guessed only 10 times between settings of the lock (a right unlock doesn't reset the count), and a removed device's copies never open; an owner's own wrong tries add up too, so from the 5th the app warns and offers to set the lock again, which resets the count.
+- Good: a copy of the profile opens nothing without the passkey or the PIN; with the server's help on, a PIN can be guessed only 10 times between settings of the lock (a right unlock doesn't reset the count), and a removed device's copies never open (amended 2026-12-21: unless the device was on the account before the one that removed it, which only signs it out); an owner's own wrong tries add up too, so from the 5th the app warns and offers to set the lock again, which resets the count.
 - Good: one code path on every platform.
 - Bad: with the server's help on, the app can't open its data, including its kept messages, while the home is out of reach. Record 0005 item 9 (history readable with every server out of reach) holds only with the setting off, as the setting says.
 - Bad: a forgotten PIN, a lost passkey with no PIN beside it, or 10 wrong tries leave the device's data unopenable; the account comes back by signing in again, but messages kept only on that device are gone, as is a recovery key not yet saved.

@@ -1,5 +1,6 @@
 package io.github.commvnist.moose;
 
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
@@ -124,11 +125,28 @@ final class AppWebViewClient extends BridgeWebViewClient {
     public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
         String to = request.getUrl().toString();
         if (request.isForMainFrame() && Routes.mayNavigate(view.getUrl(), to, servers.list())) {
+            if (Routes.asksFirst(view.getUrl(), to)) {
+                askToLeave(context, to, () -> {
+                    allow(to);
+                    view.loadUrl(to);
+                });
+                return true;
+            }
             allow(to);
             return false;
         }
         if (request.isForMainFrame()) openOutside(request.getUrl());
         return true;
+    }
+
+    /** Asks before `link` replaces the page the person is on, then runs `open`. */
+    static void askToLeave(Context context, String link, Runnable open) {
+        new AlertDialog.Builder(context)
+                .setTitle("Open the link to " + Uri.parse(link).getHost() + "?")
+                .setMessage("This leaves the page you're on, and ends a call you're in.")
+                .setPositiveButton("Open", (dialog, which) -> open.run())
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     /** Remembers a server once a link has done its job there (the app moves to "/"). */

@@ -103,6 +103,9 @@ struct Double {
     backdate_s: u64,
     /// Requests for the stored attestations are never answered.
     ignore_attestations: bool,
+    /// Attestations the device makes are answered as kept without reaching
+    /// the server, as by one whose clock moved on with the device's.
+    keep_attestations: bool,
     /// Requests for entries fail as the server failing.
     fail_entries: bool,
     /// Control messages the device sent.
@@ -132,6 +135,8 @@ struct Double {
     call_commits: usize,
     /// Reads of call commits the device sent to the server.
     call_syncs: usize,
+    /// Those are held back rather than sent, until the test sends them.
+    hold_call_syncs: bool,
     /// Entries the device submitted.
     submits: usize,
     /// Requests for this channel's commits never reach the server, so the
@@ -507,6 +512,10 @@ impl Peer {
                         .unwrap();
                     continue;
                 }
+                Some(Request::GetCommits(g)) if g.call && self.double.hold_call_syncs => {
+                    self.double.held.push(frame);
+                    continue;
+                }
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
                 Some(Request::ClaimCommit(_)) => {
                     self.double.leases_asked += 1;
@@ -564,6 +573,19 @@ impl Peer {
                     }
                 }
                 Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
+                Some(Request::Attest(_)) if self.double.keep_attestations => {
+                    let kept = pb::ServerFrame {
+                        frame: Some(Frame::Response(pb::Response {
+                            request_id: decoded.request_id,
+                            result: Some(Reply::Ok(pb::Empty {})),
+                        })),
+                        space: decoded.space,
+                    };
+                    self.engine
+                        .receive(&kept.encode_to_vec(), self.clock())
+                        .unwrap();
+                    continue;
+                }
                 Some(Request::GetEntries(_)) if self.double.fail_entries => {
                     self.engine
                         .receive(&refuse(ErrorCode::Internal).encode_to_vec(), self.clock())
@@ -609,9 +631,12 @@ impl Peer {
                             .is_none_or(|n| self.double.relays <= n)
                     {
                         let code = self.double.relay_code.unwrap_or(ErrorCode::NotPermitted);
-                        self.engine
-                            .receive(&refuse(code).encode_to_vec(), self.clock())
-                            .unwrap();
+                        let now = self.clock();
+                        let engine = match decoded.space {
+                            0 => &mut self.engine,
+                            space => self.in_space(space),
+                        };
+                        engine.receive(&refuse(code).encode_to_vec(), now).unwrap();
                         continue;
                     }
                 }
@@ -668,6 +693,7 @@ impl Peer {
         self.double.hold_entries = false;
         self.double.hold_commits = false;
         self.double.hold_claims = false;
+        self.double.hold_call_syncs = false;
         for frame in std::mem::take(&mut self.double.held) {
             self.socket
                 .send(WsMessage::Binary(frame.into()))
@@ -2689,6 +2715,61 @@ async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending(
     bob_peer.send(general, "and here").await;
 }
 
+/// Entries that replay, but which an honest server refuses by rules of its
+/// own, or as the member who passes them on can't vouch for them.
+#[tokio::test]
+async fn a_member_passing_on_what_only_the_server_refuses_stops_no_one() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let kick_bob = Change::Kick(pb::Kick {
+        member: bob_peer.engine.identity().to_vec(),
+        ..Default::default()
+    });
+    let hook = create_webhook(general, b"token");
+    // An older server refuses the webhook for good, not for now.
+    for (case, change, older) in [
+        ("bots are off", hook.clone(), false),
+        ("bots are off, on an older server", hook, true),
+        ("removes who passes it on", kick_bob, false),
+    ] {
+        println!("{case}");
+        bob_peer.double.refuse_relays = older;
+        bob_peer.double.relays = 0;
+        let c = bob_peer.engine.community().unwrap();
+        let (at, before) = (c.head_sequence + 1, Some(c.head_hash));
+        let entry = sign_entry(&owner.identity, at, before, now_ms() / 1000, change);
+        meddler.pass_on(&mut bob_peer, general, entry).await;
+        assert!(bob_peer.double.relays >= 1, "never offered it");
+        let settled = |e: &Event| {
+            matches!(
+                e,
+                Event::Notice(Notice::InvalidState { .. } | Notice::HidingChanges)
+            )
+        };
+        let told = bob_peer.until(settled).await;
+        assert!(
+            matches!(told, Event::Notice(Notice::InvalidState { .. })),
+            "{told:?}"
+        );
+        bob_peer.send(general, case).await;
+    }
+
+    // A server that refuses someone else's removal is still caught.
+    let kick = Change::Kick(pb::Kick {
+        member: meddler.id.to_vec(),
+        ..Default::default()
+    });
+    bob_peer.double.refuse_relays = true;
+    bob_peer.double.relays = 0;
+    let c = bob_peer.engine.community().unwrap();
+    let (at, before) = (c.head_sequence + 1, Some(c.head_hash));
+    let kick = sign_entry(&owner.identity, at, before, now_ms() / 1000, kick);
+    meddler.pass_on(&mut bob_peer, general, kick).await;
+    let hiding = |e: &Event| *e == Event::Notice(Notice::HidingChanges);
+    bob_peer.until(hiding).await;
+}
+
 #[tokio::test]
 async fn a_failed_fetch_still_asks_the_sender() {
     let (_server, _bob, mut owner_peer, mut bob_peer, general) = hidden_from_bob().await;
@@ -2962,10 +3043,39 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
     .await;
 }
 
+/// Stores on the server what `who` would attest `ahead_ms` from now of the
+/// head `peer` holds, as it will have by then, and returns the event that
+/// tells members of it.
+async fn attested_later(server: &TestServer, who: &Person, peer: &Peer, ahead_ms: u64) -> Vec<u8> {
+    let at = (now_ms() + ahead_ms) / 1000;
+    let c = peer.engine.community().unwrap();
+    let signed = moose_core::community::sign_attestation(&who.identity, c, at);
+    let done = sqlx::query(
+        "UPDATE attestations SET attestation = $2, created_at = $3 WHERE space = 0 AND signer = $1",
+    )
+    .bind(who.id().to_vec())
+    .bind(signed.encode_to_vec())
+    .bind(at as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let event = pb::event::Event::Attestation(pb::AttestationEvent {
+        signer: who.id().to_vec(),
+        attestation: Some(signed),
+    });
+    pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        space: 0,
+    }
+    .encode_to_vec()
+}
+
 #[tokio::test]
 async fn a_moderators_later_attestation_keeps_a_member_trusted() {
-    let (server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
-    // The owner comes back a day later and attests.
+    let (server, owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    // The owner comes back most of a day later and attests.
+    let attested = attested_later(&server, &owner, &owner_peer, 20 * HOUR_MS).await;
     let state = owner_peer.engine.snapshot();
     owner_peer.socket.close(None).await.unwrap();
     drop(owner_peer);
@@ -2978,14 +3088,18 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         events: Vec::new(),
         claims: 0,
         double: Double::default(),
-        clock_ahead_ms: 25 * HOUR_MS,
+        clock_ahead_ms: 20 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
         deleted_keys: false,
         addr: server.addr,
     };
-    // Bob hears it before his own clock moves on.
+    // Bob, whose clock runs slow, hears it before his own reaches its time.
+    bob_peer
+        .engine
+        .receive(&attested, bob_peer.clock())
+        .unwrap();
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
     bob_peer.clock_ahead_ms = 26 * HOUR_MS;
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -3023,7 +3137,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
             .any(|e| matches!(e, Event::Notice(Notice::Trust(_))))
     );
     // A day after that attestation, the warning comes.
-    bob_peer.clock_ahead_ms = 50 * HOUR_MS;
+    bob_peer.clock_ahead_ms = 45 * HOUR_MS;
     bob_peer.engine.tick(bob_peer.clock());
     alongside(
         &mut owner_peer,
@@ -3169,7 +3283,11 @@ async fn a_moderator_back_after_a_day_is_not_warned_about_their_own_absence() {
     let (server, _owner, owner_peer, _bob_peer, _general) = with_bob().await;
     // The stored attestations hold only the owner's day-old one; the
     // owner's own new attestation answers it.
-    let mut owner_peer = reconnect(&server, owner_peer, 25 * HOUR_MS, Double::default()).await;
+    let double = Double {
+        keep_attestations: true,
+        ..Double::default()
+    };
+    let mut owner_peer = reconnect(&server, owner_peer, 25 * HOUR_MS, double).await;
     owner_peer.run_for(Duration::from_secs(3)).await;
     assert!(
         !owner_peer
@@ -3269,6 +3387,7 @@ async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
     // A week on, the owner is back and attests; Bob's app restarts and
     // sends at once.
     let week = 8 * 24 * HOUR_MS;
+    attested_later(&server, &owner, &owner_peer, week).await;
     let mut owner_peer = reconnect(&server, owner_peer, week, Double::default()).await;
     owner_peer.run_for(Duration::from_secs(2)).await;
     let mut bob_peer = reconnect(&server, bob_peer, week, Double::default()).await;
@@ -3975,6 +4094,48 @@ impl Meddler {
         assert!(self.group.is_some(), "never added");
     }
 
+    /// Names `entry` in a text, and hands it over until `to`'s app gives it
+    /// to the server.
+    async fn pass_on(&mut self, to: &mut Peer, channel: u64, entry: Signed) {
+        self.follow(channel).await;
+        let group = self.group.as_mut().unwrap();
+        group.carry(channel, group.start(), group.start(), vec![]);
+        let text = pb::content::Kind::Text(pb::Text {
+            body: "see this".into(),
+            ..Default::default()
+        });
+        let delivery = pb::content::Kind::EntriesDelivery(pb::EntriesDelivery {
+            entries: vec![entry.clone()],
+        });
+        self.say(channel, text, Some(entry)).await;
+        for _ in 0..40 {
+            to.run_for(Duration::from_millis(500)).await;
+            if to.double.relays > 0 {
+                return;
+            }
+            self.say(channel, delivery.clone(), None).await;
+        }
+        panic!("never given back");
+    }
+
+    async fn say(&mut self, channel: u64, kind: pb::content::Kind, head: Option<Signed>) {
+        let group = self.group.as_ref().unwrap();
+        let control = !matches!(kind, pb::content::Kind::Text(_));
+        let content = pb::Content { kind: Some(kind) };
+        let sealed = self
+            .device
+            .seal_in(group, channel, content, head, now_ms() / 1000);
+        let send = pb::SendMessage {
+            channel,
+            epoch: group.epoch(),
+            envelope: sealed.unwrap(),
+            send_id: Person::new().id().to_vec()[..16].to_vec(),
+            control,
+            ..Default::default()
+        };
+        self.raw.request(Request::SendMessage(send)).await.unwrap();
+    }
+
     async fn claim(&mut self, device: PublicKey) -> Vec<u8> {
         let ask = pb::ClaimKeyPackage {
             device_key: device.to_vec(),
@@ -4216,11 +4377,59 @@ async fn a_device_a_member_took_out_is_back_within_seconds_and_is_heard() {
     }
 }
 
+/// Also where more devices may read than a group may have for a device that
+/// waited in vain for someone online to start it again.
 #[tokio::test]
-async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() {
+async fn people_who_join_while_every_earlier_member_is_away_read_each_other_within_seconds() {
+    for absent in [0, 4] {
+        println!("absent members: {absent}");
+        let (server, _owner, owner_peer, general) = set_up().await;
+        absent_members(&server, absent).await;
+        drop(owner_peer);
+        let (bob, carol) = (Person::new(), Person::new());
+        let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+        let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+        let joined = std::time::Instant::now();
+        futures_util::future::join(bob_peer.ready(general), carol_peer.ready(general)).await;
+        let waited = joined.elapsed();
+        assert!(waited < Duration::from_secs(9), "{waited:?}");
+        bob_peer.send(general, "from bob").await;
+        alongside(&mut bob_peer, carol_peer.text(general, "from bob")).await;
+        carol_peer.send(general, "from carol").await;
+        alongside(&mut carol_peer, bob_peer.text(general, "from carol")).await;
+        let commits = bob_peer.double.commits + carol_peer.double.commits;
+        assert_eq!(commits, 1, "one of them starts the group for both");
+    }
+}
+
+/// The owner's app is connected but slow to act.
+#[tokio::test]
+async fn people_who_join_while_an_earlier_member_is_online_wait_for_them_to_add_them() {
+    let (server, owner, owner_peer, general) = set_up().await;
+    let (slow, _) = Client::login(&server, &owner).await;
+    let state = owner_peer.engine.snapshot();
+    drop(owner_peer);
+    let (bob, carol) = (Person::new(), Person::new());
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    let wait = Duration::from_secs(8);
+    futures_util::future::join(bob_peer.run_for(wait), carol_peer.run_for(wait)).await;
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    let both = futures_util::future::join(bob_peer.ready(general), carol_peer.ready(general));
+    alongside(&mut owner_peer, both).await;
+    assert!(owner_peer.double.commits > 0);
+    let commits = bob_peer.double.commits + carol_peer.double.commits;
+    assert_eq!(commits, 0, "nobody starts the group again");
+    drop(slow);
+}
+
+/// The owner's app is connected but frozen: it has its turn first.
+#[tokio::test]
+async fn a_device_nobody_adds_starts_the_group_the_others_go_on_in() {
     for shared in [true, false] {
         println!("shared: {shared}");
-        let (server, _owner, mut owner_peer, general) = match shared {
+        let (server, owner, mut owner_peer, general) = match shared {
             true => set_up().await,
             false => set_up_per_channel().await,
         };
@@ -4231,6 +4440,7 @@ async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() 
         owner_peer.socket.close(None).await.unwrap();
         owner_peer.engine.disconnected();
         drop(bob_peer);
+        let (frozen, _) = Client::login(&server, &owner).await;
 
         // Bob's app state is gone; the group still lists his device.
         let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
@@ -4246,6 +4456,7 @@ async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() 
             told_of_place(&bob_peer, general),
             (vec![Place::Out, Place::In], vec![])
         );
+        drop(frozen);
 
         let engine = owner_peer.engine;
         let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
@@ -4256,14 +4467,16 @@ async fn a_device_nobody_is_there_to_add_starts_the_group_the_others_go_on_in() 
     }
 }
 
-/// Bob is alone and opens the app for 20 s at a time, as on a phone.
+/// Bob opens the app for 20 s at a time, as on a phone, while the owner's is
+/// connected but frozen.
 #[tokio::test]
-async fn a_device_alone_gets_back_in_though_its_app_is_never_open_for_long() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
+async fn a_device_nobody_adds_gets_back_in_though_its_app_is_never_open_for_long() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
     drop((owner_peer, bob_peer));
+    let _frozen = Client::login(&server, &owner).await;
 
     // His app state is gone.
     let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
@@ -5242,6 +5455,176 @@ async fn a_conversation_reopened_right_after_its_founding_still_invites_its_peop
         "{:?}",
         owner_peer.space_events
     );
+}
+
+/// The channel's keys alone show nobody's text: its sender was a member at
+/// the time.
+#[tokio::test]
+async fn a_text_is_shown_only_from_someone_who_was_a_member_then() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let group = meddler.group.as_mut().unwrap();
+    group.carry(general, group.start(), group.start(), vec![]);
+    let group = &*group;
+    let now = now_ms() / 1000;
+    let seal = |device: &moose_core::encryption::Device, body: &str| {
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: body.into(),
+                ..Default::default()
+            })),
+        };
+        device.seal(group, content, None, now).unwrap()
+    };
+    let mut raw = meddler.raw;
+    let mut texts = Vec::new();
+    let nobody = device(&Person::new());
+    for (device, body) in [
+        (&meddler.device, "from a member"),
+        (&meddler.device, "dated after the kick"),
+        (&nobody, "from nobody"),
+    ] {
+        let send = pb::SendMessage {
+            channel: general,
+            epoch: group.epoch(),
+            envelope: seal(device, body),
+            send_id: vec![texts.len() as u8; 16],
+            ..Default::default()
+        };
+        let sent = raw.request(Request::SendMessage(send)).await.unwrap();
+        let Reply::MessageAccepted(sent) = sent else {
+            panic!("{sent:?}");
+        };
+        texts.push(sent.id);
+    }
+    let kick = Change::Kick(pb::Kick {
+        member: meddler.id.to_vec(),
+        ..Default::default()
+    });
+    let mut admin = Client::login(&server, &owner).await.0;
+    let kick = admin.entry(&owner.identity, kick).await;
+    admin.submit(kick).await.unwrap();
+    sqlx::query("UPDATE messages SET server_time = server_time + 3600 WHERE id = $1")
+        .bind(texts[1] as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    owner_peer.send(general, "kicked").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "kicked")).await;
+
+    let late = pb::event::Event::Message(pb::StoredMessage {
+        id: 900_000,
+        channel: general,
+        epoch: group.epoch() + 1,
+        envelope: seal(&meddler.device, "written after the kick"),
+        server_time: now,
+        ..Default::default()
+    });
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event { event: Some(late) })),
+        space: 0,
+    };
+    let clock = bob_peer.clock();
+    bob_peer
+        .engine
+        .receive(&frame.encode_to_vec(), clock)
+        .unwrap();
+    bob_peer.run_for(Duration::from_millis(300)).await;
+    assert!(!bob_peer.heard("written after the kick"));
+
+    // Who joins later reads the history.
+    let mut carol_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, carol_peer.text(general, "from a member")).await;
+    alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(1))).await;
+    assert!(!carol_peer.heard("from nobody"));
+    assert!(!carol_peer.heard("dated after the kick"));
+}
+
+/// Bob names `change`, which the server refuses, in the group: the owner
+/// goes on sending. An `older` server answers for good where this one says
+/// to wait.
+async fn passed_on_in_a_group(older: bool, change: impl Fn(&Community, u64) -> Change) {
+    let bob = Person::new();
+    let (server, owner, mut owner_peer, _, mut bob_peer, space, chat) =
+        group_conversation_with(&bob).await;
+    owner_peer.double.refuse_relays = older;
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    admin.open_space(space).await.unwrap();
+    let everyone = moose_core::community::EVERYONE;
+    let held = owner_peer.in_space(space).community().unwrap().roles[&everyone].permissions;
+    let naming = Change::EditRole(pb::EditRole {
+        role: everyone,
+        permissions: Some((held | moose_core::permissions::Permissions::MANAGE_SERVER).0),
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, naming).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+
+    let c = bob_peer.in_space(space).community().unwrap().clone();
+    let odd = sign_entry(
+        &bob.identity,
+        c.head_sequence + 1,
+        Some(c.head_hash),
+        now_ms() / 1000,
+        change(&c, space),
+    );
+    let event = pb::event::Event::EntryAppended(odd);
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event { event: Some(event) })),
+        space,
+    };
+    let now = bob_peer.clock();
+    let bobs = bob_peer.in_space(space);
+    bobs.receive(&frame.encode_to_vec(), now).unwrap();
+    bobs.send_text(chat, "hello", now);
+    let settled = |e: &Event| {
+        matches!(
+            e,
+            Event::Notice(Notice::InvalidState { .. } | Notice::HidingChanges)
+        )
+    };
+    let told = alongside(&mut bob_peer, owner_peer.until_in(space, settled)).await;
+    assert!(
+        matches!(told, Event::Notice(Notice::InvalidState { .. })),
+        "{told:?}"
+    );
+    let now = owner_peer.clock();
+    owner_peer
+        .in_space(space)
+        .send_text(chat, "still here", now);
+    alongside(&mut owner_peer, bob_peer.text_in(space, chat, "still here")).await;
+}
+
+/// Everyone in a group may name it, by a permission that in a community
+/// also covers how long messages are kept.
+#[tokio::test]
+async fn a_group_member_passing_on_a_setting_the_server_refuses_stops_no_one() {
+    let setting = |_: &Community, _| {
+        Change::SetCommunity(pb::SetCommunity {
+            retention_days: Some(1),
+            ..Default::default()
+        })
+    };
+    passed_on_in_a_group(false, setting).await;
+}
+
+/// Everyone in a group may move it, and its server decides where to.
+#[tokio::test]
+async fn a_group_member_passing_on_a_move_the_server_refuses_stops_no_one() {
+    let stay = |c: &Community, space| {
+        Change::HubMove(pb::HubMove {
+            space,
+            to_domain: DOMAIN.into(),
+            reason: pb::MoveReason::Manual as i32,
+            base_sequence: c.head_sequence,
+            reachability: vec![],
+        })
+    };
+    for older in [false, true] {
+        passed_on_in_a_group(older, stay).await;
+    }
 }
 
 // -- Calls ----------------------------------------------------------------------
@@ -10915,6 +11298,31 @@ async fn a_call_is_set_up_again_once_the_server_went_back() {
         let same = alongside(&mut b, a.keys_for(voice, &room)).await;
         assert_eq!(same, (epoch, keys));
     }
+}
+
+/// The server went back to before the call; the first device back has moved
+/// the call's new group to the step the other's old one stood at before the
+/// other asks for its commits.
+#[tokio::test]
+async fn a_device_whose_call_group_a_restored_server_replaced_at_its_step_joins_the_new_one() {
+    let (server, _owner, mut a, _bob, mut b, voice) = call_with_bob().await;
+    back_up(&server).await;
+    let before = both_in_call(&mut a, &mut b, voice).await;
+    let server = put_back(server, false).await;
+    let mut a = back(&server, a).await;
+    b.engine.disconnected();
+    let late = Double {
+        hold_call_syncs: true,
+        ..Double::default()
+    };
+    let mut b = Peer::connect_engine(&server, b.engine, late).await;
+    let room = [a.device_key(), b.device_key()];
+    let (epoch, keys) = alongside(&mut b, a.keys_for(voice, &room)).await;
+    assert_eq!(epoch, before);
+    b.release_held().await;
+    b.events.clear();
+    let same = alongside(&mut a, b.keys_for(voice, &room)).await;
+    assert_eq!(same, (epoch, keys));
 }
 
 /// Only texts are lost: nobody has anything to give back.

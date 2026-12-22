@@ -585,7 +585,8 @@ impl Calls {
 
     /// Checks every call held on another server for devices gone quiet or
     /// no longer entitled, and for having ended, and forgets calls named
-    /// here that never began.
+    /// here that never began. One that fails holds up none of the others; the
+    /// first failure is returned.
     pub async fn settle(&self, app: &App) -> Result<(), CallError> {
         if !self.federated {
             return Ok(());
@@ -606,6 +607,7 @@ impl Calls {
                 .fetch_all(&app.pool)
                 .await
                 .map_err(db)?;
+        let mut done = Ok(());
         for (space, channel) in held {
             let service = match space {
                 0 => None,
@@ -619,9 +621,9 @@ impl Calls {
                 },
             };
             let community: &CommunityService = service.as_deref().unwrap_or(&app.community);
-            self.refresh_room(app, community, channel as u64).await?;
+            done = done.and(self.refresh_room(app, community, channel as u64).await);
         }
-        Ok(())
+        done
     }
 
     /// Who is in each call of `community`'s space whose channel `device`
@@ -872,14 +874,16 @@ impl Calls {
                 .filter(|&(s, _)| s == space)
                 .map(|(_, channel)| channel),
         );
+        let mut done = Ok(());
         for channel in channels {
-            self.refresh_room(app, community, channel).await?;
+            done = done.and(self.refresh_room(app, community, channel).await);
         }
-        Ok(())
+        done
     }
 
     /// Reads every room LiveKit has, and forgets stored rooms it no longer
-    /// has.
+    /// has. One that fails holds up none of the others; the first failure is
+    /// returned.
     pub async fn sweep(&self, app: &App) -> Result<(), CallError> {
         if self.livekit.is_none() {
             return Ok(());
@@ -889,6 +893,7 @@ impl Calls {
             .map_err(|e| CallError(format!("reading the database's clock: {e}")))?;
         let listed = self.api("ListRooms", None, json!({})).await?;
         let mut live = std::collections::BTreeSet::new();
+        let mut done = Ok(());
         for room in listed["rooms"].as_array().into_iter().flatten() {
             let Some((space, channel)) = room["name"].as_str().and_then(parse_room) else {
                 continue;
@@ -906,7 +911,7 @@ impl Calls {
                 },
             };
             let community: &CommunityService = service.as_deref().unwrap_or(&app.community);
-            self.refresh_room(app, community, channel).await?;
+            done = done.and(self.refresh_room(app, community, channel).await);
         }
         let stored: Vec<(String, i64, i64)> =
             sqlx::query_as("SELECT room, space, channel FROM call_rooms WHERE via IS NULL")
@@ -931,18 +936,23 @@ impl Calls {
                 },
             };
             let community: &CommunityService = service.as_deref().unwrap_or(&app.community);
-            let db = |e: sqlx::Error| CallError(format!("forgetting room {room}: {e}"));
-            let mut tx = app.pool.begin().await.map_err(db)?;
-            lock_room(&mut tx, &room).await.map_err(db)?;
-            let changed = store(&mut tx, space as u64, channel as u64, &[], read_at, None)
-                .await
-                .map_err(db)?;
-            tx.commit().await.map_err(db)?;
-            if changed {
-                tell(app, community, channel as u64, &[]);
+            let forgotten = async {
+                let mut tx = app.pool.begin().await?;
+                lock_room(&mut tx, &room).await?;
+                let changed =
+                    store(&mut tx, space as u64, channel as u64, &[], read_at, None).await?;
+                tx.commit().await?;
+                Ok::<_, sqlx::Error>(changed)
+            };
+            match forgotten.await {
+                Ok(true) => tell(app, community, channel as u64, &[]),
+                Ok(false) => {}
+                Err(e) => {
+                    done = done.and(Err(CallError(format!("forgetting room {room}: {e}"))));
+                }
             }
         }
-        Ok(())
+        done
     }
 
     /// Checks the rooms of each space whose log moved, and every room each

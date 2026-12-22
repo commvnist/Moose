@@ -92,6 +92,12 @@ pub(crate) struct Call {
     busy: bool,
     again: bool,
     sent_commit: Option<Vec<u8>>,
+    /// The commit that brought the group to its epoch, unless it was
+    /// started there: a server put back to an older backup may order
+    /// another group's to the same epoch, whose id is the same too.
+    led_here: Option<Vec<u8>>,
+    /// `led_here` was held against the server's on this connection.
+    checked: bool,
     claims: BTreeMap<PublicKey, Option<Vec<u8>>>,
     /// Devices whose call package couldn't be claimed, with when (ms).
     unclaimable: BTreeMap<PublicKey, u64>,
@@ -112,14 +118,18 @@ pub(crate) struct Call {
 impl Call {
     /// Whether the server no longer orders this device's group: `page`, its
     /// commits from the group's step on, names an earlier step, or a later
-    /// one that no commit leads to. So does a server put back to an older
-    /// backup.
+    /// one that no commit leads to, or came to the group's step by another
+    /// commit. So does a server put back to an older backup.
     fn server_lost(&self, page: &pb::Commits) -> bool {
         let Some(at) = self.group.as_ref().map(Group::epoch) else {
             return false;
         };
         let follows = page.commits.iter().any(|c| c.epoch == at);
-        page.epoch < at || (page.epoch > at && !follows)
+        let mut before = page.commits.iter().filter(|c| c.epoch + 1 == at);
+        let another = |led: &Vec<u8>| before.any(|c| c.commit != *led);
+        page.epoch < at
+            || (page.epoch > at && !follows)
+            || self.led_here.as_ref().is_some_and(another)
     }
 
     /// When this call's group next has something to do (Unix ms): no
@@ -370,6 +380,7 @@ impl Engine {
             call.busy = false;
             call.claims.clear();
             call.published = false;
+            call.checked = false;
         }
     }
 
@@ -429,7 +440,12 @@ impl Engine {
         }
         call.busy = true;
         call.again = false;
-        let from_epoch = call.group.as_ref().map_or(0, Group::epoch);
+        // Once on each connection with the commit that led there.
+        let back = u64::from(!call.checked && call.led_here.is_some());
+        let from_epoch = call
+            .group
+            .as_ref()
+            .map_or(0, |g| g.epoch().saturating_sub(back));
         self.request(
             Pending::CallCommits { channel },
             Request::GetCommits(pb::GetCommits {
@@ -520,8 +536,8 @@ impl Engine {
             (Pending::CallCommits { channel }, Reply::Commits(page)) => {
                 self.call_commits(channel, page)?;
             }
-            (Pending::CallWelcome { channel, rest }, Reply::Welcome(w)) => {
-                self.call_welcome(channel, rest, &w.welcome, &w.tree)?;
+            (Pending::CallWelcome { channel, by, rest }, Reply::Welcome(w)) => {
+                self.call_welcome(channel, by, rest, &w.welcome, &w.tree)?;
             }
             (Pending::CallClaim { channel, device }, Reply::KeyPackage(p)) => {
                 self.call_claimed(channel, device, Some(p.package))?;
@@ -534,7 +550,7 @@ impl Engine {
                 if let Some(group) = &mut call.group {
                     group.merge_own_commit(&self.call_device)?;
                 }
-                call.sent_commit = None;
+                call.led_here = call.sent_commit.take();
                 call.unordered = false;
                 call.replacing = false;
                 call.need_since = None;
@@ -569,7 +585,7 @@ impl Engine {
                     self.leave_with(channel, &e.message);
                 }
             }
-            Pending::CallWelcome { channel, rest } => self.try_call_welcomes(channel, rest),
+            Pending::CallWelcome { channel, rest, .. } => self.try_call_welcomes(channel, rest),
             Pending::CallClaim { channel, device } => self.call_claimed(channel, device, None)?,
             Pending::CallCommit { channel } => {
                 let Some(call) = self.calls.get_mut(&channel) else {
@@ -623,6 +639,8 @@ impl Engine {
         let mut lost = call.server_lost(&page);
         let mut group = call.group.take();
         let sent = call.sent_commit.clone();
+        let mut led = None;
+        call.checked = true;
         let unordered = call.unordered;
         let mut moved = false;
         let mut refused = false;
@@ -640,6 +658,7 @@ impl Engine {
             if sent.as_deref() == Some(commit.commit.as_slice()) {
                 // This device's own commit, whose answer was lost.
                 g.merge_own_commit(&self.call_device)?;
+                led = Some(commit);
                 moved = true;
                 merged_own = true;
                 continue;
@@ -655,7 +674,10 @@ impl Engine {
                 self.call_readers_at(channel, head)
             });
             match result {
-                Ok(_) => moved = true,
+                Ok(_) => {
+                    led = Some(commit);
+                    moved = true;
+                }
                 Err(EncryptionError::UnknownHead) => {
                     behind = true;
                     break;
@@ -675,6 +697,9 @@ impl Engine {
             call.unordered = false;
             call.replacing = false;
             call.sent_commit = None;
+        }
+        if let Some(led) = led {
+            call.led_here = Some(led.commit.clone());
         }
         if merged_own {
             call.need_since = None;
@@ -710,6 +735,13 @@ impl Engine {
                 // someone to add.
                 return self.start_call_group(channel, page.epoch, &readers, false);
             }
+            if lost {
+                // The page began at the lost group's step: a welcome to the
+                // one in its place may be older.
+                call.again = true;
+                self.call_idle(channel);
+                return Ok(());
+            }
             if !call.in_room {
                 call.waiting_since = None;
             }
@@ -717,13 +749,8 @@ impl Engine {
             if waited.is_some_and(|t| now >= t + ADD_WAIT_MS) {
                 return self.replace_call_group(channel, page.epoch, &readers);
             }
-            let mut candidates: Vec<u64> = page
-                .commits
-                .iter()
-                .filter(|c| c.has_welcome)
-                .map(|c| c.epoch)
-                .collect();
-            candidates.reverse();
+            let mut candidates = page.commits;
+            candidates.retain(|c| c.has_welcome);
             self.try_call_welcomes(channel, candidates);
             return Ok(());
         }
@@ -748,6 +775,7 @@ impl Engine {
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         drop_group(&self.call_device, call.group.replace(group));
         call.unordered = true;
+        call.led_here = None;
         call.replacing = replacing;
         call.waiting_since = None;
         call.removal_since = None;
@@ -766,16 +794,17 @@ impl Engine {
         self.start_call_group(channel, at, readers, true)
     }
 
-    fn try_call_welcomes(&mut self, channel: Id, mut candidates: Vec<u64>) {
-        if candidates.is_empty() {
+    fn try_call_welcomes(&mut self, channel: Id, mut candidates: Vec<pb::GroupCommit>) {
+        let Some(by) = candidates.pop() else {
             // Not added yet: a member adds this device once it is in the
             // room, or it starts a group of its own after the wait.
             return self.call_idle(channel);
-        }
-        let epoch = candidates.remove(0);
+        };
+        let epoch = by.epoch;
         self.request(
             Pending::CallWelcome {
                 channel,
+                by,
                 rest: candidates,
             },
             Request::GetWelcome(pb::GetWelcome {
@@ -791,7 +820,8 @@ impl Engine {
     fn call_welcome(
         &mut self,
         channel: Id,
-        rest: Vec<u64>,
+        by: pb::GroupCommit,
+        rest: Vec<pb::GroupCommit>,
         welcome: &[u8],
         tree: &[u8],
     ) -> Result<(), ClientError> {
@@ -809,6 +839,7 @@ impl Engine {
                 let call = self.calls.get_mut(&channel).expect("checked above");
                 drop_group(&self.call_device, call.group.replace(group));
                 call.unordered = false;
+                call.led_here = Some(by.commit);
                 call.replacing = false;
                 call.waiting_since = None;
                 call.epoch_ms = now;

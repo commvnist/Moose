@@ -64,7 +64,7 @@ fn quantile(values: &[u64], share: f64) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a load test: run it on purpose, in release"]
+#[ignore = "a load test: run it by hand, in release, before a release that changes how messages are stored or sent out"]
 async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms() {
     let devices = setting("MOOSE_LOAD_DEVICES", 1000) as usize;
     let senders = setting("MOOSE_LOAD_SENDERS", 10) as usize;

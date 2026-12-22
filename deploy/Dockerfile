@@ -51,8 +51,8 @@ ARG SOURCE_DATE_EPOCH=0
 RUN tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
       -C dist -cf - . | gzip -9 -n > /moose-web.tar.gz
 
-# The server makes no outbound TLS connections, so the image needs no CA
-# certificates; it runs as an unprivileged user with no home or shell.
+# The server carries the CA certificates it checks other servers against in
+# its own program, so the image needs none; it runs as an unprivileged user.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 # Attachments' files; a volume mounted here takes this owner.
 RUN install -d -o 10001 -g 10001 /var/lib/moose/media

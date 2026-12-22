@@ -2,7 +2,7 @@
 // the reports. The engine sealed each to their devices and checked the
 // message it carries; the server keeps a report from who wrote the message.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { client } from "./session";
 import { full, time } from "./dates";
 import { act, can, memberWith, type Community } from "./Manage";
@@ -25,14 +25,29 @@ const reasonOf = (r: Report) => REASONS.find(([v]) => v === r.reason)?.[1] ?? "S
 export function ReportDialog({ message, name, onClose }: { message: ChatMessage; name: string; onClose: () => void }) {
   const [reason, setReason] = useState<ReportReason>("spam");
   const [comment, setComment] = useState("");
+  const [sending, setSending] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const form = useRef<HTMLFormElement>(null);
+  async function send() {
+    setSending(true);
+    setProblem(null);
+    try {
+      await client.request({ op: "report", channel: message.channel, id: message.id, reason, comment: comment.trim() });
+      // Closed meanwhile, another dialog may be open now.
+      if (form.current) onClose();
+    } catch (e) {
+      setProblem(e instanceof Error ? e.message : String(e));
+      setSending(false);
+    }
+  }
   return (
     <Dialog title="Report message" onClose={onClose}>
       <form
+        ref={form}
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
-          void client.request({ op: "report", channel: message.channel, id: message.id, reason, comment: comment.trim() });
-          onClose();
+          void send();
         }}
       >
         <blockquote className="reported">
@@ -57,7 +72,8 @@ export function ReportDialog({ message, name, onClose }: { message: ChatMessage;
           <span>Anything moderators should know (optional)</span>
           <textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={3} maxLength={1000} />
         </label>
-        <FormEnd action="Send report" onCancel={onClose} />
+        {problem && <Notice kind="error">{problem}</Notice>}
+        <FormEnd action="Send report" busy={sending && "Sending…"} onCancel={onClose} />
       </form>
     </Dialog>
   );

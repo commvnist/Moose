@@ -202,6 +202,9 @@ export type Request =
   /// Whether this device can tell its home of a move: false once its
   /// sign-in there has ended.
   | { op: "canTellHome" }
+  /// Whether this device may move the account: false where its home knows
+  /// another that was on the account before it.
+  | { op: "mayMove" }
   /// Replaces the account's recovery key with a new one, shown for saving
   /// once its home holds it. `recovery` is the current one; empty uses the
   /// one this device made and still shows.
@@ -213,6 +216,8 @@ export type Request =
   | { op: "checkRecovery"; recovery: string }
   /// Whether this server takes accounts without an invite.
   | { op: "signupOpen" }
+  /// Whether the setup link with `token` may still set this server up.
+  | { op: "setupLinkWorks"; token: string }
   /// Saves this account's profile (shared, sealed, with whoever reads its
   /// messages) and its display name (in its public identity document).
   | {
@@ -381,6 +386,9 @@ export type Request =
   | { op: "block"; identity: string; name: string; address?: string }
   | { op: "unblock"; identity: string }
   | { op: "removeDevice"; device: string }
+  /// Whether removing that device also has it delete what it kept, or only
+  /// signs it out, as one that was on the account before this one.
+  | { op: "removalErases"; device: string }
   /// Takes this device off the account and deletes all it kept; `anyway`:
   /// even where the home can't be told, which then still lists it.
   | { op: "signOutHere"; anyway: boolean }
@@ -1031,6 +1039,8 @@ export interface Screen {
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
   ready: number[];
+  /// Channels this device can read only once somebody else there is online.
+  waiting: number[];
   /// Channels with messages kept on this device before those shown.
   earlier: number[];
   /// What each channel's list leaves out, where someone has read back in it.
@@ -1229,7 +1239,8 @@ export interface ConversationScreen {
   pending: PendingMessage[];
   uploads: UploadChip[];
   ready: number[];
-  /// As `Screen.earlier` and `Screen.spans`.
+  /// As `Screen.waiting`, `Screen.earlier` and `Screen.spans`.
+  waiting: number[];
   earlier: number[];
   spans: Record<number, Span>;
   notice: string | null;

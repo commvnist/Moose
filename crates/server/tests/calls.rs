@@ -1409,3 +1409,34 @@ async fn probes_and_presented_tickets_from_one_network_are_rate_limited() {
     assert!(tickets[..30].iter().all(|&s| s == 503), "{tickets:?}");
     assert_eq!(tickets.last(), Some(&429), "{tickets:?}");
 }
+
+/// A call that can't be forgotten holds up no other the sweep forgets.
+#[tokio::test]
+async fn one_call_the_sweep_fails_on_holds_up_no_other() {
+    let (server, _owner, _client, _livekit) = with_livekit().await;
+    for channel in [101i64, 102] {
+        sqlx::query(
+            "INSERT INTO call_rooms (room, space, channel, participants, updated_at)
+             VALUES ('0.' || $1, 0, $1, jsonb_build_array(jsonb_build_object('identity', 'x', 'device', 'y')), now() - interval '1 hour')",
+        )
+        .bind(channel)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    for sql in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE UPDATE OR DELETE ON call_rooms
+         FOR EACH ROW WHEN (OLD.channel = 101) EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&server.pool).await.unwrap();
+    }
+    let swept = server.app.calls.sweep(&server.app).await;
+    assert!(swept.is_err(), "the failure is reported");
+    let left: Vec<i64> = sqlx::query_scalar("SELECT channel FROM call_rooms")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, vec![101]);
+}

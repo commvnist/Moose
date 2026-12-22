@@ -5,7 +5,7 @@ members = ["crates/proto", "crates/core", "crates/client", "crates/server", "cra
 [workspace.package]
 edition = "2024"
 rust-version = "1.94"
-version = "0.8.0"
+version = "0.8.1"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]

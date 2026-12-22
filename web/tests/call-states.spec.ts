@@ -44,7 +44,7 @@ const screen: Screen = {
     passwordChanged: null, heardMove: null, heardKeys: false, signedOut: [],
     conversations: [{ key: PLACE, name: "Ana", kind: "direct", replaced: false, unread: false, count: 0, mentions: 0, call: null, muted: false, heard: true }],
     conversation: {
-      key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], earlier: [], spans: {},
+      key: PLACE, name: "Ana", kind: "direct", connection: "online", view, messages: {}, pending: [], uploads: [], ready: [1], waiting: [], earlier: [], spans: {},
       notice: null, banner: null, gone: false, replaced: false, joining: null, invited: [], people: {}, host: "here.example", moveTo: [],
       homes: [], keptAtHome: false, network: [], reading: null, keyChange: null, readFrom: null,
       blocked: null,
@@ -316,4 +316,13 @@ test("joining again says who is heard, and calls those who have left", async ({ 
   await expect(app.state).toHaveText("Calling…");
   await page.clock.runFor(80_000);
   await expect(app.bar).toContainText("Ana didn't answer");
+});
+
+test("a join the server never answers ends and says so", async ({ page }) => {
+  const app = await open(page);
+  await app.call();
+  await expect.poll(async () => (await app.asked("joinCall")).length).toBe(1);
+  await page.clock.runFor(30_000);
+  await expect(app.bar).toContainText("The server didn't answer.");
+  expect(await app.asked("leaveCall")).toHaveLength(1);
 });

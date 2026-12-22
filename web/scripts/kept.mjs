@@ -13,7 +13,7 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/core/src/keys.rs).
-  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,safety-number"
+  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,safety-number"
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
     .concat(",vault-wrap passkey,vault-wrap password,vault-wrap recovery,recovery sign,recovery seal,member-device,member-recovery")
     .concat(",epoch-key,channel-key,envelope,key-commitment,keyring,head,message ref,committer,names-key,names-key derive")
@@ -42,8 +42,8 @@ const KEPT = {
   "crates/proto/src/lib.rs": [`moose.v1`],
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
     .map((path) => `/.well-known/moose/${path}`)
-    // Between two tabs, and the notifications' names.
-    .concat(`"moose-lock"`, `"moose-push"`),
+    // Between two tabs.
+    .concat(`"moose-lock"`),
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.

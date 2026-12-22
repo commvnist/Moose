@@ -26,3 +26,9 @@ test("a command arrives as an event, a reply goes out as a send line, and close 
   assert.equal(await bot.close(), 0);
   assert.equal(warnings.length, 2);
 });
+
+test("close ends a bot whose program could not start", { timeout: 5000 }, async () => {
+  const bot = new Bot({ server: "chat.example", command: `${fake}-missing` });
+  await once(bot, "error");
+  assert.equal(await bot.close(), null);
+});

@@ -1,7 +1,10 @@
 #!/bin/sh
 # Installs a Moose server, and looks after one.
 #
-#   curl -fsSL https://raw.githubusercontent.com/commvnist/Moose/main/deploy/install.sh | sudo sh -s chat.example.org
+# With a server image built from this repository (README.md, "Install a
+# server"), in the repository's folder:
+#
+#   sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
 #
 # That leaves this script in /opt/moose and the command `moose`, which
 # runs it: `sudo moose update`, say. `sudo sh /opt/moose/install.sh
@@ -19,8 +22,9 @@
 #                   folder on GitHub)
 #   MOOSE_TLS     public (default) or internal, Caddy's own CA, for tests;
 #                   kept in .env
-#   MOOSE_PULL    never: use images already on this machine, built or
-#                   loaded here
+#   MOOSE_PULL    never: use the server image already on this machine, built
+#                   or loaded here. The other parts' images, which
+#                   compose.yaml names by digest, are downloaded where missing
 #   MOOSE_PUBLIC_IP  the address clients send call media to (default the
 #                   address the domain points at); kept in .env
 # The server's own settings are in .env: `moose set` lists and changes them.
@@ -121,7 +125,7 @@ is_healthy() { # is_healthy <container>
 image_id() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null; }
 image_of() { docker inspect -f '{{.Image}}' "$(container "$1")" 2>/dev/null; } # image_of <service>
 
-version_of() { # version_of <image>: 0.6.2, say
+version_of() { # version_of <image>: 0.8.0, say
     local v
     v="$(docker run --rm --network none "$1" version 2>/dev/null | sed -n 's/^moosed //p')" || v=""
     printf '%s' "${v:-an unknown version}"
@@ -207,6 +211,7 @@ MOOSE_MAX_FILE_MB|100|The largest file a member may attach, in MB
 MOOSE_MEDIA_MAX_GB|20|All members' files together, in GB
 MOOSE_NETWORK_BANS|false|Whether a ban also holds the network last connected from; keeps members' addresses for 30 days
 MOOSE_PROCESSES|1|How many server processes share the load
+MOOSE_MEMORY_MB|1024|The most memory each part of the server may take, in MB
 MOOSE_PUBLIC_IP||The address apps send calls to: this machine's public one
 MOOSE_HUB_MOVES|true|Whether conversations may move between this server and others
 MOOSE_REPLICAS|true|Whether this server keeps copies of its members' conversations on other servers
@@ -245,6 +250,7 @@ ensure_env() { # ensure_env <domain> <file>
             has MOOSE_TLS || printf 'MOOSE_TLS=%s\n' "$TLS"
             has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
             has MOOSE_MEDIA_MAX_GB || printf 'MOOSE_MEDIA_MAX_GB=%s\n' "$(media_cap)"
+            has MOOSE_MEMORY_MB || printf 'MOOSE_MEMORY_MB=%s\n' "$(memory_share)"
             [ -z "${MOOSE_IMAGE:-}" ] || printf 'MOOSE_IMAGE=%s\n' "$MOOSE_IMAGE"
             [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
         } > "$env.new"
@@ -259,8 +265,8 @@ ensure_env() { # ensure_env <domain> <file>
 }
 
 # How many gigabytes of files members may store: half the space free now
-# where Docker keeps its volumes (at least 1), so files never fill the disk
-# the database writes to.
+# where Docker keeps its volumes (at least 1). The rest is for the database,
+# and for what backups keep of files members deleted (bound_old_files).
 media_cap() {
     local root free gb
     root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || :)"
@@ -271,6 +277,10 @@ media_cap() {
     [ "$gb" -ge 1 ] || gb=1
     echo "$gb"
 }
+
+# How many megabytes each part of the server may take: a fifth of the
+# machine's memory, so one that runs wild ends alone and not the machine.
+memory_share() { awk '/^MemTotal:/ { mb = int($2 / 1024 / 5) } END { print (mb < 512 ? 512 : mb) }' /proc/meminfo; }
 
 free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }'; }
 
@@ -295,9 +305,6 @@ check_settings() {
     local said why
     if said="$(compose_next run --rm --no-deps -T moosed check-config 2>&1)"; then return 0; fi
     printf '%s\n' "$said" >> "$LOG"
-    # A server from before 0.7.0 reads its settings first and then doesn't
-    # know the command, which answers the question too.
-    case "$said" in *'unknown command'*) BEFORE_070=1; return 0 ;; esac
     why="$(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)"
     [ -z "$why" ] || fail "The settings can't work: $why. $SAFE"
     fail "The server's program couldn't be run to check the settings. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
@@ -367,12 +374,15 @@ ports_fail() { # ports_fail <what Docker said> <tcp|udp>:<port>...
     fail "Couldn't take ports 80, 443, 7881 and UDP port 7882, which Moose needs. Docker said: $said $SAFE"
 }
 
-# Calls need 7881 and UDP 7882 free: checked by holding them, as an
-# update that adds calls to a server installed without them does.
+# The Caddy image next/ names, which the checks of ports and DNS use too.
+caddy_image() { sed -n 's/^ *image: *\(caddy:.*\)$/\1/p' "$NEXT/compose.yaml"; }
+
+# Calls need 7881 and UDP 7882 free: checked by holding them, as an update
+# to a server whose call server doesn't run does.
 check_call_ports() {
     local err
     docker rm -f moose-port-check >/dev/null 2>&1 || :
-    err="$(docker run -d --rm --name moose-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
+    err="$(docker run -d --rm --name moose-port-check -p 7881:7881 -p 7882:7882/udp "$(caddy_image)" \
         caddy respond --listen :80 ok 2>&1 >/dev/null)" || ports_fail "$err" tcp:7881 udp:7882
     docker rm -f moose-port-check >/dev/null 2>&1 || :
 }
@@ -380,13 +390,16 @@ check_call_ports() {
 # The domain must resolve, and reach this machine on port 80, before
 # anything starts: a temporary responder answers with a fresh token.
 check_dns() {
-    local domain address err token seen i ip url
+    local domain address err token seen i ip url caddy
     domain="$1"
     doing "Checking that $domain points at this machine"
     address="$(resolve "$domain")"
     [ -n "$address" ] \
         || fail "$domain doesn't resolve yet. Point an A record (and AAAA, if this machine has IPv6) for $domain at this machine, wait a few minutes, then run this again. $SAFE"
-    image_id caddy:2 >/dev/null || err="$(docker pull -q caddy:2 2>&1)" \
+    mkdir -p "$NEXT"
+    fetch compose.yaml "$NEXT"
+    caddy="$(caddy_image)"
+    image_id "$caddy" >/dev/null || err="$(docker pull -q "$caddy" 2>&1)" \
         || fail "Couldn't download Caddy from Docker Hub. Docker said: $(printf '%s\n' "$err" | last_line) $SAFE"
     token="$(random_hex)"
     # A responder left by an interrupted run would hold the ports.
@@ -394,7 +407,7 @@ check_dns() {
     # Holding every port also shows they're free. 7881 answers too, so the
     # call address can be tried below.
     err="$(docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 \
-        -p 7881:80 -p 7882:7882/udp caddy:2 \
+        -p 7881:80 -p 7882:7882/udp "$caddy" \
         caddy respond --listen :80 "$token" 2>&1 >/dev/null)" || ports_fail "$err" tcp:80 tcp:443 tcp:7881 udp:7882
     seen=""
     i=0
@@ -495,9 +508,9 @@ fetch() { # fetch <name> <folder>
 
 pull() { # pull <compose|compose_next> [--policy missing]
     local how said
-    [ "${MOOSE_PULL:-}" != never ] || return 0
     how="$1"
     shift
+    [ "${MOOSE_PULL:-}" != never ] || set -- --policy missing postgres valkey livekit caddy
     said="$("$how" pull --quiet "$@" 2>&1)" && return 0
     printf '%s\n' "$said" >> "$LOG"
     fail "Couldn't download the server. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
@@ -695,11 +708,12 @@ recover() {
 
 # ---- Backups: $DIR/backups/<UTC time> ----
 #
-# Each holds postgres.dump (the database), files/ (members' files; those of
-# 0.6.2 and earlier have media.tar), files.list (their sizes), .env, the files of STACK, and image and
-# version (what ran, if it ran well). Files never change once stored, so a
+# Each holds postgres.dump (the database), files/ (members' files),
+# files.list (their sizes), .env, the files of STACK, and image and version
+# (what ran, if it ran well). Files never change once stored, so a
 # backup links to those the volume or the last backup has where it can, and
-# takes next to no room.
+# takes next to no room until members delete some. An older one whose files/
+# was deleted to save room has the file files-not-kept.
 
 # Complete ones, oldest first. One being made is called <time>.part.
 backups() {
@@ -828,6 +842,7 @@ last_other_version() {
 # Deletes backups past their time. Kept are those of the last 24 hours, the
 # newest of each of the last 7 days and 4 weeks that have one, and the
 # newest of an earlier version that ran well, which `rollback` goes back to.
+# Then takes files/ from the oldest left, if they take too much room.
 drop_old_backups() {
     local other days weeks last_day last_week a_day_ago b day week wanted
     other="$(last_other_version)"
@@ -844,6 +859,68 @@ drop_old_backups() {
         rm -rf "${DIR:?}/backups/${b:?}"
         docker rmi "moose-backup:$b" >/dev/null 2>&1 || :
     done
+    bound_old_files
+}
+
+# What backups hold of files members have deleted since: those the newest
+# one doesn't have. Prints their size in KB, then the backups to take files/
+# from, oldest first, to have at most <kB> of them and <kB> more free disk.
+# Never named are the newest, the one `rollback` goes back to, and any that
+# would free nothing because these two hold the same.
+old_files() { # old_files <kB they may take> <kB the disk lacks>
+    local all b
+    all="$(backups)"
+    for b in $all; do
+        [ ! -d "$DIR/backups/$b/files" ] || find "$DIR/backups/$b/files" -type f -printf "%k $b %P\n"
+    done | awk -v may="$1" -v lacks="$2" -v newest="$(printf '%s\n' "$all" | tail -n 1)" -v other="$(last_other_version)" '
+        # By name: a file has one for good, also where a copy has no links.
+        { b = $2; name = substr($0, length($1 " " $2) + 2); size[name] = $1 }
+        b == newest { live[name]; next }
+        b == other { stays[name]; next }
+        { if (!(b in files)) order[++n] = b; held[b, ++files[b]] = name; holders[name]++ }
+        END {
+            for (i in size) if (!(i in live)) old += size[i]
+            printf "%.0f\n", old
+            for (k = 1; k <= n && (old > may + 0 || lacks > 0); k++) {
+                frees = 0
+                for (j = 1; j <= files[order[k]]; j++) {
+                    i = held[order[k], j]
+                    if ((i in live) || (i in stays)) continue
+                    frees = 1
+                    if (--holders[i] == 0) { old -= size[i]; lacks -= size[i] }
+                }
+                if (frees) print order[k]
+            }
+        }'
+}
+
+# Deleting files makes room for new ones, but the backups keep the old: with
+# no bound, members who delete and send again would fill the disk. So they
+# may take a quarter of what members' files may, and none of the last tenth
+# of the disk.
+bound_old_files() {
+    local cap lacks b dropped
+    cap="$(setting MOOSE_MEDIA_MAX_GB)"
+    case "$cap" in '' | *[!0-9]*) cap=20 ;; esac
+    # To the shell a number that starts with 0 is octal, and 08 none at all.
+    cap="${cap#"${cap%%[!0]*}"}"
+    lacks="$(df -Pk "$DIR/backups" 2>/dev/null | awk 'NR == 2 { printf "%.0f", $2 / 10 - $4 }')"
+    dropped=0
+    for b in $(old_files $((${cap:-0} * 1000000000 / 4 / 1024)) "${lacks:-0}" | sed 1d); do
+        # First, so that a backup cut off half way isn't taken for damaged.
+        date -u +%FT%TZ > "$DIR/backups/$b/files-not-kept"
+        rm -rf "${DIR:?}/backups/${b:?}/files"
+        dropped=$((dropped + 1))
+    done
+    [ "$dropped" = 0 ] || ok "To save room, members' files were taken out of $dropped older backup$(s_if "$dropped"). The databases stay"
+}
+
+# How many of the files a backup names are neither in it nor on this server.
+files_gone() { # files_gone <the backup's folder>
+    local f
+    [ -f "$1/files.list" ] || { echo 0; return; }
+    { for f in "$1/files" "$(files_folder)"; do [ ! -d "$f" ] || (cd "$f" && find . -type f -printf '%s %P\n'); done; echo; cat "$1/files.list"; } \
+        | awk '!named && $0 == "" { named = 1; next } !named { here[$0]; next } !($0 in here) { n++ } END { print n + 0 }'
 }
 
 # ---- Putting a database back ----
@@ -913,21 +990,26 @@ put_files_back() { # put_files_back <the backup's folder>
     [ -d "$to" ] || fail "Members' files have no folder on this machine's disk (the Docker volume moose_media). $SAFE"
     if [ -d "$1/files" ]; then
         cp -aln "$1/files/." "$to/" 2>/dev/null || cp -an "$1/files/." "$to/" 2>> "$LOG" || return 1
-    elif [ -f "$1/media.tar" ]; then
-        tar -x --skip-old-files -f "$1/media.tar" -C "$to" 2>> "$LOG" || return 1
     fi
     # A copy made by another account belongs to that one.
     chown -R --reference="$to" "$to"
 }
 
-# Checks that a backup is whole, before anything is done with it.
+# Checks that a backup is whole, before anything is done with it. Sets
+# NO_FILES if members' files were taken out of it to save room. A copy made
+# elsewhere before that still has them, whatever its mark says.
 check_backup() { # check_backup <its folder>
     [ -s "$1/postgres.dump" ] && [ -s "$1/.env" ] || fail "$1 isn't a backup of a server: it has no postgres.dump or .env. Copied with scp or rsync, names that start with a dot may have stayed behind. $SAFE"
+    [ -n "$(setting MOOSE_DOMAIN "$1/.env")" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"
     [ ! -f "$1/SHA256SUMS" ] || (cd "$1" && sha256sum -c --quiet SHA256SUMS) >> "$LOG" 2>&1 \
         || fail "The backup $1 is damaged: its files aren't what they were when it was made. Use another one. $SAFE"
-    [ ! -f "$1/files.list" ] || list_files "$1" 2>> "$LOG" | cmp -s - "$1/files.list" \
-        || fail "The backup $1 isn't whole: some of members' files are missing from it or cut short. Copy it again or use another one. $SAFE"
-    [ ! -f "$1/media.tar" ] || tar -tf "$1/media.tar" > /dev/null 2>> "$LOG" || fail "The backup $1 is damaged: media.tar can't be read. Use another one. $SAFE"
+    NO_FILES=""
+    if [ -f "$1/files.list" ] && ! list_files "$1" 2>> "$LOG" | cmp -s - "$1/files.list"; then
+        [ -f "$1/files-not-kept" ] \
+            || fail "The backup $1 isn't whole: some of members' files are missing from it or cut short. Copy it again or use another one. $SAFE"
+        NO_FILES="$(files_gone "$1")"
+        warn "Members' files weren't kept in this backup, to save room. Of those it names, $NO_FILES aren't on this server either: messages come back without them"
+    fi
 }
 
 # How many rows are here now that the backup being restored doesn't have, by
@@ -1208,16 +1290,14 @@ update() { # update [--newest]
         if ! is_held; then
             doing "Fetching the newest version"
             for f in $STACK install.sh; do fetch "$f" "$NEXT"; done
-            # The new version's own script knows best what it needs. One
-            # from before 0.7.0 couldn't go on from here, so this one stays.
-            grep -q MOOSE_HANDED_OVER "$NEXT/install.sh" || rm -f "${NEXT:?}/install.sh"
-            if [ -f "$NEXT/install.sh" ] && ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
+            # The new version's own script knows best what it needs.
+            if ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
                 MOOSE_HANDED_OVER=1 MOOSE_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
             fi
         fi
     fi
     [ ! -f "$NEXT/install.sh" ] || for f in $TOOLS; do fetch "$f" "$NEXT"; done
-    # A server installed before calls holds nothing on their ports yet.
+    # A call server that doesn't run holds nothing on its ports.
     docker ps --filter label=com.docker.compose.project=moose --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
@@ -1230,8 +1310,7 @@ update() { # update [--newest]
         ok "Newest version: $new"
     fi
     name_unknown_settings "$NEXT"
-    # A server updated by a script from before 0.7.0 gets these on the
-    # update after.
+    # What this run adds because it was missing.
     had_command=""; [ ! -e "$OWN_COMMAND" ] || had_command=1
     had_nightly=""; ! { is_our_nightly "$TIMER" || is_our_nightly "$CRON"; } || had_nightly=1
     had_guide=""; ! grep -q '^# Settings' "$DIR/.env" || had_guide=1
@@ -1284,24 +1363,6 @@ prepare_version() { # prepare_version <backup>
     TO="$(version_of "$image")"
 }
 
-# A restore moves each group's step on by 2^20 and more (db.rs, `MOVE_STEPS`),
-# and the first app of 0.7.0 or later to open it starts it again there. The
-# apps before that can't, and would go on sending what nobody can read.
-ask_about_waiting() {
-    local waiting answer
-    case "$TO" in 0.[0-6].*) ;; *) return 0 ;; esac
-    waiting="$(query "SELECT count(*) FROM groups WHERE epoch - start_epoch >= 1048576")" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
-    [ "$waiting" != 0 ] || return 0
-    say ""
-    say "Since the restore nobody has opened $waiting of the channels and conversations"
-    say "here. On $TO people can't read what is new in those: only 0.7.0 and later can set"
-    say "their encryption up again. So first let someone who is in them open the app and"
-    say "wait a minute, or go back and update again later."
-    [ -z "$yes" ] || return 0
-    answer="$(ask "Go back all the same? Type yes:")" || fail "This needs an answer typed at a terminal, or --yes. $SAFE"
-    [ "$answer" = yes ] || fail "Not done. $SAFE"
-}
-
 rollback() { # rollback [<backup>] [--with-data] [--yes]
     local from with_data yes a domain was
     from="" with_data="" yes=""
@@ -1332,7 +1393,6 @@ rollback() { # rollback [<backup>] [--with-data] [--yes]
     else
         say "Going back from $was to $TO, which ran on $(backup_time "$DIR/backups/$from")."
         say "Messages, files and settings stay as they are now."
-        ask_about_waiting
         ROLLBACK="$from"
         apply_next "$domain" "Going back to $TO"
     fi
@@ -1439,7 +1499,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check]
     esac
     doing "Checking the backup"
     check_backup "$folder"
-    ok "The backup is whole: $(backup_time "$folder")"
+    ok "The backup${NO_FILES:+'s database} is whole: $(backup_time "$folder")"
     domain="$(setting MOOSE_DOMAIN "$folder/.env")"
     installed="$(setting MOOSE_DOMAIN)"
     [ -z "$installed" ] || [ "$domain" = "$installed" ] || fail "This backup is of $domain, and the server here is $installed. $SAFE"
@@ -1527,13 +1587,8 @@ say_what_goes() { # say_what_goes <folder>
     say "  accounts: $accounts"
     say "  changes to communities and groups (who is in them, channels, roles): $log"
     say ""
-    if [ -n "${BEFORE_070:-}" ]; then
-        say "IMPORTANT: if someone joined or left since then, nobody may be able to send in"
-        say "that community or group afterwards. Version 0.7.0 and later cure that."
-    else
-        say "People's apps give the changes to communities and groups back by themselves"
-        say "once they connect. The messages and accounts don't come back."
-    fi
+    say "People's apps give the changes to communities and groups back by themselves"
+    say "once they connect. The messages and accounts don't come back."
     if [ "$accounts" != 0 ]; then
         say ""
         say "IMPORTANT: accounts that will then exist only on their owners' devices: $accounts."
@@ -1557,7 +1612,6 @@ restore_mark() {
     query "SELECT concat_ws(' ', convert_from(value, 'UTF8')::json->>'steps_moved', convert_from(value, 'UTF8')::json->>'went_back', convert_from(value, 'UTF8')::json->>'at')
         FROM server_settings WHERE name = 'restored'"
 }
-steps_moved() { case "$(restore_mark)" in 'true '*) ;; *) return 1 ;; esac; }
 
 # What to do once the server has lost what the apps still know.
 say_apps_give_back() {
@@ -1581,15 +1635,7 @@ say_restored() { # say_restored <folder>
     say "Your server is back to $(backup_time "$1")."
     say "Messages, accounts and groups made after that are gone from the server. Messages"
     say "people had received by then stay on their devices."
-    if steps_moved; then
-        say_apps_give_back
-    else
-        say "Check two things:"
-        say "  - anyone you removed after that is still removed;"
-        say "  - a device that was lost or removed after that: remove it again."
-        say "If people can't send in a community, someone joined or left it after the backup."
-        say "Version 0.7.0 and later cure that: sudo $MOOSE update --newest"
-    fi
+    say_apps_give_back
     [ -z "${BACKUP:-}" ] || say "To take this restore back: sudo $MOOSE restore $BACKUP"
 }
 
@@ -1628,7 +1674,8 @@ restore_new() { # restore_new <folder>
     echo new > "$DIR/.restoring"
     rm -rf "${GOOD:?}" "${DIR:?}/.changing"
     was="$(setting MOOSE_PUBLIC_IP "$from")"
-    (umask 077; sed '/^MOOSE_PUBLIC_IP=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
+    # Both are this machine's own.
+    (umask 077; sed -e '/^MOOSE_PUBLIC_IP=/d' -e '/^MOOSE_MEMORY_MB=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
     ensure_env "$domain" "$DIR/.env"
     now="$(setting MOOSE_PUBLIC_IP)"
     [ -z "$was" ] || [ "$was" = "$now" ] || ok "Calls go to $now from now on, not to $was"
@@ -1749,12 +1796,8 @@ Nothing was changed." ;;
     SAFE="Messages and files are untouched. Run the same command again to finish."
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
     [ -z "${said:-}" ] || fail "That didn't work: $said. Your server runs as before."
-    if steps_moved; then
-        ok "The server runs, and people's apps set the channels' encryption up again"
-        say_apps_give_back
-    else
-        ok "Noted. Version 0.7.0 and later do the rest: sudo $MOOSE update --newest"
-    fi
+    ok "The server runs, and people's apps set the channels' encryption up again"
+    say_apps_give_back
 }
 
 # start: runs the server as it is, after it or a part of it stopped.
@@ -1856,20 +1899,18 @@ look_at_server() {
     c="$(container moosed)"
     [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c")" = running ] || return 0
     said="$(docker exec "$c" moosed status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
-    case "$said" in
-        *'unknown command'*)
-            attention "This version ($(version_of "$(image_of moosed)")) can't say how its database and calls are" "0.7.0 and later can: sudo $MOOSE update"
-            return ;;
-    esac
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
     if is_held; then attention "It runs $value and stays on it, since a rollback" "For the newest version: sudo $MOOSE update --newest"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
-    for name in database valkey calls; do
+    for name in database conversations valkey calls; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
         case "$name/$value" in
             database/ok*) ok "The database answers: ${value#ok, }" ;;
             # One that doesn't run has its line already.
             database/*) ! is_healthy "$(container postgres)" || wrong "The database doesn't answer: ${value:-$(printf '%s\n' "$said" | last_line)}" "See sudo $MOOSE logs postgres. If the disk is full, free some space first." ;;
+            conversations/failed*)
+                # Without a database, that has its line already.
+                case "$said" in *'database: ok'*) wrong "Conversations: ${value#failed: }" "See: sudo $MOOSE logs moosed" ;; esac ;;
             calls/ok) ok "The call server answers" ;;
             calls/off) attention "Calls aren't set up" "To add them: sudo $MOOSE update" ;;
             calls/*) ! is_healthy "$(container livekit)" || wrong "Calls don't work, messages do: $value" "See: sudo $MOOSE logs livekit" ;;
@@ -1949,7 +1990,7 @@ look_at_clock() {
 }
 
 look_at_backups() {
-    local last age
+    local last age old without b
     last="$(backups | tail -n 1)"
     if [ -z "$last" ]; then
         wrong "There's no backup" "Make one: sudo $MOOSE backup"
@@ -1958,6 +1999,10 @@ look_at_backups() {
     age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
     if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
     else ok "The last backup is from $(backup_time "$DIR/backups/$last"). Kept on this machine: $(backups | wc -l)"; fi
+    old="$(old_files 0 0 | sed -n 1p)"
+    [ "$old" = 0 ] || ok "Backups hold $((old / 1024)) MB of files that members deleted since"
+    without="$(for b in $(backups); do [ ! -f "$DIR/backups/$b/files-not-kept" ] || echo "$b"; done | wc -l)"
+    [ "$without" = 0 ] || ok "To save room, $without older backup$(s_if "$without") hold$([ "$without" != 1 ] || printf s) no files of members, only the database"
     look_at_copies
 }
 
@@ -1998,7 +2043,6 @@ look_at_settings() {
     said="$(name_unknown_settings "$DIR")"
     [ -z "$said" ] || { ASIDE=$((ASIDE + $(printf '%s\n' "$said" | wc -l))); say "$said"; }
     if ! said="$(compose run --rm --no-deps -T moosed check-config 2>&1)"; then
-        case "$said" in *'unknown command'*) return 0 ;; esac
         wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)" "Change them with sudo $MOOSE set"
     fi
 }

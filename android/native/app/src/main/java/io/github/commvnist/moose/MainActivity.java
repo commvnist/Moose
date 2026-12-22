@@ -1,6 +1,5 @@
 package io.github.commvnist.moose;
 
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -49,12 +48,7 @@ public class MainActivity extends BridgeActivity {
         // person agrees, as in the desktop app.
         String link = linkIn(intent);
         if (link != null && Routes.isAppPage(bridge.getWebView().getUrl())) {
-            new AlertDialog.Builder(this)
-                    .setTitle("Open the link to " + Uri.parse(link).getHost() + "?")
-                    .setMessage("This leaves the page you're on, and ends a call you're in.")
-                    .setPositiveButton("Open", (dialog, which) -> open(intent))
-                    .setNegativeButton("Cancel", null)
-                    .show();
+            AppWebViewClient.askToLeave(this, link, () -> open(intent));
             return;
         }
         open(intent);

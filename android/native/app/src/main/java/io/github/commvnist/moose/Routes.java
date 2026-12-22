@@ -100,4 +100,14 @@ final class Routes {
         if (!isAppPage(from) || !isAppPage(to)) return false;
         return !isAppRoot(to) || appOrigin(to).equals(appOrigin(from));
     }
+
+    /**
+     * Whether the person is asked before a page at `from` moves the view to
+     * `to`, where it may: at the app's root, where people read and call, an
+     * invite or setup link is one somebody wrote. The app itself goes from
+     * one server's link to another's only while it opens one.
+     */
+    static boolean asksFirst(String from, String to) {
+        return isAppRoot(from) && !isAppRoot(to);
+    }
 }

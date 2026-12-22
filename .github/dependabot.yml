@@ -1,6 +1,7 @@
 # Weekly update pull requests for every dependency the repository pins:
 # CI actions (pinned by commit), the Rust workspace, each npm project,
-# the Android build and the server image's base images.
+# the Android build, the server image's base images and the images the
+# server runs beside.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -27,3 +28,11 @@ updates:
     directory: /deploy
     schedule:
       interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: weekly
+    ignore:
+      # Another major version can't read the database's files.
+      - dependency-name: postgres
+        update-types: [version-update:semver-major]

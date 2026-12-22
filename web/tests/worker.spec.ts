@@ -24,13 +24,13 @@ globalThis.WebSocket = class {
   static OPEN = 1;
   readyState = 0;
   constructor(url) { this.host = new URL(url).host; sockets.push(this); }
-  send() {}
+  send(frame) { (this.sent ??= []).push(new TextDecoder().decode(frame)); }
   close() { this.closed = true; }
 };
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, keepOpen, kept: () => history };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, accountWarning, keepOpen, kept: () => history };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -119,13 +119,18 @@ async function device(context: BrowserContext, followed = false, more: Record<st
 
 /// The worker of the app opened in a tab of its own.
 async function tab(context: BrowserContext, script = "/src/worker.ts"): Promise<{ page: Page; worker: Worker }> {
+  const app = await loaded(context, script);
+  await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
+  return app;
+}
+/// The same before the page has asked anything of it.
+async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promise<{ page: Page; worker: Worker }> {
   const page = await context.newPage();
   await page.goto(origin);
   const started = page.waitForEvent("worker");
   await page.evaluate((url) => void new Worker(url, { type: "module" }), script);
   const worker = await started;
   await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
-  await worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
   return { page, worker };
 }
 type Tab = Awaited<ReturnType<typeof tab>>;
@@ -255,6 +260,21 @@ test("trying again a message that is no longer here says so", async ({ context }
   await device(context);
   const one = await tab(context);
   await expect(ask(one, { op: "sendAgain", key: "gone meanwhile" })).rejects.toThrow("no longer here to send");
+});
+
+test("a message tried again in two tabs at once is sent by one of them", async ({ context }) => {
+  await device(context);
+  const first = await tab(context);
+  await write(first, "once");
+  await says(first, HOME, { space: "7", refuse: "once" });
+  await save(first);
+  const [one, two] = [await tab(context), await tab(context)];
+  await first.page.close();
+  for (const each of [one, two]) await expect.poll(() => rows(each)).toEqual([["once", "not sent"]]);
+  const again = { op: "send", key: "once", channel: 1, text: "once" };
+  const answers = await Promise.allSettled([ask(one, again), ask(two, again)]);
+  expect(answers.map((a) => a.status).sort()).toEqual(["fulfilled", "rejected"]);
+  expect([...(await sends(one)), ...(await sends(two))]).toEqual(["once"]);
 });
 
 test("a device that keeps no messages keeps none of those it shows", async ({ context }) => {
@@ -457,6 +477,16 @@ test("a message its sender deletes while none can be kept is not there at the ne
   await holder.close();
   const next = await tab(context);
   expect(await keeps(next)).toEqual(["", "said after"]);
+});
+
+test("an edit the engine refuses at once is answered with its refusal", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await one.worker.evaluate((room) => {
+    const { session } = (globalThis as any).inside.sessionOf(room);
+    session.send_content = () => void (session.events = [{ type: "failed", channel: 1, message: "That is too long.", unsent: null }]);
+  }, ROOM);
+  await expect(ask(one, { op: "edit", channel: 1, target: 1, targetRef: "r1", text: "longer" })).rejects.toThrow("That is too long.");
 });
 
 test("a message whose file is gone isn't sent without it", async ({ context }) => {
@@ -1046,4 +1076,114 @@ test("a community whose server is back before a copy is found goes on there", as
   // The next time it is away, a copy is looked for as at first.
   await lost();
   await expect.poll(() => connections(app, COPY), { timeout: 15_000 }).toBe(2);
+});
+
+/// A conversation another server hosts, which the home relays.
+const FAR = "far.example/7";
+/// The app with `FAR` open, relayed, and what it sends its home from then on.
+async function relayed(context: BrowserContext) {
+  await device(context, false, {
+    spaces: { [FAR]: { snapshot: snapshotOf("7"), intent: null, invites: [], replica: { host: HOME, space: "5" } } },
+  });
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: false }] });
+  await app.worker.evaluate(() => (globalThis as any).sockets.forEach((s: any) => (s.readyState = 1)));
+  const sent = () => app.worker.evaluate((home) => (globalThis as any).sockets.findLast((s: any) => s.host === home).sent ?? [], HOME);
+  return { app, sent };
+}
+
+test("a call in a conversation relayed through the home goes over the home's connection", async ({ context }) => {
+  const { app, sent } = await relayed(context);
+  await ask(app, { op: "joinCall", where: FAR, channel: 1 });
+  await ask(app, { op: "leaveCall", where: FAR, channel: 1 });
+  await expect.poll(sent).toEqual(['{"joins":"7"}', '{"leaves":"7"}']);
+});
+
+test("a conversation relayed through the home can name the servers in a network with its own", async ({ context }) => {
+  const { app, sent } = await relayed(context);
+  await app.worker.evaluate(() => {
+    globalThis.fetch = (url) =>
+      Promise.resolve(String(url).endsWith("//far.example/v1/network") ? Response.json({ servers: ["peer.example"] }) : new Response(null, { status: 404 }));
+  });
+  // The first ask reads that server's list; one after it has it.
+  await expect(async () => void (await ask(app, { op: "setNetworkCopies", key: FAR, on: true }))).toPass({ timeout: 10_000 });
+  expect(await sent()).toContain('{"names":["peer.example"],"drops":[]}');
+});
+
+test("a save that fails once doesn't stop later direct conversations from starting", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const start = (full: boolean) =>
+    app.worker.evaluate(async (full) => {
+      const { inside } = globalThis as any;
+      const { save } = inside.saver;
+      if (full) inside.saver.save = () => Promise.reject(new DOMException("The quota has been exceeded.", "QuotaExceededError"));
+      // No longer a friend, so it is done once that is saved.
+      inside.saved().dmsToStart = ["someone"];
+      const how = await inside.startDms().then(() => "done", (e: Error) => e.name);
+      inside.saver.save = save;
+      return [how, inside.saved().dmsToStart];
+    }, full);
+  expect((await start(true))[0], "whoever asked hears of it").toBe("QuotaExceededError");
+  expect(await start(false)).toEqual(["done", []]);
+});
+
+test("kept messages open while the home takes requests and answers none, and nothing connects before they end", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "7", events: [message(1, "kept")] });
+  await save(one);
+  await one.page.close();
+  const next = await loaded(context);
+  // The home accepts each request; its time is up when the test says so.
+  await next.worker.evaluate(() => {
+    const limits: AbortController[] = ((globalThis as any).limits = []);
+    AbortSignal.timeout = () => {
+      const limit = new AbortController();
+      limits.push(limit);
+      return limit.signal;
+    };
+    globalThis.fetch = (_, options) =>
+      new Promise((_, reject) => options?.signal?.addEventListener("abort", () => reject(new DOMException("too long", "TimeoutError"))));
+    void (globalThis as any).inside.serve({ op: "init" }).then(() => ((globalThis as any).shown = true));
+  });
+  await expect.poll(() => next.worker.evaluate(() => (globalThis as any).shown), { timeout: 10_000 }).toBe(true);
+  await expect.poll(() => shows(next)).toEqual(["kept"]);
+  expect(await connections(next, HOME)).toBe(0);
+  await next.worker.evaluate(() => (globalThis as any).limits.forEach((l: AbortController) => l.abort()));
+  await expect.poll(() => connections(next, HOME)).toBe(1);
+});
+
+test("what can be large is read from the home however long it takes, and the rest within a limit", async ({ context }) => {
+  await device(context, false, { token: "a session", vaultKey: "a key" });
+  const app = await loaded(context);
+  await app.worker.evaluate(() => {
+    const limited: Record<string, boolean> = ((globalThis as any).limited = {});
+    globalThis.fetch = async (path, options) => {
+      limited[String(path)] = !!options?.signal;
+      throw new TypeError("offline");
+    };
+    return (globalThis as any).inside.serve({ op: "init" });
+  });
+  const limited = (path: string) => app.worker.evaluate((p) => (globalThis as any).limited[p], path);
+  await expect.poll(() => limited("/v1/account/session")).toBe(true);
+  await expect.poll(() => limited("/v1/account/vault")).toBe(false);
+});
+
+test("signing out again after its deletion failed deletes the account", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await one.worker.evaluate(() => {
+    const { delete: remove } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.delete = function () {
+      IDBObjectStore.prototype.delete = remove;
+      throw new DOMException("The disk is busy.", "UnknownError");
+    };
+  });
+  const out = { op: "signOutHere", anyway: true };
+  await expect(ask(one, out)).rejects.toThrow();
+  await ask(one, out);
+  await one.page.close();
+  const next = await loaded(context);
+  expect(await next.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }))).toEqual({ account: false });
 });

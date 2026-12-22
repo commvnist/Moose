@@ -403,7 +403,10 @@ pub async fn log(
     let peer = authenticate(&app, ip, "GET", path, &headers, &[]).await?;
     let first = after.after.map_or(0, |a| a.saturating_add(1));
     let service = match space_naming(&app, space, &peer, grant_of(&headers).as_ref()).await {
-        Ok(service) => service,
+        Ok(service) => {
+            crate::failover::note_contact(&app, &[i(space)], &peer).await;
+            service
+        }
         Err(refused) => {
             let Some(after) = after.after else {
                 return Err(refused);
@@ -456,11 +459,28 @@ async fn peer_and_space<'a>(
     headers: &HeaderMap,
     uri: &axum::http::Uri,
     space: u64,
-) -> Result<Served<'a>, Failure> {
+) -> Result<(Host, Served<'a>), Failure> {
     let ip = client_ip(app.config.behind_proxy, addr, headers);
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let peer = authenticate(app, ip, "GET", path, headers, &[]).await?;
-    space_naming(app, space, &peer, grant_of(headers).as_ref()).await
+    let service = space_naming(app, space, &peer, grant_of(headers).as_ref()).await?;
+    Ok((peer, service))
+}
+
+/// As [`peer_and_space`], noting the peer's contact
+/// (`failover::note_contact`). Not for groups and files: a server that took
+/// a failover still asks for those, for the files its copy lacks, and its
+/// contact since would have the failover refused.
+async fn noted_space<'a>(
+    app: &'a App,
+    addr: SocketAddr,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    space: u64,
+) -> Result<Served<'a>, Failure> {
+    let (peer, service) = peer_and_space(app, addr, headers, uri, space).await?;
+    crate::failover::note_contact(app, &[i(space)], &peer).await;
+    Ok(service)
 }
 
 fn i(v: u64) -> i64 {
@@ -480,7 +500,7 @@ pub async fn groups(
     Path(space): Path<u64>,
     uri: axum::http::Uri,
 ) -> Result<Response, Failure> {
-    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let (_, service) = peer_and_space(&app, addr, &headers, &uri, space).await?;
     let space = i(service.space());
     let groups: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT channel, epoch, head_sequence, start_epoch FROM groups WHERE space = $1 ORDER BY channel",
@@ -538,7 +558,7 @@ pub async fn events(
     Query(q): Query<GroupAfter>,
     uri: axum::http::Uri,
 ) -> Result<Response, Failure> {
-    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let service = noted_space(&app, addr, &headers, &uri, space).await?;
     let first = q.after.map_or(0, |a| a.saturating_add(1));
     type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64);
     let rows: Vec<Row> = sqlx::query_as(
@@ -593,7 +613,7 @@ pub async fn messages(
     Query(q): Query<MessagesAfter>,
     uri: axum::http::Uri,
 ) -> Result<Response, Failure> {
-    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let service = noted_space(&app, addr, &headers, &uri, space).await?;
     let space = i(service.space());
     let after = q.after.unwrap_or(0);
     let limit = match q.limit {
@@ -727,7 +747,7 @@ pub async fn message_ids(
     Query(after): Query<After>,
     uri: axum::http::Uri,
 ) -> Result<Response, Failure> {
-    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let service = noted_space(&app, addr, &headers, &uri, space).await?;
     let after = after.after.unwrap_or(0);
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
@@ -753,7 +773,7 @@ pub async fn blob(
     Path((space, id)): Path<(u64, String)>,
     uri: axum::http::Uri,
 ) -> Result<Response, Failure> {
-    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let (_, service) = peer_and_space(&app, addr, &headers, &uri, space).await?;
     let Some(id) = crate::media::blob_id(&id) else {
         return Err(not_named("no such file"));
     };

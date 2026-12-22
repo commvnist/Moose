@@ -3,12 +3,43 @@
 # checkout, and removes it again. Needs root (Docker, /etc/hosts) and
 # free ports 80, 443, 7881 and UDP 7882.
 #
-# With MOOSE_TEST_OLD_INSTALL (an earlier release's install.sh, with its
-# compose.yaml, Caddyfile and livekit.yaml beside it) and
-# MOOSE_TEST_OLD_IMAGE (that release's image), it also installs that
-# release and updates it to this checkout with the earlier script.
+# It uses the names a real server has and deletes what is under them at its
+# end, so it runs only on a machine without a server or anything left of one.
 set -eu
 cd "$(dirname "$0")/.."
+
+# Nothing is set up or cleaned up before this. A Docker that doesn't answer
+# ends the script here too, rather than passing for one that holds nothing.
+containers="$(docker ps -aq --filter label=com.docker.compose.project=moose)"
+volumes="$(docker volume ls -q)"
+volumes="$(printf '%s\n' "$volumes" | grep '^moose_' || :)"
+found=""
+[ -z "$containers" ] || found="$found
+  Docker containers of the project moose"
+[ -z "$volumes" ] || found="$found
+  the Docker volumes $(printf '%s' "$volumes" | tr '\n' ' ')"
+[ ! -e /opt/moose ] || found="$found
+  the folder /opt/moose"
+for f in /usr/local/bin/moose /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.service; do
+    ! grep -qs 'install\.sh' "$f" || found="$found
+  $f"
+done
+if [ -n "$found" ]; then
+    cat >&2 <<EOF
+This machine has a Moose server, or what is left of one:$found
+
+This test would delete that server, with its messages and files. Nothing was
+changed. Run it on a machine that never had a server.
+
+Only if you know that all of it is from an earlier run of this test that was
+cut off, clear it with these. On a server, they delete everything for good:
+  docker compose -p moose down -v
+  docker volume rm -f moose_postgres moose_media moose_caddy_data moose_caddy_config
+  rm -f /usr/local/bin/moose /etc/cron.d/moose-backup /etc/systemd/system/moose-backup.*
+EOF
+    exit 1
+fi
+
 DOMAIN=chat.moose.test
 WORK="$(mktemp -d)"
 cleanup() {
@@ -18,7 +49,8 @@ cleanup() {
     # Also when a test left .env without a setting compose.yaml requires.
     docker compose -p moose down -v >/dev/null 2>&1 || true
     docker rm -f moose-dns-check moose-port-check moose-test-port >/dev/null 2>&1 || true
-    docker images -q moose-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
+    # By name: by its id, the image under test would go with it.
+    docker images --format '{{.Repository}}:{{.Tag}}' moose-backup | xargs -r docker rmi >/dev/null 2>&1 || true
     docker rmi moose:test-next moose:test-broken moose:test-old moose-good:latest >/dev/null 2>&1 || true
     sed -i "/ $DOMAIN\$/d; / away.moose.test\$/d" /etc/hosts
     forget_moose
@@ -45,6 +77,8 @@ if [ -z "$IMAGE" ]; then
     IMAGE=moose:test
 fi
 
+CADDY="$(sed -n 's/^ *image: *\(caddy:.*\)$/\1/p' deploy/compose.yaml)"
+
 export MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$PWD/deploy" MOOSE_TLS=internal MOOSE_PULL=never
 
 # A domain that doesn't resolve: told so, and nothing starts.
@@ -66,7 +100,7 @@ check "nothing left running for it" "[ -z \"\$(docker ps -q --filter name=moose)
 echo "127.0.0.1 $DOMAIN" >> /etc/hosts
 
 # Port 443 already taken: told so, and nothing is left running.
-docker run -d --rm --name moose-test-port -p 443:80 caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 443:80 "$CADDY" caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outp" 2>&1; then
     echo "FAIL a taken port accepted"; exit 1
 fi
@@ -75,7 +109,7 @@ check "a taken port is explained" "grep -q 'already uses port 443 (the Docker co
 check "nothing started for it either" "[ -z \"\$(docker ps -q --filter name=moose)\" ] && [ ! -e '$WORK/none/.env' ]"
 
 # The call port (UDP 7882) taken: told so too.
-docker run -d --rm --name moose-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 7882:80/udp "$CADDY" caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outu" 2>&1; then
     echo "FAIL a taken call port accepted"; exit 1
 fi
@@ -91,7 +125,7 @@ check "a loopback call address is explained" "grep -q \"callers outside can't re
 check "nothing left for it" "[ -z \"\$(docker ps -q --filter name=moose)\" ] && [ ! -e '$WORK/none/.env' ]"
 
 # A responder left running by an interrupted install doesn't block the next.
-docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 caddy:2 caddy respond --listen :80 stale >/dev/null
+docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 "$CADDY" caddy respond --listen :80 stale >/dev/null
 
 # A resolving domain: installed, served over HTTPS, and a claim link shown.
 MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out2" 2>&1 || { cat "$WORK/out2"; exit 1; }
@@ -101,6 +135,8 @@ check "secrets file is private" "[ \"\$(stat -c %a '$WORK/stack/.env')\" = 600 ]
 check "healthz over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "the server raised its limit on open files" "(cd '$WORK/stack' && docker compose exec -T moosed cat /proc/1/limits) | awk '/^Max open files/ {exit \$4 != \$5}'"
 check "websocket upgrade through caddy" "curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://$DOMAIN/v1/gateway | grep -q 101"
+check "no part of the server holds rights it doesn't name" "[ -z \"\$(docker ps -q --filter label=com.docker.compose.project=moose | xargs docker inspect -f '{{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}} {{gt .HostConfig.Memory 0}}' | grep -vxF '[ALL] [no-new-privileges:true] true')\" ]"
+check "only the server reaches the database" "! docker exec moose-caddy-1 nc -zw2 postgres 5432 2>/dev/null && ! docker exec moose-livekit-1 nc -zw2 postgres 5432 2>/dev/null && [ \"\$(docker network inspect -f '{{.Internal}} {{len .Containers}}' moose_database)\" = 'true 2' ]"
 check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
 check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
 check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'MOOSE_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
@@ -170,7 +206,7 @@ check "websocket through either" "for i in 1 2 3 4; do curl -sk -o /dev/null -w 
 # An update to a server whose call ports are taken (as one installed
 # before calls may find them) says so before changing anything.
 (cd "$WORK/stack" && docker compose stop livekit >/dev/null 2>&1)
-docker run -d --rm --name moose-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
+docker run -d --rm --name moose-test-port -p 7882:80/udp "$CADDY" caddy respond --listen :80 busy >/dev/null
 if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/outq" 2>&1; then
     echo "FAIL an update onto taken call ports reported success"; exit 1
 fi
@@ -309,7 +345,7 @@ backup="$(newest)"
 check "a backup holds the database, files and secrets" "[ -s '$backup/postgres.dump' ] && [ -s '$backup/files/kept' ] && [ \"\$(stat -c %a '$backup/.env')\" = 600 ]"
 check "a backup runs each night" "[ -e /etc/cron.d/moose-backup ] || [ -e /etc/systemd/system/moose-backup.timer ]"
 note after
-(cd "$WORK/stack" && docker compose exec -T -u root moosed rm /var/lib/moose/media/kept)
+(cd "$WORK/stack" && docker compose exec -T moosed rm -f /var/lib/moose/media/kept)
 ids="$(query "SELECT last_value FROM messages_id_seq")"
 cp -a "$backup" "$WORK/damaged" && echo x >> "$WORK/damaged/postgres.dump"
 if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$WORK/damaged" --yes > "$WORK/outb2" 2>&1; then
@@ -339,15 +375,37 @@ check "the same backup put back twice doesn't number messages alike" "[ \"\$(que
 check "a restore keeps what there was" "grep -q 'To take this restore back: sudo .*moose restore $(basename "$kept")' '$WORK/outb3' && [ '$kept' != '$backup' ]"
 check "healthz after a restore" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
+# Members who send files and delete them again: the backups may keep a
+# quarter of the 3 GB files may take, so two of these three, besides the
+# newest backup's own.
+media="$(docker volume inspect -f '{{.Mountpoint}}' moose_media)"
+for n in 1 2 3 4; do
+    fallocate -l 300M "$media/deleted$n"
+    moose_here backup > "$WORK/outk" 2>&1 || { cat "$WORK/outk"; exit 1; }
+    rm "$media/deleted$n"
+    [ "$n" != 1 ] || oldest="$(newest)"
+    sleep 1
+done
+check "old backups give up deleted files past their share, oldest first" "[ ! -e '$oldest/files' ] && [ -s '$oldest/postgres.dump' ] && [ \"\$(ls -d '$WORK'/stack/backups/*Z/files/deleted* | wc -l)\" = 3 ] && [ -f '$(newest)/files/deleted4' ]"
+check "doctor says how much they hold" "moose_here doctor | grep -q 'Backups hold 600 MB of files that members deleted'"
+moose_here restore "$(basename "$oldest")" --yes > "$WORK/outk2" 2>&1 || { cat "$WORK/outk2"; exit 1; }
+check "a restore says when a backup's files weren't kept" "grep -q \"weren't kept in this backup.* 1 aren't on this server\" '$WORK/outk2' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+
 # The server set up again from a backup, as on a new machine.
 cp -a "$backup" "$WORK/copy"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update > "$WORK/outb4" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
 check "a server whose database is gone doesn't start empty" "grep -q 'would start empty' '$WORK/outb4' && ! docker volume inspect moose_postgres >/dev/null 2>&1"
-# A folder from before good/ was kept, as 0.6.0 leaves it.
+# Nor without the copy of what ran well.
 rm -rf "$WORK/stack/good"
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$DOMAIN" > "$WORK/outb4b" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
 check "nor does one that only its backups tell of" "grep -q 'would start empty' '$WORK/outb4b' && ! docker volume inspect moose_postgres >/dev/null 2>&1"
+# A backup from before 0.8.0 names its server by another setting.
+cp -a "$backup" "$WORK/copy-old"
+rm -f "$WORK/copy-old/SHA256SUMS"
+sed -i 's/^MOOSE_/OLDNAME_/' "$WORK/copy-old/.env"
+MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy-old" > "$WORK/outb4c" 2>&1 && { echo "FAIL a backup from before 0.8.0 was accepted"; exit 1; }
+check "a backup from 0.7.0 or earlier is refused in plain words" "grep -q 'is from 0.7.0 or earlier' '$WORK/outb4c' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
 # A restored server that doesn't start leaves the backup's data in place.
 if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5a" 2>&1; then
     echo "FAIL a restored server that doesn't start reported success"; exit 1
@@ -368,27 +426,4 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 
-# A server of an earlier release, updated by that release's own script,
-# which fetches this one's files and image but doesn't run its script.
-OLD_INSTALL="${MOOSE_TEST_OLD_INSTALL:-}" OLD_IMAGE="${MOOSE_TEST_OLD_IMAGE:-}"
-if [ -n "$OLD_INSTALL" ] && [ -n "$OLD_IMAGE" ]; then
-    (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1) || true
-    docker compose -p moose down -v >/dev/null 2>&1 || true
-    forget_moose
-    running() { docker inspect -f '{{.Image}}' "$(cd "$WORK/old" && docker compose ps -q moosed | head -n 1)"; }
-    # That script keeps the image it was first given, as an earlier
-    # release's .env does, so the tag is moved on in its place.
-    docker tag "$OLD_IMAGE" moose:test-old
-    MOOSE_IMAGE=moose:test-old MOOSE_SOURCE="$(cd "$(dirname "$OLD_INSTALL")" && pwd)" MOOSE_DIR="$WORK/old" \
-        sh "$OLD_INSTALL" "$DOMAIN" > "$WORK/outo1" 2>&1 || { cat "$WORK/outo1"; exit 1; }
-    check "the earlier release serves over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null && [ \"\$(running)\" = \"\$(docker inspect -f '{{.Id}}' '$OLD_IMAGE')\" ]"
-    docker tag "$IMAGE" moose:test-old
-    MOOSE_IMAGE=moose:test-old MOOSE_DIR="$WORK/old" sh "$WORK/old/install.sh" --update > "$WORK/outo2" 2>&1 || { cat "$WORK/outo2"; exit 1; }
-    check "its update runs this image over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null && [ \"\$(running)\" = \"\$(docker inspect -f '{{.Id}}' '$IMAGE')\" ]"
-    check "it keeps this install.sh for the next update" "cmp -s '$WORK/old/install.sh' deploy/install.sh"
-    check "it has no moose yet" "[ ! -e /usr/local/bin/moose ] && [ ! -e '$WORK/old/moose' ]"
-    MOOSE_DIR="$WORK/old" sh "$WORK/old/install.sh" --update > "$WORK/outo3" 2>&1 || { cat "$WORK/outo3"; exit 1; }
-    check "the update after installs moose and nightly backups" "grep -qs '$WORK/old/' /usr/local/bin/moose && { grep -qs '$WORK/old/' /etc/cron.d/moose-backup || grep -qs '$WORK/old/' /etc/systemd/system/moose-backup.service; }"
-    check "and says so" "grep -q 'Set up the moose command, nightly backups and' '$WORK/outo3' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
-fi
 echo "install test passed"

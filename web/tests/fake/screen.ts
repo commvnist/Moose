@@ -18,6 +18,7 @@ export function baseScreen(): Screen {
     pending: [],
     uploads: [],
     ready: [],
+    waiting: [],
     earlier: [],
     spans: {},
     inviteLink: null,

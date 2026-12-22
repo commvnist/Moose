@@ -36,10 +36,10 @@ use crate::log_allowance::{LogAllowance, Over, Whose};
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
 const BAN_PREFIX_DAYS: i32 = 30;
-/// How long an entry given back that lists another member's device is
-/// refused unread, and how many of those are kept.
-const REFUSED_LISTING_SECONDS: u64 = 60;
-const REFUSED_LISTINGS: usize = 1024;
+/// How long an entry given back that this server refuses by rules of its
+/// own is refused unread, and how many of those are kept.
+const PUT_OFF_SECONDS: u64 = 60;
+const PUT_OFF: usize = 1024;
 /// Days a conversation that moved away keeps what it stored here.
 pub const MOVED_KEPT_DAYS: i32 = 7;
 const CLAIM_TOKEN: &str = "claim_token_sha256";
@@ -247,6 +247,11 @@ pub struct CommunityService {
     /// Set, under the state's write lock, once the sweep deleted this
     /// space; a request that still holds the service finds it gone.
     deleted: std::sync::atomic::AtomicBool,
+    /// Whether this server serves this space as its hub, or keeps a copy
+    /// for another: one whose log names this server already isn't written
+    /// until it holds the last of what its old hub stored, and message ids
+    /// given here come after its own (`moves::land`).
+    landed: std::sync::atomic::AtomicBool,
     /// Held shared by each write outside the log (key packages, commits,
     /// messages) from its access check to its insert, and exclusively by
     /// the sweep's delete, so no such write lands in a deleted space.
@@ -272,10 +277,10 @@ pub struct CommunityService {
     /// What each person may still write to this log. Changed only under
     /// the state's write lock.
     allowance: std::sync::Mutex<LogAllowance>,
-    /// Entries given back that [`Self::check_listing`] refused, by their
-    /// hash, each with the time it is next looked at: every app that holds
-    /// one offers it each second.
-    refused_listings: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
+    /// Entries given back that [`Self::check_listing`] or [`Self::put_off`]
+    /// refused, by their hash, each with the time it is next looked at:
+    /// every app that holds one offers it each second.
+    refused_lately: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
 }
 
 /// The access a hub holds members to while the losing side of a failover's
@@ -448,15 +453,16 @@ impl CommunityService {
         founded_at: Option<Hub>,
     ) -> Result<Self, ServerError> {
         let (state, views, allowance) = replay(&pool, space, events.group_mode()).await?;
-        let (superseded, lost_side): (Option<Vec<u8>>, Option<Vec<u8>>) = match space {
+        type Stored = (Option<Vec<u8>>, Option<Vec<u8>>, bool);
+        let (superseded, lost_side, landed): Stored = match space {
             // A failover's server never takes the old hub's side as
             // space 0, so it holds no lost side.
-            0 => (founding_superseded(&pool).await?, None),
-            _ => sqlx::query_as("SELECT superseded, lost_side FROM spaces WHERE id = $1")
+            0 => (founding_superseded(&pool).await?, None, true),
+            _ => sqlx::query_as("SELECT superseded, lost_side, landed FROM spaces WHERE id = $1")
                 .bind(space as i64)
                 .fetch_optional(&pool)
                 .await?
-                .unwrap_or((None, None)),
+                .unwrap_or((None, None, true)),
         };
         let superseded = superseded
             .map(|b| pb::Superseded::decode(b.as_slice()))
@@ -482,12 +488,13 @@ impl CommunityService {
             events,
             deleted: std::sync::atomic::AtomicBool::new(false),
             purged: std::sync::atomic::AtomicBool::new(false),
+            landed: std::sync::atomic::AtomicBool::new(landed),
             writes: RwLock::new(()),
             superseded: std::sync::RwLock::new(superseded),
             lost_side: std::sync::RwLock::new(lost_side),
             stored_at: Default::default(),
             allowance: std::sync::Mutex::new(allowance),
-            refused_listings: Default::default(),
+            refused_lately: Default::default(),
             held: std::sync::RwLock::new(held),
         })
     }
@@ -537,11 +544,19 @@ impl CommunityService {
             .and_then(|c| self.moved_in(c))
     }
 
-    /// The refusal of a write here, once this space moved away.
+    /// The refusal of a write here, once this space moved away, or while it
+    /// is still moving here.
     pub async fn moved_refusal(&self) -> Option<ApiError> {
         let guard = self.state.read().await;
-        let c = guard.as_ref()?;
-        self.moved_in(c).map(|hub| moved_from(c, &hub))
+        self.not_written_here(guard.as_ref()?)
+    }
+
+    fn not_written_here(&self, c: &Community) -> Option<ApiError> {
+        if let Some(hub) = self.moved_in(c) {
+            return Some(moved_from(c, &hub));
+        }
+        let landed = self.landed.load(std::sync::atomic::Ordering::Relaxed);
+        (!landed).then(ApiError::landing)
     }
 
     fn moved_in(&self, c: &Community) -> Option<Hub> {
@@ -968,24 +983,33 @@ impl CommunityService {
                 .and_then(|b| pb::Superseded::decode(b.as_slice()).ok());
             self.adopt_superseded(side);
         }
-        let (stored, exists): (Option<i64>, bool) = sqlx::query_as(
+        let (stored, landed): (Option<i64>, Option<bool>) = sqlx::query_as(
             "SELECT (SELECT max(sequence) FROM governance_log WHERE space = $1),
-                    $1 = 0 OR EXISTS (SELECT 1 FROM spaces WHERE id = $1)",
+                    $1 = 0 OR (SELECT landed FROM spaces WHERE id = $1)",
         )
         .bind(self.sql_space())
         .fetch_one(&self.pool)
         .await?;
-        self.sync_to(stored.map(|s| s as u64), exists).await
+        self.sync_to(stored.map(|s| s as u64), landed).await
     }
 
     /// As [`Self::sync`], given the stored head and whether the space
-    /// still exists, as read for many spaces at once.
-    pub async fn sync_to(&self, stored: Option<u64>, exists: bool) -> Result<(), ServerError> {
-        if !exists {
+    /// landed (`None` if it no longer exists), as read for many spaces at
+    /// once.
+    pub async fn sync_to(
+        &self,
+        stored: Option<u64>,
+        landed: Option<bool>,
+    ) -> Result<(), ServerError> {
+        let Some(landed) = landed else {
             let _guard = self.write_state().await;
             self.deleted
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
+        };
+        if landed {
+            self.landed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let head = self.state.read().await.as_ref().map(|c| c.head_sequence);
         if stored == head {
@@ -2021,7 +2045,11 @@ impl CommunityService {
                 .map_err(|e| Failure::from(refused(&e)))?;
         }
         if self.held_out(&signer) {
-            return Err(ApiError::not_a_member().into());
+            return Err(match relay {
+                Some(_) => self.put_off(signed, now).await,
+                None => ApiError::not_a_member(),
+            }
+            .into());
         }
         let hash = community::entry_hash(signed);
         let accepted = pb::EntryAccepted {
@@ -2043,9 +2071,9 @@ impl CommunityService {
             self.sync_locked(&mut guard).await?;
         }
         if let Some(c) = guard.as_ref()
-            && let Some(hub) = self.moved_in(c)
+            && let Some(refusal) = self.not_written_here(c)
         {
-            return Err(moved_from(c, &hub).into());
+            return Err(refusal.into());
         }
         let voucher = (!own).then_some(*author);
         let Some(c) = guard.as_mut() else {
@@ -2099,22 +2127,15 @@ impl CommunityService {
         if let (true, Some(Change::Join(join)), Some(ip)) = (own, &entry.change, ip) {
             self.check_ban_prefix(c, join, ip).await?;
         }
-        // Limits on moderation settings bind entries made now; a relayed
-        // entry was taken by its rules when made, and replay skips what
-        // breaks them. Replay takes a conversation's settings, though, and
-        // an author may vouch for a backdated entry of their own, so there
-        // a relayed entry is checked too.
-        if own || c.is_conversation() {
+        let by_rules = if own {
             c.check_new(signed)
-                .map_err(|e| Failure::from(refused(&e)))?;
-        }
-        if let (false, Some(voucher)) = (
-            own,
-            relay.and_then(|r| PublicKey::from_bytes(&r.attester).ok()),
-        ) {
-            c.check_vouched(signed, &voucher)
-                .map_err(|e| Failure::from(refused(&e)))?;
-        }
+        } else if let Some(voucher) = relay.and_then(|r| PublicKey::from_bytes(&r.attester).ok()) {
+            c.check_relayed(signed, &voucher)
+        } else {
+            // Vouched for by nobody: refused below.
+            Ok(())
+        };
+        by_rules.map_err(|e| Failure::from(refused(&e)))?;
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
@@ -2193,11 +2214,41 @@ impl CommunityService {
         }
     }
 
-    /// Whether [`Self::check_listing`] refused the entry with `hash` within
-    /// the last [`REFUSED_LISTING_SECONDS`].
-    fn refused_lately(&self, hash: &[u8; 32], now: u64) -> bool {
-        let refused = self.refused_listings.lock().expect("listings lock");
+    /// Whether the entry with `hash`, given back, was refused by a rule of
+    /// this server's own within the last [`PUT_OFF_SECONDS`].
+    pub fn refused_lately(&self, hash: &[u8; 32], now: u64) -> bool {
+        let refused = self.refused_lately.lock().expect("refused lock");
         refused.get(hash).is_some_and(|until| *until > now)
+    }
+
+    fn remember_refused(&self, hash: [u8; 32], now: u64) {
+        let mut refused = self.refused_lately.lock().expect("refused lock");
+        refused.retain(|_, until| *until > now);
+        if refused.len() < PUT_OFF {
+            refused.entry(hash).or_insert(now + PUT_OFF_SECONDS);
+        }
+    }
+
+    /// The refusal of `signed`, an entry given back that replays but breaks
+    /// a rule of this server's own (its settings, where and how often a
+    /// conversation moves, who it holds out), which no app can know. Any
+    /// member can have others' apps give such an entry back, and apps of
+    /// 0.8.0 take any other refusal for a server hiding changes, and stop
+    /// sending; told to slow down they carry on. Once the log holds another
+    /// entry in its place, they are told so, and follow the log.
+    pub async fn put_off(&self, signed: &Signed, now: u64) -> ApiError {
+        let Ok((entry, _)) = community::open_entry(signed) else {
+            return ApiError::malformed();
+        };
+        let head = self.inspect(|c| c.head_sequence).await;
+        if let Some(head) = head.filter(|head| entry.sequence <= *head) {
+            return refused(&EntryError::WrongSequence { expected: head + 1 });
+        }
+        self.remember_refused(community::entry_hash(signed), now);
+        ApiError::new(
+            ErrorCode::RateLimited,
+            "This server doesn't take this change. Try again later.",
+        )
     }
 
     /// Refuses an entry with `effect`, taking `c` to `next`, that lists
@@ -2278,11 +2329,7 @@ impl CommunityService {
                 )
                 .into());
             };
-            let mut refused = self.refused_listings.lock().expect("listings lock");
-            refused.retain(|_, until| *until > now);
-            if refused.len() < REFUSED_LISTINGS {
-                refused.insert(hash, now + REFUSED_LISTING_SECONDS);
-            }
+            self.remember_refused(hash, now);
             return Err(listing_waits().into());
         }
         Ok(())
@@ -2377,6 +2424,8 @@ impl CommunityService {
                 .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
+        self.landed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.count(c, signed, None, &applied.effect, now_seconds());
         let event = Outgoing::to_members(
             self.space,
@@ -2912,7 +2961,15 @@ impl CommunityService {
     }
 
     /// Keeps a member's latest attestation of a head this server holds.
-    pub async fn attest(&self, signer: &PublicKey, signed: &Signed) -> Result<(), Failure> {
+    /// One dated ahead of `now` (Unix seconds) past what clocks differ by is
+    /// refused, or it would vouch for its signer until its time; where a
+    /// server before this rule kept one, the next takes its place.
+    pub async fn attest(
+        &self,
+        signer: &PublicKey,
+        signed: &Signed,
+        now: u64,
+    ) -> Result<(), Failure> {
         // Held until the row is stored, so a removal (which deletes the
         // member's attestation) cannot land between the check and the insert.
         let guard = self.state.read().await;
@@ -2927,6 +2984,10 @@ impl CommunityService {
                 _ => ApiError::malformed(),
             })?
         };
+        let latest = now.saturating_add(MAX_CLOCK_SKEW_SECONDS);
+        if attested.created_at > latest {
+            return Err(clock_off(attested.created_at, now).into());
+        }
         let stored: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
         )
@@ -2946,13 +3007,14 @@ impl CommunityService {
             "INSERT INTO attestations (space, signer, head_sequence, created_at, attestation) VALUES ($5, $1, $2, $3, $4)
              ON CONFLICT (space, signer) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
                created_at = EXCLUDED.created_at, attestation = EXCLUDED.attestation
-             WHERE attestations.created_at < EXCLUDED.created_at",
+             WHERE attestations.created_at < EXCLUDED.created_at OR attestations.created_at > $6",
         )
         .bind(signer.as_bytes().as_slice())
         .bind(attested.head_sequence as i64)
         .bind(attested.created_at.min(i64::MAX as u64) as i64)
         .bind(signed.encode_to_vec())
         .bind(self.sql_space())
+        .bind(latest.min(i64::MAX as u64) as i64)
         .execute(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -3059,6 +3121,17 @@ async fn replay(
     .bind(space as i64)
     .fetch_all(pool)
     .await?;
+    // A long log takes seconds: on a thread of its own, not one that serves.
+    tokio::task::spawn_blocking(move || replay_rows(&rows, mode))
+        .await
+        .map_err(|e| ServerError::Corrupt(format!("replaying space {space} stopped: {e}")))?
+}
+
+/// Replays `rows`, a log's entries and when each was stored.
+fn replay_rows(
+    rows: &[(Vec<u8>, i64)],
+    mode: GroupMode,
+) -> Result<(Option<Community>, Views, LogAllowance), ServerError> {
     let mut views = Views::new(mode);
     let mut allowance = LogAllowance::default();
     let Some(((first, _), rest)) = rows.split_first() else {

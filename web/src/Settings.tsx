@@ -182,7 +182,8 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
   );
 }
 
-/// Starts a move to the server at `host` from this page: opens its page,
+/// Starts a move to the server at `host` from this page, once the person
+/// agreed to what that server gets: opens its page,
 /// and once that page says it is ready, hands this worker one end of a
 /// channel and that page the other, for the identity to cross. Returns
 /// false when the browser blocked the window.
@@ -207,14 +208,23 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   const [opened, setOpened] = useState<string | null>(null);
   const [from] = useState(address);
   const [canTell, setCanTell] = useState(true);
+  const [mayMove, setMayMove] = useState(true);
   useEffect(() => {
+    client.request<boolean>({ op: "mayMove" }).then(setMayMove, () => undefined);
     client.request<boolean>({ op: "canTellHome" }).then(setCanTell, () => undefined);
   }, []);
   // The identity goes only to a server whose community this account is
   // known to be in: that server checks membership only once it holds it.
   const others = servers.filter((s) => s.host !== location.host && s.member);
-  function moveTo(host: string) {
+  async function moveTo(host: string) {
     setError(null);
+    const there = serverName(host);
+    const yes = await ask({
+      title: `Make ${there} your home?`,
+      about: `Your account's key goes to ${there}. The people who run it could then act as you: write in your name, and read what you can read. Only changing your keys, in Settings › Account, takes that back.`,
+      act: "Hand over my account",
+    });
+    if (!yes) return;
     if (!startMove(host)) {
       setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
       return;
@@ -248,6 +258,12 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
               goes on giving people your old address. Move from a device that is signed in, if you have one.
             </Notice>
           )}
+          {canTell && !mayMove && (
+            <Notice kind="warning">
+              Another device was on your account before this one, so this one can't move it. Move from the one you've had
+              longest. If you no longer have it, change your keys first.
+            </Notice>
+          )}
           {others.length === 0 ? (
             <p>Join the community of the server you want as your home first, from its invite link.</p>
           ) : (
@@ -258,7 +274,7 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
                     <strong>{s.name ?? serverName(s.host)}</strong>
                     <small className="muted">{serverName(s.host)}</small>
                   </span>
-                  <button type="button" onClick={() => moveTo(s.host)}>
+                  <button type="button" disabled={canTell && !mayMove} onClick={() => void moveTo(s.host)}>
                     Make this my home
                   </button>
                 </li>
@@ -417,9 +433,12 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 title="Remove device"
                 disabled={busy}
                 onClick={async () => {
+                  const erases = await client.request<boolean>({ op: "removalErases", device: d.device }).catch(() => true);
                   const yes = await ask({
                     title: `Remove ${claimedName(d.label) || "Unnamed device"} from your account?`,
-                    about: "It's signed out everywhere and deletes what it kept.",
+                    about: erases
+                      ? "It's signed out everywhere and deletes what it kept."
+                      : "It's signed out everywhere. It was on your account before this device, so it keeps the messages it has.",
                     act: "Remove",
                   });
                   if (yes) void run(() => client.request({ op: "removeDevice", device: d.device }));
@@ -444,7 +463,7 @@ function Devices({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 const yes = await ask({
                   title: `Erase ${d.label || "Unnamed device"}?`,
                   about:
-                    "No device signed in to your account removed it. If it's yours and you didn't remove it, someone has your account's keys: keep it, and change your keys.",
+                    "This device was signed out but not told to delete its messages. If it's yours and you didn't sign it out, someone has your account's keys: keep it, and change your keys.",
                   act: "Erase",
                 });
                 if (yes) void run(() => client.request({ op: "eraseOther", device: d.device }));
@@ -670,7 +689,7 @@ function DeviceLock() {
         <p className="muted">
           {state.remote
             ? "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check."
-            : "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once this device is removed from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached."}
+            : "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once a device you've had as long, or longer, removes this one from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached."}
         </p>
       )}
       {mode === "passkey" && (
@@ -770,8 +789,8 @@ function DeviceLock() {
             </p>
             {state.remote && (
               <p className="muted">
-                Remote wipe is on: your home server keeps a share this device needs to unlock, which goes when this device
-                is removed from your account.
+                Remote wipe is on: your home server keeps a share this device needs to unlock, which goes when a
+                device you've had as long as this one, or longer, removes it from your account.
               </p>
             )}
             <label>
@@ -813,7 +832,7 @@ function DeviceLock() {
               </Setting>
             )}
             {(state.remote || state.remoteOffered) && (
-              <Setting name="Remote wipe" about="Once this device is removed from your account, it can't be unlocked.">
+              <Setting name="Remote wipe" about="Once a device you've had as long as this one, or longer, removes it from your account, it can't be unlocked.">
                 <button type="button" aria-label={state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"} onClick={() => setMode("remote")}>
                   {state.remote ? "Turn off…" : "Turn on…"}
                 </button>

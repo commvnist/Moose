@@ -324,6 +324,37 @@ fn a_member_chain_that_stops_short_of_the_heard_head_appends_none_of_it() {
     assert!(caught.appended.is_empty() && caught.resubmit.is_empty());
 }
 
+/// Every server refuses such an entry when another member passes it on, so
+/// the client neither gives it back nor takes the refusal for a hidden
+/// change.
+#[test]
+fn a_member_passing_on_what_every_server_refuses_is_not_followed() {
+    let (owner, bob, mut log) = moderators();
+    let alice = Person::new();
+    log.admit(&owner, &alice);
+    let until = log.time + 1000;
+    log.by(
+        &owner,
+        Change::Timeout(pb::Timeout {
+            member: bob.id().to_vec(),
+            until,
+            ..Default::default()
+        }),
+    );
+    let kick = log.next(
+        &bob,
+        Change::Kick(pb::Kick {
+            member: alice.id().to_vec(),
+            ..Default::default()
+        }),
+    );
+    let heard = Heard::gossiped(&kick).unwrap();
+    let from_member = std::slice::from_ref(&kick);
+    let caught = catch_up(&log.state, &heard, &[], from_member);
+    assert_eq!(caught.outcome, Outcome::Unreached);
+    assert!(caught.resubmit.is_empty());
+}
+
 // -- Attestation clocks -----------------------------------------------------------
 
 #[test]
@@ -345,7 +376,9 @@ fn only_a_moderators_attestation_of_a_held_head_counts() {
         moderator_last_seen(
             &log.state,
             &log.entries,
-            &[(owner.id(), owners.clone()), (bob.id(), bobs)]
+            &[(owner.id(), owners.clone()), (bob.id(), bobs)],
+            &bob.id(),
+            6000,
         ),
         Some(5000)
     );
@@ -359,10 +392,62 @@ fn only_a_moderators_attestation_of_a_held_head_counts() {
         moderator_last_seen(
             &log.state,
             &log.entries,
-            &[(owner.id(), ahead), (owner.id(), other)]
+            &[(owner.id(), ahead), (owner.id(), other)],
+            &bob.id(),
+            6000,
         ),
         None
     );
+}
+
+/// The owner and Bob, a moderator, and a log that says so.
+fn moderators() -> (Person, Person, Log) {
+    let (owner, bob, mut log) = community();
+    make_moderator(&mut log, &owner, &bob);
+    (owner, bob, log)
+}
+
+fn make_moderator(log: &mut Log, owner: &Person, member: &Person) {
+    log.by(
+        owner,
+        Change::CreateRole(pb::CreateRole {
+            name: "Moderators".into(),
+            permissions: Permissions::KICK_MEMBERS.0,
+            ..Default::default()
+        }),
+    );
+    let role = log.state.head_sequence;
+    log.by(
+        owner,
+        Change::SetMemberRoles(pb::SetMemberRoles {
+            member: member.id().to_vec(),
+            roles: vec![role],
+        }),
+    );
+}
+
+/// `who`'s attestation of the log's head, made at `at`.
+fn attested(log: &Log, who: &Person, at: u64) -> (PublicKey, Attested) {
+    let signed = sign_attestation(&who.key, &log.state, at);
+    let attested = verify_attestation(&log.state, &who.id(), &signed).unwrap();
+    (who.id(), attested)
+}
+
+#[test]
+fn the_newest_attestation_counts_and_none_from_the_future() {
+    let (owner, bob, log) = moderators();
+    let now = 7000;
+    let ahead = now + ATTESTED_AHEAD_SECONDS;
+    let heard = [
+        attested(&log, &owner, 5000),
+        attested(&log, &bob, 4000),
+        attested(&log, &owner, ahead + 1),
+    ];
+    let last =
+        |heard: &[_], now| moderator_last_seen(&log.state, &log.entries, heard, &bob.id(), now);
+    assert_eq!(last(&heard, now), Some(5000));
+    // Clocks differ by a little, and its time comes.
+    assert_eq!(last(&heard, now + 1), Some(ahead + 1));
 }
 
 #[test]
@@ -528,37 +613,29 @@ fn an_answer_holds_the_asked_range_capped_and_nothing_past_the_log() {
 }
 
 #[test]
-fn an_attestation_counts_from_a_member_holding_only_one_moderation_permission() {
-    let (owner, bob, mut log) = community();
-    log.by(
-        &owner,
-        Change::CreateRole(pb::CreateRole {
-            sealed_name: Default::default(),
-            name: "Kickers".into(),
-            color: 0,
-            permissions: Permissions::KICK_MEMBERS.0,
-            hoist: false,
-            mentionable: false,
-        }),
-    );
-    let kickers = log.state.head_sequence;
-    log.by(
-        &owner,
-        Change::SetMemberRoles(pb::SetMemberRoles {
-            member: bob.id().to_vec(),
-            roles: vec![kickers],
-        }),
-    );
-    let bobs = verify_attestation(
-        &log.state,
-        &bob.id(),
-        &sign_attestation(&bob.key, &log.state, 6000),
-    )
-    .unwrap();
-    assert_eq!(
-        moderator_last_seen(&log.state, &log.entries, &[(bob.id(), bobs)]),
-        Some(6000)
-    );
+fn without_the_owner_it_takes_two_moderators_each_holding_any_moderation_permission() {
+    let (owner, bob, mut log) = moderators();
+    let alice = Person::new();
+    log.admit(&owner, &alice);
+    make_moderator(&mut log, &owner, &alice);
+    let reader = Person::new();
+    let last = |me: &Person, heard: &[(&Person, u64)]| {
+        let heard: Vec<_> = heard
+            .iter()
+            .map(|(who, at)| attested(&log, who, *at))
+            .collect();
+        moderator_last_seen(&log.state, &log.entries, &heard, &me.id(), 6000)
+    };
+    let two = [(&bob, 6000), (&alice, 4000)];
+    assert_eq!(last(&reader, &[(&bob, 6000), (&bob, 5000)]), None);
+    assert_eq!(last(&reader, &two), Some(4000));
+    let with_owner = [two[0], two[1], (&owner, 5000)];
+    assert_eq!(last(&reader, &with_owner), Some(5000));
+    assert_eq!(last(&reader, &with_owner[1..]), Some(5000));
+    // A reader's own says nothing of what is hidden from them, but the
+    // owner's: nobody removes the owner.
+    assert_eq!(last(&alice, &two), None);
+    assert_eq!(last(&owner, &with_owner), Some(5000));
 }
 
 #[test]

@@ -17,8 +17,10 @@
 //! that isn't connected to this process, to that device's home: batched
 //! per home, 100 to a request.
 //!
-//! A device is pushed at most once each 30 seconds; a mention or direct
-//! message after a wake for "all messages" still goes. Pushes are sent
+//! A device is pushed at most once each 30 seconds for one place (a wake
+//! token, or this server's own inbox) and 20 times a minute in all; a
+//! mention or direct message after a wake for "all messages" still goes.
+//! Pushes are sent
 //! from a queue off the request path, accounts in turn and the slow ones
 //! apart ([`crate::turns`]), as wakes are to homes; a full queue drops
 //! them, logged, since a wake is only a hint: the device catches up when
@@ -50,11 +52,16 @@ use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::identity::Session;
 use crate::json::Json;
-use crate::limits::Limiter;
+use crate::limits::{ClientLimiter, Limiter};
+use crate::servers::body_within;
 use crate::{App, random_bytes};
 
-/// The shortest time between two pushes to one device.
+/// The shortest time between two pushes to one device for one place: a
+/// server it gave a wake token, or this one's own. By place, so that none
+/// can keep the others' from going.
 pub const PUSH_EVERY: Duration = Duration::from_secs(30);
+/// The pushes one device gets a minute from all its places, and at once.
+const PUSHES_PER_MINUTE: f64 = 20.0;
 /// One push's whole request: connecting, the answer and its body.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest subscription endpoint taken.
@@ -84,6 +91,10 @@ pub const WAKE_ROWS_KEPT_DAYS: i32 = 30;
 const OWN_AT_ONCE: usize = 1000;
 /// One wake request to a home: connecting, the answer and its body.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most of a home's answer to wakes that is read: naming all 100 as
+/// gone takes under 400 bytes. A member chooses their home, so it may be
+/// any server.
+const WAKES_ANSWER_BYTES: usize = 4096;
 /// `SetWake` levels as stored.
 const LEVEL_MENTIONS: i16 = 1;
 const LEVEL_ALL: i16 = 2;
@@ -132,6 +143,10 @@ struct Job {
 /// A stored subscription: its endpoint, browser key and auth secret.
 type StoredSubscription = (String, Vec<u8>, Vec<u8>);
 
+/// A session, by its token's hash, and a place it is pushed for: a wake
+/// token's id, or empty for this server.
+type SessionPlace = (Vec<u8>, Vec<u8>);
+
 /// The home's push sender.
 pub struct Push {
     key: p256::ecdsa::SigningKey,
@@ -143,13 +158,16 @@ pub struct Push {
     /// `Config::push_any_endpoint` (tests).
     client: reqwest::Client,
     any_endpoint: bool,
-    /// When each session was last pushed, and whether that push was urgent.
-    recent: Mutex<HashMap<Vec<u8>, (Instant, bool)>>,
+    /// When each session was last pushed for each place, and whether that
+    /// push was urgent.
+    recent: Mutex<HashMap<SessionPlace, (Instant, bool)>>,
+    /// Each session's pushes, `PUSHES_PER_MINUTE`.
+    by_session: Limiter<Vec<u8>>,
     /// Pushes waiting, each with its account.
     queue: mpsc::Sender<(String, Job)>,
     jobs: Mutex<Option<mpsc::Receiver<(String, Job)>>>,
     /// `POST /v1/push/wake` per sending network.
-    pub wake_limits: Limiter<String>,
+    pub wake_limits: ClientLimiter,
     /// When each device was last woken from each space here, and whether
     /// that wake was urgent.
     woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
@@ -234,23 +252,33 @@ impl Push {
             client,
             any_endpoint: config.push_any_endpoint,
             recent: Mutex::new(HashMap::new()),
+            by_session: Limiter::new(PUSHES_PER_MINUTE / 60.0, PUSHES_PER_MINUTE),
             queue,
             jobs: Mutex::new(Some(jobs)),
-            wake_limits: Limiter::new(WAKE_PER_SECOND, WAKE_BURST),
+            wake_limits: ClientLimiter::new(WAKE_PER_SECOND, WAKE_BURST),
             woken: Mutex::new(HashMap::new()),
             outbound,
             outbound_jobs: Mutex::new(Some(outbound_jobs)),
         })
     }
 
-    /// Queues a push to `account`'s `session`'s subscription, unless one went within
-    /// the last 30 seconds (an urgent one after a non-urgent one still
-    /// goes). Never waits.
+    /// Queues a push to `account`'s `session`'s subscription, unless one for
+    /// the same place went within the last 30 seconds (an urgent one after a
+    /// non-urgent one still goes) or the session had its pushes for now.
+    /// Never waits.
     fn wake(&self, account: &str, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
         // One about the account always goes: a message sent just before
         // must not be able to hold it back.
-        if kind != Kind::Account && !fresh(&self.recent, &session, kind) {
-            return;
+        if kind != Kind::Account {
+            // Charged first, so that one it refuses isn't kept as sent.
+            let Ok(charge) = self.by_session.charge(&session, Instant::now()) else {
+                return;
+            };
+            let place = token_id.clone().unwrap_or_default();
+            if !fresh(&self.recent, &(session.clone(), place), kind) {
+                return;
+            }
+            charge.keep();
         }
         let job = Job {
             session,
@@ -380,6 +408,8 @@ impl Push {
             Ok(answer) => answer.status(),
             Err(e) => {
                 let host = url.host_str().unwrap_or_default();
+                // Not the address itself: it is the device's alone.
+                let e = e.without_url();
                 tracing::warn!(%session, %host, error = %e, "push service unreachable; push dropped");
                 return;
             }
@@ -584,10 +614,10 @@ pub async fn wake(
     headers: HeaderMap,
     Json(w): Json<Wakes>,
 ) -> Result<Json<WakesAnswer>, Failure> {
-    let network = crate::community::prefix(client_ip(app.config.behind_proxy, peer, &headers));
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
     app.push
         .wake_limits
-        .take(&network, Instant::now())
+        .take(ip, Instant::now())
         .map_err(Failure::limited)?;
     if w.wakes.len() > WAKES_PER_REQUEST {
         return Err(Failure::bad_request("Send at most 100 wakes at once."));
@@ -820,24 +850,19 @@ async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
             })
             .collect(),
     };
-    let answer = client
-        .post(&url)
-        .timeout(WAKE_TIMEOUT)
-        .json(&body)
-        .send()
-        .await;
-    let answer = match answer {
-        Ok(a) if a.status().is_success() => a.json::<WakesAnswer>().await,
+    let request = client.post(&url).timeout(WAKE_TIMEOUT).json(&body);
+    let answer = match body_within(request, &url, WAKES_ANSWER_BYTES).await {
+        Ok(a) if a.status.is_success() => a.body,
         Ok(a) => {
-            tracing::warn!(%home, status = %a.status(), "a home refused wakes; dropped");
+            tracing::warn!(%home, status = %a.status, "a home refused wakes; dropped");
             return;
         }
         Err(e) => {
-            tracing::warn!(%home, error = %e, "a home couldn't be reached with wakes; dropped");
+            tracing::warn!(%home, error = %e, "a home gave no answer to wakes that can be read; dropped");
             return;
         }
     };
-    match answer {
+    match serde_json::from_slice::<WakesAnswer>(&answer) {
         Ok(a) => forget_gone(app, batch, &a.gone).await,
         Err(e) => {
             tracing::warn!(%home, error = %e, "a home's answer to wakes didn't parse");
