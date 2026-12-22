@@ -400,6 +400,10 @@ pub(crate) fn refused(e: &EntryError) -> ApiError {
             ErrorCode::NotPermitted,
             "That would change who can see the channel, which needs the “Manage roles” permission.",
         ),
+        EntryError::OpensHiddenChannel => ApiError::new(
+            ErrorCode::NotPermitted,
+            "That would let people into a channel you can't see. Ask someone who can see it.",
+        ),
         EntryError::Invalid("banned") => ApiError::banned(),
         EntryError::Invalid("the invite is no longer valid") => ApiError::new(
             ErrorCode::EntryRefused,
@@ -2220,7 +2224,19 @@ impl CommunityService {
             // Vouched for by nobody: refused below.
             Ok(())
         };
-        by_rules.map_err(|e| Failure::from(refused(&e)))?;
+        if let Err(e) = by_rules {
+            // Apps from before this rule give such an entry back, and take
+            // any other refusal for a server hiding changes (put_off).
+            if !own && e == EntryError::OpensHiddenChannel {
+                self.remember_refused(hash, now);
+                return Err(ApiError::new(
+                    ErrorCode::RateLimited,
+                    "This server doesn't take this change. Try again later.",
+                )
+                .into());
+            }
+            return Err(refused(&e).into());
+        }
         // The hub a failover left can still take the community back, with
         // the owner it had then, until it answered the notice of it.
         if let Some(Change::TakeOver(_)) = &entry.change

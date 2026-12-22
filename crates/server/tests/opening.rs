@@ -91,7 +91,10 @@ async fn opening_a_channel_unseen_is_refused_and_passed_on_stops_no_one() {
         attestation: Some(sign_vouch(&bob.identity, community, head + 1, hash, now())),
     };
     let mut raw = Client::login(&server, &bob).await.0;
-    raw.relay(opening.clone(), relay).await.unwrap_err();
+    // Put off: apps from before the rule take a refusal of what they pass on
+    // for a server hiding changes.
+    let waits = raw.relay(opening.clone(), relay).await.unwrap_err();
+    assert_eq!(code(&waits), ErrorCode::RateLimited, "{waits:?}");
 
     // Mallory's app holds it all the same, and names it in a text.
     mallory_app.announce(&opening);
