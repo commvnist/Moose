@@ -244,6 +244,8 @@ pub enum Field {
     Profile,
     /// An older names key, under a newer one.
     OlderKey,
+    /// A member's status ([`crate::status`]).
+    Status,
 }
 
 impl Field {
@@ -259,6 +261,7 @@ impl Field {
             Field::Reason => b"moose.v1 name reason",
             Field::Profile => b"moose.v1 name profile",
             Field::OlderKey => b"moose.v1 name older-key",
+            Field::Status => b"moose.v1 name status",
         }
     }
 
@@ -272,7 +275,7 @@ impl Field {
             }
             Field::ChannelTopic | Field::BanReason | Field::Reason => Some(1024),
             Field::Nickname => Some(32),
-            Field::Profile | Field::OlderKey => None,
+            Field::Profile | Field::OlderKey | Field::Status => None,
         }
     }
 
@@ -283,19 +286,24 @@ impl Field {
             Field::OlderKey => 32,
             _ => 4 * self.max_chars()?,
         };
-        Some(CHECK + NONCE + padded(bytes) + TAG)
+        Some(CHECK + NONCE + self.padded(bytes) + TAG)
     }
-}
 
-/// The bytes a value of `len` bytes is padded to, its length before it.
-fn padded(len: usize) -> usize {
-    (4 + len).next_power_of_two().max(MIN_PLAIN)
+    /// The bytes a value of `len` bytes is padded to, its length before it.
+    /// Statuses are all of one size, so none is told by it.
+    fn padded(self, len: usize) -> usize {
+        let least = match self {
+            Field::Status => 512,
+            _ => MIN_PLAIN,
+        };
+        (4 + len).next_power_of_two().max(least)
+    }
 }
 
 /// Seals `value` for `field` under `key`.
 pub fn seal(key: &NamesKey, field: Field, value: &[u8]) -> Vec<u8> {
     let len = u32::try_from(value.len()).expect("a name is far below 4 GiB");
-    let padded = padded(value.len());
+    let padded = field.padded(value.len());
     let mut plain = Vec::with_capacity(padded);
     plain.extend_from_slice(&len.to_be_bytes());
     plain.extend_from_slice(value);
