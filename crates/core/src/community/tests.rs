@@ -3,6 +3,8 @@ use crate::address::Address;
 use crate::identity::{
     DocumentContent, RecoveryKey, sign_document, sign_recovery_change, sign_rotation,
 };
+use crate::names::{NamesKey, NamesKeys, PLACEHOLDER};
+use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
 struct Person {
     key: SigningKey,
@@ -1193,7 +1195,9 @@ fn a_disputed_owner_keeps_the_owners_place_but_none_of_its_powers() {
         })
     };
     log.by(&owner, change(&RecoveryKey::generate(), log.time));
+    assert!(!log.state.names_key_due);
     log.by(&owner, change(&RecoveryKey::generate(), log.time));
+    assert!(log.state.names_key_due);
     assert_eq!(log.state.owner, owner.id());
     assert!(!log.state.acts_as_owner(&owner.id()));
     assert_eq!(
@@ -3439,7 +3443,6 @@ fn a_webhook_needs_manage_channels_and_send_in_its_channel() {
 
 #[test]
 fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
-    use crate::names::{self, PLACEHOLDER};
     let owner = Person::new();
     let bob = Person::new();
     let (key, id) = names::new_key(&owner.key);
@@ -3507,23 +3510,22 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
         (c.name.as_str(), c.channels[&channel].name.as_str()),
         (PLACEHOLDER, PLACEHOLDER)
     );
-    let shown = names::shown(c, Some(&key));
+    let shown = names::shown(c, &names::NamesKeys::of(c, [key]));
     assert_eq!(shown.name, "Friends");
     assert_eq!(shown.channels[&channel].name, "plans");
     assert_eq!(shown.channels[&channel].topic, "the trip");
     assert_eq!(shown.members[&bob.id()].nickname, "B");
     assert!(shown.roles.values().any(|r| r.name == "Mods"));
     // Another key, or none: placeholders, plain names still shown.
-    for other in [None, Some(&names::new_key(&owner.key).0)] {
-        let shown = names::shown(c, other);
+    for other in [None, Some(names::new_key(&owner.key).0)] {
+        let shown = names::shown(c, &names::NamesKeys::of(c, other));
         assert_eq!(shown.channels[&channel].name, PLACEHOLDER);
         assert!(shown.roles.values().any(|r| r.name == "Mods"));
     }
 }
 
 #[test]
-fn a_names_key_named_once_is_never_replaced() {
-    use crate::names;
+fn the_first_names_key_is_named_once() {
     let owner = Person::new();
     let mut log = Log::found(&owner);
     assert_eq!(log.state.names_key_id, None);
@@ -3531,6 +3533,324 @@ fn a_names_key_named_once_is_never_replaced() {
     log.by(&owner, names::naming(&first));
     log.by(&owner, names::naming(&second));
     assert_eq!(log.state.names_key_id, Some(first));
+    assert_eq!(log.state.names_key_newest, Some(first));
+}
+
+/// A log whose names are sealed, as an app writes it: the keys each person
+/// holds, and a new key with the first name after one is due.
+struct Named {
+    log: Log,
+    key: NamesKey,
+}
+
+impl Named {
+    fn found(owner: &Person) -> Self {
+        Self::on(Log::found(owner), owner)
+    }
+
+    fn on(mut log: Log, owner: &Person) -> Self {
+        let (key, id) = names::new_key(&owner.key);
+        log.by(owner, names::naming(&id));
+        Named { log, key }
+    }
+
+    fn keys(&self, given: NamesKey) -> NamesKeys {
+        NamesKeys::of(&self.log.state, [given])
+    }
+
+    /// `change` as `author`'s app signs it, under a new key where one is due
+    /// or `renew` asks for it.
+    fn signed(&mut self, author: &Person, mut change: PbChange, renew: bool) -> Signed {
+        let mut step = None;
+        if renew || self.log.state.names_key_due {
+            let held = self.keys(self.key);
+            let (key, next) = names::next_step(&author.key, &self.log.state, &held);
+            (self.key, step) = (key, Some(next));
+        }
+        names::seal_change(&mut change, &self.key, false);
+        let entry = self.log.next(&author.key, change);
+        match step {
+            Some(step) => with_step(author, &entry, step),
+            None => entry,
+        }
+    }
+
+    /// Takes `entry` as a server takes a new one.
+    fn take(&mut self, entry: Signed) {
+        self.log.state.check_new(&entry).unwrap();
+        check_lengths(&open_entry(&entry).unwrap().0, entry.body.len()).unwrap();
+        self.log.state.apply(&entry).unwrap();
+        self.log.entries.push(entry);
+    }
+
+    fn write(&mut self, author: &Person, change: PbChange) {
+        let entry = self.signed(author, change, false);
+        self.take(entry);
+    }
+
+    /// The channel names, as whoever was given `key` reads them.
+    fn read(&self, key: NamesKey) -> Vec<String> {
+        let shown = names::shown(&self.log.state, &self.keys(key));
+        shown.channels.into_values().map(|c| c.name).collect()
+    }
+}
+
+#[test]
+fn a_name_written_after_someone_went_opens_with_no_key_they_held() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let removed = sign_document(
+        &bob.key,
+        &DocumentContent {
+            recovery: bob.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![],
+            revoked: vec![SigningKey::generate().public()],
+            version: 2,
+        },
+    );
+    let new_key = SigningKey::generate();
+    let statement = sign_rotation(&bob.recovery, bob.id(), new_key.public(), 1000);
+    let revoke = PbChange::RevokeInvite(pb::RevokeInvite {
+        code_hash: invite_code_hash(b"link").to_vec(),
+    });
+    let update = PbChange::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(removed),
+    });
+    let gone = [
+        ("kicked", &owner.key, kick(&bob)),
+        ("banned", &owner.key, ban(&bob)),
+        ("left", &bob.key, PbChange::Leave(pb::Leave {})),
+        ("device removed", &bob.key, update),
+        (
+            "keys changed",
+            &new_key,
+            rotate(statement, bob.document_by(&new_key, 1)),
+        ),
+        ("link revoked", &owner.key, revoke),
+        ("banned from outside", &owner.key, ban(&Person::new())),
+    ];
+    for (how, author, change) in gone {
+        let mut n = Named::found(&owner);
+        n.log.admit(&owner, &bob);
+        n.log.by(&owner, invite(b"link", 0, 0));
+        n.write(&owner, channel("before", 0));
+        let theirs = n.key;
+        n.log.try_key(author, change).unwrap();
+        n.write(&owner, channel("after", 0));
+        assert_eq!(n.read(theirs), ["before", PLACEHOLDER], "{how}");
+        assert_eq!(n.read(n.key), ["before", "after"], "{how}");
+        // One new key serves every name until the next one goes.
+        let newest = n.key;
+        n.write(&owner, channel("later", 0));
+        assert_eq!(n.key, newest, "{how}");
+    }
+}
+
+#[test]
+fn whoever_is_banned_cannot_read_why() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut n = Named::found(&owner);
+    n.log.admit(&owner, &bob);
+    let theirs = n.key;
+    let entry = n.signed(&owner, ban_for(&bob, "spam"), true);
+    n.take(entry);
+    let reason = |key| names::shown(&n.log.state, &n.keys(key)).bans[&bob.id()].clone();
+    assert_eq!(
+        (reason(theirs).as_str(), reason(n.key).as_str()),
+        (PLACEHOLDER, "spam")
+    );
+    // They never held the key it named: the next name needs no other.
+    assert!(!n.log.state.names_key_due);
+}
+
+fn ban_for(member: &Person, reason: &str) -> PbChange {
+    PbChange::Ban(pb::Ban {
+        member: member.id().to_vec(),
+        reason: reason.into(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn the_newest_key_opens_every_name_before_it() {
+    let owner = Person::new();
+    let mut n = Named::found(&owner);
+    let mut given = Vec::new();
+    for name in ["one", "two", "three", "four"] {
+        let entry = n.signed(&owner, channel(name, 0), true);
+        n.take(entry);
+        given.push(n.key);
+    }
+    assert_eq!(n.read(n.key), ["one", "two", "three", "four"]);
+    assert_eq!(n.read(given[1]), ["one", "two", PLACEHOLDER, PLACEHOLDER]);
+    // Whoever was given each on its own keeps but the newest.
+    let keys = NamesKeys::of(&n.log.state, given);
+    assert_eq!(keys.roots(), [n.key]);
+    assert_eq!(keys.newest(&n.log.state), Some(n.key));
+
+    // A step whose older key doesn't open parts the names before it from
+    // those after; the next writer who holds both keys joins them again.
+    let (alone, mut step) = names::next_step(&owner.key, &n.log.state, &NamesKeys::default());
+    step.older.push(pb::OlderKey {
+        key_id: n.log.state.names_key_newest.unwrap().to_vec(),
+        sealed: vec![7; 112],
+    });
+    let entry = n.log.next(&owner.key, channel("five", 0));
+    n.take(with_step(&owner, &entry, step));
+    let mut keys = NamesKeys::of(&n.log.state, [alone]);
+    assert_eq!(keys.roots(), [alone]);
+    assert!(keys.learn(&n.log.state, n.key));
+    assert_eq!(keys.roots(), [alone, n.key]);
+    assert_eq!(keys.newest(&n.log.state), Some(alone));
+    let (joined, step) = names::next_step(&owner.key, &n.log.state, &keys);
+    let entry = n.log.next(&owner.key, channel("six", 0));
+    n.take(with_step(&owner, &entry, step));
+    let all = ["one", "two", "three", "four", "five", "six"];
+    assert_eq!(n.read(joined), all);
+    assert!(NamesKeys::of(&n.log.state, [joined]).holds(&alone));
+}
+
+/// `entry`, by `author`, signed again with `step` in it.
+fn with_step(author: &Person, entry: &Signed, step: pb::NamesKeyStep) -> Signed {
+    let mut entry = open_entry(entry).unwrap().0;
+    entry.names_key = Some(step);
+    let body = entry.encode_to_vec();
+    author.key.sign(Purpose::CommunityEntry, body)
+}
+
+#[test]
+fn a_names_key_that_breaks_its_rules_is_refused_when_made_and_passed_over_in_replay() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut n = Named::found(&owner);
+    n.log.admit(&owner, &bob);
+    let good = names::next_step(&owner.key, &n.log.state, &n.keys(n.key)).1;
+    let leave = PbChange::Leave(pb::Leave {});
+    let named = |key_id: Vec<u8>| pb::NamesKeyStep {
+        key_id,
+        ..good.clone()
+    };
+    let mut many = good.clone();
+    many.older = vec![good.older[0].clone(); names::MAX_OLDER + 1];
+    let mut short = good.clone();
+    short.older[0].key_id.pop();
+    let first = n.log.state.names_key_id.unwrap();
+    let again = names::key_id([9; 8], &n.key);
+    let cases = [
+        ("a short id", &owner, channel("a", 0), named(vec![1; 15])),
+        ("no id", &owner, channel("a", 0), named(vec![])),
+        ("too many older keys", &owner, channel("a", 0), many),
+        ("a short older id", &owner, channel("a", 0), short),
+        (
+            "the key there is",
+            &owner,
+            channel("a", 0),
+            named(first.into()),
+        ),
+        (
+            "it by a new id",
+            &owner,
+            channel("a", 0),
+            named(again.into()),
+        ),
+        ("someone leaving", &bob, leave, good.clone()),
+    ];
+    for (what, author, change, step) in cases {
+        let plain = n.log.clone().next(&author.key, change);
+        let stepped = with_step(author, &plain, step);
+        n.log.state.check_new(&plain).unwrap();
+        assert!(n.log.state.check_new(&stepped).is_err(), "{what}");
+        let replayed = |entry: &Signed| {
+            let mut c = n.log.state.clone();
+            c.apply(entry).unwrap();
+            c.head_hash = [0; 32];
+            format!("{c:?}")
+        };
+        assert_eq!(replayed(&stepped), replayed(&plain), "{what}");
+    }
+    // By someone who wasn't a member before it, too.
+    let carol = Person::new();
+    n.log.by(&owner, invite(b"carol", 0, 0));
+    let entry = n.log.next(&carol.key, join(&carol, b"carol"));
+    let entry = with_step(&carol, &entry, good);
+    assert!(n.log.state.check_new(&entry).is_err());
+    n.log.state.apply(&entry).unwrap();
+    assert!(n.log.state.names_steps.is_empty());
+}
+
+/// A server restored from a backup is given back what releases that know no
+/// steps stored, a conversation's too.
+#[test]
+fn an_entry_whose_names_key_breaks_its_rules_is_still_given_back() {
+    let owner = Person::new();
+    for kind in [pb::SpaceKind::Community, pb::SpaceKind::Group] {
+        let mut n = Named::on(Log::found_kind(&owner, kind), &owner);
+        let entry = n.log.next(&owner.key, channel("a", 0));
+        let entry = with_step(&owner, &entry, pb::NamesKeyStep::default());
+        n.log.state.check_relayed(&entry, &owner.id()).unwrap();
+        assert!(n.log.state.check_new(&entry).is_err());
+    }
+}
+
+#[test]
+fn a_ban_reason_carried_from_a_lost_side_stays_readable_under_the_key_named_there() {
+    let (at_fork, [owner, bob, carol, _]) = community_kept_on_b();
+    let mut n = Named::on(at_fork, &owner);
+    let at_fork = n.log.clone();
+    let mut new = at_fork.clone();
+    let reports = vec![report(&at_fork, &owner, FAILOVER_AFTER_SECONDS)];
+    let head = at_fork.state.head_sequence;
+    new.by(&owner, failover("b.example", 7, head, reports));
+    // An invite revoked there: its link may hold the key used here.
+    let mut revoking = at_fork.clone();
+    let code_hash = revoking.state.invites.keys().next().unwrap().to_vec();
+    let revoke = PbChange::RevokeInvite(pb::RevokeInvite { code_hash });
+    revoking.by(&owner, revoke);
+    let mut with_revoked = new.clone();
+    assert!(!with_revoked.state.names_key_due);
+    let entries = after_fork(&revoking, &at_fork);
+    with_revoked.by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
+    assert!(with_revoked.state.names_key_due);
+
+    let entry = n.signed(&owner, ban_for(&carol, "spam"), true);
+    n.take(entry);
+    let entries = after_fork(&n.log, &at_fork);
+    new.by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
+    let c = &new.state;
+    // That key opens what it sealed there, and seals nothing written here.
+    assert_eq!(c.names_key_newest, at_fork.state.names_key_newest);
+    assert!(c.names_key_due);
+    let shown = names::shown(c, &NamesKeys::of(c, [n.key]));
+    assert_eq!(shown.bans[&carol.id()], "spam");
+}
+
+/// Opening the newest of 10,000 keys, and each one before it.
+#[test]
+#[ignore = "a measurement: run it with --release --nocapture"]
+fn measure_10_000_names_keys() {
+    let owner = Person::new();
+    let mut n = Named::found(&owner);
+    let mut held = n.keys(n.key);
+    for _ in 0..10_000 {
+        let (key, step) = names::next_step(&owner.key, &n.log.state, &held);
+        assert!(n.log.state.take_step(&owner.id(), &step, 1000));
+        held.learn(&n.log.state, key);
+        n.key = key;
+    }
+    let started = std::time::Instant::now();
+    let keys = n.keys(n.key);
+    println!(
+        "opened to {:?} in {:?}",
+        keys.roots().len(),
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    let copy = n.log.state.clone();
+    println!(
+        "copied {} in {:?}",
+        copy.names_steps.len(),
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -4151,9 +4471,19 @@ fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_sti
         older.entries.push(signed);
         assert!(sees(&Community::replay(&older.entries).unwrap()));
 
-        // Who manages roles may, as they may by its permissions.
-        let signed = log.next(&keeper.key, way);
-        assert_eq!(log.state.check_new(&signed), Ok(()));
+        // Who manages roles may once they see it, not before.
+        let signed = log.next(&keeper.key, way.clone());
+        assert_eq!(
+            log.state.check_new(&signed),
+            Err(EntryError::OpensHiddenChannel)
+        );
+        let mut seen = log.clone();
+        let keeper_sees = Subject::Member(keeper.id());
+        for to in [Target::Category(closed), Target::Category(open)] {
+            seen.by(&owner, overwrite(to, keeper_sees, VIEW, Permissions::NONE));
+        }
+        let signed = seen.next(&keeper.key, way);
+        assert_eq!(seen.state.check_new(&signed), Ok(()));
     }
     // What doesn't change who sees it needs Manage Channels alone.
     let renamed = edit(&|e| e.name = Some("lounge".into()));
@@ -4163,4 +4493,669 @@ fn manage_channels_alone_opens_no_private_channel_though_older_logs_that_did_sti
     log.by(&owner, hide(Target::Category(second)));
     let signed = log.next(&mallory.key, edit(&|e| e.category = Some(second)));
     assert_eq!(log.state.check_new(&signed), Ok(()));
+}
+
+/// A community with places Mallory, who manages roles and channels, can't
+/// see, and Kim, who does too from a higher role, can. @everyone holds no
+/// View Channels; Bob has it from a role, Dave holds no role.
+struct Hidden {
+    log: Log,
+    owner: Person,
+    kim: Person,
+    mallory: Person,
+    bob: Person,
+    /// Let into every place, and allowed nothing else.
+    sara: Person,
+    /// Each change that opens one, and whether that lets a member into a
+    /// channel (or only a role nobody holds, or into an empty category).
+    ways: Vec<(&'static str, PbChange, bool)>,
+    den: Id,
+    idle: Id,
+    staff: Id,
+}
+
+fn hidden_places() -> Hidden {
+    use pb::set_overwrite::Target;
+    let [owner, kim, mallory, bob, sara, dave] = std::array::from_fn(|_| Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&kim, &mallory, &bob, &sara, &dave] {
+        log.admit(&owner, person);
+    }
+    let manages = Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | VIEW;
+    // Each new role is the lowest.
+    let mut add = |name, permissions| log.by(&owner, role(name, permissions)).sequence;
+    let heads = add("Heads", manages);
+    let keepers = add("Keepers", manages);
+    let staff = add("Staff", Permissions::NONE);
+    let muted = add("Muted", Permissions::NONE);
+    let readers = add("Readers", VIEW);
+    let guests = add("Guests", Permissions::NONE);
+    let idle = add("Idle", Permissions::NONE);
+    log.by(&owner, set_roles(&kim, &[heads, staff]));
+    log.by(&owner, set_roles(&mallory, &[keepers, muted]));
+    log.by(&owner, set_roles(&bob, &[readers, muted]));
+    log.by(&owner, set_roles(&sara, &[staff]));
+    let allowed = |role, permissions: Permissions| {
+        PbChange::EditRole(pb::EditRole {
+            role,
+            permissions: Some(permissions.0),
+            ..Default::default()
+        })
+    };
+    let unseeing = Permissions::EVERYONE_DEFAULT.minus(VIEW);
+    log.by(&owner, allowed(EVERYONE, unseeing));
+
+    let none = Permissions::NONE;
+    let set = |log: &mut Log, to: Target, role, allow, deny| {
+        log.by(&owner, overwrite(to, Subject::Role(role), allow, deny));
+    };
+    let close = |log: &mut Log, to: Target| {
+        set(log, to, EVERYONE, none, VIEW);
+        set(log, to, staff, VIEW, none);
+    };
+    let closed = log.by(&owner, category("Staff")).sequence;
+    let vault = log.by(&owner, category("Vault")).sequence;
+    let open = log.by(&owner, category("Open")).sequence;
+    close(&mut log, Target::Category(closed));
+    close(&mut log, Target::Category(vault));
+    let room = log.by(&owner, channel("room", closed)).sequence;
+    let den = log.by(&owner, channel("den", 0)).sequence;
+    close(&mut log, Target::Channel(den));
+    // Closed to one role, whose holders would see it without.
+    let club = log.by(&owner, channel("club", 0)).sequence;
+    set(&mut log, Target::Channel(club), muted, none, VIEW);
+    let attic = log.by(&owner, channel("attic", 0)).sequence;
+    set(&mut log, Target::Channel(attic), keepers, none, VIEW);
+    for to in [club, attic] {
+        set(&mut log, Target::Channel(to), staff, VIEW, none);
+    }
+
+    let mut ways = Vec::new();
+    for subject in [
+        Subject::Member(mallory.id()),
+        Subject::Member(bob.id()),
+        Subject::Role(idle),
+        Subject::Role(EVERYONE),
+    ] {
+        for (to, held) in [
+            (Target::Channel(room), true),
+            (Target::Channel(den), true),
+            (Target::Category(closed), true),
+            (Target::Category(vault), false),
+        ] {
+            let lets_in = held && subject != Subject::Role(idle);
+            ways.push(("an overwrite", overwrite(to, subject, VIEW, none), lets_in));
+        }
+    }
+    let given = [
+        ("a role to oneself", &mallory, vec![keepers, muted, staff]),
+        ("a role to another", &bob, vec![readers, muted, staff]),
+        ("a role off oneself", &mallory, vec![keepers]),
+        ("a role off another", &bob, vec![readers]),
+    ];
+    for (way, who, roles) in given {
+        ways.push((way, set_roles(who, &roles), true));
+    }
+    let delete = PbChange::DeleteRole(pb::DeleteRole { role: muted });
+    let edit = |category, synced_with_category| {
+        PbChange::EditChannel(pb::EditChannel {
+            channel: room,
+            category,
+            synced_with_category,
+            ..Default::default()
+        })
+    };
+    ways.extend([
+        ("a role deleted", delete, true),
+        ("a role nobody holds may view", allowed(guests, VIEW), false),
+        (
+            "everyone may view",
+            allowed(EVERYONE, unseeing | VIEW),
+            true,
+        ),
+        ("into an open category", edit(Some(open), None), true),
+        ("out of its category", edit(Some(0), None), true),
+        ("following none", edit(None, Some(false)), true),
+    ]);
+    Hidden {
+        log,
+        owner,
+        kim,
+        mallory,
+        bob,
+        sara,
+        ways,
+        den,
+        idle,
+        staff,
+    }
+}
+
+#[test]
+fn who_cannot_see_a_channel_opens_it_to_nobody_though_older_logs_that_did_still_replay() {
+    let mut h = hidden_places();
+    let refused = Err(EntryError::OpensHiddenChannel);
+    let viewers = |c: &Community| -> Vec<_> {
+        let channels = c.channels.keys();
+        channels.map(|&id| (id, c.channel_viewers(id))).collect()
+    };
+    for (way, change, lets_in) in h.ways {
+        let signed = h.log.next(&h.mallory.key, change);
+        let c = &h.log.state;
+        assert_eq!(c.check_new(&signed), refused, "{way}");
+        assert_eq!(c.check_vouched(&signed, &h.mallory.id()), refused, "{way}");
+        // Seeing it without being able to do this isn't enough.
+        assert_eq!(c.check_vouched(&signed, &h.sara.id()), refused, "{way}");
+        assert_eq!(c.check_vouched(&signed, &h.kim.id()), Ok(()), "{way}");
+        assert_eq!(c.check_vouched(&signed, &h.owner.id()), Ok(()), "{way}");
+
+        let mut older = h.log.clone();
+        older.state.apply(&signed).unwrap();
+        older.entries.push(signed);
+        let replayed = Community::replay(&older.entries).unwrap();
+        assert_eq!(replayed.head_hash, older.state.head_hash);
+        assert_eq!(viewers(&replayed), viewers(&older.state));
+        assert_eq!(viewers(&replayed) != viewers(c), lets_in, "{way}");
+    }
+}
+
+#[test]
+fn who_sees_a_channel_still_manages_who_does() {
+    use pb::set_overwrite::Target;
+    let mut h = hidden_places();
+    for (way, change, _) in h.ways {
+        for author in [&h.kim, &h.owner] {
+            let signed = h.log.next(&author.key, change.clone());
+            assert_eq!(h.log.state.check_new(&signed), Ok(()), "{way}");
+            h.log.state.clone().apply(&signed).unwrap();
+        }
+    }
+    // Mallory makes a channel private and public again, as the app does it.
+    let (log, mallory) = (&mut h.log, &h.mallory);
+    let own = log.by(mallory, channel("own", 0)).sequence;
+    let everyone = Subject::Role(EVERYONE);
+    let none = Permissions::NONE;
+    for (subject, allow, deny) in [
+        (Subject::Member(mallory.id()), VIEW, none),
+        (everyone, none, VIEW),
+        (Subject::Member(h.bob.id()), VIEW, none),
+        (everyone, none, none),
+    ] {
+        let change = overwrite(Target::Channel(own), subject, allow, deny);
+        let signed = log.next(&mallory.key, change);
+        assert_eq!(log.state.check_new(&signed), Ok(()));
+        log.state.apply(&signed).unwrap();
+    }
+}
+
+#[test]
+fn a_channel_one_cannot_see_may_be_closed_further_and_its_readers_roles_changed() {
+    use pb::set_overwrite::Target;
+    let mut h = hidden_places();
+    let den = Target::Channel(h.den);
+    let none = Permissions::NONE;
+    let renamed = pb::EditRole {
+        role: h.staff,
+        name: Some("Crew".into()),
+        permissions: Some(none.0),
+        ..Default::default()
+    };
+    for change in [
+        overwrite(den, Subject::Role(h.staff), none, VIEW),
+        overwrite(den, Subject::Role(h.staff), none, none),
+        overwrite(den, Subject::Member(h.sara.id()), none, VIEW),
+        set_roles(&h.sara, &[]),
+        PbChange::EditRole(renamed),
+        PbChange::DeleteRole(pb::DeleteRole { role: h.staff }),
+        // One the member sees already by another.
+        set_roles(&h.sara, &[h.staff, h.idle]),
+    ] {
+        let signed = h.log.next(&h.mallory.key, change);
+        assert_eq!(h.log.state.check_new(&signed), Ok(()));
+    }
+}
+
+/// Raw fields put after an entry's own, as their bytes on the wire.
+fn with_fields(entry: &CommunityEntry, author: &SigningKey, fields: &[u8]) -> Signed {
+    let mut body = entry.encode_to_vec();
+    body.extend_from_slice(fields);
+    author.sign(Purpose::CommunityEntry, body)
+}
+
+fn field(number: u32, wire: WireType, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_key(number, wire, &mut out);
+    if wire == WireType::LengthDelimited {
+        encode_varint(value.len() as u64, &mut out);
+    }
+    out.extend_from_slice(value);
+    if wire == WireType::StartGroup {
+        encode_key(number, WireType::EndGroup, &mut out);
+    }
+    out
+}
+
+/// Releases from before a field skip whatever it holds.
+#[test]
+fn a_later_field_that_does_not_decode_counts_as_absent_in_replay_and_is_refused_when_made() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let named = PbChange::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    let settings = pb::SetCommunity {
+        retention_days: Some(7),
+        ..Default::default()
+    };
+    let nicknamed = open_entry(&log.next(&bob.key, named)).unwrap().0;
+    let set = PbChange::SetCommunity(settings.clone());
+    let set = open_entry(&log.next(&owner.key, set)).unwrap().0;
+    let within = |fields: &[u8]| field(11, WireType::LengthDelimited, fields);
+
+    let mut group = field(5, WireType::Varint, &[1]);
+    group.extend(field(6, WireType::StartGroup, &[]));
+    let mut cases: Vec<(&str, Signed, Signed)> = Vec::new();
+    let mut add = |what, entry: &CommunityEntry, author, bad: &dyn Fn(u32) -> Vec<u8>, number| {
+        let known = with_fields(entry, author, &bad(number));
+        let skipped = with_fields(entry, author, &bad(1000));
+        cases.push((what, known, skipped));
+    };
+    let own: [(&str, WireType, &[u8]); 6] = [
+        ("a number", WireType::Varint, &[7]),
+        ("8 bytes", WireType::SixtyFourBit, &[1; 8]),
+        ("4 bytes", WireType::ThirtyTwoBit, &[1; 4]),
+        ("a group", WireType::StartGroup, &group),
+        ("no message", WireType::LengthDelimited, &[0xff; 5]),
+        ("a wrong type inside", WireType::LengthDelimited, &[0x08, 1]),
+    ];
+    for (what, wire, value) in own {
+        add(what, &nicknamed, &bob.key, &|n| field(n, wire, value), 90);
+    }
+    let inner: [(&str, WireType, &[u8]); 3] = [
+        ("a timer of bytes", WireType::LengthDelimited, &[1, 2]),
+        ("a timer of 4 bytes", WireType::ThirtyTwoBit, &[1; 4]),
+        ("a timer that is a group", WireType::StartGroup, &group),
+    ];
+    for (what, wire, value) in inner {
+        let timer = |n| within(&field(n, wire, value));
+        add(what, &set, &owner.key, &timer, 24);
+    }
+    for (what, known, skipped) in cases {
+        let refused = Err(EntryError::Malformed);
+        assert_eq!(log.state.check_new(&known), refused, "{what}");
+        assert_eq!(log.state.check_new(&skipped), Ok(()), "{what}");
+        let mut states = [known, skipped].map(|entry| {
+            let mut entries = log.entries.clone();
+            entries.push(entry);
+            Community::replay(&entries).expect(what)
+        });
+        states[1].head_hash = states[0].head_hash;
+        let [read, before] = states;
+        assert_eq!(format!("{read:?}"), format!("{before:?}"), "{what}");
+        assert_eq!(read.head_sequence, log.state.head_sequence + 1);
+    }
+
+    // One field that decodes counts beside another that doesn't.
+    let mut keyed = set;
+    let held = NamesKeys::default();
+    keyed.names_key = Some(names::next_step(&owner.key, &log.state, &held).1);
+    let timer = within(&field(24, WireType::LengthDelimited, &[1]));
+    let entry = open_entry(&with_fields(&keyed, &owner.key, &timer))
+        .unwrap()
+        .0;
+    assert_eq!(entry, keyed);
+
+    // What no release can read stays refused by all.
+    let mut other_end = field(90, WireType::StartGroup, &[]);
+    other_end.truncate(2);
+    encode_key(91, WireType::EndGroup, &mut other_end);
+    let mut cut = field(90, WireType::LengthDelimited, &[1; 9]);
+    cut.pop();
+    for broken in [other_end, cut, vec![0xff; 3]] {
+        let entry = with_fields(&nicknamed, &bob.key, &broken);
+        let refused = log.state.clone().apply(&entry);
+        assert_eq!(refused.unwrap_err(), EntryError::Malformed);
+    }
+}
+
+/// Mallory manages channels and roles and can't see `plans`: whoever left
+/// keeps the overwrites that name them, and has them again on coming back.
+#[test]
+fn a_hidden_channel_is_not_opened_to_someone_who_left_and_may_come_back() {
+    use pb::set_overwrite::Target;
+    let [owner, mallory, bob] = std::array::from_fn(|_| Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mallory);
+    log.admit(&owner, &bob);
+    let manages = Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | VIEW;
+    let keepers = log.by(&owner, role("Keepers", manages)).sequence;
+    log.by(&owner, set_roles(&mallory, &[keepers]));
+    let none = Permissions::NONE;
+    let everyone = Subject::Role(EVERYONE);
+    let named = Subject::Member(bob.id());
+    let plans = log.by(&owner, channel("plans", 0)).sequence;
+    log.by(
+        &owner,
+        overwrite(Target::Channel(plans), everyone, none, VIEW),
+    );
+    // Kept from it by name, where everyone else will be let in.
+    let cellar = log.by(&owner, channel("cellar", 0)).sequence;
+    let to = Target::Channel(cellar);
+    log.by(
+        &owner,
+        overwrite(to, Subject::Member(mallory.id()), none, VIEW),
+    );
+    log.by(&owner, overwrite(to, named, none, VIEW));
+
+    let trap = log.by(&mallory, category("Trap")).sequence;
+    let to = Target::Category(trap);
+    log.by(
+        &mallory,
+        overwrite(to, Subject::Member(mallory.id()), VIEW, none),
+    );
+    log.by(&mallory, overwrite(to, named, VIEW, none));
+    log.by(&mallory, overwrite(to, everyone, none, VIEW));
+    log.by(
+        &mallory,
+        overwrite(to, Subject::Member(mallory.id()), none, none),
+    );
+    log.by(&bob, PbChange::Leave(pb::Leave {}));
+
+    let moved = |channel| {
+        PbChange::EditChannel(pb::EditChannel {
+            channel,
+            category: Some(trap),
+            synced_with_category: Some(true),
+            ..Default::default()
+        })
+    };
+    let back = join(&bob, &bob.id().to_vec());
+    let refused = Err(EntryError::OpensHiddenChannel);
+    for channel in [plans, cellar] {
+        let signed = log.next(&mallory.key, moved(channel));
+        assert_eq!(log.state.check_new(&signed), refused);
+        // What it would have come to.
+        let mut older = log.clone();
+        older.state.apply(&signed).unwrap();
+        older.by(&bob, back.clone());
+        let sees = older.state.channel_permissions(&bob.id(), channel, 0);
+        assert!(sees.contains(VIEW));
+    }
+    // Into one that names nobody gone it may still go.
+    let to = Target::Category(trap);
+    log.by(&bob, back);
+    log.by(&owner, overwrite(to, named, none, none));
+    log.by(&bob, PbChange::Leave(pb::Leave {}));
+    let signed = log.next(&mallory.key, moved(plans));
+    assert_eq!(log.state.check_new(&signed), Ok(()));
+}
+
+/// [`Community::check_hidden`] read out of the permissions of each person.
+fn opens_hidden(c: &Community, who: &PublicKey, change: &PbChange) -> bool {
+    let Ok(after) = c.with_change(who, change) else {
+        return false;
+    };
+    let views = |p: Permissions| p.contains(VIEW);
+    let place = |c: &Community, kind: u8, id: Id| match kind {
+        0 => c.channels.get(&id).map(|ch| c.overwrites_of(ch).clone()),
+        _ => c.categories.get(&id).map(|c| c.overwrites.clone()),
+    };
+    // Someone who came back holds no role.
+    let sees = |c: &Community, member: &PublicKey, overwrites: &BTreeMap<_, _>| {
+        let mut c = c.clone();
+        if !c.members.contains_key(member) {
+            let mut back = c.members[&c.owner].clone();
+            back.roles.clear();
+            c.members.insert(*member, back);
+        }
+        views(c.member_permissions(member, overwrites, c.head_time))
+    };
+    let ids = c.channels.keys().map(|id| (0, *id));
+    let places = ids.chain(c.categories.keys().map(|id| (1, *id)));
+    places.into_iter().any(|(kind, id)| {
+        let now = place(c, kind, id).unwrap();
+        let Some(then) = place(&after, kind, id) else {
+            return false;
+        };
+        if views(c.member_permissions(who, &now, c.head_time)) {
+            return false;
+        }
+        let named = now.keys().chain(then.keys()).filter_map(|s| match s {
+            Subject::Member(m) => Some(*m),
+            Subject::Role(_) => None,
+        });
+        let mut people: BTreeSet<PublicKey> = named.collect();
+        people.extend(c.members.keys());
+        people
+            .iter()
+            .any(|m| sees(&after, m, &then) && !sees(c, m, &now))
+            || after.roles.keys().any(|&role| {
+                views(after.lone_role_permissions(role, &then))
+                    && !views(c.lone_role_permissions(role, &now))
+            })
+    })
+}
+
+#[test]
+fn the_rule_on_hidden_channels_is_what_each_persons_permissions_say() {
+    use pb::set_overwrite::Target;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let people: Vec<Person> = (0..6).map(|_| Person::new()).collect();
+    let (mut judged, mut opened) = (0, 0);
+    for _ in 0..12 {
+        let mut log = Log::found(&people[0]);
+        for person in &people[1..] {
+            log.admit(&people[0], person);
+        }
+        let all = Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | VIEW;
+        let top = log.by(&people[0], role("Top", all)).sequence;
+        log.by(&people[0], set_roles(&people[1], &[top]));
+        let mut roles = vec![EVERYONE];
+        for _ in 0..3 {
+            roles.push(log.by(&people[0], role("r", Permissions::NONE)).sequence);
+        }
+        let categories = [0, 1].map(|_| log.by(&people[0], category("c")).sequence);
+        let mut channels = Vec::new();
+        for within in [0, categories[0], categories[1]] {
+            channels.push(log.by(&people[0], channel("ch", within)).sequence);
+        }
+        for step in 0..150 {
+            if step == 75 {
+                log.by(&people[5], PbChange::Leave(pb::Leave {}));
+            }
+            let bits = [
+                Permissions::NONE,
+                VIEW,
+                Permissions::SEND_MESSAGES,
+                Permissions::ADMINISTRATOR,
+            ];
+            let to = match below(5) {
+                n @ 0..3 => Target::Channel(channels[n]),
+                n => Target::Category(categories[n - 3]),
+            };
+            let change = match below(6) {
+                0..3 => {
+                    let subject = match below(2) {
+                        0 => Subject::Role(roles[below(roles.len())]),
+                        _ => Subject::Member(people[1 + below(5)].id()),
+                    };
+                    let (allow, deny) = [
+                        (VIEW, Permissions::NONE),
+                        (Permissions::NONE, VIEW),
+                        (Permissions::NONE, Permissions::NONE),
+                        (Permissions::SEND_MESSAGES, Permissions::NONE),
+                    ][below(4)];
+                    overwrite(to, subject, allow, deny)
+                }
+                3 => PbChange::EditRole(pb::EditRole {
+                    role: roles[below(roles.len())],
+                    permissions: Some(bits[below(4)].0),
+                    ..Default::default()
+                }),
+                4 => {
+                    let held: Vec<Id> = roles[1..]
+                        .iter()
+                        .filter(|_| below(2) == 0)
+                        .copied()
+                        .collect();
+                    set_roles(&people[2 + below(3)], &held)
+                }
+                _ => PbChange::EditChannel(pb::EditChannel {
+                    channel: channels[below(3)],
+                    category: Some([0, categories[0], categories[1]][below(3)]),
+                    synced_with_category: Some(below(2) == 0),
+                    ..Default::default()
+                }),
+            };
+            let author = &people[1];
+            let checked = log.state.check_hidden(&author.id(), &author.id(), &change);
+            let opens = opens_hidden(&log.state, &author.id(), &change);
+            assert_eq!(checked.is_err(), opens, "{change:?}");
+            judged += 1;
+            opened += usize::from(opens);
+            let by = [&people[0], author][below(2)];
+            let signed = log.next(&by.key, change);
+            let mut next = log.state.clone();
+            if next.apply(&signed).is_ok() {
+                log.state = next;
+                log.entries.push(signed);
+            }
+        }
+    }
+    assert!(opened > 50 && judged - opened > 500, "{opened} of {judged}");
+}
+
+/// The most a check may take where a change moves what 10,000 members see
+/// of 480 channels its author doesn't.
+#[test]
+#[ignore = "a measurement: run it with --release --nocapture"]
+fn measure_hidden_channels_with_10_000_members() {
+    use pb::set_overwrite::Target;
+    let (owner, mallory) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &mallory);
+    let manages = Permissions::MANAGE_CHANNELS | Permissions::MANAGE_ROLES | VIEW;
+    let keepers = log.by(&owner, role("Keepers", manages)).sequence;
+    log.by(&owner, set_roles(&mallory, &[keepers]));
+    let roles: Vec<Id> = (0..40)
+        .map(|n| log.by(&owner, role(&format!("r{n}"), VIEW)).sequence)
+        .collect();
+    let mut state = log.state;
+    let like = state.members[&mallory.id()].clone();
+    for n in 0..10_000usize {
+        let mut member = like.clone();
+        member.roles = roles
+            .iter()
+            .enumerate()
+            .filter(|(r, _)| (n * 7919 + 13) >> (r % 13) & 1 == 1 && (n + r) % 3 != 0)
+            .map(|(_, role)| *role)
+            .collect();
+        state
+            .members
+            .insert(SigningKey::generate().public(), member);
+    }
+    let sets: BTreeSet<_> = state.members.values().map(|m| m.roles.clone()).collect();
+    let keys: Vec<PublicKey> = state.members.keys().copied().collect();
+    let mut sequence = state.head_sequence;
+    let mut make = |state: &mut Community, change| {
+        sequence += 1;
+        let by = Context {
+            author: owner.id(),
+            sequence,
+            time: state.head_time,
+        };
+        state.change(&by, change).unwrap();
+        sequence
+    };
+    let none = Permissions::NONE;
+    let mut first = 0;
+    for n in 0..480 {
+        let id = make(&mut state, channel(&format!("c{n}"), 0));
+        first = if first == 0 { id } else { first };
+        let to = Target::Channel(id);
+        make(
+            &mut state,
+            overwrite(to, Subject::Role(EVERYONE), none, VIEW),
+        );
+        make(
+            &mut state,
+            overwrite(to, Subject::Role(keepers), none, VIEW),
+        );
+        for r in 0..6 {
+            let subject = Subject::Role(roles[(n + r * 7) % roles.len()]);
+            let (allow, deny) = if r % 2 == 0 {
+                (VIEW, none)
+            } else {
+                (none, VIEW)
+            };
+            make(&mut state, overwrite(to, subject, allow, deny));
+        }
+        for m in 0..20 {
+            let named = Subject::Member(keys[(n * 211 + m * 31) % keys.len()]);
+            if named != Subject::Member(mallory.id()) {
+                make(&mut state, overwrite(to, named, VIEW, none));
+            }
+        }
+    }
+    println!(
+        "{} members, {} sets of roles, {} channels",
+        state.members.len(),
+        sets.len(),
+        state.channels.len()
+    );
+    let allowed = |role, p: Permissions| {
+        PbChange::EditRole(pb::EditRole {
+            role,
+            permissions: Some(p.0),
+            ..Default::default()
+        })
+    };
+    let everyone = state.roles[&EVERYONE].permissions;
+    let bob = keys
+        .iter()
+        .find(|k| **k != mallory.id() && **k != owner.id());
+    let given = PbChange::SetMemberRoles(pb::SetMemberRoles {
+        member: bob.unwrap().to_vec(),
+        roles: roles[..5].to_vec(),
+    });
+    let view = Subject::Role(EVERYONE);
+    for (what, change) in [
+        (
+            "@everyone loses View",
+            allowed(EVERYONE, everyone.minus(VIEW)),
+        ),
+        (
+            "@everyone gets another right",
+            allowed(EVERYONE, everyone | Permissions::MANAGE_ROLES),
+        ),
+        ("a role loses View", allowed(roles[3], none)),
+        (
+            "a role deleted",
+            PbChange::DeleteRole(pb::DeleteRole { role: roles[3] }),
+        ),
+        ("a member's roles", given),
+        (
+            "an overwrite",
+            overwrite(Target::Channel(first), view, none, none),
+        ),
+    ] {
+        let who = mallory.id();
+        let mut slowest = std::time::Duration::ZERO;
+        let mut result = Ok(());
+        for _ in 0..10 {
+            let begun = std::time::Instant::now();
+            result = state.check_standing(&who, &who, Some(&change));
+            slowest = slowest.max(begun.elapsed());
+        }
+        println!("{what}: {slowest:?} at most, {result:?}");
+    }
 }

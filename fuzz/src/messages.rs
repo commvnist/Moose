@@ -237,6 +237,7 @@ fn opened(who: &Person, kind: pb::content::Kind) -> Opened {
         body_id: [0; 32],
         nonce: vec![0; 16],
         names_key: None,
+        newest_names_key: None,
         profile: vec![],
         token_key: None,
     }

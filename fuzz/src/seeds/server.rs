@@ -22,6 +22,7 @@ pub fn peer() -> Seeds {
             reason: pb::MoveReason::Failover as i32,
             ..Default::default()
         })),
+        ..Default::default()
     };
     vec![
         (

@@ -111,6 +111,9 @@ message PeerMessage {
   // tag it holds, and takes the hub's word for none.
   repeated Deletion deletes = 61;
   bytes deleted_hash = 62;  // as StoredMessage.deleted_hash, `envelope` empty
+  // As SendMessage.disappears_after: the copy deletes it that long after
+  // server_time too.
+  uint32 disappears_after = 70;
 }
 
 // GET /v1/peer/spaces/{space}/message-ids?after={id}: the ids of the

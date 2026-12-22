@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 use crate::address::Host;
 use crate::identity::{self, IdentityError, KnownIdentity, RecoveryKey};
 use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
+use crate::names::{self, KeyId};
 use crate::permissions::{self, Evaluation, Overwrite, Permissions};
 
 pub type Hash = [u8; 32];
@@ -88,6 +89,8 @@ pub enum EntryError {
     NotPermitted,
     #[error("this would change who can see the channel, which needs the Manage Roles permission")]
     OpensChannel,
+    #[error("this would let people into a channel you can't see")]
+    OpensHiddenChannel,
     #[error("the author's highest role is not above the target")]
     Hierarchy,
     #[error("no such {0}")]
@@ -284,6 +287,18 @@ pub struct Applied {
     pub effect: Effect,
 }
 
+/// A names key named after the log's first ([`pb::NamesKeyStep`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamesStep {
+    pub id: KeyId,
+    /// Older keys by their ids, each sealed under this one.
+    pub older: Vec<(KeyId, Vec<u8>)>,
+    /// The entry's own time.
+    pub at: u64,
+    /// How many steps came before it here.
+    pub order: usize,
+}
+
 /// The state a community's log replays to.
 #[derive(Clone, Debug)]
 pub struct Community {
@@ -294,9 +309,22 @@ pub struct Community {
     pub head_time: u64,
     pub name: String,
     pub sealed_name: Vec<u8>,
-    /// The id of the key that seals this log's names (crate::names), once
-    /// an entry names one; it never changes after.
-    pub names_key_id: Option<[u8; 16]>,
+    /// The id of the first key that sealed this log's names (crate::names),
+    /// once an entry names one; it never changes after.
+    pub names_key_id: Option<KeyId>,
+    /// The id of the key that seals the names written from here on:
+    /// `names_key_id` until a step names a newer one.
+    pub names_key_newest: Option<KeyId>,
+    /// The keys named after the first, by their check. No permission and no
+    /// entry's validity hangs on them, so a release that skips them agrees
+    /// on everything else.
+    pub names_steps: BTreeMap<names::Check, NamesStep>,
+    /// The ids of all of them, the first key's too, in the order they were
+    /// named.
+    pub names_ids: Vec<KeyId>,
+    /// Someone who may hold the newest key is gone since it was named: the
+    /// next name takes a new one.
+    pub names_key_due: bool,
     pub icon: Vec<u8>,
     pub join_policy: JoinPolicy,
     pub retention_days: u32,
@@ -498,8 +526,7 @@ pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryE
     if signed.body.len() > MAX_ENTRY_BYTES {
         return Err(EntryError::TooLarge);
     }
-    let entry =
-        CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
+    let entry = decode_entry(&signed.body).ok_or(EntryError::Malformed)?;
     let author = key(&entry.author)?;
     author
         .verify(Purpose::CommunityEntry, signed)
@@ -510,6 +537,13 @@ pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryE
     Ok((entry, author))
 }
 
+/// The entry `body` holds. A field that releases before it skip and that
+/// doesn't decode counts as absent, as it does for them, so that every
+/// release replays the log alike.
+pub fn decode_entry(body: &[u8]) -> Option<CommunityEntry> {
+    later_fields::decode(body)
+}
+
 /// Builds and signs an entry.
 pub fn sign_entry(
     author: &SigningKey,
@@ -518,12 +552,25 @@ pub fn sign_entry(
     created_at: u64,
     change: PbChange,
 ) -> Signed {
+    sign_naming_entry(author, sequence, previous_hash, created_at, change, None)
+}
+
+/// As [`sign_entry`], naming a new names key where there is one.
+pub fn sign_naming_entry(
+    author: &SigningKey,
+    sequence: u64,
+    previous_hash: Option<Hash>,
+    created_at: u64,
+    change: PbChange,
+    names_key: Option<pb::NamesKeyStep>,
+) -> Signed {
     let entry = CommunityEntry {
         sequence,
         previous_hash: previous_hash.map(|h| h.to_vec()).unwrap_or_default(),
         author: author.public().to_vec(),
         created_at,
         change: Some(change),
+        names_key,
     };
     author.sign(Purpose::CommunityEntry, entry.encode_to_vec())
 }
@@ -598,6 +645,12 @@ impl Community {
             name: found.name,
             sealed_name: found.sealed_name,
             names_key_id: found.names_key_id.as_slice().try_into().ok(),
+            names_key_newest: found.names_key_id.as_slice().try_into().ok(),
+            names_steps: BTreeMap::new(),
+            names_ids: KeyId::try_from(found.names_key_id.as_slice())
+                .into_iter()
+                .collect(),
+            names_key_due: false,
             icon: Vec::new(),
             join_policy: JoinPolicy::InviteOnly,
             retention_days: 0,
@@ -678,10 +731,18 @@ impl Community {
         };
         let revoked_before = self.revoked_by(&change);
         let narrows = narrows_rights(&change);
+        let was_member = self.is_member(&author);
         let effect = self.change(&context, change)?;
-        if narrows || revoked_before.is_some_and(|(who, before)| self.revoked_count(&who) > before)
-        {
+        let device_removed =
+            revoked_before.is_some_and(|(who, before)| self.revoked_count(&who) > before);
+        if narrows || device_removed {
             self.rights = entry.sequence;
+        }
+        self.names_key_due |= device_removed;
+        if let Some(step) = &entry.names_key
+            && was_member
+        {
+            self.take_step(&author, step, entry.created_at);
         }
         let hash = entry_hash(signed);
         self.head_sequence = entry.sequence;
@@ -694,6 +755,49 @@ impl Community {
             created_at: entry.created_at,
             effect,
         })
+    }
+
+    /// The id of the names key whose check is `check`, if this log names it.
+    pub fn names_key(&self, check: &names::Check) -> Option<KeyId> {
+        let first = self.names_key_id.filter(|id| names::check_of(id) == *check);
+        first.or_else(|| self.names_steps.get(check).map(|s| s.id))
+    }
+
+    /// Takes the names key an entry by `author`, a member before it, names,
+    /// judged on what its change left: whoever a kick or ban removes is gone
+    /// already. One that breaks a rule is passed over, since the entry stands
+    /// for releases that know no steps. Returns whether it counts.
+    fn take_step(&mut self, author: &PublicKey, step: &pb::NamesKeyStep, at: u64) -> bool {
+        let older = step.older.iter().map(|o| {
+            let id = KeyId::try_from(o.key_id.as_slice()).ok()?;
+            Some((id, o.sealed.clone()))
+        });
+        let older: Option<Vec<_>> = older.collect();
+        let (Ok(id), Some(older)) = (KeyId::try_from(step.key_id.as_slice()), older) else {
+            return false;
+        };
+        let counts = self.is_member(author)
+            && self.names_key_id.is_some()
+            && self.names_key(&names::check_of(&id)).is_none()
+            && older.len() <= names::MAX_OLDER;
+        if counts {
+            self.keep_step(id, older, at);
+            self.names_key_newest = Some(id);
+            self.names_key_due = false;
+        }
+        counts
+    }
+
+    fn keep_step(&mut self, id: KeyId, older: Vec<(KeyId, Vec<u8>)>, at: u64) {
+        let order = self.names_steps.len();
+        let step = NamesStep {
+            id,
+            older,
+            at,
+            order,
+        };
+        self.names_steps.insert(names::check_of(&id), step);
+        self.names_ids.push(id);
     }
 
     /// For an `UpdateIdentity`, its subject and how many devices the log
@@ -849,7 +953,19 @@ impl Community {
                 granted
             };
         }
-        let overwrites = self.overwrites_of(c);
+        self.member_permissions(member, self.overwrites_of(c), now)
+    }
+
+    /// A person's permissions wherever `overwrites` apply, at time `now`.
+    fn member_permissions(
+        &self,
+        member: &PublicKey,
+        overwrites: &BTreeMap<Subject, Overwrite>,
+        now: u64,
+    ) -> Permissions {
+        let Some(m) = self.members.get(member) else {
+            return Permissions::NONE;
+        };
         let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
         permissions::in_channel(&Evaluation {
             is_owner: self.acts_as_owner(member),
@@ -871,10 +987,20 @@ impl Community {
     /// What a member holding `role` and no other could do in one channel,
     /// with nothing set for them alone.
     pub fn role_permissions(&self, role: Id, channel: Id) -> Permissions {
-        let (Some(r), Some(c)) = (self.roles.get(&role), self.channels.get(&channel)) else {
+        self.channels.get(&channel).map_or(Permissions::NONE, |c| {
+            self.lone_role_permissions(role, self.overwrites_of(c))
+        })
+    }
+
+    /// The same wherever `overwrites` apply.
+    fn lone_role_permissions(
+        &self,
+        role: Id,
+        overwrites: &BTreeMap<Subject, Overwrite>,
+    ) -> Permissions {
+        let Some(r) = self.roles.get(&role) else {
             return Permissions::NONE;
         };
-        let overwrites = self.overwrites_of(c);
         let get = |id| overwrites.get(&Subject::Role(id)).copied();
         let held = role != EVERYONE;
         permissions::in_channel(&Evaluation {
@@ -929,8 +1055,35 @@ impl Community {
     /// them, as releases that predate the field do, and takes a
     /// conversation's other settings, as every release does, so every
     /// version agrees on which entries stand, whichever version stored
-    /// them. Everything else about the entry is [`Community::apply`]'s.
+    /// them. A names key that breaks its rules is refused here alone for the
+    /// same reason. Everything else about the entry is [`Community::apply`]'s.
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
+        // Every field, those too that replay would pass over.
+        CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
+        self.check_settings(signed)?;
+        self.check_step(signed)
+    }
+
+    /// Refuses a new entry whose names key replay would pass over.
+    fn check_step(&self, signed: &Signed) -> Result<(), EntryError> {
+        let (entry, author) = open_entry(signed)?;
+        let (Some(step), Some(change)) = (&entry.names_key, &entry.change) else {
+            return Ok(());
+        };
+        let counts = self.is_member(&author)
+            && self
+                .with_change(&author, change)?
+                .take_step(&author, step, entry.created_at);
+        if counts {
+            Ok(())
+        } else {
+            Err(EntryError::Invalid(
+                "a new names key comes from a member who stays one, with four older ones at most",
+            ))
+        }
+    }
+
+    fn check_settings(&self, signed: &Signed) -> Result<(), EntryError> {
         let (entry, author) = open_entry(signed)?;
         match &entry.change {
             Some(PbChange::SetCommunity(c)) => {
@@ -1004,7 +1157,7 @@ impl Community {
             _ => {}
         }
         self.check_timeout(&author, entry.created_at, entry.change.as_ref())?;
-        self.check_standing(&author, entry.change.as_ref())
+        self.check_standing(&author, &author, entry.change.as_ref())
     }
 
     /// Whether `member` is timed out at `time`; nobody holds the owner back.
@@ -1094,7 +1247,7 @@ impl Community {
                     && self.require_above(voucher, &author).is_ok();
                 if lifts { Ok(()) } else { Err(e) }
             })?;
-        self.check_standing(&author, change).or_else(|e| {
+        self.check_standing(&author, &author, change).or_else(|e| {
             if *voucher == author {
                 return Err(e);
             }
@@ -1104,7 +1257,14 @@ impl Community {
             if matches!(change, Some(PbChange::RotateIdentity(_))) && self.acts_as_owner(voucher) {
                 return Ok(());
             }
-            self.check_standing(voucher, change)
+            // Seeing the channel isn't enough to let others in: whoever
+            // vouches for that could have done it.
+            if e == EntryError::OpensHiddenChannel
+                && change.is_none_or(|c| self.with_change(voucher, c).is_err())
+            {
+                return Err(e);
+            }
+            self.check_standing(voucher, &author, change)
         })
     }
 
@@ -1113,17 +1273,17 @@ impl Community {
     /// bind entries made now; one passed on was taken by its rules when
     /// made, and replay skips what breaks them. Replay takes a
     /// conversation's settings, though, and an author may vouch for a
-    /// backdated entry of their own, so there [`Community::check_new`]
-    /// applies too.
+    /// backdated entry of their own, so there the rules of
+    /// [`Community::check_new`] on settings apply too.
     pub fn check_relayed(&self, signed: &Signed, voucher: &PublicKey) -> Result<(), EntryError> {
         if self.is_conversation() {
-            self.check_new(signed)?;
+            self.check_settings(signed)?;
         }
         self.check_vouched(signed, voucher)
     }
 
-    /// Whether `who` may let people in as `change` does, by rules the
-    /// replay doesn't know. They bind an entry where it is made (by the
+    /// Whether `who` may let people in as `author`'s `change` does (their
+    /// own, or one `who` vouches for), by rules the replay doesn't know. They bind an entry where it is made (by the
     /// server taking it, and the app before signing it): an app or server
     /// from before a rule replays entries that break it, so refusing one
     /// in the replay would part it from those that hold it.
@@ -1136,7 +1296,14 @@ impl Community {
     /// categories, or setting it to follow its category, changes who can see it
     /// as setting its overwrites does, and needs the same: Manage Roles, a
     /// place above each role and member it touches, and what it changes held.
-    fn check_standing(&self, who: &PublicKey, change: Option<&PbChange>) -> Result<(), EntryError> {
+    /// Whatever changes who can see a channel lets nobody new into one that
+    /// `who` can't see.
+    fn check_standing(
+        &self,
+        who: &PublicKey,
+        author: &PublicKey,
+        change: Option<&PbChange>,
+    ) -> Result<(), EntryError> {
         match change {
             Some(PbChange::RotateIdentity(c)) => {
                 let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
@@ -1190,7 +1357,7 @@ impl Community {
                 }
                 Ok(())
             }
-            Some(PbChange::EditChannel(c)) => {
+            Some(change @ PbChange::EditChannel(c)) => {
                 let Some(channel) = self.channels.get(&c.channel) else {
                     return Ok(());
                 };
@@ -1222,10 +1389,28 @@ impl Community {
                         Subject::Member(member) => self.require_above(who, member)?,
                     }
                 }
-                Ok(())
+                self.check_hidden(who, author, change)
             }
+            Some(
+                change @ (PbChange::SetOverwrite(_)
+                | PbChange::SetMemberRoles(_)
+                | PbChange::EditRole(_)
+                | PbChange::DeleteRole(_)),
+            ) => self.check_hidden(who, author, change),
             _ => Ok(()),
         }
+    }
+
+    /// This state after `change` by `author`, made next.
+    fn with_change(&self, author: &PublicKey, change: &PbChange) -> Result<Self, EntryError> {
+        let mut after = self.clone();
+        let context = Context {
+            author: *author,
+            sequence: self.head_sequence + 1,
+            time: self.head_time,
+        };
+        after.change(&context, change.clone())?;
+        Ok(after)
     }
 
     /// Whether whoever made `invite` is banned from this community: it
@@ -1430,6 +1615,10 @@ impl Community {
                 }
                 if self.names_key_id.is_none() {
                     self.names_key_id = c.names_key_id.and_then(|id| id.as_slice().try_into().ok());
+                    self.names_key_newest = self.names_key_id;
+                    self.names_ids.extend(self.names_key_id);
+                    // Nobody gone was ever given it.
+                    self.names_key_due &= self.names_key_id.is_none();
                 }
                 if let Some(icon) = c.icon {
                     self.icon = icon;
@@ -1879,6 +2068,8 @@ impl Community {
                     self.require(&author, Permissions::MANAGE_SERVER)?;
                 }
                 self.invites.get_mut(&hash).expect("checked").revoked = true;
+                // Its link may hold the names key.
+                self.names_key_due = true;
                 Ok(Effect::None)
             }
             PbChange::Join(c) => {
@@ -2010,6 +2201,8 @@ impl Community {
                     return Err(EntryError::Hierarchy);
                 }
                 let effect = self.drop_member(member, true, cx.time);
+                // They may have been given the names key without joining.
+                self.names_key_due = true;
                 self.bans.insert(member, c.reason);
                 if c.sealed_reason.is_empty() {
                     self.sealed_ban_reasons.remove(&member);
@@ -2432,6 +2625,7 @@ impl Community {
             narrowed.narrow(&before, &lost, time);
         }
         narrowed.lost = Some(Box::new(lost));
+        narrowed.names_key_due = true;
         *self = narrowed;
         Ok(())
     }
@@ -2468,6 +2662,12 @@ impl Community {
     /// is never taken, and a member or role this branch no longer has is
     /// left alone.
     fn narrow(&mut self, before: &Community, after: &Community, time: u64) {
+        // Names keys named there seal the ban reasons taken from there.
+        for (check, step) in &after.names_steps {
+            if !before.names_steps.contains_key(check) && self.names_key(check).is_none() {
+                self.keep_step(step.id, step.older.clone(), step.at);
+            }
+        }
         // An order used there serves for no offer here.
         self.offer_changed = self.offer_changed.max(after.offer_changed);
         // An offer taken back there, or that ended there, ends here too; one
@@ -2566,6 +2766,7 @@ impl Community {
     /// Takes `who` out of the members at `time`, noting what outlasts it.
     fn remove_member(&mut self, who: &PublicKey, time: u64) -> Option<Member> {
         let member = self.members.remove(who)?;
+        self.names_key_due = true;
         if self.offered_to == Some(*who) {
             self.offered_to = None;
         }
@@ -2686,6 +2887,7 @@ impl Community {
             m.roles.clear();
             m.identity = known;
             self.offered_to = None;
+            self.names_key_due = true;
         } else {
             self.remove_member(&member, cx.time);
         }
@@ -3234,6 +3436,8 @@ pub struct ReplayBenchmark {
     pub restored_ms: f64,
 }
 
+mod hidden;
+mod later_fields;
 mod lengths;
 pub use lengths::check_lengths;
 

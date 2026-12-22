@@ -126,6 +126,7 @@ pub fn messages() -> Seeds {
         content: Some(text("hello")),
         gossip: Some(newest),
         names_key: vec![5; 32],
+        newest_names_key: vec![7; 32],
         profile: pb::MemberProfile {
             identity_document: Some(people()[1].signed_document(1)),
             binding: None,

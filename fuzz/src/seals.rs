@@ -1,19 +1,22 @@
 //! What is sealed under a key or to one: names, profiles, a vault and its
 //! wrappings, a device lock, a link between devices, files.
 
+use std::sync::OnceLock;
+
 use moose_core::account::VaultKey;
 use moose_core::keys::Purpose;
-use moose_core::names::{self, Field};
+use moose_core::names::{self, Field, KeyId, NamesKey, NamesKeys};
 use moose_core::{attachment, device_lock, link, member};
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 
+use crate::log::{COMMUNITY, start};
 use crate::people::{self, people};
 use crate::records::Records;
 use crate::sealing::{boxed, public, with_nonce};
 
 const KEY: [u8; 32] = [21; 32];
-const FIELDS: [Field; 9] = [
+const FIELDS: [Field; 10] = [
     Field::CommunityName,
     Field::CategoryName,
     Field::ChannelName,
@@ -23,6 +26,7 @@ const FIELDS: [Field; 9] = [
     Field::BanReason,
     Field::Reason,
     Field::Profile,
+    Field::OlderKey,
 ];
 
 /// What a record is the content of.
@@ -56,6 +60,7 @@ pub fn sealed(data: &[u8]) {
             assert!(!open(&sealed), "a changed seal opened");
         }
     };
+    let keys = names_keys();
     let recovery = &people()[0].recovery;
     let recovery_key: [u8; 32] = recovery
         .public()
@@ -69,10 +74,10 @@ pub fn sealed(data: &[u8]) {
                 let field = FIELDS[choice % FIELDS.len()];
                 let own = names::seal(&KEY, field, bytes);
                 assert_eq!(names::open(&KEY, field, &own).as_deref(), Some(bytes));
-                try_both(name(field, bytes), &|s| {
+                try_both(name(&KEY, field, bytes), &|s| {
                     let _ = names::open_text(&KEY, field, s);
-                    let _ = names::show(Some(&KEY), field, "", s);
-                    let _ = names::open_nickname(Some(&KEY), "", s);
+                    let _ = names::show(keys, field, "", s);
+                    let _ = names::open_nickname(keys, "", s);
                     names::open(&KEY, field, s).is_some()
                 });
             }
@@ -146,7 +151,7 @@ pub fn sealed(data: &[u8]) {
 }
 
 /// A name's seal around `plain` as it is, its length and padding included.
-fn name(field: Field, plain: &[u8]) -> Vec<u8> {
+pub fn name(key: &NamesKey, field: Field, plain: &[u8]) -> Vec<u8> {
     let label: &[u8] = match field {
         Field::CommunityName => b"moose.v1 name community",
         Field::CategoryName => b"moose.v1 name category",
@@ -157,10 +162,30 @@ fn name(field: Field, plain: &[u8]) -> Vec<u8> {
         Field::BanReason => b"moose.v1 name ban-reason",
         Field::Reason => b"moose.v1 name reason",
         Field::Profile => b"moose.v1 name profile",
+        Field::OlderKey => b"moose.v1 name older-key",
     };
     // A seal starts with what names its key.
-    let named = &names::key_id([0; 8], &KEY)[8..];
-    [named, &with_nonce(&KEY, label, plain)].concat()
+    let named = names::check(key);
+    [&named[..], &with_nonce(key, label, plain)].concat()
+}
+
+/// The names key an input means by `n`, and its id.
+pub fn names_key(n: u8) -> (NamesKey, KeyId) {
+    let key = [30 + n % NAMES_KEYS; 32];
+    (key, names::key_id([0; 8], &key))
+}
+
+/// How many of them there are.
+pub const NAMES_KEYS: u8 = 8;
+
+/// [`KEY`], held in a community that names it.
+fn names_keys() -> &'static NamesKeys {
+    static KEYS: OnceLock<NamesKeys> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut state = start(COMMUNITY).state.clone();
+        state.names_key_id = Some(names::key_id([0; 8], &KEY));
+        NamesKeys::of(&state, [KEY])
+    })
 }
 
 fn profile(bytes: &[u8]) {

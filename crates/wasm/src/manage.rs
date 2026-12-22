@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use moose_core::community::{Community, Subject, invite_named};
+use moose_core::community::{Community, Subject, decode_entry, invite_named};
 use moose_core::identity::RecoveryKey;
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
 use moose_proto::Message as _;
-use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
+use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 use serde_json::{Value, json};
 use wasm_bindgen::JsError;
 
@@ -461,7 +461,7 @@ pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Va
     let mut made = HashMap::new();
     let mut joined: HashMap<_, Vec<Value>> = HashMap::new();
     for signed in log {
-        let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
+        let Some(entry) = decode_entry(&signed.body) else {
             continue;
         };
         match &entry.change {
@@ -596,14 +596,9 @@ pub fn keys_of(
 ) -> Vec<PublicKey> {
     let changes: Vec<_> = log
         .iter()
-        .filter_map(|signed| {
-            match CommunityEntry::decode(signed.body.as_slice())
-                .ok()?
-                .change?
-            {
-                Change::RotateIdentity(change) => key_change(&change, disputed),
-                _ => None,
-            }
+        .filter_map(|signed| match decode_entry(&signed.body)?.change? {
+            Change::RotateIdentity(change) => key_change(&change, disputed),
+            _ => None,
         })
         .collect();
     let now = changes.iter().fold(
@@ -639,7 +634,7 @@ pub type Names = HashMap<Vec<u8>, Named>;
 /// verified as it was applied, so entries are only decoded here.
 pub fn add_names(names: &mut Names, entries: &[Signed]) {
     for signed in entries {
-        let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
+        let Some(entry) = decode_entry(&signed.body) else {
             continue;
         };
         let (document, card) = match entry.change {
@@ -689,7 +684,7 @@ pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
         .rev()
         .take(AUDIT_ENTRIES)
         .filter_map(|signed| {
-            let entry = CommunityEntry::decode(signed.body.as_slice()).ok()?;
+            let entry = decode_entry(&signed.body)?;
             let author = PublicKey::from_bytes(&entry.author).ok()?;
             let (kind, target): (&str, Option<Vec<u8>>) = match entry.change.as_ref()? {
                 Change::AddBot(c) => ("added the bot", bot_of_card(c.card.as_ref())),
@@ -752,6 +747,7 @@ pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moose_proto::v1::CommunityEntry;
 
     fn key() -> PublicKey {
         moose_core::keys::SigningKey::generate().public()
@@ -849,7 +845,7 @@ mod tests {
             kind: None,
             limit: 10,
         };
-        let page = crate::audit::read(&log, &BTreeMap::new(), None, &query);
+        let page = crate::audit::read(&log, &BTreeMap::new(), &Default::default(), &query);
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.last().unwrap()["removed"], json!(hex(&third)));
     }
@@ -897,7 +893,7 @@ mod tests {
             kind: None,
             limit: 10,
         };
-        let page = crate::audit::read(&log, &disputed, None, &query);
+        let page = crate::audit::read(&log, &disputed, &Default::default(), &query);
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.last().unwrap()["removed"], json!(hex(&attacker)));
         // The member had no roles, so emptying them takes none away.

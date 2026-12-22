@@ -7,13 +7,12 @@
 //! entries are only decoded here.
 
 use crate::manage::{bot_of_card, key_change};
-use moose_core::community::{EVERYONE, invite_named};
+use moose_core::community::{EVERYONE, decode_entry, invite_named};
 use moose_core::keys::PublicKey;
-use moose_core::names::{Field, NamesKey, show};
+use moose_core::names::{Field, NamesKeys, show};
 use moose_core::permissions::Permissions;
-use moose_proto::Message as _;
 use moose_proto::v1::community_entry::Change;
-use moose_proto::v1::{self as pb, CommunityEntry, Signed, set_overwrite};
+use moose_proto::v1::{self as pb, Signed, set_overwrite};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -150,14 +149,14 @@ fn hex(bytes: &[u8]) -> String {
 pub fn read(
     log: &[Signed],
     disputed: &BTreeMap<PublicKey, u64>,
-    key: Option<&NamesKey>,
+    keys: &NamesKeys,
     query: &Query,
 ) -> Value {
     let mut then = Then::default();
     let mut found: VecDeque<Value> = VecDeque::new();
     let mut more = false;
     for signed in log {
-        let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
+        let Some(entry) = decode_entry(&signed.body) else {
             continue;
         };
         let Some(change) = entry.change else { continue };
@@ -182,7 +181,7 @@ pub fn read(
         };
         let line = describe(
             &mut then,
-            key,
+            keys,
             &entry.author,
             entry.sequence,
             entry.created_at,
@@ -229,13 +228,13 @@ pub fn read(
 #[allow(clippy::too_many_lines)] // one arm for each kind of entry
 fn describe(
     then: &mut Then,
-    key: Option<&NamesKey>,
+    keys: &NamesKeys,
     author: &[u8],
     sequence: u64,
     time: u64,
     change: Change,
 ) -> Line {
-    let text = |field, plain: &str, sealed: &[u8]| show(key, field, plain, sealed);
+    let text = |field, plain: &str, sealed: &[u8]| show(keys, field, plain, sealed);
     match change {
         Change::Found(_) => line("community", vec![say("made the community")]),
         Change::SetCommunity(c) => {
@@ -737,6 +736,8 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moose_proto::Message as _;
+    use moose_proto::v1::CommunityEntry;
 
     const ANA: [u8; 32] = [1; 32];
     const BEN: [u8; 32] = [2; 32];
@@ -757,7 +758,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let read = read(&log, &BTreeMap::new(), None, query);
+        let read = read(&log, &BTreeMap::new(), &NamesKeys::default(), query);
         let entries = read["entries"].as_array().unwrap().iter();
         entries
             .map(|e| {

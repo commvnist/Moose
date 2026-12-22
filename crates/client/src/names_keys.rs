@@ -1,0 +1,456 @@
+//! Tests of names keys named after the log's first: when an engine names
+//! one, whom it tells and what it waits for.
+
+use moose_core::community::{invite_code_hash, open_entry, sign_naming_entry};
+use moose_core::encryption::Head;
+
+use super::*;
+use crate::tests::engine;
+
+const T0: u64 = 1_750_000_000;
+
+/// A community founded by `owner`, whose names are sealed, read by the
+/// engine `e` of `owner` itself or of a member.
+struct Read {
+    e: Engine,
+    owner: SigningKey,
+    first: NamesKey,
+    channel: Id,
+}
+
+impl Read {
+    fn owned() -> Self {
+        let e = engine();
+        let owner = SigningKey::from_seed(&e.keys.identity.to_seed());
+        Self::of(e, owner)
+    }
+
+    fn joined() -> Self {
+        let mut read = Self::of(engine(), SigningKey::generate());
+        let me = SigningKey::from_seed(&read.e.keys.identity.to_seed());
+        read.admit(&me);
+        read.e.member = true;
+        read
+    }
+
+    fn of(mut e: Engine, owner: SigningKey) -> Self {
+        e.assignment = Assignment::new(GroupMode::PerChannel);
+        e.set_time(T0 * 1000);
+        let (first, id) = names::new_key(&owner);
+        let found = Change::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(document_for(&e, &owner)),
+            names_key_id: id.to_vec(),
+            ..Default::default()
+        });
+        e.take_entry(&sign_entry(&owner, 0, None, T0, found));
+        e.offer_names_key(first);
+        (e.signed_in, e.names_key_looked) = (true, true);
+        e.member = e.identity() == owner.public();
+        let mut read = Self {
+            e,
+            owner,
+            first,
+            channel: 0,
+        };
+        let by = read.owner_key();
+        read.write(&by, channel("general"), None);
+        read.channel = read.log().head_sequence;
+        read
+    }
+
+    fn owner_key(&self) -> SigningKey {
+        SigningKey::from_seed(&self.owner.to_seed())
+    }
+
+    fn log(&self) -> &Community {
+        self.e.community.as_ref().unwrap()
+    }
+
+    /// `change` by `author` on top of the log, naming `step`.
+    fn signed(
+        &self,
+        author: &SigningKey,
+        change: Change,
+        step: Option<pb::NamesKeyStep>,
+    ) -> Signed {
+        let c = self.log();
+        let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
+        sign_naming_entry(author, next, head, T0, change, step)
+    }
+
+    fn write(&mut self, author: &SigningKey, change: Change, step: Option<pb::NamesKeyStep>) {
+        let entry = self.signed(author, change, step);
+        let length = self.e.log.len();
+        self.e.take_entry(&entry);
+        assert_eq!(self.e.log.len(), length + 1);
+    }
+
+    fn admit(&mut self, who: &SigningKey) {
+        let by = self.owner_key();
+        let code = who.public().to_vec();
+        let invite = pb::CreateInvite {
+            code_hash: invite_code_hash(&code).to_vec(),
+            ..Default::default()
+        };
+        self.write(&by, Change::CreateInvite(invite), None);
+        let join = pb::Join {
+            invite_code: code,
+            identity_document: Some(document_for(&self.e, who)),
+            ..Default::default()
+        };
+        self.write(who, Change::Join(join), None);
+    }
+
+    /// The owner names a new key with a channel's name.
+    fn step(&mut self, name: &str) -> NamesKey {
+        let by = self.owner_key();
+        let held = NamesKeys::of(self.log(), [self.first]);
+        let (key, step) = names::next_step(&by, self.log(), &held);
+        let mut change = channel(name);
+        names::seal_change(&mut change, &key, true);
+        self.write(&by, change, Some(step));
+        key
+    }
+
+    /// The entries the engine asks the server to store since the last call.
+    fn submitted(&mut self) -> Vec<Signed> {
+        self.requests()
+            .into_iter()
+            .filter_map(|(_, request)| match request {
+                Request::SubmitEntry(s) => s.entry,
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn requests(&mut self) -> Vec<(u64, Request)> {
+        let frames = self.e.take().0;
+        frames
+            .iter()
+            .map(|f| pb::ClientFrame::decode(f.as_slice()).unwrap())
+            .filter_map(|f| Some((f.request_id, f.request?)))
+            .collect()
+    }
+
+    fn answer(&mut self, to: impl Fn(&Pending) -> bool, reply: Reply) {
+        let asked = self.e.requests.iter().find(|(_, (p, _))| to(p));
+        let request_id = *asked.expect("it is in flight").0;
+        let frame = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id,
+                result: Some(reply),
+            })),
+            ..Default::default()
+        };
+        let now = self.e.now_ms;
+        self.e.receive(&frame.encode_to_vec(), now).unwrap();
+    }
+
+    fn names(&self) -> BTreeSet<String> {
+        let shown = self.e.shown_community().unwrap();
+        shown.channels.into_values().map(|c| c.name).collect()
+    }
+
+    /// Forms the channel's group at log head `sequence` and sends what is
+    /// queued there: the names keys the message carried.
+    fn sent_at(&mut self, sequence: u64) -> (Option<NamesKey>, Option<NamesKey>) {
+        let head = Head {
+            sequence,
+            hash: [0; 32],
+        };
+        let channel = self.channel;
+        let slot = self.e.slots.entry(channel).or_default();
+        if let Some(before) = slot.group.take() {
+            before.delete(&self.e.device).unwrap();
+        }
+        let group = self.e.device.create_group(channel, 0, head).unwrap();
+        (slot.group, slot.busy, slot.again) = (Some(group), true, false);
+        self.e.send_next(channel).unwrap();
+        self.e.pump();
+        let sent = self.requests().into_iter().find_map(|(_, r)| match r {
+            Request::SendMessage(m) => Some(m),
+            _ => None,
+        });
+        let group = self.e.slots.get_mut(&channel).unwrap().group.as_mut();
+        let envelope = sent.expect("a message").envelope;
+        let opened = group.unwrap().open(&envelope).unwrap();
+        (opened.names_key, opened.newest_names_key)
+    }
+}
+
+/// The document `e`'s own identity has, or one for another.
+fn document_for(e: &Engine, identity: &SigningKey) -> Signed {
+    use moose_core::address::Address;
+    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
+    if e.identity() == identity.public() {
+        return e.keys.document.clone();
+    }
+    let content = DocumentContent {
+        recovery: RecoveryKey::generate().public(),
+        address: Address::parse("someone@home.example").unwrap(),
+        display_name: "Someone".into(),
+        devices: vec![],
+        revoked: vec![],
+        version: 1,
+    };
+    sign_document(identity, &content)
+}
+
+fn channel(name: &str) -> Change {
+    Change::CreateChannel(pb::CreateChannel {
+        name: name.into(),
+        ..Default::default()
+    })
+}
+
+fn kick(member: &SigningKey) -> Change {
+    Change::Kick(pb::Kick {
+        member: member.public().to_vec(),
+        ..Default::default()
+    })
+}
+
+/// The channel name `entry` writes, if `key` opens it.
+fn written(entry: &Signed, key: &NamesKey) -> Option<String> {
+    let Some(Change::CreateChannel(c)) = open_entry(entry).unwrap().0.change else {
+        panic!("a channel is made");
+    };
+    names::open_text(key, names::Field::ChannelName, &c.sealed_name)
+}
+
+#[test]
+fn a_message_of_a_group_someone_gone_is_still_in_carries_no_newer_names_key() {
+    let mut r = Read::owned();
+    let bob = SigningKey::generate();
+    r.admit(&bob);
+    let with_bob = r.log().head_sequence;
+    let by = r.owner_key();
+    r.write(&by, kick(&bob), None);
+    let without_bob = r.log().head_sequence;
+    let key = r.step("plans");
+    assert_eq!(r.e.names_key(), Some(key));
+    let ch = r.e.channels.entry(r.channel).or_default();
+    let nothing = || Outgoing::Control(pb::Content::default());
+    ch.outbox.extend([nothing(), nothing()]);
+    assert_eq!(r.sent_at(with_bob), (Some(r.first), None));
+    r.e.channels.get_mut(&r.channel).unwrap().outbox.pop_front();
+    assert_eq!(r.sent_at(without_bob), (Some(r.first), Some(key)));
+}
+
+#[test]
+fn a_name_waits_ten_minutes_for_a_key_nobody_brings_and_then_takes_a_new_one() {
+    let mut r = Read::joined();
+    let me = r.e.identity();
+    let nickname = |name: &str| {
+        Change::SetNickname(pb::SetNickname {
+            member: me.to_vec(),
+            nickname: name.into(),
+            ..Default::default()
+        })
+    };
+    let lost = r.step("plans");
+    assert_eq!(r.e.names_key(), None);
+    assert!(r.names().contains(names::PLACEHOLDER));
+    let after = |seconds: u64| (T0 + seconds) * 1000;
+    assert!(!r.e.change(nickname("Al"), after(599)));
+    // Nor while a page that may bring it is still to come.
+    r.e.request(
+        Pending::History { channel: r.channel },
+        Request::GetHistory(pb::GetHistory::default()),
+    );
+    assert!(!r.e.change(nickname("Al"), after(600)));
+    r.e.requests.clear();
+    r.e.queue.clear();
+    assert!(r.e.change(nickname("Al"), after(600)));
+    let entry = r.submitted().pop().expect("the nickname is submitted");
+    let step = open_entry(&entry).unwrap().0.names_key;
+    assert!(step.is_some());
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::EntryAccepted(pb::EntryAccepted::default()),
+    );
+    let mine = r.e.names_key().expect("this identity made it");
+    let shown = r.e.shown_community().unwrap();
+    assert_eq!(shown.members[&me].nickname, "Al");
+    // Whoever holds both joins them again with the next name they write.
+    r.e.offer_names_key(lost);
+    assert!(r.names().contains("plans"));
+    assert!(r.e.change(nickname("Ali"), after(601)));
+    let entry = r.submitted().pop().expect("the nickname is submitted");
+    let step = open_entry(&entry).unwrap().0.names_key.unwrap();
+    assert_eq!(step.older.len(), 2);
+    assert_ne!(r.e.names_key(), Some(lost));
+    assert_eq!(r.e.names_key(), Some(mine));
+}
+
+#[test]
+fn a_name_waits_for_no_key_where_a_new_one_is_due() {
+    let mut r = Read::joined();
+    let bob = SigningKey::generate();
+    r.admit(&bob);
+    r.step("plans");
+    let nickname = Change::SetNickname(pb::SetNickname {
+        member: r.e.identity().to_vec(),
+        nickname: "Al".into(),
+        ..Default::default()
+    });
+    assert!(!r.e.change(nickname.clone(), T0 * 1000));
+    let by = r.owner_key();
+    r.write(&by, kick(&bob), None);
+    assert!(r.e.change(nickname, T0 * 1000));
+}
+
+#[test]
+fn a_kick_and_whatever_is_written_after_someone_went_carry_a_new_names_key() {
+    let mut r = Read::owned();
+    let (bob, carol) = (SigningKey::generate(), SigningKey::generate());
+    r.admit(&bob);
+    r.admit(&carol);
+    let carried = |r: &mut Read, change: Change| {
+        assert!(r.e.change(change, T0 * 1000));
+        let entry = r.submitted().pop().expect("it is submitted");
+        r.answer(
+            |p| matches!(p, Pending::Submit(_)),
+            Reply::EntryAccepted(pb::EntryAccepted::default()),
+        );
+        assert!(r.e.names_key().is_some());
+        open_entry(&entry).unwrap().0.names_key.is_some()
+    };
+    let slower = |seconds| {
+        Change::EditChannel(pb::EditChannel {
+            channel: 1,
+            slowmode_seconds: Some(seconds),
+            ..Default::default()
+        })
+    };
+    assert!(!carried(&mut r, slower(5)));
+    assert!(carried(&mut r, kick(&bob)));
+    assert!(!carried(&mut r, slower(10)));
+    r.write(&carol, Change::Leave(pb::Leave {}), None);
+    assert!(carried(&mut r, slower(15)));
+    assert!(!carried(&mut r, slower(20)));
+}
+
+#[test]
+fn a_name_signed_again_after_someone_went_is_sealed_under_a_key_they_never_held() {
+    let mut r = Read::owned();
+    let bob = SigningKey::generate();
+    r.admit(&bob);
+    assert!(r.e.change(channel("plans"), T0 * 1000));
+    let entry = r.submitted().pop().expect("the channel is submitted");
+    assert_eq!(written(&entry, &r.first).as_deref(), Some("plans"));
+    // Bob left first.
+    let left = r.signed(&bob, Change::Leave(pb::Leave {}), None);
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::Error(pb::Error {
+            code: ErrorCode::StaleHead.into(),
+            ..Default::default()
+        }),
+    );
+    let head = pb::Head {
+        sequence: r.log().head_sequence + 1,
+        ..Default::default()
+    };
+    r.answer(
+        |p| matches!(p, Pending::Entries),
+        Reply::Entries(pb::Entries {
+            entries: vec![left],
+            head: Some(head),
+        }),
+    );
+    let entry = r.submitted().pop().expect("it is submitted again");
+    assert_eq!(written(&entry, &r.first), None);
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::EntryAccepted(pb::EntryAccepted::default()),
+    );
+    let key = r.e.names_key().unwrap();
+    assert_eq!(written(&entry, &key).as_deref(), Some("plans"));
+    // It is told in the channel's group, once that takes messages.
+    let outbox = &r.e.channels[&r.channel].outbox;
+    assert!(matches!(outbox.front(), Some(Outgoing::Control(c)) if c.kind.is_none()));
+    assert!(r.e.names_keys_told.is_empty());
+    let id = r.log().names_key_newest.unwrap();
+    r.e.told_names_key(r.channel, id);
+    let telling = r.e.names_key_telling.iter();
+    let told: Vec<Id> = telling.flat_map(|(_, slots)| slots.clone()).collect();
+    for slot in told {
+        r.e.told_names_key(slot, id);
+    }
+    assert_eq!(r.e.names_keys_told, [id].into());
+    // A restart tells it no second time.
+    let state = r.e.snapshot();
+    r.e = Engine::restore(&state, "chat.example").unwrap();
+    assert_eq!(r.e.names_key_to_tell(), None);
+    assert_eq!(r.names(), ["general", "plans"].map(String::from).into());
+    r.e.names_keys_told.clear();
+    assert_eq!(r.e.names_key_to_tell(), Some(id));
+}
+
+/// Two who each name a key before hearing of the other's.
+#[test]
+fn a_key_this_device_made_is_told_though_another_is_the_newest_since() {
+    let mut r = Read::owned();
+    let bob = SigningKey::generate();
+    r.admit(&bob);
+    let mine = r.step("plans");
+    let (theirs, step) = {
+        let held = NamesKeys::of(r.log(), [r.first]);
+        names::next_step(&bob, r.log(), &held)
+    };
+    let mut nickname = Change::SetNickname(pb::SetNickname {
+        member: bob.public().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    names::seal_change(&mut nickname, &theirs, true);
+    r.write(&bob, nickname, Some(step));
+    let made = r.log().names_key(&names::check(&mine));
+    assert_ne!(r.log().names_key_newest, made);
+    assert_eq!(r.e.names_key_to_tell(), made);
+    r.e.offer_names_key(theirs);
+    assert_eq!(r.e.names_key_to_tell(), made);
+}
+
+/// The account's new identity derives none of the keys its old one made.
+#[test]
+fn names_stay_shown_after_a_key_change() {
+    let mut r = Read::owned();
+    r.step("plans");
+    r.step("trips");
+    let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+    let mut next = engine();
+    for key in r.e.kept_names_keys() {
+        next.offer_names_key(key);
+    }
+    for entry in &state.log {
+        next.take_entry(entry);
+    }
+    r.e = next;
+    assert_eq!(
+        r.names(),
+        ["general", "plans", "trips"].map(String::from).into()
+    );
+}
+
+#[test]
+fn a_message_cannot_put_in_a_names_key_the_log_does_not_name() {
+    let mut r = Read::joined();
+    let key = r.step("plans");
+    let carried = |newest: NamesKey| CarriedNamesKeys {
+        device: SigningKey::generate().public(),
+        first: Some([1; 32]),
+        newest: Some(newest),
+    };
+    for n in 0..20 {
+        r.e.offer_carried_names_keys(&carried([n; 32]));
+    }
+    assert_eq!(r.e.names_keys_waiting.len(), NAMES_KEYS_WAITING);
+    assert_eq!(r.e.names_key(), None);
+    r.e.offer_carried_names_keys(&carried(key));
+    assert_eq!(r.e.names_key(), Some(key));
+    let newest = r.log().names_key_newest.unwrap();
+    assert_eq!(r.e.names_keys_told, [newest].into());
+}
