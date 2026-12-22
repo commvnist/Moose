@@ -1005,6 +1005,51 @@ mod tests {
         assert_eq!(refused.count(), 2);
     }
 
+    /// Whether anything connects to `listener` within 200 ms.
+    async fn reached(listener: &tokio::net::TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_ok()
+    }
+
+    /// Anyone can name a server, so the name could lead into this one's own
+    /// network.
+    #[tokio::test]
+    async fn a_server_s_name_is_reached_at_public_addresses_only() {
+        let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = inside.local_addr().unwrap().port();
+        let domain = Host::parse(&format!("localhost:{port}")).unwrap();
+        let peers = Peers::new(BTreeMap::new());
+        let asked = peers.get_public(&domain, "/", Duration::from_secs(10), 100);
+        assert!(asked.await.is_err());
+        assert!(!reached(&inside).await, "the server connected to itself");
+    }
+
+    /// An answer that sends the request on would choose where this server
+    /// connects.
+    #[tokio::test]
+    async fn a_request_is_not_sent_on_to_where_a_server_s_answer_points() {
+        use tokio::io::AsyncWriteExt;
+        let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = inside.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let answer = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{to}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let domain = Host::parse("points.example").unwrap();
+        let peers = Peers::new(BTreeMap::from([(domain.clone(), origin)]));
+        let answer = peers
+            .get_public(&domain, "/", Duration::from_secs(1), 100)
+            .await;
+        assert!(!reached(&inside).await, "the server followed the answer");
+        assert_eq!(answer.ok().map(|a| a.status.as_u16()), Some(307));
+    }
+
     #[test]
     fn spare_cpu_is_the_share_of_every_cpu_left_unused() {
         let second = 1_000_000_000;

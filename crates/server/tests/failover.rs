@@ -1042,11 +1042,16 @@ fn failover_at(log: &[Signed], base: usize, signer: &Person, space: u64, at: u64
 /// `from` posts a failover notice to `to` as its own: the status `to`
 /// answers.
 async fn tell_from(from: &TestServer, to: &str, notice: pb::PeerFailover) -> u16 {
+    answer_to(from, to, notice).await.0
+}
+
+/// As [`tell_from`], with what `to` answers beside its status.
+async fn answer_to(from: &TestServer, to: &str, notice: pb::PeerFailover) -> (u16, Vec<u8>) {
     let path = "/v1/peer/failover";
     let body = notice.encode_to_vec();
     let to = Host::parse(to).unwrap();
     let signature = moose_server::peer::sign(&from.app, &to, "POST", path, &body, now());
-    let (status, _) = from
+    let (status, answer) = from
         .app
         .peers
         .post(
@@ -1059,7 +1064,7 @@ async fn tell_from(from: &TestServer, to: &str, notice: pb::PeerFailover) -> u16
         )
         .await
         .unwrap();
-    status.as_u16()
+    (status.as_u16(), answer)
 }
 
 /// A replica still reaching its hub isn't deleted on another member's
@@ -2008,7 +2013,8 @@ async fn one_failover_notice_that_fails_holds_up_no_other() {
 }
 
 /// A hub takes no failover dated past what a device's clock may be ahead:
-/// contact and writes since would count as before it.
+/// contact and writes since would count as before it. Nothing else is
+/// wrong with it: the same one dated now is taken.
 #[tokio::test]
 async fn a_hub_takes_no_failover_signed_in_its_future() {
     let all = servers(&[A, B]).await;
@@ -2016,15 +2022,21 @@ async fn a_hub_takes_no_failover_signed_in_its_future() {
     let mut chat = conversation(a, pb::SpaceKind::Group).await;
     let log = chat.at_a_alice.entries().await.unwrap();
     let head = log.len() - 1;
-    let failover = failover_at(&log, head, &chat.bob, 4242, now() + 600);
-    let notice = pb::PeerFailover {
-        from_domain: A.into(),
-        from_space: chat.space,
-        space: 4242,
-        entry: Some(failover),
-        messages_through: 0,
-        superseded: None,
-    };
-    tell_from(b, A, notice).await;
-    assert_eq!(log_head(a, chat.space).await as usize, head);
+    for (ahead, refused) in [(600, true), (0, false)] {
+        let failover = failover_at(&log, head, &chat.bob, 4242, now() + ahead);
+        let notice = pb::PeerFailover {
+            from_domain: A.into(),
+            from_space: chat.space,
+            space: 4242,
+            entry: Some(failover),
+            messages_through: 0,
+            superseded: None,
+        };
+        let (status, answer) = answer_to(b, A, notice).await;
+        assert_eq!(status, 200);
+        let answer = pb::PeerFailoverAnswer::decode(answer.as_slice()).unwrap();
+        assert_eq!(answer.refused, refused, "dated {ahead} seconds ahead");
+        let taken = usize::from(!refused);
+        assert_eq!(log_head(a, chat.space).await as usize, head + taken);
+    }
 }

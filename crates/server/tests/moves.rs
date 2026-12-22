@@ -593,9 +593,10 @@ async fn a_copy_past_the_servers_bounds_is_refused() {
 }
 
 /// A copy whose old hub lists more groups than a conversation may have is
-/// given up, however little else it holds.
+/// given up for that, however little else it holds.
 #[tokio::test]
 async fn a_copy_of_too_many_groups_is_given_up() {
+    let (log, _logged) = Log::kept();
     let all = servers(&[A, B]).await;
     let (a, b) = (&all[0], &all[1]);
     let chat = conversation(a).await;
@@ -620,7 +621,7 @@ async fn a_copy_of_too_many_groups_is_given_up() {
                 .await
                 .unwrap();
         match complete {
-            None => return,
+            None => break,
             Some(complete) => assert!(!complete, "the copy was completed"),
         }
         assert!(
@@ -629,6 +630,7 @@ async fn a_copy_of_too_many_groups_is_given_up() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    log.line("groups and segments").await;
 }
 
 /// A copy whose log, within the entries a copy may have, is larger than

@@ -660,6 +660,48 @@ pub async fn until_networks_held(servers: &[TestServer]) {
     }
 }
 
+/// What the server logs, kept for the test to read.
+#[derive(Clone, Default)]
+pub struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Keeps what is logged on this thread, which runs the test's whole
+    /// servers, until the guard is dropped.
+    pub fn kept() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let to = log.clone();
+        let kept = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || to.clone())
+                .finish(),
+        );
+        (log, kept)
+    }
+
+    /// The first line holding `text`, within 10 seconds.
+    pub async fn line(&self, text: &str) -> String {
+        for _ in 0..200 {
+            let log = String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned();
+            if let Some(line) = log.lines().find(|l| l.contains(text)) {
+                return line.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("nothing logged of {text:?} within 10 seconds");
+    }
+}
+
 /// Stores, for `space` on `server`, a group with two commits (one with a
 /// welcome and a tree), a segment, three messages from `first_id` on (one
 /// carrying a file) and the file itself, as delivery would have.
