@@ -1,7 +1,6 @@
 # Checks every pushed change, by scripts/check.sh, which a release runs too
-# and anyone can run at home; the apps' checks are in apps.yml. On main, also
-# publishes the server image as latest; on a version tag (v0.1.0, say), as
-# that version.
+# and anyone can run at home; the apps' checks are in apps.yml. It publishes
+# nothing: a release is made and signed by hand (docs/releases.md).
 name: ci
 
 on:
@@ -127,59 +126,3 @@ jobs:
           node-version: 22
       - run: rustup toolchain install 1.97 --profile minimal && rustup default 1.97
       - run: sh scripts/check.sh advisories
-
-  image:
-    if: >-
-      github.event_name == 'push' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [check, web, install, advisories]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      # actions/checkout can't fetch a repository of SHA-256 objects.
-      - name: Check out
-        # The header goes to git through its environment, never its
-        # command line, where other processes could read the token.
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          git init -q --object-format=sha256 .
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader
-          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          export GIT_CONFIG_VALUE_0
-          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
-          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
-          git checkout -q FETCH_HEAD
-      # main moves latest; a version tag names its own image and leaves
-      # latest alone, so tagging an older commit never rolls latest back.
-      - name: Image tag
-        id: tag
-        run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            case "$GITHUB_REF_NAME" in
-              *[!A-Za-z0-9_.-]*) echo "::error::$GITHUB_REF_NAME can't be an image tag"; exit 1 ;;
-            esac
-            echo "name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=latest" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/Dockerfile
-          target: release
-          push: true
-          tags: |
-            ghcr.io/commvnist/moose:${{ steps.tag.outputs.name }}
-            ghcr.io/commvnist/moose:${{ github.sha }}
-      # Self-hosters pull without signing in: fail here, not in their
-      # installs, if the published image can't be pulled that way.
-      - run: docker logout ghcr.io && docker pull ghcr.io/commvnist/moose:${{ github.sha }}

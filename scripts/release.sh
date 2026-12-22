@@ -9,13 +9,13 @@
 # ssh-keygen, and what scripts/check.sh needs: every check passes here, on
 # the commit released, before anything is signed. The files go to
 # dist/release/<version>/:
-#   moosed-linux-amd64   the server
-#   moose-web.tar.gz     the web app the server serves
-#   RELEASE                the version and the commit they were built from
-#   SHA256SUMS             the three files' SHA-256
+#   what scripts/release-build.sh builds
+#   RELEASE                the version, commit and date, and each file's size
+#   SHA256SUMS             the SHA-256 of each file above
 #   SHA256SUMS.sig         SHA256SUMS signed with the release key
-# Anyone can check them with scripts/verify-release.sh, and rebuild them
-# to the same bytes with its --rebuild.
+# docs/releases.md says what each is. Anyone can check them with
+# scripts/verify-release.sh, and rebuild them to the same bytes with its
+# --rebuild.
 set -eu
 version="${1:?usage: scripts/release.sh <version, e.g. v0.4.0> [key]}"
 key="${2:-$HOME/.ssh/moose-release}"
@@ -23,6 +23,7 @@ cd "$(dirname "$0")/.."
 root="$(pwd)"
 
 case "$version" in
+    v*[!0-9.]* | *..* | *.*.*.* | *.) echo "A version looks like v0.4.0, not $version." >&2; exit 1 ;;
     v[0-9]*.[0-9]*.[0-9]*) ;;
     *) echo "A version looks like v0.4.0, not $version." >&2; exit 1 ;;
 esac
@@ -31,6 +32,12 @@ esac
 public="$(ssh-keygen -y -f "$key" | cut -d' ' -f1,2)"
 grep -qF "$public" deploy/release-signers || {
     echo "The key at $key isn't listed in deploy/release-signers." >&2
+    exit 1
+}
+# Servers go by the keys in the install script they have.
+keys() { grep '^releases@moose ' "$1"; }
+[ "$(keys deploy/install.sh)" = "$(keys deploy/release-signers)" ] || {
+    echo "deploy/install.sh and deploy/release-signers list different keys." >&2
     exit 1
 }
 # Files git doesn't know count too: the checks would see them.
@@ -53,7 +60,8 @@ says() { # says <file> <the version in it>
 says Cargo.toml "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 for f in desktop/package.json sdk/bot/package.json; do says "$f" "$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$f")"; done
 says android/native/app/build.gradle "$(sed -n 's/^ *versionName "\(.*\)"$/\1/p' android/native/app/build.gradle)"
-grep -Eq "^## \[$(printf '%s' "${version#v}" | sed 's/\./\\./g')\] - [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md || {
+date="$(sed -n "s/^## \[$(printf '%s' "${version#v}" | sed 's/\./\\./g')\] - \([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\)\$/\1/p" CHANGELOG.md)"
+[ -n "$date" ] || {
     echo "CHANGELOG.md has no section with a date for ${version#v}." >&2
     exit 1
 }
@@ -64,9 +72,23 @@ out="$root/dist/release/$version"
 rm -rf "$out"
 mkdir -p "$out"
 sh scripts/release-build.sh "$commit" "$out"
-printf 'Moose %s\ncommit %s\n' "$version" "$commit" > "$out/RELEASE"
-(cd "$out" && sha256sum RELEASE moosed-linux-amd64 moose-web.tar.gz > SHA256SUMS)
+# Nothing else has run the image put together there: it must load, by the
+# name servers look for, and be the version it says.
+image="moose-release:${version#v}"
+docker load -q -i "$out/moose-image-linux-amd64.tar.gz"
+said="$(docker run --rm --network none "$image" version)" || said="nothing: it doesn't start"
+docker rmi "$image" >/dev/null || :
+[ "$said" = "moosed ${version#v}" ] || { echo "The image $image should say it is moosed ${version#v}, and says $said." >&2; exit 1; }
+# Whatever is in the folder by now is part of the release.
+(
+    cd "$out"
+    sizes="$(stat -c 'size %s %n' -- *)"
+    printf 'Moose %s\ncommit %s\ndate %s\n%s\n' "$version" "$commit" "$date" "$sizes" > RELEASE
+    sums="$(sha256sum -- *)"
+    printf '%s\n' "$sums" > SHA256SUMS
+)
 ssh-keygen -Y sign -q -f "$key" -n moose-release "$out/SHA256SUMS"
+sh scripts/verify-release.sh "$out"
 
 # The tag, signed by the same key; `git tag -v` checks it against
 # deploy/release-signers (see docs/releases.md).

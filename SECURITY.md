@@ -20,12 +20,13 @@ rather not be named.
 
 ## What is supported
 
-Fixes go into `main`; only its newest state is supported. No release is
-published yet, neither signed files nor a server image nor apps. A
-self-hosted server gets a fix by building `main` again and updating to it
-([docs/self-hosting.md](docs/self-hosting.md#updating)), and an app by
-building it again. How releases will be signed is in
-[docs/releases.md](docs/releases.md).
+Fixes go into a new release; only the newest one is supported. A self-hosted
+server gets it with `sudo moose update`
+([docs/self-hosting.md](docs/self-hosting.md#updating)). Releases are signed,
+and the update refuses one that isn't, that was changed, or that is older
+than what has run there. What that protects against and what it doesn't is in
+[docs/self-hosting.md](docs/self-hosting.md#checking-what-you-run), and how
+to check a release by hand in [docs/releases.md](docs/releases.md).
 
 The project has reviewed its own security. Fixes are listed under
 Security in [CHANGELOG.md](CHANGELOG.md); some findings are still open.

@@ -86,17 +86,17 @@ You need a Linux server with Docker (with the Compose plugin) and `curl`,
 and a domain name whose DNS record points at the server. Ports 80 and 443
 must be open, and TCP 7881 and UDP 7882 for calls.
 
-**No release is published yet:** there is no signed release, no server image
-to download, and no desktop or Android app to download. Build the server
-yourself, on the machine it will run on. That takes Git 2.29 or later, about
-10 GB of disk and half an hour or more:
-
 ```sh
-git clone https://github.com/commvnist/Moose
-cd Moose
-sudo docker build -f deploy/Dockerfile -t moose .
-sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
+curl -fLO https://github.com/commvnist/Moose/releases/latest/download/install.sh
+sudo sh install.sh chat.example.org
 ```
+
+This downloads about 260 MB: the newest release and the programs it runs
+beside. Releases are signed, and the script uses only what is. To check the
+script itself first, see
+[Checking what you run](docs/self-hosting.md#checking-what-you-run); to run
+your own build instead, see
+[Building it yourself](docs/self-hosting.md#building-it-yourself).
 
 The script checks that `chat.example.org` reaches this machine and that the
 ports are free, generates the server's secrets, starts the server with an
@@ -104,16 +104,9 @@ HTTPS certificate, and prints a link. Open that link to become the server's
 owner. If something is missing (Docker, DNS, a free port), it says what and
 stops before starting anything.
 
-To update, in the same folder:
-
-```sh
-git pull
-sudo docker build -f deploy/Dockerfile -t moose .
-sudo MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never moose update
-```
-
-Give both settings each time: without them, `moose update` looks for a
-published version.
+To update: `sudo moose update`. A server of 0.8.1 needs
+`sudo moose update --newest --releases` once
+([Updating](docs/self-hosting.md#updating)).
 
 The [hosting guide](docs/self-hosting.md) goes by task: what you need before
 you start, day to day, backups and a new machine, what to do when something

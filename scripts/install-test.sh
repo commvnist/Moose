@@ -50,7 +50,7 @@ cleanup() {
     docker compose -p moose down -v >/dev/null 2>&1 || true
     docker rm -f moose-dns-check moose-port-check moose-test-port >/dev/null 2>&1 || true
     # By name: by its id, the image under test would go with it.
-    docker images --format '{{.Repository}}:{{.Tag}}' moose-backup | xargs -r docker rmi >/dev/null 2>&1 || true
+    docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-release:' | xargs -r docker rmi >/dev/null 2>&1 || true
     docker rmi moose:test-next moose:test-broken moose:test-old moose-good:latest >/dev/null 2>&1 || true
     sed -i "/ $DOMAIN\$/d; / away.moose.test\$/d" /etc/hosts
     forget_moose
@@ -328,8 +328,15 @@ unset MOOSE_IMAGE
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback > "$WORK/out7" 2>&1 || { cat "$WORK/out7"; exit 1; }
 check "a rollback runs the image from before" "[ \"\$(runs)\" = '$ran' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "a rollback gives caddy its Caddyfile back" changed_caddyfile
-MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out8" 2>&1 || { cat "$WORK/out8"; exit 1; }
+MOOSE_SOURCE='' MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out8" 2>&1 || { cat "$WORK/out8"; exit 1; }
 check "an update after a rollback stays, and says how to go on" "[ \"\$(runs)\" = '$ran' ] && grep -q 'update --newest' '$WORK/out8'"
+# Nor does it take a build its owner gives it, by either command, until told to.
+for given in --update "$DOMAIN"; do
+    if MOOSE_IMAGE=moose:test-next MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$given" > "$WORK/out8c" 2>&1; then
+        echo "FAIL a build given to $given after a rollback was taken"; exit 1
+    fi
+    check "a build given to $given after a rollback is refused, with how to go on" "[ \"\$(runs)\" = '$ran' ] && grep -q 'update --newest' '$WORK/out8c' && ! grep -q moose:test-next '$WORK/stack/.env'"
+done
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update --newest > "$WORK/out8b" 2>&1 || { cat "$WORK/out8b"; exit 1; }
 check "update --newest follows new versions again" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' moose:test-next)\" ]"
 
@@ -415,6 +422,88 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 rm -rf "$WORK/stack" && mv "$WORK/new" "$WORK/stack"
 
+# Signed releases, with keys of this test's own in place of the real one.
+# `release` makes one from an image, in a folder; `signed` runs a command on
+# such a folder, by the server's own script or the one $script names.
+ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/key"
+ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/new-key"
+release() { # release <folder> <version> <signed with> <key its script trusts>...
+    folder="$1" version="$2" signer="$3"
+    shift 3
+    mkdir "$folder"
+    cp deploy/compose.yaml deploy/Caddyfile deploy/livekit.yaml deploy/after-restore.sql "$folder"
+    for key in "$@"; do echo "releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$key.pub")"; done > "$WORK/keys"
+    sed -e "/^releases@moose /{r $WORK/keys" -e 'd}' deploy/install.sh > "$folder/install.sh"
+    echo "# $version" >> "$folder/install.sh"
+    cat > "$WORK/moosed" <<EOF
+#!/bin/sh
+[ "\$1" = version ] || exec /usr/local/bin/moosed-real "\$@"
+echo "moosed $version"
+EOF
+    printf 'FROM %s\nUSER 0\nRUN mv /usr/local/bin/moosed /usr/local/bin/moosed-real\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t "moose-release:$version" -f - "$WORK" >/dev/null
+    docker save "moose-release:$version" | gzip -1 > "$folder/moose-image-linux-amd64.tar.gz"
+    docker rmi "moose-release:$version" >/dev/null
+    (cd "$folder" && sizes="$(stat -c 'size %s %n' -- *)" && printf 'Moose v%s\ncommit 0\ndate 2026-01-02\n%s\n' "$version" "$sizes" > RELEASE && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
+    ssh-keygen -Y sign -q -f "$signer" -n moose-release "$folder/SHA256SUMS" 2>/dev/null
+}
+signed() { # signed <folder> <command>...
+    from="$1"
+    shift
+    env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$from" MOOSE_DIR="$WORK/stack" sh "${script:-$WORK/stack/install.sh}" "$@"
+}
+does() { # does <folder> <command>...
+    signed "$@" > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+}
+release "$WORK/r1" 99.0.0 "$WORK/key" "$WORK/key"
+release "$WORK/r2" 99.1.0 "$WORK/key" "$WORK/key"
+release "$WORK/r3" 99.2.0 "$WORK/key" "$WORK/key" "$WORK/new-key"
+release "$WORK/r4" 99.3.0 "$WORK/new-key" "$WORK/new-key"
+release "$WORK/old" 98.0.0 "$WORK/key" "$WORK/key"
+cp -r "$WORK/r2" "$WORK/bad-script" && sed -i "2i touch '$WORK/ran'" "$WORK/bad-script/install.sh"
+cp -r "$WORK/r2" "$WORK/bad-image" && cp "$WORK/r1/moose-image-linux-amd64.tar.gz" "$WORK/bad-image"
+cp -r "$WORK/r2" "$WORK/grown" && echo '# more' >> "$WORK/grown/install.sh"
+all_as_it_was() { (cd "$WORK/stack" && sha256sum .env compose.yaml Caddyfile livekit.yaml install.sh .newest-ran && docker compose ps -aq); docker images -q moose-release; }
+refused() { # refused <what> <why> <folder> [<argument of update>]
+    all_as_it_was > "$WORK/was"
+    if signed "$3" update ${4:+"$4"} > "$WORK/outs" 2>&1; then echo "FAIL $1 accepted"; exit 1; fi
+    check "$1 is refused with nothing changed" "grep -q \"$2\" '$WORK/outs' && grep -q 'Nothing was changed, and your server runs on' '$WORK/outs' && [ ! -e '$WORK/ran' ] && all_as_it_was | cmp -s - '$WORK/was'"
+}
+runs_version() { docker exec "$(cd "$WORK/stack" && docker compose ps -q moosed | head -n 1)" moosed version | grep -qx "moosed $1"; }
+refused "a release for a server with an image of its owner's" "moose update --releases" "$WORK/r1"
+(script="$WORK/r1/install.sh"; does "$WORK/r1" update --releases) || exit 1
+check "a server goes over to signed releases when told to" "runs_version 99.0.0 && grep -qx MOOSE_IMAGE=moose-release:99.0.0 '$WORK/stack/.env' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+refused "a changed install script" "install.sh from .* isn't the file that was signed" "$WORK/bad-script"
+refused "a changed image" "moose-image-linux-amd64.tar.gz from .* isn't the file that was signed" "$WORK/bad-image"
+docker run -d --rm --name moose-test-port -p 127.0.0.1:8099:80 -v "$WORK:/srv:ro" "$CADDY" caddy file-server --root /srv --listen :80 >/dev/null
+curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --retry-all-errors http://127.0.0.1:8099/grown/RELEASE >/dev/null
+refused "a changed script that is longer, from a web page" "install.sh from .* isn't the file that was signed" http://127.0.0.1:8099/grown
+docker rm -f moose-test-port >/dev/null
+refused "a release signed with another key" "isn't signed with a key this server trusts" "$WORK/r4"
+refused "an older release" "98.0.0, which is older than 99.0.0" "$WORK/old"
+mkdir "$WORK/bin" && printf '#!/bin/sh\necho "unknown option -- Y" >&2\nexit 1\n' > "$WORK/bin/ssh-keygen" && chmod +x "$WORK/bin/ssh-keygen"
+(PATH="$WORK/bin:$PATH"; refused "a release where ssh-keygen can't check it" "it takes OpenSSH 8.1 or later" "$WORK/r2") || exit 1
+does "$WORK/r2" update
+check "an update takes the next signed release, with its script" "runs_version 99.1.0 && cmp -s '$WORK/r2/install.sh' '$WORK/stack/install.sh' && [ \"\$(docker images --format '{{.Tag}}' moose-release)\" = 99.1.0 ]"
+does "$WORK/r2" rollback
+check "a rollback goes back a release" "runs_version 99.0.0"
+(export MOOSE_IMAGE="$IMAGE"; refused "an unchecked image after a rollback" "moose update --newest" "$WORK/r2") || exit 1
+(export MOOSE_IMAGE=moose:test-broken; does "$WORK/r2" start; does "$WORK/r2" set MOOSE_BOTS=yes) || exit 1
+check "an image in the environment changes nothing for the other commands" "runs_version 99.0.0 && ! grep -q test-broken '$WORK/stack/.env'"
+refused "going on to an older release than ran before the rollback" "99.0.0, which is older than 99.1.0" "$WORK/r1" --newest
+does "$WORK/r2" update --newest
+check "update --newest takes the signed release again" "runs_version 99.1.0"
+docker images --format '{{.Repository}}:{{.Tag}}' moose-backup | xargs docker rmi >/dev/null
+does "$WORK/r1" rollback "$(basename "$(dirname "$(grep -lx 99.0.0 "$WORK"/stack/backups/*Z/version | tail -n 1)")")"
+check "a rollback whose image is gone takes it from its release" "runs_version 99.0.0 && grep -q 'Downloaded the server 99.0.0' '$WORK/outs'"
+
+# The release key replaced: by a release the old one signed, or by hand.
+(script="$WORK/r4/install.sh"; does "$WORK/r4" update) || exit 1
+check "a held server stays on its version, and gets the script it was run with" "runs_version 99.0.0 && cmp -s '$WORK/r4/install.sh' '$WORK/stack/install.sh'"
+(script="$WORK/r2/install.sh"; does "$WORK/r3" update --newest) || exit 1
+check "a release the old key signed brings the new key" "runs_version 99.2.0 && cmp -s '$WORK/r3/install.sh' '$WORK/stack/install.sh'"
+does "$WORK/r4" update
+check "a release the new key signed is taken then" "runs_version 99.3.0"
+
 # Uninstalling keeps the data unless told otherwise at a terminal. In a
 # session of its own it has none, also when this test was started at one.
 if MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/stack/install.sh" uninstall --delete-data > "$WORK/out9" 2>&1 < /dev/null; then
@@ -427,5 +516,52 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
     echo "FAIL an install over another server's data accepted"; exit 1
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
+
+# A first install from a signed release.
+clear_server() {
+    docker compose -p moose down -v >/dev/null 2>&1 || true
+    docker volume ls -q | grep '^moose_' | xargs -r docker volume rm >/dev/null
+    rm -rf "$WORK/stack"
+}
+clear_server
+if (script="$WORK/r1/install.sh"; signed "$WORK/bad-script" "$DOMAIN") > "$WORK/outs" 2>&1; then echo "FAIL a changed script installed"; exit 1; fi
+check "a changed release isn't installed" "grep -q \"isn't the file that was signed\" '$WORK/outs' && [ ! -e '$WORK/stack' ] && [ ! -e '$WORK/ran' ]"
+(script="$WORK/r1/install.sh"; does "$WORK/r2" "$DOMAIN") || exit 1
+check "a server is installed from a signed release" "runs_version 99.1.0 && grep -Eq 'https://$DOMAIN/claim#[a-z2-9]{32}\$' '$WORK/outs' && grep -qx 99.1.0 '$WORK/stack/.newest-ran'"
+# Its version couldn't be told when it was noted: the server is asked again.
+rm "$WORK/stack/.newest-ran" && printf 'an unknown version' > "$WORK/stack/good/version"
+does "$WORK/r2" update
+check "an update asks the server for a version that wasn't noted" "grep -q 'Newest version: 99.1.0' '$WORK/outs'"
+
+# A server on 0.8.1, built by its owner, whose own script takes the step to
+# releases: that script as it is in 0.8.1's commit, but for where it finds
+# the new one, which is a folder here in place of the repository's main.
+last_unsigned=9b2c879719307df5a884279ffde403758783f234fef319ebb5d3e743e657dfa3
+repo() { git -c safe.directory="$PWD" "$@"; }
+repo cat-file -e "$last_unsigned" 2>/dev/null || repo fetch -q --depth=1 https://github.com/commvnist/Moose "$last_unsigned"
+mkdir "$WORK/main" "$WORK/own"
+for f in compose.yaml Caddyfile livekit.yaml after-restore.sql install.sh; do repo show "$last_unsigned:deploy/$f" > "$WORK/own/$f"; done
+sed -i "s|https://raw.githubusercontent.com/commvnist/Moose/main/deploy|$WORK/main|" "$WORK/own/install.sh"
+grep -q "$WORK/main" "$WORK/own/install.sh"
+cp "$WORK/r1/"*.* "$WORK/r1/Caddyfile" "$WORK/main" && echo '# main, past the release' >> "$WORK/main/install.sh"
+for before in update rollback; do
+    clear_server
+    MOOSE_IMAGE="$IMAGE" MOOSE_SOURCE="$WORK/own" MOOSE_DIR="$WORK/stack" sh "$WORK/own/install.sh" "$DOMAIN" > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+    if [ "$before" = rollback ]; then
+        MOOSE_IMAGE=moose:test-next MOOSE_SOURCE="$WORK/own" MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+        MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" rollback > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+        [ -f "$WORK/stack/.held" ]
+    fi
+    check "the server has 0.8.1's script" "cmp -s '$WORK/own/install.sh' '$WORK/stack/install.sh'"
+    note "from 0.8.1"
+    does "$WORK/r1" update --newest --releases
+    check "0.8.1's own script goes over to signed releases after its $before" "runs_version 99.0.0 && cmp -s '$WORK/r1/install.sh' '$WORK/stack/install.sh' && [ ! -e '$WORK/stack/.held' ] && [ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = 'from 0.8.1' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+done
+# Its backups end their version without a newline, unlike what is noted since.
+backup="$(ls -d "$WORK/stack/backups"/*Z | head -n 1)"
+[ -n "$(tail -c 1 "$backup/version")" ]
+(cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
+if signed "$WORK/old" restore "$backup" --yes --releases > "$WORK/outs" 2>&1; then echo "FAIL a restore took an older release"; exit 1; fi
+check "a restore of 0.8.1's backup refuses a release older than ran since" "grep -q '98.0.0, which is older than 99.0.0' '$WORK/outs'"
 
 echo "install test passed"

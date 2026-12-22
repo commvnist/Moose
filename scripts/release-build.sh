@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds a commit's release files into a directory, the same bytes from
-# any machine: moosed-linux-amd64 and moose-web.tar.gz.
+# any machine: the server, the web app, the server image, and the files of
+# deploy/ that a server is installed with.
 #
 #   scripts/release-build.sh <commit> <dir>
 #
@@ -21,3 +22,4 @@ set -- --build-arg SOURCE_DATE_EPOCH="$epoch"
 if [ -n "${MOOSE_CACERT:-}" ]; then set -- "$@" --secret id=cacert,src="$MOOSE_CACERT"; fi
 docker buildx build "$@" --platform linux/amd64 -f "$work/deploy/Dockerfile" \
     --target artifacts --output type=local,dest="$out" "$work"
+for f in install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql; do cp "$work/deploy/$f" "$out/$f"; done

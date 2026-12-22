@@ -1,10 +1,7 @@
 #!/bin/sh
 # Installs a Moose server, and looks after one.
 #
-# With a server image built from this repository (README.md, "Install a
-# server"), in the repository's folder:
-#
-#   sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
+#   sudo sh install.sh chat.example.org
 #
 # That leaves this script in /opt/moose and the command `moose`, which
 # runs it: `sudo moose update`, say. `sudo sh /opt/moose/install.sh
@@ -15,19 +12,25 @@
 #
 # Settings for the script itself, all optional:
 #   MOOSE_DIR     where the server's files live (default /opt/moose)
-#   MOOSE_IMAGE   the server image (default ghcr.io/commvnist/moose:latest);
-#                   kept in .env
-#   MOOSE_SOURCE  where the files of STACK below and this script come from:
-#                   a URL or a folder (default this repository's deploy
-#                   folder on GitHub)
+#   MOOSE_RELEASE where a release's files are, a URL or a folder; they are
+#                   checked all the same (default the newest release on this
+#                   repository's page at GitHub)
+#   MOOSE_SOURCE  for a server built from source: the folder deploy of that
+#                   source, whose files are used unchecked. With it goes
+#   MOOSE_IMAGE   the server image built from that source; kept in .env
 #   MOOSE_TLS     public (default) or internal, Caddy's own CA, for tests;
 #                   kept in .env
-#   MOOSE_PULL    never: use the server image already on this machine, built
-#                   or loaded here. The other parts' images, which
+#   MOOSE_PULL    never: MOOSE_IMAGE is on this machine, so it isn't looked
+#                   for elsewhere. The other parts' images, which
 #                   compose.yaml names by digest, are downloaded where missing
 #   MOOSE_PUBLIC_IP  the address clients send call media to (default the
 #                   address the domain points at); kept in .env
 # The server's own settings are in .env: `moose set` lists and changes them.
+#
+# What it installs is a release signed with a key this script names
+# (docs/releases.md). Nothing of a release is used or run before that is
+# checked, so whoever controls the page it comes from can hold a newer
+# version back, but can't have a server run something else.
 #
 # How a change is made safe: what's to run is put together in next/ and
 # checked while the server runs on. Only then does it replace the files in
@@ -43,7 +46,18 @@
 set -eu
 
 DIR="${MOOSE_DIR:-/opt/moose}"
-SOURCE="${MOOSE_SOURCE:-https://raw.githubusercontent.com/commvnist/Moose/main/deploy}"
+SOURCE="${MOOSE_SOURCE:-}"
+IMAGE="${MOOSE_IMAGE:-}"
+# Compose would take these before .env, so what runs could be another image
+# than the one checked. Only ensure_env writes IMAGE down, once it's allowed.
+unset MOOSE_IMAGE COMPOSE_FILE COMPOSE_PROJECT_NAME
+RELEASES=https://github.com/commvnist/Moose/releases
+# The keys a release may be signed with: the lines of deploy/release-signers.
+SIGNERS='
+releases@moose namespaces="git,moose-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN8+Jg/CYpprK1fN+DpYk7j0f6tQ25aHpBWLiE3JAdbv Moose releases
+'
+# The server image among a release's files.
+IMAGE_FILE=moose-image-linux-amd64.tar.gz
 NEXT="$DIR/next"
 GOOD="$DIR/good"
 LOG="$DIR/last.log"
@@ -61,8 +75,10 @@ STACK="compose.yaml Caddyfile livekit.yaml"
 # What this script needs besides: itself, and what a restore runs.
 TOOLS="install.sh after-restore.sql"
 # With these two they make a version. .held is there after a rollback: its
-# date, and the MOOSE_IMAGE line to go back to following.
-STATE="$STACK .env .held"
+# date, the MOOSE_IMAGE line to go back to following, and "release" if what it
+# went back to is a signed one. .newest-ran is the newest version that ever
+# ran well here.
+STATE="$STACK .env .held .newest-ran"
 SKIP_DNS_CHECK=""
 # Files of STACK and TOOLS this run put in a folder that lacked them.
 MADE=""
@@ -228,9 +244,9 @@ EOF
 
 # Adds what .env lacks (a first install, or a setting a newer version
 # needs) and keeps the rest. Only root can read the file.
-ensure_env() { # ensure_env <domain> <file>
-    local env ip name value what
-    env="$2"
+ensure_env() { # ensure_env <domain> <file> [<server image, if it's to be another>]
+    local env ip name value what image
+    env="$2" image="${3:-}"
     # Kept once found, unless given again.
     ip=""
     if [ -n "${MOOSE_PUBLIC_IP:-}" ] || [ -z "$(setting MOOSE_PUBLIC_IP "$env")" ]; then
@@ -242,7 +258,7 @@ ensure_env() { # ensure_env <domain> <file>
         touch "$env"
         {
             # A value given again replaces the one kept.
-            sed -e '' ${ip:+-e '/^MOOSE_PUBLIC_IP=/d'} ${MOOSE_IMAGE:+-e '/^MOOSE_IMAGE=/d'} "$env"
+            sed -e '' ${ip:+-e '/^MOOSE_PUBLIC_IP=/d'} ${image:+-e '/^MOOSE_IMAGE=/d'} "$env"
             # A file edited without a final newline would join the next line.
             [ -z "$(tail -c1 "$env")" ] || echo
             has MOOSE_DOMAIN || printf 'MOOSE_DOMAIN=%s\n' "$1"
@@ -251,7 +267,7 @@ ensure_env() { # ensure_env <domain> <file>
             has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
             has MOOSE_MEDIA_MAX_GB || printf 'MOOSE_MEDIA_MAX_GB=%s\n' "$(media_cap)"
             has MOOSE_MEMORY_MB || printf 'MOOSE_MEMORY_MB=%s\n' "$(memory_share)"
-            [ -z "${MOOSE_IMAGE:-}" ] || printf 'MOOSE_IMAGE=%s\n' "$MOOSE_IMAGE"
+            [ -z "$image" ] || printf 'MOOSE_IMAGE=%s\n' "$image"
             [ -z "$ip" ] || printf 'MOOSE_PUBLIC_IP=%s\n' "$ip"
         } > "$env.new"
         grep -q '^# Settings' "$env.new" || {
@@ -396,8 +412,6 @@ check_dns() {
     address="$(resolve "$domain")"
     [ -n "$address" ] \
         || fail "$domain doesn't resolve yet. Point an A record (and AAAA, if this machine has IPv6) for $domain at this machine, wait a few minutes, then run this again. $SAFE"
-    mkdir -p "$NEXT"
-    fetch compose.yaml "$NEXT"
     caddy="$(caddy_image)"
     image_id "$caddy" >/dev/null || err="$(docker pull -q "$caddy" 2>&1)" \
         || fail "Couldn't download Caddy from Docker Hub. Docker said: $(printf '%s\n' "$err" | last_line) $SAFE"
@@ -494,26 +508,214 @@ say_https() { # say_https <domain>: what https_now or wait_https found
 
 # ---- Getting the files and images ----
 
-fetch() { # fetch <name> <folder>
-    local said
-    if [ -d "$SOURCE" ]; then
-        cp "$SOURCE/$1" "$2/$1.new" 2>/dev/null || fail "Couldn't copy $1 from $SOURCE to $2. $SAFE"
-    else
-        said="$(curl -fsSL "$SOURCE/$1" -o "$2/$1.new" 2>&1)" || fail "Couldn't download $1 from $SOURCE. $(printf '%s\n' "$said" | last_line) $SAFE"
+# Everything is put in next/ first, and checked there.
+
+# Whether an image is of a release: one this script loaded, or named as
+# releases before 0.9.0 were to be published.
+is_release_image() {
+    case "$1" in moose-release:* | ghcr.io/commvnist/moose | ghcr.io/commvnist/moose[:@]*) return 0 ;; esac
+    return 1
+}
+
+# Stops unless it's plain what the server is to run: the signed releases, or
+# what its owner built, which nothing here can check, so they have to name it.
+choose_software() { # choose_software <the image it followed until now, if any> <command to go over to releases>
+    local image build
+    image="${IMAGE:-$1}"
+    build="MOOSE_IMAGE=${image:-moose} MOOSE_SOURCE=/path/to/Moose/deploy MOOSE_PULL=never"
+    if [ -n "$SOURCE" ]; then
+        [ -f "$SOURCE/compose.yaml" ] || fail "MOOSE_SOURCE is $SOURCE, which isn't a folder here with a compose.yaml. It's for a server you build from source, and names the folder deploy of that source. For the signed releases, leave it out. $SAFE"
+        { [ -n "$image" ] && ! is_release_image "$image"; } || fail "With MOOSE_SOURCE, name the server image you built from the same source too: MOOSE_IMAGE=moose, say. For the signed releases, leave both out. $SAFE"
+    elif [ -n "$IMAGE" ]; then
+        fail "MOOSE_IMAGE names an image of your own, which can't be checked here. To run it all the same, name the source it was built from too: $build. For the signed releases, leave it out. $SAFE"
+    elif [ -n "$image" ] && ! is_release_image "$image"; then
+        fail "This server runs an image its owner built or chose ($image), not a signed release. To go over to the signed releases: sudo $2. To go on with your own, build it again and run the same command with: $build. $SAFE"
     fi
-    chmod 644 "$2/$1.new"
-    [ "$2" != "$DIR" ] || [ -e "$DIR/$1" ] || MADE="$MADE $1"
-    mv "$2/$1.new" "$2/$1"
+}
+
+# A rollback holds until --newest ends it: a build named without that would
+# run while the server still says it is held.
+refuse_while_held() {
+    [ -z "$IMAGE$SOURCE" ] || fail "This server stays at $(cat "$GOOD/version" 2>/dev/null) since the rollback on $(sed -n 1p "$DIR/.held"), so the build that MOOSE_IMAGE and MOOSE_SOURCE name wasn't used. To go over to it, give both again with: sudo $MOOSE update --newest. To stay, leave both out. $SAFE"
+}
+
+not_the_signed() { # not_the_signed <name>
+    fail "$1 from $FROM isn't the file that was signed, so it wasn't used. It was damaged or changed on the way: run this again. If it stays so, someone may have changed it there: SECURITY.md in the repository says how to report it. $SAFE"
+}
+
+download() { # download <name> <to> <most bytes>
+    local said code
+    if [ -d "$FROM" ]; then
+        cp "$FROM/$1" "$2" 2>/dev/null || fail "Couldn't copy $1 from $FROM. $SAFE"
+    else
+        code=0
+        said="$(curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" "$FROM/$1" -o "$2" 2>&1)" || code=$?
+        # 63: longer than the most bytes, which the signed one isn't.
+        [ "$code" != 63 ] || not_the_signed "$1"
+        [ "$code" = 0 ] || fail "Couldn't download $1 from $FROM. $(printf '%s\n' "$said" | last_line) $SAFE"
+    fi
+}
+
+# Fills next/ with what a release says of itself, checked. Sets VERSION and
+# FROM, where its other files are.
+get_release() { # get_release <newest | its version>
+    local said f
+    case "$1" in newest) FROM="$RELEASES/latest/download" ;; *) FROM="$RELEASES/download/v$1" ;; esac
+    FROM="${MOOSE_RELEASE:-$FROM}"
+    command -v ssh-keygen >/dev/null 2>&1 || fail "ssh-keygen isn't installed, and it checks who signed a release. Install it (the package openssh-client on Debian and Ubuntu), then run this again. $SAFE"
+    # Asked for nothing it can do, one that knows signatures says what's missing.
+    case "$(ssh-keygen -Y verify 2>&1 < /dev/null || :)" in
+        *'unknown option'* | *'illegal option'*) fail "This machine's ssh-keygen is too old to check who signed a release: it takes OpenSSH 8.1 or later$(ssh -V 2>&1 | sed -n 's/^\(OpenSSH_[^ ,]*\).*/, and this is \1/p'). Update the system, then run this again. $SAFE" ;;
+    esac
+    mkdir -p "$NEXT"
+    for f in SHA256SUMS SHA256SUMS.sig; do download "$f" "$NEXT/$f" 1000000; done
+    printf '%s' "$SIGNERS" > "$NEXT/.signers"
+    said="$(ssh-keygen -Y verify -f "$NEXT/.signers" -I releases@moose -n moose-release -s "$NEXT/SHA256SUMS.sig" < "$NEXT/SHA256SUMS" 2>&1)" \
+        || fail "The release at $FROM isn't signed with a key this server trusts, so none of it was used. Someone may have changed it, or the release key was replaced. Don't get past this with another install script or key from that page or its repository: they may have been changed too. Ask people you know who run a server, or the maintainers elsewhere. More: \"If a release is refused\" in docs/releases.md. ssh-keygen said: $(printf '%s\n' "$said" | last_line) $SAFE"
+    rm -f "${NEXT:?}/RELEASE"
+    fetch RELEASE
+    read_release
+    [ "$1" = newest ] || [ "$VERSION" = "$1" ] || fail "The release at $FROM is $VERSION, not $1, so it wasn't used. $SAFE"
+}
+
+read_release() {
+    VERSION="$(sed -n '1s/^Moose v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$NEXT/RELEASE")"
+    [ -n "$VERSION" ] || fail "The release's file RELEASE doesn't say which version it is. $SAFE"
+    # No longer by the name "latest", which may come to mean another.
+    FROM="${MOOSE_RELEASE:-$RELEASES/download/v$VERSION}"
+}
+
+# An old release is signed too: whoever offers one could bring back what a
+# newer one mended, and the database may be past it.
+refuse_older() { # refuse_older <the newest version that ran here, or nothing if that isn't known>
+    case "$1" in
+        '') fail "Which version this server runs couldn't be told, so neither could whether $VERSION is newer. What's wrong: sudo $MOOSE doctor. $SAFE" ;;
+    esac
+    [ "$(printf '%s\n' "$1" "$VERSION" | sort -V | head -n 1)" = "$1" ] \
+        || fail "The release offered is $VERSION, which is older than $1, which has run here, so it wasn't used. Look at $RELEASES: if it shows $1 or a newer one, run this again later; if not, something is wrong there, and SECURITY.md in the repository says how to report it. To go back a version on purpose: sudo $MOOSE rollback. $SAFE"
+}
+
+# The newest of the versions given, a line each. Others than those of a
+# release ("an unknown version") don't count.
+newest_of() { grep -x '[0-9][0-9.]*' | sort -V | tail -n 1; }
+
+# What files say a version is, a line each: 0.8.1 ended its own without a
+# newline. One that isn't there says nothing.
+versions_in() { # versions_in <file>...
+    local f
+    for f in "$@"; do [ ! -f "$f" ] || { cat "$f"; echo; }; done
+}
+
+size_of() { sed -n "s/^size \([0-9][0-9]*\) $1\$/\1/p" "$NEXT/RELEASE" 2>/dev/null || :; } # size_of <file of the release>: in bytes
+
+# Puts one file in next/: from the release if it is the one signed, or from
+# the source the owner named.
+fetch() { # fetch <name>
+    local sum size
+    if [ -n "$SOURCE" ]; then
+        cp "$SOURCE/$1" "$NEXT/$1.new" 2>/dev/null || fail "Couldn't copy $1 from $SOURCE to $NEXT. $SAFE"
+    else
+        sum="$(awk -v f="$1" 'substr($0, 65) == "  " f { print $1 }' "$NEXT/SHA256SUMS")"
+        [ -n "$sum" ] || fail "The release at $FROM has no $1, so it can't be installed this way, as those before 0.9.0 can't. If a newer one is on its way, run this again later. $SAFE"
+        size="$(size_of "$1")"
+        download "$1" "$NEXT/$1.new" "${size:-1000000}"
+        [ "$(sha256sum < "$NEXT/$1.new" | cut -d ' ' -f 1)" = "$sum" ] || not_the_signed "$1"
+    fi
+    chmod 644 "$NEXT/$1.new"
+    mv "$NEXT/$1.new" "$NEXT/$1"
+}
+
+# The newest version's own script, which knows best which files that version
+# has: get_rest, in that script, fetches them.
+get_newest() { # get_newest [<the newest version that ran here>]
+    mkdir -p "$NEXT"
+    if [ -z "$SOURCE" ]; then
+        get_release newest
+        [ "$#" = 0 ] || refuse_older "$1"
+    fi
+    fetch install.sh
+}
+
+# Has that script go on, if it isn't the one that runs. It is told 2: what
+# next/ has of a release is checked. A script from before 0.9.0 says 1, and
+# checked nothing.
+is_handed_over() { [ "${MOOSE_HANDED_OVER:-}" = 2 ]; }
+hand_over() { # hand_over <command> [<argument>...]
+    [ "${MOOSE_HANDED_OVER:-}" = 1 ] || ! cmp -s "$NEXT/install.sh" "$0" || return 0
+    [ -z "$IMAGE" ] || export MOOSE_IMAGE="$IMAGE"
+    MOOSE_HANDED_OVER=2 MOOSE_DIR="$DIR" exec sh "$NEXT/install.sh" "$@"
+}
+
+get_rest() {
+    local f
+    [ -n "$SOURCE" ] || read_release
+    for f in $STACK $TOOLS; do [ "$f" = install.sh ] || fetch "$f"; done
+}
+
+# Has Docker hold the server image of the release next/ is about.
+get_image() {
+    local size mb free folder
+    ! image_id "moose-release:$VERSION" >/dev/null || return 0
+    [ "$(uname -m)" = x86_64 ] || fail "The released server is for 64-bit Intel and AMD processors, and this machine's is $(uname -m). To build it here, read \"Building it yourself\" in docs/self-hosting.md. $SAFE"
+    size="$(size_of "$IMAGE_FILE")" mb=$((${size:-0} / 1000000))
+    # The file, and what Docker makes of it: unpacked it's a few times that.
+    for folder in "$DIR" "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)"; do
+        free="$(free_kb "$folder")"
+        [ -z "$free" ] || [ "$free" -gt $((mb * 8000 + 1048576)) ] \
+            || fail "The disk is nearly full: the new version needs $((mb * 8)) MB while it's put in place and must leave 1 GB free, and $folder has $((free / 1024)) MB. $SAFE"
+    done
+    doing "Downloading the server $VERSION ($mb MB)"
+    fetch "$IMAGE_FILE"
+    docker load -q -i "$NEXT/$IMAGE_FILE" >> "$LOG" 2>&1 || fail "Docker couldn't load the server image. $(last_line < "$LOG") $SAFE"
+    rm -f "${NEXT:?}/${IMAGE_FILE:?}"
+    image_id "moose-release:$VERSION" >/dev/null || fail "The release's image isn't called moose-release:$VERSION, so it wasn't used. $SAFE"
+    ok "Downloaded the server $VERSION ($mb MB), signed with the release key"
+}
+
+# Whether an image has a name only this machine gives, so no registry has it.
+is_ours() { case "$1" in moose-release:* | moose-backup:* | moose-good:*) return 0 ;; esac; return 1; }
+
+# Whether the version that runs is a signed release. After a rollback the
+# third line of .held says so, as its image has another name then.
+runs_release() {
+    case "$(setting MOOSE_IMAGE)" in moose-release:*) return 0 ;; moose-backup:*) [ "$(sed -n 3p "$DIR/.held" 2>/dev/null)" = release ] ;; *) return 1 ;; esac
+}
+
+# A release's image that was cleaned up since: its page still has it.
+bring_back() { # bring_back <image> <its version>
+    # What a source folder has is unchecked, and this is to be a release's.
+    SOURCE=""
+    get_release "$2"
+    get_image
+    [ "$1" = "moose-release:$2" ] || docker tag "moose-release:$2" "$1" >> "$LOG" 2>&1 || fail "Docker couldn't name the image $1. $(last_line < "$LOG") $SAFE"
+}
+
+# Lets go of the images of releases before the one that runs. Those a backup
+# goes back to have a name of their own too.
+drop_old_releases() {
+    docker images --format '{{.Repository}}:{{.Tag}}' moose-release 2>/dev/null \
+        | grep -vxF "$(setting MOOSE_IMAGE)" | xargs -r docker rmi >/dev/null 2>&1 || :
 }
 
 pull() { # pull <compose|compose_next> [--policy missing]
     local how said
     how="$1"
     shift
-    [ "${MOOSE_PULL:-}" != never ] || set -- --policy missing postgres valkey livekit caddy
+    if [ "${MOOSE_PULL:-}" = never ] || is_ours "$(image_name "$how")"; then
+        set -- --policy missing postgres valkey livekit caddy
+    fi
     said="$("$how" pull --quiet "$@" 2>&1)" && return 0
     printf '%s\n' "$said" >> "$LOG"
     fail "Couldn't download the server. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
+}
+
+# Copies files from next/ to where the server runs from.
+put_in_place() { # put_in_place <file>...
+    local f
+    for f in "$@"; do
+        [ -e "$DIR/$f" ] || MADE="$MADE $f"
+        { cp "$NEXT/$f" "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"; } 2>> "$LOG" || fail "Couldn't write $DIR/$f. $SAFE"
+    done
 }
 
 # ---- Running it ----
@@ -603,15 +805,19 @@ why_not() {
 # Keeps what runs now as what to go back to. `ran` is there once it was
 # seen running well.
 save_good() {
-    local c id f
+    local c id f version
     c="$(container moosed)"
     [ -n "$c" ] || return 0
-    id="$(image_of moosed)"
+    id="$(image_of moosed)" version="$(version_of "$(image_of moosed)")"
+    if is_healthy "$c"; then
+        { versions_in "$DIR/.newest-ran"; echo "$version"; } | newest_of > "$DIR/.newest-ran.new"
+        mv "$DIR/.newest-ran.new" "$DIR/.newest-ran"
+    fi
     rm -rf "${GOOD:?}.part"
     mkdir -m 700 "$GOOD.part"
     for f in $STATE; do [ ! -f "$DIR/$f" ] || cp -p "$DIR/$f" "$GOOD.part/$f"; done
     printf '%s\n' "$id" > "$GOOD.part/image"
-    version_of "$id" > "$GOOD.part/version"
+    printf '%s\n' "$version" > "$GOOD.part/version"
     ! is_healthy "$c" || date -u +%FT%TZ > "$GOOD.part/ran"
     # A name of its own, so cleaning up old images doesn't take it.
     docker tag "$id" moose-good:latest 2>> "$LOG" || :
@@ -723,7 +929,8 @@ backups() {
     done | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort
 }
 
-# The image a backup holds to go back to: only one that ran well has any.
+# The image a backup holds to go back to: only one that ran well has any. A
+# second line says "release" if it is a signed one's.
 backup_image() { sed -n 1p "$DIR/backups/$1/image" 2>/dev/null || :; }
 
 ensure_postgres() {
@@ -824,7 +1031,7 @@ keep_image() { # keep_image <the backup's folder>
         digest="moose-backup:$BACKUP"
         docker tag "$id" "$digest" >> "$LOG" 2>&1 || return 0
     fi
-    printf '%s\n' "$digest" > "$1/image"
+    { printf '%s\n' "$digest"; ! runs_release || echo release; } > "$1/image"
 }
 
 # The newest backup of a version that ran well, other than the one running.
@@ -857,7 +1064,8 @@ drop_old_backups() {
         [ "$(printf '%s' "$b" | tr -d TZ)" -lt "$a_day_ago" ] || wanted=1
         [ -z "$wanted" ] || continue
         rm -rf "${DIR:?}/backups/${b:?}"
-        docker rmi "moose-backup:$b" >/dev/null 2>&1 || :
+        # After a rollback to it, that is the name the server runs under.
+        [ "$(setting MOOSE_IMAGE)" = "moose-backup:$b" ] || docker rmi "moose-backup:$b" >/dev/null 2>&1 || :
     done
     bound_old_files
 }
@@ -1127,11 +1335,11 @@ read_tls() { TLS="${MOOSE_TLS:-$(setting MOOSE_TLS)}"; TLS="${TLS:-public}"; }
 
 # From .env alone from here on: Compose would take these over it.
 forget_environment() {
-    unset MOOSE_IMAGE MOOSE_TLS MOOSE_PUBLIC_IP MOOSE_DOMAIN MOOSE_PROCESSES COMPOSE_FILE COMPOSE_PROJECT_NAME
+    unset MOOSE_TLS MOOSE_PUBLIC_IP MOOSE_DOMAIN MOOSE_PROCESSES
 }
 
 install() { # install <domain>
-    local domain f
+    local domain
     domain="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
     case "$domain" in
         *[!a-z0-9.-]* | .* | *. | *..* | -* | "") fail "'$1' isn't a domain name or a command. Use the name people will reach the server at, like chat.example.org. For the commands: sh install.sh --help" ;;
@@ -1142,34 +1350,48 @@ install() { # install <domain>
     read_tls
     if [ -f "$DIR/.env" ]; then finish_install "$domain"; return; fi
     refuse_second_server
+    choose_software "" ""
     [ -z "$(backups)" ] || fail "There are backups of a server in $DIR/backups.$(last_backup_text) To start a new, empty server instead, move that folder away first. $SAFE"
+    doing "Fetching the newest version"
+    if ! is_handed_over; then
+        get_newest
+        hand_over "$domain" ${SKIP_DNS_CHECK:+--skip-dns-check}
+    fi
+    get_rest
+    clear_line
     say "Installing a server at https://$domain. The name is for good: accounts and"
     say "invite links carry it, so choose one you'll keep."
     say ""
     ok "Docker $(docker version -f '{{.Server.Version}}'), Compose $(docker compose version --short)"
     check_dns "$domain"
-    doing "Downloading the server"
-    for f in $STACK $TOOLS; do fetch "$f" "$DIR"; done
+    if [ -z "$SOURCE" ]; then get_image; IMAGE="moose-release:$VERSION"; fi
+    # shellcheck disable=SC2086 # a list of names
+    put_in_place $STACK $TOOLS
     # From here a run that stopped can be finished by running it again.
-    ensure_env "$domain" "$DIR/.env"
+    ensure_env "$domain" "$DIR/.env" "$IMAGE"
     SAFE="Nothing is lost: run the same command again to finish."
     forget_environment
+    doing "Downloading the database, the call server and the web server"
     pull compose
-    ok "Server downloaded"
+    ok "Everything is downloaded"
     run_installed "$domain"
 }
 
 # The same command again: finishes an install that stopped part way, or
 # makes a new setup link.
 finish_install() { # finish_install <domain>
-    local installed
+    local installed image
     installed="$(setting MOOSE_DOMAIN)"
     [ "$installed" = "$1" ] || fail "This machine already has a server, for $installed. Two servers on one machine aren't supported, and a server's name can't change: use another machine for $1. $SAFE"
     keep_domain "$1"
     need_database
+    [ ! -f "$DIR/.held" ] || refuse_while_held
+    [ -z "$IMAGE" ] || choose_software "" ""
     SAFE="Nothing is lost: run the same command again to finish."
-    ensure_env "$1" "$DIR/.env"
+    ensure_env "$1" "$DIR/.env" "$IMAGE"
     forget_environment
+    image="$(setting MOOSE_IMAGE)"
+    case "$image" in moose-release:*) image_id "$image" >/dev/null || bring_back "$image" "${image#*:}" ;; esac
     # Only what's missing: a newer image may need a newer compose.yaml,
     # which only an update brings.
     pull compose --policy missing
@@ -1268,8 +1490,12 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
 # Whether a rollback holds this version, and this run doesn't end that.
 is_held() { [ -f "$DIR/.held" ] && [ ! -f "$NEXT/.newest" ]; }
 
-update() { # update [--newest]
-    local domain f label was new done_text had_command had_nightly had_guide set_up
+update() { # update [--newest] [--releases]
+    local domain f was a to_newest to_releases new done_text had_command had_nightly had_guide set_up
+    to_newest="" to_releases=""
+    for a in "$@"; do
+        case "$a" in --newest) to_newest=1 ;; --releases) to_releases=1 ;; esac
+    done
     begin
     untouched
     need_server
@@ -1278,28 +1504,34 @@ update() { # update [--newest]
     keep_domain "$domain"
     need_database
     [ -d "$GOOD" ] || save_good
-    if [ -z "${MOOSE_HANDED_OVER:-}" ]; then
+    if ! is_handed_over; then
         prepare_next
-        if [ "${1:-}" = --newest ] && [ -f "$DIR/.held" ]; then
+        if [ -n "$to_releases" ]; then
+            sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
+            : > "$NEXT/.newest"
+        elif [ -n "$to_newest" ] && [ -f "$DIR/.held" ]; then
             # The rollback's MOOSE_IMAGE names one version for good; this
             # puts back what was there before it.
             sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
             sed -n '2{/./p;}' "$DIR/.held" >> "$NEXT/.env"
             : > "$NEXT/.newest"
         fi
-        if ! is_held; then
+        if is_held; then refuse_while_held; else
+            # A script from before 0.9.0 takes an update after a rollback no
+            # further than --newest says.
+            choose_software "$(setting MOOSE_IMAGE "$NEXT/.env")" "$MOOSE update ${MOOSE_HANDED_OVER:+--newest }--releases"
             doing "Fetching the newest version"
-            for f in $STACK install.sh; do fetch "$f" "$NEXT"; done
-            # The new version's own script knows best what it needs.
-            if ! cmp -s "$NEXT/install.sh" "$DIR/install.sh"; then
-                MOOSE_HANDED_OVER=1 MOOSE_DIR="$DIR" exec sh "$NEXT/install.sh" --update "$@"
-            fi
+            # Asked again, as Docker may have been too busy to tell when the
+            # version was noted.
+            get_newest "$({ versions_in "$GOOD/version" "$DIR/.newest-ran"; version_of "$(image_of moosed)"; echo; } | newest_of)"
+            hand_over --update "$@"
         fi
     fi
-    [ ! -f "$NEXT/install.sh" ] || for f in $TOOLS; do fetch "$f" "$NEXT"; done
+    is_held || get_rest
     # A call server that doesn't run holds nothing on its ports.
     docker ps --filter label=com.docker.compose.project=moose --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
-    ensure_env "$domain" "$NEXT/.env"
+    if [ -z "$SOURCE" ] && ! is_held; then get_image; IMAGE="moose-release:$VERSION"; fi
+    ensure_env "$domain" "$NEXT/.env" "$IMAGE"
     forget_environment
     pull compose_next
     was="$(cat "$GOOD/version" 2>/dev/null || :)"
@@ -1307,7 +1539,7 @@ update() { # update [--newest]
     if is_held; then
         warn "Held at $was since the rollback on $(sed -n 1p "$DIR/.held"), so no newer version was fetched. To follow new versions again: sudo $MOOSE update --newest"
     else
-        ok "Newest version: $new"
+        ok "Newest version: $new$([ -n "$SOURCE" ] || sed -n 's/^date \([0-9-]*\)$/, released on \1/p' "$NEXT/RELEASE")"
     fi
     name_unknown_settings "$NEXT"
     # What this run adds because it was missing.
@@ -1327,7 +1559,13 @@ update() { # update [--newest]
     fi
     say_https "$domain"
     for f in $TOOLS; do [ ! -f "$NEXT/$f" ] || mv -f "$NEXT/$f" "$DIR/$f"; done
-    is_held || rm -f "${DIR:?}/.held"
+    # A server that stays on its version still gets the script its owner ran
+    # this with, which may know a new release key.
+    if is_held && ! cmp -s "$0" "$DIR/install.sh" && grep -qxF 'main "$@"' "$0" 2>/dev/null; then
+        { cp "$0" "$DIR/install.sh.new" && chmod 644 "$DIR/install.sh.new" && mv "$DIR/install.sh.new" "$DIR/install.sh"; } 2>> "$LOG" || fail "Couldn't write $DIR/install.sh. $SAFE"
+        ok "The script you ran is now the server's own: $DIR/install.sh"
+    fi
+    is_held || { rm -f "${DIR:?}/.held"; drop_old_releases; }
     drop_old_backups
     add_command
     back_up_nightly
@@ -1357,9 +1595,14 @@ prepare_version() { # prepare_version <backup>
     [ ! -f "$DIR/.held" ] || followed="$(sed -n 2p "$DIR/.held")"
     sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
     printf 'MOOSE_IMAGE=%s\n' "$image" >> "$NEXT/.env"
-    { date -u '+%-d %b %Y'; printf '%s\n' "$followed"; } > "$NEXT/.held"
+    { date -u '+%-d %b %Y'; printf '%s\n' "$followed"; sed -n 2p "$DIR/backups/$1/image"; } > "$NEXT/.held"
     forget_environment
-    image_id "$image" >/dev/null || { doing "Downloading the earlier version"; pull compose_next; }
+    if ! image_id "$image" >/dev/null; then
+        doing "Downloading the earlier version"
+        if ! is_ours "$image"; then pull compose_next
+        elif [ "$(sed -n 2p "$DIR/backups/$1/image")" = release ]; then bring_back "$image" "$(cat "$DIR/backups/$1/version")"
+        else fail "The image of $(cat "$DIR/backups/$1/version") that ran then was built or loaded here, and it's no longer on this machine, so there's nothing to go back to. To go back to another version, name its backup. $SAFE"; fi
+    fi
     TO="$(version_of "$image")"
 }
 
@@ -1481,11 +1724,11 @@ is_our_nightly() {
 
 # Puts a backup's messages, accounts and files back, on the version that
 # runs here now; on a new machine, sets the server up again from it.
-restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check]
-    local which yes a folder domain installed
-    which=latest yes=""
+restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check] [--releases]
+    local which yes a folder domain installed to_releases
+    which=latest yes="" to_releases=""
     for a in "$@"; do
-        case "$a" in --yes) yes=1 ;; --skip-dns-check) SKIP_DNS_CHECK=1 ;; *) which="$a" ;; esac
+        case "$a" in --yes) yes=1 ;; --skip-dns-check) SKIP_DNS_CHECK=1 ;; --releases) to_releases=1 ;; *) which="$a" ;; esac
     done
     case "$which" in */*) which="$(cd "$which" 2>/dev/null && pwd)" || fail "There's no folder $which. Nothing was changed." ;; esac
     begin
@@ -1530,11 +1773,10 @@ made_at() { # made_at <folder>: in seconds since 1970
 }
 backup_time() { date -u -d "@$(made_at "$1")" '+%-d %b %Y at %H:%M UTC'; } # backup_time <folder>
 
-# The SQL a restore runs, from this installation, else from where its
-# files come from.
+# The SQL a restore runs, which each update brings.
 get_after_restore() {
     AFTER_RESTORE="$DIR/after-restore.sql"
-    [ -f "$AFTER_RESTORE" ] || fetch after-restore.sql "$DIR"
+    [ -f "$AFTER_RESTORE" ] || fail "$AFTER_RESTORE, which this needs, is gone. To get it again: sudo $MOOSE update. $SAFE"
 }
 
 # The server here runs on while the backup is loaded beside it.
@@ -1643,7 +1885,7 @@ say_restored() { # say_restored <folder>
 # a new one, or this one after its disk was lost. It runs the newest version
 # unless the server kept to one.
 restore_new() { # restore_new <folder>
-    local f from was now
+    local f from was now image follows held keeps ran
     # A folder copied whole from the old machine has the settings already,
     # and they may be newer than the backup's.
     from="$1/.env"
@@ -1651,24 +1893,50 @@ restore_new() { # restore_new <folder>
     TLS="${MOOSE_TLS:-$(setting MOOSE_TLS "$from")}"
     TLS="${TLS:-public}"
     SAFE="Nothing was changed."
+    is_half_restored || [ -f "$DIR/.env" ] || refuse_second_server
+    image="$(setting MOOSE_IMAGE "$from")" follows="$image" keeps=""
+    held="$(dirname "$from")/.held"
+    if [ -n "$to_releases" ]; then
+        follows=""
+    elif [ -f "$held" ]; then
+        follows="$(sed -n '2s/^MOOSE_IMAGE=//p' "$held")"
+        # What it kept to is here, or it's a release, whose page has it.
+        if [ -n "$IMAGE" ]; then :
+        elif image_id "$image" >/dev/null || { [ -z "$SOURCE" ] && [ -f "$1/version" ] && [ "$(sed -n 3p "$held")" = release ]; }; then keeps=1
+        else warn "The version it was held at was built or loaded on the old machine and isn't here, so it gets the newest one"; fi
+    fi
+    choose_software "$follows" "sh install.sh restore $1 --releases"
+    ran="$(versions_in "$1/version" "$1/.newest-ran" "$DIR/.newest-ran" | newest_of)"
+    doing "Fetching the newest version"
+    if ! is_handed_over; then
+        # shellcheck disable=SC2086 # a version or nothing
+        get_newest $ran
+        hand_over restore "$1" ${yes:+--yes} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases}
+    fi
+    get_rest
+    clear_line
+    [ -n "$ran$SOURCE" ] || warn "The backup doesn't say which version ran, so whether $VERSION, which it gets now, is older couldn't be told. If $RELEASES shows a newer one, stop this now with Ctrl-C"
+    if [ -n "$keeps" ]; then
+        for f in $STACK; do cp "$1/$f" "$NEXT/$f" || fail "The backup has no $f. $SAFE"; done
+    fi
     if ! is_half_restored; then
-        [ -f "$DIR/.env" ] || refuse_second_server
         say "Setting up $domain on this machine from the backup. If it ran on another"
         say "machine, stop it there first: two with one name would split your community."
         say ""
         # Its own web server would hold the ports this looks at.
         [ -n "$(container caddy)" ] || check_dns "$domain"
     fi
-    for f in $STACK; do
-        if [ -z "$(setting MOOSE_IMAGE "$from")" ]; then
-            fetch "$f" "$DIR"
-        elif [ ! -f "$DIR/$f" ]; then
-            cp "$1/$f" "$DIR/$f" || fail "The backup has no $f. $SAFE"
-            MADE="$MADE $f"
-        fi
-    done
-    for f in $TOOLS; do fetch "$f" "$DIR"; done
-    [ -f "$DIR/.env" ] || [ ! -f "$1/.held" ] || cp "$1/.held" "$DIR/.held"
+    if [ -n "$keeps" ]; then
+        image_id "$image" >/dev/null || bring_back "$image" "$(cat "$1/version")"
+    elif [ -z "$SOURCE" ]; then
+        get_image
+        IMAGE="moose-release:$VERSION"
+    fi
+    # shellcheck disable=SC2086 # a list of names
+    put_in_place $STACK $TOOLS
+    if [ -z "$keeps" ]; then rm -f "${DIR:?}/.held"
+    elif [ "$held" != "$DIR/.held" ]; then cp "$held" "$DIR/.held"; fi
+    [ -z "$ran" ] || printf '%s\n' "$ran" > "$DIR/.newest-ran"
     # From here a run that stopped can be finished by running it again.
     SAFE="Nothing is lost: the backup is untouched. Run the same command again to finish."
     echo new > "$DIR/.restoring"
@@ -1676,7 +1944,7 @@ restore_new() { # restore_new <folder>
     was="$(setting MOOSE_PUBLIC_IP "$from")"
     # Both are this machine's own.
     (umask 077; sed -e '/^MOOSE_PUBLIC_IP=/d' -e '/^MOOSE_MEMORY_MB=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
-    ensure_env "$domain" "$DIR/.env"
+    ensure_env "$domain" "$DIR/.env" "$IMAGE"
     now="$(setting MOOSE_PUBLIC_IP)"
     [ -z "$was" ] || [ "$was" = "$now" ] || ok "Calls go to $now from now on, not to $was"
     forget_environment
@@ -1980,10 +2248,10 @@ look_at_memory() {
 }
 
 # A server whose clock is wrong turns people away, saying theirs is. Asked
-# is the registry that updates come from.
+# is where updates come from.
 look_at_clock() {
     local theirs off
-    theirs="$(curl -skI --max-time 5 https://ghcr.io/v2/ 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -n 1)"
+    theirs="$(curl -skI --max-time 5 https://github.com/ 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -n 1)"
     if [ -n "$theirs" ] && off=$(($(date +%s) - $(date -d "$theirs" +%s))); then
         off="${off#-}"
         if [ "$off" -le 30 ]; then ok "The clock is right"
@@ -2101,10 +2369,10 @@ uninstall() { # uninstall [--delete-data]
             docker volume inspect "$v" >/dev/null 2>&1 || continue
             docker volume rm "$v" >> "$LOG" 2>&1 || fail "Docker didn't delete the volume $v. $(last_line < "$LOG") $SAFE"
         done
-        docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' \
+        docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log good .changing .restoring .held .loading .env.failed .env; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log good .changing .restoring .held .newest-ran .loading .env.failed .env; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
@@ -2122,6 +2390,8 @@ usage() {
     use doctor "see how the server is doing, and what to mend"
     use update "back up, then update; goes back by itself if it fails"
     use "update --newest" "the same, after a rollback"
+    use "update --releases" "the same, to change from an image you built to the"
+    use "" "signed releases"
     use "rollback [<backup>]" "go back to the version before, keeping messages as they are"
     use backup "back up now (it also happens each night)"
     use "restore [latest | <backup> | <folder>]"

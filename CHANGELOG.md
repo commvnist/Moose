@@ -8,12 +8,21 @@ doesn't exist.
 
 ## [Unreleased]
 
+To update a server from 0.8.1, run `sudo moose update --newest --releases`
+once. This one step still runs the new install script unchecked, as every
+update did until now; docs/self-hosting.md, "Updating", says how to check it
+by hand.
+
 ### Added
 
 - **Owners are told when another server's key changed.** Servers know each
   other by a key each publishes under its own name. When a server yours
   deals with has another key than before, `sudo moose doctor` says so for
   14 days, and the server's log names it once a day with what to do.
+- **A release holds all that a server is installed from:** the server image
+  as a file and the install files, signed with the rest. `RELEASE` in it
+  names the version, the day and each file's size, in a form other programs
+  can read (docs/releases.md).
 
 ### Changed
 
@@ -21,6 +30,16 @@ doesn't exist.
   change in one, such as adding hundreds of devices, held up messages in
   every other until it was stored. Now it holds up only its own
   conversation, or the community where it is in the community.
+- **Installing takes two commands and no build:** download `install.sh` from
+  the newest release and run it. The server comes with the release (about
+  50 MB) and needs no registry. `ssh-keygen` must be there, from OpenSSH 8.1
+  or later.
+- **Running your own build has to be said each time,** with `MOOSE_IMAGE` and
+  `MOOSE_SOURCE` (docs/self-hosting.md, "Building it yourself").
+  `MOOSE_SOURCE` now only takes a folder. Without them a server that runs an
+  image you built stops its update and says so.
+- `MOOSE_RELEASE` names another place to take a release from, such as a
+  folder on a machine that can't download.
 
 ### Fixed
 
@@ -34,6 +53,14 @@ doesn't exist.
   a new place can still be refused while someone guesses, and your home is
   one once your provider gives it another IPv4 address. A passkey still
   signs in there, and devices already signed in stay so.
+
+### Security
+
+- **Servers install and update only signed releases.** `moose update` used to
+  run whatever was in the repository, as root. Now nothing of a new version
+  is used or run unless the release key signed it, and an older version than
+  has run there is refused. A message says what was wrong and what to do,
+  and the server runs on as it was.
 
 ## [0.8.1] - 2026-12-21
 
