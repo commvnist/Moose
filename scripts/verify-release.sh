@@ -19,8 +19,16 @@ signers="$(pwd)/deploy/release-signers"
 ssh-keygen -Y verify -f "$signers" -I releases@moose -n moose-release \
     -s "$dir/SHA256SUMS.sig" < "$dir/SHA256SUMS"
 (cd "$dir" && sha256sum --strict -c SHA256SUMS)
-for f in RELEASE moosed-linux-amd64 moose-web.tar.gz; do
-    grep -q "  $f\$" "$dir/SHA256SUMS" || { echo "SHA256SUMS doesn't list $f." >&2; exit 1; }
+built="moosed-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql"
+# As install.sh looks for it.
+listed() { awk -v f="$1" 'substr($0, 65) == "  " f { n = 1 } END { exit !n }' "$dir/SHA256SUMS"; }
+for f in RELEASE $built; do
+    listed "$f" || { echo "SHA256SUMS doesn't list $f." >&2; exit 1; }
+done
+# Nor may a file that nobody signed pass for one of the release's.
+for f in "$dir"/*; do
+    case "${f##*/}" in SHA256SUMS | SHA256SUMS.sig) continue ;; esac
+    listed "${f##*/}" || { echo "${f##*/} isn't in SHA256SUMS, so it isn't part of the signed release." >&2; exit 1; }
 done
 commit="$(sed -n 's/^commit \([0-9a-f]*\)$/\1/p' "$dir/RELEASE")"
 [ -n "$commit" ] || { echo "RELEASE names no commit." >&2; exit 1; }
@@ -31,7 +39,7 @@ if [ "$rebuild" = yes ]; then
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
     sh scripts/release-build.sh "$commit" "$work"
-    for f in moosed-linux-amd64 moose-web.tar.gz; do
+    for f in $built; do
         if cmp -s "$dir/$f" "$work/$f"; then
             echo "$f: rebuilt from source to the same bytes."
         else

@@ -6,6 +6,15 @@ Notable changes to Moose, newest first. Versions follow
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
+## [Unreleased]
+
+### Added
+
+- **A release holds all that a server is installed from:** the server image
+  as a file and the install files, signed with the rest. `RELEASE` in it
+  names the version, the day and each file's size, in a form other programs
+  can read (docs/releases.md).
+
 ## [0.8.1] - 2026-12-21
 
 First look under Settings › Devices, and remove any device you don't know:

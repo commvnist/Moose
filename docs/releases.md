@@ -11,20 +11,62 @@ release's.
 
 ## What a release holds
 
-A release `vX.Y.Z` is a git tag and these files (attached to the GitHub
-release, or made by `scripts/release.sh`):
+A release `vX.Y.Z` is a git tag and these files, attached to the GitHub
+release of that tag and made by `scripts/release.sh`:
 
 | File | What it is |
 | --- | --- |
-| `moosed-linux-amd64` | the server, as the image runs it |
-| `moose-web.tar.gz` | the web app the server serves |
-| `RELEASE` | the version and the commit the files were built from |
-| `SHA256SUMS` | the SHA-256 of the three files above |
+| `RELEASE` | the version, the commit, the date, and the size of each file below |
+| `SHA256SUMS` | the SHA-256 of `RELEASE` and of each file below |
 | `SHA256SUMS.sig` | `SHA256SUMS` signed with the release key |
+| `moose-image-linux-amd64.tar.gz` | the server image, for `docker load`: what a server downloads |
+| `install.sh`, `compose.yaml`, `Caddyfile`, `livekit.yaml`, `after-restore.sql` | what installs a server and runs it, from `deploy/` |
+| `moosed-linux-amd64` | the server alone, as it is in the image |
+| `moose-web.tar.gz` | the web app alone, as it is in the image |
+
+A release may hold more files, such as apps. Each has its line in
+`SHA256SUMS` and `RELEASE`, and a file without one isn't part of the release.
 
 The release key is an Ed25519 SSH key. Its public half is in
 [`deploy/release-signers`](../deploy/release-signers), which is how
 `ssh-keygen` and git know it. The tag is signed with the same key.
+
+### The format of `RELEASE`
+
+`RELEASE` is the one place that says which version a release is. For a
+program that looks for a newer one, the newest is always at
+`https://github.com/commvnist/Moose/releases/latest/download/RELEASE`, and
+`SHA256SUMS` and `SHA256SUMS.sig` beside it. A file of a release that is
+known by its version is at
+`https://github.com/commvnist/Moose/releases/download/vX.Y.Z/<file>`.
+
+```
+Moose v0.9.0
+commit 5f0c…64 hexadecimal digits…
+date 2026-12-28
+size 48112345 moose-image-linux-amd64.tar.gz
+size 98765 install.sh
+```
+
+It is UTF-8 text whose lines end in a line feed. The first is `Moose v` and
+the version: three numbers with dots between, compared number by number.
+Each other line is a word, a space and the rest: `commit`; `date`, the day
+of the release as in the changelog; and one `size` for each file, in bytes,
+then the file's name, which has no space in it. Skip a line whose first word
+you don't know: later releases may add some. `date` and `size` are there
+since 0.9.0.
+
+Before using any of it, check in this order, and use nothing if one fails:
+
+1. `SHA256SUMS.sig` is a signature of `SHA256SUMS`, byte for byte, by a key
+   you trust. It is what `ssh-keygen -Y sign` makes (the format is OpenSSH's
+   PROTOCOL.sshsig), with the namespace `moose-release`. The key comes from
+   what you have already, never from the release.
+2. The SHA-256 of `RELEASE` is the one `SHA256SUMS` gives. Its lines are the
+   hash in 64 hexadecimal digits, two spaces, and the file's name.
+3. The version is newer than yours. An old release is signed too, so whoever
+   controls the page can offer it again.
+4. The SHA-256 of each file you take is the one `SHA256SUMS` gives.
 
 ## Checking a release
 
@@ -36,7 +78,9 @@ scripts/verify-release.sh path/to/release-files
 
 It checks the signature on `SHA256SUMS` against `deploy/release-signers`
 and each file against `SHA256SUMS`, and says which commit the release was
-built from. To check the tag:
+built from. It needs all of the release's files in the folder and no others.
+For a release before 0.9.0, use the script of that release's tag. To check
+the tag:
 
 ```sh
 git -c gpg.ssh.allowedSignersFile=deploy/release-signers tag -v vX.Y.Z
@@ -53,7 +97,8 @@ scripts/verify-release.sh --rebuild path/to/release-files
 ```
 
 This also builds the commit `RELEASE` names, with Docker, and checks that
-the server and the web app come out as the same bytes. The build takes
+the server, the web app and the server image come out as the same bytes,
+and that the files from `deploy/` are the commit's. The build takes
 only the commit's files (`git archive`), pins every base image by digest
 (`deploy/Dockerfile`), installs locked dependencies, and takes every
 timestamp from the commit, so any machine makes the same files. It needs
@@ -100,15 +145,17 @@ diff -r web-release web-image && echo "The same web app."
    the changelog has a dated section for it, and every check passes
    (`scripts/check.sh`). Then it builds the files into
    `dist/release/vX.Y.Z/`, signs `SHA256SUMS` and makes the signed tag.
-3. Publish the five files on the tag's GitHub release, with the
-   changelog's section as its notes.
+3. Publish every file in that folder on the tag's GitHub release, with the
+   changelog's section as its notes, and mark it as the latest release.
+   Never publish other files under a version that was published: make a new
+   version.
 4. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
    before announcing it, so a release that doesn't reproduce is caught by
    its maker.
 
-The server image is built from the same commit (`docker build -f
-deploy/Dockerfile --target release`); its `moosed` and web files are
-the ones the `artifacts` stage writes.
+The image is put together from the `release` stage of `deploy/Dockerfile`,
+the one `docker build` makes by default. Its `moosed` and web files are the
+ones released beside it.
 
 To replace the release key, list the new key in `deploy/release-signers`
 and publish one last release signed by the old key that carries the

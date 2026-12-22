@@ -73,11 +73,45 @@ FROM runtime AS release
 COPY --from=web /src/web/dist /usr/share/moose/web
 COPY --from=build --chmod=0755 /moosed /usr/local/bin/moosed
 
-# A release's files, for `docker build --target artifacts --output
-# type=local,dest=<dir>`: the server for linux/amd64 and the web app.
+# The `release` image as one file for `docker load`, the same bytes from any
+# build of a commit: put together here, since what Docker saves holds the
+# time of the build. Its settings are those of `runtime` above; change both.
+# The first layer has no times of its own, so releases on the same base
+# share it on a server's disk.
+FROM runtime AS image
+USER 0
+ARG SOURCE_DATE_EPOCH=0
+COPY Cargo.toml /src/
+RUN --mount=type=bind,from=runtime,target=/runtime \
+    --mount=type=bind,from=release,target=/release <<'EOF'
+set -eu
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' /src/Cargo.toml | head -n 1)"
+mkdir /image && cd /image
+pack() { tar --format=gnu --sort=name --owner=0 --group=0 --numeric-owner "$@"; }
+# The base keeps its owners.
+tar --format=gnu --sort=name --mtime=@0 --numeric-owner -C /runtime -cf base.tar .
+pack --mtime="@$SOURCE_DATE_EPOCH" -C /release -cf moose.tar usr/local/bin/moosed usr/share/moose
+sum() { sha256sum "$1" | cut -d' ' -f1; }
+cat > config.json <<JSON
+{"architecture":"amd64","os":"linux","created":"$(date -u -d "@$SOURCE_DATE_EPOCH" +%FT%TZ)",
+"config":{"User":"10001:10001","WorkingDir":"/","ExposedPorts":{"8080/tcp":{}},
+"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","MOOSE_LISTEN=0.0.0.0:8080"],
+"Healthcheck":{"Test":["CMD","/usr/local/bin/moosed","healthcheck"],"Interval":10000000000,"Timeout":6000000000,"StartPeriod":20000000000,"Retries":3},
+"Entrypoint":["/usr/local/bin/moosed"],"Cmd":["serve"]},
+"rootfs":{"type":"layers","diff_ids":["sha256:$(sum base.tar)","sha256:$(sum moose.tar)"]},
+"history":[{"created_by":"runtime"},{"created_by":"release"}]}
+JSON
+echo "[{\"Config\":\"config.json\",\"RepoTags\":[\"moose-release:$version\"],\"Layers\":[\"base.tar\",\"moose.tar\"]}]" > manifest.json
+pack --mtime="@$SOURCE_DATE_EPOCH" -cf - manifest.json config.json base.tar moose.tar | gzip -9 -n > /moose-image-linux-amd64.tar.gz
+EOF
+
+# A release's files that are built, for `docker build --target artifacts
+# --output type=local,dest=<dir>`: the server for linux/amd64, the web app,
+# and the image that holds both.
 FROM scratch AS artifacts
 COPY --from=build /moosed /moosed-linux-amd64
 COPY --from=web /moose-web.tar.gz /moose-web.tar.gz
+COPY --from=image /moose-image-linux-amd64.tar.gz /moose-image-linux-amd64.tar.gz
 
 # What a build makes that names no stage is the last one: the server image.
 FROM release
