@@ -34,6 +34,12 @@ grep -qF "$public" deploy/release-signers || {
     echo "The key at $key isn't listed in deploy/release-signers." >&2
     exit 1
 }
+# Servers go by the keys in the install script they have.
+keys() { grep '^releases@moose ' "$1"; }
+[ "$(keys deploy/install.sh)" = "$(keys deploy/release-signers)" ] || {
+    echo "deploy/install.sh and deploy/release-signers list different keys." >&2
+    exit 1
+}
 # Files git doesn't know count too: the checks would see them.
 same_as_commit() {
     [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$commit" ] || {

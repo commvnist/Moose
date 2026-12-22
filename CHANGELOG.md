@@ -2,11 +2,37 @@
 
 Notable changes to Moose, newest first. Versions follow
 [Semantic Versioning](https://semver.org/). A published release has the tag
-`v<version>` and the server image `ghcr.io/commvnist/moose:v<version>`.
+`v<version>` and signed files (docs/releases.md).
 Not every version below was published, so a heading may link to a page that
 doesn't exist.
 
 ## [Unreleased]
+
+To update a server from 0.8.1, run `sudo moose update --newest --releases`
+once. This one step still runs the new install script unchecked, as every
+update did until now; docs/self-hosting.md, "Updating", says how to check it
+by hand.
+
+### Security
+
+- **Servers install and update only signed releases.** `moose update` used to
+  run whatever was in the repository, as root. Now nothing of a new version
+  is used or run unless the release key signed it, and an older version than
+  has run there is refused. A message says what was wrong and what to do,
+  and the server runs on as it was.
+
+### Changed
+
+- **Installing takes two commands and no build:** download `install.sh` from
+  the newest release and run it. The server comes with the release (about
+  50 MB) and needs no registry. `ssh-keygen` must be there, from OpenSSH 8.1
+  or later.
+- **Running your own build has to be said each time,** with `MOOSE_IMAGE` and
+  `MOOSE_SOURCE` (docs/self-hosting.md, "Building it yourself").
+  `MOOSE_SOURCE` now only takes a folder. Without them a server that runs an
+  image you built stops its update and says so.
+- `MOOSE_RELEASE` names another place to take a release from, such as a
+  folder on a machine that can't download.
 
 ### Added
 

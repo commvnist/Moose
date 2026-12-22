@@ -8,7 +8,7 @@
 - [When something is wrong](#when-something-is-wrong)
 - [Taking the server down](#taking-the-server-down)
 - [Every setting](#every-setting)
-- [More](#more): pinning a release, calls on strict networks, privacy, bots
+- [More](#more): checking what you run, building it yourself, calls on strict networks, privacy, bots
 
 How your server works with other servers is [on its own page](other-servers.md).
 
@@ -49,19 +49,20 @@ with other services (single sign-on).
 
 ## Install
 
-No release is published yet, so there is no server image to download. Build
-it on the machine itself, which takes Git 2.29 or later, about 10 GB of disk
-and half an hour or more:
-
 ```sh
-git clone https://github.com/commvnist/Moose
-cd Moose
-sudo docker build -f deploy/Dockerfile -t moose .
-sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
+curl -fLO https://github.com/commvnist/Moose/releases/latest/download/install.sh
+sudo sh install.sh chat.example.org
 ```
 
-Keep the folder: updates are built there. PostgreSQL, Valkey, LiveKit and
-Caddy are downloaded, as exactly the images `deploy/compose.yaml` names.
+This installs the newest [release](https://github.com/commvnist/Moose/releases):
+the server (about 50 MB to download), then PostgreSQL, Valkey, LiveKit and
+Caddy (about 210 MB). The script checks that the release is signed with the
+project's key before it uses any of it. Nobody has checked the script
+itself: [Checking what you run](#checking-what-you-run) says how you can,
+before you start it. It needs `curl` and `ssh-keygen`, which most systems
+have (the packages `curl` and `openssh-client`; OpenSSH 8.1 or later). To run
+what you built from source instead, see
+[Building it yourself](#building-it-yourself).
 
 It checks that the name reaches this machine, starts the server with HTTPS,
 and prints a link. Open the link to set the server up and become its owner.
@@ -128,23 +129,35 @@ Notifications need no setting up.
 
 ## Updating
 
-In the folder you built the server in:
-
 ```sh
-git pull
-sudo docker build -f deploy/Dockerfile -t moose .
-sudo MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never moose update
+sudo moose update
 ```
 
-Give both settings each time. Without them, `moose update` looks for a
-published server image. There is none yet, so it stops and changes nothing.
+It downloads the newest release (about 50 MB, or about 130 KB if there is
+nothing new) and checks it: signed with the release key, every file as it
+was signed, and no older than any version that has run here. If any of this is
+wrong, it says so and stops before it uses or changes anything. What to do
+then is in [releases.md](releases.md#if-a-release-is-refused).
 
-It fetches the new version's files and checks your settings with it while the
-server runs on. If there is something new, it backs up the database, reads
-that backup back, and starts the new version. If that doesn't start, or
-HTTPS stops working, it goes back by itself to the version that ran, and
-says why. Then nothing was lost. An update that would leave less than 1 GB
-free stops with nothing changed.
+Then it checks your settings with the new version while the server runs on,
+backs up the database, reads that backup back, and starts the new version.
+If that doesn't start, or HTTPS stops working, it goes back by itself to the
+version that ran, and says why. Then nothing was lost. An update that would
+leave less than 1 GB free stops with nothing changed.
+
+**From 0.8.1,** run this once, also if you built the server yourself:
+
+```sh
+sudo moose update --newest --releases
+```
+
+This one step still goes the old way: the script of 0.8.1 fetches the new
+script from the repository and runs it unchecked, and the new one then
+checks everything else. To check that step too, download the new script,
+[check it by hand](#checking-what-you-run), and let it do the update:
+`sudo sh install.sh update --releases`. From then on `sudo moose update` is
+enough. If you'd rather go on building it yourself, see
+[Building it yourself](#building-it-yourself).
 
 A server of 0.7.0 or earlier can't be updated: install anew, as the
 [changelog](../CHANGELOG.md) of 0.8.0 says.
@@ -292,11 +305,14 @@ notice when a copy or snapshot of the whole disk is put back: say
 4. On the new machine, with Docker installed:
 
 ```sh
-git clone https://github.com/commvnist/Moose
-cd Moose
-sudo docker build -f deploy/Dockerfile -t moose .
-sudo MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh restore /root/20261219T101500Z
+curl -fLO https://github.com/commvnist/Moose/releases/latest/download/install.sh
+sudo sh install.sh restore /root/20261219T101500Z
 ```
+
+It sets up the newest release. If the old machine ran an image you built, it
+says so and stops: add `--releases` to go over to the signed releases, or
+[build it here](#building-it-yourself) first. After a rollback, it sets up
+the release you went back to, or the newest one if that was a build of yours.
 
 People's apps carry on by themselves once DNS points at the new machine. The
 same command brings a server back after its machine is lost.
@@ -378,34 +394,101 @@ something of your own, put it in another Compose file and name that in
 
 ### Checking what you run
 
-You build the server from the source you cloned, so what you check is that
-source: `git log -1` in its folder says which commit it is. No release is
-signed or published yet. Once one is, [releases.md](releases.md) says how to
-check its signature and rebuild it.
+**The first install trusts GitHub.** You run, as root, the script that its
+page gives you at that moment. The key that releases are checked against is
+in that script, so a changed script could bring a key of its own. To check
+it before you run it, take the key from somewhere else than that page: from
+someone who runs a server already (`grep ssh-ed25519 /opt/moose/install.sh`)
+or a copy of the repository you've had for a while
+([deploy/release-signers](../deploy/release-signers)). Write it on one line
+to a file called `signers`, as here:
+
+```
+releases@moose ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN8+Jg/CYpprK1fN+DpYk7j0f6tQ25aHpBWLiE3JAdbv
+```
+
+Then, in the folder with `install.sh`:
+
+```sh
+curl -fLO https://github.com/commvnist/Moose/releases/latest/download/SHA256SUMS
+curl -fLO https://github.com/commvnist/Moose/releases/latest/download/SHA256SUMS.sig
+ssh-keygen -Y verify -f signers -I releases@moose -n moose-release -s SHA256SUMS.sig < SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+It is the released script if this prints `Good "moose-release" signature` and
+`install.sh: OK`.
+
+**Updates trust the key, not GitHub.** An installed server takes only what is
+signed with a key its own script names, and nothing older than has run on it.
+Someone who takes over the repository or its page of releases can't have
+your server run their code. They can keep a new version from you:
+`moose update` then says you have the newest. It names that version's date,
+so if that is long ago, look at the changelog or ask others. Whoever has the
+release key itself, or root on your machine, can have the server run
+anything.
+
+[releases.md](releases.md) says how to check that a release is built from
+the published source, and compares what your server runs with it. The other
+four images are named by digest in the signed `compose.yaml`.
+
+### Building it yourself
+
+This takes Git 2.29 or later, about 10 GB of disk and half an hour or more,
+on the machine the server runs on:
+
+```sh
+git clone https://github.com/commvnist/Moose
+cd Moose
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never sh deploy/install.sh chat.example.org
+```
+
+Keep the folder. To update, in the same folder:
+
+```sh
+git pull
+sudo docker build -f deploy/Dockerfile -t moose .
+sudo MOOSE_IMAGE=moose MOOSE_SOURCE="$PWD/deploy" MOOSE_PULL=never moose update
+```
+
+`MOOSE_SOURCE` and `MOOSE_IMAGE` say that you want your own build, which
+nothing can check but you: the update runs the `install.sh` in that folder,
+as root. Give them each time. Without them, `moose update` stops, so that it
+never puts a release in place of your build by itself. After a rollback, add
+`--newest`: until then the server stays on the version it went back to, and
+the update stops when you give it a build. To go over to the releases:
+`sudo moose update --releases`. On a new machine, build first and
+give the same settings to `restore`.
 
 The build takes its base images by digest and its dependencies by lockfile,
-and `compose.yaml` names the other four images by digest, so all of them
-change only when the source does.
-
-An update checks no signature. It runs, as root, the `install.sh` in the
-folder `MOOSE_SOURCE` names, or the one on `main` at GitHub without it.
+so they change only when the source does. To build a particular version, name
+its tag or commit before: `git switch --detach <commit>`. Read
+[CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier one.
 
 ### A machine that can't download
 
-`MOOSE_PULL=never` keeps the installer from looking for the server's image
-anywhere but on the machine. It still downloads the other four images where
-they are missing. To bring them all from another machine, use `docker save`
-and `docker load`. The machine then needs Docker's containerd image store,
-the default on new installs since Docker 29: `docker info` shows
-`driver-type: io.containerd.snapshotter.v1`. The older store doesn't know
-loaded images by their digest, and the installer tries to download them.
+Download all files of a release elsewhere, copy them to the machine in one
+folder, and name it: `sudo MOOSE_RELEASE=/root/moose-release moose update`,
+or `sudo MOOSE_RELEASE=/root/moose-release sh install.sh chat.example.org`.
+They are checked all the same. The other four images, named in the release's
+`compose.yaml`, come with `docker save` and `docker load`. The machine then
+needs Docker's containerd image store, the default on new installs since
+Docker 29: `docker info` shows `driver-type: io.containerd.snapshotter.v1`.
+The older store doesn't know loaded images by their digest, and the
+installer tries to download them.
 
 ### Pinning a release
 
-The server stays on what you built last: nothing updates it by itself. To
-build a particular version, name its commit before the build:
-`git switch --detach <commit>`. Read [CHANGELOG.md](../CHANGELOG.md) before
-moving back to an earlier one.
+Nothing updates the server by itself. To install or update to a particular
+release rather than the newest, name where it is:
+
+```sh
+sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.9.0 moose update
+```
+
+It must be signed like any other, and no older than what has run. To go back,
+use `sudo moose rollback`.
 
 ### What the server keeps about people
 

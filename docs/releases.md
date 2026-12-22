@@ -1,13 +1,11 @@
 # Releases: checking and rebuilding them
 
-**No signed release is published yet.** Until one is, build the server from
-source ([self-hosting.md](self-hosting.md#install)). This page says what a
-release will hold and how to check it.
-
 Each release is signed, and anyone can rebuild it from its source to the same
 bytes. That lets you check that a release's files are the published source
 code and nothing else, and that the server and web app in your image are the
-release's.
+release's. `install.sh` and `moose update` check the signature by themselves
+([self-hosting.md](self-hosting.md#checking-what-you-run)). They install
+releases from 0.9.0 on.
 
 ## What a release holds
 
@@ -109,6 +107,7 @@ To check a running server against a release, compare the files inside
 its image:
 
 ```sh
+MOOSE_IMAGE=$(sudo docker inspect -f '{{.Image}}' moose-moosed-1)
 id=$(docker create "$MOOSE_IMAGE")
 docker cp "$id:/usr/local/bin/moosed" - | tar -xO | sha256sum
 docker rm "$id"
@@ -144,12 +143,18 @@ diff -r web-release web-image && echo "The same web app."
    It stops unless the commit is on `main` at GitHub, the versions agree,
    the changelog has a dated section for it, and every check passes
    (`scripts/check.sh`). Then it builds the files into
-   `dist/release/vX.Y.Z/`, signs `SHA256SUMS` and makes the signed tag.
-3. Publish every file in that folder on the tag's GitHub release, with the
+   `dist/release/vX.Y.Z/`, checks that the image starts, signs `SHA256SUMS`
+   and makes the signed tag.
+3. Try it on a machine without a server, as a new owner would, with a name
+   that points at that machine: copy the folder there and run
+   `sudo MOOSE_RELEASE=<folder> sh <folder>/install.sh <name>`. Open the link
+   it prints and send a message. Don't publish a release that wasn't
+   installed once.
+4. Publish every file in that folder on the tag's GitHub release, with the
    changelog's section as its notes, and mark it as the latest release.
    Never publish other files under a version that was published: make a new
    version.
-4. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
+5. Rebuild on a second machine with `scripts/verify-release.sh --rebuild`
    before announcing it, so a release that doesn't reproduce is caught by
    its maker.
 
@@ -157,8 +162,62 @@ The image is put together from the `release` stage of `deploy/Dockerfile`,
 the one `docker build` makes by default. Its `moosed` and web files are the
 ones released beside it.
 
-To replace the release key, list the new key in `deploy/release-signers`
-and publish one last release signed by the old key that carries the
-change, so people who trust the old key learn the new one from it. If the
-old key was exposed, say so in the release notes instead, since a release
-it signs proves nothing.
+## If a release is refused
+
+`moose update` stops, with nothing changed, when what the page offers isn't
+what it should be:
+
+- **A file isn't the one that was signed.** It differs, or it is longer than
+  the release says. A download can go wrong: run the update again. If it stays
+  so, the file on the page was changed.
+- **The release isn't signed with a key this server trusts.** It was changed,
+  or the release key was replaced while your server missed the releases in
+  between. First ask people you know who run a server, or the maintainers by a
+  way that isn't the repository, whether the key was replaced and why: whoever
+  changed the release may have changed this file too. **If the old key leaked,
+  take nothing it signed,** and replace the script by hand
+  ([below](#replacing-the-release-key-maintainers)). If it was replaced in
+  good order, update first to the release that brought the new key, which the
+  old one signed, with its version in place of 0.9.5:
+  `sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.9.5 moose update`.
+  If it is refused too, don't go around it with an install script or a key
+  from the same page.
+- **The release is older than one that has run here.** The page was changed,
+  or a release was withdrawn. After a rollback that counts too: wait for a
+  release newer than the one you went back from.
+
+Your server runs on as it was. If something on the page was changed, report
+it as [SECURITY.md](../SECURITY.md) says.
+
+## Replacing the release key (maintainers)
+
+Servers trust the keys named in the install script they have, so a new key
+has to reach them under the old one:
+
+1. Add the new key's line beside the old one, in `deploy/release-signers` and
+   in `SIGNERS` in `deploy/install.sh`. `release.sh` stops if the two differ.
+2. Release that, signed with the old key. Servers that update now trust both
+   keys. Name this release in the changelog as the one that brings the new
+   key, and keep its files published for good: servers that missed it have
+   to go through it.
+3. Go on signing with the old key for a few months, so that few servers miss
+   it. Then sign with the new one, and take the old line out of both files in
+   the first release signed so.
+
+**If the old key is lost,** nothing can be signed that installed servers
+take, and **if someone else may have it,** a release it signs proves nothing.
+In both cases, put only the new key in both files, release, and announce
+through every channel you have, not only the repository, that each owner has
+to replace the script by hand: download the new `install.sh`, check it
+against the new key's fingerprint from that announcement
+([how](self-hosting.md#checking-what-you-run)), and run
+`sudo sh install.sh update`. An exposed key can be used against servers until
+their owners have done that. A server that a rollback holds at its version
+stays on it, and still gets the new script. To see which keys a server
+trusts: `grep '^releases@moose' /opt/moose/install.sh`.
+
+**What the old key signed** is refused once a server no longer trusts it. That
+matters where a `rollback`, or a restore on a new machine, needs the image of
+such a release and it's no longer there: it stops, with the message about the
+key, though nobody changed anything. The server runs on as it was, and a
+restore works with `--releases`, which takes the newest release.

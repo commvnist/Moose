@@ -64,7 +64,7 @@ services:
 
   moosed:
     <<: *rights
-    image: ${MOOSE_IMAGE:-ghcr.io/commvnist/moose:latest}
+    image: ${MOOSE_IMAGE:?run sudo moose update, which sets it}
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     networks: [default, database]
     logging: *logging
