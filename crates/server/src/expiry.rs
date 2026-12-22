@@ -3,7 +3,7 @@
 //! that, hourly. What the log says of a timer only tells apps what to ask
 //! for, so it deletes nothing here.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -83,22 +83,25 @@ pub async fn sweep(app: &App, now: u64) -> Result<(), ServerError> {
         );
         return Ok(());
     }
-    let mut spaces = BTreeSet::new();
-    while mark_due(&app.pool, now, &mut spaces).await? {}
+    while mark_due(&app.pool, now).await? {}
+    // Asked of the rows, so that what a sweep cut short left marked, or a
+    // copy stored so, is cleared too.
     let mut conn = app.pool.acquire().await?;
+    let spaces: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT space FROM messages m
+         WHERE deleted_hash IS NOT NULL
+           AND (envelope <> '' OR id <> (SELECT max(id) FROM messages WHERE space = m.space))",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     for space in spaces {
         crate::delivery::clear_deleted(&mut conn, space, 0).await?;
     }
     Ok(())
 }
 
-/// Marks a batch of due messages deleted, adding their spaces to `spaces`;
-/// whether there may be more.
-async fn mark_due(
-    pool: &PgPool,
-    now: u64,
-    spaces: &mut BTreeSet<i64>,
-) -> Result<bool, ServerError> {
+/// Marks a batch of due messages deleted; whether there may be more.
+async fn mark_due(pool: &PgPool, now: u64) -> Result<bool, ServerError> {
     let mut tx = pool.begin().await?;
     let due: Vec<(i64, i64)> = sqlx::query_as(
         "WITH due AS MATERIALIZED (
@@ -113,7 +116,7 @@ async fn mark_due(
     .bind(BATCH)
     .fetch_all(&mut *tx)
     .await?;
-    let mut ids: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+    let mut ids: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
     for (space, id) in &due {
         ids.entry(*space).or_default().push(*id);
     }
@@ -121,7 +124,6 @@ async fn mark_due(
         crate::delivery::mark_deleted(&mut tx, *space, ids).await?;
     }
     tx.commit().await?;
-    spaces.extend(ids.into_keys());
     Ok(due.len() as i64 == BATCH)
 }
 

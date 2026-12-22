@@ -197,6 +197,29 @@ async fn a_clock_that_jumps_ahead_deletes_nothing_at_first() {
     assert_eq!(stored(&server, id).await, None);
 }
 
+/// What a sweep cut short had only marked goes with the next, though nobody
+/// opens the conversation.
+#[tokio::test]
+async fn what_a_sweep_left_marked_is_cleared_by_the_next() {
+    let (server, _, mut a, channel, epoch) = chat(true).await;
+    let text = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        ..Default::default()
+    };
+    let marked = sent(&mut a, &text).await.unwrap().id;
+    let kept = sent(&mut a, &text).await.unwrap().id;
+    sqlx::query("UPDATE messages SET deleted_hash = sha256(envelope) WHERE id = $1")
+        .bind(marked as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    expiry::sweep(&server.app, now_seconds()).await.unwrap();
+    assert_eq!(stored(&server, marked).await, None);
+    assert!(!stored(&server, kept).await.unwrap().1);
+}
+
 /// The newest message's row stays, emptied, until there is a newer one, also
 /// where a moderator deletes it, so that its id is never given again.
 #[tokio::test]
