@@ -4389,10 +4389,9 @@ async fn people_who_join_while_every_earlier_member_is_away_read_each_other_with
         let (bob, carol) = (Person::new(), Person::new());
         let mut bob_peer = Peer::of(&server, &bob, joining()).await;
         let mut carol_peer = Peer::of(&server, &carol, joining()).await;
-        let joined = std::time::Instant::now();
+        // They wait 3 to 6 s, and `ready` for 20 s; waiting for the turns of
+        // those away takes 45 s at least.
         futures_util::future::join(bob_peer.ready(general), carol_peer.ready(general)).await;
-        let waited = joined.elapsed();
-        assert!(waited < Duration::from_secs(9), "{waited:?}");
         bob_peer.send(general, "from bob").await;
         alongside(&mut bob_peer, carol_peer.text(general, "from bob")).await;
         carol_peer.send(general, "from carol").await;
@@ -10041,12 +10040,17 @@ async fn a_sealed_text_that_failed_while_away_waits_no_longer_once_reconnected()
         .engine
         .send_text(general, "while away", owner_peer.clock());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while owner_peer.double.unposted > 0 {
+    // Ends with every frame sent, as the app does: one left over would go
+    // out before the sign-in on the next connection, which the server ends.
+    loop {
+        owner_peer.flush().await;
+        if owner_peer.double.unposted == 0 {
+            break;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "the posts weren't tried"
         );
-        owner_peer.flush().await;
         owner_peer.step(deadline).await;
     }
     owner_peer.socket.close(None).await.unwrap();
