@@ -1269,6 +1269,50 @@ async fn a_copy_counts_as_long_as_one_who_opened_it_is_here() {
     until_checked(&b, "server: a.example waiting").await;
 }
 
+/// A hello due when its server is no longer told the door goes without it,
+/// and the answer says nothing of the door.
+#[tokio::test]
+async fn an_answer_to_a_hello_without_the_door_doesnt_count() {
+    let far = Other::start(true, Duration::ZERO).await;
+    let (server, owner, mut client) = founded_with(|c| {
+        c.door = Door::parse(FIRST);
+        c.peer_origins
+            .insert(host("far.example"), far.origin.clone());
+    })
+    .await;
+    let (bob, mallory) = (Person::new(), Person::new());
+    let home = format!("bob@{DOMAIN}");
+    account(&server, &bob, &home).await;
+    conversation(&server, (&bob, &home), (&mallory, "mallory@far.example")).await;
+    let server = server.restart_with(|_| {}).await;
+    until_checked(&server, "server: far.example ok").await;
+
+    drop(client);
+    (client, _) = Client::login(&server, &owner).await;
+    let ban = Change::Ban(pb::Ban {
+        member: bob.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = client.entry(&owner.identity, ban).await;
+    client.submit(entry).await.unwrap();
+    // Due before who is dealt with is looked at again, a minute after the
+    // start.
+    sqlx::query("UPDATE doors SET next_at = 0, told = NULL")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    until("the hello goes without the door", async || {
+        far.doors(doors::HELLO).last() == Some(&None)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lines = checked(&server).await;
+    assert!(
+        !lines.contains(&"server: far.example ok".into()),
+        "{lines:?}"
+    );
+}
+
 /// Someone banned can found a conversation, and be in it as somebody else
 /// too, whom nobody here knows.
 #[tokio::test]

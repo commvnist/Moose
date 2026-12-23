@@ -203,7 +203,7 @@ async fn a_copy_kept_for_the_network_tells_its_members_homes_no_door() {
     let lines = moose_server::doors::check_in(&b.app.config, b.pool.clone());
     let lines = lines.await.unwrap();
     assert!(
-        lines.contains(&"server: far.example unopened".into()),
+        lines.contains(&"server: far.example untold".into()),
         "{lines:?}"
     );
     for path in ["/v1/peer/replicas", "/v1/peer/spaces/"] {

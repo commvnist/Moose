@@ -185,7 +185,9 @@ struct Told {
 /// What [`told_to`] finds.
 pub(crate) struct Dealings {
     pub told: BTreeSet<Host>,
-    /// Those that would be told once someone here opens a copy they are in.
+    /// Those that would be told once someone here opens a copy they are in,
+    /// which somebody asked this server for. Nobody relies on it for one
+    /// kept for the network alone until they open that.
     pub unopened: BTreeSet<Host>,
 }
 
@@ -383,16 +385,24 @@ async fn told_to(app: &App) -> Result<Dealings, ServerError> {
         told.insert(home);
     }
     ours.retain(|key| !barred.contains(key));
-    type Copy = (i64, String, Vec<u8>, Option<Vec<u8>>);
+    // One kept for the network alone is charged to a server's key.
+    type Copy = (i64, String, Vec<u8>, Option<Vec<u8>>, bool);
     let copies: Vec<Copy> = sqlx::query_as(
-        "SELECT id, moved_from, creator, opened_by FROM spaces WHERE moved_from IS NOT NULL",
+        "SELECT id, moved_from, creator, opened_by,
+                NOT landed AND EXISTS (SELECT 1 FROM peers WHERE server_key = creator)
+         FROM spaces WHERE moved_from IS NOT NULL",
     )
     .fetch_all(&app.pool)
     .await?;
+    let networks: HashSet<u64> = copies
+        .iter()
+        .filter(|(.., network)| *network)
+        .map(|(space, ..)| *space as u64)
+        .collect();
     // The hub of each, and whether it counts.
     let mut hubs: HashMap<u64, (Option<Host>, bool)> = copies
         .into_iter()
-        .map(|(space, hub, creator, opened_by)| {
+        .map(|(space, hub, creator, opened_by, _)| {
             let counts = ours.contains(&creator) || opened_by.is_some_and(|by| ours.contains(&by));
             (space as u64, (Host::parse(&hub).ok(), counts))
         })
@@ -408,6 +418,9 @@ async fn told_to(app: &App) -> Result<Dealings, ServerError> {
     let mut unopened = BTreeSet::new();
     for space in app.spaces.all().await {
         let (hub, counts) = hubs.remove(&space.space()).unwrap_or((None, true));
+        if !counts && networks.contains(&space.space()) {
+            continue;
+        }
         let keeping = keeping.remove(&space.space()).unwrap_or_default();
         let theirs = space
             .inspect(|c| {
