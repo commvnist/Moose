@@ -23,6 +23,10 @@ use crate::{Engine, Event, Outgoing};
 
 const VIEW: Permissions = Permissions::VIEW_CHANNEL;
 
+/// Whether entries are judged so at all. Off, nothing is judged or kept, and
+/// nothing waits: the server's own refusal is what there is.
+pub const HOLDS_OPENED: bool = true;
+
 /// How a channel is open against the rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
@@ -423,8 +427,9 @@ impl Judged {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Openings {
+    /// [`HOLDS_OPENED`]; this module's tests say it themselves.
+    on: bool,
     /// The log sequence from which entries are judged; 0: none yet.
     pub(crate) judges_from: u64,
     /// Up to where they were (exclusive).
@@ -437,8 +442,31 @@ pub(crate) struct Openings {
     anyway: BTreeMap<Id, u64>,
 }
 
+impl Default for Openings {
+    fn default() -> Self {
+        Self::new(HOLDS_OPENED || cfg!(test))
+    }
+}
+
 impl Openings {
+    fn new(on: bool) -> Self {
+        Self {
+            on,
+            judges_from: 0,
+            judged_to: 0,
+            grants: BTreeMap::new(),
+            anyway: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn restored(state: &pb::ClientState) -> Self {
+        Self::restored_as(HOLDS_OPENED || cfg!(test), state)
+    }
+
+    fn restored_as(on: bool, state: &pb::ClientState) -> Self {
+        if !on {
+            return Self::new(false);
+        }
         let grants = |o: &pb::ChannelOpening| {
             let grants: Option<_> = o.grants.iter().map(Granted::restored).collect();
             Some((o.channel, grants?))
@@ -446,6 +474,7 @@ impl Openings {
         let grants: Option<_> = state.openings.iter().map(grants).collect();
         let anyway = state.opened_anyway.iter();
         Self {
+            on,
             judges_from: state.judges_from,
             // What can't be read is judged again.
             judged_to: if grants.is_some() { state.judged_to } else { 0 },
@@ -477,7 +506,7 @@ impl Openings {
 
     /// The log is known up to `head`: what comes after is judged.
     pub(crate) fn start(&mut self, head: u64) {
-        if self.judges_from == 0 {
+        if self.on && self.judges_from == 0 {
             self.judges_from = head + 1;
         }
     }
@@ -1305,6 +1334,33 @@ mod tests {
         state.log.pop();
         state.openings[0].grants[0].by = vec![1];
         assert_eq!(restored(&state).opening(channel), Some(first.clone()));
+    }
+
+    /// As the app is with [`HOLDS_OPENED`] off.
+    #[test]
+    fn turned_off_nothing_waits_and_nothing_is_kept() {
+        let (mut r, _, mallory) = private();
+        let channel = r.channel;
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
+        assert!(r.e.opening(channel).is_some());
+        // What an app that held it kept is left out as well.
+        let kept = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+        *r.e.openings = Openings::restored_as(false, &kept);
+        assert_eq!(r.e.opening(channel), None);
+        let head = r.log().head_sequence;
+        r.e.openings.start(head);
+        r.write(
+            &mallory,
+            sight(channel, Subject::Role(EVERYONE), true),
+            None,
+        );
+        assert_eq!(r.e.opening(channel), None);
+        assert!(!r.e.let_in(channel, &mallory.public()));
+        says(&mut r, "hello");
+        assert!(r.send_queued(99).is_some());
+        let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+        assert_eq!((state.judges_from, state.judged_to), (0, 0));
+        assert!(state.openings.is_empty() && state.opened_anyway.is_empty());
     }
 
     #[test]
