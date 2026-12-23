@@ -650,6 +650,30 @@ function open(): Promise<IDBDatabase> {
   });
 }
 
+/// Whether the browser deleted the account's database, which it does only
+/// after closing it.
+async function isDeleted(): Promise<boolean> {
+  for (let tries = 0; tries < 6; tries++) {
+    if (await isMissing()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return false;
+}
+
+/// Whether there is none; it isn't made.
+function isMissing(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const request = indexedDB.open(DB, 1);
+    let missing = false;
+    request.onupgradeneeded = () => {
+      missing = true;
+      request.transaction!.abort();
+    };
+    request.onsuccess = () => (request.result.close(), resolve(false));
+    request.onerror = () => resolve(missing);
+  });
+}
+
 function call<T>(db: IDBDatabase, mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest): Promise<T> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, mode);
@@ -803,6 +827,8 @@ export class Store {
     const db = await open();
     db.onversionchange = () => db.close();
     const store = await Store.openedIn(db);
+    // Not by this app: the browser deleted it, or can't go on with it.
+    db.onclose = () => void isDeleted().then((deleted) => store.onClosed(deleted));
     return store;
   }
 
@@ -859,6 +885,10 @@ export class Store {
     });
     await forgetPushNames();
   }
+
+  /// Hears that the browser closed what this has open, and whether it
+  /// `deleted` it.
+  onClosed: (deleted: boolean) => void = () => {};
 
   /// Whether no account was ever here since the browser made this storage.
   neverHeld(): boolean {

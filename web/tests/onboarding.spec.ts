@@ -6978,6 +6978,32 @@ test("a device whose storage the browser deleted says so at the start and leads 
   }
 });
 
+test("a page open while the browser deletes what it stored says so, and what is typed stays to be copied", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page, origin, end } = await oneHome(browser, 104, "rg");
+  try {
+    await send(page, "from before");
+    await expect(log(page).locator(".message:not(.pending)", { hasText: "from before" })).toBeVisible({ timeout: 60_000 });
+    await box(page).fill("half a thought");
+    await page.waitForTimeout(1_000);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "indexeddb" });
+    await expect(page.getByText("What the app stored on this device was deleted, so nothing is sent or received.", { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("You're offline.", { exact: false })).toHaveCount(0);
+    await expect(box(page)).toHaveValue("half a thought");
+    await box(page).press("Enter");
+    await expect(log(page).locator(".message.failed", { hasText: "half a thought" })).toContainText("Not sent", { timeout: 30_000 });
+    await screen(page, "93-storage-deleted-open");
+    await expect(page.getByText("You're offline.", { exact: false })).toHaveCount(0);
+    // Nor made anew behind the person.
+    expect(await page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))).toEqual([]);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "What Moose stored on this device was deleted" })).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await end();
+  }
+});
+
 /// Keeps a tab from hearing what the others tell it.
 const DEAF = `
 {

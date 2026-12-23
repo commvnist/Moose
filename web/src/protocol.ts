@@ -1101,6 +1101,9 @@ export interface Screen {
   /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
+  /// Nothing can be stored here, so nothing is sent or received; `warning`
+  /// says so.
+  storageFails: boolean;
   /// What ends `warning`: signing in to the account on this device, or
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;

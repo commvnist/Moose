@@ -348,6 +348,8 @@ function stale() {
 
 // Whatever ran into another tab's change, though nothing waits for it.
 addEventListener("unhandledrejection", (event) => {
+  // Said already.
+  if (storageGone) return event.preventDefault();
   if (!(event.reason instanceof StaleKey)) return;
   event.preventDefault();
   stale();
@@ -555,6 +557,7 @@ function emptyScreen(host: string): Screen {
     renamed: null,
     stuckIn: [],
     warning: null,
+    storageFails: false,
     signIn: null,
     startedOver: false,
     notice: null,
@@ -1157,6 +1160,7 @@ function pushNow() {
     renamed: saved?.renamedFrom ? { from: saved.renamedFrom, address: info(keysOf(saved).document).address } : null,
     stuckIn: stuckIn(),
     warning: accountWarning(),
+    storageFails: storageGone !== null,
     signIn: signInAgain(),
     startedOver: !!listWarning && startedOver && !inHome(),
     // With no community shown (none at home), Home is.
@@ -1193,7 +1197,7 @@ function setConnection(c: Conn, connection: Connection) {
 let keysUnsettled = false;
 
 function connect(c: Conn) {
-  if (!c.session || c.closed) return;
+  if (!c.session || c.closed || storageGone) return;
   c.retryTimer = null;
   c.turnedAway = false;
   setConnection(c, "connecting");
@@ -1243,7 +1247,7 @@ function connect(c: Conn) {
       setConnection(c, "offline");
     }
     if (!wasSignedIn) copyUnreached(c);
-    if (c.closed || c.halted) return;
+    if (c.closed || c.halted || storageGone) return;
     readReplicasLater(c);
     unrelayLater(c);
     // Back off, with jitter, so a restarted server isn't met by every
@@ -7968,11 +7972,31 @@ function signInAgain(): "again" | "anew" | null {
   return listWarning && saved?.vaultKey && !accountClosed ? (accountLost ? "anew" : "again") : null;
 }
 
+/// Why nothing can be stored any more, since the browser closed the storage.
+let storageGone: string | null = null;
+
+function storageClosed(deleted: boolean) {
+  if (!saved) return;
+  storageGone = deleted
+    ? "What the app stored on this device was deleted, so nothing is sent or received. Copy what you haven't sent before you close the app."
+    : "The app can't store anything on this device any more, so nothing is sent or received. Copy what you haven't sent, then reload the app.";
+  console.error(`moose: the browser ${deleted ? "deleted" : "closed"} this device's storage`);
+  for (const c of allConns()) {
+    if (c.retryTimer) clearTimeout(c.retryTimer);
+    c.retryTimer = null;
+    c.socket?.close();
+    for (const { screen } of [c, ...c.spaces.values()]) {
+      for (const p of screen.pending) p.failed = true;
+    }
+  }
+  push();
+}
+
 /// The account's standing problem. First the one the person can end by
 /// signing in again, since the others may stay for as long as the app is
 /// open and would hide the way back in.
 function accountWarning(): string | null {
-  return (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning;
+  return storageGone ?? (signInAgain() ? listWarning : null) ?? keepWarning ?? (asideNames.length > 0 ? ASIDE_SAID : null) ?? listWarning;
 }
 
 async function lookForAside() {
@@ -11523,6 +11547,7 @@ async function serve(request: Request): Promise<unknown> {
       // one has only from what that tab saves.
       await within(navigator.locks.request(KEYS_LOCK, { mode: "shared" }, () => undefined), KEYS_CHANGE_MS);
       store = await Store.open();
+      store.onClosed = storageClosed;
       const locked = store.locked();
       stepAsked = request.step;
       if (locked) return { locked: lockedWays(locked) };
@@ -11829,6 +11854,7 @@ async function serve(request: Request): Promise<unknown> {
         const held = request.conversation ? keyChangeIn(request.conversation) : null;
         if (held?.hold) throw new Problem(`${held.name}'s safety number changed. Read the notice above before you send.`);
         if (!target) throw new Problem("Not connected yet.");
+        if (storageGone) throw new Problem(storageGone);
         for (const u of files) uploads.delete(u.id);
         target.screen.pending = [...others, pending];
         target.screen.notice = null;
@@ -11864,6 +11890,7 @@ async function serve(request: Request): Promise<unknown> {
       const where = request.conversation ?? active;
       const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
+      if (storageGone) throw new Problem(storageGone);
       const k = placeKnown(where);
       const old = request.op === "edit" && k ? withEdits(k, request.channel, request.target)[0] : undefined;
       if (old && old.sender !== k?.screen.view?.me) throw new Problem(EDIT_OLD_KEYS);

@@ -29,6 +29,7 @@ export function baseScreen(): Screen {
     renamed: null,
     stuckIn: [],
     warning: null,
+    storageFails: false,
     signIn: null,
     startedOver: false,
     notice: null,
