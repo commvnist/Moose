@@ -9734,7 +9734,7 @@ test("in the apps the system's key store keeps a new device's key from its secon
       await startAgain(page);
       await quilting(page);
       devices = await settingsOf(page, "Devices");
-      await expect(devices.getByText("Windows key storage starts the next time you open the app.")).toBeVisible({ timeout: 30_000 });
+      await expect(devices.getByText("Windows key storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
       await screen(page, "75-keys-wait");
       await closeSettings(page);
     }
@@ -9978,7 +9978,7 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
     expect((await lockOf(page))?.trial).toBe(false);
     await devices.getByLabel("Account password").fill("correct horse battery");
     await devices.getByRole("button", { name: "Use Windows key storage", exact: true }).click();
-    await expect(devices.getByText("Windows key storage starts the next time you open the app.")).toBeVisible({ timeout: 30_000 });
+    await expect(devices.getByText("Windows key storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
     // The emptied item is used again.
     expect(items()).toMatch(/^1 /);
     await startAgain(page, store);
@@ -10047,7 +10047,7 @@ test("a device linked by another one keeps its key as it was until the account's
     await devices.getByRole("button", { name: "Use it… (Windows key storage)" }).click();
     await devices.getByLabel("Account password").fill("correct horse battery");
     await devices.getByRole("button", { name: "Use Windows key storage", exact: true }).click();
-    await expect(devices.getByText("Windows key storage starts the next time you open the app.")).toBeVisible({ timeout: 30_000 });
+    await expect(devices.getByText("Windows key storage starts after you quit the app and open it again.")).toBeVisible({ timeout: 30_000 });
     for (let i = 0; i < 2; i++) {
       await startAgain(page, store);
       await page.getByLabel("Your PIN").fill("482913");

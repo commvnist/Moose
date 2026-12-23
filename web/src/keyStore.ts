@@ -45,10 +45,15 @@ export function likelyStore(): KeyStoreKind | null {
   return /Linux/.test(userAgent) ? "keyring" : null;
 }
 
+/// The app looks for a keyring once, as it starts.
+export const KEYRING_AWAY = "Your keyring wasn't available when the app started. Unlock it, quit the app and open it again.";
+
 /// What a person is told of a store that has to answer first.
-export function keeperFailed(kind: KeyStoreKind | null, error: KeyStoreError): string {
+export function keeperFailed(told: KeyStoreKind | null, error: KeyStoreError): string {
+  const kind = told ?? likelyStore();
   const keeper = kind ? KEEPER[kind] : "this device's key storage";
-  if (error === "lost") return `${upper(keeper)} can't open this device's data any more. Close the app and open it again to choose another way.`;
+  if (error === "lost") return `${upper(keeper)} can't open this device's data any more. Quit the app and open it again to choose another way.`;
+  if (error === "none") return kind === "keyring" ? KEYRING_AWAY : `${upper(keeper)} didn't answer. Quit the app and open it again.`;
   return `${upper(keeper)} didn't answer. Try again in a moment.`;
 }
 

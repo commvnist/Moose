@@ -109,7 +109,7 @@ import { MentionOptions } from "./log/writing";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
-import { KEEPER, likelyStore, upper } from "./keyStore";
+import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
 import { useKeyStoreSlow } from "./system";
 import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
@@ -990,7 +990,7 @@ function storeFailure({ kind: told, error }: NonNullable<LockedInfo["store"]>): 
   if (error === "none" && kind === "keyring") {
     return {
       title: "Your keyring isn't available",
-      about: "Your keyring wasn't available when the app started. Unlock it, quit the app and open it again. Your messages are still here.",
+      about: `${KEYRING_AWAY} Your messages are still here.`,
     };
   }
   const about = error === "none" ? "Quit the app and open it again." : "It may the next time you try.";

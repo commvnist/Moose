@@ -1625,8 +1625,10 @@ export interface SystemState {
 ///   password    not before they entered their account's password here
 ///   own         not before they entered the device's own, as the account has none
 ///   noPassword  not before they set one, as neither has any
+///   moved       not here: the account is another server's now
+///   passkey     not while a passkey locks this device
 ///   room        not before the disk has more room
-export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "recovery" | "password" | "own" | "noPassword" | "room";
+export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "recovery" | "password" | "own" | "noPassword" | "moved" | "passkey" | "room";
 
 export interface Envelope {
   id: number;

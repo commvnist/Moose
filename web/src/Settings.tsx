@@ -9,7 +9,7 @@ import { date, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
-import { freeUp, KEEPER, KEY_STORAGE, upper, type KeyStoreKind } from "./keyStore";
+import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./keyStore";
 import { originOf, serverName } from "./links";
 import { Setting } from "./Manage";
 import { CustomEmojiSettings } from "./MessageParts";
@@ -785,15 +785,23 @@ const REMOTE_OFF =
 const saveIdle = (idle: number | null) =>
   client.request({ op: "lockIdle", idle }).then(() => void dispatchEvent(new Event(LOCK_CHANGED)));
 
+// What someone who copies the app's files can do: said only as far as it holds.
+const COPY_OPENS_ALL = "a copy of the app's files opens everything.";
+const COPY_OPENS_NOTHING = {
+  then: "What the app stores from then on doesn't open from a copy of its files alone.",
+  since: "What the app stored since then doesn't open from a copy of its files alone.",
+};
+
 /// How a device opens whose key the system's key store keeps: with nothing
 /// asked, or its own PIN or password each time; and the ways left where the
 /// store is lost.
-function KeptDevice({ state, kind, onChanged }: { state: LockState; kind: KeyStoreKind | null; onChanged: () => Promise<void> }) {
+function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: KeyStoreKind | null; onChanged: () => Promise<void> }) {
   const [mode, setMode] = useState<"set" | "ask" | "unask" | "remote" | "stop" | null>(null);
   const [current, setCurrent] = useState("");
   const [pin, setPin] = useState("");
   const [again, setAgain] = useState("");
   const { busy, error, run } = useRun();
+  const kind = told ?? likelyStore();
   const keeper = kind ? KEEPER[kind] : "your system";
   const storage = kind ? KEY_STORAGE[kind] : "your system's key storage";
   const own = state.digits ? "PIN" : "device password";
@@ -839,7 +847,7 @@ function KeptDevice({ state, kind, onChanged }: { state: LockState; kind: KeySto
                 : REMOTE_ON
               : state.asks
                 ? `Your ${own} is then all that opens this device, on version 0.9.2 too.`
-                : `The key then lies beside your data again, so a copy of the app's files opens everything.${state.pin ? " Your device password goes." : ""}`}
+                : `The key then lies beside your data again, so ${COPY_OPENS_ALL}${state.pin ? " Your device password goes." : ""}`}
       </p>
       {state.asks && (
         <label>
@@ -885,7 +893,7 @@ function KeptDevice({ state, kind, onChanged }: { state: LockState; kind: KeySto
           : state.asks
             ? `What's stored here opens only with your PIN, and only while ${keeper} has its part of the key`
             : `${upper(keeper)} keeps the key to what's stored here`}
-        {alone && state.account ? " or your account password" : ""}. A copy of the app's files opens nothing without it.
+        {alone && state.account ? " or your account password" : ""}. {COPY_OPENS_NOTHING.since}
       </p>
       <Setting
         name={state.asks ? `If you forget your ${own}` : `If ${keeper} can't open it`}
@@ -934,7 +942,7 @@ function KeptDevice({ state, kind, onChanged }: { state: LockState; kind: KeySto
       {error && <Notice kind="error">{error}</Notice>}
       <Setting
         name={`Stop using ${storage}`}
-        about={`Needed before going back to version 0.9.2.${state.asks ? "" : " A copy of the app's files then opens everything."}`}
+        about={`Needed before going back to version 0.9.2.${state.asks ? "" : ` Then ${COPY_OPENS_ALL}`}`}
       >
         <button type="button" aria-label={`Stop using it… (${storage})`} onClick={() => setMode("stop")}>
           Stop using it…
@@ -946,11 +954,12 @@ function KeptDevice({ state, kind, onChanged }: { state: LockState; kind: KeySto
 
 /// Why the system's key store doesn't keep this device's key yet, and what
 /// the person can do about it.
-function KeyStoreOffer({ system, onChanged }: { system: SystemState; onChanged: () => Promise<void> }) {
+function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; locked: boolean; onChanged: () => Promise<void> }) {
   const [asking, setAsking] = useState(false);
   const [typed, setTyped] = useState("");
   const { busy, error, run } = useRun();
-  const { kind, state } = system;
+  const { state } = system;
+  const kind = system.kind ?? likelyStore();
   const storage = kind ? KEY_STORAGE[kind] : "your system's key storage";
   const own = state === "own";
   if (asking) {
@@ -979,17 +988,22 @@ function KeyStoreOffer({ system, onChanged }: { system: SystemState; onChanged: 
     );
   }
   const about: Record<Exclude<KeyStoreState, "used">, string> = {
-    waits: `${upper(storage)} starts the next time you open the app.`,
-    none: "This system has no key storage the app can use, so a copy of the app's files opens everything. Set a password and have it asked each time.",
-    failed: `${upper(storage)} didn't start this time. The app tries again the next time it opens.`,
+    waits: `${upper(storage)} starts after you quit the app and open it again.`,
+    none:
+      kind === "keyring"
+        ? `${KEYRING_AWAY}${locked ? "" : ` Until then ${COPY_OPENS_ALL}`}`
+        : `This system has no key storage the app can use${locked ? "." : `, so ${COPY_OPENS_ALL} Set a password and have it asked each time.`}`,
+    failed: `${upper(storage)} didn't start this time. The app tries again after you quit it and open it again.`,
+    moved: "Your account moved to another server. What's stored here is what it left behind.",
+    passkey: `Your passkey locks this device, so ${storage} isn't used.`,
     room:
       system.short == null
         ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`
         : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
     signedOut: "Sign in to finish protecting what's stored here.",
     recovery: "Save your recovery key first. It's the way back if you forget your password.",
-    password: `Enter your account password once to start using ${storage}. A copy of the app's files then opens nothing.`,
-    own: `Enter your device password once to start using ${storage}. A copy of the app's files then opens nothing.`,
+    password: `Enter your account password once to start using ${storage}. ${COPY_OPENS_NOTHING.then}`,
+    own: `Enter your device password once to start using ${storage}. ${COPY_OPENS_NOTHING.then}`,
     noPassword: `Set a device password to use ${storage}. Your account has no password that could open this device otherwise.`,
   };
   if (state === "used") return null;
@@ -1181,7 +1195,7 @@ function DeviceLock() {
   return (
     <>
       {heading}
-      {system && !mode && <KeyStoreOffer system={system} onChanged={read} />}
+      {system && !mode && <KeyStoreOffer system={system} locked={locked} onChanged={read} />}
       {form ??
         (locked ? (
           <>

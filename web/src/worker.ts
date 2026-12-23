@@ -692,9 +692,9 @@ async function systemSecret(): Promise<Uint8Array<ArrayBuffer> | KeyStoreError> 
   return opened.secret;
 }
 
-/// The proof this run was unlocked with, while the lock is as it was then:
-/// the move to the system's key store, some time after the start, takes the
-/// PIN or password there along.
+/// The proof this run was unlocked with, while the lock is as it was then
+/// and a trial waits: the move to the system's key store, some time after the
+/// start, takes the PIN or password there along.
 let unlockedBy: Proof | null = null;
 /// The proof that the person who opened this device with its account's
 /// password may give it a new PIN or password, until they did or didn't.
@@ -772,7 +772,7 @@ async function unlockWith(proof: Proof) {
   try {
     const opened = await at.unlock(proof, KEEP_HISTORY, homeLock());
     if (opened.rekeyed) lockChannel.postMessage("locked");
-    unlockedBy = proof;
+    if (await at.trial()) unlockedBy = proof;
     await mendSystem(proof, systemWhy).catch((error: unknown) => console.warn("moose: the system's key store keeps no new key:", error));
     return opened;
   } catch (error) {
@@ -904,7 +904,8 @@ function keeping<T>(job: () => Promise<T>): Promise<T> {
 function keepable(): KeyStoreState | null {
   const at = globalStore();
   if (!saved?.token || !saved.vaultKey || saved.keyChange || keysUnsettled || accountLost) return "signedOut";
-  if (saved.home !== location.host || movedTo() || at.passkeyWay()) return "none";
+  if (saved.home !== location.host || movedTo()) return "moved";
+  if (at.passkeyWay()) return "passkey";
   if (saved.recovery) return "recovery";
   const own = at.way("pin");
   if (passwordKnown === false && !(own && !own.digits)) return "noPassword";
@@ -940,6 +941,7 @@ async function keepBySystem() {
 async function makeTrial(run: string) {
   const at = globalStore();
   await at.setTrial(null);
+  unlockedBy = null;
   const made = await sealNew();
   if (typeof made === "string") return;
   const listing = await vault.list();
@@ -1175,7 +1177,7 @@ async function useSystem(given: { password: string } | { current: { pin: string 
   await persist();
   await keepBySystem();
   if (!globalStore().isKept() && !(await globalStore().trial())) {
-    throw new Problem("That didn't work this time. The app tries again the next time it opens.");
+    throw new Problem("That didn't work this time. The app tries again after you quit it and open it again.");
   }
 }
 
