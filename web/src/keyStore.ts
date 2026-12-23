@@ -10,7 +10,8 @@ export type KeyStoreKind = "windows" | "android" | "keyring";
 ///   lost     it works, and what it is given doesn't open with it
 export type KeyStoreError = "refused" | "none" | "later" | "lost";
 
-export type KeyStoreCall = "keyStore" | "sealKey" | "openKey";
+/// `freeSpace` isn't about keys: the room on the disk, by the same bridge.
+export type KeyStoreCall = "keyStore" | "sealKey" | "openKey" | "freeSpace";
 
 /// Its answer to any of the calls.
 export interface KeyStoreAnswer {
@@ -19,6 +20,7 @@ export interface KeyStoreAnswer {
   blob?: Uint8Array;
   secret?: Uint8Array;
   again?: boolean;
+  bytes?: number;
   error?: string;
 }
 
@@ -35,11 +37,22 @@ export const KEY_STORAGE: Record<KeyStoreKind, string> = {
   keyring: "keyring storage",
 };
 
+/// The key store this system would have, where the app didn't say.
+export function likelyStore(): KeyStoreKind | null {
+  const { userAgent } = navigator;
+  if (/Android/.test(userAgent)) return "android";
+  if (/Windows/.test(userAgent)) return "windows";
+  return /Linux/.test(userAgent) ? "keyring" : null;
+}
+
 /// What a person is told of a store that has to answer first.
 export function keeperFailed(kind: KeyStoreKind | null, error: KeyStoreError): string {
   const keeper = kind ? KEEPER[kind] : "this device's key storage";
   if (error === "lost") return `${upper(keeper)} can't open this device's data any more. Close the app and open it again to choose another way.`;
   return `${upper(keeper)} didn't answer. Try again in a moment.`;
 }
+
+/// "Free up about 2.3 GB", for `bytes` that are missing.
+export const freeUp = (bytes: number) => `Free up about ${(Math.ceil(bytes / 1e8) / 10).toLocaleString()} GB`;
 
 export const upper = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);

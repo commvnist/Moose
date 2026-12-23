@@ -165,6 +165,7 @@ import {
   LockGone,
   RemoteWrong,
   StaleKey,
+  isFull,
   Store,
   WrongUnlock,
   changePushNames,
@@ -209,7 +210,7 @@ import { matches, terms, words } from "./search";
 import { Views } from "./views";
 import { end, Saver, type Keep } from "./saver";
 import { MIN_PASSWORD, passwordProblem } from "./password";
-import { KEY_STORES_OFFERED, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
+import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
@@ -539,6 +540,74 @@ function lockedWays(info: LockInfo): LockedWays {
   };
 }
 
+// -- The room on the disk -------------------------------------------------------
+
+// Sealing everything here again under a new key writes about all of it once
+// more before the old goes, and a browser whose disk fills up meanwhile may
+// lose its databases whole.
+
+/// How many times over what is there is written, and what stays free beside.
+const WRITTEN_AGAIN = 1.25;
+const SPARE_BYTES = 200_000_000;
+/// Less free than this, and the disk counts as full.
+const FULL_BYTES = 50_000_000;
+
+/// The bytes this user may still write, "none" where the app has no way to
+/// tell (the website, desktop apps up to 0.9.2), "later" where it gave none.
+async function freeBytes(): Promise<number | "none" | "later"> {
+  const { bytes, error } = await askSystem("freeSpace");
+  if (error === "none") return "none";
+  return typeof bytes === "number" && bytes >= 0 ? bytes : "later";
+}
+
+/// Whether there is room to seal everything again: how many bytes are
+/// `short`, 0 where none are. `took` as in `Store.room`.
+async function roomToSeal(took?: number): Promise<{ used: number; short: number } | "none" | "later"> {
+  const free = await freeBytes();
+  if (typeof free === "string") return free;
+  const { usage, quota, usageDetails } = (await navigator.storage.estimate()) as StorageEstimate & { usageDetails?: { indexedDB?: number } };
+  const used = usageDetails?.indexedDB ?? usage;
+  if (used === undefined) return "later";
+  // What was written since it began takes its room already. Half the spare is
+  // let go then: a little written by others mustn't keep the device shut.
+  const needed =
+    took === undefined ? used * WRITTEN_AGAIN + SPARE_BYTES : Math.max(0, took * WRITTEN_AGAIN - Math.max(0, used - took)) + SPARE_BYTES / 2;
+  const room = Math.min(free, quota === undefined ? Infinity : quota - (usage ?? 0));
+  return { used, short: Math.max(0, Math.ceil(needed - room)) };
+}
+
+const ROOM_UNKNOWN = "The app couldn't tell how much room this device has left, so nothing was changed. Quit the app and open it again.";
+
+/// `Store.room` for this app.
+async function needRoom(took?: number): Promise<number | null> {
+  const room = await roomToSeal(took);
+  // What began isn't held up by a missing answer: the device would stay shut.
+  if (room === "none" || (room === "later" && took !== undefined)) return null;
+  if (room === "later") throw new Problem(ROOM_UNKNOWN);
+  if (room.short === 0) return room.used;
+  if (took === undefined) throw new Problem(`${freeUp(room.short)} on this device first. Nothing was changed.`);
+  throw new Problem(`${freeUp(room.short)} on this device, then open the app again.${await stillHere()}`, "FULL");
+}
+
+const stillHere = async () => ((await Store.holds()) ? " Your messages are still here." : "");
+
+/// What a browser says of its databases as the disk fills up, among others.
+const STORAGE_FAILED = ["UnknownError", "AbortError", "InvalidStateError"];
+
+/// Runs `job`, which opens this device; where the disk is too full for it,
+/// says so in place of what the browser says.
+async function opening<T>(job: () => Promise<T>): Promise<T> {
+  try {
+    return await job();
+  } catch (error) {
+    if (!isFull(error) && !(error instanceof DOMException && STORAGE_FAILED.includes(error.name))) throw error;
+    const free = isFull(error) ? 0 : await freeBytes();
+    if (typeof free === "string" || free >= FULL_BYTES) throw error;
+    console.error("moose: the disk is full:", error);
+    throw new Problem(`This device is full, so the app can't open. Free up some space, then open the app again.${await stillHere()}`, "FULL");
+  }
+}
+
 // -- The system's key store -----------------------------------------------------
 
 /// The calls the page makes for the worker (system.ts), until it answers.
@@ -840,6 +909,8 @@ async function keepBySystem() {
   if (at.isKept() || keepable()) return;
   const here = await systemHere();
   if (typeof here === "string" || !KEY_STORES_OFFERED.includes(here.kind)) return;
+  const room = await roomToSeal();
+  if (typeof room === "string" || room.short > 0) return;
   keepFailed = true;
   const trial = await at.trial();
   if (trial?.run !== here.run && !(trial && (await takeTrial(trial)))) await makeTrial(here.run);
@@ -999,9 +1070,14 @@ async function systemState(): Promise<SystemState> {
   if (here === "none" || (typeof here !== "string" && !KEY_STORES_OFFERED.includes(here.kind))) return { kind: null, state: "none" };
   if (typeof here === "string") return { kind: keeper, state: "failed" };
   const { kind } = here;
-  if (await at.trial()) return { kind, state: "waits" };
   if (passwordKnown === null && saved?.token) await vault.list().catch(() => null);
-  return { kind, state: keepable() ?? (keepFailed ? "failed" : "waits") };
+  const trial = await at.trial();
+  const waitsFor = trial ? null : keepable();
+  if (waitsFor && waitsFor !== "password" && waitsFor !== "own") return { kind, state: waitsFor };
+  const room = await roomToSeal();
+  if (typeof room === "string") return { kind, state: "room", short: null };
+  if (room.short > 0) return { kind, state: "room", short: room.short };
+  return { kind, state: waitsFor ?? (keepFailed && !trial ? "failed" : "waits") };
 }
 
 /// Throws unless `password` is the account's, by the home's own answer to it,
@@ -1035,6 +1111,7 @@ async function provePassword(password: string) {
 /// who asked for it.
 async function useSystem(given: { password: string } | { current: { pin: string } }) {
   if (unsavedRecovery()) throw new Problem("Save your recovery key first.");
+  if ((await needRoom()) === null) throw new Problem(ROOM_UNKNOWN);
   if ("password" in given) await provePassword(given.password);
   else {
     const proof = await lockProof(globalStore(), given.current);
@@ -1068,6 +1145,9 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
   try {
     await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
   } catch (error) {
+    if (isFull(error) && store.isUnfinished()) {
+      throw new Problem("This device is full. The lock is set, and what's stored here is sealed the rest of the way once you free up some space and open the app again.");
+    }
     lockFailure(error, proof);
   }
   unlockedBy = null;
@@ -12360,9 +12440,12 @@ async function serve(request: Request): Promise<unknown> {
       return Object.fromEntries(members.map((m) => [m.id, { name: m.nickname || m.name, address: m.address }]));
     }
     case "init": {
-      store = await Store.open();
       stepAsked = request.step;
-      return openOrLocked();
+      return opening(async () => {
+        store = await Store.open();
+        store.room = needRoom;
+        return openOrLocked();
+      });
     }
     case "systemAnswer":
       systemAsked.get(request.id)?.(request.answer);
@@ -12370,16 +12453,19 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "unlockAgain":
       if (!store?.locked()) throw new Problem("This device isn't locked.");
-      return openOrLocked();
+      return opening(openOrLocked);
     case "unlockByAccount":
-      return unlockByAccount(request.name, request.password);
+      return opening(() => unlockByAccount(request.name, request.password));
     case "unlockedAsIs":
       accountProof = null;
       return null;
     case "unlock": {
       if (!store || !store.locked()) throw new Problem("This device isn't locked.");
-      const { failures, total } = await unlockWith(await lockProof(store, request));
-      return { ...(await openAccount(stepAsked).catch(staleThrows)), wrongTries: failures, totalTries: total };
+      const at = store;
+      return opening(async () => {
+        const { failures, total } = await unlockWith(await lockProof(at, request));
+        return { ...(await openAccount(stepAsked).catch(staleThrows)), wrongTries: failures, totalTries: total };
+      });
     }
     case "remember":
       // Nothing is kept for a page that outlives its account.

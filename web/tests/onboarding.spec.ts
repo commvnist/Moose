@@ -9622,7 +9622,8 @@ test.describe.serial("reading and writing in a busy channel", () => {
 /// bridge has it: `run` names the run of the app, and another `key` than the
 /// one that sealed opens nothing, but for `old`, whose secrets it asks to
 /// have sealed anew. `wrong` has it give another secret than it was given,
-/// and `fail` is answered to every call instead.
+/// and `fail` is answered to every call instead. `free` is the room on the
+/// disk, null for one that isn't told, and each `openKey` waits for `before`.
 interface StandInStore {
   kind: string;
   run: string;
@@ -9631,17 +9632,21 @@ interface StandInStore {
   wrong: boolean;
   fail: string | null;
   sealed: number;
+  free: number | null;
+  before: () => Promise<unknown>;
 }
 
 async function withKeyStore(context: BrowserContext): Promise<StandInStore> {
-  const store: StandInStore = { kind: "windows", run: "run-1", key: 1, old: null, wrong: false, fail: null, sealed: 0 };
-  await context.exposeFunction("standInStore", (call: string, bytes: number[]) => {
+  const store: StandInStore = { kind: "windows", run: "run-1", key: 1, old: null, wrong: false, fail: null, sealed: 0, free: 1e12, before: async () => {} };
+  await context.exposeFunction("standInStore", async (call: string, bytes: number[]) => {
+    if (call === "freeSpace") return store.free === null ? { error: "later" } : { bytes: store.free };
     if (store.fail) return { error: store.fail };
     if (call === "keyStore") return { kind: store.kind, run: store.run };
     if (call === "sealKey") {
       store.sealed++;
       return { blob: [store.key, ...bytes.map((b) => b ^ 0x5a)] };
     }
+    await store.before();
     if (bytes[0] !== store.key && bytes[0] !== store.old) return { error: "lost" };
     return { secret: bytes.slice(1).map((b) => b ^ (store.wrong ? 0x5b : 0x5a)), again: bytes[0] === store.old };
   });
@@ -9650,7 +9655,7 @@ async function withKeyStore(context: BrowserContext): Promise<StandInStore> {
     const call = (name: string) => async (bytes?: Uint8Array) =>
       Object.fromEntries(Object.entries(await ask(name, [...(bytes ?? [])])).map(([k, v]) => [k, Array.isArray(v) ? new Uint8Array(v as number[]) : v]));
     Object.assign(globalThis, {
-      mooseDesktop: { setMuteKey: async () => false, onMuteKey: () => () => {}, keyStore: call("keyStore"), sealKey: call("sealKey"), openKey: call("openKey") },
+      mooseDesktop: { setMuteKey: async () => false, onMuteKey: () => () => {}, keyStore: call("keyStore"), sealKey: call("sealKey"), openKey: call("openKey"), freeSpace: call("freeSpace") },
     });
   });
   return store;
@@ -10222,6 +10227,123 @@ test("a device whose recovery key was never saved and is gone starts to use the 
     await expect(devices.getByText("Enter your account password once")).toBeVisible({ timeout: 30_000 });
     expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
     expect(stores[0].sealed).toBe(0);
+  } finally {
+    await home.end();
+  }
+});
+
+/// Has each message of `page`'s history fail to be written as `name` says,
+/// `times` times.
+const failWrites = (page: Page, name: string, times: number) =>
+  gatewayOf(page).evaluate(
+    ([name, times]) => {
+      const { put } = IDBObjectStore.prototype;
+      let left = times as number;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (this.name === "messages" && left-- > 0) throw new DOMException("Not written.", name as string);
+        return key === undefined ? put.call(this, value) : put.call(this, value, key);
+      };
+    },
+    [name, times],
+  );
+
+test("a device moves its key to the system's key store, or gets a lock, only with room to write everything again, and says how much to free", async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 24, "kr", async (context) => void stores.push(await withKeyStore(context)));
+  const { page } = home;
+  try {
+    const store = stores[0];
+    await send(page, "kept on this device");
+    await expect(log(page).locator(".message:not(.pending)", { hasText: "kept on this device" })).toBeVisible({ timeout: 60_000 });
+    store.free = 100_000_000;
+    await page.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Show key" }).click();
+    await page.getByRole("button", { name: "I've saved it" }).click();
+    const says = async (text: string) => {
+      const devices = await settingsOf(page, "Devices");
+      await expect(devices.getByText(text)).toBeVisible({ timeout: 30_000 });
+      return devices;
+    };
+    const again = async () => {
+      await startAgain(page, store);
+      await quilting(page);
+    };
+    const short = "Free up about 0.2 GB on this device to use Windows key storage, then quit the app and open it again.";
+    for (let i = 0; i < 2; i++) {
+      await again();
+      await says(short);
+    }
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
+    expect(store.sealed).toBe(0);
+
+    // A lock a person asks for writes as much.
+    const devices = page.getByRole("dialog", { name: "Settings", exact: true });
+    await screen(page, "84-keys-no-room");
+    await devices.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await devices.getByLabel("PIN or password").fill("482913");
+    await devices.getByLabel("Again").fill("482913");
+    await devices.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(devices.getByRole("alert")).toHaveText("Free up about 0.2 GB on this device first. Nothing was changed.", { timeout: 30_000 });
+    expect((await lockOf(page))?.ways).toEqual([]);
+    store.free = null;
+    await again();
+    await says("the app couldn't tell how much room this device has left");
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: false });
+
+    // With room what opens it is made, and the room is looked at again for
+    // the move itself.
+    store.free = 1e12;
+    await again();
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+    store.free = 100_000_000;
+    await again();
+    await says(short);
+    expect(await lockOf(page)).toMatchObject({ ways: [], trial: true });
+
+    // The disk fills up in the middle all the same: no message goes for it,
+    // and the start says what to do until there is room to go on.
+    store.free = 1e12;
+    let failed = false;
+    store.before = async () => {
+      if (!failed) await failWrites(page, "QuotaExceededError", 1e9);
+      failed = true;
+    };
+    await again();
+    await waysOf(page).toEqual(["account", "system"]);
+    store.free = 10_000_000;
+    await startAgain(page, store);
+    await expect(page.getByText(/^Free up about 0\.\d GB on this device, then open the app again\. Your messages are still here\.$/)).toBeVisible({
+      timeout: 30_000,
+    });
+    await screen(page, "85-full-in-the-middle");
+    store.free = 1e12;
+    await page.getByRole("button", { name: "Reload" }).click();
+    await quilting(page);
+    await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(async () => (await storeShape(page)).cryptoKeys, { timeout: 30_000 }).toEqual([]);
+
+    // Storage that doesn't open on a full disk: the messages are said to be
+    // there only where they were seen.
+    store.free = 10_000_000;
+    const full = "This device is full, so the app can't open. Free up some space, then open the app again.";
+    for (const [times, text] of [
+      [1, `${full} Your messages are still here.`],
+      [1e9, full],
+    ] as const) {
+      const failing = `{ let left = ${times}; const { open } = IDBFactory.prototype; IDBFactory.prototype.open = function (...a) { if (a[0] === "moose" && left-- > 0) throw new DOMException("Connection is closing.", "UnknownError"); return open.apply(this, a); }; }`;
+      await page.context().route(ENGINE_WORKER, async (route) => {
+        const response = await route.fetch({ url: route.request().url().replace(new URL(home.origin).hostname, "127.0.0.1") });
+        await route.fulfill({ response, body: `${failing}\n${await response.text()}` });
+      });
+      await startAgain(page, store);
+      await expect(page.getByText(text, { exact: true })).toBeVisible({ timeout: 30_000 });
+      await page.context().unroute(ENGINE_WORKER);
+    }
+    store.free = 1e12;
+    await page.reload();
+    await quilting(page);
   } finally {
     await home.end();
   }

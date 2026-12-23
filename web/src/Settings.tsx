@@ -9,7 +9,7 @@ import { date, sentence, time, when } from "./dates";
 import { BlockedPeople } from "./Blocking";
 import { CopyIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
-import { KEEPER, KEY_STORAGE, upper, type KeyStoreKind } from "./keyStore";
+import { freeUp, KEEPER, KEY_STORAGE, upper, type KeyStoreKind } from "./keyStore";
 import { originOf, serverName } from "./links";
 import { Setting } from "./Manage";
 import { CustomEmojiSettings } from "./MessageParts";
@@ -839,7 +839,7 @@ function KeptDevice({ state, kind, onChanged }: { state: LockState; kind: KeySto
                 : REMOTE_ON
               : state.asks
                 ? `Your ${own} is then all that opens this device, on version 0.9.2 too.`
-                : `The key then lies beside your data again: a copy of the app's files opens everything.${state.pin ? " Your device password goes." : ""}`}
+                : `The key then lies beside your data again, so a copy of the app's files opens everything.${state.pin ? " Your device password goes." : ""}`}
       </p>
       {state.asks && (
         <label>
@@ -982,6 +982,10 @@ function KeyStoreOffer({ system, onChanged }: { system: SystemState; onChanged: 
     waits: `${upper(storage)} starts the next time you open the app.`,
     none: "This system has no key storage the app can use, so a copy of the app's files opens everything. Set a password and have it asked each time.",
     failed: `${upper(storage)} didn't start this time. The app tries again the next time it opens.`,
+    room:
+      system.short == null
+        ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`
+        : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
     signedOut: "Sign in to finish protecting what's stored here.",
     recovery: "Save your recovery key first. It's the way back if you forget your password.",
     password: `Enter your account password once to start using ${storage}. A copy of the app's files then opens nothing.`,

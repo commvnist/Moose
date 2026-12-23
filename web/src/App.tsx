@@ -109,8 +109,8 @@ import { MentionOptions } from "./log/writing";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
-import { KEEPER, upper } from "./keyStore";
-import { likelyStore, useKeyStoreSlow } from "./system";
+import { KEEPER, likelyStore, upper } from "./keyStore";
+import { useKeyStoreSlow } from "./system";
 import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -206,7 +206,7 @@ function forgetLink() {
 export function App() {
   const [account, setAccount] = useState<boolean | null>(null);
   const [screen, setScreen] = useState<Screen | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
+  const [failure, setFailure] = useState<Error | null>(null);
   const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
   const [moved, setMoved] = useState(false);
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
@@ -249,7 +249,7 @@ export function App() {
             .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now)));
         }
       })
-      .catch((e: Error) => setFailure(e.message));
+      .catch(setFailure);
     return () => {
       stop();
       stopRemoved();
@@ -305,8 +305,8 @@ export function App() {
     return (
       <Centered>
         <Logo />
-        <h1>Something went wrong</h1>
-        <p className="muted">{failure}</p>
+        <h1>{failure instanceof WorkerError && failure.code === "FULL" ? "This device is out of space" : "Something went wrong"}</h1>
+        <p className="muted">{failure.message}</p>
         <button className="primary" onClick={() => location.reload()}>
           Reload
         </button>

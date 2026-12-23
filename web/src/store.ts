@@ -595,6 +595,9 @@ interface Lock {
   /// The secret `system` and `system-pin` need. Kept without either too, as
   /// it is known to open: it opens nothing by itself then.
   system?: SystemSeal;
+  /// The bytes the databases took as `rekeying` or `renewing` began, where
+  /// they were known: what is left to write follows from what they take now.
+  took?: number;
 }
 
 /// What the unlock screen needs to know.
@@ -616,6 +619,9 @@ export class StaleKey extends Error {
     super("This device's lock changed in another tab.");
   }
 }
+
+/// Whether a write failed as there is no room for it.
+export const isFull = (error: unknown) => error instanceof DOMException && error.name === "QuotaExceededError";
 
 /// The PIN or password doesn't open the lock.
 export class WrongUnlock extends Error {}
@@ -910,6 +916,11 @@ export class Store {
   private partsOverflowed = false;
   /// The mark of the account saved last while `UNKEPT` goes with it.
   private carrying: string | null = null;
+  /// Throws where the disk has no room to seal everything here again beside
+  /// what is there, with nothing changed yet; answers the bytes the
+  /// databases take now, null where the app can't tell. `took`: to go on
+  /// with what began as they took that many.
+  room: (took?: number) => Promise<number | null> = () => Promise.resolve(null);
   /// Hears that something that didn't open was set aside.
   onAside: () => void = () => {};
 
@@ -941,6 +952,28 @@ export class Store {
       deleting.onerror = () => reject(deleting.error);
     });
     await forgetPushNames();
+  }
+
+  /// Whether this browser is seen to keep an account and messages, though
+  /// something failed. Changes nothing.
+  static async holds(): Promise<boolean> {
+    const count = (name: string, store: string, key?: IDBKeyRange) =>
+      new Promise<number>((resolve, reject) => {
+        const opening = indexedDB.open(name);
+        // Not there: it isn't made by looking.
+        opening.onupgradeneeded = () => opening.transaction!.abort();
+        opening.onerror = () => reject(opening.error);
+        opening.onsuccess = () => {
+          const db = opening.result;
+          const counting = db.transaction(store).objectStore(store).count(key);
+          counting.onsuccess = () => resolve(counting.result);
+          counting.onerror = () => reject(counting.error);
+          db.close();
+        };
+      });
+    const all = Promise.all([count(DB, STORE, IDBKeyRange.bound("account", "account@2")), count(HISTORY_DB, MESSAGES)]);
+    const late = new Promise<number[]>((resolve) => setTimeout(resolve, FORGET_WAIT_MS, [0]));
+    return (await Promise.race([all, late]).catch(() => [0])).every((n) => n > 0);
   }
 
   /// How this device unlocks, while it is locked; null once open.
@@ -1115,10 +1148,11 @@ export class Store {
     system?: SystemSeal,
   ): Promise<void> {
     if (this.lock || !this.key) throw new Error("This device is already locked.");
+    const took = await this.room();
     const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
     const auths = await authsOf(news);
     let ways = await wrapEach(news, fresh);
-    const lock: Lock = { v: 1, generation: randomId(), ways, rekeying: this.key, ...(system ? { system } : {}) };
+    const lock: Lock = { v: 1, generation: randomId(), ways, rekeying: this.key, ...(system ? { system } : {}), ...(took === null ? {} : { took }) };
     if (remote) {
       // Stored at the home before the lock names it: a lock written first
       // would open nowhere if the home refused.
@@ -1190,6 +1224,7 @@ export class Store {
       if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
       await this.check(current, home);
     }
+    const took = await this.room();
     const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
     const key = await crypto.subtle.importKey("raw", await crypto.subtle.exportKey("raw", fresh), "AES-GCM", false, [
       "encrypt",
@@ -1211,6 +1246,8 @@ export class Store {
         const next: Lock = { ...stored, generation: randomId(), ways, system, renewing: this.key! };
         if (server) next.server = server;
         else delete next.server;
+        if (took === null) delete next.took;
+        else next.took = took;
         if (stored.server) next.stale = [...(stored.stale ?? []), stored.server.id];
         // Sealed under the old key, and about the old lock.
         for (const name of [AUTHS, RECOVERY, TRIAL]) s.delete(name);
@@ -1422,12 +1459,13 @@ export class Store {
   }
 
   /// Whether a closed tab left data under the old key.
-  private isUnfinished(): boolean {
+  isUnfinished(): boolean {
     return !!(this.lock?.rekeying || this.lock?.renewing);
   }
 
   /// Goes on with that, where there is any, for the storage key `key`.
   private async finish(key: CryptoKey, history: History | boolean): Promise<void> {
+    if (this.lock?.took !== undefined && this.isUnfinished()) await this.room(this.lock.took);
     if (this.lock?.rekeying) await this.rekey(key, history);
     if (this.lock?.renewing) await this.renew(key, history);
   }
@@ -1437,13 +1475,22 @@ export class Store {
     const lock = this.lock!;
     const old = lock.renewing!;
     for (const [, name] of [ACCOUNT, SIGNING_IN, DESK, DRAFTS]) await this.exclusive(() => this.sealAgain(name, key, old));
-    if (history instanceof History) await history.adopt(key, lock.generation, old);
-    else if (history) await History.adoptAll(key, lock.generation, old);
+    await this.adopted(key, old, history);
     this.lock = await this.changeLock(lock, (stored) => {
       const done: Lock = { ...stored };
       delete done.renewing;
+      delete done.took;
       return done;
     });
+  }
+
+  /// Has the kept messages sealed again under `key` too.
+  private async adopted(key: CryptoKey, old: CryptoKey, history: History | boolean): Promise<void> {
+    const { generation, took } = this.lock!;
+    // Where the room was seen to be there, none of them has to go for it.
+    const drops = took === undefined;
+    if (history instanceof History) await history.adopt(key, generation, old, drops);
+    else if (history) await History.adoptAll(key, generation, old, drops);
   }
 
   /// Seals the record `name` again under `key` where `old` sealed it, and
@@ -1569,11 +1616,11 @@ export class Store {
         });
       }
     }
-    if (history instanceof History) await history.adopt(key, lock.generation, old);
-    else if (history) await History.adoptAll(key, lock.generation, old);
+    await this.adopted(key, old, history);
     this.lock = await this.changeLock(lock, (stored) => {
       const done: Lock = { ...stored };
       delete done.rekeying;
+      delete done.took;
       return done;
     });
     await this.exclusive(() => this.guarded(lock.generation, (s) => s.delete("key")));
@@ -2390,6 +2437,9 @@ const META = "meta";
 const BYTES = "bytes";
 /// The device lock's generation the rows are sealed for, in `META`.
 const GENERATION = "generation";
+/// The last generation that messages were dropped for to seal the others
+/// again, in `META`.
+const DROPPED = "dropped";
 
 export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
@@ -2555,14 +2605,15 @@ export class History {
 
   /// Seals every kept message again under `key` (from `previous`), for
   /// the lock `generation`; reads wait until it is done. Safe to repeat.
-  adopt(key: CryptoKey, generation: string, previous: CryptoKey): Promise<void> {
+  /// `drops`: where there is no room, the oldest may go for the others.
+  adopt(key: CryptoKey, generation: string, previous: CryptoKey, drops: boolean): Promise<void> {
     return this.run("seal kept messages again", async () => {
       this.key = key;
       this.generation = generation;
       await transaction(this.db, "readwrite", async (tx) => {
         tx.objectStore(META).put(generation, GENERATION);
       });
-      await this.resealAll(previous);
+      await this.resealAll(previous, drops);
       // The index was sealed under the key before: it is made again.
       await this.index.reset(key, generation);
       if (this.live) this.index.catchUp();
@@ -2571,18 +2622,18 @@ export class History {
 
   /// `adopt` for a store no tab has open yet (a re-keying a closed tab
   /// left unfinished).
-  static async adoptAll(key: CryptoKey, generation: string, previous: CryptoKey): Promise<void> {
+  static async adoptAll(key: CryptoKey, generation: string, previous: CryptoKey, drops: boolean): Promise<void> {
     const history = await History.open(key, null, () => undefined, HISTORY_LIMIT, false);
     history.live = false;
     try {
-      await history.adopt(key, generation, previous);
+      await history.adopt(key, generation, previous, drops);
     } finally {
       history.db.close();
       history.index.close();
     }
   }
 
-  private async resealAll(previous: CryptoKey): Promise<void> {
+  private async resealAll(previous: CryptoKey, drops: boolean): Promise<void> {
     let after: Row["k"] | null = null;
     for (;;) {
       const rows: Row[] = [];
@@ -2621,13 +2672,25 @@ export class History {
         await put();
       } catch (error) {
         // The browser's quota reached: the oldest tenth goes, as when
-        // keeping messages, and the batch is tried once more.
-        if (!(error instanceof DOMException && error.name === "QuotaExceededError")) throw error;
+        // keeping messages, and the batch is tried once more. Once for each
+        // new key: on a full disk, each start would cost another tenth.
+        if (!drops || !isFull(error) || !(await this.mayDrop())) throw error;
         await this.dropOldestTenth();
         await put();
       }
       after = rows[rows.length - 1].k;
     }
+  }
+
+  /// Whether the oldest may go for this generation's key, which is then
+  /// noted.
+  private mayDrop(): Promise<boolean> {
+    return transaction(this.db, "readwrite", async (tx) => {
+      const meta = tx.objectStore(META);
+      if ((await request<string | undefined>(meta.get(DROPPED))) === this.generation) return false;
+      meta.put(this.generation, DROPPED);
+      return true;
+    });
   }
 
   /// Records this instance's generation where none is kept.
@@ -3059,8 +3122,7 @@ export class History {
     } catch (error) {
       // Once for what is tried again and again: where something else fills
       // the disk, each time would cost another tenth.
-      const full = error instanceof DOMException && error.name === "QuotaExceededError";
-      if (retried || !full || this.failures > 0) throw error;
+      if (retried || !isFull(error) || this.failures > 0) throw error;
       const freed = await this.dropOldestTenth();
       const again = await this.put(rows, true);
       return { replaced: again.replaced, dropped: [...freed, ...again.dropped] };

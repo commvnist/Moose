@@ -27,6 +27,8 @@ export interface DesktopBridge {
   sealKey?(secret: Uint8Array): Promise<{ blob: Uint8Array } | KeyError>;
   /// What `sealKey` sealed; `again` when it should be sealed anew.
   openKey?(blob: Uint8Array): Promise<{ secret: Uint8Array; again: boolean } | KeyError>;
+  /// The room on the disk that holds this app's data.
+  freeSpace?(): Promise<{ bytes: number } | KeyError>;
 }
 
 /// What went wrong with the system's key store (desktop/src/keys.js).

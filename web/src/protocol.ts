@@ -1608,6 +1608,8 @@ export interface LockState {
 export interface SystemState {
   kind: KeyStoreKind | null;
   state: KeyStoreState;
+  /// With `room`: the bytes to free, null where the app can't tell the room.
+  short?: number | null;
 }
 
 /// Whether the system's key store keeps this device's key:
@@ -1620,7 +1622,8 @@ export interface SystemState {
 ///   password    not before they entered their account's password here
 ///   own         not before they entered the device's own, as the account has none
 ///   noPassword  not before they set one, as neither has any
-export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "recovery" | "password" | "own" | "noPassword";
+///   room        not before the disk has more room
+export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "recovery" | "password" | "own" | "noPassword" | "room";
 
 export interface Envelope {
   id: number;

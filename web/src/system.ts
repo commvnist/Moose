@@ -5,7 +5,7 @@
 
 import { useSyncExternalStore } from "react";
 import { desktop } from "./desktop";
-import type { KeyStoreAnswer, KeyStoreCall, KeyStoreKind } from "./keyStore";
+import type { KeyStoreAnswer, KeyStoreCall } from "./keyStore";
 
 interface MooseKeys {
   postMessage(message: string): void;
@@ -52,11 +52,17 @@ function heard({ data }: { data: string }) {
 
 async function answerOf(call: KeyStoreCall, bytes?: Uint8Array): Promise<KeyStoreAnswer> {
   if (phone) return askPhone(phone, call, bytes);
+  if (call === "freeSpace") return desktop?.freeSpace ? inTime(desktop.freeSpace()) : { error: "none" };
   // Desktop apps up to 0.9.2 have no such calls.
   if (!desktop?.keyStore || !desktop.sealKey || !desktop.openKey) return { error: "none" };
   if (call === "keyStore") return desktop.keyStore();
   return call === "sealKey" ? desktop.sealKey(bytes!) : desktop.openKey(bytes!);
 }
+
+/// `answer`, or none where it doesn't come as soon as the phone's would:
+/// nobody is asked for anything meanwhile.
+const inTime = (answer: Promise<KeyStoreAnswer>) =>
+  Promise.race([answer, new Promise<KeyStoreAnswer>((resolve) => setTimeout(resolve, PHONE_WAIT_MS, { error: "later" }))]);
 
 /// The calls that haven't been answered for a while: the system may be asking
 /// the person for a password, so no time ends them.
@@ -64,7 +70,7 @@ let slow = 0;
 const listeners = new Set<() => void>();
 const SLOW_MS = 1_500;
 
-/// Asks the system's key store. Never throws.
+/// Asks the system. Never throws.
 export async function askKeyStore(call: KeyStoreCall, bytes?: Uint8Array): Promise<KeyStoreAnswer> {
   let counted = false;
   const count = (by: number) => {
@@ -72,7 +78,7 @@ export async function askKeyStore(call: KeyStoreCall, bytes?: Uint8Array): Promi
     slow += by;
     for (const listener of listeners) listener();
   };
-  const timer = setTimeout(() => count(1), SLOW_MS);
+  const timer = call === "freeSpace" ? undefined : setTimeout(() => count(1), SLOW_MS);
   try {
     return await answerOf(call, bytes);
   } catch (error) {
@@ -93,12 +99,4 @@ export function useKeyStoreSlow(): boolean {
     },
     () => slow > 0,
   );
-}
-
-/// The key store this system would have, where the app didn't say.
-export function likelyStore(): KeyStoreKind | null {
-  const { userAgent } = navigator;
-  if (/Android/.test(userAgent)) return "android";
-  if (/Windows/.test(userAgent)) return "windows";
-  return /Linux/.test(userAgent) ? "keyring" : null;
 }
