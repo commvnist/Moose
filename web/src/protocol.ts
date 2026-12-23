@@ -6,6 +6,7 @@
 import type { Change } from "./changes";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
+import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
 
 /// How many people a group holds, as its log counts them.
@@ -34,6 +35,7 @@ export interface Handover {
   blocked?: BlockedEntry[];
   /// Absent from a page of a release before levels by place.
   places?: PlaceEntry[];
+  status?: StatusEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -215,7 +217,14 @@ export type Request =
   | { op: "openFile"; where: string; channel: number; message: number; index: number }
   /// Answers whether this device found nothing against it; the server may
   /// still refuse it.
-  | { op: "act"; action: Action }
+  /// With `anew` a change that writes a name may have it read under a new
+  /// key while others may hold the older one (`mayNameAnew`): only where the
+  /// person said so (NamesAnew.tsx).
+  | { op: "act"; action: Action & { anew?: true } }
+  /// Sends what waits in a channel of the shown community, and what is
+  /// written there from now on, though the entry `entry` opened it
+  /// (`Channel.opened`).
+  | { op: "sendAnyway"; channel: number; entry: number }
   /// Reports a message of the shown community to its moderators: answers
   /// how many moderators it reached.
   | { op: "report"; channel: number; id: number; reason: ReportReason; comment: string }
@@ -365,6 +374,16 @@ export type Request =
   | { op: "notify"; on?: boolean; text?: boolean }
   /// Sets what `place` (levels.ts) notifies of, on all the account's
   /// devices: what is given changes. `until` as `PlaceEntry.until`.
+  /// Chooses this account's state on all its devices, until then (Unix ms;
+  /// null: until changed).
+  | { op: "status"; choice: Choice; until: number | null }
+  /// Its status message, likewise; without emoji and text it has none.
+  | { op: "statusLine"; emoji: string; text: string; until: number | null }
+  /// Shows the status in `place`, or no longer, though someone blocked is
+  /// there.
+  | { op: "statusAnyway"; place: string; on: boolean }
+  /// Whether this device is unused (activity.ts).
+  | { op: "idle"; idle: boolean }
   | { op: "place"; place: string; level?: WakeLevel | null; until?: number | null }
   /// The home's key for push subscriptions, base64url.
   | { op: "pushKey" }
@@ -383,6 +402,11 @@ export type Request =
   | { op: "startGroup"; identities: string[]; name: string }
   /// Changes group `key`'s name, for everyone in it.
   | { op: "renameGroup"; key: string; name: string }
+  /// Sets how long messages sent from now on stay in conversation `key`,
+  /// in seconds; 0: for good.
+  | { op: "setMessageTimer"; key: string; seconds: number }
+  /// Who last changed that (`TimerSet`), or null.
+  | { op: "timerSet"; key: string }
   /// Invites friends to group `key`: each joins once their app opens.
   | { op: "addToGroup"; key: string; identities: string[] }
   /// Takes `member` (hex), in group `key` or invited to it, out of it and
@@ -533,6 +557,7 @@ export type Action =
   | { kind: "setNickname"; member: string; nickname: string }
   | { kind: "rename"; name: string }
   | { kind: "setVerification"; level: Verification }
+  | { kind: "setMessageTimer"; seconds: number }
   | { kind: "setAutomod"; rules: AutomodRule[] }
   /// Lets a member held back by the approval level take part.
   | { kind: "approve"; member: string }
@@ -717,6 +742,9 @@ export interface Channel {
   /// When (Unix ms) its call was seen to begin, for a call that began
   /// while this device was connected; null otherwise.
   callStarted: number | null;
+  /// Who opened it to others against the rules (hex), and by which entry:
+  /// what is written there waits (Opened.tsx).
+  opened?: { by: string; entry: number } | null;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;
@@ -772,6 +800,13 @@ export interface AuditPage {
   more: boolean;
 }
 
+/// Who last changed how long messages stay, and when (Unix seconds).
+export interface TimerSet {
+  name: string;
+  mine: boolean;
+  time: number;
+}
+
 /// What the app itself looks up in the log.
 export interface AuditEntry {
   sequence: number;
@@ -809,6 +844,8 @@ export interface Member {
   roles: number[];
   timeoutUntil: number;
   online: boolean;
+  /// What they say of themselves, where they do.
+  status?: MemberStatus;
   /// When they joined, Unix seconds, by their join.
   joinedAt: number;
   /// Held back by the verification level: they may read but not send.
@@ -854,6 +891,12 @@ export interface View {
     /// The key its names are sealed with, base64url, which invite links
     /// carry after the `#`; null while this device lacks it.
     namesKey: string | null;
+    /// Nobody can open the names that can't be read here any more, and this
+    /// member may give new ones.
+    namesLost?: boolean;
+    /// This device can open none of the names, others may, and this member
+    /// may write them anew by saying so.
+    mayNameAnew?: boolean;
     channels: Channel[];
     categories: Category[];
     members: Member[];
@@ -1217,6 +1260,8 @@ export interface Screen {
   /// The levels and mutes chosen, by place (levels.ts); none that ended.
   places: Record<string, PlaceChoice>;
   home: HomeScreen | null;
+  /// This account's own status.
+  status: OwnStatus | null;
   notify: NotifyState | null;
   /// Copies of the community shown on its server's network, offered to a
   /// member who may manage it where the app writes them and its server
@@ -1328,6 +1373,8 @@ export interface ConversationTab {
   heard: boolean;
   /// Its call, while one is under way.
   call: ConversationCall | null;
+  /// In a direct conversation: the other person, where it is known.
+  other: Presence | null;
 }
 
 export interface ConversationCall {

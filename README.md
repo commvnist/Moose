@@ -62,9 +62,10 @@ and Caddy (for HTTPS).
   name and chooses a password, or a passkey instead where the browser
   supports one. A server's owner can also let anyone sign up without an
   invite.
-- **Profiles.** A picture, a status line and a description, end-to-end
-  encrypted: only people who read your messages can see them. Your display
-  name can change too.
+- **Profiles and statuses.** A picture and a description, end-to-end
+  encrypted: only people who read your messages can see them. Be online,
+  away, not to be disturbed or offline on all your devices at once, with a
+  message that clears by itself. Your display name can change too.
 - **Devices and recovery.** Sign in on another device with your passkey or
   password, or link one by QR code from a signed-in device. Remove a lost
   device, change your account's keys with your recovery key, replace the

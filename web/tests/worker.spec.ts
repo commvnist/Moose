@@ -38,7 +38,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
+globalThis.inside = { startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1280,6 +1280,24 @@ test("a conversation whose engine breaks twice ends, says so, and loses nothing 
   expect((await rows(next)).map(([text]) => text).sort()).toEqual(["kept", "kept too"]);
 });
 
+test("the home hears whether this device is used from the account itself, not from its member key there", async ({ context }) => {
+  const community = { snapshot: snapshotOf(""), intent: null, inviteLink: null };
+  const root = "root of the home's";
+  await device(context, false, {
+    list: [{ server: HOME, root, addedAt: 1 }],
+    members: [{ root, seed: "AA", recovery: "AA", addedAt: 1 }],
+    servers: { [HOME]: community },
+  });
+  const app = await tab(context);
+  await ask(app, { op: "idle", idle: true });
+  const heard = await app.worker.evaluate((home) => {
+    const { conns, spaceConn } = (globalThis as any).inside;
+    const [member, own] = [conns.get(home), spaceConn(home)];
+    return { apart: member !== own, member: member.member && member.session.idles, own: own.session.idles.at(-1) };
+  }, HOME);
+  expect(heard).toEqual({ apart: true, member: [], own: true });
+});
+
 test("a community followed elsewhere starts again when its engine breaks, and goes on when the one signing in at home does", async ({ context }) => {
   await device(context, true);
   const app = await tab(context);
@@ -1315,6 +1333,21 @@ test("a community followed elsewhere is shown as it is when its connection is lo
   await app.worker.evaluate((hub) => (globalThis as any).sockets.findLast((s: any) => s.host === hub).onclose({ code: 1006, reason: "" }), HUB);
   await says(app, HOME, { space: "", events: [{ type: "failed", channel: null, message: "Slow down." }] });
   await expect.poll(shown).toBe("no more");
+});
+
+test("a change of the community while its server can't be reached is refused, and says so", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const act = () => ask(app, { op: "act", action: { kind: "setMessageTimer", seconds: 86_400 } });
+  const why = "This community can't be reached right now. Try again in a moment.";
+  expect(await act()).toBe(false);
+  expect(await notice(app, HOME)).toBe(why);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  expect(await act()).toBe(true);
+  expect(await notice(app, HOME)).toBeNull();
+  await app.worker.evaluate((home) => (globalThis as any).sockets.findLast((s: any) => s.host === home).onclose({ code: 1006, reason: "" }), HOME);
+  expect(await act()).toBe(false);
+  expect(await notice(app, HOME)).toBe(why);
 });
 
 test("a move still reaches the new server when the old one is signed in to again meanwhile", async ({ context }) => {

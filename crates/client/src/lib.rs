@@ -1738,6 +1738,9 @@ pub struct Engine {
     /// A names key or a member's profile came since
     /// [`Engine::take_names_moved`].
     names_moved: bool,
+    /// What the last [`Engine::take`] told of [`Engine::names_lost`] and
+    /// [`Engine::may_name_anew`].
+    names_told: (bool, bool),
 }
 
 impl Engine {
@@ -1851,6 +1854,7 @@ impl Engine {
             events: Vec::new(),
             log_moved: false,
             names_moved: false,
+            names_told: (false, false),
         })
     }
 
@@ -3051,6 +3055,11 @@ impl Engine {
 
     /// Frames to send, in order, and events to show, since the last call.
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
+        // These follow from what was read and answered, which has no event.
+        let names = (self.names_lost(), self.may_name_anew());
+        if std::mem::replace(&mut self.names_told, names) != names {
+            self.events.push(Event::CommunityChanged);
+        }
         (
             std::mem::take(&mut self.out),
             std::mem::take(&mut self.events),
@@ -7601,6 +7610,10 @@ impl Engine {
     /// claim is keyed by log head, which the refused commit already covers.
     /// An orphaned group's start has a claim of its own
     /// ([`Engine::claim_restart`]).
+    ///
+    /// The only device that reads there waits for nobody and claims nothing:
+    /// a claim still held is one of a device that reads there no more, such
+    /// as this person's from before a change of keys.
     fn my_turn(&mut self, slot: Id, claim: bool) -> Turn {
         // A replica takes no commit, whatever is queued for the hub, and a
         // hub with another log none built on this one.
@@ -7618,6 +7631,9 @@ impl Engine {
         let head = readers.head.sequence;
         let newest = self.slot_newest(slot);
         let me = self.device.device_key();
+        if readers.devices.keys().eq([&me]) {
+            return Turn::Now;
+        }
         let now = self.now_ms;
         let s = self.slots.entry(slot).or_default();
         if s.lease == Some(head) {

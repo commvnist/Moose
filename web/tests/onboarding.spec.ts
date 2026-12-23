@@ -64,7 +64,12 @@ async function moveHome(dialog: Locator): Promise<Page> {
 /// Opens the page's own settings at `section`.
 async function settingsOf(page: Page, section: string): Promise<Locator> {
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
-  await page.getByRole("button", { name: "Settings", exact: true }).click({ timeout: 30_000 });
+  // On a phone they are in the panel the picture in the rail opens.
+  const own = page.getByRole("button", { name: /^Your status and settings/ });
+  const gear = page.getByRole("button", { name: "Settings", exact: true });
+  await expect(gear.or(own)).toBeVisible({ timeout: 30_000 });
+  if (await own.isVisible()) await own.click();
+  await gear.click();
   await dialog.getByRole("button", { name: section, exact: true }).click();
   return dialog.getByRole("region", { name: section, exact: true });
 }
@@ -6028,8 +6033,8 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
     await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
 
-    // Alice fills in her profile: a picture, a status and a description,
-    // and a new display name.
+    // Alice fills in her profile: a picture, a description and a new
+    // display name.
     const profile = await settingsOf(alice, "Profile");
     // A 2x2 PNG.
     const png = Buffer.from(
@@ -6039,16 +6044,25 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await profile.locator('input[type="file"]').setInputFiles({ name: "me.png", mimeType: "image/png", buffer: png });
     await expect(profile.locator("img.avatar")).toBeVisible();
     await profile.getByLabel("Display name").fill("Alice Lamp");
-    await profile.getByLabel("Status").fill("Out sailing");
     await profile.getByLabel("About you").fill("Keeps the light on.");
     await screen(alice, "21-edit-profile");
     await alice.getByRole("button", { name: "Save", exact: true }).click();
     // It says "Saving…" until the server has it.
     await expect(alice.getByRole("button", { name: /^(Save|Saving…)$/ })).toHaveCount(0, { timeout: 30_000 });
+    // And her status message, which clears by itself, with her state.
+    await profile.getByRole("button", { name: "Set…" }).click();
+    const said = alice.getByRole("dialog", { name: "Status message" });
+    await said.getByLabel("What's going on?").fill("Out sailing");
+    await said.getByRole("button", { name: "Save" }).click();
+    await expect(said).toHaveCount(0);
     await closeSettings(alice);
+    await alice.getByRole("button", { name: /^Alice Lamp\b.*, Online$/ }).click();
+    await alice.getByRole("dialog", { name: "Your status" }).getByRole("radio", { name: /^Do not disturb/ }).check();
+    await alice.keyboard.press("Escape");
+    await expect.poll(() => sql("SELECT count(*) FROM home_accounts WHERE quiet_until IS NOT NULL")).toBe("1");
     // The server holds the profile only sealed, at one padded size.
     const stored = sql("SELECT encode(sealed, 'escape') FROM profiles");
-    expect(stored).not.toContain("Out sailing");
+    expect(stored).not.toContain("Keeps the light on.");
     expect(sql("SELECT length(sealed) FROM profiles")).toBe(String(48 * 1024 + 40));
 
     const aliceLog = alice.getByRole("log", { name: "Messages in Bob" });
@@ -6065,6 +6079,22 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
     const friends = bob.getByRole("region", { name: "Your friends" });
     await expect(friends.getByText("Out sailing")).toBeVisible({ timeout: 30_000 });
+    await expect(friends.locator(".status-mark.dnd")).toBeVisible({ timeout: 30_000 });
+    // Gone at once for Bob as she clears it, and offline as she chooses.
+    await alice.getByRole("button", { name: /^Alice Lamp\b.*, Do not disturb$/ }).click();
+    const own = alice.getByRole("dialog", { name: "Your status" });
+    await own.getByRole("button", { name: "Clear your status message" }).click();
+    await expect(friends.getByText("Out sailing")).toHaveCount(0, { timeout: 30_000 });
+    await own.getByRole("radio", { name: /^Appear offline/ }).check();
+    await expect(friends.locator(".status-mark.offline")).toBeVisible({ timeout: 30_000 });
+    await own.getByRole("radio", { name: "Online" }).check();
+    await expect(friends.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
+    await alice.keyboard.press("Escape");
+    // Away by herself, as her only device goes unused, and back with it.
+    await alice.clock.setSystemTime(Date.now() + 11 * 60_000);
+    await expect(friends.locator(".status-mark.away")).toBeVisible({ timeout: 45_000 });
+    await alice.mouse.move(300, 300);
+    await expect(friends.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
     await expect(friends.locator("img.avatar")).toBeVisible();
     await screen(bob, "22-friend-profile");
 
@@ -6695,6 +6725,178 @@ async function oneHome(browser: Browser, port: number, name: string, prepare = a
     throw error;
   }
 }
+
+/// Someone new in the community of `owner`, by an invite link; with `app`,
+/// the folder of an older web app, in that one.
+async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: string): Promise<{ context: BrowserContext; page: Page }> {
+  await owner.getByRole("button", { name: "Invite people" }).click();
+  const invite = await owner.getByLabel("Community invite link").inputValue();
+  await owner.getByRole("button", { name: "Close" }).click();
+  const joined = await person(browser);
+  const { context, page } = joined;
+  if (app) {
+    const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", svg: "image/svg+xml" };
+    await context.route(
+      (url) => url.origin === new URL(invite).origin && !/^\/(v1|healthz)/.test(url.pathname),
+      (route) => {
+        const asked = new URL(route.request().url()).pathname;
+        const file = /\.\w+$/.test(asked) ? asked : "/index.html";
+        return route.fulfill({ body: readFileSync(`${app}${file}`), contentType: types[file.split(".").at(-1)!] ?? "application/octet-stream" });
+      },
+    );
+  }
+  await page.goto(invite);
+  await page.getByLabel("What should people call you?").fill(name);
+  await page.getByRole("button", { name: "Use a passkey instead" }).click();
+  await page.getByRole("button", { name: "Join Quilting" }).click();
+  await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+  return joined;
+}
+
+/// Chooses how long messages stay in the community, in its settings.
+async function setCommunityTimer(page: Page, choice: string) {
+  await page.getByRole("button", { name: "Community settings" }).click();
+  const settings = page.getByRole("dialog", { name: "Community settings" });
+  await settings.getByLabel("Disappearing messages").selectOption(choice);
+  await settings.getByRole("button", { name: "Save" }).click();
+  await expect(settings.getByRole("button", { name: "Save" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(settings).toHaveCount(0);
+}
+
+test("messages disappear where someone who may turns it on, all there see it, and it can be changed and turned off", async ({ browser }) => {
+  test.setTimeout(240_000);
+  // Its address names no port.
+  const named = async (context: BrowserContext) => {
+    await context.route(
+      (url) => url.host === "dm.localhost",
+      (route) => route.continue({ url: route.request().url().replace("http://dm.localhost/", `http://dm.localhost:${PORT + 74}/`) }),
+    );
+  };
+  const { page: quinn, end } = await oneHome(browser, 74, "dm", named);
+  const contexts: BrowserContext[] = [];
+  try {
+    const made = await joinsQuilting(browser, quinn, "Rita");
+    contexts.push(made.context);
+    await named(made.context);
+    const rita = made.page;
+    const line = (page: Page) => page.locator(".timer-line");
+    const row = (page: Page, text: string) => page.getByRole("article").filter({ hasText: text });
+
+    // In the community, by who manages it.
+    await send(quinn, "from before");
+    await expect(row(rita, "from before")).toBeVisible({ timeout: 30_000 });
+    await expect(line(rita)).toHaveCount(0);
+    await setCommunityTimer(quinn, "7 days");
+    for (const page of [quinn, rita]) await expect(line(page)).toHaveText("Messages disappear 7 days after they are sent.", { timeout: 30_000 });
+    await send(rita, "for a week");
+    for (const page of [quinn, rita]) {
+      await expect(row(page, "for a week").getByRole("img", { name: /^Disappears / })).toBeVisible({ timeout: 30_000 });
+      await expect(row(page, "from before").getByRole("img", { name: /^Disappears / })).toHaveCount(0);
+    }
+    await rita.getByRole("button", { name: "Community settings" }).click();
+    const seen = rita.getByRole("dialog", { name: "Community settings" });
+    await expect(seen.getByLabel("Disappearing messages")).toBeDisabled();
+    await expect(seen.getByText("Only people who may manage this community can change this.")).toBeVisible();
+    await rita.keyboard.press("Escape");
+    await setCommunityTimer(quinn, "1 day");
+    await expect(line(rita)).toHaveText("Messages disappear 1 day after they are sent.", { timeout: 30_000 });
+    await setCommunityTimer(quinn, "Off");
+    await expect(line(rita)).toHaveCount(0, { timeout: 30_000 });
+    await send(quinn, "for good");
+    await expect(row(rita, "for good")).toBeVisible({ timeout: 30_000 });
+    await expect(row(rita, "for good").getByRole("img", { name: /^Disappears / })).toHaveCount(0);
+
+    // In a direct conversation, by either of the two.
+    const home = (page: Page) => page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ });
+    const chats = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
+    await home(quinn).click();
+    await quinn.getByLabel("Add a friend by their address").fill("rita@dm.localhost");
+    await quinn.getByRole("button", { name: "Send request" }).click();
+    await home(rita).click();
+    await rita.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+    await chats(quinn).getByRole("button", { name: /^Rita/ }).click({ timeout: 60_000 });
+    await chats(rita).getByRole("button", { name: /^Quinn/ }).click({ timeout: 60_000 });
+    const choose = async (page: Page, open: string, choice: string) => {
+      await page.getByRole("button", { name: open, exact: true }).click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog.getByLabel("Disappearing messages")).toBeEnabled({ timeout: 60_000 });
+      await dialog.getByLabel("Disappearing messages").selectOption(choice);
+      await dialog.locator("form", { has: page.getByLabel("Disappearing messages") }).getByRole("button", { name: "Save" }).click();
+      await expect(dialog.getByText(/^You last changed this today at /)).toBeVisible({ timeout: 30_000 });
+      await page.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+    };
+    await choose(quinn, "Disappearing messages", "30 days");
+    for (const page of [quinn, rita]) await expect(line(page)).toHaveText("Messages disappear 30 days after they are sent.", { timeout: 30_000 });
+    await choose(rita, "Disappearing messages", "Off");
+    for (const page of [quinn, rita]) await expect(line(page)).toHaveCount(0, { timeout: 30_000 });
+    await quinn.getByRole("button", { name: "Disappearing messages", exact: true }).click();
+    await expect(quinn.getByRole("dialog").getByText(/^Rita last changed this today at /)).toBeVisible();
+    await quinn.keyboard.press("Escape");
+
+    // In a group, by its owner alone.
+    await quinn.getByRole("button", { name: "Start a group" }).click();
+    const group = quinn.getByRole("dialog", { name: "Start a group" });
+    await group.getByLabel("Group name").fill("Patches");
+    await group.getByLabel("Rita").check();
+    await group.getByRole("button", { name: "Start group" }).click();
+    await expect(group).toHaveCount(0, { timeout: 30_000 });
+    await choose(quinn, "Group details", "90 days");
+    await expect(line(quinn)).toHaveText("Messages disappear 90 days after they are sent.");
+    await expect(quinn.getByRole("textbox", { name: "Message Patches" })).toBeEnabled({ timeout: 30_000 });
+    await expect
+      .poll(
+        async () => {
+          await quinn.getByRole("textbox", { name: "Message Patches" }).fill("hello, group");
+          await quinn.getByRole("textbox", { name: "Message Patches" }).press("Enter");
+          return chats(rita).getByRole("button", { name: /^Patches/ }).isVisible();
+        },
+        { timeout: 90_000, intervals: [5_000] },
+      )
+      .toBe(true);
+    await chats(rita).getByRole("button", { name: /^Patches/ }).click();
+    await expect(line(rita)).toHaveText("Messages disappear 90 days after they are sent.", { timeout: 30_000 });
+    await rita.getByRole("button", { name: "Group details" }).click();
+    await expect(rita.getByRole("dialog").getByLabel("Disappearing messages")).toBeDisabled();
+    await expect(rita.getByRole("dialog").getByText("Only the group's owner can change this.")).toBeVisible();
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+// E2E_OLD_APP: the web app of 0.9.2, built.
+test("someone whose app knows no timers reads on where messages disappear, and what they write there is kept as not sent", async ({ browser }) => {
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
+  test.setTimeout(240_000);
+  const { page: quinn, end } = await oneHome(browser, 75, "ot");
+  const contexts: BrowserContext[] = [];
+  try {
+    const made = await joinsQuilting(browser, quinn, "Pete", process.env.E2E_OLD_APP);
+    contexts.push(made.context);
+    const pete = made.page;
+    await send(pete, "written before");
+    await expect(log(quinn).getByText("written before")).toBeVisible({ timeout: 30_000 });
+    await setCommunityTimer(quinn, "1 day");
+    await send(quinn, "read by all");
+    await expect(log(pete).getByText("read by all")).toBeVisible({ timeout: 30_000 });
+    await send(pete, "not taken");
+    await expect(pete.getByText("Not sent", { exact: false }).first()).toBeVisible({ timeout: 30_000 });
+    await expect(pete.getByText("Update Moose to write here", { exact: false }).first()).toBeVisible();
+    await expect(log(pete).getByText("not taken")).toBeVisible();
+    await expect(log(quinn).getByText("not taken")).toHaveCount(0);
+    // It goes on, also after a new start.
+    await pete.reload();
+    await expect(log(pete).getByText("read by all")).toBeVisible({ timeout: 30_000 });
+    await expect(log(pete).getByText("not taken")).toBeVisible({ timeout: 30_000 });
+    await send(quinn, "and this");
+    await expect(log(pete).getByText("and this")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
 
 /// Someone with a copy of the account's keys leaves the phone out of the
 /// home's document, without revoking it, and puts a move that lists the
@@ -7368,6 +7570,55 @@ async function vaultOf(page: Page, sql: (query: string) => string) {
   const index = () => read<{ items: Record<string, number>; apps: Record<string, number> }>("index");
   return { read, write, copy, names, index };
 }
+
+test("a new device given older saved lists is told of on the device that had seen newer ones, and on itself", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, sql, signIn, end } = await oneHome(browser, 131, "os");
+  try {
+    const vault = await vaultOf(page, sql);
+    const warning = (on: Page) => on.getByRole("region", { name: "Warning" });
+    await expect.poll(async () => (await vault.index())?.apps ?? {}, { timeout: 30_000 }).not.toEqual({});
+    const older = vault.copy("before");
+    await vault.write("blocked", [blockedAs("Trudy"), { vault: { n: 9 } }]);
+    await page.reload();
+    await expect.poll(async () => (await vault.index())?.items.blocked, { timeout: 30_000 }).toBe(9);
+    const newer = vault.copy("after");
+    // That was a while ago.
+    const seen = async () => (await keptAccount(page)).vaultSeen as { rises: [number, number][] };
+    await expect.poll(async () => (await seen()).rises.length, { timeout: 30_000 }).toBeGreaterThan(1);
+    const { rises, ...rest } = await seen();
+    await changeKept(page, { set: { vaultSeen: { ...rest, rises: rises.map(([n, at]) => [n, at - 3_600_000]) } } });
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    await page.goto("about:blank");
+
+    older();
+    const phone = await signIn();
+    await phone.goto("about:blank");
+    newer();
+    await page.goBack();
+    await expect(warning(page)).toContainText("when you signed in there", { timeout: 60_000 });
+    await screen(page, "94-lists-older-elsewhere");
+    await phones(page, warning(page), "94-phone-lists-older-elsewhere");
+    await expect.poll(async () => (await read(vault))?.length, { timeout: 30_000 }).toBe(1);
+    await phone.goBack();
+    await expect(warning(phone)).toContainText(LISTS_WARNING, { timeout: 60_000 });
+    await expect
+      .poll(async () => ((await keptAccount(phone)).blocked as { name: string }[]).map((b) => b.name), { timeout: 30_000 })
+      .toEqual(["Trudy"]);
+    // Once read, it is over on both.
+    for (const on of [page, phone]) {
+      await warning(on).getByRole("button", { name: "OK" }).click();
+      await on.reload();
+      await expect(on.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+      await expect(warning(on)).toHaveCount(0);
+    }
+  } finally {
+    await end();
+  }
+});
+
+/// The devices the index of `vault` says were given older lists.
+const read = async (vault: Awaited<ReturnType<typeof vaultOf>>) => (await vault.read<{ olderStarts?: string[] }>("index"))?.olderStarts;
 
 /// Someone blocked, as the vault's list has them.
 const blockedAs = (name: string) => ({ identity: Buffer.from(name.padEnd(32)).toString("hex"), name, addedAt: 1_700_000_000_000 });
@@ -8363,12 +8614,29 @@ test("keys changed in a new community where nobody has written yet leave its cha
 
 /// Leaves the key of a community's names out of what a change of keys hands
 /// on, as releases up to 0.9.2 did.
-const NAMES_LEFT_OUT = `
+const INTENT_WITHOUT_NAMES = `
 (() => {
   const text = JSON.stringify;
   JSON.stringify = (value, ...how) => text(value?.rotate && value.names ? { ...value, names: undefined } : value, ...how);
 })();
 `;
+const NAMES_LEFT_OUT = `${INTENT_WITHOUT_NAMES}
+Object.defineProperty(Object.prototype, "inheritNames", { configurable: true, get: () => undefined, set() {} });
+`;
+
+test("every key of names held is handed on in a change of keys", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, change, says, end } = await homeToChangeKeys(browser, 132, "rk", INTENT_WITHOUT_NAMES);
+  try {
+    await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
+    await closeSettings(page);
+    await says(page, "the first word");
+    await expect(page.getByRole("heading", { name: "general", level: 1 })).toBeVisible();
+    await expect(page.getByText("Name not readable")).toHaveCount(0);
+  } finally {
+    await end();
+  }
+});
 
 for (const [from, port, name] of [
   ["a link this device made", 95, "re"],
@@ -8388,7 +8656,7 @@ for (const [from, port, name] of [
       await closeSettings(page);
       if (from !== "a link this device made") {
         await expect(page.getByRole("heading", { name: "Name not readable", level: 1 })).toBeVisible({ timeout: 60_000 });
-        await expect(page.getByText("A message from another member or an invite link to this community brings them back.", { exact: false })).toBeVisible();
+        await expect(page.getByText("An older invite link to this community may still bring them back.", { exact: false })).toBeVisible();
         await screen(page, "92-names-closed");
         await page.goto(invite);
       }
@@ -8401,6 +8669,31 @@ for (const [from, port, name] of [
     }
   });
 }
+
+test("names whose key a change of keys lost are given anew", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, change, end } = await homeToChangeKeys(browser, 130, "rn", NAMES_LEFT_OUT);
+  try {
+    await expect(await change(page, "battery staple horse")).toHaveCount(0, { timeout: 60_000 });
+    await closeSettings(page);
+    await page.getByRole("button", { name: "Give new names…" }).click({ timeout: 60_000 });
+    const dialog = page.getByRole("dialog", { name: "Give new names" });
+    for (const field of await dialog.getByRole("textbox").all()) await field.fill(`New ${await field.evaluate((e) => (e as HTMLInputElement).labels![0].textContent)}`);
+    await dialog.getByRole("button", { name: "Save names" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "new-text-channel", level: 1 })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Name not readable")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Give new names…" })).toHaveCount(0);
+    const field = page.getByRole("textbox", { name: "Message #new-text-channel" });
+    await field.fill("under its new name");
+    await field.press("Enter");
+    await expect(page.getByRole("log").locator(".message:not(.pending)", { hasText: "under its new name" })).toBeVisible({ timeout: 60_000 });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "new-text-channel", level: 1 })).toBeVisible({ timeout: 60_000 });
+  } finally {
+    await end();
+  }
+});
 
 test("a change of keys the home took goes on into the community though storing it fails, and another waits for it", async ({ browser }) => {
   test.setTimeout(240_000);

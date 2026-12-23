@@ -29,6 +29,9 @@ export interface DesktopBridge {
   openKey?(blob: Uint8Array): Promise<{ secret: Uint8Array; again: boolean } | KeyError>;
   /// The room on the disk that holds this app's data.
   freeSpace?(): Promise<{ bytes: number } | KeyError>;
+  /// Seconds since the computer was last used, locked counting as unused;
+  /// null where the system doesn't tell. Absent up to 0.9.2.
+  systemIdle?(): Promise<number | null>;
 }
 
 /// What went wrong with the system's key store (desktop/src/keys.js).

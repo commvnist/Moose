@@ -109,6 +109,8 @@ What is always so has no colour. A colour never says something alone: a word, an
 
 Grounds say how near a thing is: `sunken` (the rail, code), `surface` (lists, banners), `canvas` (the page), `raised` (dialogs, panels). Only what floats has a shadow (`--shadow-overlay`), and in dark a line as well.
 
+The one exception is the mark of someone's state at the lower right of their picture (`StatusMark`), which has the colours people know from elsewhere: online a green disc (`success`), away a yellow crescent (`state-away`), do not disturb a red disc with a bar cut out (`state-dnd`), offline a grey ring (`muted`). Each has a shape of its own, so the colour never says it alone, and 3:1 on its ground. It shows in lists of people, on direct chats, on someone's card and on your own picture, never in messages, calls or groups' rows, and not where their state isn't known.
+
 A person without a picture has one of nine fills, the same everywhere (`Avatar`). A role's colour is a bar before its name (`RoleTag`), never without the name and never on a person. Round marks at the end of a row say that something waits, so nothing else is one.
 
 ## Name and mark

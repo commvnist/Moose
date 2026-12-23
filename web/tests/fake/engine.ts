@@ -88,10 +88,30 @@ class Engine {
   audit() {
     return "[]";
   }
+  act(action: string) {
+    this.out.push(bytes({ acts: JSON.parse(action) }));
+  }
   set_document() {}
   set_sealed_sending() {}
   set_profile_key() {}
   set_member_profile() {}
+  /// What it was told of this device's use.
+  idles: boolean[] = [];
+  set_idle(idle: boolean) {
+    this.idles.push(idle);
+  }
+  use_statuses() {}
+  /// What it was told of its person's status, in order, with where from.
+  wishes: { wish: Record<string, any>; from: string }[] = [];
+  set_status(wish: string, from: string) {
+    this.wishes.push({ wish: JSON.parse(wish), from });
+  }
+  statuses() {
+    return "{}";
+  }
+  status_kept() {
+    return JSON.stringify({ served: true, hidden: null });
+  }
   sign_in_only() {}
   disconnected() {}
   open_space() {}
@@ -101,6 +121,10 @@ class Engine {
     return "{}";
   }
   inherit_keys() {}
+  names_keys() {
+    return "[]";
+  }
+  inherit_names_keys() {}
   relay_through() {}
   join_call() {
     this.out.push(bytes({ joins: this.space }));
@@ -187,7 +211,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts") return engine.texts;
+      if (name === "texts" || name === "idles") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

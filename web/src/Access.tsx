@@ -175,7 +175,7 @@ export function Access({ client, screen, community, channel }: { client: Client;
           </small>
         </span>
       </label>
-      <Told fresh notice={screen.notice} />
+      <Told fresh notice={screen.notice} failures={screen.failures} />
       <h3 className="dialog-section">Roles and members with permissions of their own</h3>
       <form
         className="field-row"

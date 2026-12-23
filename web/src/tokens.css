@@ -41,6 +41,9 @@
   --on-success: light-dark(#ffffff, #16161b);
   --warning: light-dark(#805200, #e3b55b);
   --warning-soft: light-dark(#fcf1d9, #33290f);
+  /* Someone's state, in the colours known from elsewhere (interface.md). */
+  --state-away: light-dark(#b08000, #f0b429);
+  --state-dnd: light-dark(#d03438, #f2656a);
   --alert: #c03535;
   --on-alert: #ffffff;
 

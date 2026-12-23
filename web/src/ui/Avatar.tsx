@@ -2,6 +2,8 @@
 
 import { useProfile } from "../profiles";
 import { profiles } from "../session";
+import type { Choice } from "../status";
+import { StatusMark } from "./StatusMark";
 
 /// How many fills there are: --avatar-0 and up in tokens.css.
 const FILLS = 9;
@@ -20,15 +22,36 @@ type Size = "small" | "normal" | "large";
 /// A person's picture where their profile has one, else their initial.
 /// `of` is their address, or for a group its key: give it wherever it is
 /// known, so nobody changes colour from one screen to the next. `picture`
-/// stands in for the profile's, for one being chosen (null for none).
-export function Avatar({ name, of, size = "normal", picture }: { name: string; of?: string; size?: Size; picture?: string | null }) {
+/// stands in for the profile's, for one being chosen (null for none). `mark`
+/// is their state, where it is shown and known.
+export function Avatar({
+  name,
+  of,
+  size = "normal",
+  picture,
+  mark,
+}: {
+  name: string;
+  of?: string;
+  size?: Size;
+  picture?: string | null;
+  mark?: Choice | null;
+}) {
   const shown = useProfile(profiles, of);
   const src = picture === undefined ? shown?.picture : picture;
   const className = size === "normal" ? "avatar" : `avatar ${size}`;
-  if (src) return <img className={className} src={src} alt="" aria-hidden="true" />;
-  return (
+  const drawn = src ? (
+    <img className={className} src={src} alt="" aria-hidden="true" />
+  ) : (
     <span className={className} data-fill={fillOf(of ?? name)} aria-hidden="true">
       {[...name.trim()][0]?.toUpperCase() ?? "?"}
+    </span>
+  );
+  if (!mark) return drawn;
+  return (
+    <span className="marked">
+      {drawn}
+      <StatusMark state={mark} />
     </span>
   );
 }

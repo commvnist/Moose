@@ -19,6 +19,7 @@ import { bare, clock, full, time } from "../dates";
 import { onlyEmoji } from "../markdown";
 import { mentionsShown } from "../mentions";
 import { DeleteButton } from "../Deleting";
+import { TimerMark } from "../Disappearing";
 import { EmojiPicker } from "../EmojiPicker";
 import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessageParts";
 import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../protocol";
@@ -118,7 +119,8 @@ export interface RowProps {
 
 /// How a message on its way stands.
 export type Going = "sending" | "waiting";
-export type State = Going | Failure;
+/// "held": until the person answers the notice over what they type.
+export type State = Going | "held" | Failure;
 
 /// How a message that wasn't sent stands: one "lost" hasn't got its files at
 /// hand any more, one "unsure" may have arrived all the same.
@@ -170,7 +172,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
   if (tools) classes.push("active");
   if (state) classes.push("pending");
   if (failure) classes.push("failed");
-  const label = state === "waiting" ? "Waiting for a connection" : "Sending";
+  const label = state === "waiting" ? "Waiting for a connection" : state === "held" ? "Waiting: read the notice below" : "Sending";
   const when = state ? (
     failure ? null : (
       <span className="sending muted" role="img" aria-label={label} title={label}>
@@ -228,6 +230,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             {mark === "bot" && <span className="badge">Bot</span>}
             {mark === "former" && <small className="muted">no longer here</small>}
             {when}
+            {!state && <TimerMark message={message} />}
           </div>
         )}
         <div className="said" id={`${id}-said`}>

@@ -38,6 +38,7 @@ import init, {
   move_proof,
   session_proof,
   recovery_order,
+  device_starts,
   moved_document,
   new_device,
   new_identity,
@@ -85,6 +86,8 @@ import type {
   AccountChange,
   AuditEntry,
   AuditPage,
+  AuditPart,
+  TimerSet,
   RoleSees,
   Action,
   Invite,
@@ -154,7 +157,8 @@ import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
 import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
-import { SEALED_PLACEHOLDERS, claimedName, lacksNames, readable, unnamedGroup, withNames } from "./names";
+import { risen, startedOlder } from "./starts";
+import { SEALED_PLACEHOLDERS, claimedName, hasUnread, lacksNames, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
@@ -214,6 +218,8 @@ import {
 import { legible } from "./legible";
 import { matches, terms, words } from "./search";
 import { Views } from "./views";
+import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./status";
+import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
 import { MIN_PASSWORD, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
@@ -1501,6 +1507,7 @@ function emptyScreen(host: string): Screen {
     closedReports: [],
     atHome: false,
     home: null,
+    status: null,
     notify: null,
     contacts: { verified: [], changed: [] },
     blocked: { keys: [], people: [] },
@@ -2102,6 +2109,7 @@ function pushNow() {
     // With no community shown (none at home), Home is.
     atHome: atHome || !(saved?.servers[active] || waiting.has(active)),
     home,
+    status: saved && statuses.own(),
     notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
     contacts: contacts(),
     places: placeChoices(),
@@ -2141,6 +2149,7 @@ function connect(c: Conn) {
   setConnection(c, "connecting");
   // Connected by `settleKeys`.
   if (keysUnsettled) return;
+  for (const session of sessionsOf(c)) apart(c.host, session, (session) => statuses.begin(session));
   const ws = new WebSocket(socketUrl(c.host));
   ws.binaryType = "arraybuffer";
   ws.onmessage = (event) => {
@@ -2566,6 +2575,8 @@ type EngineEvent =
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
   | { type: "ownDocument"; document: string }
+  | { type: "statusesChanged" }
+  | { type: "accountActivity"; active: boolean }
   | { type: "deviceRevoked" }
   | { type: "keysChanged"; statement: string }
   | { type: "memberKeysChanged"; old: string; new: string }
@@ -2750,6 +2761,7 @@ const COMMUNITY_EVENTS = new Set([
   "uploadReady",
   "uploadRefused",
   "memberKeysChanged",
+  "statusesChanged",
 ]);
 
 /// Shows the events of `c`'s sessions: its own, or with `elsewhere`, its
@@ -2791,6 +2803,9 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "deviceRevoked":
         void lookForRemoval();
         break;
+      case "accountActivity":
+        if (c.host === saved?.home && !elsewhere) statuses.setInUse(event.active);
+        break;
       case "keysChanged":
         void keysChangedElsewhere(event.statement);
         break;
@@ -2798,6 +2813,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
+        if (!elsewhere && c.session) statuses.signedIn(c.session);
         // Only signing in here, the community's wake is for the other server.
         if (elsewhere || !c.community) wakeAgain(c.community ?? c);
         if (event.member) {
@@ -2909,6 +2925,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         void lookForRemoval();
         break;
       case "changed":
+      case "statusesChanged":
         changed = true;
         break;
       case "place":
@@ -3044,13 +3061,15 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     kept.intent = null;
     if (screen.connection === "online") c.inSince = Date.now();
     delete kept.inherit;
+    delete kept.inheritNames;
     // Back in after a reload, with no join left to clear the list's mark.
     if (kept.before && !c.joining) addToList(c.host, screen.view.community?.root);
     delete kept.before;
     delete kept.banned;
     void persist();
   }
-  if (screen.connection === "online" && lacksNames(screen.view)) lookForNames(c);
+  if (!hasUnread(screen.view)) namesFound(c);
+  else if (screen.connection === "online") lookForNames(c);
   if (kept?.setup && screen.view.member && engine.is_set_up(kept.setup)) {
     delete kept.setup;
     void persist();
@@ -3081,6 +3100,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     }
   }
   forgetLeft(c);
+  statuses.settle();
   push();
 }
 
@@ -4410,7 +4430,7 @@ function open(host: string): Conn {
     start(c, restore(host, kept.snapshot, host, memberDocument), true);
   } else {
     const session = new Session(keys.identity, serverName(host), kept.intent ?? "{}");
-    if (kept.inherit) session.inherit_keys(kept.inherit);
+    inherits(session, kept);
     start(c, session);
   }
   // A home whose community knows this account by a member key still
@@ -4429,6 +4449,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   session.set_sealed_sending(SEALED_SENDING);
   if (saved?.profileKey) session.set_profile_key(saved.profileKey);
   if (c.member) session.set_member_profile(communityKeys(c.via ?? c.host).profile ?? "");
+  statuses.begin(session);
   c.signedIn = false;
   spacesOffline(c);
   c.restored = fromSnapshot;
@@ -4483,6 +4504,15 @@ function rejoin(c: Conn, kept: SavedServer, intent: string): Promise<void> {
 const NAMES_WAIT_MS = 10_000;
 const namesLookedFor = new WeakSet<Session>();
 
+/// Every name of `c`'s community can be read: the next that can't is looked
+/// for anew.
+function namesFound(c: Conn) {
+  const session = engineOf(c);
+  if (!session) return;
+  namesLookedFor.delete(session);
+  namesClosedIn.delete(session);
+}
+
 /// Finds the key of the names of `c`'s community, or says that others have
 /// to bring it.
 function lookForNames(c: Conn) {
@@ -4492,7 +4522,7 @@ function lookForNames(c: Conn) {
   setTimeout(() => {
     if (engineOf(c) !== session || openNames(c)) return;
     setTimeout(() => {
-      if (engineOf(c) !== session || !lacksNames(c.screen.view)) return;
+      if (engineOf(c) !== session || !hasUnread(c.screen.view)) return;
       namesClosedIn.add(session);
       c.screen.view = viewOf(session);
       if (c.community) c.community.screen.view = c.screen.view;
@@ -4520,6 +4550,7 @@ function openNames(c: Conn, names: string | null = null): boolean {
   const intent = JSON.stringify({ root, names });
   // What it could read stays readable, as after a key change.
   kept.inherit = k.session.epoch_keys();
+  kept.inheritNames = k.session.names_keys();
   kept.snapshot = null;
   kept.intent = intent;
   void persist();
@@ -4530,12 +4561,17 @@ function openNames(c: Conn, names: string | null = null): boolean {
   return true;
 }
 
+/// Gives `session`, a new one, the keys held before it.
+function inherits(session: Session, kept: { inherit?: string; inheritNames?: string } | undefined) {
+  if (kept?.inherit) session.inherit_keys(kept.inherit);
+  if (kept?.inheritNames) session.inherit_names_keys(kept.inheritNames);
+}
+
 function restart(c: Conn, intent: string) {
   if (!saved) return;
   end(c);
   const session = new Session(c.member ? communityKeys(c.via ?? c.host).identity : saved.identity, serverName(c.host), intent);
-  const inherit = saved.servers[c.host]?.inherit;
-  if (inherit) session.inherit_keys(inherit);
+  inherits(session, saved.servers[c.host]);
   start(c, session);
 }
 
@@ -4955,6 +4991,7 @@ function joinAt(c: Conn, domain: string, space: string) {
     inviteLink: null,
     at: { host, space },
     ...(kept.inherit ? { inherit: kept.inherit } : {}),
+    ...(kept.inheritNames ? { inheritNames: kept.inheritNames } : {}),
   };
   void persist();
   open(key).joining = joining;
@@ -5398,6 +5435,72 @@ function placeChoices(): Screen["places"] {
   );
 }
 
+/// Every engine, as the account's status goes to it.
+function statusPlaces(): StatusPlace[] {
+  return allConns().flatMap((c): StatusPlace[] => {
+    const own = conns.get(c.host) === c && !c.community;
+    const name = (view: View | null) => view?.community?.name ?? serverName(c.host);
+    const first: StatusPlace[] = c.session
+      ? [{ place: c.host, name: own ? name(c.screen.view) : null, host: serverName(c.host), kind: own ? "community" : null, session: c.session, view: c.screen.view, copy: false }]
+      : [];
+    const spaces = [...c.spaces.values()].flatMap((s): StatusPlace[] => {
+      if (!s.session) return [];
+      const at = { place: keptAs(s), host: serverName(c.host), session: s.session, copy: readOnly(s) };
+      if (s.of !== null) {
+        const view = conns.get(s.of)?.screen.view ?? null;
+        return [{ ...at, name: name(view), kind: "community", view }];
+      }
+      const entry = saved?.conversations.find((e) => e.conversation === s.key);
+      return [{ ...at, name: entry ? title(entry, s) : null, kind: entry?.kind ?? null, view: s.screen.view }];
+    });
+    return [...first, ...spaces];
+  });
+}
+
+const statuses = new Statuses({
+  places: statusPlaces,
+  // The home counts by the account's identity, and is to learn of no member
+  // key when its person is there.
+  home() {
+    const c = saved && spaceConn(saved.home);
+    return c && !c.member ? c.session : null;
+  },
+  list: () => saved?.status ?? [],
+  mark(kind, on, fields) {
+    if (!saved) return;
+    saved.status = JSON.parse(mark_entry(JSON.stringify(saved.status ?? []), "kind", kind, on, Date.now(), JSON.stringify(fields))) as StatusEntry[];
+    void persist();
+    void syncVault("status");
+  },
+  act(at, act) {
+    if (!apart(at.place, at.session, act)) return;
+    for (const c of allConns()) {
+      if (c.session === at.session) after(c);
+      for (const s of c.spaces.values()) if (s.session === at.session) afterSpace(c, s);
+    }
+  },
+  blocked,
+  lacks: () => listsLacking.includes("status"),
+  readVault: () => void readVault(),
+  account,
+  oldLine() {
+    const own = saved && profiles.get(info(keysOf(saved).document).address);
+    return own ? (own.profile?.status ?? "") : undefined;
+  },
+  async dropOldLine() {
+    if (!saved) return;
+    // As the home has it now: another device may have changed the rest.
+    const address = info(keysOf(saved).document).address;
+    const before = profiles.get(address);
+    profiles.set(address, { at: 0, profile: before?.profile ?? null });
+    await readProfile(address);
+    const now = profiles.get(address);
+    if (now?.at && now.profile?.status) await storeProfile({ ...now.profile, status: "" });
+  },
+  keepQuiet: (until) => changePushNames((names) => (until === null ? names.delete("quiet") : names.put({ id: "quiet", until }))),
+  changed: push,
+});
+
 /// Shows a mute's end when it comes.
 let muteEnds: ReturnType<typeof setTimeout> | undefined;
 
@@ -5483,6 +5586,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   const notify = saved?.notify;
   const view = k.screen.view;
   if (view && m.sender === view.me && m.thread) wroteIn(place, m);
+  if (statuses.isDnd()) return;
   if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
   if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
   const level = levelIn((p) => placesNow().get(p), place, m.channel, levelOf(place, conversation), Date.now());
@@ -6289,11 +6393,11 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
     const keys = keyed === null ? saved!.identity : communityKeys(keyed).identity;
     s.session = Session.in_space(keys, serverName(c.host), s.space, intent ?? "{}");
     // Keys held before a key change, until the session is in.
-    const inherit = saved!.spaces[s.key]?.inherit;
-    if (inherit) s.session.inherit_keys(inherit);
+    inherits(s.session, saved!.spaces[s.key]);
   }
   if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
   if (keyed !== null) s.session.set_member_profile(communityKeys(keyed).profile ?? "");
+  statuses.begin(s.session);
   s.restored = restored !== null;
   s.began = restored ? null : intent;
   s.inIt = null;
@@ -6363,6 +6467,7 @@ function spaceGave(c: Conn, s: Space, session: Session) {
 }
 
 function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
+  if (s.session && events.some((e) => e.type === "signedIn")) statuses.signedIn(s.session);
   if (s.of !== null) {
     const owner = conns.get(s.of);
     if (owner?.community === s) handle(owner, events, true);
@@ -6523,6 +6628,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         changed = true;
         break;
       case "changed":
+      case "statusesChanged":
         changed = true;
         break;
       default:
@@ -6548,6 +6654,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   if (screen.view.member && kept.intent && s.inIt !== null) {
     kept.intent = null;
     delete kept.inherit;
+    delete kept.inheritNames;
     void persist();
   }
   if (raced && !screen.view.removed) {
@@ -6622,7 +6729,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   }
   checkInvites(s, dropped);
   sendInvites(s);
-  if (entry?.kind === "group" && screen.view) letMembersRename(s, screen.view);
+  // In a direct conversation, for how long messages stay, which only a
+  // server that clears them by it needs.
+  if (screen.view && (entry?.kind === "group" || (entry && screen.view.hubClears))) letMembersRename(s, screen.view);
+  statuses.settle();
   push();
 }
 
@@ -6806,13 +6916,32 @@ function inviteFor(f: FriendEntry): SavedSpace["invites"][number] {
 /// Group `key`'s session, to change the group in while its server can take
 /// the change: one made offline would be told done, and lost.
 function groupOf(key: string): Space {
+  if (saved?.conversations.find((e) => e.conversation === key)?.kind !== "group") throw new Problem("This group can't be changed right now.");
+  return changeable(key, "group");
+}
+
+/// Conversation `key`, where something of it can be changed now.
+function changeable(key: string, what: "group" | "conversation"): Space {
   const entry = present(saved?.conversations ?? []).find((e) => e.conversation === key);
   const s = findSpace(key);
-  if (entry?.kind !== "group" || !s?.session || readOnly(s) || isGone(entry) || !s.screen.view?.member) {
-    throw new Problem("This group can't be changed right now.");
+  if (!entry || !s?.session || readOnly(s) || isGone(entry) || !s.screen.view?.member) {
+    throw new Problem(`This ${what} can't be changed right now.`);
   }
-  if (!connOf(s)?.signedIn) throw new Problem("This group can't be reached right now. Try again in a moment.");
+  if (!connOf(s)?.signedIn) throw new Problem(`This ${what} can't be reached right now. Try again in a moment.`);
   return s;
+}
+
+/// Whether no server can take a change of the community of `c` now, which
+/// its screen then says as it says a refusal: one made offline would look
+/// done, and be lost. While a copy is read, the engine says why not.
+function cantTake(c: Conn): boolean {
+  // The screen says "offline" only once that is kept.
+  const signedIn = (c.community ? connOf(c.community) : c)?.signedIn;
+  if ((c.screen.connection === "online" && signedIn) || c.screen.view?.reading) return false;
+  c.screen.notice = "This community can't be reached right now. Try again in a moment.";
+  c.screen.failures += 1;
+  push();
+  return true;
 }
 
 /// While `actIn` runs: a change refused then was refused by this device's
@@ -6838,7 +6967,20 @@ function actIn(s: Space, action: Action | { kind: "leave" }) {
   throw new Problem(why ?? "The change couldn't be made.");
 }
 
-/// A log lets only its owner name it, unless @everyone holds Manage server.
+/// Who last changed how long messages stay in `s`, as its log's newest
+/// entries tell it (crates/wasm/src/audit.rs words them).
+function timerSet(s: Space | null | undefined): TimerSet | null {
+  if (!s?.session) return null;
+  const { entries } = JSON.parse(s.session.audit_log(undefined, "community", 200)) as AuditPage;
+  const tells = (p: AuditPart) => typeof p === "string" && /^set messages to disappear after |^turned off disappearing messages/.test(p);
+  const last = entries.find((e) => e.parts.some(tells));
+  if (!last) return null;
+  const name = nameOf(s.session, last.author) ?? saved?.spaces[s.key]?.people?.[last.author]?.name ?? "Someone";
+  return { name, mine: last.author === s.screen.view?.me, time: last.time };
+}
+
+/// A log lets only its owner name it, and in a direct conversation set how
+/// long messages stay, unless @everyone holds Manage server.
 /// In a conversation that right covers its name and revoking invites to it,
 /// not roles nor who is in it, so a group's owner gives it to all: here once
 /// the owner's device sees a group without it, new or old. A server from
@@ -7107,6 +7249,14 @@ function lastWritten(e: ConversationEntry): number {
   return Math.max(e.addedAt / 1000, ...lists.map((l) => l.at(-1)?.serverTime ?? 0));
 }
 
+/// The other person in the direct conversation of `s`, while it is known
+/// whether they are online.
+function presenceIn(s: Space | null): Presence | null {
+  const { view } = s?.screen ?? {};
+  const other = s && connOf(s)?.signedIn ? view?.community?.members.find((m) => m.id !== view.me) : null;
+  return other ? { online: other.online, ...(other.status ? { status: other.status } : {}) } : null;
+}
+
 function homeScreen(): HomeScreen | null {
   if (!saved) return null;
   const waiting = new Set(saved.outbox.map((o) => o.recipient));
@@ -7174,6 +7324,7 @@ function homeScreen(): HomeScreen | null {
         replaced: e.replaced === true,
         ...conversationBadge(e.conversation, space),
         call: conversationCall(space?.screen.view ?? null),
+        other: e.kind === "direct" ? presenceIn(space) : null,
       };
     }),
     conversation,
@@ -7442,6 +7593,7 @@ function blockedChanged(before: Set<string>) {
   for (const s of allSpaces()) if (s.screen.view?.community) learnBlocked(s.screen.view);
   for (const c of allConns()) if (c.screen.view?.community) learnBlocked(c.screen.view);
   pushProfiles();
+  statuses.settle();
   for (const e of present(saved!.conversations)) {
     const s = e.kind === "direct" ? findSpace(e.conversation) : null;
     if (s?.screen.view?.member) void wake(s.key, s, true);
@@ -9205,8 +9357,13 @@ const OLDER_THERE =
 const OLDER_KEPT =
   "Your server lost the newest copy of your saved lists, such as friends and blocked people. No other device is on your account, so what this one has counts now: check that no one you blocked is missing. If you see this again, ask whoever runs your server.";
 
+/// The same as another device, which calls itself `name`, signed in.
+const olderElsewhere = (name: string) =>
+  `Your server gave ${claimedName(name) ? `your device "${claimedName(name)}"` : "another device of yours"} an older copy of your saved lists, such as friends and blocked people, when you signed in there. Open Moose on both and check that no one you blocked is missing. This is normal if the server was just restored from a backup. If it wasn't, ask whoever runs it.`;
+
 function olderWarning(): string | null {
   const told = saved?.olderLists;
+  if (told?.device !== undefined && !told.done) return olderElsewhere(told.device);
   return told && !told.done ? (told.kept ? OLDER_KEPT : told.back ? OLDER_BACK : OLDER_THERE) : null;
 }
 
@@ -9286,7 +9443,7 @@ async function syncOnce() {
   await syncVault("servers", listing);
 }
 
-type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members";
+type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members" | "status";
 
 /// `items`, the account's vault as its home gave it just now.
 function noteVault(items: VaultItem[]): VaultItem[] {
@@ -9297,7 +9454,7 @@ function noteVault(items: VaultItem[]): VaultItem[] {
 /// In the order a reading takes them: the keys communities open with, then
 /// the conversations, as one another device took off the list is deleted
 /// here however soon this page closes again.
-const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places"];
+const VAULT_LISTS: Exclude<VaultList, "servers">[] = ["members", "conversations", "friends", "verified", "blocked", "places", "status"];
 
 const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   friends: "identity",
@@ -9306,6 +9463,7 @@ const ENTRY_KEY: Record<Exclude<VaultList, "servers">, string> = {
   conversations: "conversation",
   members: "root",
   places: "place",
+  status: "kind",
 };
 
 /// Two copies of a list in one.
@@ -9314,10 +9472,15 @@ const mergeLists = (item: VaultList, one: string, other: string) =>
 
 const ownList = (item: VaultList) => JSON.stringify((item === "servers" ? saved!.list : saved![item]) ?? []);
 
+/// When the reading of the vault that the home last answered began.
+let vaultGiven = -1;
+
 const vault = new VaultSync<VaultList>({
   names: [...VAULT_LISTS, "servers"],
   async read() {
+    const began = performance.now();
     const listed = await account("GET", "/v1/account/vault");
+    if (listed.ok) vaultGiven = began;
     return listed.ok ? noteVault(((await listed.json()) as { items: VaultItem[] }).items) : null;
   },
   async save(item, text, over) {
@@ -9352,6 +9515,8 @@ const vault = new VaultSync<VaultList>({
   me: () => saved && vaultDevice(saved),
   seen: vaultSeen,
   async keepSeen() {
+    if (saved?.vaultSeen) saved.vaultSeen.rises = risen(saved.vaultSeen.rises, saved.vaultSeen.n, Date.now());
+    void lookAtStarts();
     const seen = JSON.stringify(saved?.vaultSeen);
     if (seen === seenKept) return;
     seenKept = seen;
@@ -9368,6 +9533,18 @@ const vault = new VaultSync<VaultList>({
     }
     await persist();
     push();
+  },
+  olderStarts(told) {
+    if (!saved) return told;
+    const own = public_key_of(keysOf(saved).deviceSeed);
+    // Another device found that this one was given older lists.
+    if (told.includes(own) && !saved.olderStarts?.includes(own)) {
+      (saved.olderStarts ??= []).push(own);
+      saved.olderLists = { at: Date.now(), back: true };
+      void persist();
+      push();
+    }
+    return [...new Set([...told, ...(saved.olderStarts ?? [])])].sort();
   },
   async whole() {
     const told = saved?.olderLists;
@@ -9404,6 +9581,26 @@ const vault = new VaultSync<VaultList>({
     push();
   },
 });
+
+/// Looks whether a device that signed in to the account since was given
+/// older lists than this one had seen by then. It says so here and, by the
+/// index, there; reading the vault anew puts back what is missing in it.
+async function lookAtStarts() {
+  if (!saved?.vaultKey || !saved.vaultSeen?.rises?.length) return;
+  const { document, deviceSeed } = keysOf(saved);
+  const own = public_key_of(deviceSeed);
+  const devices = info(document).devices.filter(({ device }) => device !== own && !saved!.olderStarts?.includes(device));
+  if (devices.length === 0) return;
+  const starts = JSON.parse(device_starts(document, saved.vaultKey)) as Record<string, number>;
+  const older = startedOlder(starts, devices, saved.vaultSeen.rises, Date.now());
+  if (older.length === 0) return;
+  saved.olderStarts = [...(saved.olderStarts ?? []), ...older];
+  saved.olderLists = { at: Date.now(), back: false, device: devices.find(({ device }) => device === older.at(-1))!.label };
+  await persist();
+  push();
+  for (const item of [...VAULT_LISTS, "servers"] as const) vault.forget(item);
+  void vault.readAll();
+}
 
 /// What this device saw of the vault, as last kept.
 let seenKept: string | undefined;
@@ -9510,6 +9707,7 @@ function readVault(): Promise<void> {
     await vault.readAll();
     openWaiting();
     markMembers();
+    if (saved && vaultGiven >= 0) statuses.read(vaultGiven);
   };
   vaultRead = once()
     .catch((error: unknown) => console.warn("moose: the vault wasn't read:", error))
@@ -9580,6 +9778,9 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
     const places = JSON.stringify(saved.places);
     saved.places = JSON.parse(merged) as PlaceEntry[];
     if (merged !== places) placesChanged();
+  } else if (item === "status") {
+    saved.status = JSON.parse(merged) as StatusEntry[];
+    statuses.settle();
   } else {
     saved.conversations = JSON.parse(merged) as ConversationEntry[];
     // One another device took off the list goes from this one too, with
@@ -9687,9 +9888,19 @@ function info(document: string): DocumentInfo {
 /// (`openNames`).
 const namesClosedIn = new WeakSet<Session>();
 
+/// `view` with what `session`'s members say of themselves, as it may be shown.
+function withStatuses(view: View, session: Session): View {
+  const said = JSON.parse(session.statuses()) as Record<string, MemberStatus>;
+  for (const m of view.community?.members ?? []) {
+    const status = said[m.id];
+    if (status) m.status = { ...status, text: visible(oneLine(status.text)), emoji: isEmoji(status.emoji) ? status.emoji : "" };
+  }
+  return view;
+}
+
 /// What `session` shows, its names as they may be shown.
 function viewOf(session: Session): View {
-  const view = cleaned(readable(JSON.parse(session.view(Date.now())) as View, namesClosedIn.has(session)));
+  const view = withStatuses(cleaned(readable(JSON.parse(session.view(Date.now())) as View, namesClosedIn.has(session))), session);
   learnBlocked(view);
   return view;
 }
@@ -10012,6 +10223,7 @@ async function adopt(document: string, from: "heard" | "home" | "own" = "home") 
   }
   await persist();
   push();
+  void lookAtStarts();
   // An app up to 0.6.2 changes it without this.
   if (next.recovery !== mine.recovery) void sealedAgain();
   if (moved) void tellHome();
@@ -11013,11 +11225,14 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   // The keys that open the communities' names, which the new identity can't
   // derive: with no message read yet, nothing else brings them.
   const names = new Map<string, string>();
+  // All of them, where one doesn't open the others.
+  const allNames = new Map<string, string>();
   const take = (key: string, session: Session) => {
     try {
       const { community } = JSON.parse(session.view(Date.now())) as View;
       if (community?.namesKey) names.set(key, community.namesKey);
       keys.set(key, session.epoch_keys());
+      allNames.set(key, session.names_keys());
     } catch (error) {
       // One that broke off: from what it saved, below.
       console.error("moose: an engine didn't give its keys:", error);
@@ -11063,6 +11278,7 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
     const statement = member && change.memberStatements?.[member.root];
     kept.snapshot = null;
     kept.inherit = keys.get(host);
+    kept.inheritNames = allNames.get(host);
     // A join still under way goes on as the new identity's own.
     if (kept.intent === null || onlyOpens(kept.intent)) {
       if (!member) kept.intent = rotate(host, root);
@@ -11075,6 +11291,7 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   for (const [key, kept] of Object.entries(s.spaces)) {
     kept.snapshot = null;
     kept.inherit = keys.get(key);
+    kept.inheritNames = allNames.get(key);
     if (kept.intent === null || onlyOpens(kept.intent)) {
       kept.intent = rotate(key, roots.get(key) ?? s.conversations.find((e) => e.conversation === key)?.root);
     }
@@ -11622,7 +11839,7 @@ async function signInWith(
       document = with_device(kept.identitySeed, current, pending.certificate);
     } else {
       const added = JSON.parse(
-        add_this_device(kept.identitySeed, device.deviceSeed, current, deviceLabel(), Date.now()),
+        add_this_device(kept.identitySeed, device.deviceSeed, current, deviceLabel(), Date.now(), vaultKey, indexOf(JSON.stringify(held("index")))?.n ?? 0),
       ) as { certificate: string; document: string };
       pending.certificate = added.certificate;
       pending.certified = session.name;
@@ -11697,6 +11914,7 @@ async function signInWith(
   void syncVault("verified");
   void syncVault("blocked");
   void syncVault("places");
+  void syncVault("status");
   void syncVault("conversations");
 }
 
@@ -11783,6 +12001,7 @@ const ITEM_NAMES: Record<string, string> = {
   servers: "servers",
   conversations: "conversations",
   places: "notification choices",
+  status: "your status",
   profile: "your profile's key",
 };
 
@@ -12637,6 +12856,7 @@ function handOver(port: MessagePort) {
     verified: saved.verified,
     blocked: saved.blocked,
     places: saved.places,
+    status: saved.status,
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
@@ -12681,12 +12901,12 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// The vault of an account made from what a device holds of it, whose seed
 /// is `deviceSeed` and which had `seen` a vault with the same key.
 function sealedLists(vaultKey: string, held: Omit<Handover, "profile">, deviceSeed: string, seen?: VaultSeen) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], conversations, profileKey, members } = held;
+  const { identitySeed, document, changedAt, list, friends, verified = [], blocked = [], places = [], status = [], conversations, profileKey, members } = held;
   return sealedVault(
     vaultKey,
     {
       identity: { identitySeed, document, ...(changedAt ? { changedAt } : {}) },
-      ...{ servers: list, friends, verified, blocked, places, conversations },
+      ...{ servers: list, friends, verified, blocked, places, status, conversations },
       ...(profileKey ? { profile: { key: profileKey } } : {}),
       ...(members ? { members } : {}),
     },
@@ -12777,6 +12997,7 @@ function accountMade(admission: Admission) {
   void syncVault("verified");
   void syncVault("blocked");
   void syncVault("places");
+  void syncVault("status");
   void syncVault("conversations");
 }
 
@@ -13749,6 +13970,23 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return null;
     }
+    case "status": {
+      if (!saved) throw new Problem("Make an account first.");
+      statuses.choose(request.choice, request.until);
+      return null;
+    }
+    case "statusLine": {
+      if (!saved) throw new Problem("Make an account first.");
+      if (!statuses.say(request.emoji, request.text, request.until)) throw new Problem("That status is too long. Use fewer words.");
+      return null;
+    }
+    case "idle":
+      statuses.setIdle(request.idle);
+      return null;
+    case "statusAnyway": {
+      if (saved) statuses.anyway(request.place, request.on);
+      return null;
+    }
     case "place": {
       await choosePlace(request.place, request);
       return null;
@@ -13872,6 +14110,12 @@ async function serve(request: Request): Promise<unknown> {
       actIn(groupOf(request.key), { kind: "rename", name: request.name.trim() });
       push();
       return null;
+    case "setMessageTimer":
+      actIn(changeable(request.key, "conversation"), { kind: "setMessageTimer", seconds: request.seconds });
+      push();
+      return null;
+    case "timerSet":
+      return timerSet(findSpace(request.key));
     case "addToGroup":
       await addToGroup(groupOf(request.key), chosenFriends(request.identities));
       push();
@@ -14031,11 +14275,19 @@ async function serve(request: Request): Promise<unknown> {
     case "act": {
       const c = shown();
       const { failures } = c.screen;
+      if (cantTake(c)) return false;
       c.screen.notice = null;
       engineOf(c)!.act(JSON.stringify(request.action), Date.now());
       flush(c);
       push();
       return c.screen.failures === failures;
+    }
+    case "sendAnyway": {
+      const c = shown();
+      engineOf(c)!.send_anyway(request.channel, request.entry, Date.now());
+      flush(c);
+      push();
+      return null;
     }
     case "offerCommunity": {
       const c = shown();
@@ -14046,6 +14298,7 @@ async function serve(request: Request): Promise<unknown> {
       if (m && isStuck(m)) {
         throw new Problem("Your recovery key was replaced by an older version of the app, so it can't hand over this community.");
       }
+      if (cantTake(c)) return false;
       const action = { kind: "offerCommunity", member: request.member, recovery, sealedRecovery: m?.sealedRecovery };
       try {
         engineOf(c)!.act(JSON.stringify(action), Date.now());
