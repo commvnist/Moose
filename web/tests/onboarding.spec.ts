@@ -3042,6 +3042,7 @@ test.describe.serial("a community from its setup link", () => {
     // The account goes on, with new keys, in her community and in both
     // conversations, the one hosted on Erin's server too.
     // What she was writing is still there, kept under the new keys.
+    await dialogGone(bea);
     await bea.reload();
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click({ timeout: 60_000 });
     await expect(box(bea)).toHaveValue("half a thought", { timeout: 60_000 });
