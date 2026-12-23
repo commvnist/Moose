@@ -398,6 +398,214 @@ check "doctor says how much they hold" "moose_here doctor | grep -q 'Backups hol
 moose_here restore "$(basename "$oldest")" --yes > "$WORK/outk2" 2>&1 || { cat "$WORK/outk2"; exit 1; }
 check "a restore says when a backup's files weren't kept" "grep -q \"weren't kept in this backup.* 1 aren't on this server\" '$WORK/outk2' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
+# Encrypted backups. This test types at a terminal of its own: `asks` waits
+# until the script asks there, and `types` answers then. Ctrl-C works there, which
+# a shell has its background ignore.
+at_terminal() { # at_terminal <command of moose>
+    rm -f "$WORK/typed" && mkfifo "$WORK/typed" && : > "$WORK/screen" && seen=1
+    MOOSE_DIR="$WORK/stack" env --default-signal=INT,QUIT script -qefc "sh '$WORK/stack/install.sh' $1" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
+    terminal=$!
+    exec 7> "$WORK/typed"
+}
+# What it showed, without a key.
+show_screen() { sed 's/AGE-SECRET-KEY-[0-9A-Za-z-]*/(a key)/g' "$WORK/screen"; }
+asks() { # asks <what>
+    i=0
+    until tail -c "+$seen" "$WORK/screen" | grep -aqF "$1"; do
+        i=$((i + 1))
+        [ "$i" -lt 600 ] && kill -0 "$terminal" 2>/dev/null || { show_screen; echo "FAIL the terminal wasn't asked: $1"; exit 1; }
+        sleep 0.2
+    done
+}
+types() { # types <what it asks> <answer>
+    asks "$1"
+    seen=$(($(stat -c %s "$WORK/screen") + 1))
+    printf '%s\n' "$2" >&7
+}
+shown_key() { grep -ao 'AGE-SECRET-KEY-PQ-1[0-9A-Z]*' "$WORK/screen" | head -n 1; }
+ends() { exec 7>&-; wait "$terminal"; }
+bad_key=AGE-SECRET-KEY-PQ-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ
+of_note() { query "SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'"; }
+cp -a "$backup" "$WORK/plain"
+rm -rf "$WORK"/stack/backups/*Z
+
+# A backup by the script of 0.9.2, which is to be read and encrypted too.
+repo() { git -c safe.directory="$PWD" "$@"; }
+last_readable=d9411af3a47c0674763e0d7f11bef61ef9765841e4b9462681f0bc3637790dd8
+repo cat-file -e "$last_readable" 2>/dev/null || repo fetch -q --depth=1 https://github.com/commvnist/Moose "$last_readable"
+repo show "$last_readable:deploy/install.sh" > "$WORK/readable.sh"
+note findme-092
+MOOSE_DIR="$WORK/stack" sh "$WORK/readable.sh" backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+by_092="$(newest)"
+cp -a "$by_092" "$WORK/by-092"
+sleep 1
+moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+hurt="$(newest)"
+printf x >> "$hurt/postgres.dump"
+sleep 1
+
+# An update at a terminal offers a key, but waits for nobody: others get their
+# turn meanwhile, and without an answer it ends well.
+at_terminal update
+asks "Do it now?"
+moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+rm -rf "$(newest)"
+types "Do it now?" ""
+ends || { show_screen; echo "FAIL an update failed as no key was wanted"; exit 1; }
+mkdir "$WORK/stand-in"
+printf '%s\n' '#!/bin/sh' 'shift 4' "exec $(command -v timeout) --foreground 2 \"\$@\"" > "$WORK/stand-in/timeout"
+chmod +x "$WORK/stand-in/timeout"
+# Also after a change of version, which Ctrl-C can't cut off half way.
+(export MOOSE_IMAGE=moose:test-next; at_terminal update; asks "Do it now?"; printf '\003' >&7; asks "Stopped. The server runs"; ! ends) || exit 1
+check "Ctrl-C leaves the question about a key after a new version" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' moose:test-next)\" ]"
+(export PATH="$WORK/stand-in:$PATH" MOOSE_IMAGE="$IMAGE"; at_terminal update; asks "Do it now?"; asks "To do it later: "; wait "$terminal") || { show_screen; echo "FAIL an update failed as nobody answered"; exit 1; }
+rm "$WORK/stand-in/timeout"
+check "an update goes on where nobody answers about a key" "grep -aq 'To do it later: ' '$WORK/screen' && [ ! -e '$WORK/stack/backup-recipient' ] && [ ! -e '$WORK/stack/next' ]"
+
+# No key without its owner showing that they have it.
+if setsid -w sh -c "MOOSE_DIR='$WORK/stack' sh '$WORK/stack/install.sh' backup-key" > "$WORK/oute" 2>&1 < /dev/null; then echo "FAIL a key was set without a terminal"; exit 1; fi
+check "a key takes a terminal" "grep -q 'needs a terminal' '$WORK/oute' && [ ! -e '$WORK/stack/backup-recipient' ]"
+at_terminal backup-key
+types "Press Enter" ""
+for n in 1 2 3; do types "Paste the key back" "$bad_key"; done
+if ends; then echo "FAIL a key was set that its owner doesn't have"; exit 1; fi
+check "a key its owner can't give back isn't used" "grep -aq 'No key was set' '$WORK/screen' && [ ! -e '$WORK/stack/backup-recipient' ] && [ -e '$by_092/postgres.dump' ] && moose_here doctor | grep -q \"Backups aren't encrypted\""
+at_terminal backup-key
+types "Press Enter" ""
+types "Paste the key back" "$bad_key"
+key="$(shown_key)"
+types "Paste the key back" "$key"
+ends || { show_screen; echo "FAIL a key given back wasn't set"; exit 1; }
+check "the key is shown once and not when it's pasted" "[ \"\$(grep -ac '$key' '$WORK/screen')\" = 1 ]"
+key_id="$(sed -n '1s/.* //p' "$WORK/stack/backup-recipient")"
+check "a key given back is used, and the older backups are encrypted" "[ ! -e '$by_092/postgres.dump' ] && [ ! -e '$by_092/.env' ] && (cd '$by_092' && sha256sum -c --quiet SHA256SUMS) && ! ls -A '$by_092' | grep -q part && moose_here doctor | grep -q 'encrypted with the key made on .*, id $key_id'"
+check "a damaged one is left alone and told of" "[ -e '$hurt/postgres.dump' ] && [ ! -e '$hurt/env.age' ] && grep -aq '$(basename "$hurt") is damaged' '$WORK/screen' && moose_here doctor | grep -q '1 older backup here is still readable'"
+rm -rf "$hurt"
+
+# Nothing readable is written while a backup is made, and none is in it.
+note findme-new
+( while [ -d "$WORK" ] && [ ! -e "$WORK/enough" ]; do ls -A "$WORK"/stack/backups/*.part 2>/dev/null || :; ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
+watching=$!
+moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+touch "$WORK/enough" && wait "$watching"
+sealed="$(newest)"
+check "no readable database, settings or key show while a backup is made" "grep -qx postgres.dump.age '$WORK/names' && ! grep -qx -e postgres.dump -e .env '$WORK/names' && ! grep -q AGE-SECRET '$WORK/names'"
+db_password="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$WORK/stack/.env")"
+in_the_clear() { grep -rlaF -e PGDMP -e findme -e "$DOMAIN" -e "$db_password" "$1"; }
+check "a copy of an encrypted backup tells nothing" "[ -n \"\$(in_the_clear '$WORK/by-092')\" ] && [ -s '$sealed/files.list' ] && ! in_the_clear '$sealed'"
+opens() { printf '%s\n' "$key" | docker run --rm -i --network none -v "$WORK/stack/.age/age:/age:ro" -v "$sealed:/backup:ro" "$CADDY" /age -d -i - "/backup/$1"; }
+check "age alone opens it with the key" "opens postgres.dump.age | head -c 5 | grep -qx PGDMP && opens env.age | cmp -s - '$WORK/stack/.env'"
+
+# Encrypting cut off before the sums changed, and after.
+cp -a "$WORK/by-092" "$WORK/stack/backups/20260101T000000Z"
+echo cut > "$WORK/stack/backups/20260101T000000Z/postgres.dump.age"
+cp -a "$by_092" "$WORK/stack/backups/20260102T000000Z"
+cp -a "$WORK/by-092/postgres.dump" "$WORK/by-092/.env" "$WORK/stack/backups/20260102T000000Z"
+moose_here restore 20260101T000000Z --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+check "a backup that wasn't wholly encrypted yet is still put back" "[ \"\$(of_note)\" = findme-092 ]"
+rm -rf "$WORK"/stack/backups/2026010?T000000Z
+for n in 1 2; do # today's, or they would be deleted as old
+    cut="$WORK/stack/backups/$(date -u -d "$n minutes ago" +%Y%m%dT%H%M%SZ)"
+    cp -a "$WORK/by-092" "$cut"
+    if [ "$n" = 1 ]; then echo cut > "$cut/postgres.dump.age"; else cp -a "$by_092/." "$cut"; fi
+    echo "$cut" > "$WORK/cut$n"
+done
+moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+whole() { [ ! -e "$1/postgres.dump" ] && [ ! -e "$1/.env" ] && (cd "$1" && sha256sum -c --quiet SHA256SUMS) && printf '%s\n' "$key" | "$WORK/stack/.age/age" -d -i - "$1/postgres.dump.age" | cmp -s - "$WORK/by-092/postgres.dump"; }
+check "the next backup goes on with encrypting that was cut off" "whole \"\$(cat '$WORK/cut1')\" && whole \"\$(cat '$WORK/cut2')\""
+
+# What can go wrong as one is written: never one that is short or readable.
+no_backup() { # no_backup <what> <why>
+    before="$(ls "$WORK/stack/backups")"
+    if (PATH="$WORK/stand-in:$PATH"; moose_here backup) > "$WORK/oute" 2>&1; then echo "FAIL a backup was made with $1"; exit 1; fi
+    check "with $1 no backup is made" "grep -q \"$2\" '$WORK/oute' && [ \"\$(ls '$WORK/stack/backups')\" = '$before' ]"
+}
+mv "$WORK/stack/.age/age" "$WORK/age"
+printf '%s\n' '#!/bin/sh' "case \"\$*\" in *-d*|--version) exec '$WORK/age' \"\$@\" ;; esac" "'$WORK/age' \"\$@\" > '$WORK/short'" "[ \"\$(stat -c %s '$WORK/short')\" -lt 20000 ] && exec cat '$WORK/short'" "head -c -20 '$WORK/short'" > "$WORK/stack/.age/age"
+chmod +x "$WORK/stack/.age/age"
+no_backup "an encrypted database cut short on the disk" "can't be read back"
+mv "$WORK/age" "$WORK/stack/.age/age"
+docker="$(command -v docker)"
+printf '%s\n' '#!/bin/sh' "case \"\$*\" in *' pg_dump '*) '$docker' \"\$@\"; echo 'pg_dump: error: no room' >&2; exit 1 ;; esac" "exec '$docker' \"\$@\"" > "$WORK/stand-in/docker"
+chmod +x "$WORK/stand-in/docker"
+no_backup "a pg_dump that fails at its end" "Couldn't back up the database. pg_dump: error: no room"
+rm "$WORK/stand-in/docker"
+cp "$WORK/stack/backup-recipient" "$WORK/recipient"
+sed -i '2s/qq*/p/' "$WORK/stack/backup-recipient"
+no_backup "a damaged public half" "is damaged, so backups can't be encrypted"
+: > "$WORK/stack/backup-recipient"
+no_backup "an empty public half" "is damaged, so backups can't be encrypted"
+started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
+if moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1; then echo "FAIL a restore began that can't keep what there was"; exit 1; fi
+check "nor is one put back, and the server isn't stopped for it" "grep -q 'is damaged, so backups can.t be encrypted.*Nothing was changed' '$WORK/oute' && [ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
+cp "$WORK/recipient" "$WORK/stack/backup-recipient"
+rm -r "$WORK/stack/.age"
+sleep 1
+moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+check "age is taken from the server image again when it's gone" "[ -x '$WORK/stack/.age/age' ] && [ -s '$(newest)/env.age' ]"
+
+cp "$WORK/stack/.age/age" "$WORK/age"
+echo >> "$WORK/stack/.age/age"
+moose_here update > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+check "an update brings its image's age" "cmp -s '$WORK/age' '$WORK/stack/.age/age' && [ ! -e '$WORK/stack/.age.part' ]"
+
+# Putting one back: only with its key, and only if all of it is there.
+note findme-later
+stays() { # stays <what> <why> <folder> [<key>]
+    printf '%s\n' "${4:-$key}" > "$WORK/keyfile"
+    if moose_here restore "$3" --yes --key-file "$WORK/keyfile" > "$WORK/oute" 2>&1; then echo "FAIL $1 was put back"; exit 1; fi
+    check "$1 isn't put back" "grep -q \"$2\" '$WORK/oute' && grep -q 'Nothing was changed' '$WORK/oute' && [ \"\$(of_note)\" = findme-later ]"
+}
+stays "an encrypted backup with another key" "doesn't open this backup. It needs the one made on .*, id $key_id" "$sealed" "$bad_key"
+cp -a "$sealed" "$WORK/flipped"
+size="$(stat -c %s "$sealed/postgres.dump.age")"
+printf '\377\377' | dd of="$WORK/flipped/postgres.dump.age" bs=1 seek=$((size - 40)) conv=notrunc 2>/dev/null
+stays "an encrypted backup with changed bytes" "is damaged" "$WORK/flipped"
+rm "$WORK/flipped/SHA256SUMS"
+stays "one whose sums are gone too" "couldn't be loaded" "$WORK/flipped"
+# Cut where one of age's parts ends, so each that is left is whole.
+start="$(grep -abo '^--- .*' "$sealed/postgres.dump.age" | head -n 1 | awk -F: '{ print $1 + length($0) - length($1) + 16 }')"
+cp "$sealed/postgres.dump.age" "$WORK/flipped/postgres.dump.age"
+truncate -s $((start + (size - start - 1) / 65552 * 65552)) "$WORK/flipped/postgres.dump.age"
+stays "an encrypted backup cut short" "couldn't be loaded" "$WORK/flipped"
+# age says no only at its end, after PostgreSQL had all it needs.
+mv "$WORK/stack/.age/age" "$WORK/age"
+printf '%s\n' '#!/bin/sh' "'$WORK/age' \"\$@\" || exit" 'case "$*" in *postgres.dump.age) exit 1 ;; esac' > "$WORK/stack/.age/age"
+chmod +x "$WORK/stack/.age/age"
+stays "an encrypted backup age doesn't find whole" "couldn't be loaded" "$sealed"
+mv "$WORK/age" "$WORK/stack/.age/age"
+if setsid -w sh -c "MOOSE_DIR='$WORK/stack' sh '$WORK/stack/install.sh' restore '$sealed' --yes" > "$WORK/oute" 2>&1 < /dev/null; then echo "FAIL an encrypted backup was put back without a key"; exit 1; fi
+check "without a terminal it says how to give the key" "grep -q -- '--key-file' '$WORK/oute' && [ \"\$(of_note)\" = findme-later ]"
+at_terminal "restore $(basename "$sealed")"
+types "Paste its key (made on" "$bad_key"
+types "Paste its key (made on" "$key"
+types "Type yes" yes
+ends || { show_screen; echo "FAIL a backup wasn't put back with its key"; exit 1; }
+check "an encrypted backup is put back with its key, which isn't shown" "[ \"\$(of_note)\" = findme-new ] && ! grep -aq '$key' '$WORK/screen' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+check "what there was before is kept encrypted" "[ -s '$(newest)/postgres.dump.age' ] && [ ! -e '$(newest)/postgres.dump' ]"
+moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+check "a backup of 0.9.2 is put back without a key" "[ \"\$(of_note)\" = findme-092 ]"
+
+# The script of 0.9.2 leaves the encrypted ones alone.
+kept="$(ls "$WORK/stack/backups")"
+sleep 1
+MOOSE_DIR="$WORK/stack" sh "$WORK/readable.sh" backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+check "0.9.2's script deletes no encrypted backup" "for b in \$(echo '$kept'); do [ -s \"$WORK/stack/backups/\$b/postgres.dump.age\" ] || exit 1; done"
+rm -rf "$(newest)"
+
+printf '%s\n' "$key" > "$WORK/keyfile"
+moose_here backup-key check --key-file "$WORK/keyfile" > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+check "a key can be tried" "grep -q 'opens the newest encrypted backup' '$WORK/oute'"
+at_terminal "backup-key new"
+types "Press Enter" ""
+other_key="$(shown_key)"
+types "Paste the key back" "$other_key"
+ends || { show_screen; echo "FAIL no other key was set"; exit 1; }
+if moose_here backup-key check --key-file "$WORK/keyfile" > "$WORK/oute" 2>&1; then echo "FAIL the old key opens a new backup"; exit 1; fi
+check "another key is used at once, and the older backups keep theirs" "[ '$key' != '$other_key' ] && grep -aq 'open only with the key of then' '$WORK/screen' && [ \"\$(cat '$(newest)/key')\" = \"\$(sed -n '1s/^# //p' '$WORK/stack/backup-recipient')\" ] && [ \"\$(sed 's/.* //' '$sealed/key')\" = '$key_id' ]"
+check "no key is in the server's folder" "! grep -rqaF -e '$key' -e '$other_key' '$WORK/stack' '$WORK/names'"
+backup="$WORK/plain"
+
 # The server set up again from a backup, as on a new machine.
 cp -a "$backup" "$WORK/copy"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
@@ -433,14 +641,18 @@ release() { # release <folder> <version> <signed with> <key its script trusts>..
     mkdir "$folder"
     cp deploy/compose.yaml deploy/Caddyfile deploy/livekit.yaml deploy/after-restore.sql "$folder"
     for key in "$@"; do echo "releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$key.pub")"; done > "$WORK/keys"
-    sed -e "/^releases@moose /{r $WORK/keys" -e 'd}' deploy/install.sh > "$folder/install.sh"
+    sed -e "s/^OWN_VERSION=.*/OWN_VERSION=$version/" -e "/^releases@moose /{r $WORK/keys" -e 'd}' deploy/install.sh > "$folder/install.sh"
     echo "# $version" >> "$folder/install.sh"
     cat > "$WORK/moosed" <<EOF
 #!/bin/sh
 [ "\$1" = version ] || exec /usr/local/bin/moosed-real "\$@"
 echo "moosed $version"
 EOF
-    printf 'FROM %s\nUSER 0\nRUN mv /usr/local/bin/moosed /usr/local/bin/moosed-real\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t "moose-release:$version" -f - "$WORK" >/dev/null
+    # The first is as those before 0.10.0, whose image had no age.
+    rm_age=true
+    [ "$version" != 99.0.0 ] || rm_age='rm /usr/local/bin/age /usr/local/bin/age-keygen'
+    cp "$WORK/age-file/moose-age.tar.gz" "$folder"
+    printf 'FROM %s\nUSER 0\nRUN '"$rm_age"' && mv /usr/local/bin/moosed /usr/local/bin/moosed-real && rm -rf /usr/share/moose/web\nCOPY app /usr/share/moose/web\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t "moose-release:$version" -f - "$WORK" >/dev/null
     docker save "moose-release:$version" | gzip -1 > "$folder/moose-image-linux-amd64.tar.gz"
     docker rmi "moose-release:$version" >/dev/null
     (cd "$folder" && sizes="$(stat -c 'size %s %n' -- *)" && printf 'Moose v%s\ncommit 0\ndate 2026-01-02\n%s\n' "$version" "$sizes" > RELEASE && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
@@ -454,6 +666,13 @@ signed() { # signed <folder> <command>...
 does() { # does <folder> <command>...
     signed "$@" > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
 }
+# A small web app in those releases' images, of each type of file one has.
+mkdir -p "$WORK/app/assets"
+echo '<!doctype html><title>app</title>' > "$WORK/app/index.html"
+for f in sw.js favicon.svg icon.png manifest.webmanifest assets/a-1.js assets/a-1.css assets/a-1.wasm assets/a-1.woff2; do echo "$f" > "$WORK/app/$f"; done
+gzip -9 -n -k "$WORK"/app/assets/*.js "$WORK"/app/assets/*.css "$WORK"/app/assets/*.wasm
+sh scripts/web-files.sh "$WORK/app" "$WORK"
+docker build --quiet --target age-file --output "type=local,dest=$WORK/age-file" -f deploy/Dockerfile . >/dev/null
 release "$WORK/r1" 99.0.0 "$WORK/key" "$WORK/key"
 release "$WORK/r2" 99.1.0 "$WORK/key" "$WORK/key"
 release "$WORK/r3" 99.2.0 "$WORK/key" "$WORK/key" "$WORK/new-key"
@@ -469,6 +688,20 @@ refused() { # refused <what> <why> <folder> [<argument of update>]
     check "$1 is refused with nothing changed" "grep -q \"$2\" '$WORK/outs' && grep -q 'Nothing was changed, and your server runs on' '$WORK/outs' && [ ! -e '$WORK/ran' ] && all_as_it_was | cmp -s - '$WORK/was'"
 }
 runs_version() { docker exec "$(cd "$WORK/stack" && docker compose ps -q moosed | head -n 1)" moosed version | grep -qx "moosed $1"; }
+# Checking a release by hand, against a checkout that trusts this test's key.
+mkdir -p "$WORK/checkout/scripts" "$WORK/checkout/deploy" "$WORK/files"
+cp scripts/verify-release.sh "$WORK/checkout/scripts"
+echo "releases@moose namespaces=\"git,moose-release\" $(cut -d ' ' -f 1,2 "$WORK/key.pub")" > "$WORK/checkout/deploy/release-signers"
+verifies() { # verifies <version> <file besides those of every release>...
+    rm -rf "$WORK/files" && mkdir "$WORK/files"
+    printf 'Moose v%s\ncommit 0\n' "$1" > "$WORK/files/RELEASE"
+    shift
+    (cd "$WORK/files" && touch moosed-linux-amd64 moose-web.tar.gz moose-image-linux-amd64.tar.gz install.sh compose.yaml Caddyfile livekit.yaml after-restore.sql "$@" && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
+    ssh-keygen -Y sign -q -f "$WORK/key" -n moose-release "$WORK/files/SHA256SUMS" 2>/dev/null
+    sh "$WORK/checkout/scripts/verify-release.sh" "$WORK/files" > "$WORK/outs" 2>&1
+}
+check "a release from before 0.10.0 can be checked, which had fewer files" "verifies 0.9.2 && grep -q '^Signed release of v0.9.2' '$WORK/outs'"
+check "a later one that lacks any of its files is refused" "verifies 0.10.0 moose-web.files moose-web.headers moose-age.tar.gz && ! verifies 0.10.0 moose-web.headers moose-age.tar.gz && grep -q \"doesn't list moose-web.files\" '$WORK/outs' && ! verifies 1.0.0 moose-web.files moose-web.headers && grep -q \"doesn't list moose-age\" '$WORK/outs'"
 refused "a release for a server with an image of its owner's" "moose update --releases" "$WORK/r1"
 (script="$WORK/r1/install.sh"; does "$WORK/r1" update --releases) || exit 1
 check "a server goes over to signed releases when told to" "runs_version 99.0.0 && grep -qx MOOSE_IMAGE=moose-release:99.0.0 '$WORK/stack/.env' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
@@ -486,12 +719,58 @@ does "$WORK/r2" update
 check "an update takes the next signed release, with its script" "runs_version 99.1.0 && cmp -s '$WORK/r2/install.sh' '$WORK/stack/install.sh' && [ \"\$(docker images --format '{{.Tag}}' moose-release)\" = 99.1.0 ]"
 does "$WORK/r2" rollback
 check "a rollback goes back a release" "runs_version 99.0.0"
+
+# Held at a version whose image has no age: backups go on being encrypted, and
+# one of them sets the server up on a machine that has nothing of it but the
+# images. There the script that was downloaded hands over to a newer one, with
+# the key. Nobody is there to ask.
+cp "$WORK/recipient" "$WORK/stack/backup-recipient"
+note "while held"
+unattended() { # unattended <folder> <command>...
+    from="$1"
+    shift
+    env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$from" MOOSE_DIR="$WORK/stack" setsid -w sh "${script:-$WORK/stack/install.sh}" "$@" > "$WORK/outs" 2>&1 < "${stdin:-/dev/null}" || { cat "$WORK/outs"; exit 1; }
+}
+rm -rf "$WORK/stack/.age"
+unattended "$WORK/r2" backup --nightly
+sealed="$(newest)"
+check "a held server's backup is encrypted, with age from the release of its script" "runs_version 99.0.0 && [ -s '$sealed/postgres.dump.age' ] && [ ! -e '$sealed/postgres.dump' ] && [ -s '$sealed/.held' ]"
+unattended "$WORK/r2" rollback "$(basename "$sealed")" --with-data --yes --key-file "$WORK/keyfile"
+check "a rollback with the data of then takes the key" "runs_version 99.0.0 && [ \"\$(of_note)\" = 'while held' ]"
+cp -a "$sealed" "$WORK/held"
+(cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
+rm -rf "$WORK/stack" "$WORK/enough"
+( while [ -d "$WORK" ] && [ ! -e "$WORK/enough" ]; do ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; cat /proc/[0-9]*/environ 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
+watching=$!
+# The power goes as that script has just got the key. The same again goes on.
+env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$WORK/r3" MOOSE_DIR="$WORK/stack" setsid sh "$WORK/r2/install.sh" restore "$WORK/held" --yes --skip-dns-check --key-file "$WORK/keyfile" > "$WORK/outs" 2>&1 < /dev/null &
+cut=$! i=0
+until [ -p "$WORK/stack/next/.key" ]; do i=$((i + 1)); [ "$i" -lt 600 ] || { cat "$WORK/outs"; echo "FAIL no key was handed on"; exit 1; }; sleep 0.1; done
+kill -KILL "-$cut"
+wait "$cut" 2>/dev/null || :
+[ -p "$WORK/stack/next/.key" ]
+(script="$WORK/r2/install.sh" stdin="$WORK/keyfile"; unattended "$WORK/r3" restore "$WORK/held" --yes --skip-dns-check --key-file -) || { echo "FAIL a restore that was cut off doesn't go on"; exit 1; }
+touch "$WORK/enough" && wait "$watching"
+check "an encrypted backup of a held server sets it up on a new machine" "runs_version 99.0.0 && [ \"\$(of_note)\" = 'while held' ] && cmp -s '$WORK/r3/install.sh' '$WORK/stack/install.sh' && [ -s '$WORK/stack/.held' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+check "the key showed in no process, output or file there" "[ ! -s '$WORK/names' ] && ! grep -rqaF '$key' '$WORK/stack' '$WORK/outs'"
+check "backups go on being encrypted with it" "cmp -s '$WORK/recipient' '$WORK/stack/backup-recipient'"
 (export MOOSE_IMAGE="$IMAGE"; refused "an unchecked image after a rollback" "moose update --newest" "$WORK/r2") || exit 1
 (export MOOSE_IMAGE=moose:test-broken; does "$WORK/r2" start; does "$WORK/r2" set MOOSE_BOTS=yes) || exit 1
 check "an image in the environment changes nothing for the other commands" "runs_version 99.0.0 && ! grep -q test-broken '$WORK/stack/.env'"
 refused "going on to an older release than ran before the rollback" "99.0.0, which is older than 99.1.0" "$WORK/r1" --newest
 does "$WORK/r2" update --newest
 check "update --newest takes the signed release again" "runs_version 99.1.0"
+as_listed() { # as_listed [<option of curl>]: whether each file is sent as a release's lists say
+    while read -r sum path; do
+        [ "$(curl -sSk "$@" "https://$DOMAIN/$path" | sha256sum | cut -d ' ' -f 1)" = "$sum" ] || { echo "$path is sent with other bytes"; return 1; }
+    done < "$WORK/moose-web.files"
+    # The page is what answers at any other path too.
+    sed -n 's|^/ |/invite |p' "$WORK/moose-web.headers" | cat "$WORK/moose-web.headers" - | while read -r path name value; do
+        got="$(curl -sSk "$@" -o /dev/null -D - "https://$DOMAIN$path" | tr -d '\r' | sed -n "s/^$name //p")"
+        [ "$got" = "$value" ] || { echo "$path is sent with $name $got, not $value"; exit 1; }
+    done
+}
+check "a server sends the web app as its release lists it" "[ \"\$(grep -c . '$WORK/moose-web.files')\" = 12 ] && as_listed && as_listed --compressed"
 docker images --format '{{.Repository}}:{{.Tag}}' moose-backup | xargs docker rmi >/dev/null
 does "$WORK/r1" rollback "$(basename "$(dirname "$(grep -lx 99.0.0 "$WORK"/stack/backups/*Z/version | tail -n 1)")")"
 check "a rollback whose image is gone takes it from its release" "runs_version 99.0.0 && grep -q 'Downloaded the server 99.0.0' '$WORK/outs'"
@@ -545,7 +824,6 @@ check "an update asks the server for a version that wasn't noted" "grep -q 'Newe
 # releases: that script as it is in 0.8.1's commit, but for where it finds
 # the new one, which is a folder here in place of the repository's main.
 last_unsigned=9b2c879719307df5a884279ffde403758783f234fef319ebb5d3e743e657dfa3
-repo() { git -c safe.directory="$PWD" "$@"; }
 repo cat-file -e "$last_unsigned" 2>/dev/null || repo fetch -q --depth=1 https://github.com/commvnist/Moose "$last_unsigned"
 mkdir "$WORK/main" "$WORK/own"
 for f in compose.yaml Caddyfile livekit.yaml after-restore.sql install.sh; do repo show "$last_unsigned:deploy/$f" > "$WORK/own/$f"; done

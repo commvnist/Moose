@@ -50,10 +50,38 @@ RUN npx tsc --noEmit && npx vite build && sh scripts/compress.sh
 ARG SOURCE_DATE_EPOCH=0
 RUN tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
       -C dist -cf - . | gzip -9 -n > /moose-web.tar.gz
+# And what a server sends of it, for whoever checks one.
+COPY scripts/web-files.sh /src/scripts/
+RUN sh /src/scripts/web-files.sh dist /
 
 # The server carries the CA certificates it checks other servers against in
 # its own program, so the image needs none; it runs as an unprivileged user.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS base
+
+# age (https://age-encryption.org, BSD-3-Clause), with which install.sh
+# encrypts backups and opens them. The archives are the ones its maker
+# published for 1.4.0, by their SHA-256. Whoever moves them to another version
+# first checks the new ones' Sigsum proofs, as docs/releases.md says.
+FROM base AS age-amd64
+ADD --checksum=sha256:63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd \
+    https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz /age.tar.gz
+FROM base AS age-arm64
+ADD --checksum=sha256:2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436 \
+    https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-arm64.tar.gz /age.tar.gz
+# Its two programs and its licence, also as one archive: a server that holds
+# at a version without them, or a new machine, takes them from that.
+FROM age-${TARGETARCH} AS age
+RUN tar -xzf /age.tar.gz --no-same-owner -C / age/age age/age-keygen age/LICENSE \
+    && chmod 0755 /age/age /age/age-keygen && chmod 0644 /age/LICENSE \
+    && tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C /age -cf - age age-keygen LICENSE \
+      | gzip -9 -n > /moose-age.tar.gz
+
+FROM scratch AS age-file
+COPY --from=age /moose-age.tar.gz /moose-age.tar.gz
+
+FROM base AS runtime
+COPY --from=age /age/age /age/age-keygen /usr/local/bin/
+COPY --from=age /age/LICENSE /usr/share/doc/age/LICENSE
 # Attachments' files; a volume mounted here takes this owner.
 RUN install -d -o 10001 -g 10001 /var/lib/moose/media
 USER 10001:10001
@@ -106,12 +134,13 @@ pack --mtime="@$SOURCE_DATE_EPOCH" -cf - manifest.json config.json base.tar moos
 EOF
 
 # A release's files that are built, for `docker build --target artifacts
-# --output type=local,dest=<dir>`: the server for linux/amd64, the web app,
-# and the image that holds both.
+# --output type=local,dest=<dir>`: the server for linux/amd64, the web app
+# and what a server sends of it, the image that holds both, and age.
 FROM scratch AS artifacts
 COPY --from=build /moosed /moosed-linux-amd64
-COPY --from=web /moose-web.tar.gz /moose-web.tar.gz
+COPY --from=web /moose-web.tar.gz /moose-web.files /moose-web.headers /
 COPY --from=image /moose-image-linux-amd64.tar.gz /moose-image-linux-amd64.tar.gz
+COPY --from=age-file / /
 
 # What a build makes that names no stage is the last one: the server image.
 FROM release

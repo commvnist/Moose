@@ -87,6 +87,7 @@ machine has another public address, or its address changes, set it:
 | `sudo moose update` | start a newer version (see [Updating](#updating)) |
 | `sudo moose rollback` | go back to the version before |
 | `sudo moose backup` | back up now; it also happens each night |
+| `sudo moose backup-key` | have backups [encrypted](#encrypted-backups) |
 | `sudo moose restore` | put a backup back, here or on a new machine |
 | `sudo moose restored yes` (or `no`) | after you put a database in place by hand: say whether it went back in time |
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
@@ -241,10 +242,72 @@ there yourself now and then.
 
 Whoever can read a copy can't read messages or files, which are end-to-end
 encrypted, but can see who is in what and when they wrote, and can pretend
-to be your server. Keep it where only you can read it.
+to be your server. So have your backups [encrypted](#encrypted-backups), or
+keep copies where only you can read them.
 
 `sudo moose doctor` says when the last one was made. To turn them off:
 `sudo systemctl disable --now moose-backup.timer`.
+
+### Encrypted backups
+
+```sh
+sudo moose backup-key
+```
+
+It shows a key, once. Save it in your password manager or on paper, and not
+only on this machine, then paste it back to show that you have it. From then
+on each backup's database and settings are encrypted, and so are those already
+here. An install or update at a terminal offers this too.
+
+Making backups, updating and `moose rollback` go on without the key. It is
+needed to put a backup back: `sudo moose restore` and `rollback --with-data`
+ask for it. A script gives it on standard input, which leaves no copy of it
+on the server: `sudo moose restore --yes --key-file - < /media/usb/key`.
+`--key-file /root/key` reads it from a file on the server. Delete that file
+afterwards: whoever copies it with the backups can open them.
+
+**If you lose the key,** nobody can open those backups. The server runs on,
+so make another: `sudo moose backup-key new`. That also helps if someone else
+may have seen it, for the backups made from then on. The older ones still
+need the old key, so keep that for as long as any of them is left, here or
+elsewhere: the file `key` in a backup's folder names the key that opens it.
+Only if the key and the machine are both lost is everything lost. To see
+whether the key you saved is the right one: `sudo moose backup-key check`.
+
+What this does and doesn't do:
+
+- A copy tells how big the database is, how many files members sent, their
+  sizes and dates, which version ran and when. Not who is on the server, nor
+  its name.
+- The server's own disk still holds the database as it is, and its settings.
+  Someone who takes that disk needs no backup. Only encrypting the whole disk
+  helps there.
+- Copies you made elsewhere before stay readable. The line above copies the
+  encrypted files beside them and deletes nothing: delete `postgres.dump` and
+  `.env` in each folder there yourself. What is deleted can be recovered from
+  a disk for a while, here too.
+- Put back only copies that nobody else could write to: whoever has
+  `/opt/moose/backup-recipient` can make a false one that opens with your key.
+- The key stays on the screen until you press Enter, and is cleared from it
+  and from what scrolled by where the terminal allows that. If yours keeps a
+  log, delete it.
+
+The encryption is [age](https://age-encryption.org)'s, with keys that also
+hold against quantum computers. So a backup opens without Moose, on any
+computer with age 1.3 or later and a file `key` that holds your key:
+
+```sh
+age -d -i key -o postgres.dump postgres.dump.age
+```
+
+A version of `install.sh` before 0.10 doesn't see encrypted backups. It
+deletes none, and can't put one back: use the newest. The one your server has
+is that of the newest version it ever ran, also after a `rollback`. So use
+only `sudo moose …` then: an older `install.sh` that you download and run
+becomes the server's own, and the nightly backups are readable again.
+`sudo moose update --newest` puts that right.
+
+To go back to readable backups, delete `/opt/moose/backup-recipient`.
 
 ## Putting a backup back
 
@@ -341,7 +404,8 @@ notice when a copy or snapshot of the whole disk is put back: say
 2. Copy the newest folder in `/opt/moose/backups` to the new machine, with
    everything in it (`rsync -aH`).
 3. Point your domain's DNS record at the new machine.
-4. On the new machine, with Docker installed:
+4. On the new machine, with Docker installed and, if the backup is encrypted,
+   its key at hand:
 
 ```sh
 curl -fLO https://github.com/commvnist/Moose/releases/latest/download/install.sh
@@ -354,7 +418,8 @@ says so and stops: add `--releases` to go over to the signed releases, or
 the release you went back to, or the newest one if that was a build of yours.
 
 People's apps carry on by themselves once DNS points at the new machine. The
-same command brings a server back after its machine is lost.
+same command brings a server back after its machine is lost. If the backup was
+encrypted, those made on the new machine are too, with the same key.
 
 ## When something is wrong
 
@@ -428,7 +493,8 @@ in [Your server and other servers](other-servers.md).
 
 Everything is in `/opt/moose`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
 `.env` with the settings, the database's password and the call server's key,
-and `backups`. Only root can read the last two. The data is in Docker
+and `backups`. Only root can read the last two. `.age` holds the program that
+encrypts backups, once that was needed. The data is in Docker
 volumes: `moose_postgres` holds the database, `moose_media` the files
 members attach, and `moose_caddy_data` the HTTPS certificates. Messages and
 files are end-to-end encrypted: the server can't read them.
