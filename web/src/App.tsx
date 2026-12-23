@@ -3605,7 +3605,7 @@ function Conversation({
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
       ...foldBlocked(
-        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: online ? ("sending" as const) : ("waiting" as const) } : {}) })),
+        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: channel.opened ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) })),
         hidden,
         (above, below, at) => (inThread && at === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before),
       ),
@@ -4158,7 +4158,7 @@ function Conversation({
       {screen.banner && (
         <Notice kind="warning">{screen.banner}</Notice>
       )}
-      <OpenedNotice client={client} channel={channel} by={channel.opened ? label(members.get(channel.opened.by)) : ""} onAccess={onAccess} />
+      <OpenedNotice client={client} channel={channel} nameOf={(id) => label(members.get(id))} onAccess={onAccess} />
       <Told notice={screen.notice} />
       <MentionOptions value={options}>
         <Composer

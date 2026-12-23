@@ -257,19 +257,22 @@ export function CategorySettings({
 }) {
   // What was typed and not yet saved, as for a channel.
   const [draft, setDraft] = useState<string | null>(null);
-  const name = draft ?? category.name;
+  const unread = isUnread(category.name);
+  const name = draft ?? (unread ? "" : category.name);
   const siblings = byPosition(community.categories);
   const at = siblings.findIndex((k) => k.id === category.id);
   const [chosen, setChosen] = useState<number | null>(null);
   const to = chosen ?? at;
-  const renamed = name.trim() !== category.name;
+  const renamed = draft !== null && name.trim() !== category.name;
+  // One that can't be read stays as it is until another is typed.
+  const named = !!name.trim() || (unread && !renamed);
   return (
     <Dialog title={`Edit ${category.name}`} onClose={onClose}>
       <form
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!name.trim()) return;
+          if (!named) return;
           if (renamed) void act(client, { kind: "editCategory", category: category.id, name: name.trim() });
           if (to !== at) {
             for (const [id, position] of placed(siblings, category.id, to)) void act(client, { kind: "editCategory", category: id, position });
@@ -279,13 +282,13 @@ export function CategorySettings({
       >
         <label>
           <span>Category name</span>
-          <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
+          <input value={name} onChange={(e) => setDraft(e.target.value || (unread ? null : ""))} maxLength={100} placeholder={unread ? category.name : undefined} />
         </label>
         {siblings.length > 1 && (
           <PositionSelect others={siblings.filter((k) => k.id !== category.id)} value={to} onChange={setChosen} />
         )}
         <Told fresh notice={screen.notice} />
-        <FormEnd action="Save" disabled={!name.trim() || (!renamed && to === at)} onCancel={onClose} />
+        <FormEnd action="Save" disabled={!named || (!renamed && to === at)} onCancel={onClose} />
       </form>
       <div className="stack apart">
         <Setting name="Delete category" about="Its channels stay.">
@@ -951,7 +954,8 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
   const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
   const form = useId();
   const [draft, setDraft] = useState<{ name?: string; color?: string }>({});
-  const before = { name: role.name, color: colorOf(role.color) };
+  const unread = isUnread(role.name);
+  const before = { name: unread ? "" : role.name, color: colorOf(role.color) };
   const { name, color } = { ...before, ...draft };
   function toggle(bit: bigint, on: boolean) {
     const next = Number(on ? BigInt(permissions) | bit : BigInt(permissions) & ~bit);
@@ -970,20 +974,20 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
               void act(client, {
                 kind: "editRole",
                 role: role.id,
-                name: name.trim() && name.trim() !== role.name ? name.trim() : undefined,
+                name: name.trim() && name.trim() !== before.name ? name.trim() : undefined,
                 color: parseInt(color.slice(1), 16),
               });
             }}
           >
             <label>
               <span>Role name</span>
-              <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} />
+              <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={100} placeholder={unread ? role.name : undefined} />
             </label>
             <input type="color" value={color} onChange={(e) => setDraft({ ...draft, color: e.target.value })} aria-label="Role colour" />
             <SectionEnd
               form={form}
               changed={name.trim() !== before.name || color !== before.color}
-              disabled={!name.trim()}
+              disabled={!name.trim() && !unread}
               onUndo={() => setDraft({})}
             />
           </form>

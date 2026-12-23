@@ -53,14 +53,16 @@ function unreadHere(c: Community): Unread[] {
 export function NamesUnread({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [naming, setNaming] = useState(false);
   if (!namesClosed(screen.view) && !naming) return null;
-  // Who may name everything, or, once one new name is there, the rest.
-  const may = can(community.permissions, P.manageChannels) && (community.namesLost || community.mayNameAnew || community.namesKey !== null);
+  // Who may name everything (or the roles alone), or, once one new name is
+  // there, the rest.
+  const all = can(community.permissions, P.manageChannels);
+  const may = unreadHere(community).length > 0 && (community.namesLost || community.mayNameAnew || community.namesKey !== null);
   const some = community.namesKey !== null ? "Some names here" : "The names here";
   const what = !may
     ? `${some} can't be read on this device yet. A message from another member brings them back.`
     : community.namesLost
       ? `${some} can't be read any more: their key is gone. An older invite link to this community may still bring them back. Otherwise, give them new names.`
-      : `${some} can't be read on this device. A message from someone who can read them brings them back, or you can name ${community.namesKey ? "them" : "everything"} anew.`;
+      : `${some} can't be read on this device. A message from someone who can read them brings them back, or you can name ${!all ? "the roles" : community.namesKey ? "them" : "everything"} anew.`;
   return (
     <div className="names-closed">
       <p className="muted">{what}</p>
@@ -112,6 +114,7 @@ function NewNames({ client, screen, community, onClose }: { client: Client; scre
         >
           <p>
             They are numbered as they stand in their list. Leave out any that you want to name later.
+            {!community.namesLost && " A new name replaces the old one for everyone, also for those who can still read it."}
             {anew && " Everyone here sees the new names after the next message. If someone can still read the old ones, their next message brings back those you leave out."}
           </p>
           {unread.map((u) => (
