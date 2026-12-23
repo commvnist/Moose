@@ -362,6 +362,31 @@ test("a server that isn't private shows no door, and someone from another server
   await expect.poll(() => heard.has(eves), { timeout: 30_000 }).toBe(true);
   await controlled(eve);
 
+  // The window of a move opens at the click, however slow that server is to
+  // answer: a browser blocks one that comes later.
+  await eve.evaluate(() => {
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, ...sent: any[]) {
+      const now = () => post.apply(this, sent as [any]);
+      if (JSON.stringify(sent[0]).includes('"linkTo"')) setTimeout(now, 6_000);
+      else now();
+    };
+    let clicked = 0;
+    addEventListener("click", () => (clicked = performance.now()), true);
+    window.open = () => {
+      document.title = performance.now() - clicked < 1_000 ? "opened at the click" : "opened late";
+      return null;
+    };
+  });
+  await eve.getByRole("button", { name: "Settings", exact: true }).click();
+  const moving = eve.getByRole("dialog", { name: "Settings", exact: true });
+  await moving.getByRole("button", { name: "Account", exact: true }).click();
+  await moving.getByRole("button", { name: "Move home…" }).click();
+  await eve.getByRole("button", { name: "Make this my home" }).click();
+  await eve.getByRole("alertdialog").getByRole("button", { name: "Hand over my account" }).click({ timeout: 15_000 });
+  await expect(eve).toHaveTitle(/^opened/, { timeout: 15_000 });
+  expect(await eve.title()).toBe("opened at the click");
+
   await eve.close();
   await hidden.run({ door: FIRST, private: true });
   const again = await eves.newPage();

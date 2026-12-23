@@ -197,13 +197,13 @@ function AccountSettings({ home, screen }: { home: HomeScreen; screen: Screen })
 }
 
 /// Starts a move to the server at `host` from this page, once the person
-/// agreed to what that server gets: opens its page,
+/// agreed to what that server gets: opens `link`, its page for it, at once,
+/// as a browser blocks a window that opens long after a click,
 /// and once that page says it is ready, hands this worker one end of a
 /// channel and that page the other, for the identity to cross. Returns
 /// false when the browser blocked the window.
-async function startMove(host: string): Promise<boolean> {
+function startMove(host: string, link: string): boolean {
   const origin = originOf(host);
-  const { link } = await client.request<{ link: string }>({ op: "linkTo", host, path: "/move" });
   const opened = window.open(link, "_blank");
   if (!opened) return false;
   const listener = (event: MessageEvent<{ type?: string }>) => {
@@ -237,13 +237,18 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   async function moveTo(host: string) {
     setError(null);
     const there = serverName(host);
+    const { link, needsDoor } = await client.request<{ link: string; needsDoor: boolean }>({ op: "linkTo", host, path: "/move" });
+    if (needsDoor) {
+      setError(`${there} is private, and this device doesn't have its link. Ask its owner for it, then paste it under "Add a server".`);
+      return;
+    }
     const yes = await ask({
       title: `Make ${there} your home?`,
       about: `Your account's key goes to ${there}. The people who run it could then act as you: write in your name, and read what you can read. Only changing your keys, in Settings › Account, takes that back.${loses ? ` What this device doesn't have of your saved lists (${loses}) is then gone for good.` : ""}`,
       act: "Hand over my account",
     });
     if (!yes) return;
-    if (!(await startMove(host))) {
+    if (!startMove(host, link)) {
       setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
       return;
     }
