@@ -291,6 +291,16 @@ pub(crate) async fn mark_deleted(
     Ok(())
 }
 
+/// Deletes claims of keyring requests that no longer stand: they say which
+/// devices were there to answer.
+pub async fn expire_claims(pool: &PgPool) -> Result<(), ServerError> {
+    sqlx::query("DELETE FROM keyring_answers WHERE claimed_at < now() - make_interval(mins => $1)")
+        .bind(KEYRING_CLAIM_MINUTES)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// What the row of `m` holds as its send id, which a unique index keeps to
 /// one row for each sender device; none if `m` has no send id. Sealed
 /// senders all share the empty device and every reader knows the send id, so

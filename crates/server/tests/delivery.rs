@@ -461,8 +461,22 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
         .await
         .unwrap();
     carol_client.claim_keyring(general, id).await.unwrap();
+    // One that stands is kept, and one that doesn't is forgotten.
+    let expire = async || {
+        moose_server::delivery::expire_claims(&server.pool)
+            .await
+            .unwrap();
+        let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM keyring_answers");
+        left.fetch_one(&server.pool).await
+    };
+    assert_eq!(expire().await.unwrap(), 1);
     let err = owner_client.claim_keyring(general, id).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::AlreadyDone);
+    sqlx::query("UPDATE keyring_answers SET claimed_at = now() - interval '6 minutes'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(expire().await.unwrap(), 0);
 
     // A timed-out member reads on but can't move the group.
     let by_carol = pb::SubmitCommit {

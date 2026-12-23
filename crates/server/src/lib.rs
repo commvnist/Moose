@@ -834,6 +834,9 @@ pub async fn serve(
             if let Err(e) = expiring.spaces.sweep().await {
                 tracing::warn!(error = %e, "deleting emptied conversations failed; retrying in an hour");
             }
+            if let Err(e) = delivery::expire_claims(&expiring.pool).await {
+                tracing::warn!(error = %e, "forgetting who answered requests for keys failed; retrying in an hour");
+            }
             for space in expiring.spaces.all().await {
                 if let Err(e) = expiring.delivery.expire(&space).await {
                     tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
