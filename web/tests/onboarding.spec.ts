@@ -6696,6 +6696,178 @@ async function oneHome(browser: Browser, port: number, name: string, prepare = a
   }
 }
 
+/// Someone new in the community of `owner`, by an invite link; with `app`,
+/// the folder of an older web app, in that one.
+async function joinsQuilting(browser: Browser, owner: Page, name: string, app?: string): Promise<{ context: BrowserContext; page: Page }> {
+  await owner.getByRole("button", { name: "Invite people" }).click();
+  const invite = await owner.getByLabel("Community invite link").inputValue();
+  await owner.getByRole("button", { name: "Close" }).click();
+  const joined = await person(browser);
+  const { context, page } = joined;
+  if (app) {
+    const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", svg: "image/svg+xml" };
+    await context.route(
+      (url) => url.origin === new URL(invite).origin && !/^\/(v1|healthz)/.test(url.pathname),
+      (route) => {
+        const asked = new URL(route.request().url()).pathname;
+        const file = /\.\w+$/.test(asked) ? asked : "/index.html";
+        return route.fulfill({ body: readFileSync(`${app}${file}`), contentType: types[file.split(".").at(-1)!] ?? "application/octet-stream" });
+      },
+    );
+  }
+  await page.goto(invite);
+  await page.getByLabel("What should people call you?").fill(name);
+  await page.getByRole("button", { name: "Use a passkey instead" }).click();
+  await page.getByRole("button", { name: "Join Quilting" }).click();
+  await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+  return joined;
+}
+
+/// Chooses how long messages stay in the community, in its settings.
+async function setCommunityTimer(page: Page, choice: string) {
+  await page.getByRole("button", { name: "Community settings" }).click();
+  const settings = page.getByRole("dialog", { name: "Community settings" });
+  await settings.getByLabel("Disappearing messages").selectOption(choice);
+  await settings.getByRole("button", { name: "Save" }).click();
+  await expect(settings.getByRole("button", { name: "Save" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(settings).toHaveCount(0);
+}
+
+test("messages disappear where someone who may turns it on, all there see it, and it can be changed and turned off", async ({ browser }) => {
+  test.setTimeout(240_000);
+  // Its address names no port.
+  const named = async (context: BrowserContext) => {
+    await context.route(
+      (url) => url.host === "dm.localhost",
+      (route) => route.continue({ url: route.request().url().replace("http://dm.localhost/", `http://dm.localhost:${PORT + 74}/`) }),
+    );
+  };
+  const { page: quinn, end } = await oneHome(browser, 74, "dm", named);
+  const contexts: BrowserContext[] = [];
+  try {
+    const made = await joinsQuilting(browser, quinn, "Rita");
+    contexts.push(made.context);
+    await named(made.context);
+    const rita = made.page;
+    const line = (page: Page) => page.locator(".timer-line");
+    const row = (page: Page, text: string) => page.getByRole("article").filter({ hasText: text });
+
+    // In the community, by who manages it.
+    await send(quinn, "from before");
+    await expect(row(rita, "from before")).toBeVisible({ timeout: 30_000 });
+    await expect(line(rita)).toHaveCount(0);
+    await setCommunityTimer(quinn, "7 days");
+    for (const page of [quinn, rita]) await expect(line(page)).toHaveText("Messages disappear 7 days after they are sent.", { timeout: 30_000 });
+    await send(rita, "for a week");
+    for (const page of [quinn, rita]) {
+      await expect(row(page, "for a week").getByRole("img", { name: /^Disappears / })).toBeVisible({ timeout: 30_000 });
+      await expect(row(page, "from before").getByRole("img", { name: /^Disappears / })).toHaveCount(0);
+    }
+    await rita.getByRole("button", { name: "Community settings" }).click();
+    const seen = rita.getByRole("dialog", { name: "Community settings" });
+    await expect(seen.getByLabel("Disappearing messages")).toBeDisabled();
+    await expect(seen.getByText("Only people who may manage this community can change this.")).toBeVisible();
+    await rita.keyboard.press("Escape");
+    await setCommunityTimer(quinn, "1 day");
+    await expect(line(rita)).toHaveText("Messages disappear 1 day after they are sent.", { timeout: 30_000 });
+    await setCommunityTimer(quinn, "Off");
+    await expect(line(rita)).toHaveCount(0, { timeout: 30_000 });
+    await send(quinn, "for good");
+    await expect(row(rita, "for good")).toBeVisible({ timeout: 30_000 });
+    await expect(row(rita, "for good").getByRole("img", { name: /^Disappears / })).toHaveCount(0);
+
+    // In a direct conversation, by either of the two.
+    const home = (page: Page) => page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ });
+    const chats = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
+    await home(quinn).click();
+    await quinn.getByLabel("Add a friend by their address").fill("rita@dm.localhost");
+    await quinn.getByRole("button", { name: "Send request" }).click();
+    await home(rita).click();
+    await rita.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+    await chats(quinn).getByRole("button", { name: /^Rita/ }).click({ timeout: 60_000 });
+    await chats(rita).getByRole("button", { name: /^Quinn/ }).click({ timeout: 60_000 });
+    const choose = async (page: Page, open: string, choice: string) => {
+      await page.getByRole("button", { name: open, exact: true }).click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog.getByLabel("Disappearing messages")).toBeEnabled({ timeout: 60_000 });
+      await dialog.getByLabel("Disappearing messages").selectOption(choice);
+      await dialog.locator("form", { has: page.getByLabel("Disappearing messages") }).getByRole("button", { name: "Save" }).click();
+      await expect(dialog.getByText(/^You last changed this today at /)).toBeVisible({ timeout: 30_000 });
+      await page.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+    };
+    await choose(quinn, "Disappearing messages", "30 days");
+    for (const page of [quinn, rita]) await expect(line(page)).toHaveText("Messages disappear 30 days after they are sent.", { timeout: 30_000 });
+    await choose(rita, "Disappearing messages", "Off");
+    for (const page of [quinn, rita]) await expect(line(page)).toHaveCount(0, { timeout: 30_000 });
+    await quinn.getByRole("button", { name: "Disappearing messages", exact: true }).click();
+    await expect(quinn.getByRole("dialog").getByText(/^Rita last changed this today at /)).toBeVisible();
+    await quinn.keyboard.press("Escape");
+
+    // In a group, by its owner alone.
+    await quinn.getByRole("button", { name: "Start a group" }).click();
+    const group = quinn.getByRole("dialog", { name: "Start a group" });
+    await group.getByLabel("Group name").fill("Patches");
+    await group.getByLabel("Rita").check();
+    await group.getByRole("button", { name: "Start group" }).click();
+    await expect(group).toHaveCount(0, { timeout: 30_000 });
+    await choose(quinn, "Group details", "90 days");
+    await expect(line(quinn)).toHaveText("Messages disappear 90 days after they are sent.");
+    await expect(quinn.getByRole("textbox", { name: "Message Patches" })).toBeEnabled({ timeout: 30_000 });
+    await expect
+      .poll(
+        async () => {
+          await quinn.getByRole("textbox", { name: "Message Patches" }).fill("hello, group");
+          await quinn.getByRole("textbox", { name: "Message Patches" }).press("Enter");
+          return chats(rita).getByRole("button", { name: /^Patches/ }).isVisible();
+        },
+        { timeout: 90_000, intervals: [5_000] },
+      )
+      .toBe(true);
+    await chats(rita).getByRole("button", { name: /^Patches/ }).click();
+    await expect(line(rita)).toHaveText("Messages disappear 90 days after they are sent.", { timeout: 30_000 });
+    await rita.getByRole("button", { name: "Group details" }).click();
+    await expect(rita.getByRole("dialog").getByLabel("Disappearing messages")).toBeDisabled();
+    await expect(rita.getByRole("dialog").getByText("Only the group's owner can change this.")).toBeVisible();
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
+// E2E_OLD_APP: the web app of 0.9.2, built.
+test("someone whose app knows no timers reads on where messages disappear, and what they write there is kept as not sent", async ({ browser }) => {
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
+  test.setTimeout(240_000);
+  const { page: quinn, end } = await oneHome(browser, 75, "ot");
+  const contexts: BrowserContext[] = [];
+  try {
+    const made = await joinsQuilting(browser, quinn, "Pete", process.env.E2E_OLD_APP);
+    contexts.push(made.context);
+    const pete = made.page;
+    await send(pete, "written before");
+    await expect(log(quinn).getByText("written before")).toBeVisible({ timeout: 30_000 });
+    await setCommunityTimer(quinn, "1 day");
+    await send(quinn, "read by all");
+    await expect(log(pete).getByText("read by all")).toBeVisible({ timeout: 30_000 });
+    await send(pete, "not taken");
+    await expect(pete.getByText("Not sent", { exact: false }).first()).toBeVisible({ timeout: 30_000 });
+    await expect(pete.getByText("Update Moose to write here", { exact: false }).first()).toBeVisible();
+    await expect(log(pete).getByText("not taken")).toBeVisible();
+    await expect(log(quinn).getByText("not taken")).toHaveCount(0);
+    // It goes on, also after a new start.
+    await pete.reload();
+    await expect(log(pete).getByText("read by all")).toBeVisible({ timeout: 30_000 });
+    await expect(log(pete).getByText("not taken")).toBeVisible({ timeout: 30_000 });
+    await send(quinn, "and this");
+    await expect(log(pete).getByText("and this")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    await end();
+  }
+});
+
 /// Someone with a copy of the account's keys leaves the phone out of the
 /// home's document, without revoking it, and puts a move that lists the
 /// phone again where the laptop hears of it; the person refuses the move on

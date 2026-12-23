@@ -3,6 +3,7 @@
 import { useRef } from "react";
 import type { Client } from "./client";
 import type { ChatMessage } from "./protocol";
+import { DISAPPEARED } from "./Disappearing";
 import { TrashIcon } from "./icons";
 import type { Removal } from "./log/MessageRow";
 import { Popover } from "./ui/Popover";
@@ -89,6 +90,7 @@ export function DeletedRow({
   k,
   id,
   waiting,
+  disappeared,
   replies,
   stop,
   onThread,
@@ -97,6 +99,8 @@ export function DeletedRow({
   k: string;
   id: number;
   waiting: boolean;
+  /// Its time was over.
+  disappeared?: boolean;
   replies: number;
   /// The one row the Tab key comes to.
   stop: boolean;
@@ -113,7 +117,7 @@ export function DeletedRow({
     >
       <div className="body">
         <p className="muted" id={`message-${k}-said`}>
-          {waiting ? "Waiting to delete. It goes for everyone once you're online." : "Message deleted"}
+          {waiting ? "Waiting to delete. It goes for everyone once you're online." : disappeared ? DISAPPEARED : "Message deleted"}
         </p>
         {replies > 0 && (
           <button type="button" tabIndex={-1} className="link replies" onClick={() => onThread(id)}>

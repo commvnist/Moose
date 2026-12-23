@@ -30,8 +30,9 @@ export interface Shown {
   held: string | null;
   reactions: Reacted[];
   /// The message it replies to as now shown; `null` when that message
-  /// isn't loaded, "deleted" when it was deleted.
-  replied?: { message: ChatMessage; text: string } | "deleted" | null;
+  /// isn't loaded, "deleted" when it was deleted, "disappeared" when its
+  /// time was over.
+  replied?: { message: ChatMessage; text: string } | "deleted" | "disappeared" | null;
   /// Deleted, and shown only because others' replies are in its thread.
   gone: boolean;
 }
@@ -122,7 +123,7 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
     if (m.replyTo !== undefined) {
       const target = named(m.replyTo, m.targetRef);
       const quoted = target && current(target);
-      shown.replied = target && gone(target) ? (target.hidden ? null : "deleted") : target && quoted ? { message: target, text: quoted.held || blocked.has(target.sender) ? "(hidden)" : (target.saving ?? quoted).text } : null;
+      shown.replied = target && gone(target) ? (target.hidden ? null : target.disappeared ? "disappeared" : "deleted") : target && quoted ? { message: target, text: quoted.held || blocked.has(target.sender) ? "(hidden)" : (target.saving ?? quoted).text } : null;
     }
     return shown;
   });

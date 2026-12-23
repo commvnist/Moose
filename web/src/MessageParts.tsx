@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { linkHost, visible, webLink } from "./clean";
+import { DISAPPEARED } from "./Disappearing";
 import { parse, plain, type Inline } from "./markdown";
 import type { CustomEmoji, LinkPreview } from "./protocol";
 import type { Reacted } from "./rich";
@@ -217,16 +218,17 @@ export function RepliedTo({
   name,
   onGo,
 }: {
-  replied: { message: { id: number; commandFor?: string | null }; text: string } | "deleted" | null;
+  replied: { message: { id: number; commandFor?: string | null }; text: string } | "deleted" | "disappeared" | null;
   /// Who it shows under.
   name: string;
   onGo: (id: number) => void;
 }) {
-  const text = replied && replied !== "deleted" ? replied.text : "";
+  const text = replied && typeof replied === "object" ? replied.text : "";
   const snippet = useMemo(() => {
     const words = plain(text.slice(0, 1000));
     return words.length > 120 || text.length > 1000 ? `${words.slice(0, 120).trimEnd()}…` : words;
   }, [text]);
+  if (replied === "disappeared") return <div className="replied muted">{DISAPPEARED}</div>;
   if (replied === "deleted") return <div className="replied muted">Message deleted</div>;
   if (!replied) return <div className="replied muted">Replying to a message that isn't loaded</div>;
   return (

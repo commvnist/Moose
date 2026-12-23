@@ -67,6 +67,7 @@ import {
   FolderPlusIcon,
   ForumIcon,
   HashIcon,
+  HourglassIcon,
   HomeIcon,
   LockIcon,
   PinIcon,
@@ -90,6 +91,7 @@ import { InviteDialog } from "./Invites";
 import { SetupCard } from "./Setup";
 import { ListsMissing, SignInRecovery } from "./SignIn";
 import { RemoveDialog, deleting, listed } from "./Moderate";
+import { ConversationTimer, DISAPPEARED, TimerDialog, TimerLine, TimerMark } from "./Disappearing";
 import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
@@ -3455,6 +3457,7 @@ function Conversation({
   banners,
   onSearch,
   onDetails,
+  onTimer,
   focus = null,
   peer = null,
   community,
@@ -3468,7 +3471,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "waiting" | "spans" | "banner" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "spans" | "banner" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -3498,6 +3501,8 @@ function Conversation({
   onSearch?: () => void;
   /// Opens a group's name and members.
   onDetails?: () => void;
+  /// Opens how long messages stay in a direct conversation.
+  onTimer?: () => void;
   /// A message of this channel to show and scroll to: a search's match.
   focus?: Focus | null;
   /// In a direct conversation: the other person (hex identity key), whom
@@ -4063,6 +4068,11 @@ function Conversation({
             <UsersIcon size={20} />
           </button>
         )}
+        {onTimer && (
+          <button className="icon-button" onClick={onTimer} aria-label="Disappearing messages" title="Disappearing messages">
+            <HourglassIcon size={20} />
+          </button>
+        )}
         {bell && <PlaceBell target={bell} />}
         {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && readOnly !== "blocked" && <CallButton place={callPlace} where={conversation} channel={channel.id} call={call ?? null} />}
         {onMembers && (
@@ -4157,6 +4167,7 @@ function Conversation({
         <Notice kind="warning">{screen.banner}</Notice>
       )}
       <Told notice={screen.notice} />
+      <TimerLine place={screen} />
       <MentionOptions value={options}>
         <Composer
           ref={composer}
@@ -4223,7 +4234,9 @@ function Conversation({
                     {m === null ? (
                       <p className="muted">
                         {found
-                          ? "Message deleted"
+                          ? found !== "changed" && found.disappeared
+                            ? DISAPPEARED
+                            : "Message deleted"
                           : online && ready
                           ? "This message isn't here any more."
                           : "This message isn't on this device. It shows once you're connected."}
@@ -4330,7 +4343,7 @@ function Posts({
             <li key={m.id}>
               <button type="button" className="post" onClick={() => onOpen(m.id)}>
                 {gone || m.deleting ? (
-                  <span className="muted">{gone ? "Post deleted" : "Waiting to delete"}</span>
+                  <span className="muted">{!gone ? "Waiting to delete" : m.disappeared ? "This post disappeared." : "Post deleted"}</span>
                 ) : blocked.has(m.sender) && m.webhook == null ? (
                   <strong>Blocked post</strong>
                 ) : held && !reveal ? (
@@ -4351,7 +4364,7 @@ function Posts({
                 )}
                 <small className="muted">
                   {gone ? "" : `${by ? `${by}, relayed by ${sender}` : sender} · `}
-                  {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))}
+                  {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))} {!gone && <TimerMark message={m} />}
                 </small>
               </button>
             </li>
@@ -4643,6 +4656,7 @@ function ConversationPane({
       banners={banners}
       onSearch={onSearch}
       onDetails={conversation.kind === "group" ? () => setDetails(true) : undefined}
+      onTimer={conversation.kind === "direct" ? () => setDetails(true) : undefined}
       focus={focus}
       unread={unread}
       peer={
@@ -4662,7 +4676,8 @@ function ConversationPane({
         onClose={() => setSearching(false)}
       />
     )}
-    {details && (
+    {details && conversation.kind === "direct" && <TimerDialog client={client} conversation={conversation} onClose={() => setDetails(false)} />}
+    {details && conversation.kind === "group" && (
       <GroupDetails
         key={conversation.key}
         group={conversation}
@@ -4843,6 +4858,11 @@ function GroupDetails({
             {added ? "Invited. They join once their app opens." : ""}
           </p>
         </section>
+        {!fixed && (
+          <div className="stack apart">
+            <ConversationTimer client={client} conversation={group} />
+          </div>
+        )}
         {!fixed && (
           <div className="stack apart">
             <Setting name="Leave group" about="It comes off your list, and the messages your devices kept are deleted.">

@@ -19,6 +19,7 @@ import { bare, clock, full, time } from "../dates";
 import { onlyEmoji } from "../markdown";
 import { mentionsShown } from "../mentions";
 import { DeleteButton } from "../Deleting";
+import { TimerMark } from "../Disappearing";
 import { EmojiPicker } from "../EmojiPicker";
 import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessageParts";
 import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../protocol";
@@ -228,6 +229,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             {mark === "bot" && <span className="badge">Bot</span>}
             {mark === "former" && <small className="muted">no longer here</small>}
             {when}
+            {!state && <TimerMark message={message} />}
           </div>
         )}
         <div className="said" id={`${id}-said`}>

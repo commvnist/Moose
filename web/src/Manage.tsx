@@ -10,6 +10,7 @@ import { time } from "./dates";
 import { Client } from "./client";
 import { Access } from "./Access";
 import { Audit } from "./Audit";
+import { noTimerHere, TimerChoice } from "./Disappearing";
 import { CopyLink, Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
@@ -519,7 +520,11 @@ function Overview({
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const name = draft ?? community.name;
-  const changed = name.trim() !== community.name;
+  // Until it is saved.
+  const [chosen, setChosen] = useState<number | null>(null);
+  const timer = chosen ?? community.messageTimer;
+  const renames = name.trim() !== community.name;
+  const changed = renames || timer !== community.messageTimer;
   const form = useId();
   const manages = can(community.permissions, P.manageServer);
   const offered = community.members.find((m) => m.id === community.offeredTo);
@@ -531,20 +536,32 @@ function Overview({
           className="stack"
           onSubmit={(e) => {
             e.preventDefault();
-            if (name.trim() && changed) void act(client, { kind: "rename", name: name.trim() });
+            if (!name.trim()) return;
+            if (renames) void act(client, { kind: "rename", name: name.trim() });
+            if (timer !== community.messageTimer) void act(client, { kind: "setMessageTimer", seconds: timer }).then(() => setChosen(null));
           }}
         >
           <label>
             <span>Community name</span>
             <input value={name} onChange={(e) => setDraft(e.target.value)} maxLength={100} />
           </label>
+          <TimerChoice value={timer} now={community.messageTimer} why={noTimerHere(screen)} onChange={setChosen} />
           <Told fresh notice={screen.notice} />
-          <SectionEnd form={form} changed={changed} disabled={!name.trim()} onUndo={() => setDraft(null)} />
+          <SectionEnd
+            form={form}
+            changed={changed}
+            disabled={!name.trim()}
+            onUndo={() => {
+              setDraft(null);
+              setChosen(null);
+            }}
+          />
         </form>
       ) : (
         <>
           <Setting name="Community name" about={community.name} />
           <Setting name="Members" about={String(community.members.length)} />
+          <TimerChoice value={community.messageTimer} now={community.messageTimer} why={noTimerHere(screen)} onChange={() => {}} />
         </>
       )}
       {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} waits={screen.moveWaits} />}

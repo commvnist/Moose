@@ -101,7 +101,7 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
   // One that stands for a call is no one's words to act on.
   const canAct = common.maySend && !!message.ref && !message.call;
   const mine = message.sender === common.me;
-  const replied = shown.replied && shown.replied !== "deleted" ? shown.replied.message : undefined;
+  const replied = shown.replied && typeof shown.replied === "object" ? shown.replied.message : undefined;
   let may = 0;
   if (shown.gone || message.deleting) {
     if (common.threads && message.hash && !message.thread) may |= MAY.thread;
@@ -551,6 +551,7 @@ export function Messages({
                 k={key}
                 id={message.id}
                 waiting={!entry.shown.gone}
+                disappeared={message.disappeared}
                 replies={rowFor(entry).may & MAY.thread ? rowFor(entry).replies : 0}
                 stop={key === stop}
                 onThread={actions.openThread}

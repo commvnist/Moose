@@ -383,6 +383,11 @@ export type Request =
   | { op: "startGroup"; identities: string[]; name: string }
   /// Changes group `key`'s name, for everyone in it.
   | { op: "renameGroup"; key: string; name: string }
+  /// Sets how long messages sent from now on stay in conversation `key`,
+  /// in seconds; 0: for good.
+  | { op: "setMessageTimer"; key: string; seconds: number }
+  /// Who last changed that (`TimerSet`), or null.
+  | { op: "timerSet"; key: string }
   /// Invites friends to group `key`: each joins once their app opens.
   | { op: "addToGroup"; key: string; identities: string[] }
   /// Takes `member` (hex), in group `key` or invited to it, out of it and
@@ -533,6 +538,7 @@ export type Action =
   | { kind: "setNickname"; member: string; nickname: string }
   | { kind: "rename"; name: string }
   | { kind: "setVerification"; level: Verification }
+  | { kind: "setMessageTimer"; seconds: number }
   | { kind: "setAutomod"; rules: AutomodRule[] }
   /// Lets a member held back by the approval level take part.
   | { kind: "approve"; member: string }
@@ -770,6 +776,13 @@ export interface AuditLine {
 export interface AuditPage {
   entries: AuditLine[];
   more: boolean;
+}
+
+/// Who last changed how long messages stay, and when (Unix seconds).
+export interface TimerSet {
+  name: string;
+  mine: boolean;
+  time: number;
 }
 
 /// What the app itself looks up in the log.
