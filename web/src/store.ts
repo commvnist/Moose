@@ -940,7 +940,6 @@ function call<T>(db: Connection, mode: IDBTransactionMode, run: (s: IDBObjectSto
       new Promise((resolve, reject) => {
         const request = run(tx.objectStore(STORE));
         tx.oncomplete = () => resolve(request.result as T);
-        tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new StorageClosed());
       }),
   );
@@ -2313,7 +2312,6 @@ export class Store {
           const names = tx.objectStore(STORE).getAllKeys(since(name));
           const kept = tx.objectStore(STORE).getAll(since(name));
           tx.oncomplete = () => resolve([names.result as string[], kept.result as Unkept[]]);
-          tx.onerror = () => reject(tx.error);
           tx.onabort = () => reject(tx.error ?? new StorageClosed());
         }),
     );
@@ -2461,7 +2459,6 @@ export class Store {
             }
           };
           tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
           tx.onabort = () => reject(stale ? new StaleKey() : (tx.error ?? new StorageClosed()));
         }),
     );
@@ -2825,7 +2822,6 @@ function transaction<T>(db: Connection, mode: IDBTransactionMode, body: (tx: IDB
           },
         );
         tx.oncomplete = () => resolve(result);
-        tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new StorageClosed());
       }),
   );
@@ -2842,6 +2838,8 @@ export class History {
   /// What was handed and isn't in the search index yet, in order: written
   /// or not, until its write's index update is done.
   private unindexed = new Set<Unwritten>();
+  /// For each search that is running, those and what was handed since.
+  private searching = new Set<Set<Unwritten>>();
   /// Told when some of it was written, or couldn't be.
   private moved: (() => void)[] = [];
   /// Those of them that couldn't be written. What is handed over later
@@ -2927,29 +2925,48 @@ export class History {
 
   /// The kept messages of `places` that hold every word of `query` and
   /// that `shows`, as `SearchIndex.search` says, with those handed here
-  /// and not yet in the index: one's own message leaves those on their
-  /// way (which the worker searches) as it is handed here, so it is
-  /// found all along.
-  async search(places: SearchPlace[], query: string, limit: number, shows: (hit: SearchHit) => boolean): Promise<SearchResult> {
-    // Taken first: one indexed while the index is read is in both, and
-    // found once.
+  /// and not yet in the index. `own` gives the matches among one's own
+  /// messages still on their way, which go first. One leaves those as it is
+  /// handed here, so `own` is asked together with what was handed until
+  /// then: whenever one arrives, it is in one of the two.
+  async search(
+    places: SearchPlace[],
+    query: string,
+    limit: number,
+    shows: (hit: SearchHit) => boolean,
+    own: () => SearchHit[] = () => [],
+  ): Promise<SearchResult> {
     const over = new Map(places.map((p) => [p, this.over(p)]));
-    const fresh = this.unindexedMatching(over, terms(query), shows);
-    const found = await this.index.search(over, query, limit, shows);
-    if (fresh.length === 0) return found;
+    // One indexed while the index is read is in both, and found once.
+    const handed = new Set(this.unindexed);
+    this.searching.add(handed);
+    let found: SearchResult;
+    try {
+      found = await this.index.search(over, query, limit, shows);
+    } finally {
+      this.searching.delete(handed);
+    }
+    const waiting = own();
+    const fresh = this.handedMatching(handed, over, terms(query), shows);
     const indexed = new Set(found.hits.map((h) => `${h.where}:${h.channel}:${h.id}`));
-    const hits = [...fresh.filter((h) => !indexed.has(`${h.where}:${h.channel}:${h.id}`)), ...found.hits];
-    hits.sort((a, b) => b.serverTime - a.serverTime || b.id - a.id);
+    const kept = [...fresh.filter((h) => !indexed.has(`${h.where}:${h.channel}:${h.id}`)), ...found.hits];
+    kept.sort((a, b) => b.serverTime - a.serverTime || b.id - a.id);
+    const hits = [...waiting, ...kept];
     return { ...found, hits: hits.slice(0, limit), capped: found.capped || hits.length > limit };
   }
 
-  /// The messages handed here and not yet indexed, less those dropped or
-  /// emptied after, that `search` would find.
-  private unindexedMatching(over: Map<SearchPlace, number>, wanted: string[], shows: (hit: SearchHit) => boolean): SearchHit[] {
-    if (wanted.length === 0 || this.unindexed.size === 0) return [];
+  /// Those of `handed`, less those dropped or emptied after, that `search`
+  /// would find.
+  private handedMatching(
+    handed: Set<Unwritten>,
+    over: Map<SearchPlace, number>,
+    wanted: string[],
+    shows: (hit: SearchHit) => boolean,
+  ): SearchHit[] {
+    if (wanted.length === 0 || handed.size === 0) return [];
     const places = [...over.keys()];
     const latest = new Map<string, { place: SearchPlace; keep: KeptMessage | null }>();
-    for (const each of this.unindexed) {
+    for (const each of handed) {
       const place = places.find((p) => p.where === each.place.where && p.root === each.place.root);
       if (!place) continue;
       const channel = "keep" in each ? each.keep.channel : each.channel;
@@ -3138,6 +3155,7 @@ export class History {
     for (const each of all) {
       this.unkept.set(each, weight(each));
       this.unindexed.add(each);
+      for (const handed of this.searching) handed.add(each);
       this.queue(each);
     }
     if (!kept && all.length > 0) this.handed(all);
@@ -3598,7 +3616,7 @@ export class History {
   /// Drops every message kept for `where`, under any root.
   forget(where: string) {
     for (const each of this.unkept.keys()) if (each.place.where === where) this.unkept.delete(each);
-    for (const each of this.unindexed) if (each.place.where === where) this.unindexed.delete(each);
+    for (const all of [this.unindexed, ...this.searching]) for (const each of all) if (each.place.where === where) all.delete(each);
     this.failed = this.failed.filter((each) => this.unkept.has(each));
     void this.run("forget messages", async () => {
       await this.follow();
@@ -3618,7 +3636,7 @@ export class History {
   /// goes on under `signIn`.
   clear(signIn: string | undefined): Promise<void> {
     this.unkept.clear();
-    this.unindexed.clear();
+    for (const all of [this.unindexed, ...this.searching]) all.clear();
     this.failed = [];
     return this.run("forget every message", async () => {
       await this.follow();

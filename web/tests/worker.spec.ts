@@ -1235,6 +1235,49 @@ test("search finds one's own messages on their way, and kept ones after them", a
   ]);
 });
 
+for (const [when, table] of [
+  ["the index is read", "chunks"],
+  ["the kept ones are read", "messages"],
+] as const)
+  test(`search finds one's own message that arrives while ${when}, once`, async ({ context }) => {
+    await device(context);
+    const app = await tab(context);
+    await says(app, HOME, { space: "7", events: [message(1, "kettle that came")] });
+    await write(app, "kettle on its way");
+    await app.worker.evaluate((room) => {
+      const { screen } = (globalThis as any).inside.sessionOf(room);
+      screen.view = { ...screen.view, community: { ...screen.view.community, channels: [{ id: 1, kind: "text", name: "", canView: true }] } };
+    }, ROOM);
+    // It arrives as soon as the first read of `table` is over.
+    await app.worker.evaluate(
+      ([home, room, table, arrived]) => {
+        const { screen } = (globalThis as any).inside.sessionOf(room);
+        const [sent] = screen.pending;
+        sent.ref ??= "on its way";
+        const { openCursor, getAll } = IDBObjectStore.prototype;
+        let read = false;
+        const soon = (store: IDBObjectStore, request: IDBRequest) => {
+          if (store.name === table && !read) {
+            read = true;
+            const data = new TextEncoder().encode(JSON.stringify([{ space: "7", events: [{ ...arrived, ref: sent.ref }] }])).buffer;
+            request.addEventListener("success", () => (globalThis as any).sockets.findLast((s: any) => s.host === home).onmessage({ data }));
+          }
+          return request;
+        };
+        IDBObjectStore.prototype.openCursor = function (...args) {
+          return soon(this, openCursor.apply(this, args)) as IDBRequest<IDBCursorWithValue | null>;
+        };
+        IDBObjectStore.prototype.getAll = function (...args) {
+          return soon(this, getAll.apply(this, args)) as IDBRequest<any[]>;
+        };
+      },
+      [HOME, ROOM, table, message(2, "kettle on its way", { sender: "me" })] as const,
+    );
+    const found = (await ask(app, { op: "search", query: "kettle", everywhere: false, limit: 50 })) as { hits: { text: string }[] };
+    expect(found.hits.map((h) => h.text)).toEqual(["kettle on its way", "kettle that came"]);
+    expect(await rows(app)).toEqual([]);
+  });
+
 test("the person is told once that drafts and messages not sent couldn't be opened", async ({ context }) => {
   await device(context);
   const before = await tab(context);

@@ -4569,19 +4569,17 @@ async function search(where: string, conversation: boolean, everywhere: boolean,
     return part ? [[key, part] as const] : [];
   }));
   const places = [...parts.values()].map((p) => p.place);
-  const [result, since] = await Promise.all([
-    history.search(places, query, limit, (h) => !blocked().has(h.sender) && parts.get(h.where)!.shows(h)),
-    history.oldest(places),
-  ]);
   // One's own messages still on their way are shown, so they are found
   // too, ahead of what is kept.
   const wanted = terms(query);
-  const own = [...parts.values()].flatMap((p) => p.pending(wanted));
-  const hits = [...own, ...result.hits];
+  const own = () => [...parts.values()].flatMap((p) => p.pending(wanted));
+  const [result, since] = await Promise.all([
+    history.search(places, query, limit, (h) => !blocked().has(h.sender) && parts.get(h.where)!.shows(h), own),
+    history.oldest(places),
+  ]);
   return {
     ...result,
-    hits: hits.slice(0, limit).map((h) => parts.get(h.where)!.named(h)),
-    capped: result.capped || hits.length > limit,
+    hits: result.hits.map((h) => parts.get(h.where)!.named(h)),
     since,
     others: devices(saved).some((d) => !d.current),
   };

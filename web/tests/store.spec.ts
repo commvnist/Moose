@@ -938,6 +938,36 @@ test("neither way out of a device leaves the names its notifications show", asyn
   }
 });
 
+test("a write that one of its requests fails says why, and one cut off by the browser says that storage was closed", async ({ tab }) => {
+  const said = await (await tab()).evaluate(async () => {
+    await is.write("first");
+    const { put } = IDBObjectStore.prototype;
+    const failing = async (as: (this: IDBObjectStore, value: unknown, key?: IDBValidKey) => IDBRequest) => {
+      IDBObjectStore.prototype.put = as as typeof put;
+      const error = await is.write("second").then(
+        () => "written",
+        (error: Error | null) => error && `${error.name}: ${error.constructor.name}`,
+      );
+      IDBObjectStore.prototype.put = put;
+      return error;
+    };
+    return [
+      // Its key is there already.
+      await failing(function (value, key) {
+        return this.add(value, key);
+      }),
+      // As one still on its way when the browser closes the database: it
+      // fails, and the transaction has no error of its own.
+      await failing(function (value, key) {
+        const request = put.call(this, value, key);
+        this.transaction.abort();
+        return request;
+      }),
+    ];
+  });
+  expect(said).toEqual(["ConstraintError: DOMException", "Error: StorageClosed"]);
+});
+
 test("a message that finds the browser's storage full is kept in place of the oldest tenth", async ({ tab }) => {
   const kept = await (await tab()).evaluate(
     async ([place, first, last]) => {
