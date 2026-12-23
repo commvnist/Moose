@@ -6915,7 +6915,9 @@ function changeable(key: string, what: "group" | "conversation"): Space {
 /// its screen then says as it says a refusal: one made offline would look
 /// done, and be lost. While a copy is read, the engine says why not.
 function cantTake(c: Conn): boolean {
-  if (c.screen.connection === "online" || c.screen.view?.reading) return false;
+  // The screen says "offline" only once that is kept.
+  const signedIn = (c.community ? connOf(c.community) : c)?.signedIn;
+  if ((c.screen.connection === "online" && signedIn) || c.screen.view?.reading) return false;
   c.screen.notice = "This community can't be reached right now. Try again in a moment.";
   c.screen.failures += 1;
   push();
