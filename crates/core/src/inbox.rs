@@ -14,6 +14,7 @@ use moose_proto::v1::{self as pb, Signed, inbox_item};
 use crate::address::Host;
 use crate::identity::{Document, IdentityError, MAX_DOCUMENT_BYTES, verify_document};
 use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
+use crate::sealed_box;
 
 /// Bytes in an item's id.
 pub const ID_BYTES: usize = 16;
@@ -24,6 +25,10 @@ pub const MAX_ITEM_BYTES: usize = MAX_DOCUMENT_BYTES + 2048;
 const MAX_NAME: usize = 100;
 /// The longest invite code an item may carry.
 const MAX_INVITE_CODE: usize = 64;
+/// Bound into a sealed door's key.
+const DOOR_LABEL: &[u8] = b"moose.v1 friend door";
+/// The length of a door (`moose_server::doors::Door`).
+const DOOR_CHARS: usize = 32;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum InboxError {
@@ -68,12 +73,35 @@ pub struct Item {
     /// Unix seconds, as the sender's clock read.
     pub sent_at: u64,
     pub kind: Kind,
+    /// The door of the sender's home, sealed ([`Item::door`]).
+    sealed_door: Vec<u8>,
 }
 
 impl Item {
     pub fn sender_key(&self) -> PublicKey {
         self.sender.identity_key
     }
+
+    /// The door of the sender's home, if the item holds one that its sender
+    /// sealed for `recipient` in this item. One that doesn't open, or isn't
+    /// a door, is as if there were none.
+    pub fn door(&self, recipient: &SigningKey) -> Option<String> {
+        if self.sealed_door.is_empty() {
+            return None;
+        }
+        let secret = recipient.agreement_secret();
+        let plain = sealed_box::open(DOOR_LABEL, &secret, &self.sealed_door).ok()?;
+        let home = pb::HomeDoor::decode(plain.as_slice()).ok()?;
+        (home.sender == self.sender_key().as_bytes()
+            && home.item == self.id
+            && home.host == self.sender.address.host().as_str()
+            && is_door(&home.door))
+        .then_some(home.door)
+    }
+}
+
+fn is_door(text: &str) -> bool {
+    text.len() == DOOR_CHARS && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Signs an item from the identity holding `identity`, whose current
@@ -86,6 +114,34 @@ pub fn sign_item(
     sent_at: u64,
     kind: Kind,
 ) -> Signed {
+    sign_item_with_door(identity, document, id, recipient, sent_at, kind, None)
+}
+
+/// As [`sign_item`], with `door`, that of the home `document` names, sealed
+/// for the recipient alone. Left out where it isn't a door, or where the
+/// recipient's key is one that anybody could open it with.
+pub fn sign_item_with_door(
+    identity: &SigningKey,
+    document: Signed,
+    id: [u8; ID_BYTES],
+    recipient: PublicKey,
+    sent_at: u64,
+    kind: Kind,
+    door: Option<&str>,
+) -> Signed {
+    let sealed_door = door
+        .filter(|door| is_door(door))
+        .and_then(|door| {
+            let home = pb::HomeDoor {
+                door: door.to_owned(),
+                sender: identity.public().to_vec(),
+                item: id.to_vec(),
+                host: verify_document(&document).ok()?.address.host().to_string(),
+            };
+            let key = recipient.agreement_key()?;
+            Some(sealed_box::seal(DOOR_LABEL, &key, &home.encode_to_vec()))
+        })
+        .unwrap_or_default();
     let kind = match kind {
         Kind::FriendRequest { dms_at_home } => {
             inbox_item::Kind::FriendRequest(pb::FriendRequest { dms_at_home })
@@ -115,6 +171,7 @@ pub fn sign_item(
         recipient: recipient.to_vec(),
         sent_at,
         kind: Some(kind),
+        sealed_door,
     };
     identity.sign(Purpose::InboxItem, item.encode_to_vec())
 }
@@ -178,6 +235,7 @@ pub fn open_item(signed: &Signed) -> Result<Item, InboxError> {
         recipient,
         sent_at: item.sent_at,
         kind,
+        sealed_door: item.sealed_door,
     })
 }
 

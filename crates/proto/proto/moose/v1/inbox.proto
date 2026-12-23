@@ -24,6 +24,20 @@ message InboxItem {
     FriendAccept friend_accept = 6;
     ConversationInvite conversation_invite = 7;
   }
+  // The door of the sender's home, where that is private: a `HomeDoor`
+  // sealed to the recipient's identity key, so that neither home reads it.
+  // An app or a server that doesn't know the field reads the item as before.
+  bytes sealed_door = 8;
+}
+
+// What the recipient needs to reach the sender's home. It names the item it
+// came in, its sender and the server it is of, so that nobody else can send
+// it on as theirs and be told the door by whoever tries it.
+message HomeDoor {
+  string door = 1;
+  bytes sender = 2;
+  bytes item = 3;
+  string host = 4;
 }
 
 message FriendRequest {

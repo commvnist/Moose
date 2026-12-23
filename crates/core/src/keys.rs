@@ -127,6 +127,15 @@ impl PublicKey {
         self.0.to_vec()
     }
 
+    /// The X25519 key that seals to whoever holds this key: the same point,
+    /// as X25519 writes it. None for the few points of small order, whose
+    /// boxes anybody opens.
+    pub(crate) fn agreement_key(&self) -> Option<[u8; 32]> {
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&self.0)
+            .expect("PublicKey holds only valid points");
+        (!key.is_weak()).then(|| key.to_montgomery().to_bytes())
+    }
+
     /// Verifies `signed` for this key and purpose and returns its body.
     pub fn verify<'a>(&self, purpose: Purpose, signed: &'a Signed) -> Result<&'a [u8], KeyError> {
         let signature: [u8; 64] = signed
@@ -245,6 +254,11 @@ impl SigningKey {
 
     pub fn public(&self) -> PublicKey {
         PublicKey(self.0.verifying_key().to_bytes())
+    }
+
+    /// The secret half of [`PublicKey::agreement_key`].
+    pub(crate) fn agreement_secret(&self) -> x25519_dalek::StaticSecret {
+        x25519_dalek::StaticSecret::from(self.0.to_scalar_bytes())
     }
 
     /// Signs bytes as they are, with no context string: only for a protocol

@@ -58,6 +58,7 @@ pub fn requests() -> Seeds {
         kind: Some(pb::inbox_item::Kind::FriendRequest(pb::FriendRequest {
             dms_at_home: true,
         })),
+        sealed_door: vec![7; 160],
     };
     let packages = pb::PublishKeyPackages {
         packages: vec![vec![1; 40]],
