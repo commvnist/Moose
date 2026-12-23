@@ -9999,7 +9999,7 @@ test("a PIN asked for each time needs the system's key store too, can be set ane
 test("a device linked by another one keeps its key as it was until the account's password is entered on it, and a PIN set before goes along", async ({ browser }) => {
   test.setTimeout(300_000);
   const stores: StandInStore[] = [];
-  const home = await oneHome(browser, 99, "kl", async (context) => void stores.push(await withKeyStore(context)));
+  const home = await oneHome(browser, 99, "ky", async (context) => void stores.push(await withKeyStore(context)));
   const { page: laptop, origin, sql } = home;
   const { context, page } = await person(browser);
   try {

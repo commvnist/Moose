@@ -10114,7 +10114,7 @@ async function finishKeyChange(
     for (const i of listing!.items) {
       if (i.item === "index" || i.item.startsWith("wrap/") || holdsItem(i.item) || i.item in texts) continue;
       // The other devices are off the account, and theirs open nothing more.
-      if (i.item.startsWith(DEVICE_KEY)) {
+      if (i.item.startsWith(DEVICE_KEY) && deviceKeyIn(held(i.item))?.secret) {
         texts[i.item] = JSON.stringify({ v: 1, gone: true } satisfies DeviceKeyItem);
         continue;
       }
