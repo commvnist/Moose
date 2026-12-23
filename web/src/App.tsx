@@ -106,11 +106,12 @@ import type { FileRef } from "./log/opened";
 import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
+import { askToKeep, forgetHadAccount, hadAccount, noteAccount } from "./keep";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
-import { useKeyStoreSlow } from "./system";
+import { inApp, useKeyStoreSlow } from "./system";
 import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -216,6 +217,8 @@ export function App() {
   // The page was opened with an account here already: one made or signed in
   // to on an invite page joins with that invite itself.
   const [arrived, setArrived] = useState(false);
+  // No account is here, and the person didn't take it away.
+  const [lost, setLost] = useState(false);
   // Whether the account is one kept from before this server was set up anew,
   // which a setup or invite link waits to know (null until then), and
   // whether the person went on to the app with it all the same.
@@ -241,6 +244,7 @@ export function App() {
           return;
         }
         if (r.kept) seedSteps(r.kept);
+        setLost(!r.account && hadAccount());
         setAccount(r.account);
         setArrived(r.account);
         if (!r.account) {
@@ -255,6 +259,12 @@ export function App() {
       stopRemoved();
     };
   }, []);
+
+  useEffect(() => {
+    if (!account) return;
+    noteAccount();
+    void askToKeep(false);
+  }, [account]);
 
   useEffect(() => {
     if (!arrived || (here.page !== "claim" && here.page !== "invite")) return;
@@ -319,6 +329,21 @@ export function App() {
         <p className="muted">Loading…</p>
         {keyStoreSlow && <KeyStoreSlow />}
       </Centered>
+    );
+  }
+  if (!account && lost) {
+    return (
+      <Lost
+        onDone={() => {
+          setLost(false);
+          setArrived(true);
+          setAccount(true);
+        }}
+        onWithout={() => {
+          forgetHadAccount();
+          setLost(false);
+        }}
+      />
     );
   }
   if (here.page === "move") {
@@ -440,6 +465,25 @@ export function App() {
       )}
       <h2>Already have an account here?</h2>
       <SignIn second={signup === "open"} onDone={() => setAccount(true)} />
+    </Centered>
+  );
+}
+
+/// In place of the first page, where this device had an account and what the
+/// app stored is gone: what happened, and the ways back in.
+function Lost({ onDone, onWithout }: { onDone: () => void; onWithout: () => void }) {
+  return (
+    <Centered>
+      <Logo />
+      <h1>What {APP} stored on this device was deleted</h1>
+      <p className="muted">
+        You weren't signed out: {inApp ? "the system" : "the browser"} deleted it, as it can when the disk is nearly
+        full. Sign in to use your account here again. Messages that were only on this device can't be brought back.
+      </p>
+      <SignIn onDone={onDone} />
+      <button type="button" className="link" onClick={onWithout}>
+        Go on without that account
+      </button>
     </Centered>
   );
 }
