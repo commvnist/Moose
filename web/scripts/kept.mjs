@@ -43,7 +43,9 @@ const KEPT = {
   "web/src/worker.ts": ["server", "load", "id/", "profile/", "rotation/"]
     .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs.
-    .concat(`"moose-lock"`),
+    .concat(`"moose-lock"`, `"moose-key-store"`)
+    // In the account's vault, which every device of it reads.
+    .concat(`"device-key/"`),
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.

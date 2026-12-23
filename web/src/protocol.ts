@@ -1,8 +1,10 @@
 // Messages between the page and the worker that holds the keys. The page
-// never sees a secret other than a passkey's PRF output, which only the
-// page can obtain and which it hands straight to the worker.
+// never sees a secret other than a passkey's PRF output and what the
+// system's key store keeps for this device, which only the page can obtain
+// and which it hands straight to the worker.
 
 import type { Change } from "./changes";
+import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
 import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
 
@@ -47,15 +49,24 @@ export type Request =
   | { op: "init"; step?: string }
   /// Keeps where the person is, by that step.
   | { op: "remember"; step: string; place: Spot }
-  /// Opens a locked device with its PIN or passphrase, or its passkey's
+  /// Opens a locked device with its PIN or password, or its passkey's
   /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
   | { op: "unlock"; prf: string }
+  /// Asks the system's key store again; answers as `init` does.
+  | { op: "unlockAgain" }
+  /// Opens it with its account's name and password, by the secret the
+  /// account's vault keeps for it.
+  | { op: "unlockByAccount"; name: string; password: string }
+  /// The person sets no new PIN or password after that.
+  | { op: "unlockedAsIs" }
+  /// The system's key store's answer to the worker's call `id` (`Push`).
+  | { op: "systemAnswer"; id: number; answer: KeyStoreAnswer }
   | { op: "lockState" }
   /// Minutes without input after which a locked device locks again, or
   /// null for only when the app closes.
   | { op: "lockIdle"; idle: number | null }
-  /// Sets how this device unlocks: each of the PIN or passphrase and the
+  /// Sets how this device unlocks: each of the PIN or password and the
   /// passkey (its credential, the lock's salt and the PRF output for it,
   /// base64url) set anew, kept, or dropped (null); neither turns the lock
   /// off. `current` proves a way set now, when one is.
@@ -67,6 +78,30 @@ export type Request =
       /// Remote wipe on or off; left out, as it is.
       remote?: boolean;
     }
+  /// How the system's key store and this device stand. The system may ask the
+  /// person for a password first.
+  | { op: "systemState" }
+  /// Has the system's key store keep this device's key from its next start
+  /// on: `password` is the account's, or `current` proves the device's own
+  /// where the account has none.
+  | { op: "systemUse"; password: string }
+  | { op: "systemUse"; current: { pin: string } }
+  /// Changes how a device whose key the system's key store keeps opens: its
+  /// own PIN or password set anew, kept, or dropped (null), and whether it
+  /// is asked for each time the app opens. `current` proves it where it is
+  /// asked for now; `byAccount` stands for the account's password this run
+  /// was opened with.
+  | {
+      op: "systemSet";
+      current?: { pin: string } | { byAccount: true };
+      pin: { pin: string } | "keep" | null;
+      asks: boolean;
+      /// Remote wipe on or off; left out, as it is.
+      remote?: boolean;
+    }
+  /// Puts the device's key back beside its data, or under its PIN or
+  /// password alone where that is asked for each time.
+  | { op: "systemStop"; current?: { pin: string } }
   /// Checks the proof a lock change will carry, before a passkey is made
   /// for it, so a wrong one leaves no passkey behind.
   | { op: "lockCheck"; current: { pin: string } | { prf: string } }
@@ -1483,7 +1518,10 @@ export type Push =
   /// were changed on another device, and it kept nothing.
   | { type: "removed"; keysChanged: boolean }
   /// Another tab locked this device: reload into the unlock screen.
-  | { type: "reload" };
+  | { type: "reload" }
+  /// Asks the page to call the system's key store, and answer by
+  /// `systemAnswer`.
+  | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array };
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.
@@ -1530,7 +1568,17 @@ export interface LockedWays {
   remote?: string;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: string };
+  /// Signing in to the account does.
+  account?: true;
+  /// The system's key store had a part in opening it, and gave nothing.
+  store?: { kind: KeyStoreKind | null; error: KeyStoreError };
+  /// The system's key store keeps its key, or did when it was locked.
+  kept?: true;
 }
+
+/// How a device was opened with its account's password. `ask`: the PIN or
+/// password it asks for each time can be set anew now.
+export type OpenedByAccount = Opened & { ask: boolean };
 
 /// A passkey made to lock this device, with its PRF output.
 export interface LockPasskey {
@@ -1542,13 +1590,37 @@ export interface LockPasskey {
 /// What `lockState` answers.
 export interface LockState {
   pin: boolean;
+  /// That is a PIN, of digits only.
+  digits: boolean;
   passkey: { credentialId: string; salt: string } | null;
+  /// Something is asked for each time the app opens.
+  asks: boolean;
+  /// Signing in to the account opens this device too.
+  account: boolean;
   idle: number | null;
   /// Remote wipe is on.
   remote: boolean;
   /// Remote wipe can be turned on here: signed in on the home's own site.
   remoteOffered: boolean;
 }
+
+/// What `systemState` answers.
+export interface SystemState {
+  kind: KeyStoreKind | null;
+  state: KeyStoreState;
+}
+
+/// Whether the system's key store keeps this device's key:
+///   used        it does
+///   waits       from the next start of the app on
+///   none        there is none here
+///   failed      it, or the account's server, didn't do its part this time
+///   signedOut   not before the person signed in again
+///   recovery    not before they saved their recovery key
+///   password    not before they entered their account's password here
+///   own         not before they entered the device's own, as the account has none
+///   noPassword  not before they set one, as neither has any
+export type KeyStoreState = "used" | "waits" | "none" | "failed" | "signedOut" | "recovery" | "password" | "own" | "noPassword";
 
 export interface Envelope {
   id: number;

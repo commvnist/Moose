@@ -33,8 +33,8 @@ const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
   },
   {
     test: /a PIN changed while its proof wasn't kept|a device locked with a PIN opens only with it|a device's lock changes or turns off|a tab that missed a PIN change/,
-    seen: /^uncaught Error: crashed (while re-keying|after the lock changed)|^uncaught .*This device's lock changed in another tab/,
-    why: "the test crashes a write mid-lock, as a tab closed then would, and a second tab finds the lock changed",
+    seen: /^uncaught Error: crashed (while re-keying|after the lock changed)|^uncaught AbortError: Uncaught exception in event handler|^uncaught .*This device's lock changed in another tab/,
+    why: "the test crashes a write mid-lock, as a tab closed then would, which aborts its transaction, and a second tab finds the lock changed",
   },
 ];
 
@@ -66,7 +66,7 @@ function watchShown() {
 let seen: string[] = [];
 
 function watchPage(page: Page) {
-  page.on("pageerror", (error) => seen.push(`uncaught ${error.stack ?? String(error)}`));
+  page.on("pageerror", (error) => seen.push(`uncaught ${error.stack || `${error.name}: ${error.message}`}`));
   page.on("console", (message) => {
     const text = message.text();
     if (text.startsWith(SHOWN)) seen.push(`shown ${text.slice(SHOWN.length)}`);

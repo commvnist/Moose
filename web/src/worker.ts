@@ -116,8 +116,12 @@ import type {
   Spot,
   KeyChange,
   LockPasskey,
+  InitReply,
   LockState,
   LockedWays,
+  OpenedByAccount,
+  KeyStoreState,
+  SystemState,
   SignedIn,
   Deleted,
   PendingMessage,
@@ -165,7 +169,10 @@ import {
   WrongUnlock,
   changePushNames,
   edits,
+  sameBytes,
+  sha256,
   socialDefaults,
+  systemPinSecret,
   upgrade,
   type ConversationEntry,
   type FriendEntry,
@@ -173,8 +180,12 @@ import {
   type KeptMessage,
   type ListEntry,
   type MemberEntry,
+  type DeviceKey,
   type LockInfo,
   type NewWay,
+  type NextWays,
+  type PinWay,
+  type SystemSeal,
   type KeptUnsent,
   type Place,
   type Proof,
@@ -196,7 +207,8 @@ import { legible } from "./legible";
 import { matches, terms, words } from "./search";
 import { Views } from "./views";
 import { end, Saver, type Keep } from "./saver";
-import { passwordProblem } from "./password";
+import { MIN_PASSWORD, passwordProblem } from "./password";
+import { KEY_STORES_OFFERED, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, } from "./keyStore";
 import { noAnswer, refusalOf } from "./refusal";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
@@ -370,12 +382,11 @@ unsentChannel.onmessage = ({ data: key }: MessageEvent<string>) => {
 /// lock again.
 const IDLE_CHOICES = [5, 15, 60];
 
-/// The shortest PIN (digits only) and passphrase a lock takes.
+/// The shortest PIN (digits only) a lock takes.
 const PIN_DIGITS = 6;
-const PASSPHRASE_CHARS = 8;
 
-/// A PIN or passphrase as a lock reads it: canonically equivalent Unicode
-/// forms (NFC) are one passphrase, and spaces at either end don't count.
+/// A PIN or password as a lock reads it: canonically equivalent Unicode
+/// forms (NFC) are one password, and spaces at either end don't count.
 /// Locks already set depend on this form.
 function normalPin(pin: string): string {
   return pin.normalize("NFC").trim();
@@ -398,24 +409,30 @@ function lockBytes(text: string, what: string): Uint8Array<ArrayBuffer> {
 }
 
 /// The secret `given` proves, for the lock of `store`.
-function lockProof(store: Store, given: { pin: string } | { prf: string }): Proof {
+async function lockProof(store: Store, given: { pin: string } | { prf: string }): Promise<Proof> {
   if ("prf" in given) return { kind: "passkey", secret: lockBytes(given.prf, "answer") };
-  const way = store.way("pin");
-  if (!way) throw new Problem("This device has no PIN or passphrase. Use your passkey.");
-  return { kind: "pin", secret: pinSecret(given.pin, way) };
+  const way = store.typedWay();
+  if (!way) throw new Problem("This device has no PIN or password. Use your passkey.");
+  const typed = pinSecret(given.pin, way);
+  if (way.kind === "pin") return { kind: "pin", secret: typed };
+  const system = await systemSecret();
+  if (typeof system === "string") throw new Problem(keeperFailed(keeper, system));
+  return { kind: "system-pin", secret: await systemPinSecret(typed, system) };
 }
 
-/// A new PIN or passphrase way, refusing one too short.
-function newPinWay(given: string): NewWay {
+const isPin = (given: string) => /^[0-9]+$/.test(normalPin(given));
+
+/// A new PIN or password way, refusing one that is easy to guess. Those set
+/// before the rule for passwords still open their device.
+async function newPinWay(given: string): Promise<NewWay> {
   const pin = normalPin(given);
-  const digits = /^[0-9]+$/.test(pin);
-  if (digits ? pin.length < PIN_DIGITS : [...pin].length < PASSPHRASE_CHARS) {
-    throw new Problem(
-      digits
-        ? `Use at least ${PIN_DIGITS} digits.`
-        : `Use at least ${PASSPHRASE_CHARS} characters, or a PIN of at least ${PIN_DIGITS} digits.`,
-    );
+  const digits = isPin(pin);
+  if (digits && pin.length < PIN_DIGITS) throw new Problem(`Use at least ${PIN_DIGITS} digits.`);
+  if (!digits && [...pin].length < MIN_PASSWORD) {
+    throw new Problem(`Use at least ${MIN_PASSWORD} characters, or a PIN of at least ${PIN_DIGITS} digits.`);
   }
+  const problem = digits ? null : await passwordProblem(pin, saved ? ownNames(saved) : []);
+  if (problem) throw new Problem(problem);
   const [m, t, p] = lock_pin_cost();
   const way = { kind: "pin" as const, salt: crypto.getRandomValues(new Uint8Array(16)), m, t, p, digits };
   return { secret: pinSecret(pin, way), way };
@@ -498,7 +515,9 @@ function homeLock(): Remote {
 function lockFailure(error: unknown, proof: Proof | null): never {
   if (error instanceof WrongUnlock) {
     throw new Problem(
-      proof?.kind === "pin" && !/tries? left/.test(error.message) ? "That isn't your current PIN or passphrase." : error.message,
+      (proof?.kind === "pin" || proof?.kind === "system-pin") && !/tries? left/.test(error.message)
+        ? "That isn't your current PIN or password."
+        : error.message,
       "WRONG",
     );
   }
@@ -513,7 +532,524 @@ function lockedWays(info: LockInfo): LockedWays {
     ...(info.remote ? { remote: location.host } : {}),
     ...(info.pin ? { pin: info.pin } : {}),
     ...(info.passkey ? { passkey: { credentialId: info.passkey.credentialId, salt: b64(info.passkey.salt) } } : {}),
+    ...(info.account ? { account: true } : {}),
+    ...(info.kept ? { kept: true } : {}),
+    ...(systemWhy ? { store: { kind: keeper, error: systemWhy } } : {}),
   };
+}
+
+// -- The system's key store -----------------------------------------------------
+
+/// The calls the page makes for the worker (system.ts), until it answers.
+const systemAsked = new Map<number, (answer: KeyStoreAnswer) => void>();
+let systemCalls = 0;
+
+function askSystem(call: KeyStoreCall, bytes?: Uint8Array): Promise<KeyStoreAnswer> {
+  const id = systemCalls++;
+  return new Promise((resolve) => {
+    systemAsked.set(id, resolve);
+    postMessage({ type: "system", id, call, bytes } satisfies Push);
+  });
+}
+
+/// Why `answer` holds nothing of use. One this app doesn't know, a later
+/// app's, is as none yet.
+const systemError = ({ error }: KeyStoreAnswer): KeyStoreError =>
+  error === "refused" || error === "none" || error === "lost" ? error : "later";
+
+/// What keeps the key in this run of the app, as last told.
+let keeper: KeyStoreKind | null = null;
+
+/// The system's key store in this run of the app, or why there is none.
+async function systemHere(): Promise<{ kind: KeyStoreKind; run: string } | KeyStoreError> {
+  const { kind, run, error } = await askSystem("keyStore");
+  if (error !== undefined) return systemError({ error });
+  if (kind === "none") return "none";
+  if ((kind !== "windows" && kind !== "android" && kind !== "keyring") || !run) return "later";
+  keeper = kind;
+  return { kind, run };
+}
+
+/// Opens `blob`, which holds the secret whose hash is `hash`.
+async function openSealed(blob: Uint8Array, hash: Uint8Array): Promise<{ secret: Uint8Array<ArrayBuffer>; again: boolean } | KeyStoreError> {
+  const answer = await askSystem("openKey", blob);
+  if (!(answer.secret instanceof Uint8Array)) return systemError(answer);
+  const secret = new Uint8Array(answer.secret);
+  if (!sameBytes(await sha256(secret), hash)) return "lost";
+  return { secret, again: answer.again === true };
+}
+
+/// A new secret sealed by the system's key store, seen to open.
+async function sealNew(): Promise<{ secret: Uint8Array<ArrayBuffer>; system: SystemSeal } | KeyStoreError> {
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const answer = await askSystem("sealKey", secret);
+  if (!(answer.blob instanceof Uint8Array)) return systemError(answer);
+  const system = { blob: new Uint8Array(answer.blob), hash: await sha256(secret) };
+  const opened = await openSealed(system.blob, system.hash);
+  if (typeof opened === "string") return opened === "lost" ? "later" : opened;
+  return { secret, system };
+}
+
+/// The secret the system's key store keeps for this device, or why it gives
+/// none. What it asks to have sealed anew is, beside the one there, whose
+/// place it takes once it opened in another run of the app: that it opens
+/// in the run that sealed it shows little.
+async function systemSecret(): Promise<Uint8Array<ArrayBuffer> | KeyStoreError> {
+  const at = globalStore();
+  const seal = at.system();
+  if (!seal) return "none";
+  const here = await systemHere();
+  if (typeof here === "string") return here;
+  const change = (to: (now: SystemSeal) => SystemSeal) =>
+    at
+      .changeSystem((now) => (sameBytes(now.hash, seal.hash) ? to(now) : now))
+      .catch((error: unknown) => console.warn("moose: what the system's key store sealed anew wasn't kept:", error));
+  const next = seal.next?.run === here.run ? null : seal.next;
+  if (next) {
+    const opened = await openSealed(next.blob, seal.hash);
+    if (typeof opened !== "string") {
+      await change(({ hash }) => ({ blob: next.blob, hash }));
+      return opened.secret;
+    }
+    if (opened === "lost") await change(({ blob, hash }) => ({ blob, hash }));
+  }
+  const opened = await openSealed(seal.blob, seal.hash);
+  if (typeof opened === "string") return opened;
+  if (opened.again && !seal.next) {
+    const { blob } = await askSystem("sealKey", opened.secret);
+    if (blob instanceof Uint8Array) await change((now) => ({ ...now, next: { blob: new Uint8Array(blob), run: here.run } }));
+  }
+  return opened.secret;
+}
+
+/// The proof that the person who opened this device with its account's
+/// password may give it a new PIN or password, until they did or didn't.
+let accountProof: Proof | null = null;
+
+/// Once another way opened this device, whose key the system's key store
+/// lost: has it keep a new secret in place of that one. The other ways stay.
+async function mendSystem(proof: Proof, why: KeyStoreError | null) {
+  const at = globalStore();
+  if (why !== "lost" || !at.way("system")) return;
+  const made = await sealNew();
+  if (typeof made === "string") return;
+  const next: NextWays = {
+    system: { secret: made.secret, way: { kind: "system" } },
+    pin: at.way("pin") ? "keep" : null,
+    account: at.way("account") ? "keep" : null,
+  };
+  await at.relock(proof, next, KEEP_HISTORY, null, null, made.system);
+}
+
+/// Why the system's key store didn't open this device at its start.
+let systemWhy: KeyStoreError | null = null;
+
+/// Opens the account this device keeps, or says how it opens.
+async function openOrLocked(): Promise<InitReply> {
+  const at = globalStore();
+  const locked = at.locked();
+  // Another tab may set a lock meanwhile.
+  if (!locked) return openAccount(stepAsked).catch(staleThrows);
+  systemWhy = null;
+  if (at.way("system") || at.way("system-pin")) {
+    const secret = await systemSecret();
+    if (typeof secret === "string") systemWhy = secret;
+    else if (at.way("system")) {
+      const opened = await at.unlock({ kind: "system", secret }, KEEP_HISTORY, null).catch((error: unknown) => {
+        if (error instanceof WrongUnlock) return null;
+        throw error;
+      });
+      if (opened) {
+        if (opened.rekeyed) lockChannel.postMessage("locked");
+        return openAccount(stepAsked).catch(staleThrows);
+      }
+      systemWhy = "lost";
+    }
+  }
+  return { locked: lockedWays(locked) };
+}
+
+/// Opens this device with `proof`.
+async function unlockWith(proof: Proof) {
+  const at = globalStore();
+  try {
+    const opened = await at.unlock(proof, KEEP_HISTORY, homeLock());
+    if (opened.rekeyed) lockChannel.postMessage("locked");
+    await mendSystem(proof, systemWhy).catch((error: unknown) => console.warn("moose: the system's key store keeps no new key:", error));
+    return opened;
+  } catch (error) {
+    if (error instanceof WrongUnlock) throw new Problem(error.message, "WRONG");
+    if (error instanceof LockGone) throw new Problem(error.message, "GONE");
+    throw error;
+  }
+}
+
+/// Opens this device by its account: signs in without naming a device, so
+/// that none is added, for the secret the vault keeps for this one.
+async function unlockByAccount(asTyped: string, password: string): Promise<OpenedByAccount> {
+  const at = globalStore();
+  const way = at.way("account");
+  if (!at.locked() || !way) throw new Problem("This device isn't locked.");
+  const name = nameHere(asTyped);
+  const { session, exportKey } = await signInByPassword(name, password);
+  let secret: Uint8Array<ArrayBuffer>;
+  let signedInAt: number | null;
+  try {
+    const items = await vaultItems(session.token);
+    secret = deviceSecretIn(items, way.item, exportKey);
+    signedInAt = await startOf(session.token);
+  } finally {
+    void signOut(session.token);
+  }
+  const proof: Proof = { kind: "account", secret };
+  await unlockWith(proof);
+  ownSignIn = signedInAt;
+  const ask = at.asksProof();
+  accountProof = ask ? proof : null;
+  return { ...(await openAccount(stepAsked).catch(staleThrows)), ask };
+}
+
+/// The secret of this device's vault item `item`, among the `items` of the
+/// account whose password gave `exportKey`.
+function deviceSecretIn(items: VaultItem[], item: string, exportKey: string): Uint8Array<ArrayBuffer> {
+  const wrapped = items.find((i) => i.item === "wrap/password");
+  if (!wrapped) throw new Problem("Your server didn't give what your password opens. Try again in a moment.");
+  const vaultKey = unwrap_for_password(wrapped.ciphertext, exportKey);
+  const held = (name: string) => {
+    const found = items.find((i) => i.item === name);
+    if (!found) return null;
+    try {
+      return new TextDecoder().decode(vault_open(vaultKey, name, found.ciphertext));
+    } catch {
+      return null;
+    }
+  };
+  const key = deviceKeyIn(held(item));
+  if (key?.secret) return key.secret;
+  // The index names what the server left out.
+  if (!key && indexOf(held("index") ?? "")?.items[item]) {
+    throw new Problem("Your server didn't give what opens this device, though your account has it. Try again later, or use another way to open it.");
+  }
+  throw new Problem("That account doesn't open this device.", "WRONG");
+}
+
+/// When the session `token` began, by the home's clock; null where it
+/// doesn't say.
+async function startOf(token: string): Promise<number | null> {
+  try {
+    const response = await authed(token, "GET", "/v1/account/sessions");
+    const { sessions } = (await response.json()) as { sessions: { current: boolean; created: number }[] };
+    return sessions.find((s) => s.current)?.created ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/// When this device signed in to be opened by its account, by the home's
+/// clock: the person isn't told of that sign-in here.
+let ownSignIn: number | null = null;
+
+// Vault items `device-key/<32 hex>`: each device's own holds the secret of its
+// `account` way, for a sign-in to open it where nothing else does. One no
+// longer needed is emptied, never deleted, so that one missing always means
+// that the home left it out, and is used again.
+
+const DEVICE_KEY = "device-key/";
+
+interface DeviceKeyItem {
+  v: 1;
+  device?: string;
+  secret?: string;
+  gone?: true;
+}
+
+/// What `text`, such an item's, holds; null where it is none.
+function deviceKeyIn(text: string | null): { device: string; secret: Uint8Array<ArrayBuffer> | null } | null {
+  try {
+    const { device, secret, gone } = JSON.parse(text!) as Partial<DeviceKeyItem>;
+    const bytes = !gone && secret ? new Uint8Array(unb64(secret)) : null;
+    return { device: device ?? "", secret: bytes?.length === 32 ? bytes : null };
+  } catch {
+    return null;
+  }
+}
+
+/// The secret in the vault that opens this device, once it is known here.
+let ownKey: DeviceKey | null = null;
+
+const thisDevice = () => public_key_of(keysOf(saved!).deviceSeed);
+const deviceKeyItem = (secret: Uint8Array): DeviceKeyItem => ({ v: 1, device: thisDevice(), secret: b64(secret) });
+
+/// Notes `key` as this device's own, which it puts back where the vault has
+/// an older one or none.
+function noteOwnKey(key: DeviceKey | null) {
+  if (ownKey) vault.hold(ownKey.item, null);
+  ownKey = key;
+  if (key) vault.hold(key.item, () => ({ ...deviceKeyItem(key.secret) }));
+}
+
+/// The one job at a time that changes how this device's key is kept, also of
+/// this app's other tabs.
+function keeping<T>(job: () => Promise<T>): Promise<T> {
+  return navigator.locks.request("moose-key-store", job) as Promise<T>;
+}
+
+/// Whether the system's key store may be given this device's key to keep, or
+/// what stands in the way, but for the store itself.
+function keepable(): KeyStoreState | null {
+  const at = globalStore();
+  if (!saved?.token || !saved.vaultKey || saved.keyChange || keysUnsettled || accountLost) return "signedOut";
+  if (saved.home !== location.host || movedTo() || at.passkeyWay()) return "none";
+  if (unsavedRecovery()) return "recovery";
+  const own = at.way("pin");
+  if (passwordKnown === false && !(own && !own.digits)) return "noPassword";
+  if (!saved.keyStore) return passwordKnown === false ? "own" : "password";
+  return null;
+}
+
+/// Whether the account has a password, by its vault as last read; null
+/// before that.
+let passwordKnown: boolean | null = null;
+/// The last try to have the system's key store keep the key failed.
+let keepFailed = false;
+
+/// Has the system's key store keep this device's key. Nothing does yet.
+async function keepBySystem(): Promise<void> {}
+
+/// The text of `item` in `listing`; null where it isn't there or doesn't open.
+function vaultText(listing: Listing, item: string): string | null {
+  const found = listing.items.find((i) => i.item === item);
+  try {
+    return found ? new TextDecoder().decode(vault_open(saved!.vaultKey!, item, found.ciphertext)) : null;
+  } catch {
+    return null;
+  }
+}
+
+/// Sees that the vault still holds this device's secret, for this device, and
+/// empties the items of devices that are off the account, and those this one
+/// made and doesn't use.
+async function tendDeviceKeys() {
+  const at = globalStore();
+  if (!saved?.token || !saved.vaultKey || saved.home !== location.host || keysUnsettled || saved.keyChange || movedTo()) return;
+  // Read before the account's devices are: one added meanwhile, whose item
+  // this holds, is on them then.
+  const listing = await vault.list();
+  const newest = listing && (await homeDocument(homeName(saved)));
+  if (!newest || !saved) return;
+  const known = info(keysOf(saved).document).version;
+  if (info(newest).version < known) return;
+  const me = thisDevice();
+  const devices = info(newest).devices.map((d) => d.device);
+  if (!devices.includes(me)) return;
+  const way = at.way("account");
+  if (way && ownKey?.item !== way.item) {
+    // Closed before this device kept its own copy.
+    const secret = deviceKeyIn(vaultText(listing, way.item))?.secret;
+    if (secret && (await at.check({ kind: "account", secret }, homeLock()).then(() => true, () => false))) {
+      await at.keepDeviceKey({ item: way.item, secret });
+      noteOwnKey({ item: way.item, secret });
+    }
+  }
+  const own = ownKey;
+  if (way && own) {
+    const there = deviceKeyIn(vaultText(listing, own.item));
+    if (there?.device !== me || !there.secret || !sameBytes(there.secret, own.secret)) {
+      await vault.change(own.item, () => ({ ...deviceKeyItem(own.secret) }));
+    }
+  }
+  const trial = await at.trial();
+  for (const { item } of listing.items) {
+    if (!item.startsWith(DEVICE_KEY) || item === way?.item || item === trial?.account?.item) continue;
+    const key = deviceKeyIn(vaultText(listing, item));
+    if (!key?.secret || (key.device !== me && devices.includes(key.device))) continue;
+    await vault.change(item, (held) => (held && !held.gone && held.device === key.device ? { v: 1, gone: true } : null));
+  }
+  if (saved?.keyToEmpty && deviceKeyIn(vaultText((await vault.list()) ?? listing, saved.keyToEmpty))?.secret === null) {
+    delete saved.keyToEmpty;
+    await persist();
+  }
+}
+
+/// What this device does about its key each time it starts, and whenever
+/// something that stood in the way of it may be gone.
+function tendKey(): Promise<void> {
+  return keeping(async () => {
+    await keepBySystem();
+    const at = globalStore();
+    if (at.isKept() || saved?.keyToEmpty || (await at.trial())) await tendDeviceKeys();
+  }).catch((error: unknown) => {
+    if (error instanceof StaleKey) stale();
+    else console.warn("moose: how this device's key is kept wasn't seen to; the next start tries again:", error);
+  });
+}
+
+/// How the system's key store and this device stand, for the settings.
+async function systemState(): Promise<SystemState> {
+  const at = globalStore();
+  if (at.isKept()) return { kind: keeper, state: "used" };
+  const here = await systemHere();
+  if (here === "none" || (typeof here !== "string" && !KEY_STORES_OFFERED.includes(here.kind))) return { kind: null, state: "none" };
+  if (typeof here === "string") return { kind: keeper, state: "failed" };
+  const { kind } = here;
+  if (await at.trial()) return { kind, state: "waits" };
+  if (passwordKnown === null && saved?.token) await vault.list().catch(() => null);
+  return { kind, state: keepable() ?? (keepFailed ? "failed" : "waits") };
+}
+
+/// Throws unless `password` is the account's, by the home's own answer to it,
+/// which only that opens, and by the vault key it unwraps.
+async function provePassword(password: string) {
+  if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device first.");
+  const wrong = "That isn't your account password.";
+  const login = new PasswordLogin(password);
+  try {
+    const started = await api<{ response: string }>("/v1/account/password/login/start", { name: homeName(saved), request: login.request });
+    let exportKey: string;
+    try {
+      exportKey = (JSON.parse(login.finish(password, started.response)) as { exportKey: string }).exportKey;
+    } catch {
+      throw new Problem(wrong, "WRONG");
+    }
+    const wrapped = (await vaultItems(saved.token)).find((i) => i.item === "wrap/password");
+    let vaultKey = "";
+    try {
+      vaultKey = unwrap_for_password(wrapped?.ciphertext ?? "", exportKey);
+    } catch {
+      // As another one.
+    }
+    if (vaultKey !== saved.vaultKey) throw new Problem("Your server didn't give what your password opens. Try again in a moment.");
+  } finally {
+    login.free();
+  }
+}
+
+/// Starts to have the system's key store keep this device's key, for someone
+/// who asked for it.
+async function useSystem(given: { password: string } | { current: { pin: string } }) {
+  if (unsavedRecovery()) throw new Problem("Save your recovery key first.");
+  if ("password" in given) await provePassword(given.password);
+  else {
+    const proof = await lockProof(globalStore(), given.current);
+    await globalStore()
+      .check(proof, homeLock())
+      .catch((error: unknown) => lockFailure(error, proof));
+  }
+  if (!saved) return;
+  saved.keyStore = true;
+  await persist();
+  await keepBySystem();
+  if (!globalStore().isKept() && !(await globalStore().trial())) {
+    throw new Problem("That didn't work this time. The app tries again the next time it opens.");
+  }
+}
+
+/// Sets, changes or turns off the lock of a device that keeps its own key.
+async function setLock(request: Extract<Request, { op: "lockSet" }>) {
+  if (!store || !saved) throw new Problem("Make an account first.");
+  if (store.isKept()) throw new Problem("This device's lock changed. Try again.");
+  if (store.asksProof() && !request.current) throw new Problem("Enter your current PIN or use your passkey.");
+  const proof = request.current ? await lockProof(store, request.current) : null;
+  if ((request.pin === "keep" && !store.hasPin()) || (request.passkey === "keep" && !store.passkeyWay())) {
+    throw new Problem("This device's lock changed. Try again.");
+  }
+  const pin = request.pin && request.pin !== "keep" ? await newPinWay(request.pin.pin) : request.pin;
+  const passkey = request.passkey && request.passkey !== "keep" ? newPasskeyWay(request.passkey) : request.passkey;
+  const firstLock = !store.isLockSet();
+  // Remote wipe stays as it is unless asked, and goes with the lock.
+  const remote = (request.remote ?? store.isRemote()) && !!(pin || passkey);
+  try {
+    await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
+  } catch (error) {
+    lockFailure(error, proof);
+  }
+  wakeAll();
+  // Other tabs reload, so none keeps offering what this one changed.
+  lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
+}
+
+/// The proof for a change of a kept device's lock: what is asked for each
+/// time, or else the secrets this open device keeps itself.
+async function keptProof(current: { pin: string } | { byAccount: true } | undefined): Promise<Proof> {
+  const at = globalStore();
+  if (at.asksProof()) {
+    if (current && "pin" in current) return lockProof(at, current);
+    if (current && accountProof) return accountProof;
+    throw new Problem("Enter your current PIN or password.");
+  }
+  if (at.way("account") && ownKey) return { kind: "account", secret: ownKey.secret };
+  const secret = await systemSecret();
+  if (typeof secret === "string") throw new Problem(keeperFailed(keeper, secret));
+  return { kind: "system", secret };
+}
+
+/// Changes how a device whose key the system's key store keeps opens.
+async function setKept({ current, pin, asks, remote: wanted }: Extract<Request, { op: "systemSet" }>) {
+  const at = globalStore();
+  if (!at.isKept()) throw new Problem("This device's lock changed. Try again.");
+  const typed = at.typedWay();
+  if (pin === "keep" && !typed) throw new Problem("Choose a PIN or a password first.");
+  const set = pin && pin !== "keep" ? await newPinWay(pin.pin) : null;
+  const digits = set ? isPin(pin && pin !== "keep" ? pin.pin : "") : typed?.kind === "system-pin" || !!(typed as PinWay | null)?.digits;
+  const account = at.way("account") ? "keep" : null;
+  if (asks && !set && pin !== "keep") throw new Problem("Choose a PIN or a password first.");
+  if (!asks && set && digits) throw new Problem(`A PIN has to be asked for each time the app opens. Use a password of at least ${MIN_PASSWORD} characters here.`);
+  // Never by the system's key store alone.
+  if (!account && (digits || (!set && pin !== "keep"))) {
+    throw new Problem("Use a password instead: your account can't open this device, so nothing else would if its key storage were lost.");
+  }
+  const proof = await keptProof(current);
+  const next: NextWays = { account };
+  let seal: SystemSeal | undefined;
+  if (asks ? digits && set : !at.way("system")) {
+    let secret = await systemSecret();
+    if (secret === "lost") {
+      const made = await sealNew();
+      if (typeof made !== "string") ({ secret, system: seal } = made);
+    }
+    if (typeof secret === "string") throw new Problem(keeperFailed(keeper, secret));
+    if (!asks) next.system = { secret, way: { kind: "system" } };
+    else {
+      const { salt, m, t, p } = set!.way as PinWay;
+      next["system-pin"] = { secret: await systemPinSecret(set!.secret, secret), way: { kind: "system-pin", salt, m, t, p } };
+    }
+  } else if (!asks) next.system = "keep";
+  if (set && !digits) next.pin = set;
+  else if (!set && typed && pin === "keep" && (asks || typed.kind === "pin")) next[typed.kind] = "keep";
+  const remote = asks && (wanted ?? at.isRemote());
+  await at
+    .relock(proof, next, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock(), seal)
+    .catch((error: unknown) => lockFailure(error, proof));
+  accountProof = null;
+  wakeAll();
+  lockChannel.postMessage("changed");
+}
+
+/// Goes on without the system's key store, as apps up to 0.9.2 need it. What
+/// is asked for each time stays asked for.
+async function stopSystem(current: { pin: string } | undefined) {
+  const at = globalStore();
+  if (!at.isKept()) throw new Problem("This device's lock changed. Try again.");
+  const proof = await keptProof(current);
+  const next: NextWays = {};
+  const typed = at.asksProof() ? at.typedWay() : null;
+  if (typed?.kind === "pin") next.pin = "keep";
+  else if (typed) {
+    const { salt, m, t, p } = typed;
+    next.pin = { secret: pinSecret(current!.pin, typed), way: { kind: "pin", salt, m, t, p, digits: true } };
+  }
+  await at
+    .relock(proof, next, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock(), null)
+    .catch((error: unknown) => lockFailure(error, proof));
+  if (saved) {
+    delete saved.keyStore;
+    if (ownKey) saved.keyToEmpty = ownKey.item;
+  }
+  noteOwnKey(null);
+  await persist();
+  wakeAll();
+  lockChannel.postMessage("changed");
+  void tendKey();
 }
 
 function emptyScreen(host: string): Screen {
@@ -7974,7 +8510,7 @@ async function syncOnce() {
     const listed = await authed(token, "GET", "/v1/account/vault");
     if (listed.status === 401) return null;
     if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
-    return ((await listed.json()) as { items: VaultItem[] }).items;
+    return noteVault(((await listed.json()) as { items: VaultItem[] }).items);
   });
   if (saved?.token !== token) return;
   if (!listing) {
@@ -7993,6 +8529,12 @@ async function syncOnce() {
 }
 
 type VaultList = "servers" | "friends" | "conversations" | "verified" | "blocked" | "places" | "members";
+
+/// `items`, the account's vault as its home gave it just now.
+function noteVault(items: VaultItem[]): VaultItem[] {
+  passwordKnown = items.some((i) => i.item === "wrap/password");
+  return items;
+}
 
 /// In the order a reading takes them: the keys communities open with, then
 /// the conversations, as one another device took off the list is deleted
@@ -8018,7 +8560,7 @@ const vault = new VaultSync<VaultList>({
   names: [...VAULT_LISTS, "servers"],
   async read() {
     const listed = await account("GET", "/v1/account/vault");
-    return listed.ok ? ((await listed.json()) as { items: VaultItem[] }).items : null;
+    return listed.ok ? noteVault(((await listed.json()) as { items: VaultItem[] }).items) : null;
   },
   async save(item, text, over) {
     const ciphertext = vault_seal(saved!.vaultKey!, item, new TextEncoder().encode(text));
@@ -9279,6 +9821,12 @@ async function readNotices() {
     const response = await account("GET", "/v1/account/notices");
     if (!response.ok) return;
     accountNotices = ((await response.json()) as { notices: AccountNotice[] }).notices;
+    // The first of that second, should there be more: the others are told.
+    const own = accountNotices.filter((n) => n.kind === "sign-in" && !n.device_key && n.at === ownSignIn).at(-1);
+    if (own) {
+      ownSignIn = null;
+      void noticesSeen([own.id]).catch((error: unknown) => console.warn("moose: this device's own sign-in is told of here:", error));
+    }
     push();
   } catch (error) {
     console.warn("moose: the account's notices weren't read:", error);
@@ -9452,6 +10000,8 @@ async function finishKeyChange(
     if (profile || s.profileKey) {
       texts.profile = JSON.stringify({ ...(profile ? (JSON.parse(profile) as object) : {}), ...(s.profileKey ? { key: s.profileKey } : {}) });
     }
+    // Under this device's new key: its old one is off the account.
+    if (ownKey) texts[ownKey.item] = JSON.stringify({ ...deviceKeyItem(ownKey.secret), device: public_key_of(keys.deviceSeed) });
     // What this app doesn't know goes along as it is, and the old ways in go.
     const sealed: { item: string; ciphertext: string }[] = [];
     const carried: Record<string, number> = {};
@@ -10016,15 +10566,39 @@ async function signingIn(): Promise<{ deviceKey: string; pending: PendingDevice 
   return { deviceKey: pending.deviceKey, pending };
 }
 
+/// Signs in to the account `name` here by its password, for the device `of`
+/// gives, asked once the password is known to be right, or for none.
+async function signInByPassword(name: string, password: string, of?: () => ReturnType<typeof signingIn>) {
+  const login = new PasswordLogin(password);
+  try {
+    const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", { name, request: login.request });
+    let finished: { finalization: string; exportKey: string };
+    try {
+      finished = JSON.parse(login.finish(password, started.response)) as typeof finished;
+    } catch {
+      throw new Problem("That name and password don't match an account here.");
+    }
+    const device = await of?.();
+    const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
+      ceremony: started.ceremony,
+      finalization: finished.finalization,
+      ...(device ? { device_key: device.deviceKey } : {}),
+    });
+    return { session, exportKey: finished.exportKey, device };
+  } finally {
+    login.free();
+  }
+}
+
 /// Ends a sign-in for `device`, once its session and vault key are at hand.
 async function signedInBy(
   session: { token: string; name: string },
   device: { pending: PendingDevice | null },
   vaultKey: string,
   items: VaultItem[],
-  inviteCode?: string,
+  how: SignInWays,
 ) {
-  if (device.pending) return signInWith(session, device.pending, vaultKey, items, { inviteCode });
+  if (device.pending) return signInWith(session, device.pending, vaultKey, items, how);
   const here = await accountHere(session.name);
   if (!saved || !here) {
     signOut(session.token);
@@ -10253,7 +10827,7 @@ async function signInRecovery(name: string, recovery: string, password: string, 
     await setPassword(session.token, vaultKey, password, (upload) => ({
       recovery: recovery_order(recovery, location.hostname, "password", upload, session.token),
     }));
-    await signedInBy(session, device, vaultKey, items, inviteCode);
+    await signedInBy(session, device, vaultKey, items, { inviteCode });
   } catch (e) {
     if (!(e instanceof Problem && e.code === LISTS_OLDER)) void signOut(session.token);
     throw e;
@@ -10274,6 +10848,7 @@ const LISTS_OLDER = "LISTS_OLDER";
 /// Whether this device has its own copy of the vault's `item`.
 function holdsItem(item: string): boolean {
   if (item === "profile") return !!saved?.profileKey;
+  if (item === ownKey?.item) return true;
   return item === "identity" || isVaultList(item);
 }
 
@@ -11304,6 +11879,7 @@ async function finishAccount(state: Saved, session: { token: string }) {
   await persist();
   void proveSession();
   void lockToRecovery();
+  void tendKey();
   active = state.home;
   openHome();
   for (const key of Object.keys(state.servers)) {
@@ -11416,6 +11992,14 @@ async function openAccount(step?: string): Promise<Opened> {
   saver.found(await store.loadQueued());
   saved = upgrade(raw, location.host);
   saved.recovery = unsavedRecovery();
+  noteOwnKey(
+    store.way("account")
+      ? await store.deviceKey().catch((error: unknown) => {
+          console.warn("moose: this device's copy of its secret in the vault didn't open:", error);
+          return null;
+        })
+      : null,
+  );
   // Shares a lock change left at the home go once it is reached.
   if (store.isRemote() || store.hasStale()) {
     void store
@@ -11472,6 +12056,7 @@ function atWork() {
   // The server list at once, as it says when it can't be saved.
   void syncList();
   void readVault();
+  void tendKey();
   void flushOutbox();
   void signedInAtHome()
     .then(lookForRemoval)
@@ -11525,7 +12110,7 @@ function reading(request: { conversation?: string; channel: number }): Reading |
 
 /// Requests that begin without the engine and wait for it where they need
 /// it: what a first visit shows doesn't wait for a megabyte to arrive.
-const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen"]);
+const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen", "systemAnswer"]);
 
 /// The shown community's invites, each with its link where this device made
 /// it. Links that no longer work are forgotten.
@@ -11641,25 +12226,24 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "init": {
       store = await Store.open();
-      const locked = store.locked();
       stepAsked = request.step;
-      if (locked) return { locked: lockedWays(locked) };
-      // Another tab may set a lock meanwhile.
-      return openAccount(stepAsked).catch(staleThrows);
+      return openOrLocked();
     }
+    case "systemAnswer":
+      systemAsked.get(request.id)?.(request.answer);
+      systemAsked.delete(request.id);
+      return null;
+    case "unlockAgain":
+      if (!store?.locked()) throw new Problem("This device isn't locked.");
+      return openOrLocked();
+    case "unlockByAccount":
+      return unlockByAccount(request.name, request.password);
+    case "unlockedAsIs":
+      accountProof = null;
+      return null;
     case "unlock": {
       if (!store || !store.locked()) throw new Problem("This device isn't locked.");
-      let failures = 0;
-      let total = 0;
-      try {
-        const opened = await store.unlock(lockProof(store, request), KEEP_HISTORY, homeLock());
-        if (opened.rekeyed) lockChannel.postMessage("locked");
-        ({ failures, total } = opened);
-      } catch (error) {
-        if (error instanceof WrongUnlock) throw new Problem(error.message, "WRONG");
-        if (error instanceof LockGone) throw new Problem(error.message, "GONE");
-        throw error;
-      }
+      const { failures, total } = await unlockWith(await lockProof(store, request));
       return { ...(await openAccount(stepAsked).catch(staleThrows)), wrongTries: failures, totalTries: total };
     }
     case "remember":
@@ -11668,44 +12252,40 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "lockState": {
       const passkey = store?.passkeyWay();
+      const typed = store?.typedWay();
       return {
         pin: !!store?.hasPin(),
+        digits: typed?.kind === "system-pin" || !!typed?.digits,
         passkey: passkey ? { credentialId: passkey.credentialId, salt: b64(passkey.salt) } : null,
+        asks: !!store?.asksProof(),
+        account: !!store?.way("account") && saved?.home === location.host && !movedTo(),
         idle: store?.idle() ?? null,
         remote: !!store?.isRemote(),
         remoteOffered: !!saved?.token && saved.home === location.host,
       } satisfies LockState;
     }
+    case "systemState":
+      return systemState();
+    case "systemUse":
+      await keeping(() => useSystem(request));
+      return null;
+    case "systemSet":
+      await keeping(() => setKept(request));
+      return null;
+    case "systemStop":
+      await keeping(() => stopSystem(request.current));
+      return null;
     case "lockIdle":
       if (request.idle !== null && !IDLE_CHOICES.includes(request.idle)) throw new Problem("That isn't one of the choices.");
       await store?.setIdle(request.idle).catch(staleThrows);
       lockChannel.postMessage("changed");
       return null;
-    case "lockSet": {
-      if (!store || !saved) throw new Problem("Make an account first.");
-      if (store.asksProof() && !request.current) throw new Problem("Enter your current PIN or use your passkey.");
-      const proof = request.current ? lockProof(store, request.current) : null;
-      if ((request.pin === "keep" && !store.hasPin()) || (request.passkey === "keep" && !store.passkeyWay())) {
-        throw new Problem("This device's lock changed. Try again.");
-      }
-      const pin = request.pin && request.pin !== "keep" ? newPinWay(request.pin.pin) : request.pin;
-      const passkey = request.passkey && request.passkey !== "keep" ? newPasskeyWay(request.passkey) : request.passkey;
-      const firstLock = !store.isLockSet();
-      // Remote wipe stays as it is unless asked, and goes with the lock.
-      const remote = (request.remote ?? store.isRemote()) && !!(pin || passkey);
-      try {
-        await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
-      } catch (error) {
-        lockFailure(error, proof);
-      }
-      wakeAll();
-      // Other tabs reload, so none keeps offering what this one changed.
-      lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
+    case "lockSet":
+      await keeping(() => setLock(request));
       return null;
-    }
     case "lockCheck": {
       if (!store) throw new Problem("Make an account first.");
-      const proof = lockProof(store, request.current);
+      const proof = await lockProof(store, request.current);
       try {
         await store.check(proof, homeLock());
       } catch (error) {
@@ -12640,7 +13220,7 @@ async function serve(request: Request): Promise<unknown> {
           "NO_PRF",
         );
       }
-      await signedInBy(session, device, vaultKey, items, request.inviteCode);
+      await signedInBy(session, device, vaultKey, items, { inviteCode: request.inviteCode });
       return null;
     }
     case "signUpAgain":
@@ -12650,36 +13230,18 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "signInPassword": {
       const name = nameHere(request.name);
-      const login = new PasswordLogin(request.password);
-      try {
-        const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
-          name,
-          request: login.request,
-        });
-        let finished: { finalization: string; exportKey: string };
-        try {
-          finished = JSON.parse(login.finish(request.password, started.response)) as typeof finished;
-        } catch {
-          throw new Problem("That name and password don't match an account here.");
-        }
+      const { session, exportKey, device } = await signInByPassword(name, request.password, async () => {
         await dropPendingUnlessFor(name);
-        const device = await signingIn();
-        const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
-          ceremony: started.ceremony,
-          finalization: finished.finalization,
-          device_key: device.deviceKey,
-        });
-        const items = await vaultItems(session.token);
-        const wrapped = items.find((i) => i.item === "wrap/password");
-        if (!wrapped) {
-          void signOut(session.token);
-          throw new Problem("This account has no password set. Sign in with its passkey.");
-        }
-        const vaultKey = unwrap_for_password(wrapped.ciphertext, finished.exportKey);
-        await signedInBy(session, device, vaultKey, items, request.inviteCode);
-      } finally {
-        login.free();
+        return signingIn();
+      });
+      const items = await vaultItems(session.token);
+      const wrapped = items.find((i) => i.item === "wrap/password");
+      if (!wrapped) {
+        void signOut(session.token);
+        throw new Problem("This account has no password set. Sign in with its passkey.");
       }
+      const vaultKey = unwrap_for_password(wrapped.ciphertext, exportKey);
+      await signedInBy(session, device!, vaultKey, items, { inviteCode: request.inviteCode });
       return null;
     }
     case "signInGoOn":
@@ -12875,6 +13437,7 @@ async function serve(request: Request): Promise<unknown> {
       if (saved) {
         saved.recovery = null;
         await persist();
+        void tendKey();
       }
       push();
       return null;

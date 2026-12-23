@@ -639,7 +639,7 @@ test("an account forgotten leaves none of the messages waiting beside it", async
 const WRONG: Record<string, string> = {
   system: "The system's key store doesn't open this device.",
   "system-pin": "That PIN isn't right.",
-  pin: "That passphrase isn't right.",
+  pin: "That password isn't right.",
   account: "That account doesn't open this device.",
 };
 

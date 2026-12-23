@@ -6620,8 +6620,8 @@ async function core(): Promise<Core> {
 /// Quinn's home alone, with the community Quilting, and Quinn's first
 /// browser there: `signIn` adds another, `sql` asks the home's database,
 /// and `document` and `store` read and write the document the home serves,
-/// as one brought at its gateway is.
-async function oneHome(browser: Browser, port: number, name: string) {
+/// as one brought at its gateway is. `prepare` is given each browser first.
+async function oneHome(browser: Browser, port: number, name: string, prepare = async (_: BrowserContext) => {}) {
   const s = { port: PORT + port, domain: `${name}.localhost`, db: `${DB}_${name}` };
   const origin = `http://${s.domain}:${s.port}`;
   const contexts: BrowserContext[] = [];
@@ -6634,6 +6634,7 @@ async function oneHome(browser: Browser, port: number, name: string) {
   try {
     const { context, page } = await person(browser);
     contexts.push(context);
+    await prepare(context);
     await page.goto(setupLink(s.db, s.domain, origin));
     await page.getByLabel("Community name").fill("Quilting");
     await page.getByLabel("What should people call you?").fill("Quinn");
@@ -6643,6 +6644,7 @@ async function oneHome(browser: Browser, port: number, name: string) {
     const signIn = async () => {
       const { context, page } = await person(browser);
       contexts.push(context);
+      await prepare(context);
       await page.goto(origin);
       await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
       await page.getByLabel("Your name here").fill("quinn");
@@ -8290,12 +8292,12 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     await gatewayOf(page).evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = true));
     await settingsOf(page, "Devices");
     const settings = page.getByRole("dialog", { name: "Settings" });
-    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
-    await settings.getByLabel("PIN or passphrase").fill("12345");
+    await settings.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await settings.getByLabel("PIN or password").fill("12345");
     await settings.getByLabel("Again").fill("12345");
     await settings.getByRole("button", { name: "Lock", exact: true }).click();
     await expect(settings.getByRole("alert")).toHaveText("Use at least 6 digits.");
-    await settings.getByLabel("PIN or passphrase").fill("482913");
+    await settings.getByLabel("PIN or password").fill("482913");
     await settings.getByLabel("Again").fill("482913");
     await settings.getByRole("button", { name: "Lock", exact: true }).click();
     // The worker failing mid-way shows as the app failing.
@@ -8434,7 +8436,7 @@ test("a device's lock changes or turns off only with its current PIN, and what i
     const unlock = async (pin: string) => {
       await page.reload();
       await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
-      await page.getByLabel(/^Your (PIN|passphrase)$/).fill(pin);
+      await page.getByLabel(/^Your (PIN|password)$/).fill(pin);
       await page.getByRole("button", { name: "Unlock" }).click();
       await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
     };
@@ -8443,8 +8445,8 @@ test("a device's lock changes or turns off only with its current PIN, and what i
     const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()))!;
     await engine().evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = true));
     await openSettings();
-    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
-    await settings.getByLabel("PIN or passphrase").fill("112233");
+    await settings.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await settings.getByLabel("PIN or password").fill("112233");
     await settings.getByLabel("Again").fill("112233");
     await settings.getByRole("button", { name: "Lock", exact: true }).click();
     await expect(settings.getByRole("alert")).toBeVisible({ timeout: 30_000 });
@@ -8452,9 +8454,9 @@ test("a device's lock changes or turns off only with its current PIN, and what i
     await settings.getByRole("button", { name: "Close" }).click();
     await openSettings();
     await settings.getByRole("button", { name: "Turn off the lock…" }).click();
-    await settings.getByLabel("Current PIN or passphrase").fill("112233");
+    await settings.getByLabel("Current PIN or password").fill("112233");
     await settings.getByRole("button", { name: "Turn off", exact: true }).click();
-    await expect(settings.getByRole("button", { name: "Lock with a PIN or passphrase…" })).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByRole("button", { name: "Lock with a PIN or password…" })).toBeVisible({ timeout: 30_000 });
     // The tab that finished sealing what it kept under the new key finds
     // it by search too: its index is made again under that key.
     await settings.getByRole("button", { name: "Close" }).click();
@@ -8471,19 +8473,19 @@ test("a device's lock changes or turns off only with its current PIN, and what i
     await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
 
     await openSettings();
-    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
-    await settings.getByLabel("PIN or passphrase").fill("246810");
+    await settings.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await settings.getByLabel("PIN or password").fill("246810");
     await settings.getByLabel("Again").fill("246810");
     await settings.getByRole("button", { name: "Lock", exact: true }).click();
-    await expect(settings.getByRole("button", { name: "Change PIN or passphrase…" })).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByRole("button", { name: "Change PIN or password…" })).toBeVisible({ timeout: 30_000 });
 
     // A wrong current PIN changes nothing.
-    await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
-    await settings.getByLabel("Current PIN or passphrase").fill("135791");
-    await settings.getByLabel("New PIN or passphrase").fill("a longer passphrase");
+    await settings.getByRole("button", { name: "Change PIN or password…" }).click();
+    await settings.getByLabel("Current PIN or password").fill("135791");
+    await settings.getByLabel("New PIN or password").fill("a longer passphrase");
     await settings.getByLabel("Again").fill("a longer passphrase");
     await settings.getByRole("button", { name: "Change", exact: true }).click();
-    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or passphrase.");
+    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or password.");
     await screen(page, "lock-3-change");
     await unlock("246810");
 
@@ -8497,19 +8499,19 @@ test("a device's lock changes or turns off only with its current PIN, and what i
 
     // The right one changes it: the old PIN opens nothing.
     await openSettings();
-    await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
-    await settings.getByLabel("Current PIN or passphrase").fill("246810");
-    await settings.getByLabel("New PIN or passphrase").fill("a longer passphrase");
+    await settings.getByRole("button", { name: "Change PIN or password…" }).click();
+    await settings.getByLabel("Current PIN or password").fill("246810");
+    await settings.getByLabel("New PIN or password").fill("a longer passphrase");
     await settings.getByLabel("Again").fill("a longer passphrase");
     await settings.getByRole("button", { name: "Change", exact: true }).click();
     await expect(settings.getByRole("button", { name: "Turn off the lock…" })).toBeVisible({ timeout: 30_000 });
     await expect(other.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
     await other.close();
     await page.reload();
-    await page.getByLabel("Your passphrase").fill("246810");
+    await page.getByLabel("Your password").fill("246810");
     await page.getByRole("button", { name: "Unlock" }).click();
-    await expect(page.getByRole("alert")).toHaveText("That passphrase isn't right.");
-    await page.getByLabel("Your passphrase").fill("a longer passphrase");
+    await expect(page.getByRole("alert")).toHaveText("That password isn't right.");
+    await page.getByLabel("Your password").fill("a longer passphrase");
     await page.getByRole("button", { name: "Unlock" }).click();
     await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
 
@@ -8517,18 +8519,18 @@ test("a device's lock changes or turns off only with its current PIN, and what i
     // it asks once more.
     await openSettings();
     await settings.getByRole("button", { name: "Turn off the lock…" }).click();
-    await settings.getByLabel("Current PIN or passphrase").fill("a longer passphrase");
+    await settings.getByLabel("Current PIN or password").fill("a longer passphrase");
     await settings.getByRole("button", { name: "Turn off", exact: true }).click();
-    await expect(settings.getByRole("button", { name: "Lock with a PIN or passphrase…" })).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByRole("button", { name: "Lock with a PIN or password…" })).toBeVisible({ timeout: 30_000 });
     await page.reload();
     await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
     await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
     await openSettings();
-    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
-    await settings.getByLabel("PIN or passphrase").fill("975310");
+    await settings.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await settings.getByLabel("PIN or password").fill("975310");
     await settings.getByLabel("Again").fill("975310");
     await settings.getByRole("button", { name: "Lock", exact: true }).click();
-    await expect(settings.getByRole("button", { name: "Change PIN or passphrase…" })).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByRole("button", { name: "Change PIN or password…" })).toBeVisible({ timeout: 30_000 });
     await unlock("975310");
     await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
 
@@ -8592,8 +8594,8 @@ for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change 
     const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()))!;
     await engine().evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = true));
     await settingsOf(page, "Devices");
-    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
-    await settings.getByLabel("PIN or passphrase").fill("112233");
+    await settings.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await settings.getByLabel("PIN or password").fill("112233");
     await settings.getByLabel("Again").fill("112233");
     await settings.getByRole("button", { name: "Lock", exact: true }).click();
     await expect(settings.getByRole("alert")).toBeVisible({ timeout: 30_000 });
@@ -8608,9 +8610,9 @@ for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change 
     await expect(other.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
     const s2 = other.getByRole("dialog", { name: "Settings" });
     await settingsOf(other, "Devices");
-    await s2.getByRole("button", { name: "Change PIN or passphrase…" }).click();
-    await s2.getByLabel("Current PIN or passphrase").fill("112233");
-    await s2.getByLabel("New PIN or passphrase").fill("998877");
+    await s2.getByRole("button", { name: "Change PIN or password…" }).click();
+    await s2.getByLabel("Current PIN or password").fill("112233");
+    await s2.getByLabel("New PIN or password").fill("998877");
     await s2.getByLabel("Again").fill("998877");
     await s2.getByRole("button", { name: "Change", exact: true }).click();
     await expect(s2.getByRole("button", { name: "Turn off the lock…" })).toBeVisible({ timeout: 30_000 });
@@ -8621,7 +8623,7 @@ for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change 
       await settings.getByLabel("Lock again after").selectOption("15");
     } else {
       await settings.getByRole("button", { name: "Turn off the lock…" }).click();
-      await settings.getByLabel("Current PIN or passphrase").fill("112233");
+      await settings.getByLabel("Current PIN or password").fill("112233");
       await settings.getByRole("button", { name: "Turn off", exact: true }).click();
     }
     await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
@@ -8681,7 +8683,7 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2"]);
     expect((await storeShape(page)).cryptoKeys).toEqual([]);
     await reopened();
-    await expect(page.getByLabel(/^Your (PIN|passphrase)$/)).toHaveCount(0);
+    await expect(page.getByLabel(/^Your (PIN|password)$/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Lost your passkey?" })).toBeVisible();
     await screen(page, "lock-4-passkey");
     await page.getByRole("button", { name: "Unlock with your passkey" }).click();
@@ -8689,11 +8691,11 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
 
     // A PIN beside it, proven by the passkey; the passkey stays first.
     await openSettings();
-    await settings.getByRole("button", { name: "Add a PIN or passphrase…" }).click();
-    await settings.getByLabel("PIN or passphrase").fill("246810");
+    await settings.getByRole("button", { name: "Add a PIN or password…" }).click();
+    await settings.getByLabel("PIN or password").fill("246810");
     await settings.getByLabel("Again").fill("246810");
     await settings.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(settings.getByText(/locked with a passkey, with your PIN or passphrase as the other way in/)).toBeVisible({
+    await expect(settings.getByText(/locked with a passkey, with your PIN or password as the other way in/)).toBeVisible({
       timeout: 30_000,
     });
     await reopened();
@@ -8710,9 +8712,9 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
 
     // With both set, the passkey can prove a change of the PIN.
     await openSettings();
-    await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
+    await settings.getByRole("button", { name: "Change PIN or password…" }).click();
     await settings.getByRole("button", { name: "Use your passkey instead" }).click();
-    await settings.getByLabel("New PIN or passphrase").fill("112358");
+    await settings.getByLabel("New PIN or password").fill("112358");
     await settings.getByLabel("Again").fill("112358");
     await settings.getByRole("button", { name: "Change", exact: true }).click();
     await expect(settings.getByRole("button", { name: "Remove the passkey…" })).toBeVisible({ timeout: 30_000 });
@@ -8721,12 +8723,12 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     // Dropping the passkey takes the PIN; a wrong one changes nothing.
     await openSettings();
     await settings.getByRole("button", { name: "Remove the passkey…" }).click();
-    await settings.getByLabel("Current PIN or passphrase").fill("135791");
+    await settings.getByLabel("Current PIN or password").fill("135791");
     await settings.getByRole("button", { name: "Remove", exact: true }).click();
-    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or passphrase.");
-    await settings.getByLabel("Current PIN or passphrase").fill("112358");
+    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or password.");
+    await settings.getByLabel("Current PIN or password").fill("112358");
     await settings.getByRole("button", { name: "Remove", exact: true }).click();
-    await expect(settings.getByText("This device is locked with a PIN or passphrase.")).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByText("This device is locked with a PIN or password.")).toBeVisible({ timeout: 30_000 });
     await reopened();
     await expect(page.getByRole("button", { name: "Unlock with your passkey" })).toHaveCount(0);
     await page.getByLabel("Your PIN").fill("112358");
@@ -8973,16 +8975,16 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     // Remote wipe needs a lock; with a PIN it turns on with that PIN.
     await openSettings();
     await expect(settings.getByRole("button", { name: "Turn on remote wipe…" })).toHaveCount(0);
-    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
-    await settings.getByLabel("PIN or passphrase").fill("246810");
+    await settings.getByRole("button", { name: "Lock with a PIN or password…" }).click();
+    await settings.getByLabel("PIN or password").fill("246810");
     await settings.getByLabel("Again").fill("246810");
     await settings.getByRole("button", { name: "Lock", exact: true }).click();
     await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
-    await settings.getByLabel("Current PIN or passphrase").fill("135791");
+    await settings.getByLabel("Current PIN or password").fill("135791");
     await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
-    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or passphrase.");
+    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or password.");
     expect(shares()).toBe(0);
-    await settings.getByLabel("Current PIN or passphrase").fill("246810");
+    await settings.getByLabel("Current PIN or password").fill("246810");
     await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
     await expect(settings.getByRole("button", { name: "Turn off remote wipe…" })).toBeVisible({ timeout: 30_000 });
     expect(shares()).toBe(1);
@@ -9031,7 +9033,7 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     await context.route(dropping, (route) => route.abort());
     await openSettings();
     await settings.getByRole("button", { name: "Turn off remote wipe…" }).click();
-    await settings.getByLabel("Current PIN or passphrase").fill("246810");
+    await settings.getByLabel("Current PIN or password").fill("246810");
     await settings.getByRole("button", { name: "Turn off remote wipe", exact: true }).click();
     await expect(settings.getByRole("button", { name: "Turn on remote wipe…" })).toBeVisible({ timeout: 30_000 });
     await settings.getByRole("button", { name: "Close" }).click();
@@ -9050,7 +9052,7 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     // erasing is the way on.
     await openSettings();
     await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
-    await settings.getByLabel("Current PIN or passphrase").fill("246810");
+    await settings.getByLabel("Current PIN or password").fill("246810");
     await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
     await expect(settings.getByRole("button", { name: "Turn off remote wipe…" })).toBeVisible({ timeout: 30_000 });
     await settings.getByRole("button", { name: "Close" }).click();
@@ -9142,16 +9144,16 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
     await settingsOf(page, "Devices");
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
-    await settings.getByRole("button", { name: "Add a PIN or passphrase…" }).click();
-    await settings.getByLabel("PIN or passphrase").fill("246810");
+    await settings.getByRole("button", { name: "Add a PIN or password…" }).click();
+    await settings.getByLabel("PIN or password").fill("246810");
     await settings.getByLabel("Again").fill("246810");
     await settings.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(settings.getByText(/^This device is locked with a passkey, with your PIN or passphrase/)).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByText(/^This device is locked with a passkey, with your PIN or password/)).toBeVisible({ timeout: 30_000 });
     // The PIN changes, proven by the passkey; the new PIN's proof isn't kept.
     await crash(true);
-    await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
+    await settings.getByRole("button", { name: "Change PIN or password…" }).click();
     await settings.getByRole("button", { name: "Use your passkey instead" }).click();
-    await settings.getByLabel("New PIN or passphrase").fill("112358");
+    await settings.getByLabel("New PIN or password").fill("112358");
     await settings.getByLabel("Again").fill("112358");
     await settings.getByRole("button", { name: "Change", exact: true }).click();
     await expect(settings.getByRole("alert")).toBeVisible({ timeout: 30_000 });

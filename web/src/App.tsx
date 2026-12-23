@@ -109,6 +109,8 @@ import { MentionOptions } from "./log/writing";
 import { domainOf, invitedTo, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
+import { KEEPER, upper } from "./keyStore";
+import { useKeyStoreSlow } from "./system";
 import { clearBrowser, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
@@ -124,6 +126,7 @@ import type {
   HomeScreen,
   InitReply,
   Opened,
+  OpenedByAccount,
   KeyChange,
   LinkPreview,
   LockState,
@@ -152,7 +155,7 @@ function useIdleLock() {
     let last = Date.now();
     const read = () =>
       client.request<LockState>({ op: "lockState" }).then(
-        (s) => (idle = s.pin || s.passkey ? s.idle : null),
+        (s) => (idle = s.asks ? s.idle : null),
         () => (idle = null),
       );
     void read();
@@ -218,6 +221,7 @@ export function App() {
   // whether the person went on to the app with it all the same.
   const [before, setBefore] = useState<boolean | null>(null);
   const [oldKept, setOldKept] = useState(false);
+  const keyStoreSlow = useKeyStoreSlow();
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
 
@@ -313,6 +317,11 @@ export function App() {
     return (
       <Centered>
         <p className="muted">Loading…</p>
+        {keyStoreSlow && (
+          <p className="muted" role="status">
+            Waiting for the system's key storage. If your system asks for a password, enter it there.
+          </p>
+        )}
       </Centered>
     );
   }
@@ -838,9 +847,124 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
   );
 }
 
-/// The screen a locked device opens on: its PIN or passphrase opens it;
-/// "Forgot your PIN?" leads to erasing it.
-function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
+/// The account form of the unlock screen: the account's password opens this
+/// device too, by what its vault keeps for it.
+function OpenByAccount({ main, onOpen }: { main: boolean; onOpen: (opened: OpenedByAccount) => void }) {
+  const [name, setName] = useState("");
+  const [password, setPassword] = useState("");
+  const { busy, error, run } = useRun();
+  return (
+    <form
+      className="stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void run(() => client.request<OpenedByAccount>({ op: "unlockByAccount", name: name.trim(), password }).then(onOpen));
+      }}
+    >
+      <label>
+        <span>Your name here</span>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder={`you@${location.hostname}`}
+          autoComplete="username"
+          autoCapitalize="none"
+          spellCheck={false}
+          autoFocus={!main}
+          disabled={busy}
+        />
+      </label>
+      <label>
+        <span>Account password</span>
+        <input
+          type="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          autoComplete="current-password"
+          disabled={busy}
+        />
+      </label>
+      {error && <Notice kind="error">{error}</Notice>}
+      <button className="primary" type="submit" disabled={busy || !name.trim() || !password}>
+        {busy ? "Opening…" : "Open"}
+      </button>
+    </form>
+  );
+}
+
+/// After the account's password opened a device that asks for a PIN or a
+/// password of its own each time: a new one, as that one was forgotten or
+/// can't be used any more.
+function NewPin({ onDone }: { onDone: () => void }) {
+  const [pin, setPin] = useState("");
+  const [again, setAgain] = useState("");
+  const { busy, error, run } = useRun();
+  return (
+    <Centered>
+      <Logo />
+      <h1>Set a new PIN or password?</h1>
+      <p className="muted">
+        This device asks for one each time the app opens. A PIN needs at least 6 digits, a password at least 12
+        characters. It isn't your account password, and your server never sees it.
+      </p>
+      <form
+        className="stack sign-in"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void run(async () => {
+            if (pin !== again) throw new Error("The two don't match.");
+            await client.request({ op: "systemSet", current: { byAccount: true }, pin: { pin }, asks: true });
+            onDone();
+          });
+        }}
+      >
+        <label>
+          <span>New PIN or password</span>
+          <input type="password" value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="new-password" autoFocus disabled={busy} />
+        </label>
+        <label>
+          <span>Again</span>
+          <input type="password" value={again} onChange={(e) => setAgain(e.target.value)} autoComplete="new-password" disabled={busy} />
+        </label>
+        {error && <Notice kind="error">{error}</Notice>}
+        <div className="row">
+          <button type="button" disabled={busy} onClick={() => void run(() => client.request({ op: "unlockedAsIs" }).then(onDone))}>
+            Not now
+          </button>
+          <button type="submit" className="primary" disabled={busy || !pin || !again}>
+            {busy ? "Saving…" : "Set"}
+          </button>
+        </div>
+      </form>
+    </Centered>
+  );
+}
+
+/// What the person is told where the system's key store gave nothing.
+function storeFailure({ kind, error }: NonNullable<LockedInfo["store"]>): { title: string; about: string } {
+  const keeper = upper(kind ? KEEPER[kind] : "this device's key storage");
+  if (error === "lost") {
+    const why =
+      kind === "windows"
+        ? "This happens after a Windows password reset, or when the app's files were moved from another computer."
+        : kind === "android"
+          ? "This happens when the phone's own key storage was reset or failed."
+          : "This happens when the keyring was reset, or the app's files were moved from another computer. If you switched to another desktop, such as from GNOME to KDE, switching back may open it.";
+    return { title: `${keeper} can't open this device's data`, about: `${why} Your messages are still here.` };
+  }
+  if (error === "none" && kind !== "windows" && kind !== "android") {
+    return {
+      title: "Your keyring isn't available",
+      about: "Your keyring wasn't available when the app started. Unlock it, quit the app and open it again. Your messages are still here.",
+    };
+  }
+  return { title: `${keeper} didn't open this device's data`, about: "It may the next time you try. Your messages are still here." };
+}
+
+/// The screen a locked device opens on: its PIN or password opens it, or its
+/// account's password where that can; what is left is erasing it.
+function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
+  const [locked, setLocked] = useState(before);
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -859,7 +983,29 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   // With a passkey, the PIN is the fallback, shown on request.
   const [withPin, setWithPin] = useState(!passkey);
   const digits = locked.pin?.digits ?? false;
-  const noun = locked.pin ? (digits ? "PIN" : "passphrase") : "passkey";
+  const noun = locked.pin ? (digits ? "PIN" : locked.kept ? "device password" : "password") : "passkey";
+  const { store } = locked;
+  // A PIN opens nothing without the system's key store.
+  const pinOpens = !!locked.pin && !(store && digits);
+  // The account's password comes first where nothing was to be asked for.
+  const [byAccount, setByAccount] = useState(!!locked.account && (!!store || !locked.pin));
+  // Opened by the account, on a device that asks for something each time.
+  const [askNew, setAskNew] = useState<boolean | null>(null);
+  const tryStore = () => {
+    setBusy(true);
+    setError(null);
+    client
+      .request<InitReply>({ op: "unlockAgain" })
+      .then((r) => {
+        if ("locked" in r) setLocked(r.locked);
+        else {
+          if (r.kept) seedSteps(r.kept);
+          onOpen(r.account);
+        }
+      })
+      .catch((err: Error) => setError(err.message))
+      .finally(() => setBusy(false));
+  };
   const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string }) =>
     client
       .request<Opened & { wrongTries: number; totalTries: number }>(request)
@@ -910,12 +1056,16 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
       setBusy(true);
       setError(null);
       client
-        .request({
-          op: "lockSet",
-          current: warned.proof,
-          pin: locked.pin ? "keep" : null,
-          passkey: locked.passkey ? "keep" : null,
-        })
+        .request(
+          locked.kept && "pin" in warned.proof
+            ? { op: "systemSet", current: warned.proof, pin: "keep", asks: true }
+            : {
+                op: "lockSet",
+                current: warned.proof,
+                pin: locked.pin ? "keep" : null,
+                passkey: locked.passkey ? "keep" : null,
+              },
+        )
         .then(() => onOpen(warned.account))
         .catch((err: Error) => {
           setError(err.message);
@@ -948,10 +1098,12 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
       </Centered>
     );
   }
+  if (askNew !== null) return <NewPin onDone={() => onOpen(askNew)} />;
   if (forgot || gone) {
+    const without = locked.account ? `your account password${pinOpens ? ` or your ${noun}` : ""}` : `your ${noun}`;
     return (
       <EraseDevice
-        why={gone ?? `Without your ${noun}, nothing kept on this device can be opened.`}
+        why={gone ?? `Without ${without}, nothing kept on this device can be opened.`}
         title={gone ? "This device's data can't be opened" : "Erase this device?"}
         onBack={gone ? undefined : () => setForgot(false)}
       />
@@ -960,7 +1112,8 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   return (
     <Centered>
       <Logo />
-      <h1>This device is locked</h1>
+      <h1>{store ? storeFailure(store).title : "This device is locked"}</h1>
+      {store && <p className="muted">{storeFailure(store).about}</p>}
       {locked.remote && (
         <p className="muted">Remote wipe is on: unlocking asks your home server, {locked.remote}.</p>
       )}
@@ -970,7 +1123,17 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
             {busy && !withPin ? "Unlocking…" : "Unlock with your passkey"}
           </button>
         )}
-        {locked.pin && withPin && (
+        {byAccount && (
+          <OpenByAccount
+            main={!!store}
+            onOpen={(r) => {
+              if (r.kept) seedSteps(r.kept);
+              if (r.ask) setAskNew(r.account);
+              else onOpen(r.account);
+            }}
+          />
+        )}
+        {pinOpens && withPin && !byAccount && (
           <form onSubmit={unlock} className="stack">
             <label>
               <span>Your {noun}</span>
@@ -992,14 +1155,34 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
-        {locked.pin && !withPin && (
-          <button type="button" className="link" onClick={() => setWithPin(true)} disabled={busy}>
+        {pinOpens && (byAccount || !withPin) && (
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              setByAccount(false);
+              setWithPin(true);
+            }}
+            disabled={busy}
+          >
             Use your {noun} instead
           </button>
         )}
-        <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
-          {locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}
-        </button>
+        {locked.account && !byAccount && (
+          <button type="button" className="link" onClick={() => setByAccount(true)} disabled={busy}>
+            Use your account password instead
+          </button>
+        )}
+        {store && (
+          <button type="button" className="link" onClick={tryStore} disabled={busy}>
+            {busy ? "Trying…" : `Try ${store.kind ? KEEPER[store.kind] : "again"}${store.kind ? " again" : ""}`}
+          </button>
+        )}
+        {(byAccount || !locked.account) && (
+          <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
+            {locked.account || store ? "Erase this device…" : locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}
+          </button>
+        )}
       </div>
     </Centered>
   );

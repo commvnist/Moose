@@ -6,7 +6,7 @@
 // non-extractable and keeps in the same profile: page scripts can use it
 // but never export it, which guards against scripts taking the data away,
 // not against a copy of the profile on disk. Once locked, the storage key
-// is kept only wrapped, under a key a PIN or passphrase gives (through
+// is kept only wrapped, under a key a PIN or password gives (through
 // Argon2id), so a copy opens nothing without it (docs/design/0003). In the
 // apps it can also be wrapped under a secret that the system's key store
 // seals, and under one in the account's vault.
@@ -344,6 +344,13 @@ export interface Saved {
   /// When the lists this device signed in with last changed, until the person
   /// has read so.
   listsFrom?: number;
+  /// The system's key store is to keep this device's key: the person proved
+  /// here that they have the account's password, or a password of the
+  /// device's own, which open it where the store is lost.
+  keyStore?: true;
+  /// The vault item of the secret that opened this device, until it is
+  /// emptied: the device goes on without the system's key store.
+  keyToEmpty?: string;
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
   notify?: SavedNotify;
@@ -599,6 +606,8 @@ export interface LockInfo {
   system?: boolean;
   /// The account can.
   account?: boolean;
+  /// The lock was made with the system's key store.
+  kept?: boolean;
 }
 
 /// The storage key was replaced by another tab: this one must reload.
@@ -608,7 +617,7 @@ export class StaleKey extends Error {
   }
 }
 
-/// The PIN or passphrase doesn't open the lock.
+/// The PIN or password doesn't open the lock.
 export class WrongUnlock extends Error {}
 
 /// How long a locked device stays open without input, unless changed.
@@ -938,6 +947,7 @@ export class Store {
   locked(): LockInfo | null {
     if (this.key || !this.lock) return null;
     const info: LockInfo = this.lock.server ? { remote: true } : {};
+    if (this.lock.system) info.kept = true;
     for (const way of this.lock.ways) {
       if (way.kind === "pin") info.pin = { digits: way.digits };
       if (way.kind === "passkey") info.passkey = { credentialId: way.credentialId, salt: way.salt };
@@ -953,7 +963,7 @@ export class Store {
     return this.lock !== null;
   }
 
-  /// Whether a PIN or passphrase is one of the ways (open or not).
+  /// Whether a PIN or password is one of the ways (open or not).
   hasPin(): boolean {
     return this.typedWay() !== null;
   }
@@ -1053,7 +1063,7 @@ export class Store {
             ? "The system's key store doesn't open this device."
             : way.kind === "system-pin" || way.digits
               ? "That PIN isn't right."
-              : "That passphrase isn't right.";
+              : "That password isn't right.";
     let share: Uint8Array<ArrayBuffer> | null = null;
     let failures = 0;
     if (this.lock?.server && way.kind !== "system" && way.shared) {
@@ -1246,7 +1256,7 @@ export class Store {
     if (!(await this.openWith(proof, false, remote))) throw new WrongUnlock("This device isn't locked that way.");
   }
 
-  /// Whether a PIN, a passphrase or a passkey is asked for at each opening,
+  /// Whether a PIN, a password or a passkey is asked for at each opening,
   /// so a change needs a proof.
   asksProof(): boolean {
     return !this.way("system") && (this.typedWay() !== null || this.passkeyWay() !== null);
@@ -1279,8 +1289,9 @@ export class Store {
     /// longer used, whether or not remote wipe stays on.
     home: Remote | null,
     /// What the system's key store sealed in place of what it can't open
-    /// any more; the ways set anew here go with it.
-    system?: SystemSeal,
+    /// any more; the ways set anew here go with it. Null: this lock goes on
+    /// without it.
+    system?: SystemSeal | null,
   ): Promise<void> {
     if (!this.lock) {
       const news = [next.passkey, next.pin].filter((n): n is NewWay => !!n && n !== "keep");
@@ -1352,7 +1363,7 @@ export class Store {
       else delete changed.server;
       if (stored.server) changed.stale = [...(stored.stale ?? []), stored.server.id];
       if (system) changed.system = system;
-      if (off) delete changed.system;
+      if (off || system === null) delete changed.system;
       if (!ways.some((w) => w.kind === "account")) s.delete(RECOVERY);
       return changed;
     });
@@ -2380,7 +2391,7 @@ const BYTES = "bytes";
 /// The device lock's generation the rows are sealed for, in `META`.
 const GENERATION = "generation";
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
