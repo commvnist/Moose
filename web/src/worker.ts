@@ -10205,6 +10205,33 @@ async function finishKeyChange(
 async function takeNewKeys(change: KeptKeyChange) {
   const s = saved;
   if (!s) return;
+  // Between two saves: one under way takes the drafts and the messages not
+  // sent as the old identity's, and its end would pass for that of the save
+  // that hands them to the new one.
+  let changed = false;
+  await saver.also(async () => {
+    if (saved !== s || s.identity === change.identity) return;
+    changeKeys(s, change);
+    changed = true;
+  });
+  if (!changed) return;
+  const edits = [...keptEdits].filter(([, edit]) => edit.tab);
+  for (const [key, edit] of edits) keepEdit(key, notSent(edit, EDIT_OLD_KEYS));
+  await persist();
+  for (const host of Object.keys(s.servers)) open(host);
+  for (const key of Object.keys(s.spaces)) openSpace(key);
+  for (const [key] of edits) {
+    const k = placeKnown(placeOfKey(key));
+    if (k) k.screen.notice = EDIT_OLD_KEYS;
+  }
+  push();
+  // The home's session names the new device now.
+  void proveSession();
+  void lockToRecovery();
+}
+
+/// Puts the keys of `change` in `s`, with every engine ended.
+function changeKeys(s: Saved, change: KeptKeyChange) {
   const roots = new Map<string, string | undefined>();
   // The epoch keys this browser held, so history it could read stays
   // readable to its new device.
@@ -10272,19 +10299,6 @@ async function takeNewKeys(change: KeptKeyChange) {
   whoAmI(s);
   confirmed.clear();
   if (was && KEEP_HISTORY) writtenAs = was;
-  const edits = [...keptEdits].filter(([, edit]) => edit.tab);
-  for (const [key, edit] of edits) keepEdit(key, notSent(edit, EDIT_OLD_KEYS));
-  await persist();
-  for (const host of Object.keys(s.servers)) open(host);
-  for (const key of Object.keys(s.spaces)) openSpace(key);
-  for (const [key] of edits) {
-    const k = placeKnown(placeOfKey(key));
-    if (k) k.screen.notice = EDIT_OLD_KEYS;
-  }
-  push();
-  // The home's session names the new device now.
-  void proveSession();
-  void lockToRecovery();
 }
 
 /// The account's name at this device's home, from its document until the
