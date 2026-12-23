@@ -713,6 +713,10 @@ impl Engine {
         let Some(wanted) = &wish.status else {
             return row.map(|_| None);
         };
+        // The app checks that first; none could be sealed, however often.
+        if !wanted.fits() {
+            return None;
+        }
         // The members don't know yet who this one is.
         let own = c.members.get(&me)?.identity.document();
         if is_member_address(&own.address) && !s.introduced {
@@ -1849,6 +1853,22 @@ mod tests {
         pass(&mut r, 60_000);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 2);
+    }
+
+    #[test]
+    fn a_status_that_does_not_fit_is_never_due() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        give(&mut r, wish(State::Away, "a\u{1}"), true);
+        let now = r.e.now_ms;
+        assert!(r.e.statuses_wakeup().is_none_or(|at| at > now));
+        pass(&mut r, TURN_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+        give(&mut r, wish(State::Away, "a"), true);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
     }
 
     #[test]
