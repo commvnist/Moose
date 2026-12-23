@@ -3938,6 +3938,7 @@ async fn bob_comes_back(
 
 /// Every way out of a community, in each group mode, and of a group.
 async fn bob_comes_back_every_way(committed: bool) {
+    // Boxed: a debug build's futures are more than a test's stack holds.
     use moose_core::encryption::GroupMode;
     for mode in [GroupMode::Shared, GroupMode::PerChannel] {
         for gone in [Gone::Kicked, Gone::Banned, Gone::Left] {
@@ -3947,7 +3948,7 @@ async fn bob_comes_back_every_way(committed: bool) {
             let mut bob_peer = Peer::of(&server, &bob, joining()).await;
             alongside(&mut owner_peer, bob_peer.ready(general)).await;
             let set_up = (server, owner, owner_peer, bob_peer);
-            bob_comes_back(bob, set_up, (0, general), gone, committed).await;
+            Box::pin(bob_comes_back(bob, set_up, (0, general), gone, committed)).await;
         }
     }
     for gone in [Gone::Banned, Gone::Left] {
@@ -3956,7 +3957,7 @@ async fn bob_comes_back_every_way(committed: bool) {
         let (server, owner, owner_peer, _, bob_peer, space, chat) =
             group_conversation_with(&bob).await;
         let set_up = (server, owner, owner_peer, bob_peer);
-        bob_comes_back(bob, set_up, (space, chat), gone, committed).await;
+        Box::pin(bob_comes_back(bob, set_up, (space, chat), gone, committed)).await;
     }
 }
 
