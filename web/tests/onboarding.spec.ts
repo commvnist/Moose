@@ -288,6 +288,8 @@ async function phones(page: Page, part: Locator, name: string) {
     await screen(page, `${name}-${width}`);
   }
   await page.setViewportSize({ width: 1280, height: 720 });
+  // Drawn at that size: the browser can drop a reload asked for before.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
 }
 
 /// Keeps a message with `text` on `page`'s device as an app that knows
@@ -7066,6 +7068,7 @@ test("a device given an older copy of a saved list puts the newer one back, and 
     await expect(warning).toContainText(LISTS_WARNING, { timeout: 30_000 });
     await warning.getByRole("button", { name: "OK" }).click();
     await expect(warning).toHaveCount(0);
+    await expect.poll(async () => (await keptAccount(page)).olderLists).toMatchObject({ done: true });
     await page.reload();
     await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
     await expect(warning).toHaveCount(0);
