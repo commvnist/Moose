@@ -2515,6 +2515,7 @@ change_settings() {
     for pair in "$@"; do
         name="${pair%%=*}" value="${pair#*=}"
         case "$name" in MOOSE_*) ;; *) name="MOOSE_$name" ;; esac
+        case "$name" in MOOSE_PRIVATE | MOOSE_DOOR | MOOSE_DOOR_BEFORE) fail "Private mode has its own command, which says first who would be shut out: sudo $MOOSE private. $SAFE" ;; esac
         settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo $MOOSE set. $SAFE"
         case "$pair" in
             MOOSE_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NETWORK, which asks for it. $SAFE" ;;
@@ -2596,6 +2597,204 @@ start() {
 
 # ---- Looking the server over ----
 
+# ---- Private mode ----
+
+# private: whether strangers get an empty page. on, off; link: the address
+# that lets people in; new-link: another one, beside the one there is;
+# forget-old: ends that one.
+private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] [--cut-off <server>]...
+    local what yes now cut domain link
+    yes="" now="" cut="" what=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1 ;;
+            --now) now=1 ;;
+            --cut-off) [ "$#" -gt 1 ] || fail "--cut-off takes the name of a server after it. Nothing was changed."; cut="$cut $2"; shift ;;
+            *) what="$what$1" ;;
+        esac
+        shift
+    done
+    case "$what" in '' | on | off | link | new-link | forget-old) ;; *) fail "sudo $MOOSE private takes on, off, link, new-link or forget-old. Nothing was changed." ;; esac
+    need_tools
+    need_server
+    read_tls
+    domain="$(setting MOOSE_DOMAIN)"
+    SAFE="Nothing was changed."
+    knows_door "$DIR" || fail "This server runs $(cat "$GOOD/version" 2>/dev/null || echo "a version"), which has no private mode. To update it: sudo $MOOSE update$([ ! -f "$DIR/.held" ] || printf ' --newest'). $SAFE"
+    link="https://$domain/$(setting MOOSE_DOOR)/"
+    case "$what" in
+        '')
+            if hides "$DIR"; then
+                ok "$domain is private: without its link, people get an empty page"
+                say "The link: sudo $MOOSE private link. Another one: sudo $MOOSE private new-link"
+                say "To let anyone see the server: sudo $MOOSE private off"
+            else
+                say "$domain isn't private: anyone who opens it sees that it is a Moose server."
+                say "To hide it from people without its link: sudo $MOOSE private on"
+            fi
+            say_old_link
+            ;;
+        link)
+            hides "$DIR" || say "$domain isn't private, so people don't need this link: https://$domain will do."
+            say "$link"
+            ;;
+        on)
+            if hides "$DIR"; then ok "$domain is private already"; return; fi
+            say "Private mode hides this server from anyone without its link: they get an"
+            say "empty page."
+            say ""
+            ask_who_is_out
+            refuse_cut_off_servers "private on"
+            say_who_is_out devices "Signed-in device%s that won't get in until the link is opened there"
+            say_who_is_out elsewhere "Member%s from other servers whose app may not get in"
+            say_who_is_out webhooks "Webhook%s that stop until the services get the new address"
+            say_who_is_out invites "Invite link%s made before now that stop working"
+            say "To undo it: sudo $MOOSE private off"
+            say ""
+            agree "Turn it on?"
+            change_private "Turning private mode on" MOOSE_PRIVATE true
+            ! stranger_sees "$domain" || fail "Private mode is on, but a stranger who opens https://$domain still sees something. Another program may answer there, such as a proxy of yours: only this server's own Caddy hides it. See: sudo $MOOSE doctor"
+            ok "$domain is private"
+            say "To let in a device, or a person who already has an account, give them this link."
+            say "Anyone who has it can see that this server exists:"
+            say "    $link"
+            ;;
+        off)
+            if [ "$(setting MOOSE_PRIVATE)" != true ]; then ok "$domain isn't private"; return; fi
+            change_private "Turning private mode off" MOOSE_PRIVATE false
+            ok "Anyone can see $domain again. People's apps and links go on working"
+            ;;
+        new-link)
+            [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || fail "The link before this one still works, and there can't be three. To end it first: sudo $MOOSE private forget-old. $SAFE"
+            [ -z "$now" ] || [ -n "$yes" ] || has_terminal || fail "This needs an answer typed at a terminal, or --yes. $SAFE"
+            change_private "Changing the link" MOOSE_DOOR_BEFORE "$(setting MOOSE_DOOR)" MOOSE_DOOR "$(random_hex | cut -c 1-32)"
+            ok "The new link works now:"
+            say "    https://$domain/$(setting MOOSE_DOOR)/"
+            if [ -z "$now" ]; then
+                say "The old one works too, so nobody is locked out. Once your people have opened the"
+                say "app: sudo $MOOSE private forget-old"
+                return
+            fi
+            SAFE="Both links work. To try again: sudo $MOOSE private forget-old"
+            unlock
+            let_interrupt
+            doing "Telling the other servers, and letting apps that are open change over"
+            forget_old
+            ;;
+        forget-old)
+            if [ -z "$(setting MOOSE_DOOR_BEFORE)" ]; then ok "Only one link works, so there is no old one to end"; return; fi
+            forget_old
+            ;;
+    esac
+}
+
+# Ends the link before the last change.
+forget_old() {
+    local i
+    i=0
+    # After a change, a minute for servers to answer and apps to come back.
+    while ask_who_is_out; [ -n "$now" ] && [ "$i" -lt 20 ] && { [ -n "$(servers_out)" ] || [ "$(who_is_out devices)" != 0 ]; }; do
+        i=$((i + 1))
+        sleep 3
+    done
+    clear_line
+    refuse_cut_off_servers "private forget-old"
+    say_who_is_out devices "Signed-in device%s that haven't used the new link, and will need to open it"
+    say_who_is_out elsewhere "Member%s from other servers whose app may need the new link"
+    agree "End the old link?"
+    change_private "Ending the old link" MOOSE_DOOR_BEFORE ""
+    ok "Only the new link works now. To see it: sudo $MOOSE private link"
+}
+
+# Has the server run with other settings of private mode, or none for one
+# whose value is empty.
+change_private() { # change_private <what to call it> <name> <value>...
+    local what
+    what="$1"
+    shift
+    begin
+    untouched
+    keep_domain "$domain"
+    need_database
+    [ -d "$GOOD" ] || save_good
+    prepare_next
+    while [ "$#" -gt 0 ]; do
+        if [ -n "$2" ]; then put_setting "$1" "$2"; else sed -i "/^$1=/d" "$NEXT/.env"; fi
+        shift 2
+    done
+    ensure_env "$domain" "$NEXT/.env"
+    forget_environment
+    apply_next "$domain" "$what"
+}
+
+agree() { # agree <question>
+    [ -z "$yes" ] || return 0
+    [ "$(ask "$1 Type yes:" || echo "?")" = yes ] || { has_terminal || fail "This needs an answer typed at a terminal, or --yes. $SAFE"; fail "Not done. $SAFE"; }
+}
+
+# What the server says of who wouldn't get in by the link there is now.
+ask_who_is_out() {
+    local c
+    c="$(container moosed)"
+    is_healthy "$c" || fail "The server isn't running, so it can't say who would be shut out. Start it: sudo $MOOSE start. $SAFE"
+    OUT="$(docker exec "$c" moosed private-check 2>> "$LOG")" && [ -n "$(who_is_out devices)" ] \
+        || fail "The server couldn't say who would be shut out. $(last_line < "$LOG") $SAFE"
+}
+who_is_out() { printf '%s\n' "$OUT" | sed -n "s/^$1: \([0-9][0-9]*\)\$/\1/p"; } # who_is_out <what>
+say_who_is_out() { # say_who_is_out <what> <text, with %s for the plural>
+    local n
+    n="$(who_is_out "$1")"
+    # shellcheck disable=SC2059 # the text is this script's own
+    [ "${n:-0}" = 0 ] || say "  $(printf "$2" "$(s_if "$n")"): $n"
+}
+
+# The servers this one deals with that wouldn't get in, but for those the owner
+# leaves out: "<name> <old or waiting>", a line each.
+servers_out() {
+    local name state
+    printf '%s\n' "$OUT" | sed -n 's/^server: //p' | while read -r name state; do
+        [ "$state" != ok ] || continue
+        case " $cut " in *" $name "*) ;; *) printf '%s %s\n' "$name" "$state" ;; esac
+    done
+}
+refuse_cut_off_servers() { # refuse_cut_off_servers <the command to give again>
+    local name state out
+    for name in $cut; do
+        printf '%s\n' "$OUT" | grep -qF "server: $name " || fail "This server doesn't deal with $name, so there's nothing to cut off. $SAFE"
+    done
+    out="$(servers_out)"
+    [ -n "$out" ] || return 0
+    cut="$cut $(printf '%s\n' "$out" | cut -d ' ' -f 1 | tr '\n' ' ')"
+    say "Conversations shared with a server that can't get in would look abandoned there,"
+    say "and its members could take them over. These can't:"
+    printf '%s\n' "$out" | while read -r name state; do
+        if [ "$state" = old ]; then say "  $name runs a version that can't reach a private server. Ask its owner to update"
+        else say "  $name hasn't answered through the link yet. It is asked again each hour"; fi
+    done
+    fail "To go on without $([ "$(printf '%s\n' "$out" | wc -l)" = 1 ] && echo it || echo them): sudo $MOOSE $1$(for name in $cut; do printf ' --cut-off %s' "$name"; done). $SAFE"
+}
+
+# Whether someone without the door gets more than an empty page: asks as one.
+stranger_sees() { # stranger_sees <domain>
+    local insecure here path want said
+    insecure="" here=""
+    [ "$TLS" != internal ] || insecure=-k
+    [ "$HTTPS" != here ] || here="--resolve $1:443:127.0.0.1"
+    for path in / /healthz /.well-known/moose/server /livekit/ /index.html; do
+        want=404
+        [ "$path" != / ] || want=200
+        # shellcheck disable=SC2086 # one option and its value, or none
+        said="$(curl -sS $insecure $here --max-time 5 -w '%{http_code}' "https://$1$path" 2>/dev/null | tr -d '\0')"
+        # 000: no answer at all, which shows nothing.
+        case "$said" in "$want" | 000) ;; *) return 0 ;; esac
+    done
+    return 1
+}
+
+say_old_link() {
+    [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || say "The link before the last change still works too. To end it: sudo $MOOSE private forget-old"
+}
+
 # doctor: one line for each part, with what to do where one needs it. It
 # changes nothing, and prints no secret and nobody's address, so an owner
 # can show what it says to someone who helps.
@@ -2616,6 +2815,7 @@ doctor() {
     look_at_server
     look_at_restored
     look_at_https "$(setting MOOSE_DOMAIN)"
+    look_at_private "$(setting MOOSE_DOMAIN)"
     look_at_disk
     look_at_memory
     look_at_clock
@@ -2729,6 +2929,18 @@ look_at_https() { # look_at_https <domain>
     if [ -z "$until_then" ]; then return 0
     elif [ "$days" -ge 14 ]; then ok "Its certificate is good for $days more days, and renews itself"
     else attention "Its certificate ends in $days days and should have renewed itself by now" "Port 80 or 443 may be closed from outside. See: sudo $MOOSE logs caddy"; fi
+}
+
+look_at_private() { # look_at_private <domain>
+    if ! knows_door "$DIR"; then
+        [ "$(setting MOOSE_PRIVATE)" != true ] || attention "Strangers can see this server: the version it stays on has no private mode" "It is private again with: sudo $MOOSE update --newest"
+        return
+    fi
+    if hides "$DIR" && [ "$HTTPS" != no ]; then
+        if stranger_sees "$1"; then wrong "Private mode is on, but a stranger can see this server" "To put its rules in use again: sudo $MOOSE start. If another program answers at https://$1, such as a proxy of yours, only it can hide the server."
+        else ok "Private mode is on: strangers get an empty page"; fi
+    fi
+    [ -z "$(setting MOOSE_DOOR_BEFORE)" ] || attention "The link before the last change still works too" "To end it: sudo $MOOSE private forget-old"
 }
 
 look_at_disk() {
@@ -2971,6 +3183,9 @@ usage() {
     use "restored yes|no" "after putting a database in place by hand: whether what"
     use "" "was written later is missing from it"
     use "set [NAME=value]" "list or change settings"
+    use "private [on | off]" "hide the server from anyone without its link"
+    use "private link" "show that link (new-link: another one;"
+    use "" "forget-old: end the one before)"
     use start "start it, after it or a part of it stopped"
     use "logs [-f] [server | calls | database | https]"
     use "" "what it wrote in the last 2 days (-f: and go on)"
@@ -3010,6 +3225,7 @@ main() {
         restore) restore "$@" ;;
         set) change_settings "$@" ;;
         restored) restored "$@" ;;
+        private) private "$@" ;;
         start) start ;;
         doctor) doctor ;;
         logs) logs "$@" ;;
