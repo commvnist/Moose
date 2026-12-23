@@ -39,11 +39,15 @@ interface Way {
 
 /// Said where a server keeps this device out.
 export class ShutOut extends Error {
-  constructor(host: string) {
+  /// `owner`: this account owns the community there, so that there may be
+  /// nobody else to ask.
+  constructor(host: string, owner = false) {
+    const there = serverName(host);
+    const whom = owner ? 'On the server itself, "sudo moose private link" shows it. If someone else runs the server, ask them.' : "Or ask its owner.";
     super(
       host === location.host
-        ? `${serverName(host)} doesn't let this device in. Ask its owner for the server's link, then open it here. Nothing on this device is lost.`
-        : `${serverName(host)} doesn't let this device in. Paste the whole link you were sent for it, under "Add a server", or ask its owner for one. Nothing on this device is lost.`,
+        ? `${there} doesn't let this device in without the server's link. Another device you're signed in on shows it in Settings › Devices, under "Open on another device". ${whom} Then open it here. Nothing on this device is lost.`
+        : `${there} doesn't let this device in. Paste the whole link you were sent for it, under "Add a server". ${whom} Nothing on this device is lost.`,
     );
   }
 }

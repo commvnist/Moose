@@ -3132,7 +3132,7 @@ function ConnectionBanner({ connection, shutOut }: { connection: Screen["connect
   }, [held]);
   if (connection === "online" || held) return null;
   return (
-    <div className={`link-state ${connection}`} role="status">
+    <div className={`link-state ${connection}${shutOut ? " stays" : ""}`} role="status">
       <p>{shutOut ?? (connection === "connecting" ? "Connecting…" : "You're offline. Messages go when you're back.")}</p>
     </div>
   );

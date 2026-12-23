@@ -2167,6 +2167,8 @@ function onDisk(): Promise<void> | null {
   })();
 }
 
+const ownsIt = (view: View | null) => !!view?.community?.members.some((m) => m.owner && m.id === view.me);
+
 function pushNow() {
   if (!pushing) return;
   pushing = false;
@@ -2186,7 +2188,7 @@ function pushNow() {
     servers,
     uploads: uploadsFor(active),
     inviteLink: standing ? linkFor(withNames(standing, screen.view)) : null,
-    ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active).message } : {}),
+    ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: unsavedRecovery(),
     recoveryUntil: saved ? saved.recoveryMadeAt + RECOVERY_KEPT_MS : 0,

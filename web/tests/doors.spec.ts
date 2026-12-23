@@ -300,8 +300,14 @@ test("people of a private server sign up, link a device, share files and calls, 
   // what to do, and goes on with the new link.
   laptop = await laptops.newPage();
   await laptop.goto(hidden.origin);
-  await expect(laptop.getByText("hidden.localhost doesn't let this device in.")).toBeVisible({ timeout: 60_000 });
+  await expect(laptop.getByText("hidden.localhost doesn't let this device in")).toBeVisible({ timeout: 60_000 });
   await expect(log(laptop).getByText("for the laptop")).toBeVisible();
+  // Ada owns the community, so there may be nobody else to ask.
+  const notice = laptop.locator(".link-state p");
+  await expect(notice).toContainText("sudo moose private link");
+  await expect(notice).toContainText("Open on another device");
+  const [above, list] = await Promise.all([notice.boundingBox(), log(laptop).boundingBox()]);
+  expect(above!.y + above!.height).toBeLessThanOrEqual(list!.y);
   await shots(laptop, "103-kept-out");
   await laptop.goto(`${hidden.origin}/${SECOND}/`);
   await expect(log(laptop).getByText("still here")).toBeVisible({ timeout: 60_000 });
@@ -311,7 +317,7 @@ test("people of a private server sign up, link a device, share files and calls, 
   // As the apps open a link: at the page's own address, without a new page.
   owner = await owners.newPage();
   await owner.goto(hidden.origin);
-  await expect(owner.getByText("hidden.localhost doesn't let this device in.")).toBeVisible({ timeout: 60_000 });
+  await expect(owner.getByText("hidden.localhost doesn't let this device in")).toBeVisible({ timeout: 60_000 });
   await owner.evaluate((door) => (location.hash = `!${door}`), SECOND);
   await expect(log(owner).getByText("still here")).toBeVisible({ timeout: 60_000 });
   plain(owner);
