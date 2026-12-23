@@ -12,7 +12,7 @@ Each device keeps its account (identity seed, device key, engine state with ever
 
 Signal once shipped: a profile copied from a locked device opens nothing; today it opens everything (reading: by construction, `Store.open` reads the key from the same database).
 
-Non-goals: protecting a running, unlocked app (the key is in the worker's memory, as now); hiding that the browser has a Moose account, or which home it uses; the operating system key stores (record 0001 item 4's plan), which can be added later as one more way to unlock; locking the account on other devices (removal and key changes already do that).
+Non-goals: protecting a running, unlocked app (the key is in the worker's memory, as now); hiding that the browser has a Moose account, or which home it uses; the operating system key stores (record 0001 item 4's plan), added later as one more way to unlock (see "The system's key store"); locking the account on other devices (removal and key changes already do that).
 
 ## Requirements and acceptance criteria
 
@@ -132,6 +132,32 @@ Repeats: `PUT` of the same body is the same row, with its count at 0; `open` wit
 
 Not built. The app runs on its home's site, and its data belongs to that site's origin, so a device keeps unlocking at the site it was locked on, whose row stays there, also once the account left behind is deleted. A removal or key change made at a new home reaches only shares the new home keeps: such a device's share stays at the old home (a move back after a key change deletes the old account's shares with its sessions). Turning remote wipe off, then on at the new home's site, moves it.
 
+### The system's key store
+
+In the desktop and Android apps, Windows, Android or the Linux keyring can keep what opens the device, so that a copy of its files opens nothing though nothing is asked at a start. The website has no such store.
+
+The page passes the worker's calls on to the app: `keyStore` names the store and this run of the app, `sealKey` seals 32 bytes, `openKey` opens them again. An answer without them is `none` (this run has no store), `later` (it didn't answer properly this time) or `lost` (it works, and this doesn't open with it). Bytes whose SHA-256 isn't the one the device noted count as lost.
+
+Three more ways wrap `K`, beside those above:
+
+- `system`: under a random secret that the store seals. It opens with nothing asked.
+- `system-pin`: under HKDF of the PIN's Argon2id output and that secret, for a PIN of digits: a copy of the files can't be used to guess it.
+- `account`: under a random secret in the account's vault, item `device-key/<32 hex>`, which the account's password opens. The device keeps a copy sealed under `K`, and puts it back where the vault lost it or has an older one.
+
+The sealed secret is in the lock once, as `lock.system = {blob, hash, next?: {blob, run}}`. When the store asks for it to be sealed anew, the new blob waits as `next` and takes the other's place once it opened in another run of the app.
+
+**Never the store alone.** Each such device also has a way that needs no store: `account`, or a password of its own (`pin`, not of digits). A move or a change of the lock that would leave neither is refused. A cleared TPM, a new keyring or a restored phone thus costs one sign-in, not the messages kept on the device.
+
+**The move takes two runs of the app.** The first makes the secrets, has the store seal its own, puts the account's in the vault, sees each open, and notes them (`lock-try`) with nothing about the device changed. A later run sees both open again, and only then makes a new `K` and seals everything under it, as re-keying does. A store may give back in one run what it never wrote down. `K` itself changes since the old one lay beside the data. It starts only on the home's own site, signed in, with no recovery key unsaved and no passkey lock, once the person gave the account's password on this device or asked for it in Settings.
+
+**After the store lost its secret,** the app says so and the person opens the device another way. The new secret then takes the old one's place in the same run. It doesn't wait for a second one, as the way that just opened the device stays: if the new secret is lost too, the person signs in once more and nothing else is lost.
+
+**Stopping.** "Stop using…" wraps `K` without the store, as releases up to 0.9.2 need it. The choice is noted before the lock changes, so that the app ending in between doesn't have the next start move the key back.
+
+**The vault's items** are emptied (`{v: 1, gone: true}`), never deleted: one that is missing thus always means that the home left it out, which the unlock screen tells apart from a wrong password. A device empties another's item only once the person removed that device or changed the account's keys. A key change carries items it can't read as they are.
+
+What this doesn't do: malware running as the person can ask the store as the app does, and the home, which holds the vault sealed, can refuse to give it, so that the `account` way waits until it does.
+
 ### Dependencies
 
 `POST /v1/device-lock/open` is called once per unlock with remote wipe on, timeout 15 s, no retry (the person retries). While the home is out of reach the device can't open anything; the setting says so. No new libraries.
@@ -181,6 +207,8 @@ The other threads changing `store.ts`, `worker.ts` and `App.tsx` (profiles, meta
 | changes need the current unlock (R6) | browser test: `lockSet` with a wrong current PIN is refused and the old PIN still unlocks |
 | "Forgot your PIN?" erases (R8) | browser test: it erases both databases and lands on sign-in |
 | a right unlock doesn't reset the count (R4) | server integration test: 9 wrong, 1 right, 1 wrong → gone |
+| the store gives back in one run what it loses by the next | browser test: a store that gives something else in the next run leaves the device as it was |
+| the store loses its secret later | browser test: the account's password opens the device, and the next start asks nothing |
 | a lost `DELETE` after a change leaves the old share releasable | browser test: turn remote wipe off while the home's `DELETE` fails; the next opening deletes the row |
 | a lock change stranded by a crash (R5) | left to review: the lock is written only after the home answers the `PUT`, which keeps the current share |
 | idle lock (R7) | browser test with the page clock: idle 5 minutes reloads to the unlock screen; not during a call is a read of one condition, left to review |

@@ -633,6 +633,10 @@ let accountProof: Proof | null = null;
 
 /// Once another way opened this device, whose key the system's key store
 /// lost: has it keep a new secret in place of that one. The other ways stay.
+/// That is safe in this same run, unlike the first move (`keepBySystem`): a
+/// way that needs no key store is always among them, as `takeTrial` and
+/// `setKept` refuse the store alone, so a new secret lost too costs nothing
+/// but this once more.
 async function mendSystem(proof: Proof, why: KeyStoreError | null) {
   const at = globalStore();
   if (why !== "lost" || !at.way("system")) return;
