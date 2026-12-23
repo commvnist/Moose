@@ -64,7 +64,10 @@ const NEARLY_FULL: f64 = 0.8;
 const QUIET_AGAIN: f64 = 0.75;
 
 const OUT_OF_SPACE: &str = "This server is out of space for files. Ask its owner for more room.";
-const SHARE_USED: &str = "You've used your share of this server's space for files. Delete some files you sent on it, or ask its owner for more room.";
+const SHARE_USED: &str = "You've used your share of this server's space for files. Files others send in conversations you started count too. Delete some, or ask the server's owner for more room.";
+const HOSTS_SHARE_USED: &str =
+    "The person hosting this conversation has no room left for files on this server.";
+const GUESTS_SHARE_USED: &str = "This conversation has no room left for files from people who aren't members of this server's community.";
 const GONE: &str = "That file is already gone.";
 
 /// Who starts an upload: a signed-in device, or (decision record 0006) an
@@ -390,7 +393,9 @@ impl Media {
                 Ok(taken) => Some(taken),
                 Err(no) => {
                     let why = match no {
-                        NoRoom::Full | NoRoom::HostsShare => OUT_OF_SPACE,
+                        NoRoom::Full => OUT_OF_SPACE,
+                        NoRoom::HostsShare => HOSTS_SHARE_USED,
+                        NoRoom::GuestsShare => GUESTS_SHARE_USED,
                         NoRoom::Share => SHARE_USED,
                     };
                     return Err(ApiError::new(ErrorCode::Unavailable, why).into());

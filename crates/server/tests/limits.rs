@@ -172,8 +172,19 @@ async fn uploads_that_are_refused_count_against_no_share() {
 /// gets past a share by sending what they upload.
 #[tokio::test]
 async fn sent_files_count_against_the_conversation_s_host() {
-    let (server, _, _community) = founded_with(|c| c.media_max_gb = 1).await;
-    let (host, guest) = (Person::new(), Person::new());
+    guests_fill_only_their_share(false).await;
+}
+
+/// Nor does someone who isn't a member fill a member's far larger share.
+#[tokio::test]
+async fn a_guest_s_sent_files_leave_a_member_s_share_to_the_member() {
+    guests_fill_only_their_share(true).await;
+}
+
+async fn guests_fill_only_their_share(of_member: bool) {
+    let (server, owner, _community) = founded_with(|c| c.media_max_gb = 1).await;
+    let guest = Person::new();
+    let host = if of_member { owner } else { Person::new() };
     let (mut hosts, chat) = own_conversation(&server, &host, "host").await;
     let space = hosts.space;
     let entry = hosts
@@ -210,15 +221,23 @@ async fn sent_files_count_against_the_conversation_s_host() {
         .await
         .unwrap();
         server.app.media.shares.read(Duration::ZERO).await.unwrap();
-        assert!(sent < 20, "sent files count against nobody");
+        assert!(sent < 30, "sent files count against nobody");
     };
     assert_eq!(sent, 5);
     assert_eq!(
         full.message,
-        "This server is out of space for files. Ask its owner for more room."
+        if of_member {
+            "This conversation has no room left for files from people who aren't members of this server's community."
+        } else {
+            "The person hosting this conversation has no room left for files on this server."
+        }
     );
     let e = create_upload(&mut hosts, upload(chat, 20_000_000)).await;
-    assert!(e.unwrap_err().message.starts_with("You've used your share"));
+    if of_member {
+        e.unwrap();
+    } else {
+        assert!(e.unwrap_err().message.starts_with("You've used your share"));
+    }
     // The guest's own share is untouched, in a conversation of theirs.
     guests.open_space(own_space).await.unwrap();
     create_upload(&mut guests, upload(own, 20_000_000))

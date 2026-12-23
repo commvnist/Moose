@@ -84,6 +84,9 @@ pub enum NoRoom {
     Share,
     /// The share of the person hosting the conversation is.
     HostsShare,
+    /// What that share leaves to those who aren't members is, though the
+    /// host is one.
+    GuestsShare,
 }
 
 /// What is held outside the community: by all, by a holder, by the person
@@ -317,9 +320,10 @@ impl Shares {
         let full = matches!(no, NoRoom::Full);
         let (whose, holds) = match (&no, holder) {
             (NoRoom::Full, _) => (String::new(), held.all),
-            (NoRoom::HostsShare, Holder::Person(_, _, Some((host, member)))) => {
-                (Holder::Person(host, *member, None).to_string(), held.host)
-            }
+            (
+                NoRoom::HostsShare | NoRoom::GuestsShare,
+                Holder::Person(_, _, Some((host, member))),
+            ) => (Holder::Person(host, *member, None).to_string(), held.host),
             _ => (holder.to_string(), held.own),
         };
         if self.refused.first(whose.clone(), Instant::now()) {
@@ -392,12 +396,21 @@ impl Shares {
             |own: u64, member: bool| within(own, if member { MEMBER_HOLDS } else { OTHER_HOLDS });
         let fits = match holder {
             Holder::Person(_, member, host) => {
-                if let Some((_, host_member)) = host
-                    && !person(held.host, *host_member)
-                {
-                    return Err(NoRoom::HostsShare);
+                if !person(held.own, *member) {
+                    return Err(NoRoom::Share);
                 }
-                person(held.own, *member)
+                if let Some((_, host_member)) = host {
+                    if !person(held.host, *host_member) {
+                        return Err(NoRoom::HostsShare);
+                    }
+                    // Once sent, a file is only the host's: someone who
+                    // isn't a member fills no more through a member's
+                    // conversation than they may themselves.
+                    if !*member && !person(held.host, false) {
+                        return Err(NoRoom::GuestsShare);
+                    }
+                }
+                true
             }
             // A stranger may have had a member's conversation copied: what
             // is charged to one member leaves the others room too.
