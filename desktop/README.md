@@ -220,5 +220,7 @@ MOOSE_TEST_DATABASE_URL=postgres://… npm test
 Playwright against a real server on a fresh database. Chromium won't run
 its sandbox as root; run the tests as an ordinary user (on Linux without a
 display, under `xvfb-run`). The test of a real keyring needs `gnome-keyring`
-and `dbus-daemon`, and is skipped without them. The website check's tests
+and `dbus-daemon`, and is skipped without them. `move.spec.ts`,
+which moves a device under the key store on a disk that is short of room, runs
+only when `MOOSE_SMALL_DISK` names one to empty and fill; the file says how. The website check's tests
 need `ssh-keygen` and `openssl`.
