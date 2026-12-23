@@ -31,6 +31,16 @@ Passkeys in an Android app need each server to publish a Digital Asset
 Links file naming the app and the server to accept the app's origin, so
 the packaged build (`VITE_MOOSE_PACKAGED=1`) doesn't offer them yet.
 
+Room on the phone: the WebView deletes what its pages stored when the phone
+has less free than 2 GB, or a tenth of a smaller disk, unless little is stored
+for what is missing. It does so while the app runs, also in the background.
+So the app looks before it starts the WebView and every 10 seconds after
+(`Room.java` has the rule and where it comes from, `RoomWatch.java` the looks).
+With less than 500 MB to spare it warns; with less than 100 MB it ends, and a
+page without a WebView says how much to free and opens the app again once there
+is room. Out of sight, where Android may stop the app as it stands, a process
+beside it looks every 15 minutes.
+
 Saved data: the account is kept as the website keeps it, encrypted in the
 app's private storage, and excluded from backups and device transfers.
 Once the person locks the device (Settings › Lock this device), its key

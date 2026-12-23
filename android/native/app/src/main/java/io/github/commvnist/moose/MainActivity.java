@@ -15,13 +15,16 @@ public class MainActivity extends BridgeActivity {
     private Servers servers;
     private AppWebViewClient client;
     private Updates updates;
+    private RoomWatch room;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        RoomWatch.beforeStart(this);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         servers = new Servers(this);
         updates = new Updates(this);
+        room = new RoomWatch(this, bridge.getWebView());
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
         bridge.getWebView().setWebChromeClient(new AppChromeClient(bridge, client));
@@ -47,6 +50,19 @@ public class MainActivity extends BridgeActivity {
     public void onStart() {
         super.onStart();
         updates.check();
+        room.started();
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        room.stopped();
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        room.destroyed();
     }
 
     @Override
