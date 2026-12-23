@@ -367,6 +367,7 @@ check "a restore moves message numbers on" "[ \"\$(query 'SELECT last_value FROM
 # Put in place by hand, as when it moves to another machine: only asked about.
 query "ALTER TABLE server_settings RENAME TO old; CREATE TABLE server_settings (LIKE old INCLUDING ALL); INSERT INTO server_settings SELECT * FROM old; DROP TABLE old" > /dev/null
 moved() { query "SELECT convert_from(value, 'UTF8')::json->>'steps_moved' FROM server_settings WHERE name = 'restored'"; }
+does_here() { moose_here "$@" > "$WORK/outv" 2>&1 || { hide "$WORK/outv"; exit 1; }; }
 moose_here() { MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$@"; }
 (cd "$WORK/stack" && docker compose restart moosed >/dev/null 2>&1) && moose_here start > /dev/null
 check "a database put in place by hand is asked about" "[ \"\$(moved)\" = false ] && moose_here doctor | grep -q 'moose restored yes'"
@@ -606,6 +607,174 @@ check "another key is used at once, and the older backups keep theirs" "[ '$key'
 check "no key is in the server's folder" "! grep -rqaF -e '$key' -e '$other_key' '$WORK/stack' '$WORK/names'"
 backup="$WORK/plain"
 
+# Private mode. What a stranger gets is compared with what a Caddy gives that
+# has a certificate and no site: each path the server has a route for, and
+# those of the web app and LiveKit, asked in every way.
+door="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
+printf '%s\n' "$door" > "$WORK/doors"
+# A stand-in for what the server says of who would be shut out: the file's text.
+printf '#!/bin/sh\n[ "$1" != private-check ] || exec cat /var/lib/moose/media/.out\nexec /usr/local/bin/moosed-real "$@"\n' > "$WORK/moosed"
+printf 'FROM %s\nUSER 0\nRUN mv /usr/local/bin/moosed /usr/local/bin/moosed-real\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\nUSER 10001:10001\n' "$IMAGE" | docker build --quiet -t moose:test-next -f - "$WORK" >/dev/null
+(export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
+who_is_out() { printf '%s\n' "$@" | docker exec -i "$(cd "$WORK/stack" && docker compose ps -q moosed | head -n 1)" sh -c 'cat > /var/lib/moose/media/.out'; }
+private() { moose_here private "$@" > "$WORK/outv" 2>&1 < /dev/null; }
+no_private() { # no_private <what> <why> <argument>...
+    what="$1" why="$2"
+    shift 2
+    if private "$@"; then hide "$WORK/outv"; echo "FAIL $what"; exit 1; fi
+    check "$what is refused" "grep -q \"$why\" '$WORK/outv' && grep -q 'Nothing was changed' '$WORK/outv'"
+}
+does_private() { private "$@" || { hide "$WORK/outv"; echo "FAIL private $1"; exit 1; }; }
+hide() { sed 's/[0-9a-f]\{32\}/(a door)/g' "$1"; }
+printf '%s {\n\ttls internal\n\trespond / 200\n\trespond 404\n}\n' "$DOMAIN" > "$WORK/empty"
+docker run -d --name moose-test-port -v "$WORK/empty:/etc/caddy/Caddyfile:ro" "$CADDY" >/dev/null
+control="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' moose-test-port)"
+grep -oE '"/(v1|\.well-known|healthz)[^"]*"' crates/server/src/lib.rs | tr -d '"' | sed 's/{\*[a-z]*}/a\/b/g; s/{[a-z]*}/1/g' | sort -u > "$WORK/routes"
+[ "$(grep -c . "$WORK/routes")" -ge 70 ] || { echo "FAIL the server's routes weren't found in lib.rs"; exit 1; }
+printf '%s\n' / /index.html /invite /claim /join /link /move /manifest.webmanifest /sw.js /favicon.svg /assets/ /assets/x.js /livekit/ /livekit/rtc /livekit/twirp/x /nosuch /enter \
+    "/$(printf '%032d' 0)" "/$(printf '%032d' 0)/" "/$(printf '%032d' 0)/enter" "/$(printf '%.31s' "$door")/" "/${door}0/" "/x/$door/" >> "$WORK/routes"
+as_seen_at() { # as_seen_at <address>: all a stranger gets there
+    for how in '' '-I' '-X POST -d x=1' '-X PUT -d x=1' '-X DELETE' '-X OPTIONS -H Origin:https://a.example -H Access-Control-Request-Method:POST' '-H Accept:text/html' \
+        '-H Cookie:__Host-way=' "-H Cookie:__Host-way=${door}0;a=b" "-H Cookie:way=$door" '--http1.1' '--http1.1 -H Connection:Upgrade -H Upgrade:websocket -H Sec-WebSocket-Version:13 -H Sec-WebSocket-Key:dGhlIHNhbXBsZSBub25jZQ=='; do
+        echo "== $how"
+        # shellcheck disable=SC2086 # the options of each way
+        while read -r path; do
+            printf 'url = "https://%s%s"\n' "$DOMAIN" "$path"
+        done < "$WORK/routes" | curl -sSk -i -w '\n%{http_code} %{url}\n' --path-as-is $how --max-time 20 --resolve "$DOMAIN:443:$1" -K - 2>&1 | tr -d '\r' | grep -avi '^date:' | sort
+    done
+    while read -r path; do printf 'url = "http://%s%s"\n' "$DOMAIN" "$path"; done < "$WORK/routes" | curl -sS -i --path-as-is --resolve "$DOMAIN:80:$1" -K - 2>&1 | tr -d '\r' | grep -avi '^date:'
+    curl -sS -i "http://$1/" 2>&1 | grep -avi '^date:'
+    curl -sSk -i "https://$1/" 2>&1 | grep -avi '^date:'
+}
+i=0
+until curl -fsSk --resolve "$DOMAIN:443:$control" "https://$DOMAIN/" >/dev/null 2>&1; do i=$((i + 1)); [ "$i" -lt 100 ] || { echo "FAIL the Caddy to compare with didn't start"; exit 1; }; sleep 0.2; done
+as_seen_at "$control" > "$WORK/control"
+[ "$(grep -ac '^HTTP/' "$WORK/control")" -gt 1000 ] && ! grep -aq 'Failed to connect' "$WORK/control" || { echo "FAIL the Caddy to compare with didn't answer"; exit 1; }
+looks_empty() { as_seen_at 127.0.0.1 | sed "s/127\.0\.0\.1/$control/g" > "$WORK/seen"; cmp -s "$WORK/seen" "$WORK/control"; }
+by_door() { # by_door <door>: whether one leads in, as a path and as a cookie
+    curl -fsk "https://$DOMAIN/$1/healthz" >/dev/null && curl -fsk -b "a=b; __Host-way=$1" "https://$DOMAIN/healthz" >/dev/null
+}
+stranger_gets_nothing() { [ "$(for p in / /healthz /v1/signup /livekit/; do curl -sk -w '%{http_code} ' "https://$DOMAIN$p"; done)" = '200 404 404 404 ' ]; }
+page() { curl -sk -o /dev/null -D - "https://$DOMAIN$1" | tr -d '\r'; } # page <path>
+
+check "a server has a door, and isn't private unless its owner says so" "echo '$door' | grep -qx '[0-9a-f]\{32\}' && ! grep -q '^MOOSE_PRIVATE=true' '$WORK/stack/.env' && ! looks_empty && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+check "its door leads in all the same, so that apps can learn it" "by_door '$door'"
+no_private "private mode while the server can't say who is shut out" "couldn't say who would be shut out" on --yes
+who_is_out "devices: 0" "elsewhere: 0" "webhooks: 0" "invites: 0" "server: old.example.net old" "server: off.example.net waiting" "server: good.example.net ok"
+no_private "private mode with servers that can't get in" "To go on without them: sudo .* private on --cut-off old.example.net --cut-off off.example.net" on --yes
+no_private "private mode with one of them left" "To go on without it: sudo .* private on --cut-off old.example.net --cut-off off.example.net" on --yes --cut-off old.example.net
+no_private "cutting off a server that isn't there" "doesn't deal with old.example" on --yes --cut-off old.example
+who_is_out "devices: 1" "elsewhere: 0" "webhooks: 2" "invites: 1" "server: good.example.net ok"
+no_private "private mode without an answer" "answer typed at a terminal, or --yes" on
+check "it says first who would be shut out" "grep -q 'Signed-in device that .*: 1\$' '$WORK/outv' && grep -q 'Webhooks that .*: 2\$' '$WORK/outv' && ! grep -q 'Members' '$WORK/outv'"
+if moose_here set MOOSE_PRIVATE=true > "$WORK/outv" 2>&1; then echo "FAIL private mode was set without a word"; exit 1; fi
+check "private mode isn't a setting like others" "grep -q 'moose private' '$WORK/outv'"
+at_terminal "private on"
+types "Turn it on? Type yes:" no
+if ends; then echo "FAIL private mode went on without a yes"; exit 1; fi
+check "private mode takes a yes" "! looks_empty"
+
+# From here on, nothing may show the door but what is asked for it. The
+# script's own processes are those with its folder in their environment.
+( while [ -d "$WORK" ] && [ ! -e "$WORK/enough-doors" ]; do
+    for seen_in in $(grep -laFf "$WORK/doors" /proc/[0-9]*/cmdline 2>/dev/null); do
+        ! grep -qa 'MOOSE_DIR=' "${seen_in%cmdline}environ" 2>/dev/null || echo "$seen_in"
+    done
+done > "$WORK/names" ) &
+watching=$!
+does_private on --yes
+check "private mode gives its link" "grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
+check "a stranger gets what a Caddy without a site gives, at every path" looks_empty
+check "the door leads in" "by_door '$door'"
+check "a page behind the door leaves the cookie and goes on without it" "page /$door/join?server=a.example > '$WORK/page' && grep -qx 'HTTP/2 303 ' '$WORK/page' && grep -qx 'location: /join?server=a.example' '$WORK/page' && grep -qx 'referrer-policy: no-referrer' '$WORK/page' && grep -qx 'cache-control: no-store' '$WORK/page' && grep -qx 'set-cookie: __Host-way=$door; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=34560000' '$WORK/page' && page /$door | grep -qx 'location: /'"
+check "an app can ask whether its door still leads in" "page /$door/enter > '$WORK/page' && grep -qx 'HTTP/2 204 ' '$WORK/page' && grep -qx 'access-control-allow-origin: \*' '$WORK/page' && grep -q '^set-cookie: __Host-way=$door;' '$WORK/page'"
+gateway() { curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 "$@" | grep -q 101; }
+check "connections and calls go through it" "gateway 'https://$DOMAIN/$door/v1/gateway' && gateway -b '__Host-way=$door' 'https://$DOMAIN/v1/gateway' && curl -fsSk 'https://$DOMAIN/$door/livekit/' >/dev/null"
+check "doctor says that the server is private, and not its door" "moose_here doctor > '$WORK/outv' && grep -q 'Private mode is on: strangers get an empty page' '$WORK/outv' && ! grep -qF '$door' '$WORK/outv'"
+# Paused, they would leave whoever's request reached them without an answer.
+(cd "$WORK/stack" && docker compose pause moosed livekit >/dev/null 2>&1)
+check "nothing a stranger asks reaches the server or LiveKit" "! curl -sk -o /dev/null --max-time 2 -b '__Host-way=$door' https://$DOMAIN/healthz && looks_empty"
+(cd "$WORK/stack" && docker compose unpause moosed livekit >/dev/null 2>&1)
+(cd "$WORK/stack" && docker compose stop -t 1 moosed livekit >/dev/null 2>&1)
+check "a stranger gets the same while the server is down" looks_empty
+check "someone with the door gets the waiting page, which doesn't name it" "curl -sk -b '__Host-way=$door' -H 'Accept: text/html' 'https://$DOMAIN/' > '$WORK/page' && grep -q 'Back in a moment</h1>' '$WORK/page' && curl -sk -H 'Accept: text/html' 'https://$DOMAIN/$door/x' >> '$WORK/page' && [ \"\$(grep -c 'Back in a moment</h1>' '$WORK/page')\" = 2 ] && ! grep -qF '$door' '$WORK/page'"
+moose_here start > "$WORK/outv" 2>&1 & starting=$!
+while kill -0 "$starting" 2>/dev/null; do curl -sk -w ' %{http_code}\n' "https://$DOMAIN/healthz"; sleep 0.2; done > "$WORK/while"
+wait "$starting" || { hide "$WORK/outv"; exit 1; }
+check "a stranger gets the same while it starts" "[ -z \"\$(grep -vx ' 404' '$WORK/while')\" ] && looks_empty"
+# Rules that let strangers in, as a proxy in front would.
+(cd "$WORK/stack" && sed 's/import gate_{$MOOSE_PRIVATE}/import gate_false/' Caddyfile | docker compose exec -T caddy caddy reload --config - --adapter caddyfile >/dev/null 2>&1)
+if moose_here doctor > "$WORK/outv" 2>&1; then echo "FAIL doctor finds nothing wrong where strangers get in"; exit 1; fi
+check "doctor notices a stranger who gets in" "grep -q '✗ Private mode is on, but a stranger can see this server' '$WORK/outv' && ! looks_empty"
+(export MOOSE_PRIVATE=false MOOSE_DOOR=0; does_here start) || exit 1
+check "start puts the rules back, whatever the shell it runs in has set" "looks_empty && by_door '$door'"
+
+# An update asks nothing and leaves private mode and the door as they were.
+sleep 1
+setsid -w sh -c "MOOSE_DIR='$WORK/stack' MOOSE_IMAGE='$IMAGE' sh '$WORK/stack/install.sh' update" > "$WORK/outv" 2>&1 < /dev/null || { hide "$WORK/outv"; exit 1; }
+check "an update leaves a private server private" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' '$IMAGE')\" ] && looks_empty && by_door '$door'"
+(export MOOSE_IMAGE=moose:test-next; does_here update) || exit 1
+hidden="$(newest)"
+
+# Another link, beside the one there is.
+who_is_out "devices: 3" "server: off.example.net waiting"
+does_private new-link
+door2="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
+printf '%s\n' "$door2" >> "$WORK/doors"
+check "another link works beside the old one, and each keeps to itself" "[ '$door' != '$door2' ] && by_door '$door' && by_door '$door2' && looks_empty && ! page /$door/enter | grep -qF '$door2'"
+no_private "a third link" "there can't be three" new-link
+no_private "ending the old link before each server has the new one" "off.example.net hasn't answered" forget-old --yes
+(export MOOSE_IMAGE=moose:test-next; does_here update) || exit 1
+check "both still work after an update" "by_door '$door' && by_door '$door2'"
+does_private forget-old --yes --cut-off off.example.net
+check "the old link ends when its owner says so" "! by_door '$door' && by_door '$door2' && looks_empty"
+who_is_out "devices: 0" "server: off.example.net ok"
+no_private "ending a link at once without an answer" "answer typed at a terminal, or --yes" new-link --now
+does_private new-link --now --yes
+door3="$(sed -n 's/^MOOSE_DOOR=//p' "$WORK/stack/.env")"
+printf '%s\n' "$door3" >> "$WORK/doors"
+check "a link can be replaced at once" "! by_door '$door2' && by_door '$door3'"
+
+# Settings edited by hand. One that is lost is put back; one that would be no
+# secret is refused.
+sed -i 's/^MOOSE_DOOR=.*/MOOSE_DOOR=/' "$WORK/stack/.env"
+if (cd "$WORK/stack" && docker compose config >/dev/null 2>&1); then echo "FAIL the server may run with an empty door"; exit 1; fi
+moose_here update > "$WORK/outv" 2>&1 || { hide "$WORK/outv"; exit 1; }
+check "a door that .env lost is the one from before" "grep -qx 'MOOSE_DOOR=$door3' '$WORK/stack/.env' && by_door '$door3' && looks_empty"
+for wrong in 'MOOSE_DOOR=.*' 'MOOSE_DOOR_BEFORE=.*' 'MOOSE_PRIVATE=yes'; do
+    cp "$WORK/stack/.env" "$WORK/env"
+    sed -i "/^${wrong%%=*}=/d" "$WORK/stack/.env" && echo "$wrong" >> "$WORK/stack/.env"
+    for command in start update; do
+        if moose_here "$command" > "$WORK/outv" 2>&1; then echo "FAIL ${wrong%%=*} may be anything"; exit 1; fi
+        check "$command refuses a ${wrong%%=*} that can't be one" "grep -q '${wrong%%=*} in .env' '$WORK/outv'"
+    done
+    cat "$WORK/env" > "$WORK/stack/.env"
+done
+
+# Back to 0.9.2, which has no private mode: only if told to.
+early="$WORK/stack/backups/$(date -u -d "3 minutes ago" +%Y%m%dT%H%M%SZ)"
+cp -a "$WORK/by-092" "$early"
+for f in Caddyfile compose.yaml; do repo show "$last_readable:deploy/$f" > "$early/$f"; done
+printf '%s\n' "$IMAGE" > "$early/image" && echo 0.9.2 > "$early/version"
+(cd "$early" && sed -i '/ \(Caddyfile\|compose.yaml\|image\|version\)$/d' SHA256SUMS && sha256sum Caddyfile compose.yaml image version >> SHA256SUMS)
+for how in "" "--with-data --yes"; do
+    # shellcheck disable=SC2086 # its options
+    if moose_here rollback "$(basename "$early")" $how > "$WORK/outv" 2>&1 < /dev/null; then echo "FAIL a rollback showed a private server"; exit 1; fi
+    check "a rollback ${how:+with its data }to a version without private mode is refused" "grep -q '0.9.2 has no private mode: strangers would see this server.*--visible' '$WORK/outv' && looks_empty && by_door '$door3'"
+done
+moose_here rollback "$(basename "$early")" --visible > "$WORK/outv" 2>&1 || { hide "$WORK/outv"; exit 1; }
+check "one that is wanted all the same works, and says what it means" "grep -q 'Until then strangers can see it' '$WORK/outv' && curl -fsSk https://$DOMAIN/healthz >/dev/null && moose_here doctor | grep -q 'Strangers can see this server'"
+no_private "private mode on that version" "has no private mode" on --yes
+(export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
+check "after it the server is private again, with the same link" "looks_empty && by_door '$door3'"
+
+does_private off
+check "private mode off shows the server again, and the link goes on working" "! looks_empty && by_door '$door3' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+touch "$WORK/enough-doors" && wait "$watching"
+check "the door showed in no process the script ran, nor in one that stays" "[ ! -s '$WORK/names' ] && ! ps -eo args | grep -qFf '$WORK/doors'"
+check "nor in a log, or a file but for the settings" "[ -z \"\$(grep -rlaFf '$WORK/doors' '$WORK/stack' | grep -v '/\.env\$')\" ] && ! docker compose -p moose logs --no-color 2>&1 | grep -qFf '$WORK/doors'"
+docker rm -f moose-test-port >/dev/null
+
 # The server set up again from a backup, as on a new machine.
 cp -a "$backup" "$WORK/copy"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
@@ -621,6 +790,15 @@ rm -f "$WORK/copy-old/SHA256SUMS"
 sed -i 's/^MOOSE_/OLDNAME_/' "$WORK/copy-old/.env"
 MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy-old" > "$WORK/outb4c" 2>&1 && { echo "FAIL a backup from before 0.8.0 was accepted"; exit 1; }
 check "a backup from 0.7.0 or earlier is refused in plain words" "grep -q 'is from 0.7.0 or earlier' '$WORK/outb4c' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
+# One made while the server was private: it is private there too.
+printf '%s\n' "$other_key" > "$WORK/keyfile2"
+MOOSE_IMAGE=moose:test-next MOOSE_DIR="$WORK/new" setsid -w sh deploy/install.sh restore "$hidden" --key-file "$WORK/keyfile2" > "$WORK/outv" 2>&1 < /dev/null || { hide "$WORK/outv"; exit 1; }
+check "a private server is private on a new machine, and its link is said" "stranger_gets_nothing && by_door '$door' && grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
+(cd "$WORK/new" && docker compose down -v >/dev/null 2>&1)
+rm -rf "$WORK/new"
+# Whether one that wasn't may be seen is asked, before anything is changed.
+if MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" setsid -w sh deploy/install.sh restore "$WORK/copy" > "$WORK/outv" 2>&1 < /dev/null; then echo "FAIL a restore showed a server without a word"; exit 1; fi
+check "a restore says that strangers will see the server" "grep -q 'or --visible. Nothing was changed' '$WORK/outv' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
 # A restored server that doesn't start leaves the backup's data in place.
 if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" --visible > "$WORK/outb5a" 2>&1; then
     echo "FAIL a restored server that doesn't start reported success"; exit 1
