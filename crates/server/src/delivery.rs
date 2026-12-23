@@ -401,6 +401,32 @@ async fn deleted_before(
     }))
 }
 
+/// Whether messages disappear in `community`, where an app that doesn't know
+/// of it would write one that stays among them: while there is a timer, and
+/// once it is off for as long as one sent under it can be and one that
+/// disappears is here. Asked of the log first: what others say of their own
+/// messages keeps nobody from writing, and costs no other place a question.
+async fn disappear_here(
+    tx: &mut sqlx::PgConnection,
+    community: &CommunityService,
+    now: u64,
+) -> Result<bool, ServerError> {
+    let (timed, may_be) = community
+        .inspect(|c| (c.message_timer != 0, c.has_timed_messages(now)))
+        .await
+        .unwrap_or_default();
+    if timed || !may_be {
+        return Ok(timed);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM messages
+         WHERE space = $1 AND expires_at IS NOT NULL AND deleted_hash IS NULL)",
+    )
+    .bind(sp(community))
+    .fetch_one(tx)
+    .await?)
+}
+
 /// What [`delete_own`] left.
 #[derive(Debug, Default)]
 pub(crate) struct Gone {
@@ -1927,15 +1953,9 @@ impl Delivery {
             gone.ids
         };
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
-        // An app that doesn't know of messages that disappear would write
-        // one that stays among them. Asked of the log alone: what others
-        // say of their own messages keeps nobody from writing.
         if ordinary
             && m.disappears_after.is_none()
-            && community
-                .inspect(|c| c.has_timed_messages(now))
-                .await
-                .unwrap_or_default()
+            && disappear_here(&mut tx, community, now).await?
         {
             drop(tx);
             if m.webhook_post != 0

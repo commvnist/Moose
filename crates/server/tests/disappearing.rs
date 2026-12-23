@@ -521,6 +521,39 @@ async fn an_app_from_before_timers_writes_only_where_messages_stay() {
     }
 }
 
+/// Once a timer set by mistake is off, an app that knows of none writes again
+/// while no message that disappears is there, and not while one that came
+/// late is.
+#[tokio::test]
+async fn an_app_from_before_timers_writes_again_once_nothing_disappears() {
+    for conversation in [false, true] {
+        let (server, alice, mut a, channel, epoch) = chat(conversation).await;
+        let of = |n: u8, disappears_after| pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![n; 32],
+            send_id: vec![n; 16],
+            disappears_after,
+            ..Default::default()
+        };
+        set_timer(&mut a, &alice, 31_536_000).await;
+        sent(&mut a, &of(1, None)).await.unwrap_err();
+        set_timer(&mut a, &alice, 0).await;
+        sent(&mut a, &of(1, None)).await.unwrap();
+
+        let late = sent(&mut a, &of(2, Some(31_536_000))).await.unwrap().id;
+        let refused = sent(&mut a, &of(3, None)).await.unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::Unavailable);
+        sqlx::query("UPDATE messages SET expires_at = 1 WHERE id = $1")
+            .bind(late as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        expiry::sweep(&server.app, now_seconds()).await.unwrap();
+        sent(&mut a, &of(3, None)).await.unwrap();
+    }
+}
+
 /// A post an app from before timers can't pass on goes to one that can, and
 /// the first isn't given it again at once, or it would ask without end.
 #[tokio::test]
