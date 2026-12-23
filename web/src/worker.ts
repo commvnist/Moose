@@ -934,11 +934,16 @@ async function makeTrial(run: string) {
   await at.setTrial({ system: made.system, account, run });
 }
 
+/// The name of an emptied item, or of a new one.
+async function unusedItem(listing: Listing): Promise<string> {
+  const emptied = listing.items.find(({ item }) => item.startsWith(DEVICE_KEY) && deviceKeyIn(vaultText(listing, item))?.secret === null);
+  return emptied?.item ?? DEVICE_KEY + (await hexDigest(crypto.getRandomValues(new Uint8Array(32)))).slice(0, 32);
+}
+
 /// Puts a new secret in the vault for this device, and reads it back.
 async function putDeviceKey(listing: Listing): Promise<Trial["account"]> {
   const secret = crypto.getRandomValues(new Uint8Array(32));
-  const emptied = listing.items.find(({ item }) => item.startsWith(DEVICE_KEY) && deviceKeyIn(vaultText(listing, item))?.secret === null);
-  const item = emptied?.item ?? DEVICE_KEY + (await hexDigest(crypto.getRandomValues(new Uint8Array(32)))).slice(0, 32);
+  const item = await unusedItem(listing);
   await vault.change(item, (held) => (held && !held.gone ? null : { ...deviceKeyItem(secret) }));
   const kept = await readDeviceKey(item);
   return kept && kept !== "unread" && sameBytes(kept, secret) ? { item, hash: await sha256(secret) } : null;
@@ -993,12 +998,36 @@ async function takeTrial(trial: Trial): Promise<boolean> {
   }
   if (!news.some(({ way }) => way.kind === "account" || way.kind === "pin")) return false;
   const first = !at.isLockSet();
-  await at.startKeeping(news, { blob: trial.system.blob, hash: trial.system.hash }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, proof, homeLock());
-  unlockedBy = null;
-  noteOwnKey(await at.deviceKey());
+  try {
+    await at.startKeeping(news, { blob: trial.system.blob, hash: trial.system.hash }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, proof, homeLock());
+  } finally {
+    // Also where it failed with the messages still to be sealed again, which
+    // the next start goes on with: the lock is the new one then.
+    if (at.isKept()) {
+      unlockedBy = null;
+      noteOwnKey(await at.deviceKey());
+    }
+  }
   // Other tabs reload: what they hold is the old key.
   lockChannel.postMessage(first ? "locked" : "changed");
   return true;
+}
+
+/// Gives this device's `account` way a new secret, whose place in the vault
+/// is `item`, as nothing holds the one it had.
+async function renewAccountWay(item: string) {
+  const at = globalStore();
+  const system = await systemSecret();
+  if (typeof system === "string") return;
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  const next: NextWays = {
+    system: "keep",
+    pin: at.way("pin") ? "keep" : null,
+    account: { secret, way: { kind: "account", item } },
+  };
+  await at.relock({ kind: "system", secret: system }, next, history ?? KEEP_HISTORY, null, homeLock());
+  noteOwnKey({ item, secret });
+  lockChannel.postMessage("changed");
 }
 
 /// Sees that the vault still holds this device's secret, for this device, and
@@ -1017,13 +1046,16 @@ async function tendDeviceKeys() {
   const me = thisDevice();
   const devices = info(newest).devices.map((d) => d.device);
   if (!devices.includes(me)) return;
-  const way = at.way("account");
+  let way = at.way("account");
   if (way && ownKey?.item !== way.item) {
     // Closed before this device kept its own copy.
     const secret = deviceKeyIn(vaultText(listing, way.item))?.secret;
     if (secret && (await at.check({ kind: "account", secret }, homeLock()).then(() => true, () => false))) {
       await at.keepDeviceKey({ item: way.item, secret });
       noteOwnKey({ item: way.item, secret });
+    } else if (at.way("system")) {
+      await renewAccountWay(await unusedItem(listing));
+      way = at.way("account");
     }
   }
   const own = ownKey;
@@ -10191,7 +10223,10 @@ async function finishKeyChange(
       texts.profile = JSON.stringify({ ...(profile ? (JSON.parse(profile) as object) : {}), ...(s.profileKey ? { key: s.profileKey } : {}) });
     }
     // Under this device's new key: its old one is off the account.
-    if (ownKey) texts[ownKey.item] = JSON.stringify({ ...deviceKeyItem(ownKey.secret), device: public_key_of(keys.deviceSeed) });
+    const own = globalStore().way("account")?.item;
+    const there = own ? deviceKeyIn(held(own)) : null;
+    const ownSecret = ownKey?.item === own ? ownKey?.secret : there?.device === thisDevice() ? there.secret : null;
+    if (own && ownSecret) texts[own] = JSON.stringify({ ...deviceKeyItem(ownSecret), device: public_key_of(keys.deviceSeed) });
     // What this app doesn't know goes along as it is, and the old ways in go.
     const sealed: { item: string; ciphertext: string }[] = [];
     const carried: Record<string, number> = {};

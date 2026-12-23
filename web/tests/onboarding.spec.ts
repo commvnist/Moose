@@ -10348,3 +10348,80 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
     await home.end();
   }
 });
+
+test("the account's password goes on opening a device whose move to the system's key store was cut short as its keys changed, and one whose secret nobody has any more", async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  const stores: StandInStore[] = [];
+  const home = await oneHome(browser, 26, "kc", async (context) => void stores.push(await withKeyStore(context)));
+  const { signIn, sql } = home;
+  try {
+    const page = await signIn();
+    const store = stores[1];
+    const recovery = (await keptAccount(home.page)).recovery as string;
+    await send(page, "kept on this device");
+    await expect(log(page).locator(".message:not(.pending)", { hasText: "kept on this device" })).toBeVisible({ timeout: 60_000 });
+    await expect.poll(async () => (await lockOf(page))?.trial, { timeout: 30_000 }).toBe(true);
+    let failed = false;
+    store.before = async () => {
+      if (!failed) await failWrites(page, "UnknownError", 1);
+      failed = true;
+    };
+    await startAgain(page, store);
+    await quilting(page);
+    await waysOf(page).toEqual(["account", "system"]);
+    const { item } = (await lockOf(page))!;
+    const length = () => sql(`SELECT length(ciphertext) FROM vault_items WHERE item = '${item}'`);
+    const full = length();
+
+    const account = await settingsOf(page, "Account");
+    await account.getByRole("button", { name: "Change keys…" }).click();
+    const change = page.getByRole("dialog", { name: "Change keys" });
+    await change.getByLabel("New password").fill("staple horse battery");
+    await change.getByLabel("Recovery key").fill(recovery);
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(page.getByText("Your keys were changed.")).toBeVisible({ timeout: 60_000 });
+    expect(length()).toBe(full);
+    const opensByAccount = async () => {
+      for (let i = 0; i < 2; i++) {
+        await startAgain(page, store);
+        await quilting(page);
+      }
+      store.key++;
+      await startAgain(page, store);
+      await page.getByLabel("Your name here").fill("quinn");
+      await page.getByLabel("Account password").fill("staple horse battery");
+      await page.getByRole("button", { name: "Open", exact: true }).click();
+      await quilting(page);
+      await expect(log(page).getByText("kept on this device")).toBeVisible({ timeout: 30_000 });
+    };
+    await opensByAccount();
+
+    // Neither this device nor the vault has its secret: it gets a new one.
+    await startAgain(page, store);
+    await quilting(page);
+    await page.goto("about:blank");
+    await page.goto(`${home.origin}/favicon.svg`);
+    await page.evaluate(
+      () =>
+        new Promise<void>((done, fail) => {
+          const opening = indexedDB.open("moose");
+          opening.onerror = () => fail(opening.error);
+          opening.onsuccess = () => {
+            const tx = opening.result.transaction("kv", "readwrite");
+            tx.objectStore("kv").delete("lock-recovery@2");
+            tx.oncomplete = () => (opening.result.close(), done());
+          };
+        }),
+    );
+    const now = (await lockOf(page))!.item!;
+    sql(`DELETE FROM vault_items WHERE item = '${now}'`);
+    await page.goto(home.origin);
+    await quilting(page);
+    await expect.poll(() => sql("SELECT count(*) FROM vault_items WHERE item LIKE 'device-key/%' AND length(ciphertext) > 150"), { timeout: 30_000 }).not.toBe("0");
+    await opensByAccount();
+  } finally {
+    await home.end();
+  }
+});

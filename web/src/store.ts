@@ -1179,9 +1179,11 @@ export class Store {
       this.lock = lock;
       this.key = key;
     });
-    await this.rekey(key, history);
+    // Before the long part, which may fail: what is kept of the ways then
+    // doesn't wait for it.
     await this.noteAuths(auths);
     await this.keepKeys(news);
+    await this.rekey(key, history);
   }
 
   /// Keeps this device's copy of the secret of an account's way in `news`.
@@ -1255,9 +1257,9 @@ export class Store {
       });
       this.key = key;
     });
-    await this.renew(key, history);
     await this.noteAuths(auths);
     await this.keepKeys(news);
+    await this.renew(key, history);
     if (home) await this.dropStale(home);
   }
 
