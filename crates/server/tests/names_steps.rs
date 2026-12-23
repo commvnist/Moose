@@ -344,7 +344,7 @@ async fn a_name_goes_out_neither_plain_nor_anew_once_someone_came_first() {
     let at = app.clock();
     assert!(app.engine.change(renamed(general, "lobby"), at));
     let failed = |a: &App| {
-        let failed = |e: &Event| matches!(e, Event::Failed { message, .. } if message.starts_with("Names here are sealed"));
+        let failed = |e: &Event| matches!(e, Event::Failed { message, .. } if message.starts_with("The names here can't be read"));
         a.events.iter().any(failed)
     };
     run("told so", [&mut app, &mut bob], |[a, _]| failed(a)).await;
@@ -365,6 +365,349 @@ fn open_change(entry: &Signed) -> Change {
         .0
         .change
         .unwrap()
+}
+
+/// Whether `app` was told that the names can be written anew.
+fn told_of_anew(app: &App) -> bool {
+    let told = |e: &Event| matches!(e, Event::Failed { message, .. } if message.ends_with("or you can name everything anew."));
+    app.events.iter().any(told)
+}
+
+/// `app` closed and opened again.
+async fn restarted(server: &TestServer, app: App) -> App {
+    let state = app.engine.snapshot();
+    drop(app);
+    App::connect(server, Engine::restore(&state, DOMAIN).unwrap(), 0).await
+}
+
+fn roots(app: &App) -> usize {
+    app.engine.names_keys().roots().len()
+}
+
+/// Says in `app` that `change` writes a name anew.
+fn write_anew(app: &mut App, change: Change) {
+    let at = app.clock();
+    assert!(app.engine.change_anew(change, at));
+}
+
+/// Bob came before anyone wrote, by a link without the key.
+#[tokio::test]
+async fn names_are_written_anew_beside_a_friend_who_cannot_open_them_either() {
+    let (server, owner, mut before, general) = set_up(|_| ()).await;
+    let mut bob = App::joining(&server, &Person::new()).await;
+    let both = [&mut before, &mut bob];
+    run("Bob joined", both, |a| a.iter().all(|a| members(a) == 2)).await;
+    drop(before);
+    let mut app = with_changed_keys(&server, &owner).await;
+    run("in step", [&mut app, &mut bob], |[a, _]| {
+        members(a) == 2 && a.engine.may_name_anew()
+    })
+    .await;
+    assert!(!app.engine.names_lost() && !bob.engine.may_name_anew());
+    // Not by an ordinary change, which says what helps.
+    let at = app.clock();
+    assert!(!app.engine.change(renamed(general, "lobby"), at));
+    app.events.extend(app.engine.take().1);
+    assert!(told_of_anew(&app));
+    write_anew(&mut app, renamed(general, "lobby"));
+    run("the name", [&mut app, &mut bob], |[a, _]| shows(a, "lobby")).await;
+    say(&mut app, general, "hello", [&mut bob]).await;
+    say(&mut bob, general, "hi", [&mut app]).await;
+    run("Bob's names", [&mut app, &mut bob], |[_, b]| {
+        shows(b, "lobby")
+    })
+    .await;
+    assert_eq!((roots(&app), roots(&bob)), (1, 1));
+}
+
+/// A phone listed beside the laptop that changed the keys: neither was
+/// handed the older one.
+#[tokio::test]
+async fn names_are_written_anew_beside_another_device_of_the_same_account() {
+    let (server, owner, before, general) = set_up(|_| ()).await;
+    drop(before);
+    let mut laptop = with_changed_keys(&server, &owner).await;
+    run("nobody else", [&mut laptop], |[a]| a.engine.names_lost()).await;
+    let state = pb::ClientState::decode(laptop.engine.snapshot().as_slice()).unwrap();
+    let seed: [u8; 32] = state.identity_seed.as_slice().try_into().unwrap();
+    let (identity, device) = (SigningKey::from_seed(&seed), SigningKey::generate());
+    let certificate = issue_device_certificate(&identity, device.public(), "Phone", 1);
+    let own = state.document.unwrap();
+    let document = moose_core::identity::next_document(&identity, &own, |c| {
+        moose_core::identity::add_device(c, &certificate);
+    })
+    .unwrap();
+    let at = laptop.clock();
+    laptop.engine.set_document(document.clone(), at);
+    assert!(!laptop.engine.names_lost());
+    let keys = Keys {
+        identity,
+        device,
+        document,
+        certificate,
+    };
+    let engine = Engine::new(keys, DOMAIN, Intent::SignIn).unwrap();
+    let mut phone = App::connect(&server, engine, 0).await;
+    let both = [&mut laptop, &mut phone];
+    run("both in step", both, |a| {
+        a.iter().all(|a| a.engine.may_name_anew())
+    })
+    .await;
+    assert!(!laptop.engine.names_lost() && !phone.engine.names_lost());
+    let mut laptop = restarted(&server, laptop).await;
+    let both = [&mut laptop, &mut phone];
+    run("in step again", both, |[a, _]| a.engine.may_name_anew()).await;
+    write_anew(&mut laptop, renamed(general, "lobby"));
+    let both = [&mut laptop, &mut phone];
+    run("the name", both, |a| a.iter().all(|a| shows(a, "lobby"))).await;
+}
+
+/// Bob holds the older key after all, and wrote nothing until then.
+#[tokio::test]
+async fn names_written_anew_are_joined_with_those_someone_else_could_open() {
+    let (server, owner, mut before, general) = set_up(|_| ()).await;
+    let first = before.engine.newest_names_key_held().unwrap();
+    let at = before.clock();
+    assert!(before.engine.change(channel("plans"), at));
+    let mut bob = joining_with(&server, &Person::new(), first).await;
+    let both = [&mut before, &mut bob];
+    run("Bob joined", both, |a| {
+        a.iter().all(|a| members(a) == 2 && shows(a, "plans"))
+    })
+    .await;
+    drop(before);
+    let mut app = with_changed_keys(&server, &owner).await;
+    run("in step", [&mut app, &mut bob], |[a, _]| {
+        members(a) == 2 && a.engine.may_name_anew()
+    })
+    .await;
+    write_anew(&mut app, renamed(general, "lobby"));
+    run("the name", [&mut app, &mut bob], |[a, _]| shows(a, "lobby")).await;
+    let mut app = restarted(&server, app).await;
+    let mut bob = restarted(&server, bob).await;
+    assert!(shows(&app, "lobby") && !shows(&app, "plans"));
+    say(&mut app, general, "hello", [&mut bob]).await;
+    say(&mut bob, general, "hi", [&mut app]).await;
+    let both = [&mut app, &mut bob];
+    run("every name", both, |a| {
+        let whole = |a: &App| shows(a, "lobby") && shows(a, "plans");
+        a.iter().all(|a| whole(a))
+    })
+    .await;
+    joined_by_the_next(app, bob, &["lobby", "plans"]).await;
+}
+
+/// Bob may manage the community too, and holds no key either.
+#[tokio::test]
+async fn two_who_write_names_anew_at_once_read_each_others() {
+    let (server, owner, mut before, general) = set_up(|_| ()).await;
+    let person = Person::new();
+    let mut bob = App::joining(&server, &person).await;
+    let both = [&mut before, &mut bob];
+    run("Bob joined", both, |a| a.iter().all(|a| members(a) == 2)).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "Keepers".into(),
+        permissions: (Permissions::MANAGE_SERVER | Permissions::MANAGE_CHANNELS).0,
+        ..Default::default()
+    });
+    let entry = admin.entry(&owner.identity, role).await;
+    let keepers = admin.submit(entry).await.unwrap().sequence;
+    let given = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: person.id().to_vec(),
+        roles: vec![keepers],
+    });
+    let entry = admin.entry(&owner.identity, given).await;
+    admin.submit(entry).await.unwrap();
+    drop((before, admin));
+    let mut app = with_changed_keys(&server, &owner).await;
+    run("in step", [&mut app, &mut bob], |a| {
+        a[0].head() == a[1].head() && a.iter().all(|a| a.engine.may_name_anew())
+    })
+    .await;
+    write_anew(&mut app, renamed(general, "lobby"));
+    write_anew(&mut bob, channel("plans"));
+    run("both names", [&mut app, &mut bob], |[a, b]| {
+        shows(a, "lobby") && shows(b, "plans") && a.head() == b.head()
+    })
+    .await;
+    let log = app.engine.community().unwrap();
+    assert_eq!(log.names_steps.len(), 2);
+    say(&mut app, general, "hello", [&mut bob]).await;
+    say(&mut bob, general, "hi", [&mut app]).await;
+    joined_by_the_next(app, bob, &["lobby", "plans"]).await;
+}
+
+/// Both read `names`; the next name written joins the keys that open them.
+async fn joined_by_the_next(mut app: App, mut bob: App, names: &[&str]) {
+    let whole = |a: &App| names.iter().all(|n| shows(a, n));
+    let both = [&mut app, &mut bob];
+    run("each other's", both, |a| {
+        a.iter().all(|a| whole(a) && roots(a) == 2)
+    })
+    .await;
+    let at = app.clock();
+    assert!(app.engine.change(channel("trips"), at));
+    let both = [&mut app, &mut bob];
+    run("one key", both, |a| {
+        a.iter()
+            .all(|a| whole(a) && shows(a, "trips") && roots(a) == 1)
+    })
+    .await;
+}
+
+/// A member's app sends a key that no entry names, and the member leaves.
+#[tokio::test]
+async fn a_key_the_log_never_names_keeps_nobody_from_writing_names_anew() {
+    let (server, owner, before, general) = set_up(|_| ()).await;
+    drop(before);
+    let mut app = with_changed_keys(&server, &owner).await;
+    run("nobody else", [&mut app], |[a]| a.engine.names_lost()).await;
+
+    let bob = Person::new();
+    let mut raw = Client::login(&server, &bob).await.0;
+    let mut own = device(&bob);
+    let packages = pb::PublishKeyPackages {
+        packages: vec![own.key_package().unwrap()],
+        last_resort: own.last_resort_key_package().unwrap(),
+        call: false,
+    };
+    let entry = raw.entry(&bob.identity, join(&bob, b"welcome")).await;
+    let joins = pb::SubmitEntry {
+        entry: Some(entry),
+        key_packages: Some(packages),
+        ..Default::default()
+    };
+    raw.request(Request::SubmitEntry(joins)).await.unwrap();
+    let group = added(&mut raw, &own, general, &mut app).await;
+    own.carry_newest_names_key(Some([7; 32]));
+    let text = pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: "hello".into(),
+            ..Default::default()
+        })),
+    };
+    let send = pb::SendMessage {
+        channel: general,
+        epoch: group.epoch(),
+        envelope: own.seal_in(&group, general, text, None, now()).unwrap(),
+        send_id: vec![1; 16],
+        ..Default::default()
+    };
+    raw.request(Request::SendMessage(send)).await.unwrap();
+    run("Bob's words", [&mut app], |[a]| a.heard("hello")).await;
+    let waits = |app: &App| app.engine.kept_names_keys().any(|k| k == [7; 32]);
+    assert!(waits(&app) && app.engine.may_name_anew());
+
+    let entry = raw.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    raw.submit(entry).await.unwrap();
+    run("alone again", [&mut app], |[a]| {
+        members(a) == 1 && a.engine.names_lost()
+    })
+    .await;
+    let mut app = restarted(&server, app).await;
+    assert!(waits(&app));
+    run("alone still", [&mut app], |[a]| a.engine.names_lost()).await;
+    let at = app.clock();
+    assert!(app.engine.change(renamed(general, "lobby"), at));
+    run("the name", [&mut app], |[a]| shows(a, "lobby")).await;
+}
+
+/// The group of `channel`, once `by` has added `own`.
+async fn added(raw: &mut Client, own: &Device, channel: u64, by: &mut App) -> Group {
+    for _ in 0..100 {
+        run_for(Duration::from_millis(100), [&mut *by]).await;
+        let ask = pb::GetCommits {
+            channel,
+            ..Default::default()
+        };
+        let Ok(Reply::Commits(page)) = raw.request(Request::GetCommits(ask)).await else {
+            panic!("no commits");
+        };
+        let entries = raw.entries().await.unwrap();
+        let readers = |h: Head| Ok(readers_at(&entries, channel, h.sequence));
+        for c in page.commits.iter().rev() {
+            let ask = pb::GetWelcome {
+                channel,
+                epoch: c.epoch,
+                ..Default::default()
+            };
+            if let Ok(Reply::Welcome(w)) = raw.request(Request::GetWelcome(ask)).await {
+                let head = moose_core::encryption::commit_head_hint(&c.commit);
+                return own.join_at(&w.welcome, &w.tree, head, readers).unwrap();
+            }
+        }
+    }
+    panic!("never added");
+}
+
+/// Keys travel in the messages of text channels, and there is none.
+#[tokio::test]
+async fn names_are_written_anew_where_there_is_no_text_channel() {
+    let (server, owner, mut before, general) = set_up(|_| ()).await;
+    let gone = Change::DeleteChannel(pb::DeleteChannel { channel: general });
+    let at = before.clock();
+    assert!(before.engine.change(gone, at));
+    run("no text channel", [&mut before], |[a]| {
+        a.engine.text_channels().is_empty()
+    })
+    .await;
+    drop(before);
+    let mut app = with_changed_keys(&server, &owner).await;
+    run("nobody else", [&mut app], |[a]| a.engine.names_lost()).await;
+    let voice = *app
+        .engine
+        .community()
+        .unwrap()
+        .channels
+        .keys()
+        .next()
+        .unwrap();
+    let at = app.clock();
+    assert!(app.engine.change(renamed(voice, "Hall"), at));
+    let named = |a: &App, name: &str| {
+        let c = a.engine.shown_community().unwrap();
+        c.channels.values().any(|c| c.name == name)
+    };
+    run("the name", [&mut app], |[a]| named(a, "Hall")).await;
+
+    // Bob comes without the key, and hears it once there is a channel.
+    let mut bob = App::joining(&server, &Person::new()).await;
+    let both = [&mut app, &mut bob];
+    run("Bob joined", both, |a| a.iter().all(|a| members(a) == 2)).await;
+    assert!(!named(&bob, "Hall"));
+    let at = app.clock();
+    assert!(app.engine.change(channel("chat"), at));
+    run("Bob's names", [&mut app, &mut bob], |[_, b]| {
+        named(b, "Hall") && named(b, "chat")
+    })
+    .await;
+}
+
+/// The same, beside a friend who holds no key either.
+#[tokio::test]
+async fn names_are_written_anew_beside_a_friend_where_there_is_no_text_channel() {
+    let (server, owner, mut before, general) = set_up(|_| ()).await;
+    let mut bob = App::joining(&server, &Person::new()).await;
+    let gone = Change::DeleteChannel(pb::DeleteChannel { channel: general });
+    let at = before.clock();
+    assert!(before.engine.change(gone, at));
+    let both = [&mut before, &mut bob];
+    run("Bob joined", both, |a| {
+        a.iter()
+            .all(|a| members(a) == 2 && a.engine.text_channels().is_empty())
+    })
+    .await;
+    drop(before);
+    let mut app = with_changed_keys(&server, &owner).await;
+    run("in step", [&mut app, &mut bob], |[a, _]| {
+        members(a) == 2 && a.engine.may_name_anew()
+    })
+    .await;
+    assert!(!app.engine.names_lost());
+    write_anew(&mut app, channel("chat"));
+    let both = [&mut app, &mut bob];
+    run("the name", both, |a| a.iter().all(|a| shows(a, "chat"))).await;
 }
 
 #[tokio::test]
@@ -442,7 +785,6 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
     };
     let mut owner_app = back(&states[0]).await;
     let mut bob_app = back(&states[1]).await;
-    let roots = |app: &App| app.engine.names_keys().roots().len();
     let both = [&mut owner_app, &mut bob_app];
     run("both keys", both, |a| a.iter().all(|a| roots(a) == 2)).await;
 

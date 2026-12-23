@@ -1,14 +1,18 @@
-//! Names whose key is gone for good. The key a community's names are sealed
-//! with comes from the identity that named it, so someone who made one,
-//! changed their keys and had nobody there to hand it back holds none, and
-//! no message brings it. Where that is sure, they may name a new key on
-//! top of none, and write the names again under it.
+//! Names whose key this device was never given. The key a community's names
+//! are sealed with comes from the identity that named it, so someone who
+//! made one and changed their keys may hold none, and only a message from
+//! someone who holds it brings it back. Whoever manages the community may
+//! name a new key on top of none, and write the names again under it:
 //!
-//! It is sure only where nobody else could hold the key and send it: the
-//! log, which its members signed, has this account as its only member, with
-//! this device alone; and each text channel's group, as far as the server
-//! has ordered it, holds this device alone. Nor may anything still be on
-//! its way: entries, commits, or the channels' newest messages. A server
+//! - by any change that writes a name, where nobody is left who could hold
+//!   the older one and send it ([`Engine::names_lost`]);
+//! - by saying so, whoever else is there ([`Engine::change_anew`]).
+//!
+//! The first is taken as sure only where the log, which its members signed,
+//! has this account as its only member, with this device alone, and each
+//! text channel's group, as far as the server has ordered it, holds this
+//! device alone. Both wait for what is still on its way: entries, and the
+//! channels' newest messages, since keys travel in messages alone. A server
 //! that keeps an entry back from this device can't have one signed here
 //! stand beside it. If the older key turns up after all, whoever holds both
 //! joins them ([`crate::leaving`]).
@@ -18,8 +22,13 @@ use moose_core::identity::{self, Document};
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
 use moose_proto::v1 as pb;
+use moose_proto::v1::community_entry::Change;
 
 use crate::{Engine, Id, Pending};
+
+const OR_ANEW: &str = "The names here can't be read on this device. A message from someone who can read them brings them back, or you can name everything anew.";
+const NOT_YET: &str = "The names here can't be read on this device yet. Try again once it is connected and has read the newest messages.";
+const BY_MESSAGE: &str = "The names here can't be read on this device. A message from someone who can read them brings them back.";
 
 impl Engine {
     /// Whether names here can't be opened any more by anyone, and this
@@ -30,14 +39,62 @@ impl Engine {
             return false;
         };
         let lacks = |id| self.names_keys.get(id).is_none();
-        c.names_ids.iter().any(lacks) && self.nobody_else_holds_names(c)
+        c.names_ids.iter().any(lacks) && self.manages(c) && self.is_alone(c)
     }
 
-    fn nobody_else_holds_names(&self, c: &Community) -> bool {
+    /// Whether [`Engine::change_anew`] would name a new key: this device
+    /// holds none that the log names, though it is in step and has read the
+    /// newest messages, and its member manages the community. Someone else
+    /// may hold one.
+    pub fn may_name_anew(&self) -> bool {
+        let Some(c) = &self.community else {
+            return false;
+        };
+        c.names_key_newest.is_some()
+            && self.names_keys.roots().is_empty()
+            && self.manages(c)
+            && self.log_is_settled()
+            && self
+                .text_channels()
+                .iter()
+                .all(|(ch, _)| self.has_read(*ch))
+    }
+
+    /// As [`Engine::change`], by someone who said that names are to be
+    /// written anew though others may still open those there are: where this
+    /// device holds no names key ([`Engine::may_name_anew`]), a change that
+    /// writes a name names one. Where it holds one by the time the change
+    /// goes out, that seals the name as ever.
+    pub fn change_anew(&mut self, change: Change, now_ms: u64) -> bool {
+        self.queue_change(change, now_ms, true)
+    }
+
+    /// Whether `change` may name a key on top of none.
+    pub(crate) fn may_start_over(&self, change: &Change) -> bool {
+        self.names_lost() || (self.anew.contains(change) && self.may_name_anew())
+    }
+
+    /// Why a change that writes a name is refused where this device holds no
+    /// names key, and what helps.
+    pub(crate) fn no_names_key(&self) -> &'static str {
+        let manages = self.community.as_ref().is_some_and(|c| self.manages(c));
+        match (manages, self.may_name_anew()) {
+            (_, true) => OR_ANEW,
+            (true, false) => NOT_YET,
+            (false, false) => BY_MESSAGE,
+        }
+    }
+
+    fn manages(&self, c: &Community) -> bool {
         let me = self.identity();
-        let log = c.kind == pb::SpaceKind::Community
-            && c.members.keys().eq([&me])
+        c.kind == pb::SpaceKind::Community
+            && c.is_member(&me)
             && c.base_permissions(&me).contains(Permissions::MANAGE_SERVER)
+    }
+
+    fn is_alone(&self, c: &Community) -> bool {
+        let me = self.identity();
+        let log = c.members.keys().eq([&me])
             && c.members[&me]
                 .identity
                 .document()
@@ -46,8 +103,7 @@ impl Engine {
         let own = identity::verify_document(&self.keys.document);
         log && own.is_ok_and(|d| d.is_only(self.device_key()))
             && self.log_is_settled()
-            && self.names_keys_waiting.is_empty()
-            && self.reads_all_alone(c)
+            && crate::telling::text_channels(c).all(|ch| self.reads_alone(ch))
     }
 
     /// Nothing says that this device's log is behind, or another than the
@@ -63,38 +119,41 @@ impl Engine {
             && self.heads_settled()
     }
 
-    /// Whether this device is alone in the group of every text channel, and
-    /// has read what was last written there.
-    fn reads_all_alone(&self, c: &Community) -> bool {
-        let mut texts = crate::telling::text_channels(c).peekable();
-        texts.peek().is_some() && texts.all(|ch| self.reads_alone(ch))
-    }
-
-    fn reads_alone(&self, channel: Id) -> bool {
-        let asked = self.requests.values().map(|(p, _)| p);
-        let mut asked = asked.chain(self.queue.iter().map(|(_, p, _)| p));
-        let Some(slot) = self.slot_of(channel) else {
+    /// Whether this device has read what was last written in `channel`.
+    fn has_read(&self, channel: Id) -> bool {
+        let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
+        let (Some(s), Some(ch)) = (slot, self.channels.get(&channel)) else {
             return false;
         };
-        let (Some(s), Some(ch)) = (self.slots.get(&slot), self.channels.get(&channel)) else {
-            return false;
-        };
-        let alone = [(self.identity(), self.device_key())];
-        let group = s.group.as_ref().filter(|g| g.is_active());
-        group.is_some_and(|g| {
-            g.members() == alone
-                && g.head()
-                    .is_some_and(|h| h.sequence >= self.slot_newest(slot))
-        }) && !s.unordered
+        s.group.as_ref().is_some_and(|g| g.is_active())
+            && !s.unordered
             && s.beyond.is_none()
             && ch.ready
             && ch.newest_read
             && ch.early.is_empty()
-            && !asked.any(|p| match p {
-                Pending::Commits { slot: of, .. } => *of == slot,
-                Pending::ControlRows { channel: of } => *of == channel,
-                _ => false,
+            && !self.asked(|p| matches!(p, Pending::ControlRows { channel: of } if *of == channel))
+    }
+
+    /// Whether, besides, the group that carries `channel` holds this device
+    /// alone.
+    fn reads_alone(&self, channel: Id) -> bool {
+        let Some(slot) = self.slot_of(channel) else {
+            return false;
+        };
+        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
+        self.has_read(channel)
+            && group.is_some_and(|g| {
+                g.members() == [(self.identity(), self.device_key())]
+                    && g.head()
+                        .is_some_and(|h| h.sequence >= self.slot_newest(slot))
             })
+            && !self.asked(|p| matches!(p, Pending::Commits { slot: of, .. } if *of == slot))
+    }
+
+    /// Whether the server still owes an answer to such a request.
+    fn asked(&self, such: impl Fn(&Pending) -> bool) -> bool {
+        let sent = self.requests.values().map(|(p, _)| p);
+        sent.chain(self.queue.iter().map(|(_, p, _)| p)).any(such)
     }
 }
 

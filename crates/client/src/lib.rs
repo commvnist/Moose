@@ -247,7 +247,6 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 
 /// A text or change sent while reading a replica ([`Engine::read_at`]).
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
-const NO_NAMES_KEY: &str = "Names here are sealed, and this device hasn't got their key yet. It comes with the next message anyone sends here; try again then.";
 const REMOVED: &str = "You're no longer a member of this community.";
 /// Why an edit or reaction isn't sent once its message is due.
 const DISAPPEARED: &str = "That message has disappeared.";
@@ -1579,6 +1578,9 @@ pub struct Engine {
     /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
     names_key_due_after: Option<KeyId>,
+    /// The changes on their way that may name a key though others may hold
+    /// one ([`Engine::change_anew`]).
+    anew: Vec<Change>,
     /// When this device last told one by a message for that alone, Unix ms.
     names_key_row_at: Option<u64>,
     /// Whether that was looked at on this connection.
@@ -1774,6 +1776,7 @@ impl Engine {
             names_key_telling: None,
             names_key_due_at: None,
             names_key_due_after: None,
+            anew: Vec::new(),
             names_key_row_at: None,
             names_key_looked: false,
             naming_sent: false,
@@ -4617,7 +4620,19 @@ impl Engine {
     /// gets it then.
     /// Returns whether the change was queued.
     pub fn change(&mut self, change: Change, now_ms: u64) -> bool {
+        self.queue_change(change, now_ms, false)
+    }
+
+    /// [`Engine::change`], or with `anew` [`Engine::change_anew`].
+    fn queue_change(&mut self, change: Change, now_ms: u64, anew: bool) -> bool {
         self.set_time(now_ms);
+        // Said of one change, it holds for no later one like it.
+        let (changes, submitted) = (&self.changes, &self.submitted);
+        self.anew
+            .retain(|c| changes.contains(c) || submitted.as_ref() == Some(c));
+        if anew {
+            self.anew.push(change.clone());
+        }
         let Some(mut c) = self.community.clone().filter(|_| self.member) else {
             self.fail(None, "Join the community first.");
             return false;
@@ -4627,7 +4642,7 @@ impl Engine {
             return false;
         }
         if self.waits_for_names_key(&c, &change) {
-            self.fail(None, NO_NAMES_KEY);
+            self.fail(None, self.no_names_key());
             return false;
         }
         let entry = sign_entry(
@@ -6131,7 +6146,7 @@ impl Engine {
         if self.waits_for_names_key(c, &change) {
             // What allowed it without a key is so no more: someone came
             // meanwhile, who may hold it.
-            self.fail(None, NO_NAMES_KEY);
+            self.fail(None, self.no_names_key());
             return self.submit_next();
         }
         let community = c.kind == pb::SpaceKind::Community;
@@ -6189,8 +6204,8 @@ impl Engine {
     /// step naming it where it is new: someone who holds the one before went,
     /// or goes by this change, whether or not it writes a name; or it writes
     /// one, and this device was never given the newest key; or it holds
-    /// others that one doesn't open, which any entry joins. Where those
-    /// before are gone for good ([`lost`]), the new one opens none.
+    /// others that one doesn't open, which any entry joins. Where names are
+    /// written anew ([`lost`]), the new one opens none.
     fn names_key_for(
         &self,
         c: &Community,
@@ -6205,7 +6220,7 @@ impl Engine {
             && self.names_key_reaches(c);
         let community = c.kind == pb::SpaceKind::Community;
         let lacks = key.is_none() && names::writes_name(change, community);
-        if (held > 0 && (due || lacks)) || (held == 0 && lacks && self.names_lost()) {
+        if (held > 0 && (due || lacks)) || (held == 0 && lacks && self.may_start_over(change)) {
             let (key, step) = names::next_step(&self.keys.identity, c, &self.names_keys);
             (Some(key), Some(step))
         } else {
@@ -6216,14 +6231,14 @@ impl Engine {
     /// Whether `change` writes a name this device can't seal, holding no
     /// names key: any message brings the log's first. One that lacks only
     /// the newest names another on top of what it holds, so nobody's key
-    /// keeps anyone waiting; so does one where nobody is left to send any
-    /// ([`Engine::names_lost`]).
+    /// keeps anyone waiting; so does one where nobody is left to send any,
+    /// or whose member said so ([`lost`]).
     fn waits_for_names_key(&self, c: &Community, change: &Change) -> bool {
         let community = c.kind == pb::SpaceKind::Community;
         c.names_key_newest.is_some()
             && names::writes_name(change, community)
             && self.names_keys.roots().is_empty()
-            && !self.names_lost()
+            && !self.may_start_over(change)
     }
 
     fn fetch_entries(&mut self) {

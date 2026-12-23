@@ -1101,10 +1101,11 @@ fn rename(r: &Read, name: &str) -> Change {
 #[test]
 fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
     assert!(lost().e.names_lost());
-    type Case = (&'static str, fn(&mut Read));
-    let cases: [Case; 23] = [
-        ("another member", |r| r.admit(&SigningKey::generate())),
-        ("a member with no device in the group", |r| {
+    type Case = (&'static str, bool, fn(&mut Read));
+    // Each with whether the person may say that names go anew.
+    let cases: [Case; 22] = [
+        ("another member", true, |r| r.admit(&SigningKey::generate())),
+        ("a member with no device in the group", true, |r| {
             r.admit(&SigningKey::generate());
             let head = Head {
                 sequence: r.log().head_sequence,
@@ -1113,13 +1114,13 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             let group = r.e.device.create_group(r.channel + 9, 0, head).unwrap();
             r.e.slots.get_mut(&r.channel).unwrap().group = Some(group);
         }),
-        ("a member who may not manage it", |r| {
+        ("a member who may not manage it", false, |r| {
             r.e.community.as_mut().unwrap().owner = SigningKey::generate().public();
         }),
-        ("a conversation", |r| {
+        ("a conversation", false, |r| {
             r.e.community.as_mut().unwrap().kind = pb::SpaceKind::Group;
         }),
-        ("another device in the log", |r| {
+        ("another device in the log", true, |r| {
             let own = r.e.keys.document.clone();
             r.e.keys.document = two_devices(&r.e, 2);
             let document = Some(r.e.keys.document.clone());
@@ -1135,10 +1136,10 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             let group = r.e.device.create_group(r.channel + 9, 0, head).unwrap();
             r.e.slots.get_mut(&r.channel).unwrap().group = Some(group);
         }),
-        ("another device not in the log yet", |r| {
+        ("another device not in the log yet", true, |r| {
             r.e.keys.document = two_devices(&r.e, 2);
         }),
-        ("another device in the group", |r| {
+        ("another device in the group", true, |r| {
             let (other, head) = (
                 engine(),
                 Head {
@@ -1149,7 +1150,7 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             let group = other.device.create_group(r.channel, 0, head).unwrap();
             r.e.slots.get_mut(&r.channel).unwrap().group = Some(group);
         }),
-        ("a group behind the log", |r| {
+        ("a group behind the log", true, |r| {
             let head = Head {
                 sequence: 0,
                 hash: [0; 32],
@@ -1157,16 +1158,16 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             let group = r.e.device.create_group(r.channel + 9, 0, head).unwrap();
             r.e.slots.get_mut(&r.channel).unwrap().group = Some(group);
         }),
-        ("no group", |r| {
+        ("no group", false, |r| {
             r.e.slots.get_mut(&r.channel).unwrap().group = None
         }),
-        ("a group not ordered", |r| {
+        ("a group not ordered", false, |r| {
             r.e.slots.get_mut(&r.channel).unwrap().unordered = true;
         }),
-        ("a commit past the log", |r| {
+        ("a commit past the log", false, |r| {
             r.e.slots.get_mut(&r.channel).unwrap().beyond = Some((99, 0, 0));
         }),
-        ("commits to come", |r| {
+        ("commits to come", true, |r| {
             let (slot, asked) = (r.channel, pb::GetCommits::default());
             let pending = Pending::Commits {
                 slot,
@@ -1174,45 +1175,119 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             };
             r.e.request(pending, Request::GetCommits(asked));
         }),
-        ("a channel not ready", |r| {
+        ("a channel not ready", false, |r| {
             r.e.channels.get_mut(&r.channel).unwrap().ready = false;
         }),
-        ("history to come", |r| {
+        ("history to come", false, |r| {
             r.e.channels.get_mut(&r.channel).unwrap().newest_read = false;
         }),
-        ("keys told to come", |r| r.e.ask_control_rows(r.channel)),
-        ("a message to open", |r| {
+        ("keys told to come", false, |r| {
+            r.e.ask_control_rows(r.channel)
+        }),
+        ("a message to open", false, |r| {
             let ch = r.e.channels.get_mut(&r.channel).unwrap();
             ch.early.push(pb::StoredMessage::default());
         }),
-        ("a channel nothing is known of", |r| {
+        ("a channel nothing is known of", false, |r| {
             let owner = r.owner_key();
             r.write(&owner, channel("plans"), None);
         }),
-        ("a key the log doesn't name yet", |r| {
-            r.e.offer_names_key([7; 32])
+        ("entries to come", false, |r| r.e.fetching_entries = true),
+        ("not signed in", false, |r| r.e.signed_in = false),
+        ("a server that hides changes", false, |r| {
+            r.e.gossip.hiding = true
         }),
-        ("entries to come", |r| r.e.fetching_entries = true),
-        ("not signed in", |r| r.e.signed_in = false),
-        ("a server that hides changes", |r| r.e.gossip.hiding = true),
-        ("another log", |r| r.e.found_to_differ()),
-        ("a side of a split to carry", |r| {
+        ("another log", false, |r| r.e.found_to_differ()),
+        ("a side of a split to carry", false, |r| {
             r.e.lost_branch.push(Signed::default());
         }),
     ];
-    for (what, make) in cases {
+    for (what, may, make) in cases {
         let mut r = lost();
         make(&mut r);
         assert!(!r.e.names_lost(), "{what}");
+        assert_eq!(r.e.may_name_anew(), may, "{what}");
         let (c, change) = (r.log().clone(), rename(&r, "lobby"));
         assert!(r.e.waits_for_names_key(&c, &change), "{what}");
         assert_eq!(r.e.names_key_for(&c, &change), (None, None), "{what}");
+        // Of that change alone, once said.
+        r.e.anew = vec![change.clone()];
+        assert_eq!(r.e.waits_for_names_key(&c, &change), !may, "{what}");
+        assert_eq!(r.e.names_key_for(&c, &change).1.is_some(), may, "{what}");
+        assert!(r.e.waits_for_names_key(&c, &rename(&r, "hall")), "{what}");
     }
+    // A key the log names nowhere, which any member can send, or eight.
+    let mut r = lost();
+    for n in 0..20 {
+        r.e.offer_names_key([n; 32]);
+    }
+    assert!(r.e.names_lost());
+    assert_eq!(r.e.kept_names_keys().count(), NAMES_KEYS_WAITING);
+    // With no text channel nothing brings one.
+    let owner = r.owner_key();
+    let channel = r.channel;
+    let gone = Change::DeleteChannel(pb::DeleteChannel { channel });
+    r.write(&owner, gone, None);
+    assert!(r.e.names_lost() && r.e.may_name_anew());
     // Nor where this device holds them all.
     let mut r = lost();
     let first = r.first;
     r.e.offer_names_key(first);
-    assert!(!r.e.names_lost());
+    assert!(!r.e.names_lost() && !r.e.may_name_anew());
+}
+
+/// A message brings a key and, as its sender's head, an entry this device
+/// hasn't got: it may be the one that names it.
+#[test]
+fn names_wait_for_an_entry_a_message_tells_of() {
+    let mut r = lost();
+    let owner = r.owner_key();
+    let (key, step) = names::next_step(&owner, r.log(), &NamesKeys::default());
+    let entry = r.signed(&owner, channel("plans"), Some(step));
+    let carried = CarriedNamesKeys {
+        first: None,
+        newest: Some(key),
+    };
+    r.e.offer_carried_names_keys(r.channel, &carried);
+    let device = SigningKey::generate().public();
+    r.e.heard(r.channel, 1, device, entry, T0);
+    assert!(!r.e.heads_settled() && r.e.fetching_entries);
+    assert!(!r.e.names_lost() && !r.e.may_name_anew());
+}
+
+#[test]
+fn what_was_said_of_one_change_holds_for_no_later_one() {
+    let mut r = lost();
+    r.admit(&SigningKey::generate());
+    let (change, now) = (rename(&r, "lobby"), r.e.now_ms);
+    assert!(!r.e.change(change.clone(), now));
+    assert!(r.e.change_anew(change.clone(), now));
+    r.e.pump();
+    assert_eq!(r.submitted().len(), 1);
+    // The connection goes before an answer: the same words, said plainly.
+    (r.e.submitting, r.e.submitted) = (false, None);
+    assert!(!r.e.change(change, now));
+    assert_eq!(r.submitted(), []);
+}
+
+/// The log's first key is gone, and two named one each since.
+#[test]
+fn keys_that_parted_are_joined_where_the_first_is_gone() {
+    let (mut r, bob) = (lost(), SigningKey::generate());
+    r.admit(&bob);
+    let (change, now) = (rename(&r, "lobby"), r.e.now_ms);
+    assert!(r.e.change_anew(change, now));
+    r.e.pump();
+    r.submitted();
+    r.answer(
+        |p| matches!(p, Pending::Submit(_)),
+        Reply::EntryAccepted(pb::EntryAccepted::default()),
+    );
+    part(&mut r, &bob, "Bobby");
+    assert_eq!(r.e.names_keys.roots().len(), 2);
+    let entry = after_the_wait(&mut r).expect("it is submitted");
+    let step = open_entry(&entry).unwrap().0.names_key.unwrap();
+    assert_eq!(step.older.len(), 2);
 }
 
 /// The document of `e`'s identity, with another device beside its own.
