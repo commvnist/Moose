@@ -28,7 +28,7 @@ use webauthn_rs::prelude::Url;
 
 use crate::account::Failure;
 use crate::config::Config;
-use crate::doors::Door;
+use crate::doors::{Door, Tell};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::limits::{Episodes, Limiter, Places};
@@ -846,10 +846,15 @@ impl Peers {
     }
 
     /// `request` with the `Moose-Peer` header `signature`, and this server's
-    /// door.
-    fn signed(&self, request: reqwest::RequestBuilder, signature: &str) -> reqwest::RequestBuilder {
+    /// door where `tell` says so.
+    fn signed(
+        &self,
+        request: reqwest::RequestBuilder,
+        signature: &str,
+        tell: Tell,
+    ) -> reqwest::RequestBuilder {
         let request = request.header(crate::peer::HEADER, signature);
-        match &self.door {
+        match self.door.as_ref().filter(|_| tell == Tell::Door) {
             Some(door) => {
                 let mut value = header::HeaderValue::from_str(door.as_str()).expect("hex digits");
                 value.set_sensitive(true);
@@ -859,23 +864,23 @@ impl Peers {
         }
     }
 
-    /// `GET path` at `domain` with the `Moose-Peer` header `signature`
-    /// (and the `Moose-Grant` header `grant`, when given), under the
-    /// same fetch rules as cards: HTTPS to a public address (or the origin
-    /// `MOOSE_PEER_ORIGINS` names), no redirects. The whole
-    /// call (connecting, the answer and its body) has `timeout`; a body
+    /// `GET path` at `domain` with the `Moose-Peer` header `signature`, and
+    /// this server's door if `tell` says so (and the `Moose-Grant` header
+    /// `grant`, when given), under the same fetch rules as cards: HTTPS to a
+    /// public address (or the origin `MOOSE_PEER_ORIGINS` names), no
+    /// redirects. The whole call (connecting, the answer and its body) has `timeout`; a body
     /// past `max_bytes` fails it.
     pub async fn get(
         &self,
         domain: &Host,
         path: &str,
-        signature: &str,
+        (signature, tell): (&str, Tell),
         grant: Option<&str>,
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<Answer, String> {
         let request = |client: &reqwest::Client, url| {
-            let request = self.signed(client.get(url).timeout(timeout), signature);
+            let request = self.signed(client.get(url).timeout(timeout), signature, tell);
             match grant {
                 Some(grant) => request.header(crate::peer::GRANT_HEADER, grant),
                 None => request,
@@ -892,14 +897,14 @@ impl Peers {
         &self,
         domain: &Host,
         path: &str,
-        signature: &str,
+        (signature, tell): (&str, Tell),
         body: Vec<u8>,
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
         let body = axum::body::Bytes::from(body);
         let request = |client: &reqwest::Client, url| {
-            self.signed(client.post(url), signature)
+            self.signed(client.post(url), signature, tell)
                 .header(header::CONTENT_TYPE, "application/x-protobuf")
                 .body(body.clone())
                 .timeout(timeout)
@@ -927,14 +932,14 @@ impl Peers {
         &self,
         domain: &Host,
         path: &str,
-        signature: &str,
+        (signature, tell): (&str, Tell),
         body: Vec<u8>,
         timeout: Duration,
         lasting: Duration,
     ) -> Result<reqwest::Response, String> {
         let body = axum::body::Bytes::from(body);
         let request = |client: &reqwest::Client, url| {
-            self.signed(client.post(url), signature)
+            self.signed(client.post(url), signature, tell)
                 .header(header::CONTENT_TYPE, "application/x-protobuf")
                 .body(body.clone())
                 .timeout(lasting)
@@ -1304,9 +1309,16 @@ mod tests {
         }
         answering.await.unwrap();
         errors.push(peers.key(&domain, false).await.unwrap_err().to_string());
-        let posted = peers.post(&domain, "/v1/x", "", Vec::new(), within, 5);
+        let posted = peers.post(&domain, "/v1/x", ("", Tell::Nothing), Vec::new(), within, 5);
         errors.push(posted.await.unwrap_err());
-        let streamed = peers.post_streaming(&domain, "/v1/x", "", Vec::new(), within, within);
+        let streamed = peers.post_streaming(
+            &domain,
+            "/v1/x",
+            ("", Tell::Nothing),
+            Vec::new(),
+            within,
+            within,
+        );
         errors.push(streamed.await.unwrap_err());
         for error in errors {
             assert!(error.contains("far.example"), "{error}");

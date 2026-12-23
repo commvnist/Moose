@@ -821,17 +821,22 @@ pub(crate) async fn opened_ready(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
-        door: door_for(app, member),
+        door: door_for(app, member, &session.identity).await,
         ..Default::default()
     }
 }
 
 /// This server's door, for a member: also where it isn't private, so that
-/// apps have it before they need it.
-fn door_for(app: &App, member: bool) -> String {
-    let door = app.config.door.as_ref().filter(|_| member);
-    door.map(|door| door.as_str().to_owned())
-        .unwrap_or_default()
+/// apps have it before they need it. None for someone banned from this
+/// server's community, in any conversation.
+async fn door_for(app: &App, member: bool, identity: &PublicKey) -> String {
+    let Some(door) = app.config.door.as_ref().filter(|_| member) else {
+        return String::new();
+    };
+    match crate::doors::tell_for(app, identity).await {
+        crate::doors::Tell::Door => door.as_str().to_owned(),
+        crate::doors::Tell::Nothing => String::new(),
+    }
 }
 
 fn bots_off() -> ApiError {
@@ -1024,7 +1029,7 @@ async fn run(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
-        door: door_for(&app, member),
+        door: door_for(&app, member, &session.identity).await,
         ..Default::default()
     };
     if through_door
@@ -1176,6 +1181,12 @@ async fn run(
                         to.error(request.request_id, &e, "account ended")
                     } else {
                         opened.open(request.space);
+                        if through_door
+                            && community.is_member(&session.identity).await
+                            && let Err(e) = crate::doors::let_in(&app, &session.identity).await
+                        {
+                            tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
+                        }
                         let ready =
                             opened_ready(&app, community, &session, session_id.to_vec())
                                 .await;

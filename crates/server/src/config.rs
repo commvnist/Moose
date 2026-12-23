@@ -330,9 +330,13 @@ impl Config {
         let end = address[start..]
             .find('/')
             .map_or(address.len(), |at| start + at);
-        let host = &address[start..end];
-        let host = host.split_once(':').map_or(host, |(host, _)| host);
-        if !host.eq_ignore_ascii_case(self.domain.as_str()) {
+        // As the domain names its own port: 443 where neither says one. At
+        // another, Caddy isn't what answers.
+        let place = |at: &str| {
+            let (host, port) = at.split_once(':').unwrap_or((at, "443"));
+            (host.to_ascii_lowercase(), port.to_owned())
+        };
+        if place(&address[start..end]) != place(self.domain.as_str()) {
             return address.to_owned();
         }
         format!("{}/{}{}", &address[..end], door.as_str(), &address[end..])
@@ -659,10 +663,14 @@ mod tests {
         let through = format!("https://a.example/{DOOR}/claim#x");
         assert_eq!(private.reached("https://a.example/claim#x"), through);
         assert_eq!(
-            private.reached("wss://a.example:8443"),
-            format!("wss://a.example:8443/{DOOR}")
+            private.reached("wss://A.example:443"),
+            format!("wss://A.example:443/{DOOR}")
         );
-        for other in ["wss://calls.example/x", "wss://a.example.com/x"] {
+        for other in [
+            "wss://calls.example/x",
+            "wss://a.example.com/x",
+            "wss://a.example:8443",
+        ] {
             assert_eq!(private.reached(other), other);
         }
         let known = read(&[("MOOSE_DOOR", DOOR), ("MOOSE_PRIVATE", "false")]).unwrap();

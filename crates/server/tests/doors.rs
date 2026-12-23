@@ -551,3 +551,440 @@ async fn the_setup_link_carries_the_door_while_private() {
     assert!(made.unwrap().starts_with(&begins));
     std::fs::remove_dir_all(&config.media_dir).unwrap();
 }
+
+/// A request's path, and the door that came with it.
+type Asked = (String, Option<String>);
+
+/// A server of another's making: what it is asked, with the door each
+/// request carried.
+#[derive(Clone)]
+struct Other {
+    asked: Arc<Mutex<Vec<Asked>>>,
+    origin: webauthn_rs::prelude::Url,
+}
+
+impl Other {
+    /// Answers after `wait`: 204 to a hello, where `greets`, and 404 with
+    /// nothing in it to all else.
+    async fn start(greets: bool, wait: Duration) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::<Mutex<Vec<_>>>::default();
+        let heard = asked.clone();
+        let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let door = request.headers().get(doors::HEADER);
+            let door = door.map(|door| door.to_str().unwrap().to_owned());
+            let path = request.uri().path().to_owned();
+            let hello = path == doors::HELLO;
+            heard.lock().unwrap().push((path, door));
+            async move {
+                tokio::time::sleep(wait).await;
+                if greets && hello {
+                    axum::http::StatusCode::NO_CONTENT
+                } else {
+                    axum::http::StatusCode::NOT_FOUND
+                }
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self {
+            asked,
+            origin: origin.parse().unwrap(),
+        }
+    }
+
+    /// The doors that came with requests whose path begins with `path`.
+    fn doors(&self, path: &str) -> Vec<Option<String>> {
+        let asked = self.asked.lock().unwrap();
+        let asked = asked.iter().filter(|(at, _)| at.starts_with(path));
+        asked.map(|(_, door)| door.clone()).collect()
+    }
+}
+
+/// Anyone can sign in and name any server to copy a conversation from.
+#[tokio::test]
+async fn a_server_only_a_stranger_named_isnt_told_the_door() {
+    let far = Other::start(true, Duration::ZERO).await;
+    let server = servers_each(&[A], |_, _, c| {
+        c.door = Door::parse(FIRST);
+        c.peer_origins
+            .insert(host("far.example"), far.origin.clone());
+    })
+    .await
+    .remove(0);
+    let ask = async |person: &Person, address: &str| {
+        let (mut client, _) =
+            Client::login_with(&server, person, person.document_at(address, 1)).await;
+        let _ = client
+            .request(Request::MoveSpace(pb::MoveSpace {
+                from: "far.example".into(),
+                space: 7,
+                root_hash: vec![7; 32],
+                grant: None,
+            }))
+            .await;
+        let _ = client
+            .request(Request::KeepReplica(pb::KeepReplica {
+                from: "far.example".into(),
+                space: 7,
+                root_hash: vec![7; 32],
+            }))
+            .await;
+    };
+    ask(&Person::new(), "mallory@far.example").await;
+    let told = far.doors("/v1/peer/spaces/7/log");
+    assert!(!told.is_empty(), "it wasn't asked at all");
+    assert!(
+        told.iter().all(Option::is_none),
+        "a stranger's server got the door"
+    );
+
+    // Someone with an account here answers for what they name.
+    let alice = Person::new();
+    account(&server, &alice, "alice@a.example").await;
+    ask(&alice, "alice@a.example").await;
+    let told = far.doors("/v1/peer/spaces/7/log");
+    assert!(told.contains(&Some(FIRST.into())));
+    // Neither made it one this server deals with.
+    assert!(far.doors(doors::HELLO).is_empty());
+}
+
+/// Any member may name any server to move a conversation to.
+#[tokio::test]
+async fn a_server_named_to_move_a_conversation_to_isnt_told_the_door() {
+    let far = Other::start(true, Duration::ZERO).await;
+    let server = servers_each(&[A], |_, _, c| {
+        c.door = Door::parse(FIRST);
+        c.peer_origins
+            .insert(host("far.example"), far.origin.clone());
+    })
+    .await
+    .remove(0);
+    let (alice, bob) = (Person::new(), Person::new());
+    account(&server, &alice, "alice@a.example").await;
+    let who = ((&alice, "alice@a.example"), (&bob, "bob@b.example"));
+    let space = conversation(&server, who.0, who.1).await;
+    let (mut b, _) = Client::login_with(&server, &bob, bob.document_at("bob@b.example", 1)).await;
+    b.open_space(space).await.unwrap();
+    let head = b.head().await.sequence;
+    let to_far = Change::HubMove(pb::HubMove {
+        space: 9,
+        to_domain: "far.example".into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: head,
+        reachability: vec![],
+    });
+    let entry = b.entry(&bob.identity, to_far).await;
+    b.submit(entry).await.unwrap_err();
+    let told = far.doors("/v1/peer/moves/9");
+    assert_eq!(told, [None]);
+}
+
+/// A new link is meant to shut a banned person out.
+#[tokio::test]
+async fn someone_banned_gets_no_new_door_and_their_server_neither() {
+    let far = Other::start(true, Duration::ZERO).await;
+    let (server, owner, mut client) = founded_with(|c| {
+        c.door = Door::parse(FIRST);
+        for name in ["far.example", "near.example"] {
+            c.peer_origins.insert(host(name), far.origin.clone());
+        }
+    })
+    .await;
+    // Bob is a member with an account here, and has a conversation here with
+    // Mallory, whose home is elsewhere.
+    let entry = client.entry(&owner.identity, invite(b"open")).await;
+    client.submit(entry).await.unwrap();
+    let (bob, mallory) = (Person::new(), Person::new());
+    let (home, away) = (format!("bob@{DOMAIN}"), "mallory@far.example");
+    let token = account(&server, &bob, &home).await;
+    let (mut at, _) = Client::login_with(&server, &bob, bob.document_at(&home, 1)).await;
+    let joined = Change::Join(pb::Join {
+        invite_code: b"open".to_vec(),
+        identity_document: Some(bob.document_at(&home, 1)),
+        ..Default::default()
+    });
+    let entry = at.entry(&bob.identity, joined).await;
+    at.submit(entry).await.unwrap();
+    let space = conversation(&server, (&bob, &home), (&mallory, away)).await;
+    let door = async |server: &TestServer| -> serde_json::Value {
+        let answer = reqwest::Client::new()
+            .get(format!("http://{}/v1/account/door", server.addr))
+            .bearer_auth(&token)
+            .send();
+        answer.await.unwrap().json().await.unwrap()
+    };
+    let in_conversation = async |server: &TestServer| {
+        let (mut at, _) = Client::login_with(server, &bob, bob.document_at(&home, 1)).await;
+        at.open_space(space).await.unwrap().door
+    };
+    assert_eq!(door(&server).await["door"], FIRST);
+    assert_eq!(in_conversation(&server).await, FIRST);
+    assert!(checked(&server).await.contains(&"banned: 0".into()));
+    let server = server.restart_with(|_| {}).await;
+    until("Mallory's server is greeted", async || {
+        !far.doors(doors::HELLO).is_empty()
+    })
+    .await;
+
+    let (mut client, _) = Client::login(&server, &owner).await;
+    let ban = Change::Ban(pb::Ban {
+        member: bob.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = client.entry(&owner.identity, ban).await;
+    client.submit(entry).await.unwrap();
+    // Nor does one this server no longer deals with.
+    sqlx::query("INSERT INTO doors (domain) VALUES ('near.example')")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let server = server.restart_with(|c| c.door = Door::parse(SECOND)).await;
+    assert_eq!(door(&server).await["door"], serde_json::Value::Null);
+    assert_eq!(in_conversation(&server).await, "");
+    let lines = checked(&server).await;
+    assert!(lines.contains(&"devices: 0".into()), "{lines:?}");
+    assert!(lines.contains(&"banned: 1".into()), "{lines:?}");
+    let greeted = far.doors(doors::HELLO).len();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let told = far.doors("/");
+    assert!(
+        !told.contains(&Some(SECOND.into())),
+        "the new door went out"
+    );
+    assert_eq!(far.doors(doors::HELLO).len(), greeted);
+    let lines = checked(&server).await;
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("far.example") || l.contains("near.example")),
+        "{lines:?}"
+    );
+    // Who has the door goes on using it.
+    let known = post(
+        &server,
+        "/v1/account/door",
+        &token,
+        serde_json::json!({ "door": SECOND }),
+    );
+    assert_eq!(known.await["door"], SECOND);
+
+    // Once the ban is lifted they get it as anyone does, removed from the
+    // community though they still are.
+    let (mut client, _) = Client::login(&server, &owner).await;
+    let unban = Change::Unban(pb::Unban {
+        member: bob.id().to_vec(),
+    });
+    let entry = client.entry(&owner.identity, unban).await;
+    client.submit(entry).await.unwrap();
+    assert_eq!(door(&server).await["door"], SECOND);
+    assert_eq!(in_conversation(&server).await, SECOND);
+    let server = server.restart_with(|_| {}).await;
+    until("Mallory's server is told", async || {
+        far.doors(doors::HELLO).contains(&Some(SECOND.into()))
+    })
+    .await;
+    drop(server);
+}
+
+/// People of other servers may be in no community here, only in a
+/// conversation.
+#[tokio::test]
+async fn someone_who_only_shares_a_conversation_is_counted_until_they_come_through() {
+    let server = servers_each(&[A], |_, _, c| c.door = Door::parse(FIRST))
+        .await
+        .remove(0);
+    let (alice, bob) = (Person::new(), Person::new());
+    account(&server, &alice, "alice@a.example").await;
+    let space = conversation(
+        &server,
+        (&alice, "alice@a.example"),
+        (&bob, "bob@b.example"),
+    )
+    .await;
+    assert!(checked(&server).await.contains(&"elsewhere: 1".into()));
+    let (mut came, challenge) = Client::open_through(&server, FIRST).await;
+    let document = bob.document_at("bob@b.example", 1);
+    came.sign_in(&bob, document, challenge).await.unwrap();
+    assert!(checked(&server).await.contains(&"elsewhere: 1".into()));
+    assert!(came.open_space(space).await.unwrap().member);
+    assert!(checked(&server).await.contains(&"elsewhere: 0".into()));
+}
+
+/// One that knew no hello may have been updated: its next request brings
+/// one, and not each of them does.
+#[tokio::test]
+async fn a_server_that_knew_no_hello_is_asked_again_once_it_calls() {
+    let front = Front::default();
+    let Pair { a, b, space, .. } = pair(&front).await;
+    front.set(|gate| gate.doors = vec![FIRST]);
+    let b = b.restart_with(private(FIRST)).await;
+    until_checked(&b, "server: a.example ok").await;
+    let asked = async |ago: i64| {
+        sqlx::query("UPDATE doors SET old = true, asked_at = $1, next_at = $1 + 3600")
+            .bind(moose_server::gateway::now_seconds() as i64 - ago)
+            .execute(&b.pool)
+            .await
+            .unwrap();
+        // Until a round took that in.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        pull(&a, B, space).await.unwrap();
+    };
+    asked(5).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(checked(&b).await.contains(&"server: a.example old".into()));
+    asked(120).await;
+    until_checked(&b, "server: a.example ok").await;
+}
+
+/// Neither's door leads anywhere, so neither takes the other's hello.
+#[tokio::test]
+async fn servers_whose_doors_lead_nowhere_dont_greet_each_other_without_end() {
+    let Pair { a, b, .. } = pair(&Front::default()).await;
+    let a = a.restart_with(|c| c.door = Door::parse(MADE_UP)).await;
+    let b = b.restart_with(|c| c.door = Door::parse(MADE_UP)).await;
+    let tries = async |server: &TestServer| -> i32 {
+        sqlx::query_scalar("SELECT coalesce(max(tries), 0) FROM doors")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    for server in [&a, &b] {
+        until("the first hello", async || tries(server).await > 0).await;
+    }
+    for _ in 0..100 {
+        for (from, to) in [(&a, B), (&b, A)] {
+            let _ = pull(from, to, 1).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let made = (tries(&a).await, tries(&b).await);
+    assert!(made.0 <= 4 && made.1 <= 4, "greeted {made:?} times");
+}
+
+/// Servers that take their time hold up nobody's hello but their own, and
+/// one that answered before comes ahead of them.
+#[tokio::test]
+async fn servers_that_dont_answer_hold_up_no_other() {
+    let slow = Other::start(true, Duration::from_secs(60)).await;
+    let quick = Other::start(true, Duration::ZERO).await;
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.door = Door::parse(FIRST);
+        c.peer_origins
+            .insert(host("quick.example"), quick.origin.clone());
+        for n in 0..80 {
+            let name = format!("dead{n}.example");
+            c.peer_origins.insert(host(&name), slow.origin.clone());
+        }
+        let listed = c.peer_origins.keys().cloned().collect();
+        c.network = Some(moose_server::config::NetworkConfig::Keep(listed));
+    })
+    .await;
+    until_checked(&server, "server: quick.example ok").await;
+    let server = server.restart_with(|c| c.door = Door::parse(SECOND)).await;
+    let started = Instant::now();
+    until_checked(&server, "server: quick.example ok").await;
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+/// What an app asks makes this server ask others: once each, however the
+/// question is put, and not again right after.
+#[tokio::test]
+async fn a_question_for_doors_asks_each_server_once() {
+    let far = Other::start(true, Duration::ZERO).await;
+    let server = servers_each(&[A], |_, _, c| {
+        c.peer_origins
+            .insert(host("far.example"), far.origin.clone());
+    })
+    .await
+    .remove(0);
+    let alice = Person::new();
+    let token = account(&server, &alice, "alice@a.example").await;
+    let bob = Person::new();
+    conversation(
+        &server,
+        (&alice, "alice@a.example"),
+        (&bob, "bob@far.example"),
+    )
+    .await;
+    // Its door, as if it had given it.
+    sqlx::query(
+        "INSERT INTO doors (domain, door) VALUES ('far.example', $1)
+         ON CONFLICT (domain) DO UPDATE SET door = $1",
+    )
+    .bind(FIRST)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let server = server.restart_with(|_| {}).await;
+    until("its door is known", async || {
+        let known = "/v1/x";
+        let _ = server
+            .app
+            .peers
+            .get_public(&host("far.example"), known, Duration::from_secs(5), 10)
+            .await;
+        far.doors(&format!("/{FIRST}")).len() > 1
+    })
+    .await;
+    let confirmed = || {
+        let asked = far.asked.lock().unwrap();
+        let asked = asked.iter().filter(|(at, _)| at.contains("/moose/id/bob"));
+        asked.count()
+    };
+    let before = confirmed();
+    let ways = ["far.example", "FAR.example", "Far.Example"];
+    let servers: Vec<&str> = (0..50).map(|n| ways[n % 3]).collect();
+    let ask = serde_json::json!({ "servers": servers });
+    for _ in 0..3 {
+        let known = post(&server, "/v1/account/doors", &token, ask.clone()).await;
+        assert_eq!(known, serde_json::json!({ "doors": {} }));
+    }
+    // Through the door, and without it, as where Moose doesn't answer.
+    let asked = confirmed() - before;
+    assert!((1..=2).contains(&asked), "asked {asked} times");
+}
+
+/// A ban names one key: the person's others count as banned too, those they
+/// changed to and the one they take part under with their account.
+#[tokio::test]
+async fn a_banned_persons_other_keys_get_no_new_door_either() {
+    let (server, owner, mut client) = founded_with(|c| c.door = Door::parse(FIRST)).await;
+    let (carol, changed, dave, member) =
+        (Person::new(), Person::new(), Person::new(), Person::new());
+    let with_changed = account(&server, &changed, &format!("carol@{DOMAIN}")).await;
+    let with_member = account(&server, &dave, &format!("dave@{DOMAIN}")).await;
+    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
+        .bind(carol.id().to_vec())
+        .bind([b"to ", changed.id().as_bytes().as_slice()].concat())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_member_keys (name, member_key) VALUES ('dave', $1)")
+        .bind(member.id().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let doors = async || {
+        let mut doors = Vec::new();
+        for token in [&with_changed, &with_member] {
+            let answer = reqwest::Client::new()
+                .get(format!("http://{}/v1/account/door", server.addr))
+                .bearer_auth(token)
+                .send();
+            let answer: serde_json::Value = answer.await.unwrap().json().await.unwrap();
+            doors.push(answer["door"].as_str().map(str::to_owned));
+        }
+        doors
+    };
+    assert_eq!(doors().await, [Some(FIRST.into()), Some(FIRST.into())]);
+    for person in [&carol, &member] {
+        let ban = Change::Ban(pb::Ban {
+            member: person.id().to_vec(),
+            ..Default::default()
+        });
+        let entry = client.entry(&owner.identity, ban).await;
+        client.submit(entry).await.unwrap();
+    }
+    assert_eq!(doors().await, [None, None]);
+}

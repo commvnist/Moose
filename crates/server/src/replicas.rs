@@ -404,9 +404,11 @@ impl Follower {
             if pulled.contains(&id) {
                 continue;
             }
+            let tell = crate::doors::tell(app, &from).await;
             let source = Source {
                 id,
                 from,
+                tell,
                 space: space as u64,
                 copier: token,
                 replica: true,
@@ -494,10 +496,14 @@ impl Follower {
                     .map(|id| self.followed[id].source.space.to_string())
                     .collect();
                 let path = format!("/v1/peer/heads?spaces={}", spaces.join(","));
+                // One hub's, so one answer for them all.
+                let tell = self.followed[&page[0]].source.tell;
                 let (app, to, page) = (self.app.clone(), name.clone(), page.to_vec());
                 let task = self.work.spawn(async move {
                     let asked = Instant::now();
-                    let heads = peer::pull(&app, &to, &path, PULL_TIMEOUT, 1 << 20).await;
+                    let heads =
+                        peer::pull_granted(&app, &to, &path, tell, None, PULL_TIMEOUT, 1 << 20)
+                            .await;
                     Done::Heads(page, heads, asked.elapsed())
                 });
                 let hub = name.clone();

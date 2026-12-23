@@ -14,6 +14,7 @@ use moose_core::address::Host;
 use moose_core::community::{
     FAILOVER_AFTER_SECONDS, entry_hash, open_entry, sign_reachability, sign_vouch,
 };
+use moose_server::doors::Tell;
 use moose_server::servers::Answer;
 use tokio::sync::watch;
 
@@ -662,7 +663,7 @@ async fn a_hub_gives_way_to_no_side_that_moves_nothing() {
         .post(
             &to,
             path,
-            &signature,
+            (&signature, Tell::Nothing),
             body,
             Duration::from_secs(10),
             1 << 20,
@@ -1034,7 +1035,14 @@ async fn a_home_answers_whether_it_reaches_a_hub_only_to_another_members_home() 
         let path = path.clone();
         async move {
             app.peers
-                .get(&to, &path, &signature, None, Duration::from_secs(10), 1024)
+                .get(
+                    &to,
+                    &path,
+                    (&signature, Tell::Nothing),
+                    None,
+                    Duration::from_secs(10),
+                    1024,
+                )
                 .await
                 .unwrap()
         }
@@ -1096,7 +1104,7 @@ async fn answer_to(from: &TestServer, to: &str, notice: pb::PeerFailover) -> (u1
         .post(
             &to,
             path,
-            &signature,
+            (&signature, Tell::Nothing),
             body,
             Duration::from_secs(10),
             4 << 20,
@@ -2078,4 +2086,54 @@ async fn a_hub_takes_no_failover_signed_in_its_future() {
         let taken = usize::from(!refused);
         assert_eq!(log_head(a, chat.space).await as usize, head + taken);
     }
+}
+
+/// A private server's Caddy answers 404 with nothing in it to whoever comes
+/// without its door: such a server isn't taken to hold no copy.
+#[tokio::test]
+async fn a_server_that_doesnt_say_it_holds_no_copy_is_told_of_a_failover_again() {
+    let (mut all, cut) = three().await;
+    let Split {
+        chat,
+        mut at_b_bob,
+        at_b,
+        ..
+    } = split_conversation(&all).await;
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(&all[1], at_b).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved).await.unwrap();
+
+    let moose = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let says = moose.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move || {
+        let body = if says.load(std::sync::atomic::Ordering::SeqCst) {
+            r#"{"code":"PEER_NOT_NAMED","message":"No.","reference":"r"}"#
+        } else {
+            ""
+        };
+        std::future::ready((axum::http::StatusCode::NOT_FOUND, body))
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let far = Host::parse("far.example").unwrap();
+    let b = all.remove(1);
+    let b = b
+        .restart_with(|c| {
+            c.peer_origins.insert(far, origin.parse().unwrap());
+        })
+        .await;
+    sqlx::query("INSERT INTO failover_notices (space, domain) VALUES ($1, 'far.example')")
+        .bind(at_b as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    assert!(
+        tell_until_answered(&b, at_b, "far.example").await,
+        "an answer that isn't Moose's was taken for one"
+    );
+    moose.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!tell_until_answered(&b, at_b, "far.example").await);
 }
