@@ -19,10 +19,43 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
       const page = await context.newPage();
       await page.goto(server.resolvedUrls!.local[0]);
       await page.evaluate(async (path) => {
-        const { Store } = await import(path);
+        const { Store, systemPinSecret, sha256 } = await import(path);
         const secret = new Uint8Array(32).fill(7);
+        /// A secret of its own for each kind of way.
+        const secrets: Record<string, Uint8Array> = {
+          pin: secret,
+          passkey: new Uint8Array(32).fill(1),
+          system: new Uint8Array(32).fill(2),
+          account: new Uint8Array(32).fill(3),
+          "system-pin": await systemPinSecret(secret, new Uint8Array(32).fill(2)),
+        };
+        const cost = { salt: new Uint8Array(16), m: 1, t: 1, p: 1 };
+        const ways: Record<string, object> = {
+          pin: { kind: "pin", ...cost, digits: false },
+          passkey: { kind: "passkey", credentialId: "c", salt: new Uint8Array(32) },
+          system: { kind: "system" },
+          account: { kind: "account", item: "device-key/00" },
+          "system-pin": { kind: "system-pin", ...cost },
+        };
         const is = {
           secret,
+          secrets,
+          systemPinSecret,
+          /// What the system's key store sealed, as far as the store knows.
+          seal: { blob: new Uint8Array([9, 9]), hash: await sha256(secrets.system) },
+          /// The way of `kind` to set, with its secret.
+          way: (kind: string) => ({ secret: secrets[kind], way: ways[kind] }),
+          proof: (kind: string) => ({ kind, secret: secrets[kind] }),
+          keep: (kinds: string[], history: unknown = false) => store.startKeeping(kinds.map(is.way), is.seal, history, null),
+          /// What opening the store as it is with `kind` says; it stays as
+          /// it is.
+          opens: async (kind: string, secret = secrets[kind]) => {
+            const fresh = await Store.open();
+            return fresh.unlock({ kind, secret }, true, null).then(
+              async () => ((await fresh.load())?.home ?? "opened") as string,
+              (error: Error) => error.message,
+            );
+          },
           /// Sets a first lock, a PIN.
           lock: (history: unknown = false) =>
             store.relock(
@@ -601,6 +634,156 @@ test("an account forgotten leaves none of the messages waiting beside it", async
   expect(waiting).toBe(1);
   await expect.poll(() => page.evaluate(() => is.records("account").then((r: any) => r.length))).toBe(0);
   expect(await page.evaluate(() => is.records("unkept").then((r: any) => r.length))).toBe(0);
+});
+
+const WRONG: Record<string, string> = {
+  system: "The system's key store doesn't open this device.",
+  "system-pin": "That PIN isn't right.",
+  pin: "That passphrase isn't right.",
+  account: "That account doesn't open this device.",
+};
+
+test("each way opens a device kept by the system's key store, and no other secret does", async ({ tab }) => {
+  for (const kinds of [["system", "account"], ["system", "pin", "account"], ["pin", "account"], ["system-pin", "account"]]) {
+    const page = await tab();
+    await page.evaluate(async (kinds) => {
+      await store.save({ home: "here.example" }, []);
+      await is.keep(kinds);
+    }, kinds);
+    const said = await page.evaluate(
+      async (kinds) => {
+        const all: Record<string, string[]> = {};
+        for (const kind of kinds) {
+          all[kind] = [await is.opens(kind)];
+          for (const other of ["pin", "system", "account", "system-pin"]) {
+            if (other !== kind) all[kind].push(await is.opens(kind, is.secrets[other]));
+          }
+        }
+        return all;
+      },
+      kinds,
+    );
+    for (const kind of kinds) expect(said[kind], `${kind} of ${kinds}`).toEqual(["here.example", WRONG[kind], WRONG[kind], WRONG[kind]]);
+    // Nothing asked only where the system's key store opens it.
+    expect(await page.evaluate(() => store.asksProof())).toBe(!kinds.includes("system"));
+    await page.evaluate(() => store.forget());
+    await page.close();
+  }
+});
+
+test("a PIN tied to the system's key store can't be tried without what it seals", async ({ tab }) => {
+  const page = await tab();
+  await page.evaluate(() => is.keep(["system-pin", "account"]));
+  const [bare, other] = await page.evaluate(async () => [
+    await is.opens("system-pin", is.secrets.pin),
+    await is.opens("system-pin", await is.systemPinSecret(is.secrets.pin, new Uint8Array(32))),
+  ]);
+  expect([bare, other]).toEqual([WRONG["system-pin"], WRONG["system-pin"]]);
+  // The blob that is kept says which secret it needs, not what it is.
+  const lock = await page.evaluate(async () => (await is.records("lock"))[0][1]);
+  expect(Object.keys(lock.system).sort()).toEqual(["blob", "hash"]);
+});
+
+test("a device kept by the system's key store leaves nothing the old key opens", async ({ tab }) => {
+  const page = await tab();
+  const left = await page.evaluate(async () => {
+    const [[, old]] = await is.records("key");
+    await store.save({ home: "here.example" }, [{ text: "queued" }]);
+    await is.write("a draft");
+    await is.keep(["system", "account"]);
+    const all: [string, any][] = await is.records("");
+    const opens: string[] = [];
+    // Each sealed record, and each wrap of the lock's ways.
+    const sealed = all.filter(([, r]) => r?.iv && r?.data).concat(
+      (all.find(([name]) => name === "lock")![1].ways as any[]).map((w) => [`way ${w.kind}`, w.wrap]),
+    );
+    for (const [name, { iv, data }] of sealed) {
+      for (const additionalData of [undefined, new TextEncoder().encode(JSON.stringify("moose.v1 device-lock wrap"))]) {
+        await crypto.subtle.decrypt({ name: "AES-GCM", iv, ...(additionalData ? { additionalData } : {}) }, old, data).then(
+          () => opens.push(name),
+          () => undefined,
+        );
+      }
+    }
+    return { opens, sealed: sealed.map(([name]) => name).sort(), keys: all.filter(([, r]) => r instanceof CryptoKey || Object.values(r ?? {}).some((v) => v instanceof CryptoKey)).map(([name]) => name) };
+  });
+  expect(left.opens).toEqual([]);
+  expect(left.keys).toEqual([]);
+  expect(left.sealed).toEqual(["account@2", "account@2-queued", "drafts@2", "lock-recovery@2", "way account", "way system"]);
+});
+
+test("a device kept by the system's key store changes how it opens, by the secret of a way it has", async ({ tab }) => {
+  const page = await tab();
+  const said = await page.evaluate(async () => {
+    const said: [string, string][] = [];
+    const change = (current: unknown, next: object) =>
+      store.relock(current, next, false, null, null).then(() => "changed", (error: Error) => error.message);
+    await store.save({ home: "here.example" }, []);
+    await is.keep(["system", "account"]);
+    const all = { system: "keep", account: "keep" };
+    said.push(["no proof", await change(null, { ...all, pin: is.way("pin") })]);
+    said.push(["a wrong one", await change({ kind: "system", secret: is.secrets.pin }, { ...all, pin: is.way("pin") })]);
+    said.push(["a device password", await change(is.proof("system"), { ...all, pin: is.way("pin") })]);
+    said.push(["asked each time", await change(is.proof("system"), { pin: "keep", account: "keep" })]);
+    said.push(["system", await is.opens("system")]);
+    said.push(["a PIN instead", await change(is.proof("pin"), { "system-pin": is.way("system-pin"), account: "keep" })]);
+    said.push(["pin", await is.opens("pin")]);
+    said.push(["system-pin", await is.opens("system-pin")]);
+    said.push(["not asked", await change(is.proof("system-pin"), { system: is.way("system"), account: "keep" })]);
+    said.push(["system", await is.opens("system")]);
+    said.push(["account", await is.opens("account")]);
+    said.push(["off", await change(is.proof("account"), {})]);
+    return said;
+  });
+  expect(said).toEqual([
+    ["no proof", "Enter your current PIN or use your passkey."],
+    ["a wrong one", WRONG.system],
+    ["a device password", "changed"],
+    ["asked each time", "changed"],
+    ["system", "This device has no such way to open."],
+    ["a PIN instead", "changed"],
+    ["pin", "This device has no such way to open."],
+    ["system-pin", "here.example"],
+    ["not asked", "changed"],
+    ["system", "here.example"],
+    ["account", "here.example"],
+    ["off", "changed"],
+  ]);
+  // Off, it opens as a device never locked, and keeps nothing of the store's.
+  await page.close();
+  const after = await tab();
+  expect(await after.evaluate(async () => (await store.load()).home)).toBe("here.example");
+  const lock = await after.evaluate(async () => (await is.records("lock")).filter(([name]: [string]) => name !== "lock-auths@2").map(([name, l]: [string, any]) => [name, l.ways?.map((w: any) => w.kind), !!l.system]));
+  expect(lock).toEqual([["lock", ["device"], false]]);
+});
+
+test("remote wipe takes the account's secret as its second proof", async ({ tab }) => {
+  const page = await tab();
+  const said = await page.evaluate(async () => {
+    // The home's side: a share opens by the hash of either proof.
+    const shares = new Map<string, { share: Uint8Array; auths: string[] }>();
+    const home = {
+      open: async (id: string, auth: Uint8Array) => {
+        const kept = shares.get(id);
+        if (!kept?.auths.includes(auth.join())) throw new Error("no share");
+        return { share: kept.share, failures: 0 };
+      },
+      put: async (id: string, share: Uint8Array, auths: Uint8Array[]) => void shares.set(id, { share, auths: auths.map((a) => a.join()) }),
+      remove: async (id: string) => void shares.delete(id),
+    };
+    await store.save({ home: "here.example" }, []);
+    await is.keep(["system-pin", "account"]);
+    await store.relock(is.proof("system-pin"), { "system-pin": "keep", account: "keep" }, false, home, home);
+    const opens = async (kind: string, home: unknown) => {
+      const { Store } = await import("/src/store.ts" as string);
+      const fresh = await Store.open();
+      return fresh.unlock(is.proof(kind), false, home).then(() => "opened", (error: Error) => error.message);
+    };
+    const said = [[...shares.values()].map((s) => s.auths.length), await opens("account", home), await opens("system-pin", home), await opens("account", null)];
+    shares.clear();
+    return [...said, await opens("account", home), await opens("system-pin", home)];
+  });
+  expect(said).toEqual([[2], "opened", "opened", "This lock needs its home server.", "no share", "no share"]);
 });
 
 test("a tab that opened before another set a lock writes nothing under the old key", async ({ tab }) => {

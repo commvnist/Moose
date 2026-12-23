@@ -86,6 +86,12 @@ services:
       MOOSE_LIVEKIT_API_URL: http://livekit:7880
       MOOSE_LIVEKIT_API_KEY: moose
       MOOSE_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run sudo moose update, which sets it}
+      # Private mode: whether strangers get an empty page (sudo moose
+      # private), the secret in this server's links, and the one before it
+      # while that still works.
+      MOOSE_PRIVATE: ${MOOSE_PRIVATE:-false}
+      MOOSE_DOOR: ${MOOSE_DOOR:?run sudo moose update, which sets it}
+      MOOSE_DOOR_BEFORE: ${MOOSE_DOOR_BEFORE:-${MOOSE_DOOR}}
       # Whether calls may run on a nearer server, and this one's call
       # service for others' calls.
       MOOSE_FEDERATED_CALLS: ${MOOSE_FEDERATED_CALLS:-true}
@@ -173,6 +179,10 @@ services:
     environment:
       MOOSE_DOMAIN: ${MOOSE_DOMAIN}
       MOOSE_TLS: ${MOOSE_TLS:-public}
+      # Never empty: the Caddyfile would take that for a door.
+      MOOSE_DOOR: ${MOOSE_DOOR:?run sudo moose update, which sets it}
+      MOOSE_DOOR_BEFORE: ${MOOSE_DOOR_BEFORE:-${MOOSE_DOOR}}
+      MOOSE_PRIVATE: ${MOOSE_PRIVATE:-false}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

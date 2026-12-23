@@ -15,14 +15,16 @@ with the phone and a USB cable can read the app's data from.
 API, other servers and the WebSocket go to the network unchanged. Web links open in the browser.
 
 On first start the app shows a setup page (shared with the desktop app):
-paste an invite link or your server's setup link, or share an invite
-link to Moose from another app. A `moose://chat.example/invite#…`
+paste an invite link, a private server's link or your server's setup link, or
+share one to Moose from another app. A `moose://chat.example/invite#…`
 (or `…/claim#…`) link from a browser or another app opens the app at
 that link too
 (`Routes.linkFromAppLink`); over a page of the app, such as a call, it
 asks before leaving it, as it does for an invite link in a message. Once a link has done its job, the app opens that
 server at each start. Long-press the app icon for "Servers and invites"
 to open another link or switch to another server you have an account on.
+A private server's link has its door first in the path; the app opens it at the
+page's own address, as the desktop app does (desktop/README.md).
 
 The app signs in with a password (OPAQUE: the server never learns it).
 Passkeys in an Android app need each server to publish a Digital Asset
@@ -34,6 +36,18 @@ app's private storage, and excluded from backups and device transfers.
 Once the person locks the device (Settings › Lock this device), its key
 is kept only wrapped under a PIN or passphrase (record 0007), the same
 code as the website's.
+
+The page can have the phone seal a secret of 32 bytes and open it again
+(`SystemKey.java`), under a key in the Android Keystore that never leaves it,
+in the phone's security chip where there is one. What was sealed opens only on
+this phone, and only for the page of the server it was sealed on; the app
+keeps none of it. The page reaches this through a message listener
+(`KeyBridge.java`), which answers the app's own page and no frame within it.
+A WebView too old for such a listener has no key store. The key goes when the
+app is uninstalled or its data is cleared.
+Before Android 12 a Keystore that fails can't be told from one without the key,
+so the app remembers that it made one, and makes no other. A key that failed in
+5 runs in a row is told as lost, and kept.
 
 ## Install and update
 
@@ -99,8 +113,17 @@ Each push and pull request that changes the app builds a debug APK in GitHub
 Actions (the `apps` workflow's `moose-android-debug` artifact), which takes a
 GitHub account to download.
 
-`native/app/src/test` holds unit tests for which addresses run as the app
-(`./gradlew testDebugUnitTest`).
+`native/app/src/test` holds unit tests for which addresses run as the app and
+who reaches the key store (`./gradlew testDebugUnitTest`).
+`native/app/src/androidTest` tries the real key store and the real WebView, on
+an emulator or a phone without an account in the app. Run it twice: the second
+run opens what the first one sealed. `./gradlew connectedAndroidTest` would
+uninstall the app in between, so:
+
+```sh
+./gradlew installDebug installDebugAndroidTest
+adb shell am instrument -w io.github.commvnist.moose.test/androidx.test.runner.AndroidJUnitRunner
+```
 
 ## Release builds
 

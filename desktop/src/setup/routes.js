@@ -6,6 +6,50 @@
 /// The paths the web app answers itself (App.tsx `route()`).
 const APP_PATHS = new Set(["/", "/invite", "/claim", "/join"]);
 
+/// A private server's door: the first part of the path in a link people
+/// send (`https://chat.example/<door>/invite#…`), the end of the fragment in
+/// the page's own address (`https://chat.example/invite#…!<door>`), which no
+/// request carries.
+const DOOR = "[0-9a-f]{32}";
+const DOOR_FIRST = new RegExp(`^/(${DOOR})(/.*)?$`);
+const DOOR_LAST = new RegExp(`!(${DOOR})$`);
+/// The pages whose address can hold the door of the server they are on.
+const LETS_IN = ["/", "/invite", "/claim"];
+
+/**
+ * The page's own address for `url`, where that is a page behind a door;
+ * any other `url` as it is.
+ * @param {URL} url
+ */
+export function pageOf(url) {
+  const [, door, page = "/"] = DOOR_FIRST.exec(url.pathname) ?? [];
+  if (!door || !LETS_IN.includes(page) || DOOR_LAST.test(url.hash)) return url;
+  if (page === "/" ? url.hash.length > 1 || url.search : url.hash.length <= 1) return url;
+  const its = new URL(url);
+  its.pathname = page;
+  its.hash = `${url.hash.slice(1)}!${door}`;
+  return its;
+}
+
+/**
+ * The door of `url`'s own server, where the link has it, or null. The door at
+ * the end of `/join`'s fragment is the other server's.
+ * @param {URL} url
+ */
+export function doorOf(url) {
+  const last = LETS_IN.includes(url.pathname) ? DOOR_LAST.exec(url.hash)?.[1] : undefined;
+  return DOOR_FIRST.exec(url.pathname)?.[1] ?? last ?? null;
+}
+
+/**
+ * Whether `url` is the app's root on its server, where a link has done its
+ * job: not yet while the address holds a door.
+ * @param {URL} url
+ */
+export function isAppRoot(url) {
+  return isAppOrigin(url) && url.pathname === "/" && !DOOR_LAST.test(url.hash);
+}
+
 /**
  * Whether `url` is on a server the app may run its pages for: any server
  * over HTTPS, and over plain HTTP only this machine (for development).
@@ -30,23 +74,38 @@ export function isAppPage(url) {
 
 /**
  * The page to open for a link someone pasted: an invite or setup link
- * (`https://chat.example/invite#…`, `…/claim#…`), else null.
+ * (`https://chat.example/invite#…`, `…/claim#…`), or a private server's own
+ * (`https://chat.example/<door>/`), else null.
  * @param {string} text
  * @returns {URL | null}
  */
 export function linkToOpen(text) {
   let url;
   try {
-    url = new URL(text.trim());
+    url = pageOf(new URL(text.trim()));
   } catch {
     return null;
   }
-  const opens = url.pathname === "/invite" || url.pathname === "/claim";
-  return opens && url.hash.length > 1 && isAppOrigin(url) ? url : null;
+  if (!isAppOrigin(url)) return null;
+  const secret = url.hash.slice(1).replace(DOOR_LAST, "");
+  const link = (url.pathname === "/invite" || url.pathname === "/claim") && secret !== "";
+  const server = url.pathname === "/" && secret === "" && DOOR_LAST.test(url.hash) && !url.search;
+  return link || server ? url : null;
 }
 
 /**
- * The invite or setup link a `moose://` link stands for, the scheme the
+ * The page to open for what someone typed: a link, with or without the
+ * `https://`.
+ * @param {string} text
+ * @returns {URL | null}
+ */
+export function typedLink(text) {
+  const typed = text.trim();
+  return linkToOpen(/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : `https://${typed}`);
+}
+
+/**
+ * The link of those a `moose://` link stands for, the scheme the
  * app is registered for: `moose://chat.example/invite#…` is
  * `https://chat.example/invite#…`. Null for anything else.
  * @param {string} text
@@ -66,14 +125,15 @@ export function linkFromAppLink(text) {
 
 /**
  * Whether a page at `from` may move the window to `to`. The setup page
- * opens only invite and setup links; an app page opens other app pages,
- * and another server's root only as part of a link (never a bare
- * address, which is an ordinary web link to open in the browser).
+ * opens only links (`linkToOpen`); an app page opens other app pages, and
+ * another server's root only with its door (never a bare address, which is
+ * an ordinary web link to open in the browser). A page behind a door is
+ * asked about as `pageOf` gives it.
  * @param {URL} from
  * @param {URL} to
  */
 export function mayNavigate(from, to) {
   if (from.protocol === "moose-app:") return linkToOpen(to.href) !== null;
   if (!isAppPage(from) || !isAppPage(to)) return false;
-  return to.pathname !== "/" || to.origin === from.origin;
+  return to.pathname !== "/" || to.origin === from.origin || linkToOpen(to.href) !== null;
 }

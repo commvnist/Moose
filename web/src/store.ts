@@ -7,7 +7,9 @@
 // but never export it, which guards against scripts taking the data away,
 // not against a copy of the profile on disk. Once locked, the storage key
 // is kept only wrapped, under a key a PIN or passphrase gives (through
-// Argon2id), so a copy opens nothing without it (docs/design/0003).
+// Argon2id), so a copy opens nothing without it (docs/design/0003). In the
+// apps it can also be wrapped under a secret that the system's key store
+// seals, and under one in the account's vault.
 
 import type { PlaceEntry } from "./levels";
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
@@ -16,6 +18,7 @@ import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
+import type { VaultSeen } from "./vault";
 
 const DB = "moose";
 const STORE = "kv";
@@ -80,6 +83,9 @@ export interface ListEntry {
   /// The account left this community, its home server's, which stays
   /// listed: its other devices, not told why they are out, can say so.
   left?: boolean;
+  /// Whether the account takes part there under a member key: a device that
+  /// hasn't got it yet waits for it. Apps up to 0.9.x don't say.
+  member?: boolean;
 }
 
 /// A member key the account takes part in one community under (decision
@@ -325,6 +331,19 @@ export interface Saved {
   };
   /// Member keys, as the vault item `members` last merged here.
   members?: MemberEntry[];
+  /// The highest counters this device saw in the vault (vault.ts).
+  vaultSeen?: VaultSeen;
+  /// When the home last gave this device an older copy of the lists;
+  /// `back`: the newer ones were put back; `kept`: no other device is left
+  /// that could have them, so this one's stand; `done`: the person has read
+  /// so.
+  olderLists?: { at: number; back: boolean; kept?: true; done?: true };
+  /// The person signed in though the home left some of the lists out: nothing
+  /// waits for those, until they are here.
+  listsAnyway?: true;
+  /// When the lists this device signed in with last changed, until the person
+  /// has read so.
+  listsFrom?: number;
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
   notify?: SavedNotify;
@@ -448,13 +467,71 @@ export interface PasskeyWay {
   shared?: Uint8Array<ArrayBuffer>;
 }
 
-export type Way = PinWay | PasskeyWay | DeviceWay;
+/// The secret that the system's key store seals (`Lock.system`) opens the
+/// device with nothing asked.
+export interface SystemWay {
+  kind: "system";
+  wrap: Sealed;
+}
 
-/// A way to set, with its secret: the PIN's or the passkey's.
-export type NewWay = { secret: Uint8Array<ArrayBuffer>; way: Omit<PinWay, "wrap"> | Omit<PasskeyWay, "wrap"> };
+/// A PIN joined with that secret (`systemPinSecret`): from a copy of the
+/// data alone, a PIN can't be tried.
+export interface SystemPinWay {
+  kind: "system-pin";
+  /// As in `PinWay`; digits only.
+  salt: Uint8Array<ArrayBuffer>;
+  m: number;
+  t: number;
+  p: number;
+  wrap: Sealed;
+  shared?: Uint8Array<ArrayBuffer>;
+}
+
+/// A secret in the account's vault, which signing in gives where the other
+/// ways are lost.
+export interface AccountWay {
+  kind: "account";
+  /// The vault item that holds it.
+  item: string;
+  wrap: Sealed;
+  shared?: Uint8Array<ArrayBuffer>;
+}
+
+export type Way = PinWay | PasskeyWay | DeviceWay | SystemWay | SystemPinWay | AccountWay;
+type Kind = Exclude<Way["kind"], "device">;
+type Bare<W> = W extends Way ? Omit<W, "wrap" | "shared"> : never;
+
+/// A way to set, with its 32-byte secret.
+export type NewWay = { secret: Uint8Array<ArrayBuffer>; way: Bare<Exclude<Way, DeviceWay>> };
 
 /// The secret of a way set now, proving the person may change the lock.
-export type Proof = { kind: "pin" | "passkey"; secret: Uint8Array<ArrayBuffer> };
+export type Proof = { kind: Kind; secret: Uint8Array<ArrayBuffer> };
+
+/// Each way as a change leaves it: set anew, kept as it is, or dropped
+/// (null, or left out).
+export type NextWays = Partial<Record<Kind, NewWay | "keep" | null>>;
+
+/// A secret sealed by the system's key store, with its SHA-256, which tells
+/// it from another the store may answer. It is random, so the hash gives
+/// nothing away.
+export interface SystemSeal {
+  blob: Uint8Array<ArrayBuffer>;
+  hash: Uint8Array<ArrayBuffer>;
+  /// Sealed anew as the store asked, in this run of the app: it takes the
+  /// first one's place once it opened in another.
+  next?: { blob: Uint8Array<ArrayBuffer>; run: string };
+}
+
+/// What was made to have the system's key store open this device, until it
+/// is seen to open in another run of the app.
+export interface Trial {
+  system: SystemSeal;
+  /// The vault item, with the SHA-256 of its secret; none for an account
+  /// without a password.
+  account: { item: string; hash: Uint8Array<ArrayBuffer> } | null;
+  /// The run of the app that made it.
+  run: string;
+}
 
 /// The home's side of remote wipe, as the worker reaches it. `open` throws
 /// `RemoteWrong` for a wrong proof and `LockGone` once the share is gone.
@@ -503,6 +580,9 @@ interface Lock {
   /// Shares the home may still hold that this lock no longer uses, to be
   /// deleted there.
   stale?: string[];
+  /// The secret `system` and `system-pin` need. Kept without either too, as
+  /// it is known to open: it opens nothing by itself then.
+  system?: SystemSeal;
 }
 
 /// What the unlock screen needs to know.
@@ -510,6 +590,10 @@ export interface LockInfo {
   remote?: boolean;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: Uint8Array<ArrayBuffer> };
+  /// The system's key store opens it with nothing asked.
+  system?: boolean;
+  /// The account can.
+  account?: boolean;
 }
 
 /// The storage key was replaced by another tab: this one must reload.
@@ -535,12 +619,27 @@ const AUTHS = "lock-auths@2";
 /// proof kept for a way since replaced is never sent), and the wrong
 /// tries the home had counted for its share when this device last opened.
 type KeptAuth = { salt: number[]; auth: number[] };
-type Auths = { pin?: KeptAuth; passkey?: KeptAuth; seen?: { id: string; failures: number } };
+type Auths = Partial<Record<Salted["kind"], KeptAuth>> & { seen?: { id: string; failures: number } };
+/// The ways with a salt. The account's proof isn't kept beside theirs: its
+/// secret is (`RECOVERY`).
+type Salted = PinWay | PasskeyWay | SystemPinWay;
+const SALTED = ["pin", "passkey", "system-pin"] as const;
+type NewAuths = Partial<Record<Kind, Uint8Array<ArrayBuffer>>>;
 
 /// Whether `kept` was noted for `way`, by its salt.
-function keptFor(kept: KeptAuth | undefined, way: PinWay | PasskeyWay): kept is KeptAuth {
+function keptFor(kept: KeptAuth | undefined, way: Salted): kept is KeptAuth {
   return !!kept && kept.salt.length === way.salt.length && kept.salt.every((b, i) => b === way.salt[i]);
 }
+
+/// This device's own copy of the secret its vault item holds, sealed under
+/// the storage key: what the vault lost is put back from it.
+const RECOVERY = "lock-recovery@2";
+export interface DeviceKey {
+  item: string;
+  secret: Uint8Array<ArrayBuffer>;
+}
+/// The `Trial`, in the clear: it holds no secret.
+const TRIAL = "lock-try";
 const WRAP_PLACE = "moose.v1 device-lock wrap";
 /// Kept messages sealed again per transaction while re-keying.
 const REKEY_BATCH = 500;
@@ -569,13 +668,29 @@ async function authOf(secret: Uint8Array<ArrayBuffer>): Promise<Uint8Array<Array
   return new Uint8Array(bits);
 }
 
+/// The secret of a `system-pin` way, from the PIN's (Argon2id) and the one
+/// the system's key store seals.
+export async function systemPinSecret(
+  pin: Uint8Array<ArrayBuffer>,
+  system: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const base = await crypto.subtle.importKey("raw", new Uint8Array([...pin, ...system]), "HKDF", false, ["deriveBits"]);
+  const info = new TextEncoder().encode("moose.v1 device-lock system-pin");
+  const bits = await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info }, base, 256);
+  return new Uint8Array(bits);
+}
+
+export async function sha256(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+}
+
 async function shareKey(share: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", share, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
 /// `way` with its wrap sealed again under `share` (null: as it is).
 async function shareWay(way: Way, share: Uint8Array<ArrayBuffer> | null): Promise<Way> {
-  if (!share || way.kind === "device") return way;
+  if (!share || way.kind === "device" || way.kind === "system") return way;
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv, ...bound(SHARE_PLACE) }, await shareKey(share), way.wrap.data);
   return { ...way, wrap: { iv: way.wrap.iv, data }, shared: iv };
@@ -584,7 +699,7 @@ async function shareWay(way: Way, share: Uint8Array<ArrayBuffer> | null): Promis
 /// `way` with its wrap as only its own key seals it, opening the home's
 /// layer with `share`.
 async function unshareWay(way: Way, share: Uint8Array<ArrayBuffer> | null): Promise<Way> {
-  if (way.kind === "device" || !way.shared) return way;
+  if (way.kind === "device" || way.kind === "system" || !way.shared) return way;
   if (!share) throw new Error("The home's share is needed.");
   const data = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: way.shared, ...bound(SHARE_PLACE) },
@@ -615,8 +730,8 @@ async function unwrapUnder(kek: CryptoKey, wrap: Sealed, extractable = false): P
 }
 
 /// Each new way's `auth`, by kind.
-async function authsOf(news: NewWay[]): Promise<{ pin?: Uint8Array<ArrayBuffer>; passkey?: Uint8Array<ArrayBuffer> }> {
-  const auths: { pin?: Uint8Array<ArrayBuffer>; passkey?: Uint8Array<ArrayBuffer> } = {};
+async function authsOf(news: NewWay[]): Promise<NewAuths> {
+  const auths: NewAuths = {};
   for (const { secret, way } of news) auths[way.kind] = await authOf(secret);
   return auths;
 }
@@ -821,6 +936,9 @@ export class Store {
     for (const way of this.lock.ways) {
       if (way.kind === "pin") info.pin = { digits: way.digits };
       if (way.kind === "passkey") info.passkey = { credentialId: way.credentialId, salt: way.salt };
+      if (way.kind === "system-pin") info.pin = { digits: true };
+      if (way.kind === "system") info.system = true;
+      if (way.kind === "account") info.account = true;
     }
     return info;
   }
@@ -832,7 +950,7 @@ export class Store {
 
   /// Whether a PIN or passphrase is one of the ways (open or not).
   hasPin(): boolean {
-    return this.pinWay() !== null;
+    return this.typedWay() !== null;
   }
 
   /// Minutes without input after which the app locks again (null: only
@@ -847,14 +965,30 @@ export class Store {
     this.lock = await this.changeLock(lock, (stored) => ({ ...stored, idle: minutes }));
   }
 
-  /// The PIN way's salt and cost, for deriving its secret.
-  pinWay(): PinWay | null {
-    return this.lock?.ways.find((w): w is PinWay => w.kind === "pin") ?? null;
+  /// The way of `kind`, or null.
+  way<K extends Kind>(kind: K): Extract<Way, { kind: K }> | null {
+    return this.lock?.ways.find((w): w is Extract<Way, { kind: K }> => w.kind === kind) ?? null;
+  }
+
+  /// The way that opens with what the person types, with the salt and cost
+  /// its secret is made with.
+  typedWay(): PinWay | SystemPinWay | null {
+    return this.way("pin") ?? this.way("system-pin");
   }
 
   /// The passkey way's credential and salt, for its PRF output.
   passkeyWay(): PasskeyWay | null {
-    return this.lock?.ways.find((w): w is PasskeyWay => w.kind === "passkey") ?? null;
+    return this.way("passkey");
+  }
+
+  /// What the system's key store sealed for this lock.
+  system(): SystemSeal | null {
+    return this.lock?.system ?? null;
+  }
+
+  /// Whether this lock was made with the system's key store.
+  isKept(): boolean {
+    return !!this.lock?.system;
   }
 
   /// Opens the store with a way's 32-byte secret, finishing any re-keying
@@ -903,17 +1037,21 @@ export class Store {
     extractable: boolean,
     remote: Remote | null,
   ): Promise<{ key: CryptoKey; share: Uint8Array<ArrayBuffer> | null; failures: number } | null> {
-    const way = proof.kind === "pin" ? this.pinWay() : this.passkeyWay();
+    const way = this.way(proof.kind);
     if (!way) return null;
     const wrong =
       way.kind === "passkey"
         ? "That passkey doesn't open this device's lock."
-        : way.digits
-          ? "That PIN isn't right."
-          : "That passphrase isn't right.";
+        : way.kind === "account"
+          ? "That account doesn't open this device."
+          : way.kind === "system"
+            ? "The system's key store doesn't open this device."
+            : way.kind === "system-pin" || way.digits
+              ? "That PIN isn't right."
+              : "That passphrase isn't right.";
     let share: Uint8Array<ArrayBuffer> | null = null;
     let failures = 0;
-    if (this.lock?.server && way.shared) {
+    if (this.lock?.server && way.kind !== "system" && way.shared) {
       if (!remote) throw new Error("This lock needs its home server.");
       try {
         ({ share, failures } = await remote.open(this.lock.server.id, await authOf(proof.secret)));
@@ -937,29 +1075,35 @@ export class Store {
   /// lock's way of its kind, with the home's count of wrong tries when
   /// given.
   private async noteAuths(
-    auths: { pin?: Uint8Array; passkey?: Uint8Array },
+    auths: NewAuths,
     seen?: { id: string; failures: number },
   ): Promise<void> {
     const kept = (await this.read<Auths>([AUTHS])) ?? {};
     const next: Auths = { ...kept, ...(seen ? { seen } : {}) };
-    for (const kind of ["pin", "passkey"] as const) {
+    for (const kind of SALTED) {
       const auth = auths[kind];
-      const way = kind === "pin" ? this.pinWay() : this.passkeyWay();
+      const way = this.way(kind);
       if (auth && way) next[kind] = { salt: Array.from(way.salt), auth: Array.from(auth) };
     }
     if (JSON.stringify(next) !== JSON.stringify(kept)) await this.write(() => AUTHS, next);
   }
 
-  /// Locks this device with one or two ways (a passkey, a PIN or both):
-  /// the data is sealed again under a new storage key kept only wrapped
-  /// under each, and under a new share at the home when `remote` is given.
+  /// Locks this device with one or more ways: the data is sealed again
+  /// under a new storage key kept only wrapped under each, and under a new
+  /// share at the home when `remote` is given. `system` is what the system's
+  /// key store sealed, where that is one of them.
   /// Only for a device with no lock set yet.
-  private async lockWith(news: NewWay[], history: History | boolean, remote: Remote | null): Promise<void> {
+  private async lockWith(
+    news: NewWay[],
+    history: History | boolean,
+    remote: Remote | null,
+    system?: SystemSeal,
+  ): Promise<void> {
     if (this.lock || !this.key) throw new Error("This device is already locked.");
     const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
     const auths = await authsOf(news);
     let ways = await wrapEach(news, fresh);
-    const lock: Lock = { v: 1, generation: randomId(), ways, rekeying: this.key };
+    const lock: Lock = { v: 1, generation: randomId(), ways, rekeying: this.key, ...(system ? { system } : {}) };
     if (remote) {
       // Stored at the home before the lock names it: a lock written first
       // would open nowhere if the home refused.
@@ -979,6 +1123,8 @@ export class Store {
       await this.guarded(null, (s) => {
         // Proofs of a lock forgotten since, sealed under its key.
         s.delete(AUTHS);
+        s.delete(RECOVERY);
+        if (system) s.delete(TRIAL);
         return s.put(lock, "lock");
       });
       this.lock = lock;
@@ -986,6 +1132,45 @@ export class Store {
     });
     await this.rekey(key, history);
     await this.noteAuths(auths);
+    await this.keepKeys(news);
+  }
+
+  /// Keeps this device's copy of the secret of an account's way in `news`.
+  private async keepKeys(news: NewWay[]): Promise<void> {
+    for (const { secret, way } of news) if (way.kind === "account") await this.keepDeviceKey({ item: way.item, secret });
+  }
+
+  /// Has the system's key store open this device, for one with no lock set:
+  /// `news` are the ways it then has, `system` what the store sealed.
+  async startKeeping(news: NewWay[], system: SystemSeal, history: History | boolean, remote: Remote | null): Promise<void> {
+    await this.lockWith(news, history, remote, system);
+  }
+
+  /// This device's copy of the secret in its vault item, or null.
+  async deviceKey(): Promise<DeviceKey | null> {
+    const kept = await this.read<{ item: string; secret: number[] }>([RECOVERY]);
+    return kept && { item: kept.item, secret: new Uint8Array(kept.secret) };
+  }
+
+  async keepDeviceKey(key: DeviceKey): Promise<void> {
+    await this.write(() => RECOVERY, { item: key.item, secret: Array.from(key.secret) });
+  }
+
+  async trial(): Promise<Trial | null> {
+    return (await call<Trial | undefined>(this.db, "readonly", (s) => s.get(TRIAL))) ?? null;
+  }
+
+  async setTrial(trial: Trial | null): Promise<void> {
+    await this.exclusive(() =>
+      this.guarded(this.lock?.generation ?? null, (s) => (trial ? s.put(trial, TRIAL) : s.delete(TRIAL))),
+    );
+  }
+
+  /// Keeps what the system's key store sealed as `change` makes it of what
+  /// is kept now.
+  async changeSystem(change: (system: SystemSeal) => SystemSeal): Promise<void> {
+    if (!this.lock?.system) return;
+    this.lock = await this.changeLock(this.lock, (stored) => (stored.system ? { ...stored, system: change(stored.system) } : stored));
   }
 
   /// Throws `WrongUnlock` unless `proof` opens this device's lock.
@@ -993,9 +1178,10 @@ export class Store {
     if (!(await this.openWith(proof, false, remote))) throw new WrongUnlock("This device isn't locked that way.");
   }
 
-  /// Whether a PIN or passkey is asked for, so a change needs a proof.
+  /// Whether a PIN, a passphrase or a passkey is asked for at each opening,
+  /// so a change needs a proof.
   asksProof(): boolean {
-    return this.pinWay() !== null || this.passkeyWay() !== null;
+    return !this.way("system") && (this.typedWay() !== null || this.passkeyWay() !== null);
   }
 
   /// Whether remote wipe is on.
@@ -1008,25 +1194,28 @@ export class Store {
     return (this.lock?.stale?.length ?? 0) > 0;
   }
 
-  /// Changes how this device unlocks: each of the PIN and the passkey is
-  /// set anew, kept as it is (`"keep"`) or dropped (null); with neither,
+  /// Changes how this device unlocks, each way as `next` says; with none,
   /// the lock is off. With `remote` given (remote wipe on after the
   /// change), a new share is stored at the home, so wraps a copy holds
   /// under the old one stop opening and the home's count starts again.
-  /// `current` proves a way set now (null when none is); throws
+  /// `current` proves a way set now (null when none is, or the lock is
+  /// off); throws
   /// `WrongUnlock` when it doesn't open the lock, `AuthMissing` when a
   /// kept way's proof for the home isn't known here.
   async relock(
     current: Proof | null,
-    next: { pin: NewWay | "keep" | null; passkey: NewWay | "keep" | null },
+    next: NextWays,
     history: History | boolean,
     remote: Remote | null,
     /// Reaches the home for the change's proof, and to delete shares no
     /// longer used, whether or not remote wipe stays on.
     home: Remote | null,
+    /// What the system's key store sealed in place of what it can't open
+    /// any more; the ways set anew here go with it.
+    system?: SystemSeal,
   ): Promise<void> {
     if (!this.lock) {
-      const news = [next.passkey, next.pin].filter((n): n is NewWay => n !== null && n !== "keep");
+      const news = [next.passkey, next.pin].filter((n): n is NewWay => !!n && n !== "keep");
       if (news.length > 0) await this.lockWith(news, history, remote);
       return;
     }
@@ -1038,27 +1227,34 @@ export class Store {
     // The storage key, this once in a form that can be wrapped again.
     let key: CryptoKey;
     let oldShare: Uint8Array<ArrayBuffer> | null = null;
-    if (this.asksProof()) {
+    const device = lock.ways.find((w): w is DeviceWay => w.kind === "device");
+    if (!device) {
       if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
       const opened = await this.openWith(current, true, home);
       if (!opened) throw new WrongUnlock("This device isn't locked that way.");
       key = opened.key;
       oldShare = opened.share;
     } else {
-      const device = lock.ways.find((w): w is DeviceWay => w.kind === "device")!;
       key = await unwrapUnder(device.key, device.wrap, true);
     }
     const kept = await this.read<Auths>([AUTHS]);
-    const auths: { pin?: Uint8Array<ArrayBuffer>; passkey?: Uint8Array<ArrayBuffer> } = {};
+    const auths: NewAuths = {};
     if (current) auths[current.kind] = await authOf(current.secret);
     let ways: Way[] = [];
-    for (const [kind, set] of [["passkey", next.passkey], ["pin", next.pin]] as const) {
+    for (const kind of ["passkey", "system", "system-pin", "pin", "account"] as const) {
+      const set = next[kind];
       if (set === "keep") {
-        const way = kind === "pin" ? this.pinWay() : this.passkeyWay();
+        const way = this.way(kind);
         if (!way) throw new Error(`No ${kind} to keep.`);
         ways.push(await unshareWay(way, oldShare));
-        const known = kept?.[kind];
-        if (!auths[kind] && keptFor(known, way)) auths[kind] = new Uint8Array(known.auth);
+        if (auths[kind]) continue;
+        if (way.kind === "account") {
+          const own = await this.deviceKey();
+          if (own?.item === way.item) auths.account = await authOf(own.secret);
+        } else if (way.kind !== "system") {
+          const known = kept?.[way.kind];
+          if (keptFor(known, way)) auths[kind] = new Uint8Array(known.auth);
+        }
       } else if (set) {
         ways.push(...(await wrapEach([set], key)));
         auths[kind] = await authOf(set.secret);
@@ -1069,7 +1265,7 @@ export class Store {
       const device = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["wrapKey", "unwrapKey"]);
       ways.push({ kind: "device", key: device, wrap: await wrapUnder(device, key) });
     } else if (remote) {
-      const needed = ways.map((w) => w.kind as "pin" | "passkey");
+      const needed = ways.map((w) => w.kind as Kind);
       if (needed.some((kind) => !auths[kind])) {
         throw new AuthMissing("Unlock once with each of your PIN and passkey, then try again.");
       }
@@ -1081,14 +1277,19 @@ export class Store {
       ways = await Promise.all(ways.map((w) => shareWay(w, share)));
       server = { id };
     }
-    this.lock = await this.changeLock(lock, (stored) => {
+    const off = ways[0].kind === "device";
+    this.lock = await this.changeLock(lock, (stored, s) => {
       const changed: Lock = { ...stored, ways };
       if (server) changed.server = server;
       else delete changed.server;
       if (stored.server) changed.stale = [...(stored.stale ?? []), stored.server.id];
+      if (system) changed.system = system;
+      if (off) delete changed.system;
+      if (!ways.some((w) => w.kind === "account")) s.delete(RECOVERY);
       return changed;
     });
     await this.noteAuths(auths);
+    await this.keepKeys(Object.values(next).filter((n): n is NewWay => !!n && n !== "keep"));
     if (home) await this.dropStale(home);
   }
 
@@ -1114,7 +1315,7 @@ export class Store {
   /// Writes `change` of the stored lock record, only while its ways are
   /// still those of `lock` (as this tab read them): another tab's change
   /// makes this one stale rather than undone.
-  private async changeLock(lock: Lock, change: (stored: Lock) => Lock): Promise<Lock> {
+  private async changeLock(lock: Lock, change: (stored: Lock, s: IDBObjectStore) => Lock): Promise<Lock> {
     let changed: Lock | null = null;
     let moved = false;
     await this.exclusive(() =>
@@ -1127,7 +1328,7 @@ export class Store {
             s.transaction.abort();
             return;
           }
-          changed = change(stored);
+          changed = change(stored, s);
           s.put(changed, "lock");
         };
         return read;
@@ -1399,7 +1600,7 @@ export class Store {
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
-      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS]) s.delete(name);
+      for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, TRIAL]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
       return s.put(true, FORGETTING);

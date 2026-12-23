@@ -17,29 +17,40 @@ import {
   net,
   powerMonitor,
   protocol,
+  safeStorage,
   session,
   shell,
   Tray,
   utilityProcess,
   webContents,
 } from "electron";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP } from "./name.js";
+import { idleClock } from "./idle.js";
+import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
-import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
-import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
+import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, mayNavigate, pageOf } from "./setup/routes.js";
+import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
-import { isNewer, newerVersion, RELEASES } from "./update.js";
+import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
+import { visit } from "./visitor.js";
+import { checkServer, LATE_MS, serverAt, WAY, WHOLE_MS, withinLimit } from "./webcheck.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /// The app's id on Windows, the same as the installer's (electron-builder.yml
 /// `appId`): its notifications show the installed shortcut's name and icon.
 const WINDOWS_ID = "io.github.commvnist.moose";
 const SETUP_URL = "moose-app://setup/index.html";
+
+// A server's NEL and Report-To headers would have Chromium tell any address
+// they name how requests went. Neither a session nor a request can refuse
+// that, so it is off for the whole app, which has no use for it.
+app.commandLine.appendSwitch("disable-features", "NetworkErrorLogging");
 
 const TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -97,6 +108,7 @@ const PICKER_HEADERS = {
   "referrer-policy": "no-referrer",
 };
 
+/// The setup page's, and the website check's.
 const SETUP_HEADERS = {
   "content-security-policy":
     "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -278,21 +290,195 @@ function newestRelease() {
   });
 }
 
+/// The keys that sign releases, deploy/release-signers: packed beside the
+/// app's code (electron-builder.yml).
+const signersPath = () => (app.isPackaged ? path.join(here, "..", "release-signers") : path.join(here, "..", "..", "deploy", "release-signers"));
+
+/// One answer from the network for the website check: `take` is given its
+/// body, unpacked as a page's would be. It comes to this process and no page.
+/// With `onward`, a redirect to another HTTPS address is followed.
+/** @returns {Promise<import("./webcheck.js").Head>} */
+function askFor(
+  /** @type {Electron.ClientRequestConstructorOptions} */ options,
+  /** @type {[string, string][]} */ headers,
+  /** @type {import("./webcheck.js").Take} */ take,
+  /** @type {AbortSignal} */ ended,
+  onward = false,
+) {
+  return new Promise((resolve, reject) => {
+    const request = net.request({ cache: "no-store", ...options, redirect: "manual" });
+    for (const [name, value] of headers) request.setHeader(name, value);
+    let over = false;
+    const end = (/** @type {() => void} */ settle) => {
+      over = true;
+      clearTimeout(late);
+      ended.removeEventListener("abort", stopped);
+      settle();
+    };
+    const fail = (/** @type {Error} */ error) => {
+      end(() => reject(error));
+      request.abort();
+    };
+    const stopped = () => fail(new Error("asked for no longer"));
+    const late = setTimeout(() => fail(new Error("no answer in time")), LATE_MS);
+    ended.addEventListener("abort", stopped);
+    let hops = 0;
+    request.on("redirect", (status, _method, to) => {
+      if (!onward) end(() => resolve({ status, headers: [] }));
+      else if (to.startsWith("https://") && ++hops <= 5) request.followRedirect();
+      else fail(new Error("leads elsewhere"));
+    });
+    request.on("response", (response) => {
+      response.on("data", (part) => {
+        if (over) return;
+        late.refresh();
+        try {
+          take(part);
+        } catch (error) {
+          fail(/** @type {Error} */ (error));
+        }
+      });
+      response.on("end", () => {
+        const raw = response.rawHeaders;
+        const sent = raw.flatMap((name, i) => (i % 2 ? [] : [/** @type {[string, string]} */ ([name, raw[i + 1]])]));
+        end(() => resolve({ status: response.statusCode, headers: sent }));
+      });
+      response.on("error", fail);
+    });
+    request.on("error", fail);
+    if (ended.aborted) stopped();
+    else request.end();
+  });
+}
+
+/// Compares a server's website with the releases (webcheck.js), as a visitor
+/// who comes for the first time: in a session apart, emptied before.
+async function checkWebsite(
+  /** @type {{ origin: string, door: string | null }} */ { origin, door },
+  /** @type {AbortSignal} */ closed,
+) {
+  const ended = AbortSignal.any([closed, AbortSignal.timeout(WHOLE_MS)]);
+  const visitor = session.fromPartition("webcheck", { cache: false });
+  await visitor.clearStorageData();
+  await visitor.closeAllConnections();
+  if (door) await visitor.cookies.set({ url: origin, name: WAY, value: door, path: "/", secure: true, httpOnly: true, sameSite: "lax" });
+  const as = { platform: process.platform, chrome: process.versions.chrome };
+  return checkServer({
+    current: app.getVersion(),
+    signers: await readFile(signersPath(), "utf8"),
+    get: (path, packed, take) => {
+      const { headers, priority, incremental } = visit(origin, path, { ...as, packed });
+      const page = headers.some(([, value]) => value === "navigate");
+      // Chromium takes a visit's headers only of a request with credentials.
+      return askFor(
+        { url: origin + path, session: visitor, credentials: "include", ...(page ? {} : { origin }), priority, priorityIncremental: incremental },
+        headers,
+        take,
+        ended,
+      );
+    },
+    newest: async () => {
+      const version = versionAt(await newestRelease());
+      if (!version) throw new Error("the releases page names no version");
+      return version;
+    },
+    fetch: async (version, file) => {
+      /** @type {Uint8Array[]} */
+      const parts = [];
+      const answer = await askFor(
+        { url: releaseFile(version, file), session: session.fromPartition("updates"), credentials: "omit" },
+        [["User-Agent", APP], ["Accept-Language", "en"]],
+        withinLimit((part) => parts.push(part)),
+        ended,
+        true,
+      );
+      if (answer.status !== 200) throw new Error(`answered ${answer.status}`);
+      return Buffer.concat(parts);
+    },
+  });
+}
+
+/// The window that checks a server's website, one at a time.
+/** @type {BrowserWindow | null} */
+let checking = null;
+
+function openCheck() {
+  if (checking) return checking.focus();
+  const window = new BrowserWindow({
+    width: 560,
+    height: 640,
+    minWidth: 360,
+    minHeight: 420,
+    title: "Check a server's website",
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(here, "check", "preload.cjs"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webviewTag: false,
+      navigateOnDragDrop: false,
+    },
+  });
+  checking = window;
+  const closed = new AbortController();
+  window.removeMenu();
+  window.webContents.ipc.handle("servers", () => servers.map((origin) => new URL(origin).host));
+  window.webContents.ipc.handle("check", async (_event, /** @type {unknown} */ typed) => {
+    const server = typeof typed === "string" ? serverAt(typed) : null;
+    if (!server) return { kind: "address" };
+    return { host: new URL(server.origin).host, ...(await checkWebsite(server, closed.signal)) };
+  });
+  window.once("ready-to-show", () => window.show());
+  window.on("closed", () => {
+    closed.abort();
+    checking = null;
+  });
+  window.loadURL("moose-app://check/index.html").catch((error) => console.error(`couldn't open the website check: ${error}`));
+}
+
+// Electron warns of a page that didn't load by its whole address, which on
+// Linux ends in the system's log. `guard` tells of it instead.
+process.removeAllListeners("warning");
+process.on("warning", (warning) => {
+  if (!warning.message.includes("Failed to load URL")) console.warn(`${warning.name}: ${warning.message}`);
+});
+
+/// A page left for another before it loaded.
+const ABORTED = -3;
+
+/// Loads `url`. What goes wrong is told by `guard`.
+function load(/** @type {Electron.WebContents} */ contents, /** @type {string} */ url) {
+  contents.loadURL(url).catch(() => {});
+}
+
 function guard(/** @type {Electron.WebContents} */ contents) {
   contents.setWindowOpenHandler(({ url }) => {
     openOutside(url);
     return { action: "deny" };
   });
   contents.on("will-attach-webview", (event) => event.preventDefault());
+  // A link holds secrets, so only its server is named.
+  contents.on("did-fail-load", (_event, code, reason, href, isMainFrame) => {
+    if (isMainFrame && code !== ABORTED) console.error(`couldn't open a page of ${URL.parse(href)?.host}: ${reason || code}`);
+  });
   const check = (/** @type {Electron.Event<Electron.WebContentsWillNavigateEventParams>} */ event, outside = true) => {
-    let allowed = false;
+    /** @type {URL | null} */
+    let to = null;
     try {
-      allowed = mayNavigate(new URL(contents.getURL()), new URL(event.url));
+      const page = pageOf(new URL(event.url));
+      if (mayNavigate(new URL(contents.getURL()), page)) to = page;
     } catch {
-      allowed = false;
+      to = null;
     }
-    if (allowed) {
-      appOrigins.add(new URL(event.url).origin);
+    if (to) {
+      appOrigins.add(to.origin);
+      // Behind a door: opened at the page's own address, never asked of the server.
+      if (to.href !== new URL(event.url).href) {
+        event.preventDefault();
+        load(contents, to.href);
+      }
     } else {
       event.preventDefault();
       if (outside) openOutside(event.url);
@@ -303,7 +489,7 @@ function guard(/** @type {Electron.WebContents} */ contents) {
   contents.on("did-navigate-in-page", (_event, href) => {
     const url = new URL(href);
     // The app moves to "/" once a link has done its job (App.tsx `forgetLink`).
-    if (isAppPage(url) && url.pathname === "/") rememberServer(url.origin);
+    if (isAppRoot(url)) rememberServer(url.origin);
   });
 }
 
@@ -318,6 +504,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
   });
   const setup = await filesOf(path.join(here, "setup"));
   const picker = await filesOf(path.join(here, "picker"));
+  const check = await filesOf(path.join(here, "check"));
 
   /** @param {Request} request */
   const handle = (request) => {
@@ -335,6 +522,11 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
     if (url.host === "picker") {
       const file = picker.get(url.pathname);
       return file && !file.endsWith(".cjs") ? respond(file, PICKER_HEADERS) : new Response("Not found", { status: 404 });
+    }
+    if (url.host === "check") {
+      // In the setup page's styles, which it shares.
+      const file = check.get(url.pathname) ?? (url.pathname.endsWith(".css") ? setup.get(url.pathname) : undefined);
+      return file && !file.endsWith(".cjs") ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
     }
     const file = url.host === "setup" ? setup.get(url.pathname) : undefined;
     return file ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
@@ -465,6 +657,26 @@ ipcMain.handle("mute-key", (event, /** @type {unknown} */ hotkey) => {
   return true;
 });
 
+/// The system's key store, for the page to keep this device's key under
+/// (keys.js), and this run of the app: what the page sealed counts for it
+/// only once it has opened in another run.
+const keys = keyStore(safeStorage, process.platform);
+const RUN = randomUUID();
+
+/// `answer` for the app's own page alone, given the page's origin.
+const forPage =
+  (/** @type {(origin: string, value: unknown) => unknown} */ answer) =>
+  (/** @type {Electron.IpcMainInvokeEvent} */ event, /** @type {unknown} */ value) => {
+    const origin = pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins);
+    return origin === null ? { error: "refused" } : answer(origin, value);
+  };
+ipcMain.handle("moose:key-store", forPage(async () => ({ kind: await keys.kind(), run: RUN })));
+ipcMain.handle("moose:seal-key", forPage(keys.seal));
+ipcMain.handle("moose:open-key", forPage(keys.open));
+
+const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
+ipcMain.handle("moose:system-idle", (event) => (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null ? null : idle.seconds()));
+
 /// Shows `url` in the window, opening one if there is none (macOS keeps
 /// running without windows).
 /** @type {(url: string) => void} */
@@ -485,6 +697,8 @@ function menu() {
       submenu: [
         { label: "Open Invite Link…", accelerator: "CmdOrCtrl+O", click: () => show(SETUP_URL) },
         ...(serverItems.length ? [{ type: /** @type {const} */ ("separator") }, ...serverItems] : []),
+        { type: "separator" },
+        { label: "Check a Server's Website…", click: () => openCheck() },
         { type: "separator" },
         ...updateItems(),
         ...settingItems(),
@@ -557,7 +771,7 @@ function settingItems() {
   ];
 }
 
-/// The invite or setup link among a launch's arguments (a moose:// link
+/// The link (setup/routes.js `linkToOpen`) among a launch's arguments (a moose:// link
 /// the system passes on Windows and Linux), or null.
 function linkIn(/** @type {readonly string[]} */ argv) {
   for (const arg of argv) {
@@ -618,9 +832,9 @@ if (!app.requestSingleInstanceLock()) {
     // below), so the tray doesn't hold the session open.
     win.on("session-end", () => (quitting = true));
     win.on("closed", () => (win = null));
-    win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`));
+    load(win.webContents, url);
   };
-  show = (url) => (win ? win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`)) : open(url));
+  show = (url) => (win ? load(win.webContents, url) : open(url));
   const start = () => (servers.length ? `${servers[0]}/` : SETUP_URL);
   reveal = () => {
     if (!win) return open(start());
@@ -673,7 +887,7 @@ if (!app.requestSingleInstanceLock()) {
       .catch((error) => console.error(`couldn't tell of version ${version}: ${error}`));
   };
 
-  /// Opens an invite or setup link the system handed the app. Over a
+  /// Opens a link the system handed the app. Over a
   /// page of the app (a call, say), only once the person agrees.
   const openLink = async (/** @type {URL} */ link) => {
     let onApp = false;
@@ -775,6 +989,8 @@ if (!app.requestSingleInstanceLock()) {
       // installed app's description (electron-builder.yml `protocols`).
       if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("moose");
       powerMonitor.on("shutdown", () => (quitting = true));
+      powerMonitor.on("lock-screen", idle.locked);
+      powerMonitor.on("unlock-screen", idle.unlocked);
       if (TRAY) {
         // Windows shows it at 16 pixels times the screen's scale, for which
         // build/tray has a picture each; Linux desktops fit the one they get.

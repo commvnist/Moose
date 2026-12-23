@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type RefObject,
 } from "react";
-import { NewSignIns, PasswordChanged } from "./AccountNotices";
+import { ListsFrom, NewSignIns, PasswordChanged } from "./AccountNotices";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
 import { CallSide } from "./calls/CallStage";
@@ -34,6 +34,7 @@ import { Centered, Logo } from "./ui/Card";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
 import {
@@ -86,7 +87,7 @@ import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
 import { SetupCard } from "./Setup";
-import { SignInRecovery } from "./SignIn";
+import { ListsMissing, SignInRecovery } from "./SignIn";
 import { RemoveDialog, deleting, listed } from "./Moderate";
 import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
@@ -465,6 +466,13 @@ function SignIn({
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /// What the server left out, where that stopped the sign-in.
+  const [missing, setMissing] = useState<string | null>(null);
+  const stopped = (e: unknown) => {
+    if (!(e instanceof WorkerError && e.code === "LISTS_OLDER")) return false;
+    setMissing(e.message);
+    return true;
+  };
 
   useEffect(() => {
     void passkeysLikely().then(setPasskeyOffered);
@@ -487,6 +495,7 @@ function SignIn({
       onDone();
     } catch (e) {
       setBusy(null);
+      if (stopped(e)) return;
       if (e instanceof Cancelled) {
         setError("The passkey prompt was closed. Try again, or use your password.");
       } else if (e instanceof WorkerError && e.code === "NO_PRF") {
@@ -508,12 +517,23 @@ function SignIn({
       onDone();
     } catch (e) {
       setBusy(null);
-      setError((e as Error).message);
+      if (!stopped(e)) setError((e as Error).message);
     }
   }
 
-  if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} />;
-  if (recovering) return <SignInRecovery name={name} fixed={!!own} inviteCode={inviteCode} onDone={onDone} onBack={() => setRecovering(false)} />;
+  if (missing !== null) {
+    const back = (error?: string) => {
+      setMissing(null);
+      setError(error ?? null);
+    };
+    return <ListsMissing about={missing} onDone={onDone} onBack={back} />;
+  }
+  if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} onStopped={stopped} />;
+  if (recovering) {
+    return (
+      <SignInRecovery name={name} fixed={!!own} inviteCode={inviteCode} onDone={onDone} onBack={() => setRecovering(false)} onStopped={stopped} />
+    );
+  }
   const lostAll = busy === null && (
     <button type="button" className="link" onClick={() => setRecovering(true)}>
       Use your recovery key
@@ -586,7 +606,17 @@ function SignIn({
 /// Signs this browser in from a device that is: shows a link and its QR
 /// code to open there, then the code to type there, then the account that
 /// device sent, to confirm before signing in.
-function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone: () => void; onBack: () => void }) {
+function LinkHere({
+  inviteCode,
+  onDone,
+  onBack,
+  onStopped,
+}: {
+  inviteCode?: string;
+  onDone: () => void;
+  onBack: () => void;
+  onStopped: (e: unknown) => boolean;
+}) {
   const [shown, setShown] = useState<{ link: string; qr: string } | null>(null);
   const [code, setCode] = useState<string | null>(null);
   const [account, setAccount] = useState<string | null>(null);
@@ -631,6 +661,7 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
       await client.request({ op: "linkUse", inviteCode });
       onDone();
     } catch (e) {
+      if (onStopped(e)) return;
       setBusy(false);
       setError((e as Error).message);
       if (e instanceof WorkerError && e.code === "LINK_ENDED") setAccount(null);
@@ -1583,7 +1614,8 @@ function Shell({
       {screen.home?.passwordChanged ? (
         <PasswordChanged change={screen.home.passwordChanged} />
       ) : (
-        screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />
+        (screen.home?.newSignIns && <NewSignIns change={screen.home.newSignIns} />) ||
+        (!!screen.home?.listsFrom && <ListsFrom at={screen.home.listsFrom / 1000} />)
       )}
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
       {screen.atHome && screen.home ? (
@@ -1836,9 +1868,11 @@ function OutOfCommunity({
     removed: "You were removed from this community. To come back, ask someone in it for an invite link.",
     banned: "You were banned from this community. No invite link works until someone who manages it lifts the ban.",
     out: "You're out of this community. To come back, ask someone in it for an invite link.",
+    waiting:
+      "This device doesn't have your key for this community. Open Moose on a device where you're in it, and it opens here too. If none of your devices has it any more, ask someone in the community for a new invite link: it brings you back.",
     never: "To join it, ask someone in it for an invite link.",
   };
-  const title = tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
+  const title = tab.out === "waiting" ? `${serverName(screen.host)} is waiting for its key` : tab.out === "never" ? `You're not in ${serverName(screen.host)}'s community` : `You're no longer in ${name ?? `${serverName(screen.host)}'s community`}`;
   return (
     <Centered>
       <Logo />
@@ -2987,6 +3021,21 @@ function AccountBanner({ screen }: { screen: Screen }) {
           <p role="status" ref={line}>
             {screen.warning}
           </p>
+          {screen.warningEnds && (
+            <div className="row">
+              <button type="button" onClick={() => void client.request({ op: "warningDone" })}>
+                OK
+              </button>
+              {screen.home?.lacking && (
+                <button
+                  type="button"
+                  onClick={() => void useListsHere(screen.home!.lacking!).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)))}
+                >
+                  Use what this device has…
+                </button>
+              )}
+            </div>
+          )}
           {signIn && (
             <div className="row">
               <button type="button" onClick={() => setOpen(signIn)}>

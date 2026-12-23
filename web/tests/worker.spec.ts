@@ -277,6 +277,21 @@ test("a message tried again in two tabs at once is sent by one of them", async (
   expect([...(await sends(one)), ...(await sends(two))]).toEqual(["once"]);
 });
 
+test("a message each of two tabs still holds, tried again in both at once, is sent by one of them", async ({ context }) => {
+  await device(context);
+  const first = await tab(context);
+  await write(first, "once");
+  await says(first, HOME, { space: "7", refuse: "once" });
+  await save(first);
+  const [one, two] = [await tab(context), await tab(context)];
+  await first.page.close();
+  for (const each of [one, two]) await expect.poll(() => rows(each)).toEqual([["once", "not sent"]]);
+  await Promise.all([one, two].map((each) => ask(each, { op: "sendAgain", key: "once" })));
+  expect([...(await sends(one)), ...(await sends(two))]).toEqual(["once"]);
+  // The other tab shows it no more, rather than as on its way there too.
+  expect([...(await rows(one)), ...(await rows(two))]).toEqual([["once", "on its way"]]);
+});
+
 test("a device that keeps no messages keeps none of those it shows", async ({ context }) => {
   await device(context);
   const one = await tab(context, "/src/worker.ts?keeps-none");

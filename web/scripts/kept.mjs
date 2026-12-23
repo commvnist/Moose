@@ -20,7 +20,7 @@ const PROTOCOL = [
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile")
     .concat(",bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id")
     // The web app's passkeys and device lock.
-    .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap")
+    .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin")
     .split(",")
     .map((use) => `moose.v1 ${use}`),
   // Linking a device (crates/core/src/link.rs).

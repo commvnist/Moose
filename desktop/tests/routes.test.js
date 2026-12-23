@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isAppOrigin, linkFromAppLink, linkToOpen, mayNavigate } from "../src/setup/routes.js";
+import { isAppOrigin, isAppPage, isAppRoot, linkFromAppLink, linkToOpen, mayNavigate, typedLink } from "../src/setup/routes.js";
 
 const SETUP = new URL("moose-app://setup/index.html");
 const HOME = new URL("https://chat.example/");
@@ -66,4 +66,62 @@ test("a moose:// link opens only the invite or setup link it stands for", () => 
   ]) {
     assert.equal(linkFromAppLink(text), null, text);
   }
+});
+
+const DOOR = "0123456789abcdef0123456789abcdef";
+const behind = (/** @type {string} */ text) => text.replaceAll("{D}", DOOR).replaceAll("{U}", DOOR.toUpperCase());
+
+test("a link with a door opens the page's own address, which no request carries the door in", () => {
+  // The same lists as in RoutesTest.java.
+  for (const [link, page] of [
+    ["https://chat.example/{D}/", "https://chat.example/#!{D}"],
+    ["https://chat.example/{D}", "https://chat.example/#!{D}"],
+    ["https://chat.example:8443/{D}/invite#AbC.r.7", "https://chat.example:8443/invite#AbC.r.7!{D}"],
+    ["https://chat.example/{D}/claim#tok", "https://chat.example/claim#tok!{D}"],
+    ["https://chat.example/invite#AbC!{D}", "https://chat.example/invite#AbC!{D}"],
+    ["https://chat.example/#!{D}", "https://chat.example/#!{D}"],
+  ]) {
+    assert.equal(linkToOpen(behind(link))?.href, behind(page), link);
+    assert.equal(linkFromAppLink(behind(link).replace("https:", "moose:"))?.href, behind(page), link);
+  }
+  for (const text of [
+    "https://chat.example/{D}/invite",
+    "https://chat.example/{D}/invite#",
+    "https://chat.example/{D}/invite#AbC!{D}",
+    "https://chat.example/{D}/#x",
+    "https://chat.example/{D}/?x=1",
+    "https://chat.example/{D}/join?server=b.example#AbC",
+    "https://chat.example/{D}/link#x",
+    "https://chat.example/{D}/v1/x#y",
+    "https://chat.example/{D}//invite#AbC",
+    "https://chat.example/{D}/{D}/invite#AbC",
+    "https://chat.example/{D}0/invite#AbC",
+    "https://chat.example/{U}/invite#AbC",
+    "https://chat.example/invite#!{D}",
+    "https://chat.example/#x!{D}",
+    "http://chat.example/{D}/",
+    "https://user:pw@chat.example/{D}/",
+  ]) {
+    assert.equal(linkToOpen(behind(text)), null, text);
+  }
+});
+
+test("what people type may lack https://, and nothing else", () => {
+  assert.equal(typedLink(behind(" chat.example/{D}/ "))?.href, behind("https://chat.example/#!{D}"));
+  assert.equal(typedLink("chat.example:8443/invite#AbC")?.href, "https://chat.example:8443/invite#AbC");
+  assert.equal(typedLink("http://localhost:8091/invite#AbC")?.href, "http://localhost:8091/invite#AbC");
+  for (const text of ["chat.example", "", "http://chat.example/invite#AbC", "javascript:alert(1)//invite#x", behind("{D}")]) {
+    assert.equal(typedLink(text), null, text);
+  }
+});
+
+test("an app page moves to another server's root only with its door, and a server is kept only once the door is gone", () => {
+  assert.ok(mayNavigate(HOME, new URL(behind("https://b.example/#!{D}"))));
+  assert.ok(mayNavigate(SETUP, new URL(behind("https://b.example/#!{D}"))));
+  assert.ok(!mayNavigate(HOME, new URL(behind("https://b.example/#x!{D}"))));
+  // Never at the address with the door in its path, also on the same server.
+  assert.ok(!mayNavigate(HOME, new URL(behind("https://chat.example/{D}/"))));
+  assert.ok(!isAppPage(new URL(behind("https://chat.example/{D}/"))));
+  assert.ok(isAppRoot(HOME) && !isAppRoot(new URL(behind("https://chat.example/#!{D}"))));
+  assert.ok(!isAppRoot(new URL("https://chat.example/invite#AbC")));
 });
