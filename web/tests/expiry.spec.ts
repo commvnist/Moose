@@ -1,7 +1,7 @@
 // When a message that disappears is due, and what goes with it.
 
 import { test, expect } from "@playwright/test";
-import { dueAt, dueUntil, hiddenUntil, isDue, strays, sweep, type Sweepable } from "../src/expiry";
+import { dueAt, dueUntil, hadAt, hiddenUntil, isDue, strays, sweep, type Sweepable } from "../src/expiry";
 
 const DAY = 86_400;
 const YEAR = 365 * DAY;
@@ -43,6 +43,19 @@ test("a wrong clock of this device or of the sender takes no message early, nor 
   expect(due({ ...at(NOW - 8 * DAY), sentAt: NOW + YEAR })).toBe(true);
   // Had here days after it was sent, its time is over when it is for others.
   expect(due({ ...at(NOW - 8 * DAY), received: NOW - DAY })).toBe(true);
+});
+
+test("one's own message, written while this device's clock was behind, has its time once that is put right", () => {
+  const slow = { serverAhead: YEAR, newestSent: 0 };
+  const now = NOW - YEAR;
+  const sent = (own: boolean) => ({ sentAt: now, serverTime: NOW, received: hadAt(slow, now, NOW, own), disappearsAfter: 7 * DAY });
+  expect(dueAt(sent(true))).toBe(NOW + 7 * DAY);
+  // One from another device: its clock and this one's agree.
+  expect(dueAt(sent(false))).toBe(now + 7 * DAY);
+  // Unless what others signed says that this one's is wrong.
+  expect(hadAt({ ...slow, newestSent: NOW - 60 }, now, NOW, false)).toBe(NOW - 60);
+  // Nothing makes it earlier than this device's clock.
+  expect(hadAt({ serverAhead: -YEAR, newestSent: 5 }, NOW, NOW - YEAR, true)).toBe(NOW);
 });
 
 test("a message is over for the eye once two of the three clocks say so, and is never deleted before", () => {

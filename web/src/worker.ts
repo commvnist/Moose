@@ -152,7 +152,7 @@ import { Sent } from "./changes";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
-import { dueUntil, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
+import { dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
 import { SEALED_PLACEHOLDERS, claimedName, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
@@ -3403,6 +3403,8 @@ function received(
     ...rich(event),
     received: Math.floor(Date.now() / 1000),
   });
+  const session = m.disappearsAfter ? sessionIn(k) : null;
+  if (session) m.received = hadAt(clockOf(session).view, Date.now() / 1000, m.serverTime, m.sender === k.screen.view?.me);
   // One its server still gives after its time: at most its place, for the
   // replies in its thread. Where this device's clock doesn't say so too, it
   // is kept whole, and not shown.

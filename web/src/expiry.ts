@@ -24,6 +24,16 @@ export function dueAt(m: Timed): number | null {
   return start + m.disappearsAfter;
 }
 
+/// When this device had a message that comes now, for `dueAt`: by its own
+/// clock, or by the other two where they agree that it is behind. For one of
+/// this account's `own`, no earlier than its server says: its sender's clock
+/// may be this very one, which would then outvote the server by itself, and
+/// end the message early once the clock is put right. A clock that was ahead
+/// so keeps one's own messages for that much longer.
+export function hadAt(clock: Clocks, now: number, serverTime: number, own: boolean): number {
+  return Math.floor(Math.max(now, hiddenUntil(clock, now), own ? serverTime : 0));
+}
+
 /// The time up to which messages are deleted where this device's clock says
 /// `now`: the earlier of that and the server's. While the server's isn't
 /// known, what others signed stands for it.

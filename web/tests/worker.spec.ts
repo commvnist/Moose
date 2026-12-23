@@ -371,6 +371,26 @@ test("messages that stay are shown once all those after them have gone, with a s
   await expect.poll(() => shows(five)).toEqual(["stays 1", "stays 2", "stays 3"]);
 });
 
+test("one's own message keeps its time once a clock that was behind is put right", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const [now, behind] = [ago(0), 10 * 86_400];
+  await one.worker.evaluate((ms) => {
+    const { now } = Date;
+    Object.assign(globalThis, { was: now });
+    Date.now = () => now() - ms;
+  }, behind * 1000);
+  const mine = message(1, "mine", { sender: "me", sentAt: now - behind, serverTime: now, disappearsAfter: 86_400 });
+  await says(one, HOME, { space: "7", clock: { serverAhead: behind }, events: [mine] });
+  await one.worker.evaluate(() => (Date.now = (globalThis as any).was));
+  await says(one, HOME, { space: "7", clock: { serverAhead: 0 } });
+  await later(one, 80_000);
+  expect(await shows(one)).toEqual(["mine"]);
+  await later(one, 10_000);
+  expect(await shows(one)).toEqual([]);
+  expect(await keeps(one)).toEqual([]);
+});
+
 test("where this device's clock is behind, what is over isn't shown nor deleted, and it goes once the clock is right", async ({ context }) => {
   await device(context);
   const one = await tab(context);
