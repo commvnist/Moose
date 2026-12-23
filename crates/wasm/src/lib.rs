@@ -2568,10 +2568,15 @@ impl Session {
                         // Who opened it against the rules, and by which
                         // entry: what is written there waits for the
                         // person (`send_anyway`), or for someone who
-                        // manages it to set who sees it. Else null.
+                        // manages it to take out whom it let in: `seen` has
+                        // the first of those, of `count`, and `everyone` is
+                        // true where whoever joins sees it. Else null.
                         "opened": self.engine.opening(*id).map(|o| json!({
                             "by": hex(&o.by),
                             "entry": o.sequence,
+                            "seen": o.outside().iter().take(2).map(hex).collect::<Vec<_>>(),
+                            "count": o.outside().len(),
+                            "everyone": o.is_to_everyone(),
                         })),
                         "voice": self.engine.voice().get(id).into_iter().flatten().map(|(identity, device)| json!({
                             "identity": hex(identity),

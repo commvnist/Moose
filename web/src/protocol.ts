@@ -751,8 +751,10 @@ export interface Channel {
   /// while this device was connected; null otherwise.
   callStarted: number | null;
   /// Who opened it to others against the rules (hex), and by which entry:
-  /// what is written there waits (Opened.tsx).
-  opened?: { by: string; entry: number } | null;
+  /// what is written there waits (Opened.tsx). `seen` has some of those who
+  /// see it and shouldn't, of `count`, and `everyone` says that whoever
+  /// joins will.
+  opened?: { by: string; entry: number; seen: string[]; count: number; everyone: boolean } | null;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;

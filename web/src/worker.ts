@@ -157,7 +157,7 @@ import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
 import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
 import { editsMessage } from "./rich";
-import { risen, startedOlder } from "./starts";
+import { judgeStarts, risen } from "./starts";
 import { SEALED_PLACEHOLDERS, claimedName, hasUnread, lacksNames, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
@@ -9687,17 +9687,22 @@ const vault = new VaultSync<VaultList>({
 /// older lists than this one had seen by then. It says so here and, by the
 /// index, there; reading the vault anew puts back what is missing in it.
 async function lookAtStarts() {
-  if (!saved?.vaultKey || !saved.vaultSeen?.rises?.length) return;
+  if (!saved) return;
   const { document, deviceSeed } = keysOf(saved);
   const own = public_key_of(deviceSeed);
-  const devices = info(document).devices.filter(({ device }) => device !== own && !saved!.olderStarts?.includes(device));
-  if (devices.length === 0) return;
-  const starts = JSON.parse(device_starts(document, saved.vaultKey)) as Record<string, number>;
-  const older = startedOlder(starts, devices, saved.vaultSeen.rises, Date.now());
-  if (older.length === 0) return;
-  saved.olderStarts = [...(saved.olderStarts ?? []), ...older];
-  saved.olderLists = { at: Date.now(), back: false, device: devices.find(({ device }) => device === older.at(-1))!.label };
+  const { vaultKey, vaultSeen: seen } = saved;
+  const devices = info(document).devices.filter(({ device }) => device !== own);
+  const starts = () => (vaultKey ? (JSON.parse(device_starts(document, vaultKey)) as Record<string, number>) : {});
+  const before = saved.startsJudged ?? [];
+  const { older, judged } = judgeStarts(starts, devices, before, seen?.rises, Date.now());
+  if (judged.join() === before.join()) return;
+  saved.startsJudged = judged;
+  if (older.length > 0) {
+    saved.olderStarts = [...new Set([...(saved.olderStarts ?? []), ...older])];
+    saved.olderLists = { at: Date.now(), back: false, device: devices.find(({ device }) => device === older.at(-1))!.label };
+  }
   await persist();
+  if (older.length === 0) return;
   push();
   for (const item of [...VAULT_LISTS, "servers"] as const) vault.forget(item);
   void vault.readAll();
