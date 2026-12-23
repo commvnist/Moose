@@ -707,7 +707,8 @@ async fn nothing_stored_tells_who_sent_a_file() {
     assert!(key.ends_with(&format!(":{id}")), "{key}");
     assert_eq!(sum, "20");
     let compose = include_str!("../../../deploy/compose.yaml");
-    assert!(compose.contains(r#"["valkey-server", "--save", "", "--appendonly", "no"]"#));
+    let command = r#"["valkey-server", "--save", "", "--appendonly", "no", "--slowlog-log-slower-than", "-1"]"#;
+    assert!(compose.contains(command));
 }
 
 /// The sum of the last 30 days, and that of the 30 before, count for what
