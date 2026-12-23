@@ -515,6 +515,7 @@ pub async fn upgrade(
         )
             .into_response();
     }
+    let through_door = crate::doors::came_through(&app, &headers);
     let Some(signing_in) = app.signing_in.take(ip) else {
         return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -538,7 +539,7 @@ pub async fn upgrade(
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            if let Err(reason) = run(app, socket, ip, unsigned).await {
+            if let Err(reason) = run(app, socket, ip, unsigned, through_door).await {
                 tracing::debug!(reason, "gateway connection closed");
             }
         })
@@ -820,8 +821,17 @@ pub(crate) async fn opened_ready(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
+        door: door_for(app, member),
         ..Default::default()
     }
+}
+
+/// This server's door, for a member: also where it isn't private, so that
+/// apps have it before they need it.
+fn door_for(app: &App, member: bool) -> String {
+    let door = app.config.door.as_ref().filter(|_| member);
+    door.map(|door| door.as_str().to_owned())
+        .unwrap_or_default()
 }
 
 fn bots_off() -> ApiError {
@@ -867,6 +877,7 @@ async fn run(
     socket: WebSocket,
     ip: IpAddr,
     unsigned: Unsigned,
+    through_door: bool,
 ) -> Result<(), &'static str> {
     // The frame limit is the socket's, set at upgrade: until it signs in,
     // the connection under it reads only what an `Auth` frame needs (its
@@ -1013,8 +1024,15 @@ async fn run(
         key_packages_held,
         message_timer: true,
         server_time: now_seconds(),
+        door: door_for(&app, member),
         ..Default::default()
     };
+    if through_door
+        && member
+        && let Err(e) = crate::doors::let_in(&app, &session.identity).await
+    {
+        tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
+    }
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
         .map_err(|_| "send failed")?;

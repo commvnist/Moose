@@ -86,6 +86,7 @@ fn same_hash(a: &[u8; 32], b: &[u8; 32]) -> bool {
 pub async fn post(
     State(app): State<Arc<App>>,
     Path((webhook, token)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if !app.config.bots {
@@ -169,6 +170,11 @@ pub async fn post(
                 "The server couldn't take that post. Try again later.",
             );
         }
+    }
+    if crate::doors::came_through(&app, &headers)
+        && let Err(e) = crate::doors::posted(&app, webhook).await
+    {
+        tracing::warn!(error = %e, webhook, "that a webhook's posts come through the door couldn't be stored");
     }
     app.events.send(Outgoing::to_these(
         0,
@@ -391,5 +397,10 @@ pub async fn expire(app: &App) -> Result<(), ServerError> {
     .bind(head)
     .execute(&app.pool)
     .await?;
+    sqlx::query("DELETE FROM webhook_doors WHERE NOT (webhook = ANY($1)) AND webhook <= $2")
+        .bind(&live)
+        .bind(head)
+        .execute(&app.pool)
+        .await?;
     Ok(())
 }

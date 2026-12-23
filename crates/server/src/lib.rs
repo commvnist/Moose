@@ -374,6 +374,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     }
     let community =
         CommunityService::load(pool.clone(), events.clone(), config.domain.clone()).await?;
+    doors::note_links(&pool, &config).await?;
     let claim_token = if community.is_founded().await {
         None
     } else {
@@ -524,6 +525,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/notices/seen", post(account::notices_seen))
         .route("/v1/signup", get(account::signup))
         .route("/v1/account/me", get(account::me))
+        .route("/v1/account/door", get(doors::own).post(doors::entered))
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
         .route("/v1/account/session", put(account::session_put))

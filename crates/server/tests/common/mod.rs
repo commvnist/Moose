@@ -209,17 +209,22 @@ impl TestServer {
     /// Stops this server, its background work included, and starts
     /// another on the same database, address and settings, changed by
     /// `configure`.
-    pub async fn restart_with(mut self, configure: impl FnOnce(&mut Config)) -> Self {
+    pub async fn restart_with(self, configure: impl FnOnce(&mut Config)) -> Self {
+        let (addr, pool, mut config) = (self.addr, self.pool.clone(), self.app.config.clone());
+        self.stop().await;
+        config.media_dir = media_dir();
+        configure(&mut config);
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        Self::start_listening(listener, pool, |c| *c = config).await
+    }
+
+    /// Stops this server, its background work included.
+    pub async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
         tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.task)
             .await
             .expect("the server stops within 10 seconds")
             .unwrap();
-        let mut config = self.app.config.clone();
-        config.media_dir = media_dir();
-        configure(&mut config);
-        let listener = tokio::net::TcpListener::bind(self.addr).await.unwrap();
-        Self::start_listening(listener, self.pool.clone(), |c| *c = config).await
     }
 }
 
@@ -304,14 +309,27 @@ impl Client {
         server: &TestServer,
         forwarded_for: Option<&str>,
     ) -> (Self, pb::Challenge) {
+        let header = forwarded_for.map(|address| ("x-forwarded-for", address));
+        Client::open_with(server, header).await
+    }
+
+    /// Opens a connection, as Caddy would forward one that came through
+    /// `door`.
+    #[allow(dead_code)]
+    pub async fn open_through(server: &TestServer, door: &str) -> (Self, pb::Challenge) {
+        Client::open_with(server, Some((moose_server::doors::CAME_THROUGH, door))).await
+    }
+
+    async fn open_with(
+        server: &TestServer,
+        header: Option<(&'static str, &str)>,
+    ) -> (Self, pb::Challenge) {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://{}/v1/gateway", server.addr)
             .into_client_request()
             .unwrap();
-        if let Some(address) = forwarded_for {
-            request
-                .headers_mut()
-                .insert("x-forwarded-for", address.parse().unwrap());
+        if let Some((name, value)) = header {
+            request.headers_mut().insert(name, value.parse().unwrap());
         }
         let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         let mut client = Client {
@@ -343,6 +361,17 @@ impl Client {
         forwarded_for: Option<&str>,
     ) -> (Self, Result<pb::Ready, pb::Error>) {
         let (mut client, challenge) = Client::open_from(server, forwarded_for).await;
+        let result = client.sign_in(person, document, challenge).await;
+        (client, result)
+    }
+
+    /// Answers `challenge` with `document` and the person's device.
+    pub async fn sign_in(
+        &mut self,
+        person: &Person,
+        document: Signed,
+        challenge: pb::Challenge,
+    ) -> Result<pb::Ready, pb::Error> {
         let signature = person.device.sign(
             Purpose::LoginChallenge,
             pb::LoginChallenge {
@@ -357,12 +386,11 @@ impl Client {
             challenge_signature: Some(signature),
             ..Default::default()
         };
-        let result = match client.request(Request::Auth(auth)).await {
+        match self.request(Request::Auth(auth)).await {
             Ok(Reply::Ready(ready)) => Ok(ready),
             Ok(other) => panic!("unexpected reply {other:?}"),
             Err(e) => Err(e),
-        };
-        (client, result)
+        }
     }
 
     pub async fn login(server: &TestServer, person: &Person) -> (Self, pb::Ready) {
@@ -693,6 +721,28 @@ impl Log {
                 .finish(),
         );
         (log, kept)
+    }
+
+    /// Keeps what every test of the file logs from now on, also what matters
+    /// less. For a line that other tests log too, which what is kept of one
+    /// thread can lack.
+    pub fn of_all_threads() -> Self {
+        static LOG: std::sync::OnceLock<Log> = std::sync::OnceLock::new();
+        let start = || {
+            let log = Self::default();
+            let to = log.clone();
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || to.clone())
+                .init();
+            log
+        };
+        LOG.get_or_init(start).clone()
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 
     /// The first line holding `text`, within 10 seconds.
