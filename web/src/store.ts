@@ -333,6 +333,9 @@ export interface Saved {
   /// When the home last gave this device an older copy of the lists;
   /// `back`: the newer ones were put back; `done`: the person has read so.
   olderLists?: { at: number; back: boolean; done?: true };
+  /// The person signed in though the home left some of the lists out: nothing
+  /// waits for those, until they are here.
+  listsAnyway?: true;
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
   notify?: SavedNotify;

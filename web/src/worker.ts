@@ -151,7 +151,7 @@ import { deletionKey, emptied } from "./deletions";
 import { editsMessage } from "./rich";
 import { SEALED_PLACEHOLDERS, claimedName, readable, unnamedGroup, withNames } from "./names";
 import { takesNaming } from "./threads";
-import { highest, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
+import { highest, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
@@ -6527,7 +6527,9 @@ async function settleMove() {
   if (!saved?.movedFrom || !saved.token) return;
   // The friends and conversations the old page handed over: nothing is
   // judged on lists that didn't arrive.
-  if (!(await syncVault("friends")) || !(await syncVault("conversations"))) return;
+  for (const item of ["friends", "conversations"] as const) {
+    if (!(await syncVault(item)) || !(vault.hasNewest(item) || saved?.listsAnyway)) return;
+  }
   const old = saved.movedFrom;
   let left = false;
   for (const friend of present(saved.friends)) {
@@ -8049,6 +8051,18 @@ const vault = new VaultSync<VaultList>({
     await persist();
     push();
   },
+  async whole() {
+    const told = saved?.olderLists;
+    const there = told && !told.done && !told.back;
+    if (!there && !saved?.listsAnyway) return;
+    if (there) told.back = true;
+    delete saved!.listsAnyway;
+    await persist();
+    push();
+  },
+  // A change of keys gives the account another identity.
+  current: async () => !!saved && (await accountHere()) === true,
+  anyway: () => saved?.listsAnyway === true,
   changed(at) {
     if (at === listsChangedAt) return;
     listsChangedAt = at;
@@ -9320,7 +9334,7 @@ async function finishKeyChange(
     if (!s?.token || !s.vaultKey) throw new Problem("Sign in again on this device to change keys.");
     const { token, vaultKey: oldKey } = s;
     const listing = await vault.list(() => vaultItems(token));
-    const lost = lostFrom(listing!, holdsItem);
+    const lost = lostFrom(listing!, holdsItem, isVaultList);
     if (lost.length > 0 && !change.anyway) throw new Problem(listsLost(lost), LISTS_OLDER);
     const held = (item: string): string | null => {
       const found = listing!.counts.has(item) && listing!.items.find((i) => i.item === item);
@@ -9350,13 +9364,13 @@ async function finishKeyChange(
     const carried: Record<string, number> = {};
     for (const i of listing!.items) {
       if (i.item === "index" || i.item.startsWith("wrap/") || holdsItem(i.item) || i.item in texts) continue;
-      if (!listing!.counts.has(i.item) && change.anyway) continue;
+      if (!listing!.counts.has(i.item)) continue;
       sealed.push({ item: i.item, ciphertext: vault_seal(vaultKey, i.item, vault_open(oldKey, i.item, i.ciphertext)) });
       const n = listing!.counts.get(i.item);
       if (n) carried[i.item] = n;
     }
     const me = { device: public_key_of(keys.deviceSeed), version: info(keys.document).version };
-    for (const [item, text] of Object.entries(wholeVault(texts, me, highest(listing!), carried))) {
+    for (const [item, text] of Object.entries(wholeVault(texts, me, highest(listing!), carried, listing!.index ?? {}))) {
       sealed.push({ item, ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(text)) });
     }
     sealed.push({ item: "wrap/recovery", ciphertext: wrap_for_recovery(vaultKey, keys.document) });
@@ -9968,19 +9982,23 @@ async function signInWith(
   how: SignInWays,
 ) {
   const { inviteCode, seen, anyway } = how;
-  const sealed = items.find((i) => i.item === "identity");
-  if (!sealed) throw new Problem("This account has no identity saved. Sign in on the device that made it.");
-  const kept = JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "identity", sealed.ciphertext))) as {
-    identitySeed: string;
-    document: string;
-    changedAt?: number;
+  const open = (item: string, ciphertext: string) => new TextDecoder().decode(vault_open(vaultKey, item, ciphertext));
+  /// What `item` holds; null where the home left it out, or gave something
+  /// that doesn't open.
+  const held = <T>(item: string): T | null => {
+    try {
+      return JSON.parse(open(item, items.find((i) => i.item === item)!.ciphertext)) as T;
+    } catch {
+      return null;
+    }
   };
+  const kept = held<{ identitySeed: string; document: string; changedAt?: number }>("identity");
+  if (!kept) throw new Problem("This account has no identity saved. Sign in on the device that made it.");
   const newest = await homeDocument(session.name);
   let current = newest ?? kept.document;
   const pending = device;
   if (!anyway) {
     const { version, devices } = info(current);
-    const open = (item: string, ciphertext: string) => new TextDecoder().decode(vault_open(vaultKey, item, ciphertext));
     // Whose devices write counters shows only in the home's own document.
     const me = newest ? { device: device.deviceKey, version, devices: devices.map((d) => d.device) } : null;
     const older = olderIn(listingOf(items, open, seen ?? { of: "", n: 0, items: {} }, me));
@@ -10033,16 +10051,10 @@ async function signInWith(
   }
   const certificate = pending.certificate;
   const host = location.host;
-  const list = items.find((i) => i.item === "servers");
-  const entries = list
-    ? (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "servers", list.ciphertext))) as ListEntry[])
-    : [];
+  const list = held<ListEntry[]>("servers");
+  const entries = (list ?? []).filter((e) => e.server);
   const root = entries.find((e) => e.server === host)?.root;
-  const profileItem = items.find((i) => i.item === "profile");
-  const profileKey = profileItem
-    ? (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "profile", profileItem.ciphertext))) as { key: string })
-        .key
-    : undefined;
+  const profileKey = held<{ key: string }>("profile")?.key;
   // An invite to a community hosted here that isn't its own.
   const hosted = inviteCode ? hostedJoin(host, inviteCode) : null;
   const state: Saved = {
@@ -10067,16 +10079,19 @@ async function signInWith(
             ...(hosted && !entries.some((e) => e.server === hosted[0]) ? Object.fromEntries([hosted]) : {}),
           }
         : {},
-    list: [],
+    // Which member key this server's community takes, should the page be
+    // opened again before the lists are merged.
+    list: entries.filter((e) => e.server === host),
     vaultKey,
     token: session.token,
     keysChangedAt: kept.changedAt,
     recovery: null,
     recoveryMadeAt: 0,
     ...socialDefaults(),
-    ...(seen ? { vaultSeen: seen } : {}),
+    // What the other one saw, this one doesn't hold yet.
+    ...(seen ? { vaultSeen: { ...seen, lacks: lacksAll(seen) } } : {}),
     // The person was told just now.
-    ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true } } : {}),
+    ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true }, listsAnyway: true } : {}),
   };
   await finishAccount(state, session);
   if (stopped?.session.token === session.token) stopped = null;
@@ -10161,8 +10176,10 @@ const LISTS_OLDER = "LISTS_OLDER";
 /// Whether this device has its own copy of the vault's `item`.
 function holdsItem(item: string): boolean {
   if (item === "profile") return !!saved?.profileKey;
-  return item === "identity" || item === "servers" || (VAULT_LISTS as string[]).includes(item);
+  return item === "identity" || isVaultList(item);
 }
+
+const isVaultList = (item: string) => item === "servers" || (VAULT_LISTS as string[]).includes(item);
 
 /// What the person knows the vault's items as.
 const ITEM_NAMES: Record<string, string> = {
@@ -10185,14 +10202,19 @@ function itemNames(items: string[]): string {
 
 /// `older` of the vault's items weren't given to a device signing in.
 function listsMissing(older: string[]): string {
-  // Without the index, any of them may be.
-  const items = older.includes("index") ? ["blocked", "members", "friends"] : older;
+  // Without the index, or the document that says which devices count, any of
+  // them may be.
+  const devices = older.every((item) => item === "document");
+  const items = older.includes("index") || devices ? ["blocked", "members", "friends"] : older.filter((item) => item !== "document");
   const risks = [
     ...(items.includes("blocked") ? ["people you blocked may reach you here"] : []),
     ...(items.includes("members") ? ["communities may learn which account is yours"] : []),
   ];
   const said = risks.length > 0 ? risks.join(", and ") : "they may be missing or out of date here";
-  return `Your server didn't give all of your account's saved lists: ${itemNames(items)}. Open Moose on a device you already use, then try again. If you go on, ${said}.`;
+  const what = devices
+    ? "Your server didn't give your account's list of devices, or gave an older one, so this device can't tell whether your saved lists are all there."
+    : `Your server didn't give all of your account's saved lists: ${itemNames(items)}.`;
+  return `${what} Open Moose on a device you already use, then try again. If you go on, ${said}.`;
 }
 
 /// `lost` of the vault's items would be gone with a change of keys.
@@ -10584,7 +10606,7 @@ async function ownProfileKey(make: boolean): Promise<string | null> {
   const read = async () => {
     const listing = await vault.list();
     if (!listing) throw new Problem("Your server didn't give your profile's key. Try again in a moment.");
-    const item = listing.items.find((i) => i.item === "profile");
+    const item = listing.counts.has("profile") && listing.items.find((i) => i.item === "profile");
     return { listing, text: item && new TextDecoder().decode(vault_open(vaultKey, "profile", item.ciphertext)) };
   };
   let { listing, text } = await read();
@@ -11064,10 +11086,10 @@ function movedAccount(name: string) {
       certificate: made.certificate,
     }),
     // Signed in to this server's community, of which the move needs it
-    // to be a member; the list, friends and conversations come from the
-    // vault, as at a sign-in.
+    // to be a member; the rest of the list, friends and conversations come
+    // from the vault, as at a sign-in.
     servers: { [host]: { snapshot: null, intent: JSON.stringify(root ? { root } : {}), inviteLink: null } },
-    list: [],
+    list: servers.filter((e) => e.server === host),
     vaultKey,
     token: null,
     keysChangedAt: changedAt,
@@ -12530,13 +12552,19 @@ async function serve(request: Request): Promise<unknown> {
         if (await lookForKeyChange()) return null;
         throw new Problem("Your server holds other keys for this account than this device. Try again in a moment.");
       }
-      await syncVault("members");
       if (!request.anyway) {
-        await readVault();
+        // As it is before this device puts anything back, which would hide
+        // what it can't.
+        await vault.idle;
         const listing = await vault.list(() => vaultItems(saved!.token!));
-        const lost = lostFrom(listing!, holdsItem);
-        if (lost.length > 0) throw new Problem(listsLost(lost), LISTS_OLDER);
+        const lost = lostFrom(listing!, holdsItem, isVaultList);
+        if (lost.length > 0) {
+          void readVault();
+          throw new Problem(listsLost(lost), LISTS_OLDER);
+        }
+        await readVault();
       }
+      await syncVault("members");
       if (!saved?.token) throw new Problem("Sign in again on this device to change keys.");
       let made: Keys & { statement: string };
       // Each member key is replaced too, so a device that held the old

@@ -6,7 +6,7 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { counterOf, indexOf, listingOf, lostFrom, olderIn, VaultSync, withCounter, wholeVault, type VaultItem, type VaultSeen } from "../src/vault";
+import { counterOf, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, withCounter, wholeVault, type VaultItem, type VaultSeen } from "../src/vault";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -93,6 +93,12 @@ const fresh = (seen?: VaultSeen): Kept => ({ lists: { members: "[]", friends: "[
 class Device {
   /// Each time the person would be told, and whether the newest came back.
   told: boolean[] = [];
+  /// Each time all it knows of was found there.
+  whole = 0;
+  /// Whether the vault key is still the account's.
+  current = true;
+  /// Whether the person went on without what the home left out.
+  anyway = false;
   /// How many more items it saves before it stops, and whether the last one
   /// still arrives.
   stops: { after: number; arrives: boolean } | null = null;
@@ -135,6 +141,9 @@ class Device {
       seen: async () => this.kept.seen,
       keepSeen: async () => undefined,
       older: async (back) => void this.told.push(back),
+      whole: async () => void (this.whole += 1),
+      current: async () => this.current,
+      anyway: () => this.anyway,
       changed: () => undefined,
     });
   }
@@ -451,10 +460,250 @@ test("an item this app doesn't know is counted in the index, and one the home le
   expect(await missing(home)).toEqual([item]);
   expect(await missing(home, linked)).toEqual([item]);
   const listing = listingOf(await home.list(), open, linked, null);
-  expect(lostFrom(listing, (i) => i !== item)).toEqual([item]);
+  expect(lostFrom(listing, (i) => i !== item, () => false)).toEqual([item]);
   await one.read();
   // This device can't put it back, so it says nothing of having done so.
   expect(one.told).toEqual([]);
+});
+
+/// What a device that holds everything but the vault's keys to it would lose
+/// if it changed the account's keys now, going by the vault as it is.
+const losing = async (device: Device) => lostFrom((await device.sync.list())!, () => true, (i) => (LISTS as string[]).includes(i));
+
+/// Two devices, of which `two` knows that a newer copy of the blocked people
+/// exists than the one it holds and the home gives.
+async function withheld(): Promise<{ home: Home; one: Device; two: Device; before: VaultItem }> {
+  const { home, one } = await settled();
+  home.join("two");
+  const two = new Device(home, "two");
+  await two.read();
+  await one.read();
+  const before = home.items.get("blocked")!;
+  await one.mark("blocked", "trudy");
+  await one.quiet();
+  home.items.set("blocked", before);
+  return { home, one, two, before };
+}
+
+test("a device that saves a list without the newest copy says so in the index, and that copy counts as lost until a device that has it is back", async () => {
+  const { home, one, two } = await withheld();
+  expect(await losing(two)).toEqual(["blocked"]);
+  // It gives its own copy a counter past the one it couldn't get.
+  await two.read();
+  await two.quiet();
+  expect(two.told).toEqual([false]);
+  expect(home.ids("blocked")).toEqual(["mallory"]);
+  for (let again = 0; again < 2; again++) {
+    expect(await losing(two)).toEqual(["blocked"]);
+    expect(two.sync.hasNewest("blocked")).toBe(false);
+    expect(await missing(home)).toEqual(["blocked"]);
+    two.restart();
+    await two.read();
+    await two.quiet();
+  }
+  expect(two.whole).toBe(1);
+
+  await one.read();
+  await one.quiet();
+  expect(home.ids("blocked")).toEqual(["mallory", "trudy"]);
+  expect(await missing(home)).toEqual([]);
+  await two.read();
+  await two.quiet();
+  expect(two.ids("blocked")).toEqual(["mallory", "trudy"]);
+  expect(await losing(two)).toEqual([]);
+  expect(two.sync.hasNewest("blocked")).toBe(true);
+  expect(two.whole).toBeGreaterThan(1);
+});
+
+test("a device doesn't take a list for the newest while it can't read the vault", async () => {
+  const { home, one } = await settled();
+  const two = new Device(home, "two");
+  const { list } = home;
+  home.list = async () => Promise.reject(new Stops());
+  await two.sync.sync("members");
+  expect(two.sync.hasNewest("members")).toBe(false);
+  home.list = list;
+  await two.read();
+  expect(two.sync.hasNewest("members")).toBe(true);
+  home.list = async () => Promise.reject(new Stops());
+  await one.sync.sync("members");
+  expect(one.sync.hasNewest("members")).toBe(false);
+});
+
+test("with the index left out too, what a device knows to be missing stays known", async () => {
+  const { home, one, two, before } = await withheld();
+  const index = home.items.get("index")!;
+  // It learns of the newer copy from the index, and is given neither again.
+  home.put = async () => null;
+  await two.read();
+  delete (home as Partial<Home>).put;
+  home.items.delete("index");
+  home.items.set("blocked", before);
+  expect(await losing(two)).toEqual(["blocked", "index"]);
+  await two.read();
+  await two.quiet();
+  expect(await losing(two)).toEqual(["blocked"]);
+  expect(await missing(home)).toEqual(["blocked"]);
+  await one.read();
+  await one.quiet();
+  await two.read();
+  await two.quiet();
+  expect(await losing(two)).toEqual([]);
+  expect(await missing(home)).toEqual([]);
+  // An index from before the last it saw is one left out.
+  home.items.set("index", index);
+  expect(await losing(two)).toContain("index");
+});
+
+test("a list left out that this device never got counts as lost, whatever it saves in its place", async () => {
+  const { home, one } = await settled();
+  const linked = JSON.parse(JSON.stringify(one.kept.seen)) as VaultSeen;
+  home.items.delete("members");
+  // Linked by one that saw the list, which it doesn't hold yet.
+  const two = new Device(home, "two", fresh({ ...linked, lacks: lacksAll(linked) }));
+  home.join("two");
+  await two.read();
+  await two.quiet();
+  expect(await losing(two)).toEqual(["members"]);
+  expect(two.sync.hasNewest("members")).toBe(false);
+  expect(two.sync.hasNewest("friends")).toBe(true);
+  await one.read();
+  await one.quiet();
+  await two.read();
+  await two.quiet();
+  expect(two.ids("members")).toEqual(["club"]);
+  expect(await losing(two)).toEqual([]);
+});
+
+test("an item that doesn't open is as one left out, and a device that has it saves over it", async () => {
+  for (const item of ["blocked", "profile", "identity", "index"]) {
+    for (const junk of ["not sealed", "another item's"]) {
+      const { home, one } = await settled();
+      one.kept.profileKey = "the profile's";
+      const held = home.items.get(item)!;
+      const ciphertext = junk === "not sealed" ? junk : home.items.get(item === "blocked" ? "friends" : "blocked")!.ciphertext;
+      home.items.set(item, { item, ciphertext, version: held.version + 1 });
+      expect(await missing(home), `${item}, ${junk}`).toEqual([item]);
+      await one.read();
+      await one.quiet();
+      expect(one.told, `${item}, ${junk}`).toEqual([true]);
+      expect(await missing(home)).toEqual([]);
+      expect(home.items.get(item)!.version).toBeGreaterThan(held.version + 1);
+      if (item === "blocked") expect(home.ids("blocked")).toEqual(["mallory"]);
+      if (item === "identity") expect(JSON.parse(home.text("identity")).identitySeed).toBe(SEED);
+    }
+  }
+});
+
+test("a list that doesn't open is saved over by a device without the newest copy only once the person goes on without it", async () => {
+  const { home, one } = await settled();
+  const linked = JSON.parse(JSON.stringify(one.kept.seen)) as VaultSeen;
+  home.join("two");
+  const two = new Device(home, "two", fresh({ ...linked, lacks: lacksAll(linked) }));
+  const held = home.items.get("friends")!;
+  home.items.set("friends", { ...held, ciphertext: "not sealed" });
+  expect(await two.mark("friends", "gus")).toBe(false);
+  await two.read();
+  await two.quiet();
+  expect(two.told).toContain(false);
+  expect(home.items.get("friends")).toEqual({ ...held, ciphertext: "not sealed" });
+  expect(await losing(two)).toContain("friends");
+  // One bad answer: what was there is merged.
+  const good = home.copy().set("friends", held);
+  const junk = home.items;
+  home.items = good;
+  await two.read();
+  await two.quiet();
+  expect(home.ids("friends")).toEqual(["fay", "gus"]);
+  // For good, with no device left that has it.
+  home.items = junk;
+  const three = new Device(home, "three", fresh({ ...linked, lacks: lacksAll(linked) }));
+  three.anyway = true;
+  await three.mark("friends", "hal");
+  await three.quiet();
+  expect(home.ids("friends")).toEqual(["hal"]);
+  expect(await missing(home)).toContain("friends");
+});
+
+test("a device whose vault key is no longer the account's writes nothing", async () => {
+  const { home, one } = await settled();
+  const other = wasm.vault_key();
+  for (const [item, held] of home.items) {
+    const ciphertext = wasm.vault_seal(other, item, new TextEncoder().encode("[]"));
+    home.items.set(item, { ...held, ciphertext, version: held.version + 1 });
+  }
+  const before = home.copy();
+  one.current = false;
+  await one.mark("blocked", "trudy");
+  await one.read();
+  await one.quiet();
+  expect(home.items).toEqual(before);
+  expect(one.told).toEqual([]);
+});
+
+test("what a later app adds to the index stays through every save", async () => {
+  const { home, one, two } = await withheld();
+  const put = (value: object) => {
+    const held = home.items.get("index")!;
+    home.items.set("index", { ...held, ciphertext: seal("index", JSON.stringify({ ...home.index(), ...value })), version: held.version + 1 });
+  };
+  put({ later: { kept: [1] }, apps: { one: { app: 11 }, two: 1 } });
+  await two.read();
+  await two.quiet();
+  expect(home.index()).toMatchObject({ later: { kept: [1] }, apps: { one: { app: 11 }, two: 1 }, short: { blocked: [[expect.any(Number), expect.any(Number)]] } });
+  await one.read();
+  await one.mark("friends", "gus");
+  await one.quiet();
+  expect(home.index()).toMatchObject({ later: { kept: [1] }, apps: { one: { app: 11 }, two: 1 } });
+  const made = wholeVault({ blocked: "[]" }, { device: "one", version: 7 }, undefined, {}, home.index());
+  expect(indexOf(made.index)).toMatchObject({ later: { kept: [1] }, apps: { one: 1 }, items: { blocked: 1 } });
+});
+
+test("a counter at the end of the numbers stays there, and saving ends", async () => {
+  const { home, one } = await settled();
+  const end = Number.MAX_SAFE_INTEGER;
+  home.items.set("index", { item: "index", ciphertext: seal("index", JSON.stringify({ ...home.index(), items: { ...home.index().items, blocked: end } })), version: 90 });
+  home.items.set("blocked", { item: "blocked", ciphertext: seal("blocked", JSON.stringify([{ id: "mallory", addedAt: 1 }])), version: 90 });
+  await one.read();
+  await one.quiet();
+  expect(counterOf(home.text("blocked"))).toBe(end);
+  const before = home.copy();
+  await one.read();
+  await one.quiet();
+  expect(home.items).toEqual(before);
+});
+
+test("without the account's document as it was when the lists were counted, a new device goes on with nothing", async () => {
+  const { home } = await settled();
+  const [items, { version, devices }] = [await home.list(), home];
+  const seen = { of: "", n: 0, items: {} };
+  const given = (me: { device: string; version: number; devices: string[] } | null) => olderIn(listingOf(items, open, seen, me));
+  expect(given({ device: "new", version, devices })).toEqual([]);
+  expect(given({ device: "new", version: version - 1, devices: [...devices, "removed since"] })).toEqual(["document"]);
+  expect(given(null)).toEqual(["document"]);
+  // An account of an earlier app has no such count.
+  expect(olderIn(listingOf(await oldHome("one").list(), open, seen, null))).toEqual([]);
+});
+
+test("a device that went back to an earlier app and was updated again stops no new device", async () => {
+  const { home, one } = await settled();
+  // The same device, by its key, on the earlier app: every device still counts.
+  const old = new OldDevice(home);
+  old.lists = { ...one.kept.lists };
+  await old.mark("blocked", "trudy");
+  await old.sync("friends");
+  expect(counterOf(home.text("blocked"))).toBe(0);
+  expect(await missing(home)).toEqual([]);
+  one.kept.lists = { ...old.lists };
+  one.restart();
+  await one.read();
+  await one.quiet();
+  expect(one.told).toEqual([]);
+  expect(home.ids("blocked")).toEqual(["mallory", "trudy"]);
+  expect(await missing(home)).toEqual([]);
+  // One without a counter that lacks something still counts as older.
+  home.items.set("blocked", { item: "blocked", ciphertext: seal("blocked", JSON.stringify([{ id: "mallory", addedAt: 1 }])), version: 99 });
+  expect(await missing(home)).toEqual(["blocked"]);
 });
 
 test("a vault made anew goes on from the counters seen", async () => {
@@ -494,6 +743,115 @@ const saving = (mark: (item: List, id: string) => Promise<unknown>, who: string,
   await wait(10);
 };
 const all = (home: Home) => [...home.ids("blocked"), ...home.ids("friends")].sort();
+
+/// Whole numbers below `n`, the same for the same seed.
+function dice(seed: number) {
+  let at = seed + 1;
+  return (n: number) => {
+    at = (at * 48271) % 2147483647;
+    return at % n;
+  };
+}
+const RUNS = Number(process.env.VAULT_RUNS ?? 40);
+
+test("whatever devices on either app do, one after another, nothing is lost and no one is warned or stopped", async () => {
+  test.setTimeout(30_000 + RUNS * 500);
+  for (let run = 0; run < RUNS; run++) {
+    const roll = dice(run);
+    const { home, one } = await settled();
+    const devices = [one];
+    /// Those that went back to the earlier app, by their names.
+    const back = new Map<string, OldDevice>();
+    const marked = new Set(["fay", "mallory"]);
+    for (let step = 0; step < 40; step++) {
+      const device = devices[roll(devices.length)];
+      const old = back.get(device.name);
+      const id = `${run}-${step}`;
+      const item = (["blocked", "friends"] as const)[roll(2)];
+      const what = roll(10);
+      if (what < 4) {
+        await (old ?? device).mark(item, id);
+        marked.add(id);
+      } else if (what < 7) await (old ? old.sync(item) : device.read());
+      else if (what === 7 && devices.length < 4) {
+        home.join(`new${step}`);
+        devices.push(new Device(home, `new${step}`));
+        await devices[devices.length - 1].read();
+      } else if (what === 8 && !old) {
+        back.set(device.name, new OldDevice(home));
+        back.get(device.name)!.lists = { ...device.kept.lists };
+      } else if (old) {
+        device.kept.lists = { ...old.lists };
+        back.delete(device.name);
+        device.restart();
+        await device.read();
+      } else device.restart();
+      await device.quiet();
+      expect(await missing(home), `run ${run}, step ${step}`).toEqual([]);
+    }
+    for (const again of [1, 2]) {
+      for (const device of devices) {
+        const old = back.get(device.name);
+        for (const item of LISTS) await old?.sync(item);
+        if (!old) await device.read();
+        await device.quiet();
+        expect(device.told, `run ${run}, ${device.name}, reading ${again}`).toEqual([]);
+      }
+    }
+    expect(all(home), `run ${run}`).toEqual([...marked].sort());
+  }
+});
+
+test("whatever a home holds back while devices save, each knows what it lacks, and all is whole once the home gives everything", async () => {
+  test.setTimeout(30_000 + RUNS * 500);
+  let lacking = 0;
+  for (let run = 0; run < RUNS; run++) {
+    const roll = dice(run);
+    const { home, one } = await settled();
+    const devices = [one];
+    const marked = { blocked: new Set(["mallory"]), friends: new Set(["fay"]) };
+    const before: VaultItem[] = [];
+    home.saved.push(() => before.push(...home.items.values()));
+    for (let step = 0; step < 40; step++) {
+      const device = devices[roll(devices.length)];
+      const id = `${run}-${step}`;
+      const item = (["blocked", "friends"] as const)[roll(2)];
+      const what = roll(10);
+      if (what < 3) {
+        await device.mark(item, id);
+        marked[item].add(id);
+      } else if (what < 6) await device.read();
+      else if (what === 6 && devices.length < 4) {
+        home.join(`new${step}`);
+        devices.push(new Device(home, `new${step}`));
+      } else if (what === 7) home.items.delete(item);
+      else if (what === 8) {
+        const copies = before.filter((i) => i.item === item);
+        if (copies.length > 0) home.items.set(item, copies[roll(copies.length)]);
+      } else device.restart();
+      await device.quiet();
+      for (const d of devices) {
+        const lost = await losing(d);
+        for (const list of ["blocked", "friends"] as const) {
+          const held = new Set([...d.ids(list), ...(home.items.has(list) ? home.ids(list) : [])]);
+          if ([...marked[list]].every((i) => held.has(i))) continue;
+          lacking += 1;
+          expect(lost, `run ${run}, step ${step}, ${d.name}`).toContain(list);
+        }
+      }
+    }
+    for (let again = 0; again < 2; again++) {
+      for (const device of devices) {
+        await device.read();
+        await device.quiet();
+      }
+    }
+    for (const list of ["blocked", "friends"] as const) expect(home.ids(list), `run ${run}`).toEqual([...marked[list]].sort());
+    expect(await missing(home), `run ${run}`).toEqual([]);
+    for (const device of devices) expect(await losing(device), `run ${run}, ${device.name}`).toEqual([]);
+  }
+  expect(lacking).toBeGreaterThan(RUNS);
+});
 
 test("two devices saving 20 times each at once say nothing and lose nothing", async () => {
   const { home, one } = await settled();
