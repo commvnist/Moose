@@ -16,7 +16,8 @@ server (docs/adr/0001-technology-stack.md). That holds for a release's app
 (below), and for one you built from source or got from someone you trust to
 have done so.
 
-On first start the app asks for an invite link or a server's setup link.
+On first start the app asks for an invite link, a private server's link or a
+server's setup link.
 Once a link has done its job, the app remembers that server and opens it on
 the next start. File › Open Invite Link… (Ctrl+O, ⌘O) opens another link,
 and File lists every server the app holds an account on, to switch between
@@ -24,10 +25,16 @@ them. Web links open in the browser.
 
 Links of the form `moose://chat.example/invite#…` (or `…/claim#…`)
 open the app at that invite or setup link: the app registers the scheme
-with the system when installed, and takes only invite and setup links
-that way
+with the system when installed, and takes only invite and setup links and
+a private server's own that way
 (`src/setup/routes.js` `linkFromAppLink`). Over a page of the app, such
 as a call, it asks before leaving it.
+
+A private server's links have its door, 32 characters, first in the path:
+`https://chat.example/<door>/`, `…/<door>/invite#…`, `…/<door>/claim#…`. The
+app opens these at the page's own address with the door at the end of the
+part after the `#` (`pageOf`), so no request for the page holds it, and logs
+name a link's server alone.
 
 On Windows, closing the window keeps the app running in the tray, so a
 call goes on and notifications still come; the tray's menu opens the app,
@@ -56,8 +63,9 @@ key's press but not its release.
 
 Hardening: context isolation, the Chromium sandbox for every page, no Node
 in pages, a preload (`src/preload.cjs`) that gives pages only the mute key,
-link previews and the unread count, each answered only for the app's own
-pages,
+link previews, the unread count, how long the computer wasn't used
+(`src/idle.js`) and the system's key store (below), each
+answered only for the app's own pages,
 no `<webview>`, the server's own content security
 policy on every app page, all permissions refused except writing to the
 clipboard and, on the app's own pages only, the microphone, camera and
@@ -77,6 +85,58 @@ as non-extractable, which stops page scripts from taking it but not
 someone who copies that folder. Once locked, the key is kept only
 wrapped under a PIN or passphrase (record 0007), the same code as the
 website's, so a copied folder opens nothing without it.
+
+### The system's key store
+
+The page can have the system seal a secret of 32 bytes and open it again
+(`src/keys.js`, through Electron's `safeStorage`): on Windows with DPAPI, on
+Linux with the desktop's keyring. What was sealed opens only for the same
+person on the same system, and only for the page of the server it was sealed
+on. The app keeps none of it.
+
+It is answered to the app's own page in the window alone, never to a frame,
+the setup page, or anything a server sent (`src/permissions.js`
+`pageOrigin`). Where Linux has no keyring, Chromium seals with a password
+built into it, which protects nothing: the app takes that for no store. It
+settles which keyring it uses once, so one that was locked when the app
+started is used only after the app was quit and opened again.
+
+### Checking a server's website
+
+Someone who uses Moose in a browser runs the code their server sends them.
+File › Check a Server's Website… compares that code with a release's
+(`src/webcheck.js`): it asks the server for the page at each address the app
+has and for every web file, compressed and not, and compares them, and the
+headers that keep the page to its own code, with the lists the project
+signed. The newest release is asked for at `github.com`, then up to 10 before
+it. The keys that may sign are packed in the app (`deploy/release-signers`).
+What the server sends comes to the app's main process alone: no page gets it,
+and nothing of it is run. For a private server, give its link with the door.
+
+It asks as Chrome does for a first visit, header for header
+(`src/visitor.js`; a test compares it with a page Chromium loads itself).
+A server can still recognise it: it runs nothing, so it never goes on to sign
+in or connect, and it asks for more than a visitor does. So this shows what
+the server sent to this computer, just now. A server can answer the check
+differently, or send something else to someone else, or later.
+
+What differs is said whatever else goes wrong. A page the server answers with
+an error of its own (while it starts, say) is told as that, and an answer that
+breaks off as "couldn't be checked"; a server can cause both on purpose. A
+service that stands between the server and its visitors and rewrites pages
+shows as a change. A server older than 0.10.0, or one its owner built, can't
+be told from a changed one, and the app says so. The server sees your IP
+address, as when you open its website; `github.com` isn't told which server
+you check. No other address is told anything: a server's headers can ask a
+browser to report how requests went (`NEL`, `Report-To`), which Electron can't
+turn off for the check alone, so the app has it off everywhere.
+
+Of what the server sends, only sizes and hashes are kept. An answer over 20 MB
+differs from any release's. After 200 MB in all, or a quarter of an hour, no
+more is asked for, and what differed until then is said.
+
+`node scripts/webcheck.mjs` makes the same check from a terminal, against a
+release in a folder.
 
 ### Passkeys
 
@@ -155,4 +215,6 @@ MOOSE_TEST_DATABASE_URL=postgres://… npm test
 `npm test` checks which addresses run as the app, then drives the app with
 Playwright against a real server on a fresh database. Chromium won't run
 its sandbox as root; run the tests as an ordinary user (on Linux without a
-display, under `xvfb-run`).
+display, under `xvfb-run`). The test of a real keyring needs `gnome-keyring`
+and `dbus-daemon`, and is skipped without them. The website check's tests
+need `ssh-keygen` and `openssl`.

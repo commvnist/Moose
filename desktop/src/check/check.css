@@ -1,0 +1,85 @@
+/* The window that checks a server's website, in the app's design
+   (docs/design/interface.md). Its values and its parts come from the setup
+   page's tokens.css and card.css, served beside it (main.js `serveApp`). */
+@import "tokens.css";
+@import "card.css";
+
+main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  padding: var(--space-24);
+}
+
+h1 {
+  font-size: var(--text-xl);
+  line-height: var(--line-xl);
+  font-weight: var(--strong);
+}
+
+form {
+  margin-top: var(--space-12);
+}
+
+label {
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
+}
+
+.field {
+  display: flex;
+  gap: var(--space-8);
+  margin-top: var(--space-8);
+}
+
+.field input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* As wide with "Checking…" as with "Check". */
+.field button {
+  min-width: 7rem;
+}
+
+#result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  overflow-wrap: anywhere;
+}
+
+#result:focus {
+  outline: none;
+}
+
+.verdict {
+  display: flex;
+  gap: var(--space-8);
+  padding: var(--space-12) var(--space-16);
+  border-radius: var(--corner-8);
+  background: var(--sunken);
+}
+
+.verdict strong {
+  font-weight: var(--strong);
+}
+
+.verdict.good {
+  color: var(--success);
+  background: var(--success-soft);
+}
+
+.verdict.bad {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+#result ul {
+  margin: 0;
+  padding-left: var(--space-24);
+  font-family: var(--mono);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}

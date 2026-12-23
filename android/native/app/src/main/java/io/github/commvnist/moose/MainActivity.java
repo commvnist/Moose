@@ -80,18 +80,17 @@ public class MainActivity extends BridgeActivity {
         } else {
             url = Routes.SETUP_ORIGIN + "/" + (saved.isEmpty() ? "" : "?servers=" + Uri.encode(String.join(",", saved)));
         }
-        client.allow(url);
-        bridge.getWebView().loadUrl(url);
+        client.open(bridge.getWebView(), url);
     }
 
-    /** The invite or setup link `intent` carries (shared text, a moose:// link), or null. */
+    /** The link `intent` carries (shared text, a moose:// link), or null. */
     private static String linkIn(Intent intent) {
         if (Intent.ACTION_SEND.equals(intent.getAction())) return sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT));
         if (Intent.ACTION_VIEW.equals(intent.getAction())) return Routes.linkFromAppLink(intent.getDataString());
         return null;
     }
 
-    /** The first invite or setup link in shared text, or null. */
+    /** The first link of a server in shared text, or null. */
     private static String sharedLink(String text) {
         if (text == null) return null;
         for (String word : text.split("\\s+")) {
