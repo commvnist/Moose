@@ -64,7 +64,12 @@ async function moveHome(dialog: Locator): Promise<Page> {
 /// Opens the page's own settings at `section`.
 async function settingsOf(page: Page, section: string): Promise<Locator> {
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
-  await page.getByRole("button", { name: "Settings", exact: true }).click({ timeout: 30_000 });
+  // On a phone they are in the panel the picture in the rail opens.
+  const own = page.getByRole("button", { name: /^Your status and settings/ });
+  const gear = page.getByRole("button", { name: "Settings", exact: true });
+  await expect(gear.or(own)).toBeVisible({ timeout: 30_000 });
+  if (await own.isVisible()) await own.click();
+  await gear.click();
   await dialog.getByRole("button", { name: section, exact: true }).click();
   return dialog.getByRole("region", { name: section, exact: true });
 }
