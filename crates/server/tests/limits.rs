@@ -469,6 +469,42 @@ async fn the_log_names_nobody_who_used_their_share() {
     assert!(!log.text().contains(&key), "the log names them");
 }
 
+/// Where Valkey can't count what was sent, files go on being sent, and the
+/// log says so once, and not whose.
+#[tokio::test]
+async fn sums_that_fail_are_logged_once_and_name_nobody() {
+    let log = Log::of_all_threads();
+    let (server, _, _community) = with_valkey().await;
+    let sent = &server.app.media.shares.sent;
+    let who = Person::new().id();
+    sent.add(&who, 5, now_seconds()).await;
+    let mut valkey = redis::Client::open(valkey())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let id: String = who.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("*sent:*:{id}"))
+        .query_async(&mut valkey)
+        .await
+        .unwrap();
+    // Not a number.
+    let _: () = redis::cmd("SET")
+        .arg(&keys[0])
+        .arg("x")
+        .query_async(&mut valkey)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(sent.by(&who, now_seconds()).await, 0);
+    }
+    let told = log.line("can't be counted in Valkey").await;
+    assert!(!told.contains(&id), "{told}");
+    let text = log.text();
+    assert_eq!(text.matches("can't be counted in Valkey").count(), 1);
+}
+
 /// A file leaves what its sender hasn't sent before it is in the sum of what
 /// they did, and counts in between.
 #[tokio::test]

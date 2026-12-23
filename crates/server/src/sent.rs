@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock};
 use moose_core::keys::PublicKey;
 
 use crate::bus::Bus;
+use crate::limits::Episodes;
 use crate::media::hex;
 
 /// How long a sum is added to; it then counts for as long again, ever less.
@@ -44,11 +45,16 @@ return sums
 
 pub struct Sent {
     bus: Option<Arc<Bus>>,
+    /// Failures to count, so that the owner is told once of each spell.
+    failing: Episodes<()>,
 }
 
 impl Sent {
     pub fn new(bus: Option<Arc<Bus>>) -> Self {
-        Self { bus }
+        Self {
+            bus,
+            failing: Episodes::default(),
+        }
     }
 
     /// Adds `megabytes` to what `who` sent, or takes them off, at `now`
@@ -65,7 +71,9 @@ impl Sent {
         counted(this, last, now)
     }
 
-    /// Nothing where Valkey doesn't answer, which [`crate::bus`] logs.
+    /// Nothing where there is no Valkey, or this process is cut off from it,
+    /// which [`crate::bus`] logs; and nothing where it fails to count, which
+    /// is logged here.
     async fn sums(&self, who: &PublicKey, more: i64, now: u64) -> (u64, u64) {
         static SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(SUMS_SCRIPT));
         let Some(bus) = self.bus.as_ref().filter(|bus| !bus.cut_off()) else {
@@ -78,7 +86,12 @@ impl Sent {
             call.key(bus.key(&format!("sent:{period}:{who}")));
         }
         call.arg(more).arg((period + 2) * PERIOD_SECONDS - now);
-        bus.run_script(call).await.unwrap_or_default()
+        bus.run_script(call).await.unwrap_or_else(|error| {
+            if self.failing.first((), std::time::Instant::now()) {
+                tracing::warn!(%error, "what people sent in conversations can't be counted in Valkey, so for now only the files they haven't sent count against their share");
+            }
+            Default::default()
+        })
     }
 }
 
