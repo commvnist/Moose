@@ -3372,14 +3372,10 @@ test.describe.serial("a community from its setup link", () => {
         .toBe(true);
       // The move reaches the laptop through Book club's log, which names
       // only members' identities that joined by them: Eve joins with hers,
-      // her vault keeping no member key for Book club.
-      await context.route(
-        (url) => url.pathname === "/v1/account/vault/members",
-        (route) => route.fulfill({ status: 503 }),
-      );
+      // by an invite from before links named their community's root.
       const rail = eve.getByRole("navigation", { name: "Servers" });
       await rail.getByRole("button", { name: "Add a server" }).click();
-      await eve.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
+      await eve.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(withoutRoot(invite));
       await eve.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
       await eve.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
       await expect(eve.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -4524,14 +4520,9 @@ test("a conversation's call runs on the server nearest its callers, which admits
     await hana.page.getByRole("button", { name: "Create community" }).click();
     await expect(hana.page.getByRole("heading", { name: "Harbour" })).toBeVisible({ timeout: 30_000 });
     // Valley's server counts only identities for the calls it hosts for
-    // its community's members, so Hana joins with hers: her vault can't
-    // keep a member key here, and without one the app joins as before
-    // member keys.
-    await hana.context.route(
-      (url) => url.pathname === "/v1/account/vault/members",
-      (route) => route.fulfill({ status: 503 }),
-    );
-    await hana.page.goto(invite);
+    // its community's members, so Hana joins with hers, by an invite from
+    // before links named their community's root.
+    await hana.page.goto(withoutRoot(invite));
     await hana.page.getByRole("button", { name: "Already have a Moose account?" }).click();
     await hana.page.getByLabel("Your address").fill(`hana@${domainH}`);
     await hana.page.getByRole("button", { name: "Continue" }).click();
@@ -7350,12 +7341,16 @@ async function homeAndRooks(browser: Browser, port: number, name: string) {
       await expect(p.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
     };
     const rooks = `${s.domain}:${s.port}`;
-    return { ...home, rooks, joined, shown, end };
+    return { ...home, rooks, invite, joined, shown, end };
   } catch (error) {
     await end();
     throw error;
   }
 }
+
+/// `invite` as links were before they named their community's root, by which
+/// a community away from home is joined with the identity.
+const withoutRoot = (invite: string) => invite.replace(/(#[^.]+)\..*$/, "$1");
 
 /// Has the page's engine worker keep what it sends on each gateway
 /// connection, for `sentTo`.
@@ -7439,6 +7434,62 @@ for (const kind of ["leaves the member keys out", "fails now and then"] as const
     }
   });
 }
+
+test("a community isn't joined until the account's server saved the member key for it, and never learns the identity", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const { page, rooks, invite, shown, keys, end } = await homeAndRooks(browser, 81, "mk");
+  const saving = "**/v1/account/vault/members";
+  const nothing = { all: 0, naming: 0 };
+  try {
+    await overheard(page);
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    const identity = (await core()).public_key_of((await keys(page)).identitySeed);
+    let refused = 0;
+    let refuses = Infinity;
+    await page.route(saving, (route) => (refused < refuses ? (refused++, route.fulfill({ status: 503 })) : route.fallback()));
+    const rail = page.getByRole("navigation", { name: "Servers" });
+    const open = async () => {
+      await rail.getByRole("button", { name: "Add a server" }).click();
+      const adding = page.getByRole("dialog", { name: "Add a server" });
+      await adding.getByLabel("Invite link").fill(invite);
+      await adding.getByRole("button", { name: "Continue" }).click();
+    };
+    const join = page.getByRole("dialog", { name: "Join Rook club" });
+
+    // Tried again by itself, then said, with the invite still there.
+    await open();
+    await join.getByRole("button", { name: "Join Rook club" }).click();
+    await expect(join.getByRole("alert")).toContainText("You haven't joined yet: your account's own server, mk.localhost", { timeout: 30_000 });
+    expect(refused).toBeGreaterThan(1);
+    await expect(shown(page)).toHaveCount(0);
+    expect(await sentTo(page, rooks, identity)).toEqual(nothing);
+    if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/68-join-not-saved.png` });
+
+    // Closed while it tries: not joined once the key is saved either.
+    const before = refused;
+    refuses = before + 1;
+    await join.getByRole("button", { name: "Try again" }).click();
+    await expect.poll(() => refused, { timeout: 30_000 }).toBe(refuses);
+    await join.getByRole("button", { name: "Cancel" }).click();
+    await expect(join).toHaveCount(0);
+    const saved = async () => ((await keptAccount(page)).members as unknown[] | undefined)?.length ?? 0;
+    await expect.poll(saved, { timeout: 30_000 }).toBe(1);
+    await page.waitForTimeout(2_000);
+    await expect(shown(page)).toHaveCount(0);
+    expect(await sentTo(page, rooks, identity)).toEqual(nothing);
+
+    // One press goes on.
+    await open();
+    await join.getByRole("button", { name: "Join Rook club" }).click();
+    await expect(page.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
+    await expect.poll(async () => (await sentTo(page, rooks, identity)).all, { timeout: 30_000 }).toBeGreaterThan(0);
+    expect((await sentTo(page, rooks, identity)).naming).toBe(0);
+    expect(await saved()).toBe(1);
+  } finally {
+    await end();
+  }
+});
 
 test("a community joined on another device waits for its member key on a device in use, and on a new one signed in anyway doesn't", async ({ browser }) => {
   test.setTimeout(240_000);

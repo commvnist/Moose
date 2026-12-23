@@ -8120,7 +8120,10 @@ const waiting = new Set<string>();
 
 /// Whether the community of `e`, new on this device, may have a member key
 /// this device doesn't know of: opened now, it would learn which account is
-/// this one's.
+/// this one's. One listed without its root has none: a member key is made
+/// only when joining by an invite that names the root, and what is joined so
+/// is listed with it (`addToList`). The entries without one are from before
+/// there were member keys, or of a home, which knows the account anyway.
 function waitsForKey(e: ListEntry): boolean {
   if (!saved || !e.root || memberOf(e.server)) return false;
   const newest = vault.hasNewest("members");
@@ -10317,21 +10320,47 @@ function joinIntent(secret: string) {
   return { join: { inviteCode: code }, ...(root ? { root } : {}), ...(names ? { names } : {}) };
 }
 
+/// The joins that wait for a member key, by community.
+const joinAsked = new Map<string, object>();
+/// How long to wait before each further try at saving a new member key.
+const KEY_SAVE_WAITS_MS = [1000, 3000];
+/// The member keys being made, by their communities' roots.
+const making = new Map<string, Promise<void>>();
+
 /// Makes a member key for the community whose root is `root`, unless the
 /// account holds one that can be replaced: kept only once the vault holds
-/// it, so every device of the account takes part under the same key.
-/// Without the vault, the community is joined with the identity, as before
-/// member keys.
-async function makeMemberKey(root: string) {
+/// it, so every device of the account takes part under the same key. While
+/// the vault can't be saved to there is none, and the community isn't
+/// joined: it would learn which account this is.
+function makeMemberKey(root: string): Promise<void> {
+  const made = making.get(root) ?? newMemberKey(root).finally(() => making.delete(root));
+  making.set(root, made);
+  return made;
+}
+
+async function newMemberKey(root: string) {
   // One the recovery key can't replace goes when joining again.
-  if (!saved || present(saved.members ?? []).some((m) => m.root === root && !isStuck(m))) return;
-  const before = saved.members ?? [];
+  const has = () => present(saved?.members ?? []).some((m) => m.root === root && !isStuck(m));
+  if (!saved || has()) return;
+  if (!saved.token || !saved.vaultKey) throw new Problem("Sign in again on this device to join this community.");
+  const moved = movedTo();
+  if (moved) throw new Problem(`Your account moved to ${moved.address}. Sign in there to join this community.`);
+  const { home } = saved;
+  const before = (saved.members ?? []).filter((m) => m.root === root);
   const { document } = keysOf(saved);
   const made = { ...JSON.parse(new_member_keys(document)), sealedTo: info(document).recovery } as Omit<MemberEntry, "root" | "addedAt">;
-  saved.members = JSON.parse(mark_entry(JSON.stringify(before), "root", root, true, Date.now(), JSON.stringify(made))) as MemberEntry[];
-  if (!(await syncVault("members")) || !present(saved.members).some((m) => m.root === root)) {
-    saved.members = before;
+  const members = JSON.stringify(saved.members ?? []);
+  saved.members = JSON.parse(mark_entry(members, "root", root, true, Date.now(), JSON.stringify(made))) as MemberEntry[];
+  for (const wait of [...KEY_SAVE_WAITS_MS, null]) {
+    if ((await syncVault("members")) && has()) return;
+    if (wait === null || !saved) break;
+    await new Promise((resolve) => setTimeout(resolve, wait));
   }
+  if (saved) saved.members = [...(saved.members ?? []).filter((m) => m.root !== root), ...before];
+  throw new Problem(
+    `You haven't joined yet: your account's own server, ${serverName(home)}, didn't save a change that joining needs. Try again in a moment.`,
+    "JOIN_WAITED",
+  );
 }
 
 /// What admits a member's identity to an account named `name` here.
@@ -11653,12 +11682,12 @@ async function serve(request: Request): Promise<unknown> {
       // key.
       const hosted = hostedJoin(host, request.inviteCode);
       const key = hosted?.[0] ?? host;
-      active = key;
       const intent = joinIntent(request.inviteCode);
       const kept = saved.servers[key];
       if (kept) {
         const c = conns.get(key);
         // Already here, or already joining: show it.
+        active = key;
         atHome = false;
         if (!c || !outOf(c)) {
           push();
@@ -11669,8 +11698,15 @@ async function serve(request: Request): Promise<unknown> {
       }
       // Away from home, the community gets a member key of its own, once
       // the vault holds it for this account's other devices, wherever it
-      // is hosted.
-      if (host !== saved.home && intent.root) await makeMemberKey(intent.root);
+      // is hosted. Whoever closes the invite meanwhile doesn't join.
+      if (host !== saved.home && intent.root) {
+        const asked = {};
+        joinAsked.set(key, asked);
+        await makeMemberKey(intent.root);
+        if (joinAsked.get(key) !== asked || !saved) return null;
+        joinAsked.delete(key);
+      }
+      active = key;
       saved.servers[key] = hosted?.[1] ?? {
         snapshot: null,
         intent: JSON.stringify(intent),
@@ -11685,7 +11721,9 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "cancelJoin": {
       const host = parseHost(request.host);
-      const c = host && conns.get(hostedJoin(host, request.inviteCode)?.[0] ?? host);
+      const key = host && (hostedJoin(host, request.inviteCode)?.[0] ?? host);
+      if (key) joinAsked.delete(key);
+      const c = key && conns.get(key);
       if (c && (saved?.servers[c.host]?.before || (c.joining && !c.reached))) fail(c, "");
       return null;
     }
