@@ -4,29 +4,47 @@
 //! request, so nothing here decides who gets in: it tells its own people
 //! and the servers it deals with the door, before it is needed, and says
 //! who wouldn't get in yet (`moosed private-check`).
+//!
+//! Another server gives its door in the `Moose-Door` header of the requests
+//! it signs. It is kept once that server's card was read through it and the
+//! key there signed the request, so nobody can give a wrong one for another.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::State;
-use axum::http::{HeaderMap, header};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
+use futures_util::StreamExt as _;
+use moose_core::address::Host;
+use moose_core::identity::verify_document;
 use moose_core::keys::PublicKey;
+use moose_proto::Message as _;
+use moose_proto::v1::{self as pb, ErrorCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-use crate::App;
 use crate::account::Failure;
 use crate::community::CommunityService;
 use crate::config::Config;
 use crate::error::ServerError;
-use crate::gateway::now_seconds;
+use crate::gateway::{client_ip, now_seconds};
+use crate::limits::Limiter;
+use crate::{App, peer};
 
+/// The header a server gives its door in, with a request it signs.
+pub const HEADER: &str = "moose-door";
 /// The header Caddy names the door in that a request came through; it takes
 /// off any that came with a request.
 pub const CAME_THROUGH: &str = "moose-way";
+/// Where servers greet each other.
+pub const HELLO: &str = "/v1/peer/hello";
 
 /// A door: 32 characters of `0-9a-f`. Never logged.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -62,6 +80,252 @@ pub fn door_in(headers: &HeaderMap, name: &str) -> Option<Door> {
 /// Whether a request came through this server's door.
 pub(crate) fn came_through(app: &App, headers: &HeaderMap) -> bool {
     app.config.door.is_some() && door_in(headers, CAME_THROUGH) == app.config.door
+}
+
+/// How often what is due is looked for, and how often who this server deals
+/// with is.
+const ROUND: Duration = Duration::from_secs(5);
+const DEALINGS: Duration = Duration::from_secs(60);
+/// A server that answered is greeted again after so long, and one that
+/// didn't at most so long after.
+const AGAIN: i64 = 3600;
+const AT_ONCE: usize = 8;
+const HELLO_WITHIN: Duration = Duration::from_secs(10);
+
+/// What the rounds and the apps' questions keep in memory.
+pub struct Doors {
+    /// Dealt with, and yet to answer to this server's door.
+    unanswered: Mutex<HashSet<Host>>,
+    /// A door came of a server not noted as dealt with, which it may be by
+    /// now.
+    unnoted: AtomicBool,
+    /// One of those sent a request: it may answer now.
+    heard: tokio::sync::Notify,
+    /// Questions for others' doors, per account.
+    asked: Limiter<String>,
+    /// People their home confirmed as its own, and when.
+    confirmed: Mutex<HashMap<(Host, PublicKey), Instant>>,
+}
+
+impl Default for Doors {
+    fn default() -> Self {
+        Self {
+            unanswered: Mutex::default(),
+            unnoted: AtomicBool::new(false),
+            heard: tokio::sync::Notify::new(),
+            asked: Limiter::new(10.0 / 60.0, 30.0),
+            confirmed: Mutex::default(),
+        }
+    }
+}
+
+/// Greets the servers this one deals with until the server stops: all at
+/// once at start, since the door may be another, then each hour.
+pub async fn follow(app: Arc<App>) {
+    let began = sqlx::query("UPDATE doors SET next_at = 0, tries = 0")
+        .execute(&app.pool)
+        .await;
+    if let Err(e) = began {
+        tracing::warn!(error = %e, "the servers to greet couldn't be read; they are greeted within the hour");
+    }
+    let mut looked: Option<Instant> = None;
+    loop {
+        if let Err(e) = round(&app, &mut looked).await {
+            tracing::warn!(error = %e, "greeting the servers this one deals with failed; retrying");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(ROUND) => {}
+            _ = app.doors.heard.notified() => {}
+        }
+    }
+}
+
+async fn round(app: &Arc<App>, looked: &mut Option<Instant>) -> Result<(), ServerError> {
+    let unnoted = app.doors.unnoted.swap(false, Ordering::Relaxed);
+    if unnoted || looked.is_none_or(|at| at.elapsed() >= DEALINGS) {
+        let hosts = crate::servers::dealt_with(app).await?;
+        note(app, &hosts).await?;
+        *looked = Some(Instant::now());
+    }
+    type Row = (String, Option<String>, Option<Vec<u8>>);
+    let rows: Vec<Row> = sqlx::query_as("SELECT domain, door, told FROM doors")
+        .fetch_all(&app.pool)
+        .await?;
+    let ours = app.config.door.as_ref().map(Door::hash);
+    let mut unanswered = HashSet::new();
+    for (domain, door, told) in rows {
+        let Ok(domain) = Host::parse(&domain) else {
+            continue;
+        };
+        if ours.is_some() && told != ours {
+            unanswered.insert(domain.clone());
+        }
+        if let Some(door) = door.as_deref().and_then(Door::parse) {
+            app.peers.know(domain, door);
+        }
+    }
+    *app.doors.unanswered.lock().expect("unanswered lock") = unanswered;
+    let Some(ours) = ours else {
+        return Ok(());
+    };
+    // Each server is greeted by one of the processes. The first tries come
+    // soon: Caddy may take this server's new door a moment after it starts.
+    let due: Vec<String> = sqlx::query_scalar(
+        "UPDATE doors SET tries = least(tries + 1, 20),
+             next_at = $1 + least($2, 5 * power(2, least(tries, 20))::bigint)
+         WHERE next_at <= $1 RETURNING domain",
+    )
+    .bind(i64::try_from(now_seconds()).unwrap_or(i64::MAX))
+    .bind(AGAIN)
+    .fetch_all(&app.pool)
+    .await?;
+    futures_util::stream::iter(due.iter().filter_map(|d| Host::parse(d).ok()))
+        .for_each_concurrent(AT_ONCE, async |domain| {
+            let Some(old) = greet(app, &domain).await else {
+                return;
+            };
+            let kept = sqlx::query(
+                "UPDATE doors SET told = $2, old = $3, tries = 0, next_at = $4 WHERE domain = $1",
+            )
+            .bind(domain.to_string())
+            .bind(&ours)
+            .bind(old)
+            .bind(i64::try_from(now_seconds()).unwrap_or(i64::MAX) + AGAIN)
+            .execute(&app.pool)
+            .await;
+            if let Err(e) = kept {
+                tracing::warn!(error = %e, server = %domain, "that a server answered couldn't be stored; it is asked again");
+            }
+        })
+        .await;
+    Ok(())
+}
+
+/// Notes `hosts` as dealt with, and the doors in memory of those that had
+/// no place for one before.
+async fn note(app: &App, hosts: &std::collections::BTreeSet<Host>) -> Result<(), ServerError> {
+    let (domains, doors): (Vec<String>, Vec<Option<String>>) = hosts
+        .iter()
+        .map(|host| {
+            let door = app.peers.door_of(host);
+            (host.to_string(), door.map(|door| door.as_str().to_owned()))
+        })
+        .unzip();
+    sqlx::query(
+        "INSERT INTO doors (domain, door) SELECT * FROM unnest($1::text[], $2::text[]) AS dealt (domain, door)
+         ORDER BY domain
+         ON CONFLICT (domain) DO UPDATE SET door = EXCLUDED.door
+         WHERE doors.door IS NULL AND EXCLUDED.door IS NOT NULL",
+    )
+    .bind(domains)
+    .bind(doors)
+    .execute(&app.pool)
+    .await?;
+    Ok(())
+}
+
+/// Notes `hosts`, every server this one deals with, and forgets the others.
+pub(crate) async fn settle(
+    app: &App,
+    hosts: &std::collections::BTreeSet<Host>,
+) -> Result<(), ServerError> {
+    note(app, hosts).await?;
+    let kept: Vec<String> = hosts.iter().map(Host::to_string).collect();
+    sqlx::query("DELETE FROM doors WHERE domain <> ALL($1)")
+        .bind(kept)
+        .execute(&app.pool)
+        .await?;
+    Ok(())
+}
+
+/// Greets `domain`, which reads this server's card through its door before
+/// it answers. Whether its version knows no hello; `None` where it gave no
+/// answer to go by.
+async fn greet(app: &App, domain: &Host) -> Option<bool> {
+    let signature = peer::sign(app, domain, "GET", HELLO, &[], now_seconds());
+    let answer = app
+        .peers
+        .get(domain, HELLO, &signature, None, HELLO_WITHIN, 1024)
+        .await;
+    match answer {
+        Ok(a) if a.status == StatusCode::NO_CONTENT => Some(false),
+        // Moose's own 404, and not that of a private server whose door
+        // this one doesn't know.
+        Ok(a)
+            if a.status == StatusCode::NOT_FOUND
+                && serde_json::from_slice::<crate::account::ErrorBody>(&a.body).is_ok() =>
+        {
+            Some(true)
+        }
+        Ok(a) => {
+            tracing::debug!(server = %domain, status = %a.status, "a server took no hello; it is greeted again");
+            None
+        }
+        Err(e) => {
+            tracing::debug!(server = %domain, error = %e, "a server gave no answer to a hello; it is greeted again");
+            None
+        }
+    }
+}
+
+/// A request of `from`'s was verified: where it has yet to answer to this
+/// server's door, it is greeted now.
+pub(crate) async fn heard(app: &App, from: &Host) {
+    let waited = app
+        .doors
+        .unanswered
+        .lock()
+        .expect("unanswered lock")
+        .remove(from);
+    if !waited {
+        return;
+    }
+    let due = sqlx::query("UPDATE doors SET next_at = 0 WHERE domain = $1")
+        .bind(from.to_string())
+        .execute(&app.pool)
+        .await;
+    match due {
+        Ok(_) => app.doors.heard.notify_one(),
+        Err(e) => tracing::warn!(error = %e, server = %from, "a server to greet couldn't be noted"),
+    }
+}
+
+/// Stores the door `from` gave, once verified, if this server deals with it.
+pub(crate) async fn store(app: &App, from: &Host, door: &Door) {
+    let stored = sqlx::query("UPDATE doors SET door = $2 WHERE domain = $1")
+        .bind(from.to_string())
+        .bind(door.as_str())
+        .execute(&app.pool)
+        .await;
+    match stored {
+        Ok(rows) if rows.rows_affected() == 0 => app.doors.unnoted.store(true, Ordering::Relaxed),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, server = %from, "a server's door couldn't be stored; it gives it again within the hour");
+        }
+    }
+}
+
+/// `GET /v1/peer/hello`: 204 to a server whose card this one read, through
+/// the door the request names if it names one.
+pub async fn hello(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Failure> {
+    let ip = client_ip(app.config.behind_proxy, addr, &headers);
+    let from = peer::authenticate(&app, ip, "GET", HELLO, &headers, &[]).await?;
+    if let Some(door) = door_in(&headers, HEADER)
+        && app.peers.door_of(&from).as_ref() != Some(&door)
+    {
+        return Err(peer::refused(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::PeerUnknown,
+            "This server couldn't read the requesting server's card through its door.",
+            "a hello through a door that doesn't lead to its sender's card",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// This server's door, for someone signed in here.
@@ -115,6 +379,127 @@ pub async fn entered(
             .await?;
     }
     Ok(account_door(&app))
+}
+
+/// Servers in one question for their doors.
+const ASKED_AT_ONCE: usize = 50;
+/// People of one server whose home is asked about them for one question.
+const CONFIRMED_OF_ONE: usize = 5;
+const CONFIRMED_FOR: Duration = Duration::from_secs(24 * 3600);
+const CONFIRMED_KEPT: usize = 4096;
+const CONFIRM_WITHIN: Duration = Duration::from_secs(3);
+
+#[derive(Deserialize)]
+pub struct Asked {
+    servers: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Known {
+    /// Of the servers asked about, those with a door known here.
+    pub doors: BTreeMap<String, String>,
+}
+
+/// `POST /v1/account/doors`: the doors of servers the account's own
+/// conversations lead to, and of no others: those that host one, and the
+/// homes of the people in them. A log says only what someone wrote of
+/// themselves, so a home has to confirm them first.
+pub async fn others(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Asked>,
+) -> Result<impl IntoResponse, Failure> {
+    let name = crate::account::signed_in(&app.pool, &headers).await?;
+    app.doors
+        .asked
+        .take(&name, Instant::now())
+        .map_err(Failure::limited)?;
+    if body.servers.len() > ASKED_AT_ONCE {
+        return Err(Failure::bad_request(
+            "Ask about at most 50 servers at once.",
+        ));
+    }
+    let key: Vec<u8> = sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&app.pool)
+        .await?;
+    let person = PublicKey::from_bytes(&key).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let hubs: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, moved_from FROM spaces WHERE replica AND moved_from IS NOT NULL",
+    )
+    .fetch_all(&app.pool)
+    .await?;
+    let hubs: HashMap<i64, String> = hubs.into_iter().collect();
+    let mut hosting = HashSet::new();
+    let mut living: HashMap<Host, Vec<(PublicKey, String)>> = HashMap::new();
+    for space in app.spaces.all().await {
+        if !space.is_member(&person).await {
+            continue;
+        }
+        let hub = i64::try_from(space.space())
+            .ok()
+            .and_then(|id| hubs.get(&id));
+        hosting.extend(hub.and_then(|hub| Host::parse(hub).ok()));
+        space
+            .inspect(|c| {
+                for (key, member) in &c.members {
+                    let address = &member.identity.document().address;
+                    let there = living.entry(address.host().clone()).or_default();
+                    there.push((*key, address.name().to_owned()));
+                }
+            })
+            .await;
+    }
+    let mut doors = BTreeMap::new();
+    for server in &body.servers {
+        let Ok(host) = Host::parse(server) else {
+            continue;
+        };
+        let Some(door) = app.peers.door_of(&host) else {
+            continue;
+        };
+        let people = living.get(&host).map_or(&[][..], Vec::as_slice);
+        if hosting.contains(&host) || confirmed(&app, &host, people).await {
+            doors.insert(server.clone(), door.as_str().to_owned());
+        }
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(Known { doors })))
+}
+
+/// Whether `host` says that one of `people`, each a key and a name there,
+/// is at home there.
+async fn confirmed(app: &App, host: &Host, people: &[(PublicKey, String)]) -> bool {
+    let fresh = |at: &Instant| at.elapsed() < CONFIRMED_FOR;
+    {
+        let confirmed = app.doors.confirmed.lock().expect("confirmed lock");
+        let known = |key: PublicKey| confirmed.get(&(host.clone(), key)).is_some_and(fresh);
+        if people.iter().any(|(key, _)| known(*key)) {
+            return true;
+        }
+    }
+    for (key, name) in people.iter().take(CONFIRMED_OF_ONE) {
+        let path = format!("/.well-known/moose/id/{name}");
+        let answer = app.peers.get_public(host, &path, CONFIRM_WITHIN, 64 * 1024);
+        let there = answer
+            .await
+            .ok()
+            .filter(|a| a.status == StatusCode::OK)
+            .and_then(|a| pb::Signed::decode(a.body.as_slice()).ok())
+            .and_then(|signed| verify_document(&signed).ok())
+            .is_some_and(|d| d.identity_key == *key && d.address.host() == host);
+        if there {
+            let mut confirmed = app.doors.confirmed.lock().expect("confirmed lock");
+            if confirmed.len() >= CONFIRMED_KEPT {
+                confirmed.retain(|_, at| fresh(at));
+                if confirmed.len() >= CONFIRMED_KEPT {
+                    confirmed.clear();
+                }
+            }
+            confirmed.insert((host.clone(), *key), Instant::now());
+            return true;
+        }
+    }
+    false
 }
 
 /// `member`'s app connected through this server's door.

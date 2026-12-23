@@ -304,6 +304,8 @@ pub struct App {
     pub waited: replicas::Waited,
     /// The server network this server is in, if any.
     pub network: network::Network,
+    /// Who was told this server's door, and who may ask for others'.
+    pub doors: doors::Doors,
     /// Content-free pushes to this server's account's devices.
     pub push: push::Push,
     /// The token key and free batches for sealed sending.
@@ -390,7 +392,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     });
     let calls = calls::Calls::new(livekit, config.federated_calls);
     let server = servers::ServerIdentity::load(&pool, &config).await?;
-    let peers = servers::Peers::new(config.peer_origins.clone());
+    let peers = servers::Peers::new(config.peer_origins.clone(), config.door.clone());
     let network = network::Network::load(&pool, &config, &server).await?;
     let push = push::Push::load(&pool, &config).await?;
     let tokens = sealed::Tokens::load(&pool).await?;
@@ -462,6 +464,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         pulls: moves::Pulls::default(),
         waited: replicas::Waited::default(),
         network,
+        doors: doors::Doors::default(),
         push,
         tokens,
         gathered: failover::Gathered::default(),
@@ -526,6 +529,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/signup", get(account::signup))
         .route("/v1/account/me", get(account::me))
         .route("/v1/account/door", get(doors::own).post(doors::entered))
+        .route("/v1/account/doors", post(doors::others))
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
         .route("/v1/account/session", put(account::session_put))
@@ -703,14 +707,16 @@ const BODY_IDLE: Duration = Duration::from_secs(30);
 /// both hub moves and replicas are off (`MOOSE_HUB_MOVES`,
 /// `MOOSE_REPLICAS`), and those only while relaying is on
 /// (`MOOSE_RELAY`), so the other paths are unknown here; whether a copy
-/// is ready for a move only while moves are on.
+/// is ready for a move only while moves are on. A hello always, by which a
+/// server tells its door.
 fn peer_routes(config: &Config) -> Router<Arc<App>> {
+    let relayed = Router::new().route(doors::HELLO, get(doors::hello));
     let relayed = if config.relay {
-        Router::new()
+        relayed
             .route("/v1/peer/spaces/{space}/submit", post(relay::submit))
             .route("/v1/peer/spaces/{space}/listen", post(relay::listen))
     } else {
-        Router::new()
+        relayed
     };
     if !config.hub_moves && !config.replicas {
         return relayed;
@@ -953,6 +959,7 @@ pub async fn serve(
     let files = tokio::spawn(open_files::watch());
     let watching = tokio::spawn(health::watch(app.clone()));
     let reading = tokio::spawn(servers::read_keys(app.clone()));
+    let greeting = tokio::spawn(doors::follow(app.clone()));
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -984,6 +991,7 @@ pub async fn serve(
     load.abort();
     watching.abort();
     reading.abort();
+    greeting.abort();
     pushing.abort();
     waking.abort();
     files.abort();
