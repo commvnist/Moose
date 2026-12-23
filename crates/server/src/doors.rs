@@ -164,7 +164,7 @@ async fn told(app: &App, host: &Host) -> Result<bool, ServerError> {
         return Ok(told.hosts.contains(host));
     }
     let at = Instant::now();
-    let hosts = told_to(app).await?;
+    let hosts = told_to(app).await?.told;
     let may = hosts.contains(host);
     *told = Some(Told {
         hosts,
@@ -180,6 +180,13 @@ struct Told {
     /// The changes it takes in ([`Doors::changes`]).
     changes: (u64, u64),
     at: Instant,
+}
+
+/// What [`told_to`] finds.
+pub(crate) struct Dealings {
+    pub told: BTreeSet<Host>,
+    /// Those that would be told once someone here opens a copy they are in.
+    pub unopened: BTreeSet<Host>,
 }
 
 /// What may be told to `person`, someone let in here, or for them: the
@@ -265,9 +272,11 @@ async fn any_of_ours(
 }
 
 /// `person`, a member of `space`, opens it or asks for it: a copy counts
-/// from then on ([`told_to`]) if they are someone of this server's own. Who
-/// brought it here may be nobody known, with a log from before they were
-/// removed.
+/// from then on ([`told_to`]) while they are someone of this server's own.
+/// Who brought it here may be nobody known, with a log from before they were
+/// removed, or be banned later. Noted beside them is one person; once that
+/// one is no longer this server's own either, the next to open it takes
+/// their place, and until then the copy doesn't count.
 pub(crate) async fn opened(app: &App, space: &CommunityService, person: &PublicKey) {
     let note = async || -> Result<bool, ServerError> {
         let copy: Option<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
@@ -280,9 +289,9 @@ pub(crate) async fn opened(app: &App, space: &CommunityService, person: &PublicK
             return Ok(false);
         };
         let barred = barred(&app.pool, &app.community).await?;
-        let asked = opened_by.into_iter().chain([creator]).collect();
         let person = person.as_bytes().as_slice();
-        if any_of_ours(app, &barred, asked).await?
+        if creator == person
+            || any_of_ours(app, &barred, opened_by.into_iter().collect()).await?
             || !any_of_ours(app, &barred, vec![person.to_vec()]).await?
         {
             return Ok(false);
@@ -355,7 +364,7 @@ async fn barred(
 /// for none of that, and a copy counts only once someone of this server's
 /// own asked for it or opened it: a stranger can bring an old log, or one of
 /// their own making, but nobody else to open it.
-async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
+async fn told_to(app: &App) -> Result<Dealings, ServerError> {
     let barred = barred(&app.pool, &app.community).await?;
     let accounts: Vec<Vec<u8>> =
         sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE suspended_at IS NULL")
@@ -380,13 +389,12 @@ async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
     )
     .fetch_all(&app.pool)
     .await?;
-    // The hub of each, where it counts.
-    let mut hubs: HashMap<u64, Option<Host>> = copies
+    // The hub of each, and whether it counts.
+    let mut hubs: HashMap<u64, (Option<Host>, bool)> = copies
         .into_iter()
         .map(|(space, hub, creator, opened_by)| {
             let counts = ours.contains(&creator) || opened_by.is_some_and(|by| ours.contains(&by));
-            let hub = Host::parse(&hub).ok().filter(|_| counts);
-            (space as u64, hub)
+            (space as u64, (Host::parse(&hub).ok(), counts))
         })
         .collect();
     let keepers: Vec<(i64, String)> = sqlx::query_as("SELECT space, domain FROM space_replicas")
@@ -397,12 +405,9 @@ async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
         let there = keeping.entry(space as u64).or_default();
         there.extend(Host::parse(&domain).ok());
     }
+    let mut unopened = BTreeSet::new();
     for space in app.spaces.all().await {
-        let hub = match hubs.remove(&space.space()) {
-            Some(None) => continue,
-            Some(hub) => hub,
-            None => None,
-        };
+        let (hub, counts) = hubs.remove(&space.space()).unwrap_or((None, true));
         let keeping = keeping.remove(&space.space()).unwrap_or_default();
         let theirs = space
             .inspect(|c| {
@@ -418,15 +423,19 @@ async fn told_to(app: &App) -> Result<BTreeSet<Host>, ServerError> {
             })
             .await;
         if let Some(Some(theirs)) = theirs {
-            told.extend(theirs);
-            told.extend(hub);
+            let whose = if counts { &mut told } else { &mut unopened };
+            whose.extend(theirs);
+            whose.extend(hub);
         }
     }
     // Those still being copied: whoever they count for was in the log read
     // first.
-    told.extend(hubs.into_values().flatten());
+    let copied = hubs.into_values().filter(|(_, counts)| *counts);
+    told.extend(copied.filter_map(|(hub, _)| hub));
     told.retain(|host| *host != app.config.domain && host.as_str() != MEMBER_DOMAIN);
-    Ok(told)
+    unopened.retain(|host| *host != app.config.domain && host.as_str() != MEMBER_DOMAIN);
+    unopened.retain(|host| !told.contains(host));
+    Ok(Dealings { told, unopened })
 }
 
 /// Whether an answer is Moose's own 404: a private server's Caddy gives one
@@ -560,7 +569,8 @@ async fn round(
                 // One no longer dealt with, and not yet forgotten.
                 let dealt: Vec<String> = hosts.iter().map(Host::to_string).collect();
                 sqlx::query(
-                    "UPDATE doors SET kept_from = true WHERE NOT kept_from AND domain <> ALL($1)",
+                    "UPDATE doors SET kept_from = true, unopened = false
+                     WHERE (NOT kept_from OR unopened) AND domain <> ALL($1)",
                 )
                 .bind(dealt)
                 .execute(&app.pool)
@@ -644,26 +654,31 @@ async fn greet_and_note(app: Arc<App>, domain: Host, ours: Vec<u8>) {
 /// Notes `hosts` as dealt with, which of them are told this server's door,
 /// and the doors in memory of those that had no place for one before.
 async fn note(app: &App, hosts: &std::collections::BTreeSet<Host>) -> Result<(), ServerError> {
-    let told = told_to(app).await?;
-    let (mut domains, mut doors, mut kept_from) = (Vec::new(), Vec::new(), Vec::new());
+    let Dealings { told, unopened } = told_to(app).await?;
+    let (mut domains, mut doors) = (Vec::new(), Vec::new());
+    let (mut kept_from, mut not_opened) = (Vec::new(), Vec::new());
     for host in hosts {
         let door = app.peers.door_of(host);
         domains.push(host.to_string());
         doors.push(door.map(|door| door.as_str().to_owned()));
         kept_from.push(!told.contains(host));
+        not_opened.push(unopened.contains(host));
     }
     sqlx::query(
-        "INSERT INTO doors (domain, door, kept_from)
-         SELECT * FROM unnest($1::text[], $2::text[], $3::boolean[]) AS dealt (domain, door, kept_from)
+        "INSERT INTO doors (domain, door, kept_from, unopened)
+         SELECT * FROM unnest($1::text[], $2::text[], $3::boolean[], $4::boolean[])
+             AS dealt (domain, door, kept_from, unopened)
          ORDER BY domain
          ON CONFLICT (domain) DO UPDATE SET
-             door = coalesce(doors.door, EXCLUDED.door), kept_from = EXCLUDED.kept_from
+             door = coalesce(doors.door, EXCLUDED.door), kept_from = EXCLUDED.kept_from,
+             unopened = EXCLUDED.unopened
          WHERE doors.door IS NULL AND EXCLUDED.door IS NOT NULL
-            OR doors.kept_from <> EXCLUDED.kept_from",
+            OR (doors.kept_from, doors.unopened) <> (EXCLUDED.kept_from, EXCLUDED.unopened)",
     )
     .bind(domains)
     .bind(doors)
     .bind(kept_from)
+    .bind(not_opened)
     .execute(&app.pool)
     .await?;
     Ok(())
@@ -1192,8 +1207,9 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     .bind(since)
     .fetch_one(&pool)
     .await?;
-    let servers: Vec<(String, Option<Vec<u8>>, bool, bool)> =
-        sqlx::query_as("SELECT domain, told, old, kept_from FROM doors ORDER BY domain")
+    type Row = (String, Option<Vec<u8>>, bool, bool, bool);
+    let servers: Vec<Row> =
+        sqlx::query_as("SELECT domain, told, old, kept_from, unopened FROM doors ORDER BY domain")
             .fetch_all(&pool)
             .await?;
     let mut lines = vec![
@@ -1203,15 +1219,21 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         format!("invites: {invites}"),
         format!("banned: {banned}"),
     ];
-    lines.extend(servers.into_iter().map(|(domain, told, old, kept_from)| {
-        let state = match told {
-            Some(told) if told == door && old => "old",
-            Some(told) if told == door => "ok",
-            // Nor is it going to be.
-            _ if kept_from => "untold",
-            _ => "waiting",
-        };
-        format!("server: {domain} {state}")
-    }));
+    lines.extend(
+        servers
+            .into_iter()
+            .map(|(domain, told, old, kept_from, unopened)| {
+                let state = match told {
+                    Some(told) if told == door && old => "old",
+                    Some(told) if told == door => "ok",
+                    // Told once someone here opens what they share.
+                    _ if unopened => "unopened",
+                    // Nor is it going to be.
+                    _ if kept_from => "untold",
+                    _ => "waiting",
+                };
+                format!("server: {domain} {state}")
+            }),
+    );
     Ok(lines)
 }

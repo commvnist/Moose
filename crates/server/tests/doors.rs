@@ -1039,7 +1039,7 @@ async fn a_copy_only_a_stranger_asked_for_tells_nobody_the_door() {
         assert_eq!(ready.door, "", "moves: {moves}");
         // Whom it deals with is looked at when it starts, and each minute.
         let a = a.restart_with(|_| {}).await;
-        until_checked(&a, "server: c.example untold").await;
+        until_checked(&a, "server: c.example unopened").await;
 
         let mine = alice.document_at("alice@a.example", 1);
         let (mut hers, _) = Client::login_with(&a, &alice, mine).await;
@@ -1217,6 +1217,56 @@ async fn a_ban_or_a_suspension_keeps_the_door_from_the_next_request() {
             .await;
         }
     }
+}
+
+/// A copy counts for whoever here opened it, also once the one who asked
+/// for it is gone, and after them for the next to open it.
+#[tokio::test]
+async fn a_copy_counts_as_long_as_one_who_opened_it_is_here() {
+    let mut all = servers_each(&[A, B], |i, _, c| {
+        if i == 1 {
+            c.door = Door::parse(FIRST);
+        }
+    })
+    .await;
+    let (mut b, a) = (all.pop().unwrap(), all.pop().unwrap());
+    let mut chat = common::kept::conversation(&a, pb::SpaceKind::Group).await;
+    let (carol, dave) = (Person::new(), Person::new());
+    let others = [(&carol, "carol@b.example"), (&dave, "dave@b.example")];
+    for (person, address) in others {
+        let alice = &chat.alice;
+        common::kept::join_by_invite(&a, &mut chat.at_a_alice, alice, person, address).await;
+        account(&b, person, address).await;
+    }
+    let mut at_b = common::kept::at_home(&b, &chat.bob, "bob@b.example").await;
+    let copy = common::kept::until_kept(&mut at_b, A, chat.space, &chat.root).await;
+    until("it is served", async || {
+        b.app.spaces.loaded(copy).await.is_some()
+    })
+    .await;
+    let opens = async |b: &TestServer, (person, address): (&Person, &str)| {
+        let (mut at, _) = Client::login_with(b, person, person.document_at(address, 1)).await;
+        at.open_space(copy).await.unwrap().door
+    };
+    let alice = (&chat.alice, "alice@a.example");
+    assert_eq!(opens(&b, others[0]).await, FIRST);
+    assert_eq!(opens(&b, others[1]).await, FIRST);
+
+    common::kept::banned_from(&b, &chat.bob).await;
+    // Whom it deals with is looked at when it starts, and each minute.
+    b = b.restart_with(|_| {}).await;
+    assert_eq!(opens(&b, alice).await, FIRST);
+    until_checked(&b, "server: a.example waiting").await;
+
+    // Noted beside the one who asked is Carol alone.
+    moose_server::operator::suspend(&b.pool, "carol")
+        .await
+        .unwrap();
+    b = b.restart_with(|_| {}).await;
+    assert_eq!(opens(&b, alice).await, "");
+    until_checked(&b, "server: a.example unopened").await;
+    assert_eq!(opens(&b, others[1]).await, FIRST);
+    until_checked(&b, "server: a.example waiting").await;
 }
 
 /// Someone banned can found a conversation, and be in it as somebody else
