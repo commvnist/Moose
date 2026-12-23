@@ -8012,6 +8012,7 @@ impl Engine {
             return Ok(());
         };
         let carried = group.channels();
+        let mut taken = false;
         for segment in segments {
             if segment.group != slot
                 || !channels.contains(&segment.channel)
@@ -8028,6 +8029,13 @@ impl Engine {
             );
             ch.inherited = false;
             ch.left_out = false;
+            taken = true;
+        }
+        if taken {
+            // The group was saved without the channel, whose keys no reload
+            // finds again once another group has replaced this one: they are
+            // saved before anything here is read or sent.
+            self.keep(Keep::State);
         }
         self.follow_log(slot)
     }

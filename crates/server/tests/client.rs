@@ -42,6 +42,9 @@ struct Peer {
     space_events: Vec<(u64, Event)>,
     /// What its engine asked to have saved, since a test last took it.
     asked: Keep,
+    /// The state its app saved last, where a test keeps it, as an app closed
+    /// at any moment has it: only what must be saved at once is.
+    disk: Option<Vec<u8>>,
     /// Whether what it received last deleted or replaced secrets.
     deleted_keys: bool,
 }
@@ -394,6 +397,7 @@ impl Peer {
             spaces: Vec::new(),
             space_events: Vec::new(),
             asked: Keep::Nothing,
+            disk: None,
             deleted_keys: false,
             addr: server.addr,
         };
@@ -418,6 +422,9 @@ impl Peer {
                 "deleted keys stay on disk: {keep:?}"
             );
             self.asked = self.asked.max(keep);
+            if self.disk.is_some() && keep >= Keep::Now {
+                self.disk = Some(self.engine.snapshot());
+            }
             self.events.extend(events);
             for engine in &mut self.spaces {
                 let (more, events) = engine.take();
@@ -2211,6 +2218,7 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -2270,6 +2278,7 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -2342,6 +2351,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -2412,6 +2422,7 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -3131,6 +3142,7 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -3173,6 +3185,7 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -3232,6 +3245,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -3266,6 +3280,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -3393,6 +3408,7 @@ async fn opened_from(server: &TestServer, state: &[u8], ahead_ms: u64, double: D
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     }
@@ -3770,6 +3786,7 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -5277,6 +5294,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
         spaces: Vec::new(),
         space_events: Vec::new(),
         asked: Keep::Nothing,
+        disk: None,
         deleted_keys: false,
         addr: server.addr,
     };
@@ -6663,6 +6681,37 @@ async fn a_restored_engine_keeps_its_place_in_a_shared_group() {
     assert_eq!(bob_peer.claims, 0);
 }
 
+/// Bob's app is closed the moment he is in the channels' group, and opened
+/// again after the group changed, with nobody else there to give him keys.
+#[tokio::test]
+async fn a_device_closed_as_soon_as_it_is_in_a_group_reads_what_was_said_while_it_was() {
+    for replaced in [true, false] {
+        println!("replaced: {replaced}");
+        let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+        let bob = Person::new();
+        let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+        bob_peer.disk = Some(bob_peer.engine.snapshot());
+        alongside(&mut owner_peer, bob_peer.ready(general)).await;
+        let state = bob_peer.disk.take().unwrap();
+        drop(bob_peer);
+
+        owner_peer.send(general, "while he was away").await;
+        if replaced {
+            wedge_group(&server, &owner, general, general).await;
+        } else {
+            let carol_peer = Peer::of(&server, &Person::new(), joining()).await;
+            owner_peer.run_for(Duration::from_secs(2)).await;
+            drop(carol_peer);
+        }
+        owner_peer.send(random, "since the change").await;
+        drop(owner_peer);
+
+        let mut bob_peer = opened_from(&server, &state, 0, Double::default()).await;
+        bob_peer.text(random, "since the change").await;
+        bob_peer.text(general, "while he was away").await;
+    }
+}
+
 #[tokio::test]
 async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_history() {
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
@@ -6707,6 +6756,7 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
                 spaces: Vec::new(),
                 space_events: Vec::new(),
                 asked: Keep::Nothing,
+                disk: None,
                 deleted_keys: false,
                 addr,
             }
