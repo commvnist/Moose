@@ -563,6 +563,27 @@ test("a draft is stored about once a second while it is typed, and goes with the
   expect("a thought that takes some three seconds to write").toContain(stored.at(-1)!.draft!.text);
 });
 
+test("files chosen and not sent are asked for again once the page ended", async ({ page }) => {
+  await open(page, "n=24");
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  const again = page.getByText("The file you added here has to be chosen again.");
+  const kept = () => page.evaluate(() => Object.assign({}, ...(window as unknown as { fake: Fake }).fake.stored.map((s) => s.drafts)) as Record<string, unknown>);
+  const notes = { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes") };
+  await page.locator('.composer input[type="file"]').setInputFiles(notes);
+  await field.fill("with my notes");
+  await expect.poll(async () => Object.values(await kept())).toEqual([{ text: "with my notes", files: 1 }]);
+  const drafts = await kept();
+  await open(page, `n=24&drafts=${encodeURIComponent(JSON.stringify(drafts))}`);
+  await expect(field).toHaveValue("with my notes");
+  await expect(again).toBeVisible();
+  // Chosen again and sent, nothing is asked for and nothing stays behind.
+  await page.locator('.composer input[type="file"]').setInputFiles(notes);
+  await expect(again).toHaveCount(0);
+  await field.press("Enter");
+  await expect(page.locator("[data-message]", { hasText: "with my notes" })).toHaveCount(1);
+  await expect.poll(async () => Object.values(await kept())).toEqual([null]);
+});
+
 test("drafts are kept sealed, open again after a first lock, and go with the account", async ({ page }) => {
   await page.goto(origin);
   const seen = await page.evaluate(async () => {

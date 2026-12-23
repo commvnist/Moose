@@ -450,7 +450,12 @@ export class Client {
   screen = () => told;
   onNotice = () => () => {};
   onRemoved = () => () => {};
-  onDrafts = () => () => {};
+  /// Those the device kept, by the address: `drafts=` as JSON.
+  onDrafts(listener: (drafts: Record<string, Draft>) => void) {
+    const kept = asked.get("drafts");
+    if (kept) listener(JSON.parse(kept) as Record<string, Draft>);
+    return () => {};
+  }
   onEmoji = () => () => {};
   onProfiles = () => () => {};
   onCall = () => () => {};
