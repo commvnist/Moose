@@ -533,7 +533,7 @@ async function anew(site: Site): Promise<Site> {
   await site.stop();
   return site === hidden ? new Site("hidden.localhost", "127.0.0.1", PORT + 20) : new Site("open.localhost", "127.0.0.2", PORT + 21);
 }
-test("an account moves its home from a private server to another one and back, and gets into both communities each time", async ({ browser }) => {
+test("an account moves its home from a private server to another one, signs in at the old one to have it back, and gets into both communities each time", async ({ browser }) => {
   test.setTimeout(300_000);
   hidden = await anew(hidden);
   open = await anew(open);
@@ -584,11 +584,11 @@ test("an account moves its home from a private server to another one and back, a
       await expect(log(reader).getByText(`${text}, ${name}`)).toBeVisible({ timeout: 60_000 });
     }
   };
-  const signsIn = async (link: string) => {
+  const signsIn = async (link: string, password = "correct horse battery staple") => {
     const page = await (await browserOf(browser)).newPage();
     await page.goto(link);
     await page.getByLabel("Your name here").fill("ada");
-    await page.getByLabel("Password").fill("correct horse battery staple");
+    await page.getByLabel("Password").fill(password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(rail(page, /^Day birds/)).toBeVisible({ timeout: 60_000 });
     return page;
@@ -601,16 +601,13 @@ test("an account moves its home from a private server to another one and back, a
   // A device that was never at the private server.
   await writes(await signsIn(`${open.origin}/`), "from a new device");
 
-  // Its browser takes the account back once it no longer holds what was left.
-  await ada.getByRole("button", { name: "Settings", exact: true }).click();
-  await ada.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: "Account", exact: true }).click();
-  await ada.getByRole("button", { name: "Sign out of this device…" }).click();
-  await ada.getByRole("dialog", { name: "Sign out of this device?" }).getByRole("button", { name: /^Sign out/ }).click();
-  await expect(ada.getByRole("button", { name: "Sign in", exact: true })).toBeVisible({ timeout: 30_000 });
-  await ada.close();
-  const back = await moves(away, hidden);
+  // Back at the server she left she has an account: signing in to it, with
+  // the password it has, makes it her home again.
+  const back = await signsIn(`${hidden.origin}/${FIRST}/`, "correct horse battery");
+  await expect(back.locator(".me-open")).toContainText("ada@hidden.localhost", { timeout: 60_000 });
   await writes(back, "moved back");
-  await writes(await signsIn(`${hidden.origin}/${FIRST}/`), "from another new device");
+  // The page at the home in between goes on in both.
+  await writes(away, "from the home in between");
   expect(told).toEqual([]);
 });
 
