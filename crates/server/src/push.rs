@@ -181,6 +181,9 @@ pub struct Push {
     /// When each device was last woken from each space here, and whether
     /// that wake was urgent.
     woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
+    /// When a server's wake token was last held back for a quiet account,
+    /// likewise: it is woken later ([`wake_later`]).
+    held: Mutex<HashMap<Vec<u8>, (Instant, bool)>>,
     /// Wakes to post, each with its device's home.
     outbound: mpsc::Sender<(String, Outbound)>,
     outbound_jobs: Mutex<Option<mpsc::Receiver<(String, Outbound)>>>,
@@ -267,6 +270,7 @@ impl Push {
             jobs: Mutex::new(Some(jobs)),
             wake_limits: ClientLimiter::new(WAKE_PER_SECOND, WAKE_BURST),
             woken: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
             outbound,
             outbound_jobs: Mutex::new(Some(outbound_jobs)),
         })
@@ -662,13 +666,43 @@ pub async fn wake(
         tokens.push((token, wake.kind));
     }
     Ok(Json(WakesAnswer {
-        gone: wake_tokens(&app, &tokens).await?,
+        gone: {
+            let woken = wake_tokens(&app, &tokens).await?;
+            for index in woken.held {
+                wake_later(&app, tokens[index].clone());
+            }
+            woken.gone
+        },
     }))
 }
 
-/// Wakes each token's device; answers the places of tokens this server
-/// doesn't know (never made, or their session ended).
-async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Vec<usize>, ServerError> {
+/// Wakes the device of `token`, held back now as its account is quiet, once
+/// the server that asked may ask for it again, if it isn't quiet by then:
+/// what it had to say meanwhile it kept to itself, as it isn't told.
+fn wake_later(app: &Arc<App>, token: (Vec<u8>, Kind)) {
+    if !fresh(&app.push.held, &token.0, token.1) {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(PUSH_EVERY).await;
+        if let Err(e) = wake_tokens(&app, &[token]).await {
+            tracing::warn!(error = %e, "waking a device after its quiet time failed");
+        }
+    });
+}
+
+/// The places of tokens that weren't woken.
+#[derive(Default)]
+struct Unwoken {
+    /// This server doesn't know them (never made, or their session ended).
+    gone: Vec<usize>,
+    /// Their account is quiet.
+    held: Vec<usize>,
+}
+
+/// Wakes each token's device.
+async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Unwoken, ServerError> {
     let ids: Vec<Vec<u8>> = tokens
         .iter()
         .map(|(t, _)| t[..TOKEN_ID_LEN].to_vec())
@@ -685,7 +719,7 @@ async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Vec<usize>
     .fetch_all(&app.pool)
     .await?;
     let known: HashMap<Vec<u8>, Row> = rows.into_iter().map(|row| (row.0.clone(), row)).collect();
-    let mut gone = Vec::new();
+    let mut unwoken = Unwoken::default();
     for (index, (token, kind)) in tokens.iter().enumerate() {
         let id = &token[..TOKEN_ID_LEN];
         match known.get(id) {
@@ -693,15 +727,17 @@ async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Vec<usize>
                 if hash.as_slice() == Sha256::digest(token).as_slice() =>
             {
                 // Held back, and answered as any other: who asks isn't told.
-                if !quiet {
+                if *quiet {
+                    unwoken.held.push(index);
+                } else {
                     app.push
                         .wake(account, session.clone(), *kind, Some(id.to_vec()));
                 }
             }
-            _ => gone.push(index),
+            _ => unwoken.gone.push(index),
         }
     }
-    Ok(gone)
+    Ok(unwoken)
 }
 
 // -- Gateway: devices' wakes here -----------------------------------------------
@@ -803,7 +839,7 @@ pub async fn after_message(
     let here = app.config.domain.to_string();
     // This server's own devices are woken without a place in the queue to
     // other homes: it may be the home of most of a community.
-    let mut own = Vec::new();
+    let (mut own, mut places) = (Vec::new(), Vec::new());
     let hints = m.wake.clone().unwrap_or_default();
     let mentioned = community.mentioned(sender, m.channel, &hints, now).await;
     for (device, home, token, level) in rows {
@@ -828,6 +864,7 @@ pub async fn after_message(
         }
         if home == here {
             own.push((token, kind));
+            places.push((space, device));
             continue;
         }
         if let Err(e) = app.push.outbound.try_send((home, (token, kind))) {
@@ -837,18 +874,27 @@ pub async fn after_message(
     if !own.is_empty() {
         let app = app.clone();
         tokio::spawn(async move {
-            for batch in own.chunks(OWN_AT_ONCE) {
-                wake_own(&app, batch).await;
+            for (batch, places) in own.chunks(OWN_AT_ONCE).zip(places.chunks(OWN_AT_ONCE)) {
+                wake_own(&app, batch, places).await;
             }
         });
     }
 }
 
-/// Wakes devices whose home is this server, and forgets the rows of tokens
-/// it doesn't know.
-async fn wake_own(app: &App, batch: &[(Vec<u8>, Kind)]) {
+/// Wakes devices whose home is this server, each in its space of `places`,
+/// and forgets the rows of tokens it doesn't know. One held back doesn't
+/// count as woken, so the first message after the quiet time wakes it.
+async fn wake_own(app: &App, batch: &[(Vec<u8>, Kind)], places: &[(u64, PublicKey)]) {
     match wake_tokens(app, batch).await {
-        Ok(gone) => forget_gone(app, batch, &gone).await,
+        Ok(unwoken) => {
+            {
+                let mut woken = app.push.woken.lock().expect("recent lock");
+                for index in unwoken.held {
+                    woken.remove(&places[index]);
+                }
+            }
+            forget_gone(app, batch, &unwoken.gone).await;
+        }
         Err(e) => tracing::warn!(error = %e, "waking this server's own devices failed"),
     }
 }

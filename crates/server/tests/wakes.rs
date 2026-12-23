@@ -285,6 +285,49 @@ async fn at_level_all_every_message_wakes_but_one_that_shows_nothing() {
     assert_eq!(c.erin_browser.next().await["k"], "all");
 }
 
+async fn set_quiet(server: &TestServer, quiet: bool) {
+    let until = if quiet { "'infinity'" } else { "NULL" };
+    let set = format!("UPDATE home_accounts SET quiet_until = {until} WHERE name = 'erin'");
+    let set = sqlx::query(sqlx::AssertSqlSafe(set));
+    set.execute(&server.pool).await.unwrap();
+}
+
+/// One held back doesn't count as a wake: the first message once the quiet
+/// time is over wakes the device at once.
+#[tokio::test]
+async fn the_first_message_after_a_quiet_time_wakes_at_once() {
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    set_quiet(&c.server, true).await;
+    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
+    c.erin_browser.none().await;
+    set_quiet(&c.server, false).await;
+    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+}
+
+/// Another server isn't told that its wake was held back, and asks for none
+/// for 30 seconds after: the home wakes the device then, once.
+#[tokio::test]
+async fn a_device_whose_wake_from_elsewhere_was_held_back_is_woken_once_it_may_be_again() {
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    let http = reqwest::Client::new();
+    let wake = async || {
+        let url = format!("http://{}/v1/push/wake", c.server.addr);
+        let token = B64.encode(&c.erin_token);
+        let body = json!({ "wakes": [{ "token": token, "kind": "mention" }] });
+        let answer = http.post(url).json(&body).send().await.unwrap();
+        assert_eq!(answer.json::<Value>().await.unwrap(), json!({ "gone": [] }));
+    };
+    set_quiet(&c.server, true).await;
+    wake().await;
+    wake().await;
+    set_quiet(&c.server, false).await;
+    c.erin_browser.none().await;
+    tokio::time::sleep(Duration::from_secs(23)).await;
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    c.erin_browser.none().await;
+}
+
 /// A message sent with no sender wakes nobody for being named in it, only
 /// those who asked for every message.
 #[tokio::test]
