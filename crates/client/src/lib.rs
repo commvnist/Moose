@@ -13,6 +13,7 @@
 mod call;
 mod catch_up;
 mod leaving;
+mod lost;
 pub mod mentions;
 mod missing_keys;
 mod moderation;
@@ -246,7 +247,6 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 
 /// A text or change sent while reading a replica ([`Engine::read_at`]).
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
-const NO_NAMES_KEY: &str = "Names here are sealed, and this device hasn't got their key yet. It comes with the next message anyone sends here; try again then.";
 const REMOVED: &str = "You're no longer a member of this community.";
 /// Why an edit or reaction isn't sent once its message is due.
 const DISAPPEARED: &str = "That message has disappeared.";
@@ -1493,6 +1493,8 @@ struct Channel {
     /// The group carrying the channel follows the log; its history was
     /// asked for.
     ready: bool,
+    /// Its newest messages came since.
+    newest_read: bool,
     /// What the person was last told keeps this device out of it.
     place: Place,
     /// How long this device was out of it, up to the end of the last
@@ -1576,6 +1578,9 @@ pub struct Engine {
     /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
     names_key_due_after: Option<KeyId>,
+    /// The changes on their way that may name a key though others may hold
+    /// one ([`Engine::change_anew`]).
+    anew: Vec<Change>,
     /// When this device last told one by a message for that alone, Unix ms.
     names_key_row_at: Option<u64>,
     /// Whether that was looked at on this connection.
@@ -1771,6 +1776,7 @@ impl Engine {
             names_key_telling: None,
             names_key_due_at: None,
             names_key_due_after: None,
+            anew: Vec::new(),
             names_key_row_at: None,
             names_key_looked: false,
             naming_sent: false,
@@ -3090,16 +3096,18 @@ impl Engine {
         &self.names_keys
     }
 
-    /// The names keys to keep: the log's first, the one releases before it
-    /// had others read, the fewest that open the rest, and those the log
-    /// doesn't name. Offered to another engine for this log
-    /// ([`Engine::offer_names_key`]), they open there what they open here.
+    /// The names keys to keep: those the log doesn't name, then the fewest
+    /// that open the rest, and last the log's first, the one releases before
+    /// it had others read. Offered in this order to another engine for this
+    /// log ([`Engine::offer_names_key`]), they open there what they open
+    /// here: where that hasn't the log yet and keeps only the newest
+    /// offered, those no entry names make room.
     pub fn kept_names_keys(&self) -> impl Iterator<Item = NamesKey> {
         let first = self.first_names_key();
         let roots = self.names_keys.roots().iter().copied();
         let waiting = self.names_keys_waiting.iter().copied();
         let others = roots.filter(move |k| Some(*k) != first);
-        first.into_iter().chain(others).chain(waiting)
+        waiting.chain(others).chain(first)
     }
 
     fn first_names_key(&self) -> Option<NamesKey> {
@@ -3302,8 +3310,11 @@ impl Engine {
     /// Every body sealed from now on carries the log's first names key, once
     /// known.
     fn carry_names_key(&mut self) {
-        if let Some(key) = self.first_names_key() {
-            self.device.carry_names_key(key);
+        if let Some(key) = self.first_names_key()
+            && self.device.carry_names_key(key)
+        {
+            // Those of before may have gone under another.
+            self.profile_sent.clear();
         }
     }
 
@@ -3428,6 +3439,7 @@ impl Engine {
         }
         self.requests.clear();
         self.queue.clear();
+        self.submitted = None;
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.signed_in = false;
@@ -4611,7 +4623,19 @@ impl Engine {
     /// gets it then.
     /// Returns whether the change was queued.
     pub fn change(&mut self, change: Change, now_ms: u64) -> bool {
+        self.queue_change(change, now_ms, false)
+    }
+
+    /// [`Engine::change`], or with `anew` [`Engine::change_anew`].
+    fn queue_change(&mut self, change: Change, now_ms: u64, anew: bool) -> bool {
         self.set_time(now_ms);
+        // Said of one change, it holds for no later one like it.
+        let (changes, submitted) = (&self.changes, &self.submitted);
+        self.anew
+            .retain(|c| changes.contains(c) || submitted.as_ref() == Some(c));
+        if anew {
+            self.anew.push(change.clone());
+        }
         let Some(mut c) = self.community.clone().filter(|_| self.member) else {
             self.fail(None, "Join the community first.");
             return false;
@@ -4621,7 +4645,7 @@ impl Engine {
             return false;
         }
         if self.waits_for_names_key(&c, &change) {
-            self.fail(None, NO_NAMES_KEY);
+            self.fail(None, self.no_names_key());
             return false;
         }
         let entry = sign_entry(
@@ -6122,6 +6146,12 @@ impl Engine {
         } else {
             change
         };
+        if self.waits_for_names_key(c, &change) {
+            // What allowed it without a key is so no more: someone came
+            // meanwhile, who may hold it.
+            self.fail(None, self.no_names_key());
+            return self.submit_next();
+        }
         let community = c.kind == pb::SpaceKind::Community;
         let plain = change.clone();
         let mut change = change;
@@ -6177,7 +6207,8 @@ impl Engine {
     /// step naming it where it is new: someone who holds the one before went,
     /// or goes by this change, whether or not it writes a name; or it writes
     /// one, and this device was never given the newest key; or it holds
-    /// others that one doesn't open, which any entry joins.
+    /// others that one doesn't open, which any entry joins. Where names are
+    /// written anew ([`lost`]), the new one opens none.
     fn names_key_for(
         &self,
         c: &Community,
@@ -6192,7 +6223,7 @@ impl Engine {
             && self.names_key_reaches(c);
         let community = c.kind == pb::SpaceKind::Community;
         let lacks = key.is_none() && names::writes_name(change, community);
-        if held > 0 && (due || lacks) {
+        if (held > 0 && (due || lacks)) || (held == 0 && lacks && self.may_start_over(change)) {
             let (key, step) = names::next_step(&self.keys.identity, c, &self.names_keys);
             (Some(key), Some(step))
         } else {
@@ -6203,12 +6234,14 @@ impl Engine {
     /// Whether `change` writes a name this device can't seal, holding no
     /// names key: any message brings the log's first. One that lacks only
     /// the newest names another on top of what it holds, so nobody's key
-    /// keeps anyone waiting.
+    /// keeps anyone waiting; so does one where nobody is left to send any,
+    /// or whose member said so ([`lost`]).
     fn waits_for_names_key(&self, c: &Community, change: &Change) -> bool {
         let community = c.kind == pb::SpaceKind::Community;
         c.names_key_newest.is_some()
             && names::writes_name(change, community)
             && self.names_keys.roots().is_empty()
+            && !self.may_start_over(change)
     }
 
     fn fetch_entries(&mut self) {
@@ -8001,7 +8034,7 @@ impl Engine {
         for channel in open {
             let ch = self.channels.entry(channel).or_default();
             if !ch.ready {
-                ch.ready = true;
+                (ch.ready, ch.newest_read) = (true, false);
                 self.events.push(Event::ChannelReady { channel });
                 self.ask_newest(channel);
                 self.ask_pins(channel, 0, 1);
@@ -8395,9 +8428,11 @@ impl Engine {
             Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => None,
         };
         // A member key's profile rides its first text in each channel at
-        // each epoch, sealed under the names key.
+        // each epoch, sealed under the log's first names key, which every
+        // release opens; where this device lacks that one, under the newest,
+        // which the same message carries.
         let epoch = group.channel_epoch(channel).expect("checked above");
-        let profile = match (next, names_key) {
+        let profile = match (next, names_key.or(newest_names_key)) {
             (Outgoing::Text(t), Some(key))
                 if t.deletes.is_empty()
                     && !self.own_profile.is_empty()
@@ -8987,10 +9022,13 @@ impl Engine {
             {
                 self.ask_back(channel, before, BACK_PAGE, back)
             }
-            _ => self.events.push(Event::HistoryRead {
-                channel,
-                newest: back.newest,
-            }),
+            _ => {
+                self.channels.entry(channel).or_default().newest_read = true;
+                self.events.push(Event::HistoryRead {
+                    channel,
+                    newest: back.newest,
+                });
+            }
         }
     }
 

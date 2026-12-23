@@ -2173,7 +2173,9 @@ impl Session {
 
     /// Asks for a change to the community, as JSON (see
     /// [`manage::change_of`]). A change refused at once comes back as a
-    /// `failed` event.
+    /// `failed` event. With `anew: true` beside its `kind`, one that writes
+    /// a name may name a new key while others may hold the older one
+    /// (`mayNameAnew` in the view): only where the person said so.
     pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
         let change = match (action["kind"].as_str(), self.engine.community()) {
@@ -2184,7 +2186,11 @@ impl Session {
             (Some("offerCommunity"), Some(c)) => manage::offer(c, &action)?,
             _ => manage::change_of(&action)?,
         };
-        self.changing().change(change, now_ms as u64);
+        if action["anew"].as_bool() == Some(true) {
+            self.changing().change_anew(change, now_ms as u64);
+        } else {
+            self.changing().change(change, now_ms as u64);
+        }
         Ok(())
     }
 
@@ -2515,7 +2521,7 @@ impl Session {
     }
 
     /// What the screen shows, as JSON: `{me, member, removed, community:
-    /// {name, kind ("community", "direct" or "group"), root, namesKey, channels: [{id, name, topic, kind, category, position,
+    /// {name, kind ("community", "direct" or "group"), root, namesKey, namesLost, mayNameAnew, channels: [{id, name, topic, kind, category, position,
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
@@ -2642,6 +2648,12 @@ impl Session {
                 // The names key, base64url, for invites to carry; null
                 // while this device holds none the log names.
                 "namesKey": self.engine.newest_names_key_held().map(|k| b64(&k)),
+                // Names that show as placeholders can't be opened by anyone
+                // any more, and this member may write them again.
+                "namesLost": self.engine.names_lost(),
+                // This device can open none of them, someone else may, and
+                // this member may write them anew by saying so.
+                "mayNameAnew": self.engine.may_name_anew(),
                 "channels": channels,
                 "categories": categories,
                 "members": members,

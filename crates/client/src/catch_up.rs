@@ -234,6 +234,12 @@ impl Engine {
         }
     }
 
+    /// Whether no message names a head this device's log doesn't have yet.
+    pub(crate) fn heads_settled(&self) -> bool {
+        let g = &self.gossip;
+        g.current.is_none() && g.waiting.is_empty() && !g.hiding
+    }
+
     /// Whether sending waits: a refusal of changes other members hold is
     /// being checked, or the server failed and is being tried again.
     /// Queued texts go once it settles.
