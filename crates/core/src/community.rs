@@ -24,7 +24,8 @@
 //! invite, setting the same timeout, roles or nickname, and offering an
 //! identity document that is not newer.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
@@ -302,10 +303,15 @@ pub struct Applied {
     pub effect: Effect,
 }
 
+/// The most steps an invite's preview carries ([`Community::steps_to_name`]).
+pub const MAX_STEPS_SHOWN: usize = 1000;
+
 /// A names key named after the log's first ([`pb::NamesKeyStep`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamesStep {
     pub id: KeyId,
+    /// Who named it.
+    pub by: PublicKey,
     /// Older keys by their ids, each sealed under this one.
     pub older: Vec<(KeyId, Vec<u8>)>,
     /// The entry's own time.
@@ -752,16 +758,23 @@ impl Community {
             sequence: entry.sequence,
             time: entry.created_at,
         };
-        let revoked_before = self.revoked_by(&change);
+        let before = self.devices_before(&change);
         let narrows = narrows_rights(&change);
         let was_member = self.is_member(&author);
         let effect = self.change(&context, change)?;
-        let device_removed =
-            revoked_before.is_some_and(|(who, before)| self.revoked_count(&who) > before);
-        if narrows || device_removed {
+        if let Some((who, revoked, listed)) = before {
+            // Counted as every release does, since servers and apps compare
+            // this number.
+            let more_revoked = self.revoked_count(&who) > revoked;
+            if more_revoked {
+                self.rights = entry.sequence;
+            }
+            // A document keeps so many revoked keys and no more.
+            self.names_key_due |= more_revoked || !listed.is_subset(&self.listed_devices(&who));
+        }
+        if narrows {
             self.rights = entry.sequence;
         }
-        self.names_key_due |= device_removed;
         if let Some(step) = &entry.names_key
             && was_member
         {
@@ -778,6 +791,53 @@ impl Community {
             created_at: entry.created_at,
             effect,
         })
+    }
+
+    /// The steps from the newest names key back to the one that seals the
+    /// name, each linking the next, so that whoever is shown an invite with
+    /// one of those keys reads the name ([`names::open_name`]); none where
+    /// the newest seals it, or no way leads there.
+    pub fn steps_to_name(&self) -> Vec<pb::NamesKeyStep> {
+        let Some(sealing) = self.sealed_name.first_chunk::<8>() else {
+            return Vec::new();
+        };
+        let Some(newest) = self.names_key_newest.map(|id| names::check_of(&id)) else {
+            return Vec::new();
+        };
+        // The way each key was come to, nearest first.
+        let mut from = BTreeMap::from([(newest, None)]);
+        let mut next = VecDeque::from([newest]);
+        while let Some(at) = next.pop_front()
+            && at != *sealing
+        {
+            for (id, _) in self.names_steps.get(&at).iter().flat_map(|s| &s.older) {
+                let older = names::check_of(id);
+                if let Entry::Vacant(e) = from.entry(older) {
+                    e.insert(Some(at));
+                    next.push_back(older);
+                }
+            }
+        }
+        let mut steps = Vec::new();
+        let mut to = *sealing;
+        while let Some(Some(at)) = from.get(&to) {
+            let step = &self.names_steps[at];
+            let link = step.older.iter().find(|(id, _)| names::check_of(id) == to);
+            let link = link.map(|(id, sealed)| pb::OlderKey {
+                key_id: id.to_vec(),
+                sealed: sealed.clone(),
+            });
+            steps.push(pb::NamesKeyStep {
+                key_id: step.id.to_vec(),
+                older: link.into_iter().collect(),
+            });
+            to = *at;
+        }
+        steps.reverse();
+        if steps.len() > MAX_STEPS_SHOWN {
+            return Vec::new();
+        }
+        steps
     }
 
     /// The id of the names key whose check is `check`, if this log names it.
@@ -804,17 +864,18 @@ impl Community {
             && self.names_key(&names::check_of(&id)).is_none()
             && older.len() <= names::MAX_OLDER;
         if counts {
-            self.keep_step(id, older, at);
+            self.keep_step(id, *author, older, at);
             self.names_key_newest = Some(id);
             self.names_key_due = false;
         }
         counts
     }
 
-    fn keep_step(&mut self, id: KeyId, older: Vec<(KeyId, Vec<u8>)>, at: u64) {
+    fn keep_step(&mut self, id: KeyId, by: PublicKey, older: Vec<(KeyId, Vec<u8>)>, at: u64) {
         let order = self.names_steps.len();
         let step = NamesStep {
             id,
+            by,
             older,
             at,
             order,
@@ -823,16 +884,27 @@ impl Community {
         self.names_ids.push(id);
     }
 
-    /// For an `UpdateIdentity`, its subject and how many devices the log
-    /// holds revoked for it before the change.
-    fn revoked_by(&self, change: &PbChange) -> Option<(PublicKey, usize)> {
+    /// For an `UpdateIdentity`, its subject, how many devices the log holds
+    /// revoked for it before the change, and those it lists.
+    fn devices_before(&self, change: &PbChange) -> Option<(PublicKey, usize, BTreeSet<PublicKey>)> {
         let PbChange::UpdateIdentity(c) = change else {
             return None;
         };
         let subject = identity::verify_document(c.document.as_ref()?)
             .ok()?
             .identity_key;
-        Some((subject, self.revoked_count(&subject)))
+        let listed = self.listed_devices(&subject);
+        Some((subject, self.revoked_count(&subject), listed))
+    }
+
+    /// The devices `member`'s document lists, without those it revokes.
+    fn listed_devices(&self, member: &PublicKey) -> BTreeSet<PublicKey> {
+        let Some(m) = self.members.get(member) else {
+            return BTreeSet::new();
+        };
+        let document = m.identity.document();
+        let listed = document.devices.iter().map(|d| d.device_key);
+        listed.filter(|d| !document.revoked.contains(d)).collect()
     }
 
     fn revoked_count(&self, member: &PublicKey) -> usize {
@@ -1100,7 +1172,8 @@ impl Community {
     /// them. A names key that breaks its rules is refused here alone for the
     /// same reason. Everything else about the entry is [`Community::apply`]'s.
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
-        // Every field, those too that replay would pass over.
+        // Every field, those too that replay would pass over. A founding
+        // entry, which is not checked here, may hold one.
         CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
         self.check_settings(signed)?;
         self.check_step(signed)
@@ -1114,7 +1187,7 @@ impl Community {
         };
         let counts = self.is_member(&author)
             && self
-                .with_change(&author, change)?
+                .with_change(&author, change, entry.created_at)?
                 .take_step(&author, step, entry.created_at);
         if counts {
             Ok(())
@@ -1316,7 +1389,7 @@ impl Community {
             // Seeing the channel isn't enough to let others in: whoever
             // vouches for that could have done it.
             if e == EntryError::OpensHiddenChannel
-                && change.is_none_or(|c| self.with_change(voucher, c).is_err())
+                && change.is_none_or(|c| self.with_change(voucher, c, self.head_time).is_err())
             {
                 return Err(e);
             }
@@ -1473,13 +1546,18 @@ impl Community {
         }
     }
 
-    /// This state after `change` by `author`, made next.
-    fn with_change(&self, author: &PublicKey, change: &PbChange) -> Result<Self, EntryError> {
+    /// This state after `change` by `author`, made next at `time`.
+    fn with_change(
+        &self,
+        author: &PublicKey,
+        change: &PbChange,
+        time: u64,
+    ) -> Result<Self, EntryError> {
         let mut after = self.clone();
         let context = Context {
             author: *author,
             sequence: self.head_sequence + 1,
-            time: self.head_time,
+            time,
         };
         after.change(&context, change.clone())?;
         Ok(after)
@@ -2764,7 +2842,7 @@ impl Community {
         // Names keys named there seal the ban reasons taken from there.
         for (check, step) in &after.names_steps {
             if !before.names_steps.contains_key(check) && self.names_key(check).is_none() {
-                self.keep_step(step.id, step.older.clone(), step.at);
+                self.keep_step(step.id, step.by, step.older.clone(), step.at);
             }
         }
         // An order used there serves for no offer here.

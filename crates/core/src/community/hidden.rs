@@ -231,7 +231,7 @@ impl Community {
         if channels.is_empty() && categories.is_empty() {
             return Vec::new();
         }
-        let Ok(after) = self.with_change(author, change) else {
+        let Ok(after) = self.with_change(author, change, self.head_time) else {
             return Vec::new();
         };
         // The overwrites of each place now and then.

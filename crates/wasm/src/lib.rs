@@ -293,15 +293,14 @@ pub fn attachment_chunk() -> Vec<f64> {
 }
 
 /// A community's name sealed under `key` (both base64url), as an invite
-/// preview carries it: the name, or undefined when it doesn't open.
+/// preview carries it, opened over the preview's `steps` (each base64url)
+/// where an older key seals it: the name, or undefined when it doesn't open.
 #[wasm_bindgen]
-pub fn open_community_name(key: &str, sealed: &str) -> Option<String> {
-    let key = key32(key).ok()?;
-    moose_core::names::open_text(
-        &key,
-        moose_core::names::Field::CommunityName,
-        &unb64(sealed).ok()?,
-    )
+pub fn open_community_name(key: &str, sealed: &str, steps: Option<Vec<String>>) -> Option<String> {
+    let decoded = |step: &String| pb::NamesKeyStep::decode(unb64(step).ok()?.as_slice()).ok();
+    let steps = steps.unwrap_or_default();
+    let steps: Option<Vec<_>> = steps.iter().map(decoded).collect();
+    moose_core::names::open_name(&key32(key).ok()?, &unb64(sealed).ok()?, &steps?)
 }
 
 /// The sealed size of a file of `size` bytes: what an upload declares.

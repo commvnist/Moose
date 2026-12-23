@@ -301,6 +301,9 @@ message InvitePreview {
   // The community's name sealed under its names key, which an invite link
   // may carry; empty when not sealed. `name` is then a placeholder.
   bytes sealed_name = 30;
+  // Where a names key older than the newest seals the name: the steps back
+  // to it from the newest, each with the one link that leads on.
+  repeated NamesKeyStep names_steps = 31;
 }
 
 // -- Delivery ---------------------------------------------------------------

@@ -3824,6 +3824,142 @@ fn a_ban_reason_carried_from_a_lost_side_stays_readable_under_the_key_named_ther
     assert_eq!(shown.bans[&carol.id()], "spam");
 }
 
+/// A link carries the key of the side that went on, which opens the names
+/// written there.
+#[test]
+fn the_newest_key_held_is_the_logs_own_whatever_a_lost_side_named() {
+    let (at_fork, [owner, bob, carol, _]) = community_kept_on_b();
+    let mut lost = Named::on(at_fork, &owner);
+    let at_fork = lost.log.clone();
+    let mut new = Named {
+        log: at_fork.clone(),
+        key: lost.key,
+    };
+    let reports = vec![report(&at_fork, &owner, FAILOVER_AFTER_SECONDS)];
+    let head = at_fork.state.head_sequence;
+    new.log.by(&owner, failover("b.example", 7, head, reports));
+    let entry = new.signed(&owner, channel("plans", 0), true);
+    new.take(entry);
+    let entry = lost.signed(&owner, ban_for(&carol, "spam"), true);
+    lost.take(entry);
+    let entries = after_fork(&lost.log, &at_fork);
+    new.log
+        .by(&bob, PbChange::LostBranch(pb::LostBranch { entries }));
+    let c = &new.log.state;
+    for given in [[lost.key, new.key], [new.key, lost.key]] {
+        let mut keys = NamesKeys::of(c, given);
+        assert_eq!(keys.newest(c), Some(new.key));
+        // The next key opens both.
+        let (key, step) = names::next_step(&owner.key, c, &keys);
+        let mut c = c.clone();
+        assert!(c.take_step(&owner.id(), &step, 1000));
+        assert!(keys.learn(&c, key));
+        assert_eq!(keys.roots(), [key]);
+    }
+}
+
+/// Past [`identity::MAX_REVOKED`], a document's list of removed devices
+/// grows no more.
+#[test]
+fn a_new_names_key_is_due_for_every_device_removed_however_many_went_before() {
+    let owner = Person::new();
+    let mut n = Named::found(&owner);
+    let devices: Vec<SigningKey> = (0..3).map(|_| SigningKey::generate()).collect();
+    let mut content = DocumentContent {
+        recovery: owner.recovery.public(),
+        address: Address::parse("someone@home.example").unwrap(),
+        display_name: "Someone".into(),
+        devices: devices
+            .iter()
+            .map(|d| identity::issue_device_certificate(&owner.key, d.public(), "", 1))
+            .collect(),
+        revoked: (0..identity::MAX_REVOKED)
+            .map(|_| SigningKey::generate().public())
+            .collect(),
+        version: 2,
+    };
+    let update = |content: &DocumentContent| {
+        PbChange::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(sign_document(&owner.key, content)),
+        })
+    };
+    n.write(&owner, update(&content));
+    n.write(&owner, channel("before", 0));
+    assert!(!n.log.state.names_key_due);
+    for device in &devices[..2] {
+        identity::revoke_device(&mut content, &device.public());
+        content.version += 1;
+        n.log.by(&owner, update(&content));
+        assert!(n.log.state.names_key_due);
+        n.write(&owner, channel("after", 0));
+        assert!(!n.log.state.names_key_due);
+    }
+    // One that only changes what it says of itself.
+    content.display_name = "Else".into();
+    content.version += 1;
+    n.log.by(&owner, update(&content));
+    assert!(!n.log.state.names_key_due);
+}
+
+#[test]
+fn a_new_names_key_is_judged_as_at_its_entrys_own_time() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut n = Named::found(&owner);
+    n.log.admit(&owner, &bob);
+    let offered = offer(&n.log, &owner, bob.id());
+    n.log.by(&owner, offered);
+    let until = n.log.time + 100;
+    n.log.by(&owner, time_out(&bob, until));
+    let step = names::next_step(&bob.key, &n.log.state, &n.keys(n.key)).1;
+    let takes = n.log.next(&bob.key, take_over(&owner));
+    assert!(n.log.state.clone().apply(&takes).is_err());
+
+    n.log.time = until + 1;
+    let takes = n.log.next(&bob.key, take_over(&owner));
+    let takes = with_step(&bob, &takes, step);
+    n.log.state.check_new(&takes).unwrap();
+    n.log.state.apply(&takes).unwrap();
+    assert_eq!(n.log.state.names_steps.len(), 1);
+}
+
+#[test]
+fn an_invites_preview_leads_from_the_newest_key_to_a_name_sealed_under_an_older_one() {
+    let owner = Person::new();
+    let mut n = Named::found(&owner);
+    let rename = PbChange::SetCommunity(pb::SetCommunity {
+        name: Some("Friends".into()),
+        ..Default::default()
+    });
+    let entry = n.signed(&owner, rename, true);
+    n.take(entry);
+    let sealed = n.log.state.sealed_name.clone();
+    let mut keys = vec![n.key];
+    let shown =
+        |n: &Named, key: &NamesKey| names::open_name(key, &sealed, &n.log.state.steps_to_name());
+    assert!(n.log.state.steps_to_name().is_empty());
+    assert_eq!(shown(&n, &n.key).as_deref(), Some("Friends"));
+    for i in 0..3 {
+        let entry = n.signed(&owner, channel(&format!("c{i}"), 0), true);
+        n.take(entry);
+        keys.push(n.key);
+    }
+    let steps = n.log.state.steps_to_name();
+    assert_eq!(steps.len(), 3);
+    assert!(steps.iter().all(|s| s.older.len() == 1));
+    // A link from between, too; not one from before the name.
+    for key in &keys {
+        assert_eq!(shown(&n, key).as_deref(), Some("Friends"));
+    }
+    assert_eq!(names::open_name(&keys[3], &sealed, &[]), None);
+    assert_eq!(shown(&n, &[7; 32]), None);
+    let first = names::recover(&owner.key, &n.log.state.names_key_id.unwrap()).unwrap();
+    assert_eq!(shown(&n, &first), None);
+    // Steps a server made up lead nowhere.
+    let mut made_up = steps.clone();
+    made_up[1].older[0].sealed = names::seal(&[7; 32], names::Field::OlderKey, &[7; 32]);
+    assert_eq!(names::open_name(&keys[3], &sealed, &made_up), None);
+}
+
 /// Opening the newest of 10,000 keys, and each one before it.
 #[test]
 #[ignore = "a measurement: run it with --release --nocapture"]
@@ -4895,7 +5031,7 @@ fn a_hidden_channel_is_not_opened_to_someone_who_left_and_may_come_back() {
 
 /// [`Community::check_hidden`] read out of the permissions of each person.
 fn opens_hidden(c: &Community, who: &PublicKey, change: &PbChange) -> bool {
-    let Ok(after) = c.with_change(who, change) else {
+    let Ok(after) = c.with_change(who, change, c.head_time) else {
         return false;
     };
     let views = |p: Permissions| p.contains(VIEW);

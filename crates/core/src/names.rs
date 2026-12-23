@@ -184,10 +184,17 @@ impl NamesKeys {
         self.newest_first(log).into_iter().next()
     }
 
+    /// The one that is the log's newest, or opens it, before the others: a
+    /// failover's losing side names keys that come later in the order and
+    /// seal nothing new.
     fn newest_first(&self, log: &Community) -> Vec<NamesKey> {
         let mut roots = self.roots.clone();
+        let newest = log.names_key_newest.and_then(|id| self.get(&id));
+        let opens_newest = |key: &NamesKey| {
+            newest.is_some_and(|n| n == *key || NamesKeys::of(log, [*key]).holds(&n))
+        };
         let named = |key: &NamesKey| log.names_steps.get(&check(key)).map(|s| s.order);
-        roots.sort_by_key(|key| std::cmp::Reverse(named(key)));
+        roots.sort_by_cached_key(|key| std::cmp::Reverse((opens_newest(key), named(key))));
         roots
     }
 
@@ -353,6 +360,28 @@ pub fn open_text(key: &NamesKey, field: Field, sealed: &[u8]) -> Option<String> 
         .max_chars()
         .is_none_or(|max| text.chars().count() <= max);
     fits.then_some(text)
+}
+
+/// Opens a community's or conversation's sealed name with `key`, from a
+/// link, or with one `steps` lead back to from it
+/// ([`Community::steps_to_name`]).
+pub fn open_name(key: &NamesKey, sealed: &[u8], steps: &[pb::NamesKeyStep]) -> Option<String> {
+    let mut key = *key;
+    for step in steps {
+        if check(&key) == sealed.get(..CHECK)? {
+            break;
+        }
+        let id = KeyId::try_from(step.key_id.as_slice()).ok()?;
+        if !names(&id, &key) {
+            continue;
+        }
+        let mut links = step.older.iter();
+        key = links.find_map(|older| {
+            let opened = open(&key, Field::OlderKey, &older.sealed)?;
+            opened.try_into().ok()
+        })?;
+    }
+    open_text(&key, Field::CommunityName, sealed)
 }
 
 /// What a field shows: the plain text where nothing is sealed, the sealed
