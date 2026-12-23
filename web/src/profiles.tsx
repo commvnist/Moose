@@ -2,14 +2,13 @@
 // whoever reads their messages, and where this account's own profile and
 // recovery key are changed.
 
-import { useEffect, useId, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import type { Client } from "./client";
 import { Dialog } from "./ui/Dialog";
 import { Avatar } from "./ui/Avatar";
 import {
   PROFILE_ABOUT_MAX,
   PROFILE_PICTURE_MAX,
-  PROFILE_STATUS_MAX,
   type Profile,
 } from "./protocol";
 import { FormEnd } from "./ui/FormEnd";
@@ -82,13 +81,14 @@ export function useProfile(profiles: Profiles, address: string | undefined): Sho
   return address ? (all[address] ?? null) : null;
 }
 
-/// A profile's status line and description, where it has them.
-export function ProfileDetails({ shown }: { shown: Shown | null }) {
-  if (!shown || (!shown.profile.status && !shown.profile.about)) return null;
+/// Someone's status line, as `line` shows it, and their profile's description,
+/// where they have them.
+export function ProfileDetails({ shown, line }: { shown: Shown | null; line: ReactNode }) {
+  if (!line && !shown?.profile.about) return null;
   return (
     <div className="profile-details">
-      {shown.profile.status && <p className="profile-status">{shown.profile.status}</p>}
-      {shown.profile.about && <p className="profile-about">{shown.profile.about}</p>}
+      {line}
+      {shown?.profile.about && <p className="profile-about">{shown.profile.about}</p>}
     </div>
   );
 }
@@ -134,7 +134,7 @@ async function shrinkPicture(file: File): Promise<{ bytes: Uint8Array; type: str
   throw new Error("That picture couldn't be made small enough. Try another.");
 }
 
-/// This account's display name, picture, status line and description: a
+/// This account's display name, picture and description: a
 /// section of the settings.
 export function ProfileSettings({
   client,
@@ -150,7 +150,6 @@ export function ProfileSettings({
   const shown = useProfile(profiles, address);
   const kept = {
     name: displayName,
-    status: shown?.profile.status ?? "",
     about: shown?.profile.about ?? "",
     picture:
       shown?.profile.picture && shown.profile.pictureType
@@ -160,10 +159,9 @@ export function ProfileSettings({
   // What was changed here and not yet saved; the rest follows the profile,
   // which another device may change meanwhile.
   const [draft, setDraft] = useState<Partial<typeof kept>>({});
-  const { name, status, about, picture } = { ...kept, ...draft };
+  const { name, about, picture } = { ...kept, ...draft };
   const changed =
     name.trim() !== kept.name ||
-    status.trim() !== kept.status ||
     about.trim() !== kept.about ||
     !sameBytes(picture?.bytes ?? null, kept.picture?.bytes ?? null);
   const [preview, setPreview] = useState<string | null>(null);
@@ -199,7 +197,8 @@ export function ProfileSettings({
       await client.request({
         op: "saveProfile",
         displayName: name,
-        status,
+        // Written elsewhere (Status.tsx): what an older app put here stays.
+        status: shown?.profile.status ?? "",
         about,
         picture: picture?.bytes ?? null,
         pictureType: picture?.type ?? null,
@@ -242,16 +241,6 @@ export function ProfileSettings({
         <input value={name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} maxLength={64} disabled={busy} />
       </label>
       <label>
-        <span>Status</span>
-        <input
-          value={status}
-          onChange={(e) => setDraft({ ...draft, status: e.target.value })}
-          maxLength={PROFILE_STATUS_MAX}
-          placeholder="What are you up to?"
-          disabled={busy}
-        />
-      </label>
-      <label>
         <span>About you</span>
         <textarea
           value={about}
@@ -262,7 +251,7 @@ export function ProfileSettings({
         />
       </label>
       <p className="fine">
-        Your picture, status and description are end-to-end encrypted: only people who can read your messages see them.
+        Your picture and description are end-to-end encrypted: only people who can read your messages see them.
         Your display name is public, so people can find you by your address.
       </p>
       {error && <Notice kind="error">{error}</Notice>}

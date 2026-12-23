@@ -6,6 +6,8 @@ import { PhoneIcon, PhoneOffIcon } from "../icons";
 import type { ConversationTab } from "../protocol";
 import { client } from "../session";
 import { startRing } from "../sounds";
+import { useOwnStatus } from "../Status";
+import { isDnd } from "../status";
 import { Avatar } from "../ui/Avatar";
 import { useClear } from "../ui/clear";
 import { calls, setRings, useCall } from "./live";
@@ -58,7 +60,9 @@ export function Ringing({ conversations }: { conversations: ConversationTab[] })
     const been = conversations.filter((c) => c.call && (c.call.mine || live === c.key)).map((c) => `${c.key} ${c.call!.startedAt}`);
     setDone((d) => (been.every((k) => d.has(k)) ? d : new Set([...d, ...been])));
   }, [conversations, live]);
-  const on = ringing.length > 0;
+  // At Do not disturb the card shows without a sound.
+  const quiet = isDnd(useOwnStatus());
+  const on = ringing.length > 0 && !quiet;
   useEffect(() => {
     if (!on) return;
     calls.warm();
@@ -76,7 +80,7 @@ export function Ringing({ conversations }: { conversations: ConversationTab[] })
   // The announcement goes to a live region that is always there, since a
   // region added with its text may not be read out.
   const announce = (
-    <div className="visually-hidden" aria-live="assertive">
+    <div className="visually-hidden" aria-live={quiet ? "polite" : "assertive"}>
       {!c ? "" : c.kind === "group" ? `${caller} is calling ${c.name}` : `${caller} is calling`}
     </div>
   );

@@ -25,6 +25,7 @@ import { NewRecoveryKey, ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
 import { client, profiles } from "./session";
 import { inApp } from "./system";
+import { StatusRow } from "./Status";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { ask } from "./ui/ask";
 import { useListsHere } from "./ui/listsHere";
@@ -77,7 +78,12 @@ export function OwnSettings({ screen }: { screen: Screen }) {
     {
       id: "profile",
       name: "Profile",
-      body: ofHome((h) => <ProfileSettings client={client} profiles={profiles} address={h.address} displayName={h.displayName} />),
+      body: ofHome((h) => (
+        <>
+          <ProfileSettings client={client} profiles={profiles} address={h.address} displayName={h.displayName} />
+          <StatusRow />
+        </>
+      )),
     },
     { id: "account", name: "Account", body: ofHome((h) => <AccountSettings home={h} screen={screen} />) },
     {

@@ -24,6 +24,8 @@ import { MoveTo, useMove } from "./ui/MoveTo";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
+import { useStateOf } from "./Status";
+import { STATE_NAMES } from "./status";
 import type {
   Action,
   AutomodRule,
@@ -1601,7 +1603,7 @@ export function MemberCard({
       <div className="stack">
         {profile}
         <p className="muted">
-          {member.address} · {member.online ? "Online" : "Offline"}
+          {member.address} · {STATE_NAMES[useStateOf(member, me)]}
           <VerifiedBadge identity={member.id} contacts={screen.contacts} />
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}

@@ -6028,8 +6028,8 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
     await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
 
-    // Alice fills in her profile: a picture, a status and a description,
-    // and a new display name.
+    // Alice fills in her profile: a picture, a description and a new
+    // display name.
     const profile = await settingsOf(alice, "Profile");
     // A 2x2 PNG.
     const png = Buffer.from(
@@ -6039,16 +6039,25 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await profile.locator('input[type="file"]').setInputFiles({ name: "me.png", mimeType: "image/png", buffer: png });
     await expect(profile.locator("img.avatar")).toBeVisible();
     await profile.getByLabel("Display name").fill("Alice Lamp");
-    await profile.getByLabel("Status").fill("Out sailing");
     await profile.getByLabel("About you").fill("Keeps the light on.");
     await screen(alice, "21-edit-profile");
     await alice.getByRole("button", { name: "Save", exact: true }).click();
     // It says "Saving…" until the server has it.
     await expect(alice.getByRole("button", { name: /^(Save|Saving…)$/ })).toHaveCount(0, { timeout: 30_000 });
+    // And her status message, which clears by itself, with her state.
+    await profile.getByRole("button", { name: "Set…" }).click();
+    const said = alice.getByRole("dialog", { name: "Status message" });
+    await said.getByLabel("What's going on?").fill("Out sailing");
+    await said.getByRole("button", { name: "Save" }).click();
+    await expect(said).toHaveCount(0);
     await closeSettings(alice);
+    await alice.getByRole("button", { name: /^Alice Lamp\b.*, Online$/ }).click();
+    await alice.getByRole("dialog", { name: "Your status" }).getByRole("radio", { name: /^Do not disturb/ }).check();
+    await alice.keyboard.press("Escape");
+    await expect.poll(() => sql("SELECT count(*) FROM home_accounts WHERE quiet_until IS NOT NULL")).toBe("1");
     // The server holds the profile only sealed, at one padded size.
     const stored = sql("SELECT encode(sealed, 'escape') FROM profiles");
-    expect(stored).not.toContain("Out sailing");
+    expect(stored).not.toContain("Keeps the light on.");
     expect(sql("SELECT length(sealed) FROM profiles")).toBe(String(48 * 1024 + 40));
 
     const aliceLog = alice.getByRole("log", { name: "Messages in Bob" });
@@ -6065,6 +6074,17 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
     const friends = bob.getByRole("region", { name: "Your friends" });
     await expect(friends.getByText("Out sailing")).toBeVisible({ timeout: 30_000 });
+    await expect(friends.locator(".status-mark.dnd")).toBeVisible({ timeout: 30_000 });
+    // Gone at once for Bob as she clears it, and offline as she chooses.
+    await alice.getByRole("button", { name: /^Alice Lamp\b.*, Do not disturb$/ }).click();
+    const own = alice.getByRole("dialog", { name: "Your status" });
+    await own.getByRole("button", { name: "Clear your status message" }).click();
+    await expect(friends.getByText("Out sailing")).toHaveCount(0, { timeout: 30_000 });
+    await own.getByRole("radio", { name: /^Appear offline/ }).check();
+    await expect(friends.locator(".status-mark.offline")).toBeVisible({ timeout: 30_000 });
+    await own.getByRole("radio", { name: "Online" }).check();
+    await expect(friends.locator(".status-mark.online")).toBeVisible({ timeout: 30_000 });
+    await alice.keyboard.press("Escape");
     await expect(friends.locator("img.avatar")).toBeVisible();
     await screen(bob, "22-friend-profile");
 

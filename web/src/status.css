@@ -1,0 +1,189 @@
+/* Statuses: the mark on a picture, and where one's own is set. */
+
+.marked {
+  position: relative;
+  flex: none;
+  display: block;
+}
+
+/* The picture is cut away around the mark, so whatever ground it lies on
+   shows between the two. */
+.marked > .avatar {
+  mask-image: radial-gradient(circle at calc(100% - 4px) calc(100% - 4px), transparent 7px, var(--stage) 7.5px);
+}
+
+.marked > .status-mark {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+}
+
+.marked > .avatar.large {
+  mask-image: radial-gradient(circle at calc(100% - 8px) calc(100% - 8px), transparent 10px, var(--stage) 10.5px);
+}
+
+.marked > .avatar.large + .status-mark {
+  width: 14px;
+  height: 14px;
+  right: 1px;
+  bottom: 1px;
+}
+
+.status-mark {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  fill: var(--success);
+}
+
+.status-mark.away {
+  fill: var(--state-away);
+}
+
+.status-mark.dnd {
+  fill: var(--state-dnd);
+}
+
+.status-mark.offline {
+  fill: var(--muted);
+}
+
+@media (forced-colors: active) {
+  .status-mark {
+    fill: CanvasText;
+  }
+}
+
+.row-emoji {
+  flex: none;
+}
+
+.peer-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  white-space: pre;
+}
+
+.popover.status-panel {
+  width: 19rem;
+  max-width: calc(100vw - var(--space-16));
+  padding: var(--space-12);
+}
+
+.status-panel:popover-open {
+  display: grid;
+  gap: var(--space-12);
+}
+
+.status-panel .fine,
+.status-panel .notice {
+  margin: 0;
+}
+
+.status-who {
+  display: grid;
+}
+
+.status-who > *,
+.status-line > span > * {
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.status-line > span {
+  flex: 1;
+  display: grid;
+  min-width: 0;
+}
+
+.status-panel fieldset {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.status-panel fieldset > div > label {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-8);
+  padding: var(--space-4) 0;
+  font-weight: var(--regular);
+}
+
+/* Both stand beside the first line of the words. */
+.status-panel fieldset > div > label > :is(input, svg) {
+  margin-block: calc((var(--line-md) - 1em) / 2);
+}
+
+.status-panel fieldset > div > label > input {
+  width: 1em;
+  height: 1em;
+}
+
+.status-panel fieldset > div > label > svg {
+  margin-block: calc((var(--line-md) - 10px) / 2);
+}
+
+.status-panel fieldset > div > label > span {
+  display: grid;
+}
+
+/* Under the words of the choice it belongs to. */
+.status-until {
+  display: grid;
+  gap: var(--space-8);
+  padding: 0 0 var(--space-8) var(--space-48);
+}
+
+.status-until > label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.status-until :is(select, input) {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+}
+
+.status-say {
+  display: grid;
+  gap: var(--space-8);
+}
+
+.status-say > label {
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  font-weight: var(--strong);
+}
+
+.status-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.status-field > input {
+  flex: 1;
+  min-width: 0;
+}
+
+.status-emoji {
+  font-size: var(--text-xl);
+  line-height: var(--line-xl);
+}
+
+/* On a line of its own, whole. */
+.status-panel .fine > .link {
+  display: block;
+  margin-left: calc(-1 * var(--space-4));
+}
