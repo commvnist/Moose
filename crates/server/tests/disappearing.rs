@@ -270,6 +270,50 @@ async fn a_short_lifetime_doesn_t_end_slow_mode_s_wait() {
     assert!(stays(during.id, during.server_time).await >= 6 * 3600);
 }
 
+/// The root of a thread stays for a reply that is being stored as the root
+/// is cleared.
+#[tokio::test]
+async fn a_root_cleared_as_a_reply_is_stored_keeps_its_place() {
+    let (server, _, mut a, channel, epoch) = chat(true).await;
+    let text = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![1; 32],
+        ..Default::default()
+    };
+    let root = sent(&mut a, &text).await.unwrap().id;
+    sent(&mut a, &text).await.unwrap();
+    sqlx::query("UPDATE messages SET deleted_hash = sha256(envelope) WHERE id = $1")
+        .bind(root as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    // As a reply is stored: its root held first.
+    let mut storing = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM messages WHERE id = $1 FOR SHARE")
+        .bind(root as i64)
+        .execute(&mut *storing)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, thread)
+         VALUES ($1, $2, '', 1, '\\x02', 1700000000, false, $3)",
+    )
+    .bind(a.space as i64)
+    .bind(channel as i64)
+    .bind(root as i64)
+    .execute(&mut *storing)
+    .await
+    .unwrap();
+    let app = server.app.clone();
+    let clearing = tokio::spawn(async move { expiry::sweep(&app, now_seconds()).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    storing.commit().await.unwrap();
+    clearing.await.unwrap().unwrap();
+    let (envelope, deleted, _) = stored(&server, root).await.expect("its place");
+    assert!(envelope.is_empty() && deleted);
+}
+
 /// What a sweep cut short had only marked goes with the next, though nobody
 /// opens the conversation.
 #[tokio::test]

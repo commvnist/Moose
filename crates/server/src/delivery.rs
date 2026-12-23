@@ -444,13 +444,19 @@ fn not_yours() -> ApiError {
 /// they are; the row goes too, unless it roots a thread with replies, or is
 /// the space's newest: wherever the space moves, ids go on from there, and
 /// none is given twice. Closed reports of such a message go first: they
-/// would list it with nothing left to show.
+/// would list it with nothing left to show. A reply being stored holds its
+/// root, so they are held first: what is deleted next sees that reply.
 pub(crate) async fn clear_deleted(
     conn: &mut sqlx::PgConnection,
     space: i64,
     id: i64,
 ) -> Result<(), sqlx::Error> {
+    use sqlx::Connection as _;
+    let mut tx = conn.begin().await?;
     for sql in [
+        "SELECT count(*) FROM (
+             SELECT FROM messages WHERE space = $1 AND ($2 = 0 OR id = $2) AND deleted_hash IS NOT NULL
+             ORDER BY id FOR UPDATE) AS held",
         "DELETE FROM reports r USING messages m
          WHERE r.space = $1 AND m.space = r.space AND m.id = r.message AND ($2 = 0 OR m.id = $2)
            AND m.deleted_hash IS NOT NULL AND r.closed_at IS NOT NULL",
@@ -472,10 +478,10 @@ pub(crate) async fn clear_deleted(
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(space)
             .bind(id)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await?;
     }
-    Ok(())
+    tx.commit().await
 }
 
 /// A page size asked for: 0 asks for the most, 100.
