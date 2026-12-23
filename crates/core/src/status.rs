@@ -128,6 +128,16 @@ pub fn open(
     member: &PublicKey,
     sealed: &[u8],
 ) -> Option<Status> {
+    Some(open_signed(log, keys, member, sealed)?.0)
+}
+
+/// As [`open`], with the device that signed it.
+pub fn open_signed(
+    log: &Community,
+    keys: &NamesKeys,
+    member: &PublicKey,
+    sealed: &[u8],
+) -> Option<(Status, PublicKey)> {
     if sealed.len() != SEALED_BYTES {
         return None;
     }
@@ -150,7 +160,7 @@ pub fn open(
         text_until: said.text_until,
         own_text: said.own_text,
     };
-    status.fits().then_some(status)
+    status.fits().then_some((status, device))
 }
 
 #[cfg(test)]

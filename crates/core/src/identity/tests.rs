@@ -434,6 +434,103 @@ fn past_the_most_revoked_keys_the_oldest_are_dropped() {
 }
 
 #[test]
+fn a_version_that_removes_no_device_keeps_the_newest_75_revoked_keys() {
+    let f = Fixture::new();
+    let key = || SigningKey::generate().public();
+    let old: Vec<PublicKey> = (0..MAX_REVOKED).map(|_| key()).collect();
+    let list = |device: PublicKey| {
+        let certificate = issue_device_certificate(&f.identity, device, "", 200);
+        move |c: &mut DocumentContent| add_device(c, &certificate)
+    };
+    let next = |document: &Signed, change: &dyn Fn(&mut DocumentContent)| {
+        next_document(&f.identity, document, |c| change(c)).unwrap()
+    };
+    let revoked = |document: &Signed| {
+        let body: IdentityDocument = decode(&document.body).unwrap();
+        body.revoked_devices
+    };
+    let bytes = |keys: &[PublicKey]| keys.iter().map(PublicKey::to_vec).collect::<Vec<_>>();
+    let base = f.document(&f.identity, 1, old.clone());
+    let renamed = next(&base, &|c| c.display_name = "Al".into());
+    assert_eq!(revoked(&renamed), bytes(&old[25..]));
+
+    // As many devices as a document has room for, then each removed: every
+    // removal makes the list longer, and none is dropped from it.
+    let devices: Vec<PublicKey> = (0..18).map(|_| key()).collect();
+    let mut document = base;
+    for device in &devices {
+        document = next(&document, &list(*device));
+        assert_eq!(revoked(&document), bytes(&old[25..]));
+    }
+    for (n, device) in devices.iter().enumerate() {
+        document = next(&document, &|c| revoke_device(c, device));
+        assert_eq!(revoked(&document).len(), 76 + n);
+    }
+    let last = key();
+    document = next(&document, &list(last));
+    let kept: Vec<PublicKey> = [&old[43..], &devices[..]].concat();
+    assert_eq!(revoked(&document), bytes(&kept));
+}
+
+/// A device one side removed stays out, though the other side still lists it
+/// and either side's list was shortened since.
+#[test]
+fn merging_brings_no_removed_device_back_where_a_list_was_shortened() {
+    let f = Fixture::new();
+    let key = || SigningKey::generate().public();
+    let old: Vec<PublicKey> = (0..MAX_REVOKED).map(|_| key()).collect();
+    let (phone, tablet) = (key(), key());
+    let list = |c: &mut DocumentContent, device: PublicKey| {
+        add_device(c, &issue_device_certificate(&f.identity, device, "", 200));
+    };
+    let next = |document: &Signed, change: &dyn Fn(&mut DocumentContent)| {
+        next_document(&f.identity, document, |c| change(c)).unwrap()
+    };
+    let base = next(&f.document(&f.identity, 1, vec![]), &|c| list(c, phone));
+    // One side removes the phone, then lists others and removes them; the
+    // other only changes names meanwhile.
+    let mut removing = next(&base, &|c| {
+        c.revoked = old.clone();
+        revoke_device(c, &phone);
+    });
+    let mut renaming = next(&base, &|c| c.display_name = "0".into());
+    for n in 0..20 {
+        let other = key();
+        removing = next(&removing, &|c| list(c, other));
+        removing = next(&removing, &|c| revoke_device(c, &other));
+        renaming = next(&renaming, &|c| c.display_name = format!("a{n}"));
+        renaming = next(&renaming, &|c| c.display_name = format!("b{n}"));
+    }
+    renaming = next(&renaming, &|c| list(c, tablet));
+    removing = next(&removing, &|c| c.display_name = "Al".into());
+    assert!(verify_document(&renaming).unwrap().device(&phone).is_ok());
+    for (winner, loser) in [(&removing, &renaming), (&renaming, &removing)] {
+        let merged = merge_fork(&f.identity, winner, loser).unwrap();
+        let merged = verify_document(&merged).unwrap();
+        assert!(merged.device(&phone).is_err());
+        assert!(!merged.devices.iter().any(|d| d.device_key == phone));
+        assert!(merged.device(&tablet).is_ok());
+        assert!(merged.revoked.contains(&phone));
+    }
+
+    // The very oldest of a full list, dropped by the merge itself.
+    let mut content = DocumentContent {
+        recovery: f.recovery.public(),
+        address: f.address.clone(),
+        display_name: "Alice".into(),
+        devices: vec![],
+        revoked: [&[phone], &old[..74]].concat(),
+        version: 9,
+    };
+    let winner = sign_document(&f.identity, &content);
+    content.revoked = old[74..].to_vec();
+    list(&mut content, phone);
+    let loser = sign_document(&f.identity, &content);
+    let merged = verify_document(&merge_fork(&f.identity, &winner, &loser).unwrap()).unwrap();
+    assert!(!merged.devices.iter().any(|d| d.device_key == phone));
+}
+
+#[test]
 fn a_key_change_moves_the_identity_to_a_document_listing_only_the_new_device() {
     let f = Fixture::new();
     let current = f.document(&f.identity, 3, vec![]);

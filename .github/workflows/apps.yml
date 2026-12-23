@@ -15,6 +15,7 @@ on:
       - "Cargo.lock"
       - "scripts/wasm.sh"
       - "scripts/check.sh"
+      - "scripts/mutate.mjs"
       - ".github/workflows/apps.yml"
   pull_request:
     paths:
@@ -26,6 +27,7 @@ on:
       - "Cargo.lock"
       - "scripts/wasm.sh"
       - "scripts/check.sh"
+      - "scripts/mutate.mjs"
       - ".github/workflows/apps.yml"
 
 permissions:

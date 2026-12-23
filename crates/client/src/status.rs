@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::keys::PublicKey;
 use moose_core::member::is_member_address;
+use moose_core::names;
 use moose_core::status::{self, SEALED_BYTES, Status};
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::community_entry::Change;
@@ -40,6 +41,23 @@ const AGAIN_MS: u64 = 60_000;
 /// waits for it, and this device before it lets on that it is there.
 pub(crate) const UNDECIDED_MS: u64 = 10_000;
 
+/// How long a status waits for the log's newest names key where this device
+/// lacks it. Past that it goes out under the newest it holds, and again once
+/// the other comes.
+const KEY_WAIT_MS: u64 = 10 * 60 * 1000;
+
+/// Where a [`Wish`] comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The person has just chosen it on this device.
+    Chosen,
+    /// Read, on this connection, from what all their devices share.
+    Read,
+    /// Kept here from before: another device may have changed it since. It
+    /// hides this member, but neither shows them nor is posted.
+    Kept,
+}
+
 /// What the app has this member show here.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Wish {
@@ -67,17 +85,21 @@ pub(crate) struct Statuses {
     /// This server keeps them.
     served: bool,
     rows: BTreeMap<PublicKey, Row>,
-    /// When the newest one seen of each member was set: an older one served
-    /// again isn't shown.
-    newest: BTreeMap<PublicKey, u64>,
+    /// When the newest one seen of each member was set, and by which of
+    /// their devices: an older one served again isn't shown.
+    newest: BTreeMap<PublicKey, (u64, PublicKey)>,
     reading: Reading,
     /// Some may open now that didn't.
     reopen: bool,
     /// When the next part of one ends, Unix seconds by the server's clock.
     ends_at: Option<u64>,
-    wish: Option<Wish>,
-    /// The words were chosen on this device and aren't there yet.
-    owed: bool,
+    wish: Option<(Wish, Source)>,
+    /// Chosen on this device, and its words aren't there yet.
+    owed: Option<Status>,
+    /// Since when this device lacks the log's newest names key (ms).
+    key_missing: Option<u64>,
+    /// Its own went out meanwhile under an older one.
+    under_older: bool,
     /// Another device may post the same before this time.
     turn_at: u64,
     posting: bool,
@@ -125,6 +147,13 @@ impl Statuses {
         matches!(self.reading, Reading::Rest { .. } | Reading::All)
     }
 
+    /// Whether this member is to appear offline, as far as the app knows:
+    /// what it kept from before says only that they do.
+    fn wished_hidden(&self) -> Option<bool> {
+        let (wish, from) = self.wish.as_ref()?;
+        (wish.hidden || *from != Source::Kept).then_some(wish.hidden)
+    }
+
     pub(crate) fn reopen(&mut self) {
         self.reopen = true;
     }
@@ -159,6 +188,17 @@ fn agrees(wish: &Wish, shown: &Status, now: u64) -> bool {
     }
 }
 
+/// Whether `shown` is what `wanted` was before it changed by itself: its
+/// words, and no state the person chose for good.
+fn only_lapsed(wanted: &Status, shown: &Status) -> bool {
+    let by_itself = match shown.state {
+        State::Online => true,
+        State::Away => shown.state_until != 0,
+        State::DoNotDisturb => false,
+    };
+    by_itself && same_words(wanted, shown)
+}
+
 fn same_words(a: &Status, b: &Status) -> bool {
     (&a.text, &a.emoji, a.text_until, a.own_text) == (&b.text, &b.emoji, b.text_until, b.own_text)
 }
@@ -184,22 +224,42 @@ impl Engine {
         self.statuses.used = true;
     }
 
-    /// What this member shows here, as the app has just read it from what
-    /// all their devices share, or as the person has just chosen it on this
-    /// one (`chosen`). Give it on every connection, before it or once that
-    /// was read: until then nothing is posted.
-    pub fn set_status(&mut self, wish: Wish, chosen: bool, now_ms: u64) {
+    /// What this member shows here, and where the app has it from. Before a
+    /// connection it may give what it kept, so that whoever appears offline
+    /// stays so; then, on every connection, what it read since signing in
+    /// there: until then nothing is posted, and nobody is shown again.
+    pub fn set_status(&mut self, wish: Wish, from: Source, now_ms: u64) {
         self.set_time(now_ms);
+        // What was read before this connection may have changed since.
+        let from = match from {
+            Source::Read if !self.signed_in => Source::Kept,
+            from => from,
+        };
         let s = &mut self.statuses;
-        if chosen {
-            s.owed = true;
-            s.again_at = 0;
+        match from {
+            Source::Chosen => {
+                s.owed.clone_from(&wish.status);
+                s.again_at = 0;
+            }
+            // Another device's choice has come after the one owed.
+            Source::Read
+                if (s.owed.as_ref())
+                    .is_some_and(|o| wish.status.as_ref().is_none_or(|w| !o.says(w))) =>
+            {
+                s.owed = None;
+            }
+            _ => {}
         }
         // One device of several posts what all of them learn.
-        s.turn_at = self.now_ms + if chosen { 0 } else { random_below(TURN_MS) };
-        s.wish = Some(wish);
-        self.own_settled(&self.identity());
+        let wait = if from == Source::Chosen {
+            0
+        } else {
+            random_below(TURN_MS)
+        };
+        s.turn_at = self.now_ms + wait;
+        s.wish = Some((wish, from));
         self.raise_wish();
+        self.own_settled(&self.identity());
         self.pump();
     }
 
@@ -227,8 +287,8 @@ impl Engine {
     /// nothing, or nothing that counts.
     pub fn status_of(&self, member: &PublicKey) -> Option<Status> {
         let status = self.statuses.rows.get(member)?.opened.as_ref()?;
-        let newest = self.statuses.newest.get(member).copied();
-        if newest.is_some_and(|at| status.changed_at < at) {
+        let newest = self.statuses.newest.get(member);
+        if newest.is_some_and(|(at, _)| status.changed_at < *at) {
             return None;
         }
         Some(settled(status, self.server_clock.at(self.now)))
@@ -236,11 +296,13 @@ impl Engine {
 
     /// What the server is told at sign-in.
     pub(crate) fn hidden_said(&self) -> pb::Hidden {
-        match &self.statuses.wish {
-            _ if !self.statuses.used => pb::Hidden::No,
+        if !self.statuses.used {
+            return pb::Hidden::No;
+        }
+        match self.statuses.wished_hidden() {
             None => pb::Hidden::NotKnown,
-            Some(wish) if wish.hidden => pb::Hidden::Yes,
-            Some(_) => pb::Hidden::No,
+            Some(true) => pb::Hidden::Yes,
+            Some(false) => pb::Hidden::No,
         }
     }
 
@@ -248,8 +310,8 @@ impl Engine {
     /// and still may be.
     pub(crate) fn appears_offline(&self) -> Option<bool> {
         let s = &self.statuses;
-        if let Some(wish) = &s.wish {
-            return Some(wish.hidden);
+        if let Some(hidden) = s.wished_hidden() {
+            return Some(hidden);
         }
         let undecided = s
             .since
@@ -279,19 +341,57 @@ impl Engine {
         s.since = Some(self.now_ms);
     }
 
-    /// A wish given now is newer than what the server is known to hold.
+    /// What the person chose on this device is newer than what the server is
+    /// known to hold, whatever their devices' clocks say.
     fn raise_wish(&mut self) {
         let me = self.identity();
         let s = &mut self.statuses;
         if !s.own_known() {
             return;
         }
-        if let (Some(status), Some(&at)) = (
-            s.wish.as_mut().and_then(|w| w.status.as_mut()),
-            s.newest.get(&me),
-        ) {
+        let Some((wish, from)) = &mut s.wish else {
+            return;
+        };
+        if *from == Source::Kept || *from == Source::Read && s.owed.is_none() {
+            return;
+        }
+        if let (Some(status), Some((at, _))) = (&mut wish.status, s.newest.get(&me)) {
             status.changed_at = status.changed_at.max(at.saturating_add(1));
         }
+    }
+
+    /// Whether the log's newest names key is here, with since when it isn't.
+    fn look_for_names_key(&mut self) {
+        let c = self.community.as_ref();
+        let newest = c.and_then(|c| c.names_key_newest);
+        let lacks = newest.is_some_and(|id| self.names_keys.get(&id).is_none());
+        let now = self.now_ms;
+        let s = &mut self.statuses;
+        s.key_missing = lacks.then(|| s.key_missing.unwrap_or(now));
+    }
+
+    /// Whether this member's own row, sealed under an older names key, goes
+    /// out again under the newest: it was set after that was named.
+    fn reseals(&self) -> bool {
+        let row = self.statuses.rows.get(&self.identity());
+        let (Some(c), Some(row)) = (&self.community, row) else {
+            return false;
+        };
+        let Some(id) = c.names_key_newest else {
+            return false;
+        };
+        // The key it would go out under: that one, or one that opens it.
+        let Some(held) = self.newest_names_key_held() else {
+            return false;
+        };
+        let step = c.names_steps.get(&names::check_of(&id));
+        let after = step.is_some_and(|step| {
+            let set = row.opened.as_ref().map_or(0, |s| s.changed_at);
+            set / 1_000 > step.at
+        });
+        !row.sealed.starts_with(&names::check(&held))
+            && self.names_keys.get(&id).is_some()
+            && (after || self.statuses.under_older)
     }
 
     /// Reads and posts what is due.
@@ -319,6 +419,7 @@ impl Engine {
         if !self.statuses.served {
             return;
         }
+        self.look_for_names_key();
         self.read_statuses();
         self.post_status();
     }
@@ -420,8 +521,8 @@ impl Engine {
             }
         };
         if first {
-            self.own_settled(&self.identity());
             self.raise_wish();
+            self.own_settled(&self.identity());
         }
         self.next_end();
         self.events.push(Event::StatusesChanged);
@@ -490,11 +591,15 @@ impl Engine {
         let (Some(c), Some(row)) = (&self.community, self.statuses.rows.get_mut(member)) else {
             return;
         };
-        row.opened = status::open(c, &self.names_keys, member, &row.sealed);
-        if let Some(status) = &row.opened {
-            let newest = self.statuses.newest.entry(*member).or_default();
-            *newest = status.changed_at.max(*newest);
+        let opened = status::open_signed(c, &self.names_keys, member, &row.sealed);
+        if let Some((status, device)) = &opened {
+            let newest = self.statuses.newest.get(member);
+            if newest.is_none_or(|(at, _)| *at < status.changed_at) {
+                let set = (status.changed_at, *device);
+                self.statuses.newest.insert(*member, set);
+            }
         }
+        row.opened = opened.map(|(status, _)| status);
         self.own_settled(member);
     }
 
@@ -511,16 +616,19 @@ impl Engine {
         }
         let there = s.rows.get(member).and_then(|r| r.opened.as_ref());
         let shown = there.map_or_else(Status::default, |s| settled(s, now));
-        let Some(wish) = &mut s.wish else { return };
+        let Some((wish, _)) = &mut s.wish else {
+            return;
+        };
         let same = agrees(wish, &shown, now);
         let Some(wanted) = &mut wish.status else {
             return;
         };
-        if same {
+        let settled = settled(wanted, now);
+        if same || only_lapsed(&settled, &shown) {
             wanted.changed_at = wanted.changed_at.max(shown.changed_at);
         }
-        if same_words(&settled(wanted, now), &shown) {
-            s.owed = false;
+        if same_words(&settled, &shown) {
+            s.owed = None;
         }
     }
 
@@ -555,9 +663,18 @@ impl Engine {
                 self.statuses.newest.retain(|k, _| members.contains(k));
             }
             Some(Change::UpdateIdentity(_)) => {
-                if let Ok(author) = PublicKey::from_bytes(&entry.author) {
-                    self.open_status(&author);
+                let Ok(author) = PublicKey::from_bytes(&entry.author) else {
+                    return;
+                };
+                // Nor does one a device set that is gone outrank theirs.
+                let document = c.members.get(&author).map(|m| m.identity.document());
+                let newest = &mut self.statuses.newest;
+                if let (Some(document), Some((_, device))) = (document, newest.get(&author))
+                    && document.device(device).is_err()
+                {
+                    newest.remove(&author);
                 }
+                self.open_status(&author);
             }
             _ => {}
         }
@@ -582,8 +699,8 @@ impl Engine {
     /// away.
     fn status_to_post(&self) -> Option<Option<Status>> {
         let (s, me) = (&self.statuses, self.identity());
-        let (wish, c) = (s.wish.as_ref()?, self.community.as_ref()?);
-        if !s.own_known() {
+        let ((wish, from), c) = (s.wish.as_ref()?, self.community.as_ref()?);
+        if !s.own_known() || *from == Source::Kept {
             return None;
         }
         let row = s.rows.get(&me);
@@ -596,6 +713,10 @@ impl Engine {
             return None;
         }
         self.newest_names_key_held()?;
+        if self.waits_for_key().is_some_and(|at| self.now_ms < at) {
+            return None;
+        }
+        let reseals = !wish.hidden && self.reseals();
         let now = self.server_clock.at(self.now);
         let mut wanted = settled(wanted, now);
         let there = row.and_then(|r| r.opened.as_ref());
@@ -603,24 +724,24 @@ impl Engine {
         let words = same_words(&wanted, &shown);
         if wish.hidden {
             // Only what the person does shows them to be there.
-            if !s.owed || words {
+            if s.owed.is_none() || words {
                 return None;
             }
         } else if wish.automatic {
             let away = wanted.state == State::Away;
             let holds =
                 !away || shown.state_until == 0 || shown.state_until > now + AWAY_LEFT_SECONDS;
-            if agrees(wish, &shown, now) && holds {
+            if agrees(wish, &shown, now) && holds && !reseals {
                 return None;
             }
-            if c.members.len() > MANY && words {
+            if c.members.len() > MANY && words && !reseals {
                 return None;
             }
             wanted.state_until = if away { now + AWAY_SECONDS } else { 0 };
-        } else if agrees(wish, &shown, now) {
+        } else if agrees(wish, &shown, now) && !reseals {
             return None;
         }
-        let newest = s.newest.get(&me).copied().unwrap_or(0);
+        let newest = s.newest.get(&me).map_or(0, |(at, _)| *at);
         if there.is_some_and(|t| t.changed_at > wanted.changed_at) {
             // Another device's choice is newer; this one hears of it.
             return None;
@@ -629,9 +750,14 @@ impl Engine {
         Some(Some(wanted))
     }
 
+    /// Until when a status waits for the log's newest names key (ms).
+    fn waits_for_key(&self) -> Option<u64> {
+        Some(self.statuses.key_missing? + KEY_WAIT_MS)
+    }
+
     /// Whether the server is to be told of appearing offline or not.
     fn hidden_to_post(&self) -> Option<bool> {
-        let hidden = self.statuses.wish.as_ref()?.hidden;
+        let hidden = self.statuses.wished_hidden()?;
         (self.statuses.hidden != Some(hidden)).then_some(hidden)
     }
 
@@ -663,6 +789,9 @@ impl Engine {
         if sealed.is_none() && hidden.is_none() {
             // More than a status holds: the app checks that first.
             return;
+        }
+        if status.is_some() {
+            self.statuses.under_older = self.statuses.key_missing.is_some();
         }
         let me = self.identity();
         let replaces = self.statuses.rows.get(&me).map(|r| r.tag.clone());
@@ -696,7 +825,7 @@ impl Engine {
             return;
         };
         if answer.taken {
-            self.statuses.owed = false;
+            self.statuses.owed = None;
         }
         self.status_changed(pb::StatusRow {
             member: self.identity().to_vec(),
@@ -747,7 +876,9 @@ impl Engine {
                 self.status_to_post().map(|_| s.again_at.max(s.turn_at))
             })
             .flatten();
-        let renews = s.wish.as_ref().filter(|w| w.automatic && !w.hidden);
+        let key = self.waits_for_key().filter(|_| s.wish.is_some());
+        let renews = s.wish.as_ref().map(|(wish, _)| wish);
+        let renews = renews.filter(|w| w.automatic && !w.hidden);
         let renews = renews.and_then(|_| {
             let own = s.rows.get(&self.identity())?.opened.as_ref()?;
             let from = own.state_until.checked_sub(AWAY_LEFT_SECONDS)?;
@@ -757,6 +888,7 @@ impl Engine {
             .chain(reads)
             .chain(posts)
             .chain(renews)
+            .chain(key.filter(|&at| at > self.now_ms))
             .min()
     }
 }
@@ -765,7 +897,9 @@ impl Engine {
 mod tests {
     use std::collections::VecDeque;
 
-    use moose_core::identity::next_document;
+    use moose_core::identity::{
+        add_device, issue_device_certificate, next_document, revoke_device,
+    };
     use moose_core::keys::SigningKey;
     use moose_core::member;
     use moose_proto::Message as _;
@@ -957,8 +1091,9 @@ mod tests {
     }
 
     fn give(r: &mut Read, wish: Wish, chosen: bool) {
+        let from = if chosen { Source::Chosen } else { Source::Read };
         let now = r.e.now_ms;
-        r.e.set_status(wish, chosen, now);
+        r.e.set_status(wish, from, now);
     }
 
     /// Another device of the same person's, with the same log.
@@ -1066,6 +1201,305 @@ mod tests {
         };
         r.write(&by, Change::Kick(kick), None);
         assert!(!r.e.statuses.rows.contains_key(&others[0].public()));
+    }
+
+    #[test]
+    fn a_status_goes_with_the_device_or_the_member_it_was_of() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let (me, by, phone) = (r.e.identity(), r.owner_key(), SigningKey::generate());
+        let write = |r: &mut Read, document: &pb::Signed| {
+            let update = pb::UpdateIdentity {
+                document: Some(document.clone()),
+            };
+            r.write(&r.owner_key(), Change::UpdateIdentity(update), None);
+        };
+        let document = r.e.keys.document.clone();
+        let certificate = issue_device_certificate(&by, phone.public(), "Phone", 1);
+        let with = next_document(&by, &document, |c| add_device(c, &certificate)).unwrap();
+        write(&mut r, &with);
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        let key = r.e.newest_names_key_held().unwrap();
+        let status = wish(State::Away, "lunch").status.unwrap();
+        let sealed = status::seal(r.log(), &key, &phone, &status).unwrap();
+        let now = r.e.now_ms;
+        let mut told = |r: &mut Read, who: &PublicKey| {
+            let row = server.put(who.as_bytes(), sealed.clone());
+            let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
+            r.e.receive(&told, now).unwrap();
+        };
+        told(&mut r, &me);
+        assert_eq!(r.e.status_of(&me).unwrap().text, "lunch");
+        let without = next_document(&by, &with, |c| revoke_device(c, &phone.public()));
+        write(&mut r, &without.unwrap());
+        assert_eq!(r.e.status_of(&me), None);
+
+        // One of somebody who isn't in the community isn't kept.
+        let stranger = SigningKey::generate().public();
+        told(&mut r, &stranger);
+        assert!(!r.e.statuses.rows.contains_key(&stranger));
+    }
+
+    #[test]
+    fn a_status_is_posted_after_its_own_is_read_and_in_its_turn() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        r.requests();
+        give(&mut r, wish(State::Away, "lunch"), true);
+        let now = r.e.now_ms;
+        r.e.tick(now);
+        let posts = |(_, q): &(u64, Request)| matches!(q, Request::SetStatus(_));
+        assert!(!r.requests().iter().any(posts));
+
+        // One this device only heard of waits for its turn.
+        r.e.disconnected();
+        connect(&mut r, false);
+        server.serve(&mut [&mut r]);
+        r.e.statuses.wish = Some((wish(State::Away, "lunch"), Source::Read));
+        r.e.statuses.turn_at = r.e.now_ms + 1_000;
+        pass(&mut r, 999);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 0);
+        pass(&mut r, 1);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+    }
+
+    /// Appear offline and new words, chosen on the phone while a laptop slept.
+    #[test]
+    fn what_a_device_kept_from_before_hides_but_never_shows_nor_is_posted() {
+        let (mut phone, mut server) = (Read::owned(), Server::default());
+        let me = phone.e.identity();
+        connect(&mut phone, false);
+        give(&mut phone, wish(State::Online, "at work"), true);
+        server.serve(&mut [&mut phone]);
+        let mut laptop = twin(&phone);
+        let mut home = wish(State::Online, "gone home");
+        home.hidden = true;
+        // The phone's clock is behind.
+        home.status.as_mut().unwrap().changed_at -= 5_000;
+        give(&mut phone, home.clone(), true);
+        server.serve(&mut [&mut phone]);
+        assert_eq!((server.asked, server.hidden.len()), (2, 1));
+
+        // What it knew, before it signs in and while its home can't be
+        // reached though this community answers.
+        let kept = wish(State::Online, "at work");
+        let now = laptop.e.now_ms;
+        laptop.e.use_statuses();
+        // Given as read before there was a connection: it isn't.
+        for from in [Source::Read, Source::Kept] {
+            laptop.e.signed_in = false;
+            laptop.e.set_status(kept.clone(), from, now);
+            assert_eq!(laptop.e.hidden_said(), pb::Hidden::NotKnown);
+            connect(&mut laptop, true);
+            assert_eq!(laptop.e.appears_offline(), Some(true));
+            laptop.e.set_status(kept.clone(), Source::Kept, now);
+            for _ in 0..3 {
+                pass(&mut laptop, UNDECIDED_MS);
+                server.serve(&mut [&mut laptop]);
+            }
+            assert_eq!((server.asked, server.hidden.len()), (2, 1));
+            assert_eq!(server.status(&laptop, &me).unwrap().text, "gone home");
+            // Nor where it is newer than what is there.
+            let mut newer = kept.clone();
+            newer.status.as_mut().unwrap().changed_at += 60_000;
+            laptop.e.set_status(newer, Source::Kept, now);
+            pass(&mut laptop, UNDECIDED_MS);
+            server.serve(&mut [&mut laptop]);
+            assert_eq!((server.asked, server.hidden.len()), (2, 1));
+            laptop.e.disconnected();
+        }
+        // Read at last, it is the phone's: nothing to post.
+        connect(&mut laptop, true);
+        give(&mut laptop, home.clone(), false);
+        pass(&mut laptop, TURN_MS);
+        server.serve(&mut [&mut laptop]);
+        assert_eq!((server.asked, server.hidden.len()), (2, 1));
+        // An older choice still being read never comes above it.
+        let mut old = wish(State::DoNotDisturb, "at work");
+        old.hidden = true;
+        old.status.as_mut().unwrap().changed_at -= 9_000;
+        give(&mut laptop, old, false);
+        let raised = laptop.e.statuses.wish.as_ref().unwrap().0.status.as_ref();
+        assert_eq!(raised.unwrap().changed_at, 1_750_000_000_000 - 9_000);
+
+        // Hidden, it is told at once.
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        let now = r.e.now_ms;
+        r.e.set_status(home, Source::Kept, now);
+        assert_eq!(r.e.hidden_said(), pb::Hidden::Yes);
+        server.serve(&mut [&mut r]);
+        assert_eq!((server.asked, server.hidden.len()), (0, 1));
+    }
+
+    #[test]
+    fn coming_back_shows_the_choice_again_after_going_away_by_itself() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        let me = r.e.identity();
+        connect(&mut r, false);
+        give(&mut r, wish(State::Online, "lunch"), true);
+        server.serve(&mut [&mut r]);
+        for state in [State::Away, State::Online, State::Away] {
+            let automatic = Wish {
+                automatic: true,
+                ..wish(state, "lunch")
+            };
+            give(&mut r, automatic, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.status(&r, &me).unwrap().state, state);
+        }
+        // Read by an app started since.
+        let mut other = twin(&r);
+        connect(&mut other, false);
+        give(&mut other, wish(State::Online, "lunch"), false);
+        pass(&mut other, TURN_MS);
+        server.serve(&mut [&mut other]);
+        assert_eq!(server.status(&r, &me).unwrap().state, State::Online);
+    }
+
+    #[test]
+    fn a_status_waits_for_the_newest_names_key_and_goes_again_once_it_comes() {
+        for later in [false, true] {
+            let (mut r, mut server) = (Read::owned(), Server::default());
+            let old = r.e.newest_names_key_held().unwrap();
+            let bob = SigningKey::generate();
+            r.admit(&bob);
+            // Bob names a key and tells nobody.
+            let held = moose_core::names::NamesKeys::of(r.log(), [old]);
+            let (key, step) = names::next_step(&bob, r.log(), &held);
+            let mut nickname = Change::SetNickname(pb::SetNickname {
+                member: bob.public().to_vec(),
+                nickname: "Bobby".into(),
+                ..Default::default()
+            });
+            names::seal_change(&mut nickname, &key, true);
+            r.write(&bob, nickname, Some(step));
+            connect(&mut r, false);
+            let named_at = r.log().names_steps.values().next().unwrap().at;
+            let mut lunch = wish(State::Away, "lunch");
+            let changed_at = (named_at + 5) * 1_000;
+            if later {
+                lunch.status.as_mut().unwrap().changed_at = changed_at;
+            }
+            give(&mut r, lunch.clone(), true);
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.asked, 0);
+            assert_eq!(r.e.statuses_wakeup(), Some(r.e.now_ms + KEY_WAIT_MS));
+            pass(&mut r, KEY_WAIT_MS);
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.asked, 1);
+            let me = r.e.identity().to_vec();
+            assert!(server.rows[&me].sealed.starts_with(&names::check(&old)));
+            if later {
+                // Started again since: it goes by when the status was set.
+                r = twin(&r);
+                connect(&mut r, false);
+                give(&mut r, lunch, false);
+                server.serve(&mut [&mut r]);
+                assert_eq!(server.asked, 1);
+            }
+            r.e.offer_names_key(key);
+            if later {
+                pass(&mut r, TURN_MS);
+            }
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.asked, 2);
+            assert!(server.rows[&me].sealed.starts_with(&names::check(&key)));
+            pass(&mut r, KEY_WAIT_MS);
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.asked, 2);
+        }
+
+        // Nor does it wait where the key comes in time.
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        give(&mut r, wish(State::Away, "lunch"), true);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+    }
+
+    #[test]
+    fn a_status_of_a_device_since_removed_hides_none_set_after() {
+        let mut r = Read::owned();
+        let (me, by, phone) = (r.e.identity(), r.owner_key(), SigningKey::generate());
+        let mut server = Server::default();
+        let document = r.e.keys.document.clone();
+        let certificate = issue_device_certificate(&by, phone.public(), "Phone", 1);
+        let with = next_document(&by, &document, |c| add_device(c, &certificate)).unwrap();
+        let without = next_document(&by, &with, |c| revoke_device(c, &phone.public())).unwrap();
+        let update = |document: &pb::Signed| {
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(document.clone()),
+            })
+        };
+        r.write(&by, update(&with), None);
+        connect(&mut r, false);
+        let key = r.e.newest_names_key_held().unwrap();
+        let far = Status {
+            changed_at: u64::MAX,
+            ..wish(State::Away, "lost").status.unwrap()
+        };
+        let real = wish(State::Online, "found").status.unwrap();
+        let seal = |status, device| status::seal(r.log(), &key, device, status).unwrap();
+        for sealed in [seal(&far, &phone), seal(&real, &r.e.keys.device)] {
+            let row = server.put(me.as_bytes(), sealed);
+            let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
+            let now = r.e.now_ms;
+            r.e.receive(&told, now).unwrap();
+        }
+        assert_eq!(r.e.status_of(&me), None);
+        r.write(&by, update(&without), None);
+        assert_eq!(r.e.status_of(&me).unwrap().text, "found");
+    }
+
+    #[test]
+    fn going_away_by_itself_is_not_posted_where_there_are_many() {
+        for (many, posts) in [(false, 1), (true, 0)] {
+            let (mut r, mut server) = (Read::owned(), Server::default());
+            let me = r.e.identity();
+            let c = r.e.community.as_mut().unwrap();
+            let one = c.members[&me].clone();
+            while many && c.members.len() <= MANY {
+                c.members
+                    .insert(SigningKey::generate().public(), one.clone());
+            }
+            connect(&mut r, false);
+            server.serve(&mut [&mut r]);
+            pass(&mut r, SPREAD_MS);
+            server.serve(&mut [&mut r]);
+            let mut away = away_by_itself();
+            away.status.as_mut().unwrap().own_text = false;
+            give(&mut r, away, false);
+            pass(&mut r, TURN_MS);
+            server.serve(&mut [&mut r]);
+            assert_eq!(server.asked, posts);
+        }
+    }
+
+    #[test]
+    fn words_over_before_they_were_taken_show_nobody_to_be_there() {
+        let (mut r, mut server) = (Read::owned(), Server::default());
+        connect(&mut r, false);
+        // Their words now: none, instead of the profile's.
+        give(&mut r, wish(State::Online, ""), true);
+        server.serve(&mut [&mut r]);
+        assert_eq!(server.asked, 1);
+        let mut hidden = wish(State::Online, "back at two");
+        hidden.hidden = true;
+        hidden.status.as_mut().unwrap().text_until = r.e.now + 60;
+        r.e.statuses.posting = true;
+        give(&mut r, hidden, true);
+        // The server had refused what was under way.
+        pass(&mut r, 59_000);
+        r.e.status_refused(ErrorCode::Unavailable);
+        assert!(r.e.statuses.owed.is_some());
+        pass(&mut r, AGAIN_MS);
+        server.serve(&mut [&mut r]);
+        assert_eq!(r.e.status_hidden(), Some(true));
+        assert_eq!(server.asked, 1);
     }
 
     #[test]

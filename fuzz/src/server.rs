@@ -15,6 +15,7 @@ use moose_server::{calls, failover, fuzzing};
 
 use crate::log::{GROUP, start};
 use crate::people::{PEOPLE, people};
+use crate::reach::reached;
 use crate::records::Records;
 
 /// A `Moose-Peer` header, whose `now` is the time it is read.
@@ -54,6 +55,7 @@ pub fn peer(data: &[u8]) {
                     String::from_utf8_lossy(bytes).replace(" now ", &format!(" {} ", now()));
                 if let Some((from, named)) = fuzzing::peer_header(header.as_bytes()) {
                     assert_eq!(Some(from), named, "read as another server");
+                    reached("header");
                 }
             }
             FAILOVER => {
@@ -61,6 +63,7 @@ pub fn peer(data: &[u8]) {
                 let entry = who.key.sign(Purpose::CommunityEntry, bytes.to_vec());
                 if let Some((entry, of)) = failover::failover_move(&entry) {
                     assert_eq!(entry.change, Some(pb::community_entry::Change::HubMove(of)));
+                    reached("failover");
                 }
                 if let Ok(any) = Signed::decode(bytes) {
                     failover::failover_move(&any);
@@ -76,16 +79,21 @@ pub fn peer(data: &[u8]) {
                     if fuzzing::own_grant(&signed, &me, &host(FROM), SPACE, &host(HERE)) {
                         assert_eq!(grant.member, me.to_vec());
                         assert_eq!(who.key.public(), me, "another's grant was taken");
+                        reached("grant");
                     }
                 }
             }
             GRANT_HEADER => {
-                fuzzing::grant(bytes);
+                if fuzzing::grant(bytes).is_some() {
+                    reached("grant header");
+                }
             }
             CARD => {
                 let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
                 let card = who.key.sign(Purpose::ServerCard, bytes.to_vec());
-                fuzzing::card(&card.encode_to_vec(), &host(FROM));
+                if fuzzing::card(&card.encode_to_vec(), &host(FROM)).is_some() {
+                    reached("card");
+                }
             }
             LIST => {
                 let who = &people()[usize::from(tag / PEER_KINDS) % PEOPLE];
@@ -93,6 +101,9 @@ pub fn peer(data: &[u8]) {
                 let keeper = people()[0].key.public();
                 let read = fuzzing::network_list(&list.encode_to_vec(), NETWORK, &keeper);
                 assert!(read.is_none() || who.key.public() == keeper);
+                if read.is_some() {
+                    reached("list");
+                }
             }
             _ => {
                 let v4 = <[u8; 4]>::try_from(bytes).map(Ipv4Addr::from);
@@ -104,6 +115,7 @@ pub fn peer(data: &[u8]) {
                     );
                 } else if let Ok(v6) = v6 {
                     public_address(IpAddr::V6(v6));
+                    reached("address");
                 }
             }
         }
@@ -135,6 +147,7 @@ pub fn http_in(data: &[u8]) {
                     let token = calls::sign(SECRET, &claims);
                     if let Some(read) = calls::verify(SECRET, LIVEKIT, &token, NOW) {
                         assert_eq!(read["iss"], LIVEKIT);
+                        reached("claims");
                     }
                     let other = calls::verify("another secret", LIVEKIT, &token, NOW);
                     assert!(other.is_none(), "taken without the secret");
@@ -147,6 +160,7 @@ pub fn http_in(data: &[u8]) {
             ROOM => {
                 if let Some((space, channel)) = calls::parse_room(&text) {
                     assert_eq!(format!("{space}.{channel}"), text);
+                    reached("room");
                 }
             }
             SUBSCRIPTION => {
@@ -156,21 +170,29 @@ pub fn http_in(data: &[u8]) {
                     let host = url.host_str().expect("it was checked");
                     let host = host.trim_matches(['[', ']']);
                     assert!(host.parse::<IpAddr>().is_err(), "a push to an address");
+                    reached("subscription");
                 }
             }
             POST => {
-                fuzzing::posted(bytes);
+                if fuzzing::posted(bytes) {
+                    reached("post");
+                }
             }
             PARTICIPANT => {
-                fuzzing::participant(bytes);
+                if fuzzing::participant(bytes) {
+                    reached("participant");
+                }
             }
             BEARER => {
                 if let Some(hash) = fuzzing::bearer(bytes) {
                     assert_eq!(hash.len(), 32);
+                    reached("bearer");
                 }
             }
             _ => {
-                fuzzing::blob_id(&text);
+                if fuzzing::blob_id(&text).is_some() {
+                    reached("blob");
+                }
             }
         }
     }
@@ -194,6 +216,7 @@ pub fn client_frame(data: &[u8]) {
                     && fuzzing::sized(part, PART)
                 {
                     assert!(part.bytes.len() == PART || part.last && part.bytes.len() < PART);
+                    reached("part");
                 }
             }
             _ => {
@@ -206,6 +229,7 @@ pub fn client_frame(data: &[u8]) {
                 if let Some((device, frame)) = fuzzing::relayed(&body, &host(HERE), SPACE, NOW) {
                     assert_eq!(device, who.device.public(), "taken as another device's");
                     assert_eq!(frame.space, SPACE);
+                    reached("relayed");
                 }
                 fuzzing::relayed(bytes, &host(HERE), SPACE, NOW);
             }
@@ -234,6 +258,12 @@ pub fn copy(data: &[u8]) {
         space: 9,
     };
     let (taken, state) = fuzzing::copied(&begun.state, here.clone(), &entries, most);
+    if taken > 0 {
+        reached("taken");
+    }
+    if state.hub.as_ref() == Some(&here) {
+        reached("moved here");
+    }
     let holds: usize = entries[..taken].iter().map(Message::encoded_len).sum();
     // Twice as much where the conversation is moving here.
     let twice = if state.hub.as_ref() == Some(&here) {

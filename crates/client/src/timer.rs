@@ -7,6 +7,7 @@
 //! how much is left of it.
 
 use moose_core::community::MESSAGE_TIMER;
+use moose_core::keys::PublicKey;
 
 /// How much longer than its message a server may keep an edit or reaction,
 /// so that it never goes first.
@@ -66,15 +67,38 @@ pub struct ServerClock {
     /// How far it is ahead of this device's, in seconds; `None` before the
     /// server said.
     pub ahead: Option<i64>,
-    /// The newest time a sender signed in a message from here: it can't be
-    /// earlier than that.
+    /// The time two other members reached: each signed a message from here
+    /// at it or later. It can't be earlier than that, and nobody says so
+    /// alone. In a place with only one other member it stays 0, so where
+    /// that server's clock is behind, messages stay until it says otherwise.
     pub newest_sent: u64,
+    /// Who signed the newest, and when; and who the newest of the others.
+    first: Option<(PublicKey, u64)>,
+    second: Option<PublicKey>,
 }
 
 impl ServerClock {
     pub(crate) fn heard(&mut self, server_time: u64, now: u64) {
         if server_time != 0 {
             self.ahead = Some(server_time.cast_signed().wrapping_sub(now.cast_signed()));
+        }
+    }
+
+    /// `sender`, another member, signed a message at `sent_at`.
+    pub(crate) fn signed(&mut self, sender: PublicKey, sent_at: u64) {
+        match self.first {
+            Some((first, at)) if first == sender => {
+                self.first = Some((sender, at.max(sent_at)));
+            }
+            Some((first, at)) if sent_at > at => {
+                (self.second, self.newest_sent) = (Some(first), at);
+                self.first = Some((sender, sent_at));
+            }
+            Some(_) if self.second.is_none() || sent_at > self.newest_sent => {
+                (self.second, self.newest_sent) = (Some(sender), sent_at);
+            }
+            Some(_) => {}
+            None => self.first = Some((sender, sent_at)),
         }
     }
 
@@ -143,8 +167,76 @@ mod tests {
         // The server's a year behind, while people go on writing.
         clock.heard(sent - 31_536_000, sent);
         assert!(!clock.is_due(sent, DAY, due));
-        clock.newest_sent = due;
+        let people: [PublicKey; 3] =
+            std::array::from_fn(|_| moose_core::keys::SigningKey::generate().public());
+        // Not by the word of one, however often and however far ahead.
+        clock.signed(people[0], due);
+        clock.signed(people[0], u64::MAX);
+        assert!(!clock.is_due(sent, DAY, due));
+        clock.signed(people[1], due - 1);
+        assert!(!clock.is_due(sent, DAY, due));
+        clock.signed(people[2], due);
         assert!(clock.is_due(sent, DAY, due));
+        clock.signed(people[1], due + 5);
+        clock.signed(people[2], due + 3);
+        assert_eq!(clock.newest_sent, due + 5);
+        // Two others, the second of whom comes to be the newest.
+        let mut clock = ServerClock::default();
+        for (who, at, newest) in [(0, 5, 0), (1, 3, 3), (1, 9, 5), (0, 7, 7), (1, 8, 7)] {
+            clock.signed(people[who], at);
+            assert_eq!(clock.newest_sent, newest);
+        }
+    }
+
+    /// A device a year fast, whose texts would go as it reads its own.
+    #[test]
+    fn a_device_whose_clock_is_ahead_keeps_its_texts_until_the_server_says_so() {
+        let year = 31_536_000;
+        let mut r = timed();
+        let channel = r.channel;
+        let server = r.e.now;
+        r.e.set_time((server + year) * 1_000);
+        r.e.server_clock.heard(server, r.e.now);
+        let now = r.e.now_ms;
+        r.e.send_text(channel, "hello", now);
+        r.send_queued(9).unwrap();
+        r.accept(1, server);
+        // Its own text again, from the server, as it is signed.
+        let head = r.log().head_sequence;
+        r.e.send_text(channel, "again", now);
+        let (sent, _) = r.send_queued(head).unwrap();
+        r.accept(2, server);
+        let stored = |id, server_time| pb::StoredMessage {
+            id,
+            channel,
+            sender_device: vec![],
+            epoch: 0,
+            envelope: sent.envelope.clone(),
+            server_time,
+            ..Default::default()
+        };
+        let group = r.e.slots.get_mut(&channel).unwrap().group.as_mut();
+        let opened = group.unwrap().open(&sent.envelope).unwrap();
+        assert!(opened.sent_at >= server + year);
+        r.e.opened_content(&stored(2, server), &opened, false)
+            .unwrap();
+        assert_eq!(r.e.server_clock.newest_sent, 0);
+        assert_eq!(r.e.server_clock.first, None);
+        r.e.tick(now + u64::from(DAY) * 1_000 - 1_000);
+        assert_eq!(r.e.sent.len(), 2);
+
+        // Each message that comes says what time the server has.
+        let live = |id, server_time| {
+            let message = pb::event::Event::Message(stored(id, server_time));
+            let event = pb::Event {
+                event: Some(message),
+            };
+            let frame = Some(pb::server_frame::Frame::Event(event));
+            pb::ServerFrame { space: 0, frame }.encode_to_vec()
+        };
+        let now = r.e.now_ms;
+        r.e.receive(&live(3, server + 50), now).unwrap();
+        assert_eq!(r.e.server_clock.at(r.e.now), server + 50);
     }
 
     fn set(seconds: u32) -> pb::community_entry::Change {

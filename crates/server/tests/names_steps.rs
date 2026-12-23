@@ -358,6 +358,62 @@ async fn two_hundred_bans_hide_no_message_from_who_joins_after() {
     run("the text", all, |[carol, ..]| carol.heard("hello")).await;
 }
 
+/// The first channel is one where only the owner may write, and the owner is
+/// away: whoever stays still learns the key a name was written under.
+#[tokio::test]
+async fn a_key_is_told_where_whoever_named_it_may_write() {
+    let (server, owner, mut owner_app, general) =
+        set_up(|c| c.group_mode = GroupMode::PerChannel).await;
+    let (bob, carol, dave) = (Person::new(), Person::new(), Person::new());
+    let mut bob_app = App::joining(&server, &bob).await;
+    let mut carol_app = App::joining(&server, &carol).await;
+    let mut dave_app = App::joining(&server, &dave).await;
+    let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
+    run("all joined", all, |a| a.iter().all(|a| members(a) == 4)).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, channel("chat")).await;
+    let chat = admin.submit(entry).await.unwrap().sequence;
+    let quiet = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Role(0)),
+        allow: 0,
+        deny: Permissions::SEND_MESSAGES.0,
+    });
+    let entry = admin.entry(&owner.identity, quiet).await;
+    let head = admin.submit(entry).await.unwrap().sequence;
+    let all = [&mut owner_app, &mut bob_app, &mut carol_app, &mut dave_app];
+    run("the log", all, |a| a.iter().all(|a| a.head() == head)).await;
+    let others = [&mut bob_app, &mut carol_app, &mut dave_app];
+    say(&mut owner_app, general, "the rules", others).await;
+    let others = [&mut bob_app, &mut carol_app, &mut dave_app];
+    say(&mut owner_app, chat, "hello", others).await;
+    drop((owner_app, admin));
+
+    let now = dave_app.clock();
+    assert!(dave_app.engine.change(Change::Leave(pb::Leave {}), now));
+    let both = [&mut bob_app, &mut carol_app, &mut dave_app];
+    run("Dave left", both, |[b, c, _]| {
+        members(b) == 3 && members(c) == 3
+    })
+    .await;
+    let nickname = Change::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "Bobby".into(),
+        ..Default::default()
+    });
+    let now = bob_app.clock();
+    assert!(bob_app.engine.change(nickname, now));
+    run(
+        "Bob's name",
+        [&mut bob_app, &mut carol_app],
+        |[_, carol]| {
+            let c = carol.engine.shown_community().unwrap();
+            c.members[&bob.id()].nickname == "Bobby"
+        },
+    )
+    .await;
+}
+
 /// The owner makes a key where only Carol hears it; Dave shares no channel
 /// with the owner's others but one with Carol.
 #[tokio::test]

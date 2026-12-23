@@ -77,11 +77,38 @@ message ClientState {
   bool introduced = 66;
   // The names key being told to others.
   NamesKeyTelling names_key_telling = 67;
+  // The log sequence up to which entries were judged so (exclusive), and
+  // what stands of what they opened: a restart judges only what came since.
+  uint64 judged_to = 68;
+  repeated ChannelOpening openings = 69;
+  // Where rows that show nothing fill a channel's history, so that reading
+  // back passes them at once.
+  repeated EmptyRows empty_rows = 70;
+}
+
+// A channel an entry opened against the rules for new entries.
+message ChannelOpening {
+  uint64 channel = 1;
+  uint64 sequence = 2;        // of the entry
+  bytes by = 3;               // its author
+  repeated bytes entitled = 4; // who saw it before, or has since been let in by one who did
+  repeated bytes outside = 5; // who else sees it now
+  bool unused = 6;            // nobody else has seen it yet
+}
+
+// Of `channel`, the messages with ids from `oldest` to below `before`.
+message EmptyRows {
+  uint64 channel = 1;
+  uint64 before = 2;
+  uint64 oldest = 3;
 }
 
 message NamesKeyTelling {
   bytes key_id = 1;          // 16 bytes
   repeated uint64 told = 2;  // the channels it was told or heard in
+  // For members who see their first channel since: not even whoever named it
+  // reached them.
+  bool newcomers = 3;
 }
 
 message OpenedAnyway {

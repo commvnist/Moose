@@ -458,6 +458,7 @@ fn next_carrying(
         version: version_after(document.version)?,
     };
     change(&mut content);
+    make_room(&document.revoked, &mut content);
     let moved_from = (content.address != document.address).then_some(&document.address);
     let mut carried = document.recovery_changes;
     carried.extend(recovery_change);
@@ -542,6 +543,8 @@ pub fn merge_fork(
     loser: &Signed,
 ) -> Result<Signed, IdentityError> {
     let lost = verify_document(loser)?;
+    // Before the list is shortened.
+    let gone = &verify_document(winner)?.revoked | &lost.revoked;
     let body: IdentityDocument = decode(&loser.body)?;
     next_document(identity, winner, |content| {
         for key in &lost.revoked {
@@ -557,7 +560,7 @@ pub fn merge_fork(
                 continue;
             };
             let listed = content.devices.iter().any(|c| key_of(c) == Some(key));
-            if !listed && !content.revoked.contains(&key) {
+            if !listed && !gone.contains(&key) {
                 add_device(content, certificate);
             }
         }
@@ -577,6 +580,9 @@ pub fn add_device(content: &mut DocumentContent, certificate: &Signed) {
 /// lists it: the list only keeps an older document's certificate from
 /// bringing it back where that document is merged.
 pub const MAX_REVOKED: usize = 100;
+/// The most of them a version that removes no device keeps, the newest:
+/// room for each of the devices a document can list (about 20).
+const REVOKED_KEPT: usize = 75;
 
 /// Moves the device `device_key` from the document's devices to its
 /// revoked keys, dropping the oldest revoked keys past [`MAX_REVOKED`].
@@ -590,6 +596,15 @@ pub fn revoke_device(content: &mut DocumentContent, device_key: &PublicKey) {
     }
     let excess = content.revoked.len().saturating_sub(MAX_REVOKED);
     content.revoked.drain(..excess);
+}
+
+/// Shortens the list of revoked keys in `content` unless it names one that
+/// the version before, which had `revoked`, didn't.
+fn make_room(revoked: &BTreeSet<PublicKey>, content: &mut DocumentContent) {
+    if content.revoked.iter().all(|key| revoked.contains(key)) {
+        let excess = content.revoked.len().saturating_sub(REVOKED_KEPT);
+        content.revoked.drain(..excess);
+    }
 }
 
 /// The largest identity document body: about 20 devices, 100 revoked keys

@@ -127,14 +127,14 @@ install() {
 }
 
 # Changed input for everything that reads what others send (fuzz/), each target
-# for MOOSE_FUZZ_SECONDS (20). An input that breaks one is a weakness until it is
-# fixed: it stays in target/fuzz/found, and where the output is for others to
-# read (CI), only the target and the seed to find it again are named.
+# for as long as fuzz/targets says, or for MOOSE_FUZZ_SECONDS. An input that
+# breaks one is a weakness until it is fixed: it stays in target/fuzz/found, and
+# where the output is for others to read (CI), only the target is named. Keys are
+# made anew in each run, so a longer run finds it again, not the same one.
 fuzz() {
     want=0.13.2
-    seconds="${MOOSE_FUZZ_SECONDS:-20}"
-    case "$seconds" in "" | *[!0-9]*) seconds=0 ;; esac
-    [ "$seconds" -ge 1 ] && [ "$seconds" -le 600 ] || { echo "MOOSE_FUZZ_SECONDS is 1 to 600" >&2; exit 1; }
+    case "${MOOSE_FUZZ_SECONDS=}" in *[!0-9]*) MOOSE_FUZZ_SECONDS=0 ;; esac
+    [ -z "$MOOSE_FUZZ_SECONDS" ] || { [ "$MOOSE_FUZZ_SECONDS" -ge 1 ] && [ "$MOOSE_FUZZ_SECONDS" -le 600 ]; } || { echo "MOOSE_FUZZ_SECONDS is 1 to 600" >&2; exit 1; }
     # Fuzzed with what ships: a crate both name has a version the root's has.
     crates() { awk '$1 == "name" { name = $3 } $1 == "version" && name { print name, $3 }' "$1"; }
     mkdir -p target/fuzz
@@ -147,8 +147,7 @@ fuzz() {
     # Without a sanitizer, a stable compiler builds it.
     cargo fuzz build --sanitizer none --no-cfg-fuzzing --target "$host" --target-dir "$PWD/target/fuzz/build"
     built="target/fuzz/build/$host/release"
-    seed="$(($(od -An -N3 -tu4 /dev/urandom) + 1))"
-    rm -rf target/fuzz/corpus target/fuzz/log
+    rm -rf target/fuzz/corpus target/fuzz/log target/fuzz/found
     mkdir -p target/fuzz/found target/fuzz/log
     failed=""
     running=""
@@ -157,10 +156,10 @@ fuzz() {
         running=""
     }
     grep -v '^#' fuzz/targets > target/fuzz/list
-    while read -r target longest; do
+    while read -r target longest seconds; do
         mkdir -p "target/fuzz/corpus/$target"
         # It runs every seed first, and writes only to the first folder.
-        "$built/$target" -seed="$seed" -max_total_time="$seconds" -timeout=10 -rss_limit_mb=2048 \
+        "$built/$target" -max_total_time="${MOOSE_FUZZ_SECONDS:-$seconds}" -timeout=10 -rss_limit_mb=2048 \
             -max_len="$longest" -artifact_prefix="target/fuzz/found/$target-" \
             "target/fuzz/corpus/$target" "fuzz/seeds/$target" > "target/fuzz/log/$target" 2>&1 &
         running="$running $target:$!"
@@ -171,10 +170,10 @@ fuzz() {
     rm -rf target/fuzz/corpus
     if [ -n "$failed" ]; then
         for target in $failed; do
-            echo "check.sh: the fuzz target $target failed (seed $seed)" >&2
-            [ -z "${CI:-}" ] || continue
+            echo "check.sh: the fuzz target $target failed" >&2
+            [ -z "${CI:-}" ] || { echo "Run it on your own machine for longer: MOOSE_FUZZ_SECONDS=300 scripts/check.sh fuzz" >&2; continue; }
             tail -n 40 "target/fuzz/log/$target" >&2
-            for input in target/fuzz/found/"$target"-*; do echo "Again: $built/$target $input" >&2; done
+            for input in target/fuzz/found/"$target"-*; do [ ! -e "$input" ] || echo "Again: $built/$target $input" >&2; done
         done
         exit 1
     fi

@@ -2013,12 +2013,14 @@ impl Session {
     /// What this member shows here, as JSON: `{status: {changedAt (Unix ms),
     /// state ("online", "away" or "dnd"), stateUntil, emoji, text,
     /// textUntil, ownText} or null for nothing, hidden, automatic}`, times
-    /// in Unix seconds, 0 for until changed. `chosen`: the person has just
-    /// chosen it on this device; else it was read, on this connection, from
-    /// what their devices share. Refuses one that doesn't fit.
-    pub fn set_status(&mut self, wish: &str, chosen: bool, now_ms: f64) -> Result<(), JsError> {
+    /// in Unix seconds, 0 for until changed. `from`: "chosen" where the person
+    /// has just chosen it on this device; "read" where it was read since this
+    /// connection signed in, from what their devices share; "kept" for what
+    /// this device knew before. Refuses one that doesn't fit.
+    pub fn set_status(&mut self, wish: &str, from: &str, now_ms: f64) -> Result<(), JsError> {
+        let from = status::source(from).ok_or_else(|| JsError::new("Not a source."))?;
         let wish = status::wish(wish).ok_or_else(|| JsError::new("That status is too long."))?;
-        self.engine.set_status(wish, chosen, now_ms as u64);
+        self.engine.set_status(wish, from, now_ms as u64);
         Ok(())
     }
 
