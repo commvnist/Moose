@@ -1565,20 +1565,30 @@ impl Community {
 
     /// The channels `signed`, the next entry, opens to someone against the
     /// rules for new entries. A server that keeps them never gives an app
-    /// such an entry; one that doesn't, or an older one, may.
+    /// such an entry; one that doesn't, or an older one, may. Any refusal of
+    /// an edit that moves who sees its channel counts.
     pub fn opened_against_rules(&self, signed: &Signed) -> Vec<Id> {
         let Ok((entry, author)) = open_entry(signed) else {
             return Vec::new();
         };
-        let change = entry.change.as_ref();
-        match (self.check_standing(&author, &author, change), change) {
-            (Err(EntryError::OpensChannel), Some(PbChange::EditChannel(c))) => vec![c.channel],
-            (Err(EntryError::OpensHiddenChannel), Some(change)) => {
-                let places = self.opens_hidden(&author, &author, change, true);
-                places.into_iter().flatten().collect()
-            }
-            _ => Vec::new(),
+        let Some(
+            change @ (PbChange::EditChannel(_)
+            | PbChange::SetOverwrite(_)
+            | PbChange::SetMemberRoles(_)
+            | PbChange::EditRole(_)
+            | PbChange::DeleteRole(_)),
+        ) = &entry.change
+        else {
+            return Vec::new();
+        };
+        let places = self.opens_hidden(&author, &author, change, true);
+        let mut opened: BTreeSet<Id> = places.into_iter().flatten().collect();
+        if let PbChange::EditChannel(c) = change
+            && self.check_standing(&author, &author, Some(change)).is_err()
+        {
+            opened.insert(c.channel);
         }
+        opened.into_iter().collect()
     }
 
     /// Whether whoever made `invite` is banned from this community: it
