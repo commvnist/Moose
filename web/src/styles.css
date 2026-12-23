@@ -1889,6 +1889,25 @@ img.emoji {
   white-space: nowrap;
 }
 
+.timer-line {
+  display: flex;
+  gap: var(--space-8);
+  margin: var(--space-8) var(--space-16) var(--space-4);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
+.timer-line svg {
+  flex: none;
+  margin-block-start: calc((var(--line-sm) - 16px) / 2);
+}
+
+.timer-mark {
+  display: inline-flex;
+  align-self: center;
+  vertical-align: middle;
+}
+
 .slowmode {
   margin: 0 var(--space-16) var(--space-8);
   font-size: var(--text-sm);

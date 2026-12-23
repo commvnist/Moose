@@ -85,6 +85,8 @@ import type {
   AccountChange,
   AuditEntry,
   AuditPage,
+  AuditPart,
+  TimerSet,
   RoleSees,
   Action,
   Invite,
@@ -6551,7 +6553,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   }
   checkInvites(s, dropped);
   sendInvites(s);
-  if (entry?.kind === "group" && screen.view) letMembersRename(s, screen.view);
+  // In a direct conversation, for how long messages stay, which only a
+  // server that clears them by it needs.
+  if (screen.view && (entry?.kind === "group" || (entry && screen.view.hubClears))) letMembersRename(s, screen.view);
   push();
 }
 
@@ -6735,12 +6739,18 @@ function inviteFor(f: FriendEntry): SavedSpace["invites"][number] {
 /// Group `key`'s session, to change the group in while its server can take
 /// the change: one made offline would be told done, and lost.
 function groupOf(key: string): Space {
+  if (saved?.conversations.find((e) => e.conversation === key)?.kind !== "group") throw new Problem("This group can't be changed right now.");
+  return changeable(key, "group");
+}
+
+/// Conversation `key`, where something of it can be changed now.
+function changeable(key: string, what: "group" | "conversation"): Space {
   const entry = present(saved?.conversations ?? []).find((e) => e.conversation === key);
   const s = findSpace(key);
-  if (entry?.kind !== "group" || !s?.session || readOnly(s) || isGone(entry) || !s.screen.view?.member) {
-    throw new Problem("This group can't be changed right now.");
+  if (!entry || !s?.session || readOnly(s) || isGone(entry) || !s.screen.view?.member) {
+    throw new Problem(`This ${what} can't be changed right now.`);
   }
-  if (!connOf(s)?.signedIn) throw new Problem("This group can't be reached right now. Try again in a moment.");
+  if (!connOf(s)?.signedIn) throw new Problem(`This ${what} can't be reached right now. Try again in a moment.`);
   return s;
 }
 
@@ -6767,7 +6777,20 @@ function actIn(s: Space, action: Action | { kind: "leave" }) {
   throw new Problem(why ?? "The change couldn't be made.");
 }
 
-/// A log lets only its owner name it, unless @everyone holds Manage server.
+/// Who last changed how long messages stay in `s`, as its log's newest
+/// entries tell it (crates/wasm/src/audit.rs words them).
+function timerSet(s: Space | null | undefined): TimerSet | null {
+  if (!s?.session) return null;
+  const { entries } = JSON.parse(s.session.audit_log(undefined, "community", 200)) as AuditPage;
+  const tells = (p: AuditPart) => typeof p === "string" && /^set messages to disappear after |^turned off disappearing messages/.test(p);
+  const last = entries.find((e) => e.parts.some(tells));
+  if (!last) return null;
+  const name = nameOf(s.session, last.author) ?? saved?.spaces[s.key]?.people?.[last.author]?.name ?? "Someone";
+  return { name, mine: last.author === s.screen.view?.me, time: last.time };
+}
+
+/// A log lets only its owner name it, and in a direct conversation set how
+/// long messages stay, unless @everyone holds Manage server.
 /// In a conversation that right covers its name and revoking invites to it,
 /// not roles nor who is in it, so a group's owner gives it to all: here once
 /// the owner's device sees a group without it, new or old. A server from
@@ -13657,6 +13680,12 @@ async function serve(request: Request): Promise<unknown> {
       actIn(groupOf(request.key), { kind: "rename", name: request.name.trim() });
       push();
       return null;
+    case "setMessageTimer":
+      actIn(changeable(request.key, "conversation"), { kind: "setMessageTimer", seconds: request.seconds });
+      push();
+      return null;
+    case "timerSet":
+      return timerSet(findSpace(request.key));
     case "addToGroup":
       await addToGroup(groupOf(request.key), chosenFriends(request.identities));
       push();
